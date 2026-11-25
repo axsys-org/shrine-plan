@@ -13,7 +13,7 @@ dependency layers:
 | 2 | `stdlib/base.foil` | Container operations, record helpers, vocabulary, reference indexing, pure view/graph policies, standalone utilities, and imports of the three modules above. |
 | 3 | `namespace.foil` | Versioned storage, namespace composition, reads, transactions, dispatch, reactions, and publication primitives. |
 | 4 | `vanes.foil` | Pact, HTTP, fetch, chore, filesystem sync, and schema behaviors. |
-| 5 | `stdlib/runtime.foil` | Helm and Eden, actor adapters, Grove/Goo, presentation, compiler publication, and mount integration. |
+| 5 | `stdlib/runtime.foil`, `stdlib/runtime/` | Runtime import entry point and component modules: Helm/Eden, actors, Grove/Goo, presentation, publication, and mounts. |
 
 For a first reading, pick a question and follow it across the files:
 
@@ -28,15 +28,47 @@ For a first reading, pick a question and follow it across the files:
   then `namespace/page`. Case numbers are local to a path and care;
   the clock maps them to store epochs.
 - **Why did a failed edit leave the old assets visible?** Read
-  `source_mount/reconcile_one` in [stdlib/runtime.foil](stdlib/runtime.foil).
+  `source_mount/reconcile_one` in [stdlib/runtime/source_mount.foil](stdlib/runtime/source_mount.foil).
   [tests/source_mount.foil](tests/source_mount.foil) follows the same mount
   through a successful publish, a failed one, and a repair.
 
 Imports may point to the same or earlier layers; the complete production
 import graph must remain acyclic. `types.foil` imports the required `sys`
-modules. Runtime imports `stdlib/json` with a prefix for JSON parsing,
-which must remain distinct from its own semidoc `parse` declaration.
+modules. Runtime components that parse JSON import `stdlib/json` directly
+with a prefix, keeping JSON parsing distinct from semidoc's `parse` declaration.
 Section comments identify the remaining groups within each file.
+
+## Runtime components
+
+`stdlib/runtime.foil` imports the complete runtime. Existing bare imports keep
+working; components import their dependencies directly and never import this
+entry point. All runtime components remain in layer `runtime`, with publication
+owner `stdlib/runtime`. Moving a declaration into a component changes its source
+location, not its declaration path or type identity.
+
+| Component under `stdlib/runtime/` | Responsibility |
+| --- | --- |
+| `helm.foil` | Supervisor transitions and receive loop; feet messages, registration, endpoints, and relay. |
+| `eden.foil` | Namespace boot, service startup, and saved-world continuations. |
+| `http_foot.foil`, `fs_foot.foil` | HTTP and filesystem actors. HTTP includes response helpers, routing, request correlation, and streams. |
+| `compiler.foil`, `slot_documentation.foil` | Host compiler descriptions, boot mirror/doctests, publication, and generated slot documentation. |
+| `source_mount.foil`, `overlay_cache.foil`, `task_helpers.foil` | Source reconciliation, overlay refresh, and shared task/install constructors. |
+| `reads/` | Value reads, physical keys/projections, inspection, and mount assets. |
+| `grove/` | Stored models, syntax, compilation passes, backend, installation, application rendering, and development/workbench/draft integration. |
+| `goo/` | View models and vocabulary, composition/interaction execution, values/paths, captured context, and bounded traversal. |
+| `presentation/` | Value formatting/previews, fragments, slot filtering, semidoc, and templates. |
+
+For orchestration, read `eden/boot` and `eden/serve_keeping`, then Helm's
+`advance_with`, `notify_with`, and `continue`. The filesystem foot is the
+smallest complete I/O example. `tests/supervisor.foil` exercises binding updates
+before acknowledgements and relative writes through registered endpoints.
+
+Grove's source-independent schemas and compiler bundle metadata live in
+`grove/model.foil`; the compiler passes depend on these without importing the
+backend. Goo's `published` and `route` types live with its other declarations in
+`goo/model.foil`, below `grove/views.foil`. Helm still dispatches Goo/Grove
+requests directly. Source mounts, drafts, and overlay caching depend on Helm;
+Helm does not depend on those integrations.
 
 ## Source inventory and ownership
 
@@ -83,7 +115,7 @@ using `foil-source:module-segments`; Eden's boot declaration is published beneat
 publication prefix. Historical `[order=…]` annotations are not layer boundaries.
 
 `x/slot_catalog.py` owns `sys/slots.foil` and the explicitly marked generated
-sections in `stdlib/base.foil` and `stdlib/runtime.foil`. It updates only those
+sections in `stdlib/base.foil` and `stdlib/runtime/slot_documentation.foil`. It updates only those
 sections, preserving all surrounding handwritten code. Edit
 `slots/system.slots.json` to change the generated vocabulary and documentation.
 
@@ -155,8 +187,8 @@ replace the host FFI.
 
 Start Eden with `x/eden --wire-port 8679` and the desired mounts, then run
 `x/reload-core --port 8679` after editing production Foil sources. This rebuilds
-the local production graph rooted at `stdlib/runtime`, including the extracted
-JSON, Rex, and lint modules, followed by all selected mounts in dependency order.
+the local production graph rooted at `stdlib/runtime`, including its component
+modules and JSON, Rex, and lint, followed by all selected mounts in dependency order.
 The launcher captures every local inventory source and the manifest before
 preparation; the editor also invalidates its cache when the manifest changes.
 The existing `/sys` publication and node identity remain selected. The running
@@ -184,6 +216,12 @@ currently cause reload to reject rather than leave a partly upgraded world.
 `python3 x/core-reload-test.py` (with `WISP` set) exercises successful replacement,
 retained current and historical records, failed candidates, and a repaired
 reload in an isolated checkout and world. It requires loopback listener access.
+
+Add `--split-runtime` to boot with a reconstructed monolithic runtime, store
+typed runtime values, then introduce the component files and inventory during
+live replacement. Current and historical reads must retain the identities and
+contents of Grove templates, Goo routes, and compiler documentation. This can
+be combined with `--split-stdlib`.
 
 Add `--split-stdlib` to that regression to boot with a reconstructed monolithic
 base, commit JSON and lint values, then introduce the extracted files and new

@@ -2,10 +2,13 @@
 
 Runs an isolated checkout and world; never edits the developer's source files.
 Requires WISP and permission to bind loopback listeners.
+--split-runtime and --split-stdlib reconstruct monoliths before boot, then
+introduce the current component files during the first live replacement.
 """
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -57,6 +60,15 @@ def main():
     > value=json/str text [500 "json identity changed"]
     > (./some finding) record.get('/lint) [500 "missing lint"]
     > diag=lint/diag finding [500 "lint identity changed"]
+    > (./some template_value) record.get('/template) [500 "missing template"]
+    > template=grove_template template_value [500 "template identity changed"]
+    ? !(eq template.version 1) [500 "template value changed"]
+    > (./some route_value) record.get('/route) [500 "missing route"]
+    > route=goo/route route_value [500 "route identity changed"]
+    ? !(equal route.name "kept") [500 "route value changed"]
+    > (./some lore_value) record.get('/lore) [500 "missing compiler lore"]
+    > doc=compiler_lore lore_value [500 "compiler lore identity changed"]
+    ? !(equal doc.head "kept") [500 "compiler lore value changed"]
     [200 value.s.cat(diag.message)]
   + http
     \ files=row[[str nat]] state=namespace
@@ -66,8 +78,14 @@ def main():
         \ request=http_foot/request now=nat
         ^ http_foot/action
         ? (equal request.method "POST")
+          = record (myth/sing '/value (pd (nat/parse request.body).fall(0)))
+            record record.put('/json (json/str "json"))
+            record record.put('/lint (lint/diag rex/zero_span "rule" "warning" "lint"))
+            record record.put('/template (grove_template 1 []))
+            record record.put('/route (goo/route "kept" [] []))
+            record record.put('/lore (compiler_lore .true "kept" [] []))
           | ./commit target
-            (writ/make (myth/sing '/value (pd (nat/parse request.body).fall(0))).put('/json (json/str "json")).put('/lint (lint/diag rex/zero_span "rule" "warning" "lint")))
+            (writ/make record)
             (\ err (http_driver/response (? err.is_some 409 200) "written"))
         ? (equal request.target "/probe/typed")
           | ./snapshot (probe/typed target 0)
@@ -81,12 +99,28 @@ def main():
     types = checkout / 'src/foil/types.foil'
     types.write_text(types.read_text() + '\n+ reload_fixture\n  : value=nat\n')
     split = '--split-stdlib' in sys.argv
+    split_runtime = '--split-runtime' in sys.argv
+    foil = checkout / 'src/foil'
     split_sources = {}
+    if split or split_runtime:
+        split_sources = {path.relative_to(foil).as_posix(): path.read_text()
+                         for path in (foil / 'stdlib').rglob('*.foil')}
+        split_sources['modules.tsv'] = (foil / 'modules.tsv').read_text()
+    if split_runtime:
+        # Reconstruct the pre-extraction shape from the same declarations.
+        # Boot and store typed values before introducing the component files.
+        parts = [line.split('\t')[0] for line in split_sources['modules.tsv'].splitlines()
+                 if line.startswith('stdlib/runtime/')]
+        monolith = '- vanes\n- stdlib/json [at=json_source]\n\n'
+        for name in parts:
+            source = split_sources[name + '.foil']
+            monolith += re.sub(r'^- .*\n', '', source, flags=re.MULTILINE).lstrip() + '\n'
+            (foil / (name + '.foil')).unlink()
+        (foil / 'stdlib/runtime.foil').write_text(monolith)
+        (foil / 'modules.tsv').write_text('\n'.join(line for line in
+            (foil / 'modules.tsv').read_text().splitlines()
+            if not line.startswith('stdlib/runtime/')) + '\n')
     if split:
-        foil = checkout / 'src/foil'
-        for name in ('stdlib/base.foil', 'stdlib/json.foil', 'stdlib/rex.foil',
-                     'stdlib/lint.foil', 'stdlib/runtime.foil', 'modules.tsv'):
-            split_sources[name] = (foil / name).read_text()
         base = split_sources['stdlib/base.foil']
         for name in ('json', 'rex', 'lint'):
             base = base.replace(f'- stdlib/{name}\n', '')
@@ -98,10 +132,13 @@ def main():
             "' --- rex ---" + section('rex') + "' --- lint ---" + section('lint')
             + "' --- path_segments ---", 1)
         (foil / 'stdlib/base.foil').write_text(base)
-        (foil / 'stdlib/runtime.foil').write_text(split_sources['stdlib/runtime.foil'].replace(
-            '- stdlib/json [at=json_source]', '- stdlib/base [at=json_source]'))
+        for path in (foil / 'stdlib').rglob('*.foil'):
+            text = path.read_text()
+            rewritten = text.replace('- stdlib/json [at=json_source]', '- stdlib/base [at=json_source]')
+            if rewritten != text:
+                path.write_text(rewritten)
         (foil / 'modules.tsv').write_text('\n'.join(line for line in
-            split_sources['modules.tsv'].splitlines()
+            (foil / 'modules.tsv').read_text().splitlines()
             if not line.startswith(('stdlib/json\t', 'stdlib/rex\t', 'stdlib/lint\t'))) + '\n')
         for name in ('json', 'rex', 'lint'):
             (foil / f'stdlib/{name}.foil').unlink()
@@ -150,16 +187,16 @@ def main():
             http('latest', 84)
             retained()
             assert http('fuel') == '32768'
-            if split:
+            if split or split_runtime:
                 for name, text in split_sources.items():
                     (checkout / 'src/foil' / name).write_text(text)
                 print('Restored split sources and module inventory', flush=True)
             core = checkout / 'src/foil/namespace.foil'
             original = core.read_text()
             core.write_text(original.replace('\n  32768\n', '\n  32769\n'))
-            runtime = checkout / 'src/foil/stdlib/runtime.foil'
+            runtime = checkout / 'src/foil/stdlib/runtime/helm.foil'
             runtime_before = runtime.read_text()
-            marker = '      | helm/supervisor/run_task (task/vine target command) now block state'
+            marker = '      | helm/supervisor/run_task (task/vine target command) ctx state'
             assert runtime_before.count(marker) == 1
             runtime.write_text(runtime_before.replace(marker,
                 "      ? (equal[path] target [state.self 'user 'kept])\n"

@@ -1,0 +1,523 @@
+- vanes
+- stdlib/runtime/presentation/show
+- stdlib/runtime/presentation/value_preview
+- stdlib/runtime/reads/value
+
+' --- physical_key ---
+
+' Lossless structural identity for a physical path or opaque record slot.
+' Display spellings are optional presentation, never continuation identities.
++ physical_key
+  + max_bytes
+    ^ nat
+    8192
+  + fits
+    ' Count the encoded budget before formatting any payload. Every segment
+    ' costs at least slash + one-byte tag + colon, even with a zero payload.
+    \ key=path
+    ^ bool
+    ? (gt key.len 2730) .false
+    % i=nat 0 size=nat 2
+    ? (eq i key.len) .true
+    = segment key.at(i)
+      next (add size (add 2 (add (wid (aura_tag segment))
+        (mul 2 (wid (quip_val segment))))))
+    ? (gt next physical_key/max_bytes) .false
+    | _ i.inc next
+  + encode
+    \ key=path
+    ^ either[iota str]
+    ? !(physical_key/fits key) (./err 'key_too_large)
+    = parts
+        | key.map
+        \ segment=iota
+        ^ str
+        = payload (quip_val segment)
+        | str/cat_all ["/" (str/from_atom (aura_tag segment)) ":"
+            (value_read/hex_slice payload 0 (wid payload))]
+    | ./ok (str/cat (str/cat_all parts) "v1")
+
+  + nibble
+    \ byte=nat
+    ^ maybe[nat]
+    ? !((lt byte 48) || (gt byte 57)) (./some (sub byte 48))
+    ? !((lt byte 97) || (gt byte 102)) (./some (add 10 (sub byte 97)))
+    .none
+  + payload
+    ' Empty hex is exactly zero. Nonzero atoms have no high zero byte;
+    ' leading zero bytes are meaningful because the byte order is LE.
+    \ text=str
+    ^ maybe[nat]
+    ? (gt text.len physical_key/max_bytes) .none
+    ? !(eq (mod text.len 2) 0) .none
+    ? (eq text.len 0) (./some 0)
+    ? (equal[str] (text.slice((sub text.len 2) 2)) "00") .none
+    % i=nat 0 value=nat 0
+    ^ maybe[nat]
+    ? (eq i text.len) (./some value)
+    > (./some high) (physical_key/nibble text.at(i)) .none
+    > (./some low) (physical_key/nibble text.at(i.inc)) .none
+    = byte (add (mul high 16) low)
+    | _ (add i 2) (add value (lsh byte (mul i 4)))
+  + aura
+    ' Construct the raw tagged atom without lexical or Unicode conversion.
+    \ tag=str value=nat
+    ^ maybe[iota]
+    ? (equal[str] tag "dm") (maybe/some[iota] ($dm value))
+    ? (equal[str] tag "dr") (maybe/some[iota] ($dr value))
+    ? (equal[str] tag "ds") (maybe/some[iota] ($ds value))
+    ? (equal[str] tag "f") (maybe/some[iota] ($f value))
+    ? (equal[str] tag "r") (maybe/some[iota] ($r value))
+    ? (equal[str] tag "rd") (maybe/some[iota] ($rd value))
+    ? (equal[str] tag "rs") (maybe/some[iota] ($rs value))
+    ? (equal[str] tag "s") (maybe/some[iota] ($s value))
+    ? (equal[str] tag "ta") (maybe/some[iota] ($ta value))
+    ? (equal[str] tag "ts") (maybe/some[iota] ($ts value))
+    ? (equal[str] tag "tu") (maybe/some[iota] ($tu value))
+    ? (equal[str] tag "u") (maybe/some[iota] ($u value))
+    ? (equal[str] tag "w") (maybe/some[iota] ($w value))
+    ? (equal[str] tag "x") (maybe/some[iota] ($x value))
+    .none
+  + segment
+    \ text=str
+    ^ maybe[iota]
+    = parts text.split_byte(58)
+    ? !(eq parts.len 2) .none
+    > (./some bytes) (physical_key/payload parts.at(1)) .none
+    | physical_key/aura parts.at(0) bytes
+  + decode
+    \ text=str
+    ^ maybe[path]
+    ? (gt text.len physical_key/max_bytes) .none
+    ? (equal[str] text "v1") (maybe/some[path] [])
+    ? !(equal[str] (text.slice(0 3)) "v1/") .none
+    = tail text.slice(3 (sub text.len 3))
+      parts tail.split_byte(47)
+    % i=nat 0 out=list[iota] .nil
+    ^ maybe[path]
+    ? (eq i parts.len) (./some out.row.rev)
+    > (./some segment) (physical_key/segment parts.at(i)) .none
+    | _ i.inc (list/cons[iota] segment out)
+
+  + display_fits
+    ' Presentation may call the partial lexical codec only on tiny keys.
+    ' This limit does not restrict the lossless identity codec.
+    \ key=path
+    ^ bool
+    ? (gt key.len 32) .false
+    % i=nat 0 bytes=nat 0
+    ? (eq i key.len) .true
+    = next (add bytes (wid (quip_val key.at(i))))
+    ? (gt next 128) .false
+    | _ i.inc next
+  + display_checked
+    \ key=path
+    ^ maybe[str]
+    = text (path_show key)
+    ? (gt text.len 1024) .none
+    ? !(value_read/identifier text) .none
+    > (./some parsed) (path_parse text) .none
+    ? !(eq_pith key parsed) .none
+    | ./some text
+  + display
+    \ key=path
+    ^ maybe[str]
+    ? !(physical_key/display_fits key) .none
+    ? (Try physical_key/display_checked key)
+     > (./ok text) text
+     > (./err _) .none
+
+' --- physical_read ---
+
+' Bounded physical selection, not a serialized debugger response. In
+' particular a slot pail can be arbitrarily large, and an assertion holds
+' a whole pinned record. Consumers must project bounded previews rather
+' than show/serialize this internal page. Cold pin loading is not bounded
+' by the number of selected entries. No x/y/z reinterpretation occurs.
++ physical_read
+  + request
+    : pax=path epoch=maybe[nat] collection=iota after=maybe[path] limit=nat
+  + node
+    ' Preserve unknown versus tombstone, and the actual assertion epoch.
+    ' The count is physical keys, including transparent/history-only nodes.
+    : assertion=maybe[ass] epoch=maybe[nat] children=nat
+  + entry
+    & physical_read/entry/child
+      physical_read/entry/slot
+    + child
+      : key=iota node=physical_read/node
+    + slot
+      ' A path-shaped opaque slot key, never a relative namespace path.
+      : key=path value=pail
+  + page
+    : pax=path epoch=nat collection=iota after=maybe[path] limit=nat total=nat
+      next=maybe[path] own=physical_read/node entries=row[physical_read/entry]
+
+  + lookup
+    ' Unlike dip, retain the distinction between an absent physical key
+    ' and an existing empty/transparent physical node. Never visit siblings.
+    \ pax=path index=axal[tome]
+    ^ maybe[axal[tome]]
+    ? (eq pax.len 0) (./some index)
+    > (./some child) index.kid_get(pax.at(0)) .none
+    | _ pax.drop(1) child
+
+  + describe
+    ' One history floor lookup. Do not unpin the record, read its slots,
+    ' enumerate care cases, evaluate metadata, or descend into children.
+    \ epoch=nat source=axal[tome]
+    ^ physical_read/node
+    = history (tome/hist source.fil)
+    > (./some entry) (ass/entry epoch history)
+      | physical_read/node .none .none source.kid.size
+    = [key assertion] entry
+    | physical_read/node (./some assertion) (dig_of key) source.kid.size
+
+  + record
+    \ node=physical_read/node
+    ^ res[pin[myth]]
+    > (./some assertion) node.assertion .unknown
+    ? assertion
+     > (ass/ker version) (./known version.myth)
+     > (ass/nul _) .null
+     > (ass/past _) .unknown
+
+  + children
+    \ query=physical_read/request epoch=nat own=physical_read/node source=axal[tome]
+    ^ physical_read/page
+    = bound=maybe[iota] query.after.run((\ key=path key.at(0)))
+      selected source.kid.range_after(bound query.limit.inc)
+      count (? (lt selected.len query.limit) selected.len query.limit)
+      next=maybe[path]
+        ? (gt selected.len query.limit) (./some [selected.at(count.dec).key])
+        .none
+      entries
+        % i=nat 0 out=row[physical_read/entry] []
+        ? (eq i count) out
+        = entry selected.at(i)
+          node (physical_read/describe epoch (unpin entry.val.held))
+        | _ i.inc out.snoc((physical_read/entry/child entry.key node))
+    | physical_read/page query.pax epoch query.collection query.after query.limit
+        source.kid.size next own entries
+
+  + slots
+    \ query=physical_read/request epoch=nat own=physical_read/node record=myth
+    ^ physical_read/page
+    = selected record.range_after(query.after query.limit.inc)
+      count (? (lt selected.len query.limit) selected.len query.limit)
+      next=maybe[path]
+        ? (gt selected.len query.limit) (./some selected.at(count.dec).key)
+        .none
+      entries
+        % i=nat 0 out=row[physical_read/entry] []
+        ? (eq i count) out
+        = entry selected.at(i)
+        | _ i.inc out.snoc((physical_read/entry/slot entry.key entry.val))
+    | physical_read/page query.pax epoch query.collection query.after query.limit
+        record.size next own entries
+
+  + read
+    ' This first internal slice bounds traversal/selection only. HTTP
+    ' transport, preview/key byte budgets, and operation registry paging
+    ' are separate gates before the ordinary debugger can use this read.
+    ' Continuations use the current index only at the exact captured epoch.
+    ' Resolving old assertions from a newer index cannot recover old keys.
+    \ query=physical_read/request state=sov
+    ^ either[iota physical_read/page]
+    ? ((eq query.limit 0) || (gt query.limit 40)) (./err 'invalid_limit)
+    ? !((eq_iota query.collection 'children) || (eq_iota query.collection 'slots))
+      | ./err 'invalid_collection
+    ? !(value_read/physical query.pax) (./err 'derived_path)
+    = after_valid=bool
+        ? query.after
+         > .none .true
+         > (./some after)
+           ? (eq_iota query.collection 'children) (eq after.len 1)
+           .true
+    ? !after_valid (./err 'invalid_cursor)
+    = epoch_missing=bool
+        ? (maybe/is_some query.after) (maybe/is_none query.epoch)
+        .false
+    ? epoch_missing (./err 'epoch_required)
+    = epoch query.epoch.fall(state.top)
+    ? !(eq epoch state.top) (./err 'epoch_conflict)
+    > (./some source) (physical_read/lookup query.pax state.idx)
+      | ./err 'path_missing
+    = own (physical_read/describe epoch source)
+    ? (eq_iota query.collection 'children)
+      | ./ok (physical_read/children query epoch own source)
+    ? (physical_read/record own)
+     > .unknown (./err 'record_missing)
+     > .null (./err 'record_deleted)
+     > (./known held)
+       | ./ok (physical_read/slots query epoch own (unpin held))
+  + namespace_read
+    ' The physical cursor is scoped to the selected authority's index.
+    \ query=physical_read/request state=namespace
+    ^ either[iota physical_read/page]
+    ? (eq query.pax.len 0) (./err 'authority_required)
+    ? !(value_read/physical query.pax) (./err 'derived_path)
+    > (./some history) state.history(query.pax)
+      | ./err 'unknown_authority
+    | physical_read/read query history
+
+' --- physical_projection ---
+
+' Wire projection of physical reads, with bounded diagnostic code previews.
+' No derived evaluation or descendant traversal.
++ physical_projection
+  + max_bytes
+    ^ nat
+    131072
+  + decimal
+    ' Counters have a bounded canonical representation accepted by transport.
+    \ value=nat
+    ^ json
+    ? (gt (wid value) 32) (json/str (str/from_atom (Throw 812)))
+    | json/str (nat/show value)
+  + optional_text
+    \ text=maybe[str]
+    ^ json
+    | text.run((\ value=str (json/str value))).fall((json/nul 0))
+  + bytes
+    ' Raw scalar bytes are preserved even when not printable UTF-8. The
+    ' frontend may decode only a valid prefix; completeness is explicit.
+    \ kind=str value=nat
+    ^ json
+    = total (wid value)
+      count (? (gt total 256) 256 total)
+    | json/obj
+      [(jkv "type" (json/str kind))
+       (jkv "encoding" (json/str "hex"))
+       (jkv "hex" (json/str (value_read/hex_slice value 0 count)))
+       (jkv "total" (physical_projection/decimal total))
+       (jkv "complete" (json/boo (eq count total)))]
+  + opaque
+    \ reason=str
+    ^ json
+    | json/obj [(jkv "type" (json/str "opaque")) (jkv "reason" (json/str reason))]
+  + fallback
+    \ reason=str held=pail
+    ^ json
+    > (./some preview) (value_preview/safe held) (physical_projection/opaque "preview_failed")
+    | json/obj [(jkv "type" (json/str "opaque")) (jkv "reason" (json/str reason))
+        (jkv "code" (json/str preview.text)) (jkv "truncated" (json/boo preview.clipped))]
+  + value
+    \ held=pail
+    ^ json
+    ? held
+     > t=pails/t (physical_projection/bytes "text" (str/to_atom t.t))
+     > n=pails/n (physical_projection/bytes "natural" n.n)
+     > p=pails/p
+       ? (physical_key/encode p.p)
+        > (./err _) (physical_projection/fallback "key_too_large" held)
+        > (./ok key)
+          | json/obj
+            [(jkv "type" (json/str "path"))
+             (jkv "pathKey" (json/str key))
+             (jkv "displayPath" (physical_projection/optional_text (physical_key/display p.p)))]
+    ' A safe reference has care/version semantics; do not reduce it to path.
+    | physical_projection/fallback "unsupported_type" held
+  + kind
+    \ record=myth
+    ^ str
+    ? (record.has(system_vocabulary/grove/role)) "role"
+    ? (record.has(system_vocabulary/grove/action)) "action"
+    ? (record.has(system_vocabulary/grove/norm)) "norm"
+    ? (record.has(system_vocabulary/grove/sewn)) "sewn"
+    ? (record.has(system_vocabulary/grove/template)) "template"
+    = event=bool
+        > (./some held) record.get(bond/content) .false
+        > value=namespace_event held .false
+        .true
+    ? event "event"
+    ? (record.has(['method])) "http"
+    ? (record.has(bond/form)) "behavior"
+    ? (record.has(system_vocabulary/grove/module)) "module"
+    "record"
+  + label
+    \ record=myth
+    ^ [value=json source=json]
+    = lede=maybe[str]
+        > (./some held) record.get(bond/lede) .none
+        > text=pails/t held .none
+        ? (eq text.t.len 0) .none
+        | ./some text.t
+    ? lede
+     > (./some text)
+       [(physical_projection/bytes "text" (str/to_atom text)) (json/str "lede")]
+     > .none
+       > (./some held) record.get(bond/help) [(json/nul 0) (json/nul 0)]
+       > doc=lore held [(json/nul 0) (json/nul 0)]
+       ? (eq doc.head.len 0) [(json/nul 0) (json/nul 0)]
+       [(physical_projection/bytes "text" (str/to_atom doc.head)) (json/str "lore-head")]
+  + help
+    ' Select at most one line from the first four body entries. The line
+    ' index makes this an authored excerpt, not a claim of full lore access.
+    \ record=myth
+    ^ [value=json source=json line=json]
+    > (./some held) record.get(bond/help) [(json/nul 0) (json/nul 0) (json/nul 0)]
+    ? held
+     > text=pails/t
+       [(physical_projection/bytes "text" (str/to_atom text.t)) (json/str "help-text") (json/nul 0)]
+     > doc=lore
+       = count (? (gt doc.body.len 4) 4 doc.body.len)
+       % i=nat 0
+       ^ [value=json source=json line=json]
+       ? (eq i count)
+         ? (eq doc.head.len 0) [(json/nul 0) (json/nul 0) (json/nul 0)]
+         [(physical_projection/bytes "text" (str/to_atom doc.head)) (json/str "lore-head") (json/nul 0)]
+       = line doc.body.at(i)
+       ? (eq line.len 0) (_ i.inc)
+       [(physical_projection/bytes "text" (str/to_atom line)) (json/str "lore-body") (json/num .false i)]
+    [(json/nul 0) (json/nul 0) (json/nul 0)]
+  + node
+    \ node=physical_read/node
+    ^ json
+    = own (physical_read/record node)
+      state=str
+        ? own
+         > .unknown "unknown"
+         > .null "tombstone"
+         > (./known _) "live"
+      record=maybe[myth]
+        ? own
+         > (./known held) (./some (unpin held))
+        .none
+      label record.run(physical_projection/label).fall([(json/nul 0) (json/nul 0)])
+      help record.run(physical_projection/help).fall([(json/nul 0) (json/nul 0) (json/nul 0)])
+      [label_value label_source] label
+      [help_value help_source help_line] help
+    | json/obj
+      [(jkv "state" (json/str state))
+       (jkv "recordEpoch" (node.epoch.run(physical_projection/decimal).fall((json/nul 0))))
+       (jkv "children" (physical_projection/decimal node.children))
+       (jkv "fields" (record.run((\ card=myth (physical_projection/decimal card.size))).fall((json/nul 0))))
+       (jkv "label" label_value)
+       (jkv "labelSource" label_source)
+       (jkv "help" help_value)
+       (jkv "helpSource" help_source)
+       (jkv "helpLine" help_line)
+       (jkv "kind" (json/str (record.run(physical_projection/kind).fall("namespace"))))]
+  + entry_key
+    \ entry=physical_read/entry
+    ^ path
+    ? entry
+     > (./child key _) [key]
+     > (./slot key _) key
+  + entry
+    \ entry=physical_read/entry
+    ^ either[iota [key=str body=str]]
+    = path (physical_projection/entry_key entry)
+    > (./ok key) (physical_key/encode path) (./err 'key_too_large)
+    = detail
+        ? entry
+         > (./child _ node) (jkv "node" (physical_projection/node node))
+         > (./slot _ value) (jkv "value" (physical_projection/value value))
+      body (show (json/obj
+        [(jkv "key" (json/str key))
+         (jkv "displayKey" (physical_projection/optional_text (physical_key/display path)))
+         detail]))
+    | ./ok [key body]
+  + selected
+    : bodies=row[str] next=maybe[str]
+  + select
+    ' Reserve 32K for request/cursor identities and bounded own metadata.
+    ' Stop at the last included entry, not the selector's later cursor.
+    \ page=physical_read/page
+    ^ either[iota physical_projection/selected]
+    % i=nat 0 used=nat 0 bodies=row[str] [] last=maybe[str] .none
+    ^ either[iota physical_projection/selected]
+    ? (eq i page.entries.len)
+      | ./ok (physical_projection/selected bodies (? (maybe/is_some page.next) last .none))
+    > (./ok encoded) (physical_projection/entry page.entries.at(i)) (./err 'key_too_large)
+    = [key body] encoded
+      cost (add body.len 1)
+    ? (gt (add used cost) 98304)
+      ? (eq i 0) (./err 'response_too_large)
+      | ./ok (physical_projection/selected bodies last)
+    | _ i.inc (add used cost) bodies.snoc(body) (./some key)
+  + json
+    \ page=physical_read/page
+    ^ either[iota str]
+    > (./ok key) (physical_key/encode page.pax) (./err 'key_too_large)
+    = after=either[iota maybe[str]]
+        ? page.after
+         > .none (./ok .none)
+         > (./some cursor)
+           > (./ok encoded) (physical_key/encode cursor) (./err 'key_too_large)
+           | ./ok (./some encoded)
+    > (./ok cursor) after (./err 'key_too_large)
+    = selection (physical_projection/select page)
+    > (./ok selected) selection
+      ? selection
+       > (./err reason) (./err reason)
+       > (./ok _) (./err 'read_failed)
+    = envelope (show (json/obj
+        [(jkv "version" (json/num .false 1))
+         (jkv "resolution" (json/str "physical"))
+         (jkv "pathKey" (json/str key))
+         (jkv "displayPath" (physical_projection/optional_text (physical_key/display page.pax)))
+         (jkv "epoch" (physical_projection/decimal page.epoch))
+         (jkv "collection" (json/str (? (eq_iota page.collection 'children) "children" "slots")))
+         (jkv "after" (physical_projection/optional_text cursor))
+         (jkv "next" (physical_projection/optional_text selected.next))
+         (jkv "limit" (json/num .false page.limit))
+         (jkv "total" (physical_projection/decimal page.total))
+         (jkv "complete" (json/boo (maybe/is_none selected.next)))
+         (jkv "own" (physical_projection/node page.own))]))
+      body (str/cat_all [envelope.slice(0 envelope.len.dec) "," (show_str "entries")
+        ":[" (str/join "," selected.bodies) "]}"])
+    ? (gt body.len physical_projection/max_bytes) (./err 'response_too_large)
+    | ./ok body
+  + force_json
+    \ input=[physical_read/request sov]
+    ^ either[iota str]
+    = [query state] input
+    ? (physical_read/read query state)
+     > (./err reason) (./err reason)
+     > (./ok page)
+       ? (physical_projection/json page)
+        > (./err reason) (./err reason)
+        > (./ok body)
+          ; body.len
+          | ./ok body
+  + safe_json
+    ' Force the complete encoded scalar before handing it to the actor.
+    \ query=physical_read/request state=sov
+    ^ either[iota str]
+    ? (Try physical_projection/force_json [query state])
+     > (./ok reply) reply
+     > (./err _) (./err 'read_failed)
+  + status
+    \ reason=iota
+    ^ nat
+    ? (eq_iota reason 'epoch_conflict) 409
+    ? (eq_iota reason 'record_deleted) 410
+    ? (eq_iota reason 'unknown_authority) 404
+    ? (eq_iota reason 'authority_required) 422
+    ? ((eq_iota reason 'record_missing) || (eq_iota reason 'path_missing)) 404
+    ? ((eq_iota reason 'derived_path) || (eq_iota reason 'key_too_large)) 422
+    ? ((eq_iota reason 'invalid_query) || (eq_iota reason 'invalid_limit) ||
+       (eq_iota reason 'invalid_collection) || (eq_iota reason 'invalid_cursor) ||
+       (eq_iota reason 'epoch_required)) 400
+    500
+  + namespace_safe_json
+    ' Global root is a composed browsing view, never a physical store.
+    \ query=physical_read/request state=namespace
+    ^ either[iota str]
+    ? (Try physical_projection/namespace_force_json [query state])
+     > (./ok reply) reply
+     > (./err _) (./err 'read_failed)
+  + namespace_force_json
+    \ input=[physical_read/request namespace]
+    ^ either[iota str]
+    = [query state] input
+    ? (physical_read/namespace_read query state)
+     > (./err reason) (./err reason)
+     > (./ok page)
+       ? (physical_projection/json page)
+        > (./err reason) (./err reason)
+        > (./ok body)
+          ; body.len
+          | ./ok body

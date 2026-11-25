@@ -935,7 +935,7 @@ traces against a memoizing interpreter and through the Foil compiler.
 
 ### Foil supervisor and feet
 
-`helm.foil` owns the supervisor and the `feet/task` / `feet/gift`
+`src/foil/stdlib/runtime/helm.foil` owns the supervisor and the `feet/task` / `feet/gift`
 protocol. `supervisor/handle` executes pure namespace transitions;
 `supervisor/run` sequences registration, binding updates, and replies.
 Bootstrap code sends `helm/card` or `supervisor/register` with a reply
@@ -943,16 +943,19 @@ capability. Each foot receives a dedicated endpoint that resolves relative
 paths and delivers replies to that foot. It is not a write-permission policy.
 Changed `%y` bindings arrive before the write acknowledgment.
 
-`src/reaver/eden.rvr` compiles Eden and invokes it. `eden/main` boots the
-namespace and registers `http_foot/run`. There are no Reaver Helm adapters,
+`src/reaver/eden.rvr` compiles Eden and invokes it. In
+`src/foil/stdlib/runtime/eden.foil`, `eden/boot` builds the namespace and
+`eden/serve_keeping` starts the supervisor and registers filesystem and HTTP
+feet. There are no Reaver Helm adapters,
 `driver_in` / `driver_out` records, or duties. Registration is explicit and
-in memory. Persistence, actor discovery/restarts, crew subscriptions, and
-outbound move routing are not implemented. Incomplete cascades and kernel
+in memory. `eden/serve_saved` supplies a keeper that saves a resumable world
+before acknowledging a changed state. Actor discovery/restarts, crew
+subscriptions, and outbound move routing are not implemented. Incomplete cascades and kernel
 outbound moves reject atomically.
 
 Run `x/check foil:tests/supervisor foil:tests/http_foot` and
-`x/eden --check` for the actual HTTP path. See `doc/helm-foil.md` and
-`doc/foil-feet.md`.
+`x/eden --check` for the actual HTTP path. See the runtime component map in
+`src/foil/README.md`.
 
 ### Shared builtin type core
 
@@ -1023,7 +1026,7 @@ to the compiler when possible. See `doc/foil-rex.md` and the executable
 
 ## Grove v2 syntax AST
 
-`src/foil/stdlib/runtime.foil` parses Grove v2 with `grove/parse` or
+`src/foil/stdlib/runtime/grove/syntax.foil` parses Grove v2 with `grove/parse` or
 `grove/from_blocks`, returning `either[grove/error grove/document]`.
 It uses reference-style Rex blocks and preserves expressions, types,
 and embedded Foil as surface Rex. It performs no resolution or lowering.

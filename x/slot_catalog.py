@@ -112,7 +112,8 @@ def outputs(slots):
 '''
     return {ROOT / 'src/foil/sys/slots.foil': system,
             ROOT / 'src/foil/stdlib/base.foil': generated_file('stdlib/base', 'system_vocabulary', facade),
-            ROOT / 'src/foil/stdlib/runtime.foil': generated_file('stdlib/runtime', 'slot_documentation', seeds)}
+            ROOT / 'src/foil/stdlib/runtime/slot_documentation.foil': generated_file(
+                'stdlib/runtime/slot_documentation', 'slot_documentation', seeds)}
 
 
 def main():
