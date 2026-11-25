@@ -11,6 +11,7 @@ dependency layers:
 | 2 | `stdlib/rex.foil` | Typed Rex construction, parsing, and traversal. |
 | 2 | `stdlib/lint.foil` | Style diagnostics and rules; imports Rex. |
 | 2 | `stdlib/base.foil` | Container operations, record helpers, vocabulary, reference indexing, pure view/graph policies, standalone utilities, and imports of the three modules above. |
+| 2 | `runtime_context.foil` | The compiling world's node identity; imported explicitly by node-dependent applications. |
 | 3 | `namespace.foil` | Versioned storage, namespace composition, reads, transactions, dispatch, reactions, and publication primitives. |
 | 4 | `vanes.foil` | Pact, HTTP, fetch, chore, filesystem sync, and schema behaviors. |
 | 5 | `stdlib/runtime.foil`, `stdlib/runtime/` | Runtime import entry point and component modules: Helm/Eden, actors, Grove/Goo, presentation, publication, and mounts. |
@@ -37,6 +38,13 @@ import graph must remain acyclic. `types.foil` imports the required `sys`
 modules. Runtime components that parse JSON import `stdlib/json` directly
 with a prefix, keeping JSON parsing distinct from semidoc's `parse` declaration.
 Section comments identify the remaining groups within each file.
+
+Normal Eden launches compile the node-independent library once under `/sys/lib`,
+using the publication owners in `modules.tsv`. Modules that import
+`runtime_context` compile under each world's own identity. Shared service
+constructors such as `pact/card`, `fetch/cfg`, and `chore/cfg` take that identity
+as an explicit argument. `EDEN_LIBRARY=world` selects local library compilation;
+`--wire-port` selects it automatically so live core reload can republish the kernel.
 
 ## Runtime components
 

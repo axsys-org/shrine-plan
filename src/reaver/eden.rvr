@@ -16,8 +16,13 @@
 (#bind documentation (#module goo-documentation-bridge))
 (#bind value-editor (#module goo-value-bridge))
 
+;; A module's artifact pin from an image row; module unpins it.  A closure
+;; that outlives the launch holds the pin and unpins when called, so a
+;; snapshot references the artifact instead of rewriting it.
+(define (module-pin images name)
+  (_1 (need (find (lambda (pair) (Equal name (_0 pair))) images))))
 (define (module images name)
-  (Unpin (_1 (need (find (lambda (pair) (Equal name (_0 pair))) images)))))
+  (Unpin (module-pin images name)))
 (define (merge-images left right)
   (foldl (lambda (out pair)
     (If (find (lambda (other) (Equal (_0 pair) (_0 other))) out) out
@@ -47,7 +52,8 @@
     (context:compiler-key origin) root sys previous ["stdlib/runtime"]))
   (define code (reload:compile plan images driver:empty-foil-cache))
   (define candidate (_0 (need-ok (publication:publish-local old slot code 0 0 state))))
-  (force [candidate code]))
+  (define pinned (Pin code))
+  (Seq (Ice pinned) (force [candidate pinned])))
 
 
 ;; Spec: name, folder, manifest, modules, Grove units, activation, HTTP,
@@ -61,20 +67,27 @@
   (define core-code (_1 local))
   (define core-images
     (merge-images (bootstrap:system-images system)
-      (If prior (_2 core-code)
-        (merge-images (_2 core-code) (_2 (bootstrap:publisher-code system))))))
-  (define core (module core-images "stdlib/runtime"))
+      (If prior (_2 (Unpin core-code))
+        (merge-images (_2 (Unpin core-code)) (_2 (bootstrap:publisher-code system))))))
+  (define library-images
+    (If (bootstrap:library? system) (bootstrap:system-images system) []))
+  (define core-pin (module-pin core-images "stdlib/runtime"))
+  (define core (Unpin core-pin))
   (define eden (module core-images "stdlib/runtime"))
-  (define (tool path) (driver:get-perc path core))
+  (define (tool path) (driver:get-perc path (Unpin core-pin)))
   (define mount-key (tool ["source_mount" "mount_key"]))
   (define (home self spec)
     [self ("ts" "io") ("ts" "fs") (mount-key (_0 spec))])
   (define (images-at path state)
     (define result ((tool ["source_mount" "images"]) path state))
     (If (Eq 1 (Sz result)) (_0 result) []))
+  ;; What a mount compiled in this world comes before the library's copy of
+  ;; the same module: it was compiled here because it reads differently here.
   (define (images state)
-    (foldl (lambda (out spec)
-      (merge-images out (images-at (home self spec) state))) core-images specs))
+    (merge-images
+      (foldl (lambda (out spec)
+        (merge-images out (images-at (home self spec) state))) [] specs)
+      core-images))
   ;; Resolved once: `previous` runs per definition path, and the constructor
   ;; lookup derives the core module's whole TypeWorld (driver:perc-world).
   (define case (tool ["namespace" "case"]))
@@ -94,28 +107,62 @@
     (DeepSeq (map read-file (Ix 11 spec)) 0)
     (Seq (print ["Publishing mount" (_0 spec)]) 0)
     (define own (_3 spec))
-    (define imported (filter (lambda (pair)
-      (Nil (find (lambda (binding) (Equal (_0 pair) (_0 binding))) own)))
-      (foldl (lambda (out dependency)
-        (merge-images out (images-at (home self [dependency]) state)))
-        core-images (Ix 10 spec))))
     (define (read name)
       (define found (find (lambda (binding) (Equal name (_0 binding))) own))
       (If found (rex:ParseRexNormFile (read-file (_1 (_0 found))))
         (source:read-module name)))
+    ;; What the mounts this one depends on compiled in this world.
+    (define compiled-here
+      (foldl (lambda (out dependency)
+        (merge-images out (images-at (home self [dependency]) state)))
+        [] (Ix 10 spec)))
+    ;; A module of this mount stands as the library compiled it when the
+    ;; library holds it, its source reads here as it did there, and nothing it
+    ;; imports was compiled again in this world. judge answers
+    ;; [verdicts' stands]; verdicts are [name stands] for this mount's modules.
+    (define (judge verdicts name)
+      (define seen (find (lambda (pair) (Equal name (_0 pair))) verdicts))
+      (define held (find (lambda (pair) (Equal name (_0 pair))) library-images))
+      (define mine (find (lambda (binding) (Equal name (_0 binding))) own))
+      (cond
+        (seen [verdicts (_1 (_0 seen))])
+        ((find (lambda (pair) (Equal name (_0 pair))) compiled-here) [verdicts 0])
+        ((Nil held) [(If mine (snoc [name 0] verdicts) verdicts) 0])
+        ((Nil mine) [verdicts 1])
+        (else
+          (let* ((perc (Unpin (_1 (_0 held))))
+                 (now (Try (lambda (ignored) (force (source:new-imports (read name)))) 0))
+                 (same (If (Eq 1 (Hd now)) 0 (Equal (_0 now) (driver:perc-rex perc)))))
+            (Ifz same [(snoc [name 0] verdicts) 0]
+              (let ((deps (foldl (lambda (state dep)
+                            (define next (judge (_0 state) dep))
+                            [(_0 next) (If (_1 state) (_1 next) 0)])
+                          [verdicts 1] (driver:perc-dependencies perc))))
+                [(snoc [name (_1 deps)] (_0 deps)) (_1 deps)]))))))
+    (define verdicts
+      (Ifz (Sz library-images) []
+        (foldl (lambda (verdicts binding) (_0 (judge verdicts (_0 binding)))) [] own)))
+    (define (stands name)
+      (define verdict (find (lambda (pair) (Equal name (_0 pair))) verdicts))
+      (If verdict (_1 (_0 verdict)) 0))
+    (define compile (filter (lambda (binding) (Nil (stands (_0 binding)))) own))
+    (Seq (print ["Mount modules" (_0 spec) "compiled here" (Sz compile) "of" (Sz own)]) 0)
+    (define imported (filter (lambda (pair)
+      (Nil (find (lambda (binding) (Equal (_0 pair) (_0 binding))) compile)))
+      (merge-images compiled-here core-images)))
     (define (root name)
       (define found (find (lambda (pair) (Equal name (_0 pair))) imported))
       (If found
         (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
         (resolve name)))
-    (define origin (publication:compilation-context (Unpin (_0 core-code))))
+    (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
     (define prepared (source:prepare-publication-with read
       (context:publication-key origin) (context:compiler-key origin)
-      root imported (previous state) (map _0 own)))
-    (define code (reload:compile prepared (images-at path state) (_1 core-code)))
+      root imported (previous state) (map _0 compile)))
+    (define code (reload:compile prepared (images-at path state) (_1 (Unpin core-code))))
     (define candidate
-      (If (Sz own)
-        (_0 (need-ok (publication:publish-local core
+      (If (Sz (_2 code))
+        (_0 (need-ok (publication:publish-local (Unpin core-pin)
           slot code 0 0 state))) state))
     (define all-images (merge-images (_2 code) imported))
     (define complete ((Hd code) (_0 code) (_1 code) all-images))
@@ -144,6 +191,7 @@
                   path (_2 spec) published)) published))
     ((tool ["source_mount" "save_images"]) path (_2 code) registered))
   (define (attempt path state)
+    (define core (Unpin core-pin))
     (define result (Try (lambda (ignored) (force (publish-mount path state))) 0))
     (If (Eq 1 (Hd result))
       (Seq (print ["Mount publication failed" path (_0 result)])
@@ -153,10 +201,11 @@
   (define ports ((abi:constructor core ["source_mount" "ports"]) attempt))
   ;; Namespace drafts use exactly the mounted compiler substrate and publisher.
   ;; The registration supplies the prelude, never the HTTP request or scene.
-  (define draft-policy (module core-images "stdlib/runtime"))
-  (define (draft-tool name) (driver:get-perc ["grove_draft" name] draft-policy))
+  (define draft-pin (module-pin core-images "stdlib/runtime"))
+  (define (draft-tool name) (driver:get-perc ["grove_draft" name] (Unpin draft-pin)))
   (define (build-candidate root text prelude state)
-    (define complete ((Hd core-code) (_0 core-code) (_1 core-code) (images state)))
+    (define cc (Unpin core-code))
+    (define complete ((Hd cc) (_0 cc) (_1 cc) (images state)))
     (define prepared (backend:prepare-with complete prelude))
     (define policy (_1 prepared))
     (define (lookup requested)
@@ -175,7 +224,7 @@
           (If (Equal "err" (Hd committed))
             ((abi:result policy "err") ((abi:constructor policy ["grove_backend" "diagnostic"])
               (driver:get-perc ["rex" "zero_span"] policy) "Draft publication conflict" 0))
-            ((abi:result policy "ok") ((abi:constructor draft-policy ["change_workbench" "compiled"]) (_0 (_0 committed)) (map _0 (_0 result))))))))
+            ((abi:result policy "ok") ((abi:constructor (Unpin draft-pin) ["change_workbench" "compiled"]) (_0 (_0 committed)) (map _0 (_0 result))))))))
     (define result (Try (lambda (ignored) (force (build 0))) 0))
     (If (Eq 1 (Hd result))
       ((abi:result policy "err") ((abi:constructor policy ["grove_backend" "diagnostic"])
@@ -184,8 +233,8 @@
   (define (compile-draft root text prelude state)
     (define result (build-candidate root text prelude state))
     (If (Equal "err" (Hd result)) result
-      ((abi:result draft-policy "ok") (_0 (_0 result)))))
-  (define draft-ports ((abi:constructor draft-policy ["grove_draft" "ports"]) compile-draft build-candidate))
+      ((abi:result (Unpin draft-pin) "ok") (_0 (_0 result)))))
+  (define draft-ports ((abi:constructor (Unpin draft-pin) ["grove_draft" "ports"]) compile-draft build-candidate))
   (define homes (map (home self) specs))
   (Seq (force local) (print "Core publication compiled"))
   (define initial
@@ -226,14 +275,16 @@
       (If binding
         (let ((policy (Unpin (_1 (_0 binding)))))
           (need-ok ((driver:get-perc ["goo_documentation" "install_reader"] policy)
-            (documentation:reader policy slot) installed))) installed)))
+            (documentation:reader-among policy [slot bootstrap:library-slot]) installed))) installed)))
   (define editable
     (let ((policy (module (images documented) "stdlib/runtime")))
       (need-ok ((driver:get-perc ["goo_value" "install"] policy)
         (value-editor:compiler policy) documented))))
   (define http (module core-images "stdlib/runtime"))
   (define empty (driver:get-perc ["http_foot" "empty"] http))
-  (define config
+  ;; The HTTP routes for a state: each mount's http hook over its snapshot,
+  ;; the workspace's, then the declared assets served live from the bundle.
+  (define (config-for installed)
     (foldl (lambda (config spec)
       (Ifz (Or (Sz (_6 spec)) (Ix 13 spec)) config
         (let* ((manual (If (Sz (_6 spec))
@@ -251,28 +302,38 @@
                    0 (error ["undeclared-mount-routes" (_0 spec)]))
             (If (Ix 9 spec) ((Hd joined) (_0 joined) (_1 extra) (_2 extra)) joined)))))
       empty specs))
+  (define config (config-for installed))
+  (define run-with (driver:get-perc ["http_foot" "run_with"] http))
+  ;; Resuming keeps records, rereads the mounted checkout, and rebuilds routes.
+  (define (remount reader state)
+    (define reloaded
+      (foldl (lambda (state spec)
+        ((tool ["source_mount" "reload"]) reader ports (_0 spec) (_1 spec) state))
+        state specs))
+    (Seq (print ["Remounted" (map _0 specs)]) 0)
+    [reloaded (run-with (config-for reloaded))])
   (define access ((draft-tool "access") draft-ports ((tool ["source_mount" "access"]) ports homes)))
   (define current ((draft-tool "reconcile") draft-ports editable))
   (define hooks (map (lambda (spec) [(hook installed spec 7) (Ix 8 spec)])
     (filter (lambda (spec) (Sz (_7 spec))) specs)))
   (define terminal-hook (If terminal
     (hook installed (need (find (lambda (spec) (Equal terminal (_0 spec))) specs)) 14) 0))
-  (force [current access config core-images hooks terminal-hook]))
+  (force [current access config core-images hooks terminal-hook remount]))
 
-(define (mounted self system resolve slot port specs scan-port scan-token terminal)
+(define (mounted self system resolve slot port specs scan-port scan-token install terminal)
   (define built (prepare self system resolve slot port specs scan-port scan-token terminal 0))
-  (define core (module (_3 built) "stdlib/runtime"))
-  (define (tool path) (driver:get-perc path core))
+  (define core-pin (module-pin (_3 built) "stdlib/runtime"))
+  (define (tool path) (driver:get-perc path (Unpin core-pin)))
   (define reader ((tool ["fs_read" "remote"]) scan-port scan-token))
-  (define server ((tool ["eden" "serve_read"]) (_1 built) reader (_0 built)
-    ((tool ["http_foot" "run_with"]) (_2 built))))
+  (define server ((tool ["eden" "serve_saved"]) (_1 built) reader (_0 built)
+    ((tool ["http_foot" "run_with"]) (_2 built)) install (Ix 6 built)))
   (Seq server (DeepSeq (map (lambda (hook) ((_0 hook) server (_1 hook))) (_4 built)) 0))
   [server (Ix 5 built) (_3 built)])
 
-(define (start-session self system resolve slot port specs scan-port scan-token)
-  (mounted self system resolve slot port specs scan-port scan-token ""))
-(define (start self system resolve slot port specs scan-port scan-token)
-  (_0 (start-session self system resolve slot port specs scan-port scan-token)))
-(define (start-terminal self system resolve slot port specs scan-port scan-token name)
-  (mounted self system resolve slot port specs scan-port scan-token name))
+(define (start-session self system resolve slot port specs scan-port scan-token install)
+  (mounted self system resolve slot port specs scan-port scan-token install ""))
+(define (start self system resolve slot port specs scan-port scan-token install)
+  (_0 (start-session self system resolve slot port specs scan-port scan-token install)))
+(define (start-terminal self system resolve slot port specs scan-port scan-token install name)
+  (mounted self system resolve slot port specs scan-port scan-token install name))
 (#export start start-session start-terminal prepare module)

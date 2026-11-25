@@ -20,11 +20,13 @@ from eden_mounts import catalog, select, prepare, runtime_specs, ScanBridge, run
 from eden_runtime import terminal_exit_status, runtime_exit_status, startup_failed, startup_ready
 from eden_hands import parse_hand, start_hands
 from namespace_identity import parse_node_identity
-from test_runner import stage
+from test_runner import stage, stage_modules, stage_library
 from foil_wire import Compiler as WireCompiler, Server as WireServer
 from mount_wire import MountWire, EdenMountBridge
 
 ROOT = Path(__file__).resolve().parent.parent
+# How many times a world's runtime enters a law before compiling it (nix/enki-code-warmup.patch).
+WARMUP = '1000'
 
 
 def enter_environment(argv):
@@ -170,9 +172,17 @@ def main():
             work = world
         else:
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
+        # Live core reload republishes the local kernel; a shared /sys library is immutable.
+        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
         if not kept:
             with redirect_stdout(console):
-                template = stage(runtime, False, args.startup_timeout)
+                template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
+                                         ['std', 'plangrm', 'eden', 'foil-bootstrap'], args.startup_timeout)
+                if library:
+                    template = stage_library(runtime, template, [
+                        (mount.name, {module: mount.root / leaf
+                                      for module, leaf in mount.manifest.get('modules', {}).items()})
+                        for mount in selected], args.startup_timeout, WARMUP)
             if (work / 'snap').exists():
                 shutil.rmtree(work / 'snap')
             (work / 'snap').mkdir()
@@ -216,6 +226,11 @@ def main():
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+            # A law is compiled once it has been entered PL_CODE_WARMUP times and is interpreted until
+            # then: a start runs most of its laws once, and compiling each of them before its first step
+            # was half of a first start. A runtime without the warm-up reads nothing from this and
+            # compiles on first entry.
+            runtime_environment = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP))
             def spawn(resume):
                 # A saved world's root is a program applied to the argument
                 # row (eden/resume); the boot repl takes its script on stdin.
@@ -224,7 +239,8 @@ def main():
                 if resume:
                     command += [str(scan_port), scan_token]
                 process = subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE,
-                                           stdout=log, stderr=log, text=True, restore_signals=False)
+                                           stdout=log, stderr=log, text=True, restore_signals=False,
+                                           env=runtime_environment)
                 cleanup.callback(stop, process)
                 return process
             def listening():
@@ -270,6 +286,7 @@ def main():
                 install = ''
                 if args.compiler != 'none':
                     install = f'(#bind opt (#module plangrm))\n(Install opt:compile{args.compiler})\n'
+                installer = '0' if args.compiler == 'none' else f'(Install opt:compile{args.compiler})'
                 start = 'start-terminal' if args.terminal else 'start-session'
                 terminal_name = ' ' + literal(args.terminal) if args.terminal else ''
                 server = '(_0 eden-started)'
@@ -285,8 +302,9 @@ def main():
 (define (launch ignored)
   (define (resolve name) (Weld [["x" {number}] ["ts" "lib"]] (source:module-segments name)))
   (define slot [("x" {number}) ("ts" "compiler") ("ts" "artifact")])
-  (define system (bootstrap:build-system (Pin eden:start) resolve slot))
-  [system (eden:{start} ("x" {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)}{terminal_name})])
+  (define system {'staged_library' if library else '(bootstrap:build-system (Pin eden:start) resolve slot)'})
+  (define (install ignored) {installer})
+  [system (eden:{start} ("x" {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} install{terminal_name})])
 (Seq (define eden-session (Try launch 0)) 0)
 (Seq (define eden-system (_0 (_0 eden-session))) 0)
 (Seq (define eden-started (_1 (_0 eden-session))) 0)
@@ -310,7 +328,8 @@ def main():
                     command.append('.eden-launch.rvr')
                 process = subprocess.Popen(command, cwd=work,
                     stdin=None if args.terminal else subprocess.PIPE,
-                    stdout=None if args.terminal else log, stderr=log, text=True, restore_signals=False)
+                    stdout=None if args.terminal else log, stderr=log, text=True, restore_signals=False,
+                    env=runtime_environment)
                 cleanup.callback(stop, process)
                 if not args.terminal:
                     process.stdin.write(script)

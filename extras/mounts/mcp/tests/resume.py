@@ -41,6 +41,7 @@ class World:
                    '--extras-root', str(self.extras), '--port', str(self.port), '--world', str(self.directory)]
         env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
         t0 = time.perf_counter()
+        log_start = Path(self.log.name).stat().st_size
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env, text=True)
         deadline = time.monotonic() + self.timeout
         while True:
@@ -61,6 +62,15 @@ class World:
                 break
             except Exception:
                 time.sleep(.25)
+        # A listening HTTP foot precedes the launcher's first saved write.
+        # Wait for that write and the readiness announcement before a test
+        # stops an otherwise empty world; prior boots share the same log.
+        while 'Eden: ' not in Path(self.log.name).read_text()[log_start:]:
+            if self.process.poll() is not None:
+                raise RuntimeError(f'x/eden exited with {self.process.returncode}; see {self.log.name}')
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the launcher did not finish within {self.timeout}s; see {self.log.name}')
+            time.sleep(.25)
         return time.perf_counter() - t0
 
     def stop(self):

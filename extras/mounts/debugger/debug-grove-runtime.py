@@ -58,7 +58,7 @@ def startup_source(entry, port, node_number, specs=(), scan_port=0, scan_token="
   (define (resolve name) (Weld [["x" {node_number}] ["ts" "lib"]] (source:module-segments name)))
   (define slot [("x" {node_number}) ("ts" "compiler") ("ts" "artifact")])
   (define system (bootstrap:build-system (Pin eden:start) resolve slot))
-  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)}))
+  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} (lambda (ignored) 0)))
 (print ("GROVE-LAUNCH-RETURNED" (Try launch 0)))
 '''
 
