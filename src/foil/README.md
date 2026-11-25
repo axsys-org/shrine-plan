@@ -105,6 +105,52 @@ declaration ownership and source module names. The earlier `sys` consolidation
 requires rebuilding system artifacts and their callers together. Subsequent
 local file splits preserve declaration ownership through the inventory.
 
+## Crypto primitives
+
+Reaver exposes the runtime operations through `(#module crypto)`; Foil exposes
+these builtins without an additional module import:
+
+| Reaver (`crypto:` prefix) | Foil | Arguments → result |
+| --- | --- | --- |
+| `Blake3` | `blake3` | message bar → 32-byte digest bar |
+| `Sha256` | `sha256` | message bar → 32-byte digest bar |
+| `Blake3Keyed` | `blake3_keyed` | 32-byte key bar, message bar → 32-byte MAC bar |
+| `HmacSha256` | `hmac_sha256` | key bar of any length, message bar → 32-byte MAC bar |
+| `Ed25519PublicKey` | `ed25519_public_key` | 32-byte seed bar → 32-byte public-key bar |
+| `Ed25519Sign` | `ed25519_sign` | 32-byte seed bar, message bar → 64-byte signature bar |
+| `Ed25519Verify` | `ed25519_verify` | public-key bar, message bar, signature bar → `bool` |
+| `BatHash` | `bat_hash` | BAT → SHA-256 digest bar |
+| `PinHash` | `pin_hash` | any PLAN value → 32-byte pin hash bar |
+| `PinBytes` | `pin_bytes` | any PLAN value → encoded pin bar |
+
+Bars use the existing runtime I/O encoding: payload bytes followed by a `0x01`
+sentinel, interpreted as a little-endian natural. Foil types them as `nat`.
+The empty byte string is `1`; one zero byte is `256`. A raw text cord is not a
+bar. The sentinel preserves trailing zero bytes in messages, keys and results;
+a 32-byte output occupies 33 bytes as a PLAN natural. For example, `sha256 1`
+hashes the empty message. BAT inputs use the existing opaque `any` representation
+and hash their byte contents directly, independent of tree shape.
+
+`PinHash` and `PinBytes` preserve an existing pin; all other PLAN values
+(nats, laws and applications) are pinned first. `PinBytes` returns the canonical
+bytes used for that pin's identity, including direct subpin hash references,
+not a recursive bundle. Thus `Sha256 (PinBytes x) = PinHash x`. Both results are
+bars carried as nats. These operations force the value and finalize its pin
+closure in the current store without publishing a root or committing a snapshot.
+
+Verification returns false for invalid signatures and malformed runtime inputs,
+including invalid bars and wrong key/signature lengths. The other operations
+raise native runtime errors on malformed inputs; they do not truncate keys
+or convert errors into empty digests. The current runtime does not catch these
+input-validation errors with PLAN `Try`. These are direct primitive bindings, not key generation, key
+storage, an oath encoding, or an authority policy. `bat:bat-hash` remains
+available to existing Reaver callers.
+
+Run `x/check crypto-tests crypto-errors bat-tests` for shared known-answer and boundary tests
+through both Reaver wrappers and compiled Foil callers. Restart compiler/Eden
+sessions after updating these host bindings; non-`sys` Foil live reload does not
+replace the host FFI.
+
 ## Live core reload
 
 Start Eden with `x/eden --wire-port 8679` and the desired mounts, then run
@@ -143,3 +189,44 @@ Add `--split-stdlib` to that regression to boot with a reconstructed monolithic
 base, commit JSON and lint values, then introduce the extracted files and new
 inventory into the running world. It checks typed reads of both current and
 historical values after replacement and after rejected candidates.
+
+## Execution context
+
+Commit and publication APIs take `soul` instead of separate clock and signing
+arguments: `soul now block seed poc eny`. It is transient context, not namespace
+state or journal data. `seed = 0` selects unsigned execution; a nonzero seed is
+a 32-byte Ed25519 seed bar. `soul/empty` and `soul/unsigned now block` construct
+unsigned contexts at bootstrap, test, and host entry points, with zero entropy.
+Use `context.set_eny(entropy)` to supply event entropy; dispatch and reaction
+rounds carry it through to `bowl.eny` without a separate entropy argument.
+`bowl.now` likewise receives `soul.now` unchanged for every activation and
+reaction round; it is not an activation counter.
+
+`sov/step` assigns `poc = state.top + 1` before traversing a commit. Trial and
+final passes therefore agree, and every reaction round derives its own epoch.
+`namespace/replay event context state` takes the signing context explicitly,
+restores the event's recorded time/block, and derives the destination epoch.
+The journal records public timing and changes, never the seed.
+
+The current `yuga/to_aeon` signing exercise still signs only the path digest;
+payload/version commitments, predecessor hashes, and tombstone signing remain
+unfinished. `view_with context care case path store` and
+`sovereign_view_with context care case path namespace` sign computed `/o`,
+`/x`, and `/c/x` records using that same experimental commitment. Each record
+uses its full virtual address and the computed view's existing version header;
+folders and whole y/z responses receive no aggregate signature. Physical reads
+retain their stored assertions. Historical aliases retain the resolved target's
+address and carry the context through frozen readers.
+
+Event crew hydration uses the event's `soul` automatically. Explicit hydration
+can use `sovereign_crew_with context record namespace`. Existing `view`,
+`sovereign_view`, and `sovereign_crew_of` calls remain unsigned for computed
+results. Reader contexts are transient; computed caches retain plain values.
+Computed assertions map the existing tree structure lazily: reading values or
+version headers does not demand the oaths. Accessing an oath's signature forces
+that signature once on the shared result; canonicalizing the complete result
+forces the remaining signatures. There is no separate unsigned internal format
+or sealing API. `x/bench-signing --audit-only` checks this demand behavior with
+an instrumented crypto wrapper in an isolated source copy.
+
+This does not choose an authority registry or complete the signing protocol.

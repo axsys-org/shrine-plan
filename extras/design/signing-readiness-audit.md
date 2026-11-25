@@ -240,7 +240,7 @@ authenticate an incoming write request. Request admission remains a separate
 capability/authentication boundary.
 
 ## Suggested implementation order
-
+can
 1. Pin a runtime revision with the probed operations. Add typed byte/key/signature
    wrappers and Foil FFI bindings, with known-answer and malformed-input tests.
 2. Define the x assertion contract and a checked conversion to plain records.

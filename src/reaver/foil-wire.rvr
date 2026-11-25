@@ -7,6 +7,8 @@
 (#bind parse (#module parse))
 (#import parse)
 (#bind driver (#module foil-new-env))
+(#bind inc (#module ilc-compiler))
+(#bind bst (#module bst))
 (#bind source (#module foil-source))
 (#bind publication (#module foil-publication))
 (#bind context (#module foil-context))
@@ -22,9 +24,16 @@
 
 (define (ok fields) (json:jobj (Weld [["ok" "true"]] fields)))
 (define compiler (Pin driver:compile-with))
-(define (compile cache name)
+;; State = [prepared-system-pin compiled-system root->retained active-percs].
+;; Invalidation hides all old query results but keeps bounded compilation
+;; histories for repair/undo. A failed request never installs a partial graph.
+(define (invalidate state) (If state (Up 3 0 state) 0))
+(define (active state) (If state (_3 state) 0))
+(define (compile state name)
   (define system-plan (publication:prepare-system compiler source:read-module bootstrap:system-roots))
-  (define system (publication:compile system-plan cache))
+  (define system-key (Pin system-plan))
+  (define system (If (And state (Equal system-key (_0 state))) (_1 state)
+    (publication:compile system-plan driver:empty-foil-cache)))
   (define images (_2 system))
   (define (root mod)
     (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
@@ -33,8 +42,20 @@
   (define plan (source:prepare-publication
     (context:publication-key (publication:compilation-context system-plan))
     compiler root images (lambda (path) 0) [name]))
-  (define code (publication:compile plan (_1 system)))
-  [(_1 code) (publication:compiled-module code name)])
+  (define histories (If state (_2 state) 0))
+  (define cfg (inc:config (publication:compilation-context plan) [name] 1024))
+  (define code (inc:refresh cfg (bst:bst-idx name histories) (inc:from-trees (_1 plan))))
+  (define percs (foldl (lambda (out pair)
+    (driver:put-foil-cache (_0 pair) (Unpin (_1 pair)) out))
+    (active state) (Weld images (rowify (bst:bst-ltap (_1 code))))))
+  ;; Bound the number of retained roots as well as each root's history.
+  (define kept (If (And (Ge (bst:bst-sz histories) 32)
+    (Nil (bst:bst-idx name histories))) 0 histories))
+  [[system-key system (bst:bst-insert name code kept) percs] (inc:artifact code name)])
+(define (compile-stats state name)
+  (define counts (inc:stats (bst:bst-idx name (_2 state))))
+  (json:jobj [["compiled" (showNat (_0 counts))]
+    ["reused" (showNat (_1 counts))] ["external" (showNat (_2 counts))]]))
 
 (define (error-module fallback problem)
   (define tag (render:diag-tag problem))
@@ -90,10 +111,12 @@
     ["lede" (If doc (json:jq (lore:lore-head (_0 doc))) "null")]
     ["calls" (json:jarr-str calls)] ["called_by" (json:jarr-str callers)]]))
 
-(define (dispatch cache perc op text name prefix)
+(define (dispatch state perc op text name prefix)
+  (define cache (active state))
   (define subj (doctest:bundle-with (driver:perc-world perc) (driver:perc-subject perc)))
   (cond
-    ((Equal op "compile") (ok [["report" (json:jq (strcat ["Compiled " (driver:perc-name perc)]))]]))
+    ((Equal op "compile") (ok [["report" (json:jq (strcat ["Compiled " (driver:perc-name perc)]))]
+      ["incremental" (compile-stats state (driver:perc-name perc))]]))
     ((Equal op "complete")
       (ok [["names" (json:jarr-str (filter (lambda (name)
         (Equal prefix (lore:str-slice 0 (Bytes prefix) name)))
@@ -114,11 +137,12 @@
     (else (error ["unknown-wire-operation" op]))))
 
 ;; Lint the saved surface even when the target cannot typecheck. The checker
-;; comes from the same published base layer and cache as editor compilation.
-(define (lint cache mod)
-  (define cached (find (lambda (perc) (Equal "stdlib/base" (driver:perc-name perc)))
+;; keeps its canonical base-layer owner while compiling only its own closure.
+(define (lint state mod)
+  (define cache (active state))
+  (define cached (find (lambda (perc) (Equal "stdlib/lint" (driver:perc-name perc)))
     (driver:cache-results cache)))
-  (define compiled (If cached [cache (_0 cached)] (compile cache "stdlib/base")))
+  (define compiled (If cached [state (_0 cached)] (compile state "stdlib/lint")))
   (define check (driver:source-entry-val ["lint" "check"]
     (driver:perc-subject (_1 compiled))))
   (define text (source:read-source mod))
@@ -129,9 +153,10 @@
       ["rule" (json:jq (_1 diag))] ["level" (json:jq (_2 diag))]
       ["msg" (json:jq (_3 diag))]])) (Weld (_0 report) (_1 report))))]])])
 
-(define (handle-compiled cache op mod text name prefix)
+(define (handle-compiled state op mod text name prefix)
+  (define cache (active state))
   (define cached (find (lambda (perc) (Equal mod (driver:perc-name perc))) (driver:cache-results cache)))
-  (define compiled (If (And cached (Nil (Equal op "compile"))) [cache (_0 cached)] (compile cache mod)))
+  (define compiled (If (And cached (Nil (Equal op "compile"))) [state (_0 cached)] (compile state mod)))
   [(_0 compiled) (dispatch (_0 compiled) (_1 compiled) op text name prefix)])
 
 ;; Failed compiles retain the caller's cache; no partial revision is installed.
@@ -140,4 +165,4 @@
     (force (If (Equal op "lint") (lint cache mod)
       (handle-compiled cache op mod text name prefix)))) 0))
   (If (Eq 1 (Hd result)) [cache (failure mod (_0 result))] (_0 result)))
-(#export handle)
+(#export handle invalidate)
