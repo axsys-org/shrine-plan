@@ -6,6 +6,7 @@
 (#bind rex (#module rex))
 (#bind driver (#module foil-new-env))
 (#bind source (#module foil-source))
+(#bind inventory (#module foil-modules))
 (#bind publication (#module foil-publication))
 (#bind context (#module foil-context))
 (#bind subject (#module foil-subject))
@@ -71,6 +72,14 @@
         (merge-images (_2 (Unpin core-code)) (_2 (bootstrap:publisher-code system))))))
   (define library-images
     (If (bootstrap:library? system) (bootstrap:system-images system) []))
+  ;; Freeze bootstrap-owned inputs not already provided as artifacts (notably
+  ;; runtime_context, whose identity belongs to this world). Mount compilation
+  ;; may use these captured sources but never fall through to filesystem reads.
+  (define owners (force (inventory:read 0)))
+  (define core-sources (Pin (force (map (lambda (entry)
+    [(_0 entry) (source:read-module (_0 entry))])
+    (filter (lambda (entry)
+      (Nil (find (lambda (image) (Equal (_0 entry) (_0 image))) core-images))) owners)))))
   (define core-pin (module-pin core-images "stdlib/runtime"))
   (define core (Unpin core-pin))
   (define eden (module core-images "stdlib/runtime"))
@@ -110,7 +119,8 @@
     (define (read name)
       (define found (find (lambda (binding) (Equal name (_0 binding))) own))
       (If found (rex:ParseRexNormFile (read-file (_1 (_0 found))))
-        (source:read-module name)))
+        (let ((captured (find (lambda (pair) (Equal name (_0 pair))) (Unpin core-sources))))
+          (If captured (_1 (_0 captured)) (error ["unregistered-mount-input" name])))))
     ;; What the mounts this one depends on compiled in this world.
     (define compiled-here
       (foldl (lambda (out dependency)
@@ -156,7 +166,7 @@
         (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
         (resolve name)))
     (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
-    (define prepared (source:prepare-publication-with read
+    (define prepared (source:prepare-publication-in owners read
       (context:publication-key origin) (context:compiler-key origin)
       root imported (previous state) (map _0 compile)))
     (define code (reload:compile prepared (images-at path state) (_1 (Unpin core-code))))
@@ -241,6 +251,9 @@
     (If prior (need-ok ((tool ["eden" "refresh"]) (_0 local)))
       (need-ok ((driver:get-perc ["eden" "boot"] eden)
         self (bootstrap:trusted system) (_1 (_0 local)) port))))
+  (define current-hand [self ("ts" "compiler") ("ts" "hands") ("ts" "compiler")])
+  (define initial (need-ok ((tool ["grove_install" "change"]) current-hand
+    (abi:constructor core ["writ" "cull"]) initial)))
   (define reader ((tool ["fs_read" "remote"]) scan-port scan-token))
   (define loaded
     (foldl (lambda (state spec)
@@ -304,16 +317,29 @@
       empty specs))
   (define config (config-for installed))
   (define run-with (driver:get-perc ["http_foot" "run_with"] http))
+  ;; The installed compiler hand owns ongoing source and draft publication.
+  ;; The helm has no compiler callbacks or publication wrappers.
+  (define (publish-inputs state)
+    ((draft-tool "reconcile") draft-ports
+      ((tool ["source_mount" "reconcile"]) ports homes state)))
+  (define access (tool ["helm" "local_access"]))
+  (define current ((draft-tool "reconcile") draft-ports editable))
+  (define (watch-inputs state) ((draft-tool "dependencies") homes state))
+  (define current (need-ok ((tool ["publication_hand" "install"])
+    ("ts" "compiler") watch-inputs publish-inputs current)))
   ;; Resuming keeps records, rereads the mounted checkout, and rebuilds routes.
   (define (remount reader state)
+    (define state (need-ok ((tool ["grove_install" "change"]) current-hand
+      (abi:constructor core ["writ" "cull"]) state)))
     (define reloaded
       (foldl (lambda (state spec)
         ((tool ["source_mount" "reload"]) reader ports (_0 spec) (_1 spec) state))
         state specs))
     (Seq (print ["Remounted" (map _0 specs)]) 0)
+    (define reloaded ((draft-tool "reconcile") draft-ports reloaded))
+    (define reloaded (need-ok ((tool ["publication_hand" "install"])
+      ("ts" "compiler") watch-inputs publish-inputs reloaded)))
     [reloaded (run-with (config-for reloaded))])
-  (define access ((draft-tool "access") draft-ports ((tool ["source_mount" "access"]) ports homes)))
-  (define current ((draft-tool "reconcile") draft-ports editable))
   (define hooks (map (lambda (spec) [(hook installed spec 7) (Ix 8 spec)])
     (filter (lambda (spec) (Sz (_7 spec))) specs)))
   (define terminal-hook (If terminal
@@ -327,6 +353,8 @@
   (define reader ((tool ["fs_read" "remote"]) scan-port scan-token))
   (define server ((tool ["eden" "serve_saved"]) (_1 built) reader (_0 built)
     ((tool ["http_foot" "run_with"]) (_2 built)) install (Ix 6 built)))
+  ;; Startup hooks are trusted installers: only they may register services.
+  ;; Their registered service actors receive data gateways, never server.
   (Seq server (DeepSeq (map (lambda (hook) ((_0 hook) server (_1 hook))) (_4 built)) 0))
   [server (Ix 5 built) (_3 built)])
 

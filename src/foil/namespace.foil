@@ -1501,6 +1501,11 @@
     '  complete store returns.
     \ diffs=axal[note] ctx=soul state=namespace
     ^ either[iota namespace/committed]
+    | namespace/step_command diffs ctx state .none
+
+  + step_command
+    \ diffs=axal[note] ctx=soul state=namespace command=maybe[task]
+    ^ either[iota namespace/committed]
     ? (not (diffs.tap.all((\ [name change] state.permitted(name)))))
       | ./err 'write_outside_authority
     = expanded | gate/prepare diffs state.local.top state.local.idx
@@ -1524,7 +1529,12 @@
     =   event
       | namespace_event state.system (pin diffs) state.local.top ctx.now
         ctx.block
-    = record   | myth/sing system_vocabulary/content event
+    = record
+        = base (myth/sing system_vocabulary/content event)
+        ? command
+         > .none base
+         > (./some original)
+          | base.put ['namespace_command] (namespace_command original)
       merged   | namespace/merge_notes raw derived
       complete | merged.put address (note/make record)
     < result=[committed=sov signs=axal[sign]]
@@ -4331,7 +4341,7 @@
         | ./fail 'write_outside_authority
       ? (guard_diffs effective state.local)
         > (./some why) (./fail why)
-      ? (namespace/step diffs ctx state)
+      ? (namespace/step_command diffs ctx state (./some command))
         > (./err why) (./fail why)
         > (./ok committed)
           | ./ripe committed.state result.effects committed.signs ack
@@ -4560,45 +4570,133 @@
   + fail
     : why=iota
 
++ publication_hand
+  ' A bootstrap-installed hand may emit a publication effect. No foot request
+  ' carries compiler code; the dispatcher records the emitting hand's identity.
+  + grant
+    : watch={\ namespace}row[dep] run={\ namespace}namespace
+  + effect
+    : requested=bool
+  + root
+    \ self=iota
+    ^ path
+    [self 'compiler 'hands]
+  + slot
+    ^ path
+    ['sys 'publication]
+  + sink
+    ^ path
+    ['sys 'publication]
+  + registered
+    \ target=path state=namespace
+    ^ bool
+    ? !(and (eq target.len 4) (pith_prefix (publication_hand/root state.self) target)) .false
+    > (./some card) (sovereign_peek_value target state).fil .false
+    > (./some held) card.get(publication_hand/slot) .false
+    > grant=publication_hand/grant held .false
+    .true
+  + hear
+    \ b=bowl current=myth changed=row[dep]
+    ^ yell
+    | yell [[publication_hand/sink (writ/poke
+        (myth/sing publication_hand/slot (publication_hand/effect .true)))]] current
+  + install
+    \ name=iota watch={\ namespace}row[dep] run={\ namespace}namespace state=namespace
+    ^ either[iota namespace]
+    = home (publication_hand/root state.self).snoc(name)
+      crew=crew
+        | (watch state).fold (mop/empty)
+          \ out dependency
+          | out.put dependency.p dependency
+      behavior (def_form.set_hear(publication_hand/hear))
+      card
+        . (myth/sing publication_hand/slot (publication_hand/grant watch run))
+          put(system_vocabulary/form behavior)
+          put(limb_slot (kook [home]))
+          put(crew_slot (crew/pail crew))
+    < installed (namespace/step (axal/new[note] .none).put(home (note/make card)) soul/empty state)
+    | ./ok installed.state
+  + apply
+    \ effect=move state=namespace
+    ^ either[iota namespace]
+    ? !(publication_hand/registered effect.src state) (./err 'publication_hand_required)
+    > (./poke payload) effect.w (./err 'invalid_publication_effect)
+    > (./some held) payload.get(publication_hand/slot) (./err 'invalid_publication_effect)
+    > work=publication_hand/effect held (./err 'invalid_publication_effect)
+    = original (sovereign_peek_value effect.src state).fil.fall(myth/new)
+      ' Suspend this hand while its compiler builds an immutable candidate.
+      ' Internal publication transactions cannot recursively reenter it.
+      notes (axal/new[note] .none).put(effect.src (note/make original.del(crew_slot)))
+    < suspended (namespace/step notes soul/empty state)
+    > (./some held) original.get(publication_hand/slot) (./err 'publication_hand_required)
+    > grant=publication_hand/grant held (./err 'publication_hand_required)
+    = run grant.run
+    > (./ok candidate) (Try run suspended.state) (./err 'publication_hand_failed)
+    ? !(and (equal candidate.self state.self) (equal candidate.system state.system))
+      | ./err 'publication_authority_changed
+    > (./some held) original.get(publication_hand/slot) (./err 'publication_hand_required)
+    > grant=publication_hand/grant held (./err 'publication_hand_required)
+    = watch grant.watch
+      crew=crew
+        | (watch candidate).fold (mop/empty)
+          \ out dependency
+          | out.put dependency.p dependency
+      restored_record original.put(crew_slot (crew/pail crew))
+      base (? (eq candidate.local.top suspended.state.local.top) state candidate)
+    < restored (namespace/step (axal/new[note] .none).put(effect.src (note/make restored_record)) soul/empty base)
+    | ./ok restored.state
+  + turn
+    : state=namespace moves=row[move] signs=axal[sign] ack=maybe[path] published=bool
+  + event
+    ' Validate ordinary effects BEFORE invoking any authorized publisher. A
+    ' publisher does not exempt other reactions in the turn from the guard.
+    \ command=task ctx=soul state=namespace guard={\ namespace namespace}bool
+    ^ either[iota publication_hand/turn]
+    = result (sovereign_run_event command ctx state)
+    > (./ripe next effects signs ack) result
+      ? result
+       > (./fail why) (./err why)
+       > (./ripe _ _ _ _) (./err 'invalid_event)
+    ? !(guard state next) (./err 'publication_requires_authority)
+    % i=nat 0 current=namespace next moves=row[move] [] published=bool .false
+    ^ either[iota publication_hand/turn]
+    ? (eq i effects.len) (./ok (publication_hand/turn current moves signs ack published))
+    = effect effects.at(i)
+    ? !(equal effect.dst publication_hand/sink) (_ i.inc current moves.snoc(effect) published)
+    < after (publication_hand/apply effect current)
+    | _ i.inc after moves (or published !(eq after.local.top current.local.top))
+
 + sovereign_cycle
-  '  Run one event and its reaction rounds. Each round's news comes from
-  '  the kernel's dependency index, which the commit keeps current in
-  '  the same epoch as the crews it files, so no watcher index is
-  '  derived or carried between events. A failed event commits nothing.
-  \ t=task fuel=nat ctx=soul s=namespace
+  \ t=task fuel=nat ctx=soul state=namespace
   ^ sovereign_gyre
-  ? (sovereign_run_event t ctx s)
-    > (./fail e=iota) (./fail e)
-    > (./ripe s1=namespace fx1=row[move] sg1=axal[sign] a=maybe[path])
-      % cur=namespace s1
-        prev=namespace s
-        moves=row[move] fx1
-        rounds=row[axal[sign]] [sg1]
-        sg=axal[sign] sg1
-        gas=nat fuel
-      ^ sovereign_gyre
-      = news (sovereign_react sg cur)
-      '  Lens deps translate against the pre-round namespace: its
-      '  signs graded that state, and an /o answer's first change (an
-      '  unminted pin minting) must wake its watcher.
-      =   lens
-        | lens_from_reader
-          (sovereign_derived cur) (sovereign_reader prev)
-      = lt (react_lens sg lens).tap
-      =   nws
-        | lt.fold news
+  | sovereign_cycle_guarded t fuel ctx state (\ before after .true)
+
++ sovereign_cycle_guarded
+  ' Normal dispatch is guarded each round. Compiler hands publish through a
+  ' distinct effect after that check; their final changes wake normal watchers.
+  \ t=task fuel=nat ctx=soul state=namespace guard={\ namespace namespace}bool
+  ^ sovereign_gyre
+  ? (publication_hand/event t ctx state guard)
+   > (./err why) (./fail why)
+   > (./ok first)
+    % cur=namespace first.state prev=namespace state
+      moves=row[move] first.moves rounds=row[axal[sign]] [first.signs]
+      sg=axal[sign] first.signs published=bool first.published gas=nat fuel
+    ^ sovereign_gyre
+    = news
+        ? published (sovereign_changes prev cur)
+        = direct (sovereign_react sg cur)
+          lens (lens_from_reader (sovereign_derived cur) (sovereign_reader prev))
+        | (react_lens sg lens).tap.fold direct
           \ out [p q]
           | out.put p q
-      ? (eq 0 nws.wyt)
-        | ./spun cur moves rounds a .none
-      ? (eq 0 gas)
-        | ./spun cur moves rounds a (./some 'cycle_exhausted)
-      ? (sovereign_run_event (./hear nws) ctx cur)
-        > (./fail e2=iota) (./spun cur moves rounds a (./some e2))
-        > (./ripe s2 fx2 sg2 a2)
-          = m2 moves.weld(fx2)
-            r2 rounds.snoc(sg2)
-          | _ s2 cur m2 r2 sg2 gas.dec
+    ? (eq news.wyt 0) (./spun cur moves rounds first.ack .none)
+    ? (eq gas 0) (./spun cur moves rounds first.ack (./some 'cycle_exhausted))
+    ? (publication_hand/event (task/hear news) ctx cur guard)
+     > (./err why) (./spun cur moves rounds first.ack (./some why))
+     > (./ok next)
+      | _ next.state cur moves.weld(next.moves) rounds.snoc(next.signs)
+          next.signs next.published gas.dec
 
 + trigger_changed
   \ before=namespace after=namespace trigger=dep
@@ -4624,7 +4722,18 @@
   '  publications or scanning values.
   \ before=namespace after=namespace ctx=soul
   ^ either[iota namespace]
-  ? (eq before.local.top after.local.top) (./ok after)
+  = news (sovereign_changes before after)
+  ? (eq news.wyt 0) (./ok after)
+  ? (sovereign_cycle (task/hear news) 128 ctx after)
+    > (./fail why) (./err why)
+    > (./spun next moves rounds ack spill)
+      > .none spill (./err 'publication_reaction_failed)
+      ? moves.len (./err 'publication_outbound_not_supported)
+      | ./ok next
+
++ sovereign_changes
+  \ before=namespace after=namespace
+  ^ axal[row[dep]]
   = watchers        | sovereign_watchers after
     reader          | sovereign_reader before
     changed_trigger | trigger_changed before after
@@ -4642,13 +4751,7 @@
         \ out subscriber
         ? (not (changed (dep subscriber.c watched))) out
         | out.put watched (out.gut(watched []).snoc(subscriber)))
-  ? (eq news.wyt 0) (./ok after)
-  ? (sovereign_cycle (task/hear news) 128 ctx after)
-    > (./fail why) (./err why)
-    > (./spun next moves rounds ack spill)
-      > .none spill (./err 'publication_reaction_failed)
-      ? moves.len (./err 'publication_outbound_not_supported)
-      | ./ok next
+  news
 
 '  --- publication ---
 '  Preparation is pure. All records, including generated members, must

@@ -191,7 +191,7 @@ translation rather than treating a data case as a store epoch.
   definitions and weft definitions need the same trust policy as tree reads.
   In-flight local definitions remain proposals authorized by the transaction;
   they cannot be verified as already committed assertions.
-- `helm/supervisor/access.page`, `feet/task` payloads, filesystem/HTTP feet,
+- `helm/access.page`, `feet/reply` payloads, filesystem/HTTP feet,
   Hyp reads and Codex drivers already transport `axal[saga]`. That type currently
   carries zeroed oaths; it does not mean verification has occurred. Local
   capability-protected IPC can remain a trusted boundary, while remote ingestion

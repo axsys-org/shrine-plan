@@ -23,7 +23,7 @@ server and mock were stopped after acceptance completed.
   structural contributions, Unicode, rename/delete, app-only scope, edition
   upgrades, replay and system-publication exclusion.
 - All 186 focused kernel checks pass: record copies, reverse-reference
-  reactivity, source mounts, supervisor, text ordering, bounded previews, value
+  reactivity, source mounts, helm, text ordering, bounded previews, value
   reads, view publication, publication and physical projection. The broad run
   additionally passed all 22 idx conformance checks and the Goo suites.
 - Grove frontend, backend, actions and stencils pass; reflected-data tests pass.

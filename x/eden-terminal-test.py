@@ -1,4 +1,4 @@
-"""Real terminal stdin, live supervisor calls, and wire reload while Input blocks."""
+"""Real terminal stdin, live helm calls, and wire reload while Input blocks."""
 import json
 import os
 from pathlib import Path
@@ -31,11 +31,8 @@ PROGRAM = r'''- stdlib/runtime
     \ server=nat arguments=row[str]
     ^ nat
     ; (terminal/say arguments.at(0))
-    ; (SendCaps server (helm/card/snapshot 71 (\ state=namespace [200 "live> "])) [0])
-    = ;[reply caps] (Recv[feet/task[unit]] 0)
-    ; (helm/supervisor/close_caps caps)
-    > (feet/task/develop request status body) reply (error (pails/t "Bad supervisor reply"))
-    ; (terminal/say body)
+    = ;snapshot (feet/capture server 71)
+    ; (terminal/say "live> ")
     % ignored=nat 0
     ^ nat
     = ;bytes (Input 1)
@@ -82,7 +79,7 @@ def main():
                         assert expected.startswith(output), output
             try:
                 receive(b'ARG live> ')
-                print('Terminal prompt and supervisor reply received.', flush=True)
+                print('Terminal prompt and helm reply received.', flush=True)
                 deadline = time.monotonic() + 900
                 while 'Foil editor wire:' not in log_path.read_text():
                     assert process.poll() is None, log_path.read_text()

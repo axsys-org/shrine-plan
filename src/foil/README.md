@@ -56,7 +56,7 @@ location, not its declaration path or type identity.
 
 | Component under `stdlib/runtime/` | Responsibility |
 | --- | --- |
-| `helm.foil` | Supervisor transitions and receive loop; feet messages, registration, endpoints, and relay. |
+| `helm.foil` | Helm transitions and receive loop; data-only feet protocol, registration, and fixed gateways. |
 | `eden.foil` | Namespace boot, service startup, and saved-world continuations. |
 | `http_foot.foil`, `fs_foot.foil` | HTTP and filesystem actors. HTTP includes response helpers, routing, request correlation, and streams. |
 | `compiler.foil`, `slot_documentation.foil` | Host compiler descriptions, boot mirror/doctests, publication, and generated slot documentation. |
@@ -67,16 +67,78 @@ location, not its declaration path or type identity.
 | `presentation/` | Value formatting/previews, fragments, slot filtering, semidoc, and templates. |
 
 For orchestration, read `eden/boot` and `eden/serve_keeping`, then Helm's
-`advance_with`, `notify_with`, and `continue`. The filesystem foot is the
-smallest complete I/O example. `tests/supervisor.foil` exercises binding updates
-before acknowledgements and relative writes through registered endpoints.
+`gateway`, `commit`, `continue`, and `notify_with`. The filesystem foot is the
+smallest complete I/O example. `tests/helm.foil` exercises revision guards,
+atomic commits, executable-payload rejection, and bindings before acknowledgements.
+
+A foot sends `feet/request/snapshot(request)` or
+`feet/request/commit(request, expected_revision, commands)`. Existing bounded read
+requests remain data-only conveniences. A revision contains the local epoch and
+system publication pin. Commit commands are `task/vine`, `task/vines`, or a
+`foot_command/install` reference to an already published template. Each command
+and its effects are validated; a failure discards the whole candidate. Functions,
+including functions hidden inside pins or records, are rejected. Atomic pins
+(native opcode encodings) are rejected too; pins may wrap validated data
+structures. Replies contain the request ID, revision, and exact immutable snapshot. Snapshots transfer no
+actor handles; existing feet still have full namespace read access.
+
+HTTP projections and transaction planners run in connection actors. The migration
+helper `feet/plan` collects original commands recorded with the candidate's journal
+events and checks that replay reproduces the candidate. It never submits that
+candidate or derives writes from its diffs. Unrecorded state changes are rejected.
+HTTP batches render from the commit reply rather than a second snapshot. The HTTP
+coordinator routes replies by ID, including out-of-order replies; it has no FIFO
+acknowledgement queue. Service drivers use `feet/transaction_pure` only for pure
+planning: revision-conflict retries never repeat the external network operation.
+
+The helm computes and validates, persists through `keep`, sends changed
+bindings tagged with the revision, then replies. Each foot has one immutable
+gateway with a fixed identity and reply capability. Gateways discard transferred
+handles and do not accept reload functions. Terminal code runs in its own actor
+with such a gateway. Registration and reload remain private bootstrap operations;
+startup hooks are trusted installers, not ordinary foot entrypoints.
+
+Library, form, compiler, filesystem-source, and registered publication inputs
+are protected from ordinary foot writes. Bootstrap installs their initial records
+directly, then installs a compiler hand at `/<self>/compiler/hands/compiler`.
+Its crew watches mount scans and registered draft/workbench inputs. The hand emits
+a publication signal; dispatch checks its identity and invokes the compiler
+function registered by bootstrap. Ordinary event writes are validated before
+this effect runs. Publication changes wake dependent hands before the helm
+persists, sends binding updates, and acknowledges the request.
+
+The filesystem foot only reads directories and sends `fs_scan/request`: a mount
+key and a scan batch or failure. Its fixed gateway accepts only this protocol;
+the helm supplies the destination and ingestion command. The scan contains
+no compiler callback or arbitrary write commands. Compilation reads captured
+namespace files, compiled artifacts, and bootstrap-captured core inputs and
+module ownership metadata. A failed compilation retains the last successful publication
+and records diagnostics alongside the newer scan.
 
 Grove's source-independent schemas and compiler bundle metadata live in
 `grove/model.foil`; the compiler passes depend on these without importing the
 backend. Goo's `published` and `route` types live with its other declarations in
-`goo/model.foil`, below `grove/views.foil`. Helm still dispatches Goo/Grove
-requests directly. Source mounts, drafts, and overlay caching depend on Helm;
-Helm does not depend on those integrations.
+`goo/model.foil`, below `grove/views.foil`. Foot-driven Goo/Grove planning runs
+in the caller. Bootstrap and fixtures call `grove_install/change`, `apply`, and
+`instantiate` directly and handle their `either` results.
+
+`feet/request` and `feet/reply` are the shared data protocol on both sides of the
+gateway: there is no Helm card translation. `feet/message[t]` only composes an
+actor mailbox from these replies, initialization, private lifecycle messages,
+and the actor's own messages. `helm/startup` handles service registration only.
+There is no general admin write or source protocol. The editor's `source_control`
+handle requests a rescan or reads its status; it cannot submit bytes or mutations.
+Its separate `runtime_reload` handle carries the privileged lifecycle callbacks
+needed to replace and resume the runtime. Feet receive neither control handle.
+Only the bootstrap launcher holds the raw helm handle.
+
+Helm adapters expose `handle`, `scan`, and `rescan` handlers, alongside read
+and revision operations. They contain no compiler wrappers or general write hook.
+Source and draft reconciliation belong to the installed compiler hand. Its
+registered publication function builds a namespace candidate because publication
+needs namespace versions and the compiler mirror; ordinary hands still use bowls
+and emit writes through normal dispatch. Bootstrap and saved-world resume install
+the compiler hand after loading and publishing the initial inputs.
 
 ## Source inventory and ownership
 
@@ -212,11 +274,12 @@ requires an explicit migration; reload rejects that candidate. Newly introduced
 types are published normally. The host's continuation entrypoints must also
 retain compatible parameter and return types.
 
-The supervisor serializes preparation with namespace requests. Requests queue
+The helm serializes preparation with namespace requests. Requests queue
 while it compiles, validates, and publishes into an isolated candidate. A core
 or mount failure discards the candidate, preserving the active code, namespace,
 and history. A successful handoff retains actor handles, HTTP sockets, pending
 responses, and stream registrations; subsequent requests use the new code.
+Fixed data gateways retain their original code and never receive callback handoffs.
 Application activation hooks are not rerun, so boot seeds do not overwrite live
 application records. Registered feet outside Eden's HTTP and filesystem pair
 currently cause reload to reject rather than leave a partly upgraded world.

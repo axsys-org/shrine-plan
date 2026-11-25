@@ -27,10 +27,17 @@ def check(url, node, timeout):
     for path, expected in [('/views', 'Namespace'), ('/views/' + node + '/hello', '/sys/slot/synthetic'), ('/ns', 'sh-triptych'), ('/ns/' + node + '/hello', 'Hello from Eden.')]:
         with urllib.request.urlopen(url + path, timeout=timeout) as response:
             assert expected in response.read().decode()
-    for path in ('/ns/sys/mold', '/ns/sys/types/mop/node',
-                 '/ns/' + node + '/lib/stdlib/runtime/eden/boot'):
+    for path in ('/ns/sys/mold', '/ns/sys/types/mop/node'):
         with urllib.request.urlopen(url + path, timeout=timeout) as response:
-            assert 'no record at this node' not in response.read().decode()
+            assert 'no record at this node' not in response.read().decode(), path
+    # Runtime definitions belong to /sys in a shared-library world and to the
+    # local node in a world prepared for live core replacement.
+    runtime_present = False
+    for owner in ('sys', node):
+        path = '/ns/' + owner + '/lib/stdlib/runtime/eden/boot'
+        with urllib.request.urlopen(url + path, timeout=timeout) as response:
+            runtime_present |= 'no record at this node' not in response.read().decode()
+    assert runtime_present, 'runtime bootstrap definition is missing'
     with urllib.request.urlopen(url + '/style.css', timeout=timeout) as response:
         assert response.read()
     for path, mime in [('/static/goo-profile.css', 'text/css'),

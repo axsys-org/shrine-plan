@@ -29,7 +29,7 @@ native_status = ('PASS' if native['p95_ms'] <= 300 else 'FAIL') if native and le
 lines += [f'- 10,000-record HTTP gate (each class p95 ≤100 ms): **{http_status}**.',
           f'- Native gate (100 samples, p95 ≤300 ms including debounce): **{native_status}**.',
           '- Functional checks and diagnostic microbenchmarks do not satisfy either performance gate.', '']
-for name, label in [('idx-ice-regressions.json', 'Kernel/index, namespace, publication, supervisor and source-mount regressions'),
+for name, label in [('idx-ice-regressions.json', 'Kernel/index, namespace, publication, helm and source-mount regressions'),
                     ('idx-posting-map.json', 'Posting deletion order, values and balance'),
                     ('idx-reference-after.json', 'Reference comparison oracle'),
                     ('idx-header-counts.json', 'Index header/count oracle'),

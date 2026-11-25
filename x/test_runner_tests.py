@@ -183,7 +183,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn('foil:apps/loom/tests', names)
         self.assertNotIn('foil:apps/nenex/tests', names)
         self.assertIn('doc:stdlib/base', names)
-        self.assertIn('foil:tests/supervisor', names)
+        self.assertIn('foil:tests/helm', names)
         self.assertIn('foil:tests/http_foot', names)
         self.assertFalse(any(name.startswith('helm-') for name in names))
 

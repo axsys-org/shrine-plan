@@ -49,7 +49,7 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `activate`: `{module, entry}`; namespace to `either[pail namespace]`.
 - `http`: `{module, entry}`; captured `[filename, bytes]` rows and namespace to
   `http_foot/config`. `routes` declares claims; duplicate claims are rejected.
-- `start`: `{module, entry}`; supervisor handle and host argument strings to
+- `start`: `{module, entry}`; helm handle and host argument strings to
   registration result. Used for post-start driver registration.
 - `host`: Python file with optional `prepare(root, work, check, cleanup, context)`
   returning a scan bag and string arguments, `scan(root, bag)` for preparation on

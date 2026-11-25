@@ -156,9 +156,9 @@ def check(port, directory, timeout, count=20, node='0x11'):
         expect('the world record is written again on resume', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         history = world.tool('history', after=epoch_before - 1)
         expect('history continues from the saved epoch', history['events'][0]['epoch'], epoch_before)
-        # the remount is a few events of its own (a scan, a batch and a status per mount), all under /io/fs
+        # Remount refreshes scan records and reinstalls the compiler hand.
         resumed_at = json.loads(world.get(f'/probe/read?path=/{node}'))['epoch']
-        expect('the remount spent its events on the mounts, nothing else', (resumed_at > epoch_before, all(t.startswith(f'/{node}/io/fs') or t == f'/{node}' or t == f'/{node}/io' for e in world.tool('history', after=epoch_before)['events'] for t in e['touched'])), (True, True))
+        expect('remount only updates mounts and reinstalls the compiler hand', (resumed_at > epoch_before, all(t.startswith(f'/{node}/io/fs') or t == f'/{node}' or t == f'/{node}/io' or t in (f'/{node}/compiler', f'/{node}/compiler/hands', f'/{node}/compiler/hands/compiler') for e in world.tool('history', after=epoch_before)['events'] for t in e['touched'])), (True, True))
         after = world.write([{'path': '/user/keep/again', 'slots': {'n': 1}}])
         expect('the next epoch continues the count', after['epoch'], resumed_at + 1)
         expect('the cell is live after the resume', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '122')

@@ -68,7 +68,7 @@ Foil module: `apps/pathways/main`.
 - `/<node>/app/pathways/notebook`: `/sys/content` holds a typed
   `pathways/document` (revision, receipt, validated JSON cases).
 - `/<node>/app/pathways/save`: declared operation applied with `writ/warp`.
-- `GET /pathways/state`: reads one live supervisor snapshot.
+- `GET /pathways/state`: reads one live helm snapshot.
 - `POST /pathways/save`: validates the document, submits an expected-revision
   write, and acknowledges the commit. The client then reads state and checks its unique
   receipt; a stale revision is a no-op and leaves the browser draft intact.

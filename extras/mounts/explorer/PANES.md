@@ -53,7 +53,7 @@ a structured `description` and prepare their native surfaces separately at each
 surface's actual width. A failed catalogue entry carries an `error`, allowing
 other presentations to remain usable. Failed exact requests return a diagnostic.
 
-The namespace supervisor evaluates rendering and action-version evidence in one
+The namespace helm evaluates rendering and action-version evidence in one
 read-only snapshot. This prevents a display from accidentally being paired with
 tokens from a different namespace state. The callback cannot return a changed
 namespace. A native pane response from a newer parent publication is discarded
@@ -401,7 +401,7 @@ view/slot/native-node selector, width, textScale and direction fields. It return
 three named `layouts`, each containing a complete ordinary `render` response.
 Slot/role resolution is shared across the three sizes. All three run through
 `goo_browser/render_result` and the existing Goo layout and HTML backend against
-the same immutable supervisor snapshot. HTML, portable
+the same immutable helm snapshot. HTML, portable
 display, control evidence and profile stay together. Omitting `layouts` retains
 the exact-width API. No new Grove declarations or custom layout language are
 required: ordinary Goo layout rules are evaluated at each allocation.

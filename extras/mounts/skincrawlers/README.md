@@ -12,8 +12,8 @@ Try `look`, `name The Hollow`, then `look` again. `help` lists commands;
 
 At boot, `skincrawlers/install` instantiates the Grove definition from
 `/<node>/gov/skincrawlers` at `/<node>/app/skincrawlers`. `look` asks the live
-supervisor for that record with `helm/card/peek`; `name TEXT` updates its
-`/sys/lede` slot through `helm/card/step` and `writ/poke`, waiting for the commit
+helm for that record through `feet/request/snapshot`; `name TEXT` updates its
+`/sys/lede` slot through `feet/request/commit` with a `task/vine` and `writ/poke`, waiting for the commit
 acknowledgement. The terminal resolves the current node through a snapshot
 request, so it also works with Eden's `--node` option.
 

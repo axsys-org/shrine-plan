@@ -933,27 +933,29 @@ IR caches; clear and rebuild them. `x/strict-let-check` verifies exact
 traces against a memoizing interpreter and through the Foil compiler.
 
 
-### Foil supervisor and feet
+### Foil Helm and feet
 
-`src/foil/stdlib/runtime/helm.foil` owns the supervisor and the `feet/task` / `feet/gift`
-protocol. `supervisor/handle` executes pure namespace transitions;
-`supervisor/run` sequences registration, binding updates, and replies.
-Bootstrap code sends `helm/card` or `supervisor/register` with a reply
-capability. Each foot receives a dedicated endpoint that resolves relative
-paths and delivers replies to that foot. It is not a write-permission policy.
-Changed `%y` bindings arrive before the write acknowledgment.
+`src/foil/stdlib/runtime/helm.foil` defines the `helm` implementation and the
+shared `feet/request` / `feet/reply` protocol. `helm/handle` computes namespace
+transitions; `helm/continue` sequences registration, persistence, binding
+updates, and replies. Bootstrap registers services with `helm/startup/register`
+or `helm/startup/register_scan`. Each foot receives a fixed gateway and reply
+capability. Ordinary requests use namespace paths and protected-tree validation;
+the foot's home selects its binding subscription. Changed `%y` bindings arrive
+before the correlated write acknowledgement.
 
 `src/reaver/eden.rvr` compiles Eden and invokes it. In
 `src/foil/stdlib/runtime/eden.foil`, `eden/boot` builds the namespace and
-`eden/serve_keeping` starts the supervisor and registers filesystem and HTTP
-feet. There are no Reaver Helm adapters,
-`driver_in` / `driver_out` records, or duties. Registration is explicit and
-in memory. `eden/serve_saved` supplies a keeper that saves a resumable world
-before acknowledging a changed state. Actor discovery/restarts, crew
-subscriptions, and outbound move routing are not implemented. Incomplete cascades and kernel
-outbound moves reject atomically.
+`eden/serve_keeping` starts Helm and registers filesystem and HTTP feet.
+`eden/serve_saved` supplies a keeper that saves a resumable world before
+acknowledging a changed state. Registration is explicit and in memory.
+Incomplete cascades and unsupported outbound moves reject atomically.
 
-Run `x/check foil:tests/supervisor foil:tests/http_foot` and
+The filesystem foot submits scan data through `fs_scan`; bootstrap installs the
+compiler hand that reacts to those inputs. Editor rescans use `source_control`.
+Privileged runtime replacement uses the separate `runtime_reload` capability.
+
+Run `x/check foil:tests/helm foil:tests/http_foot` and
 `x/eden --check` for the actual HTTP path. See the runtime component map in
 `src/foil/README.md`.
 

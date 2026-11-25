@@ -7,7 +7,7 @@ The [native Shrine application mounts](extras/shuin/README.md) provide chat,
 namespace navigation, commentary, a local wallet, agents and a change workbench.
 Their server tests and study setup tools live in `extras/shuin`.
 
-`x/eden` boots Shrine's namespace, Pact, supervisor, filesystem driver and HTTP
+`x/eden` boots Shrine's namespace, Pact, helm, filesystem driver and HTTP
 transport. It does not install a browser application or build browser assets.
 Unregistered HTTP routes return 404.
 
@@ -146,12 +146,12 @@ Its function has the signature:
   + main
     \ server=nat arguments=row[str]
     ^ nat
-    ' Read commands, use server to talk to the live supervisor, then return.
+    ' Read commands, use server to talk to the live helm, then return.
     0
 ```
 
 Activation and background `start` hooks run first. The terminal function runs
-on the main actor with the supervisor capability in `server`. Use `SendCaps`
+on the main actor with the helm capability in `server`. Use `SendCaps`
 and `Recv` for live namespace operations. Keep blocking terminal input out of
 background `start` hooks: only the selected `terminal` entrypoint owns stdin.
 
@@ -175,7 +175,7 @@ connection. Reload updates published source and assets; the already running
 terminal function retains its compiled code. Restart to run an edited terminal
 loop or change its manifest registration.
 
-The `eden-terminal` suite in `x/check` exercises a real PTY, supervisor calls,
+The `eden-terminal` suite in `x/check` exercises a real PTY, helm calls,
 save/reload while waiting for input, EOF, argument passing, and exit status.
 
 ## Declarative Goo workspaces

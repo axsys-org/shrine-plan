@@ -139,7 +139,7 @@ Reconnect queries include the replaced relationship and endpoint, so the server
 checks cardinality after removing that relationship rather than rejecting its own
 existing endpoint. This is an additive optional field on the patch query contract.
 
-`grove_draft` registers host-owned compilation destinations. Eden's supervisor
+`grove_draft` registers host-owned compilation destinations. Eden's helm
 adapter reuses the mounted compiler substrate, Grove backend, publication artifacts,
 and installer. The draft, preview definitions/instance, and published definitions/
 instance have separate namespace identities. Compilation works on a candidate
@@ -194,7 +194,7 @@ patch fixture harness tests as well for reordered projections, receipts, and
 encounter retirement. Automated composition events test lifecycle preservation;
 they do not establish manual operating-system IME or screen-reader coverage.
 
-The compiler bridge runs inside Eden's namespace supervisor. Its compile/install
+The compiler bridge runs inside Eden's namespace helm. Its compile/install
 transaction is serialized with edits, so an older result cannot overtake a newer
 committed revision. Publication checks the selected draft revision, and uses the
 existing artifact and installation case checks. It never installs into an unrelated

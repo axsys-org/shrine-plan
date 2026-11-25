@@ -1,4 +1,4 @@
-"""Mount wire operations and the trusted Eden supervisor bridge."""
+"""Mount wire operations and the trusted Eden helm bridge."""
 import hashlib
 import json
 import hmac

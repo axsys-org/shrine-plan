@@ -1,4 +1,4 @@
-"""Exercise authoring CLIs and wire publication against a real Eden supervisor."""
+"""Exercise authoring CLIs and wire publication against a real Eden helm."""
 import json
 import os
 from pathlib import Path

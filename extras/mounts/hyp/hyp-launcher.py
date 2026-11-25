@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and exercise the local Hyp supervisor and its Grove schema."""
+"""Compile and exercise the local Hyp helm and its Grove schema."""
 import argparse
 import os
 from pathlib import Path

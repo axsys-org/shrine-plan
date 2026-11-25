@@ -185,7 +185,7 @@ def launch_with(args, cleanup):
                     raise RuntimeError(f'Owned Wisp exited {process.returncode}: {log[-6000:]}')
                 # Module self-tests intentionally print caught lowercase
                 # errors. Reject uncaught errors or a failed entry result;
-                # a successful entry returns the spawned supervisor actor ID.
+                # a successful entry returns the spawned helm actor ID.
                 if startup_failed(log, 'GROVE-LAUNCH-RETURNED'):
                     raise RuntimeError(log[-6000:])
                 if re.search(r'^"?HTTP foot listening"?$', log, re.MULTILINE):
