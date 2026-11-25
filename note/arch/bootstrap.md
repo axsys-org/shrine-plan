@@ -81,3 +81,21 @@ story.
 
 - The formal and implementation stories are both clean, because they
   were never forced to compromise each other.
+
+## Handing the REPL a process
+
+The Reaver REPL checkpoints its environment between forms. A long-running
+program that saves its own root must leave that loop, or the next REPL
+checkpoint can overwrite its saved continuation. The top-level form
+`(#run expression)` evaluates one expression and hands its result back to the
+runtime without returning to REPL evaluation or checkpointing. Later input forms
+are not evaluated. Ordinary interactive and module-staging forms keep their
+existing checkpoint behavior.
+
+Eden uses this handoff for its final launch expression. It saves the fully
+prepared world before starting actors, then owns the process lifetime. HTTP
+launch waits for stdin to close; terminal launch runs its entrypoint and returns.
+A saved world already contains its resume program and launches directly, without
+the bootstrap REPL. Its services receive new host resources on each process
+start; source updates arrive through filesystem scans and the saved compiler
+hand.

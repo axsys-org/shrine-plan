@@ -50,7 +50,8 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `http`: `{module, entry}`; captured `[filename, bytes]` rows and namespace to
   `http_foot/config`. `routes` declares claims; duplicate claims are rejected.
 - `start`: `{module, entry}`; helm handle and host argument strings to
-  registration result. Used for post-start driver registration.
+  registration result. Runs on fresh boot and saved-world resume, with fresh
+  host arguments; it registers actors without reinstalling application records.
 - `host`: Python file with optional `prepare(root, work, check, cleanup, context)`
   returning a scan bag and string arguments, `scan(root, bag)` for preparation on
   explicit scans, and `check(url, node, timeout)` for integration checks. Register
@@ -62,9 +63,25 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 Mount records and captured sources live under `/<node>/io/fs/<name>`. Definitions
 remain under `/lib` and `/gov`; installed instances remain separate. Rescans
 publish valid candidate outputs atomically and retain the last successful output
-on failure. Activation runs only at startup. Existing instances, HTTP handlers,
-assets and registered drivers remain pinned until explicitly installed or started
-again. No watcher or automatic migration runs.
+on failure. Activation runs only on fresh boot. Existing instances and direct
+HTTP handler closures remain pinned until explicitly installed or reloaded.
+Published assets update through the source publication path. No watcher or
+automatic migration runs.
+
+With `x/eden --world DIR`, bootstrap saves the prepared namespace before starting
+actors. Resume launches that saved code and namespace, restarts filesystem and
+HTTP feet and every mount's `start` hook, then requests source scans through Helm.
+The saved compiler hand processes scan results just as it does during a running
+session. Unchanged sources reuse their publication; invalid changes record a
+failure while saved services continue to run. Resume does not reinstall the
+compiler hand or rebuild HTTP routes from the checkout.
+
+Host companions are recreated by `host.prepare` on every launch. Their current
+ports, tokens, and other string arguments are passed to the service entrypoints;
+these arguments are excluded from the saved startup and compiler closures.
+Service readiness does not imply that asynchronous source updates have finished:
+inspect `/sys/fs/source/epoch` and `/sys/fs/source/ready` on the mount record when
+publication readiness matters.
 
 The debugger's host entrypoint builds through `extras/flake.nix`, whose Mash
 input is pinned separately from core's tools. Source rescans refresh current

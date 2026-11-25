@@ -227,7 +227,7 @@ def hook_module(mount):
     return module
 
 
-def prepare(mounts, work, check, cleanup, context):
+def prepare(mounts, work, check, cleanup, context, *, require_sources=True):
     """Host hooks own their build/companion lifecycle through an ExitStack."""
     result = []
     for mount in mounts:
@@ -236,9 +236,12 @@ def prepare(mounts, work, check, cleanup, context):
         folder = mount.root
         if module and hasattr(module, 'prepare'):
             folder, args = module.prepare(mount.root, work / mount.name, check, cleanup, context)
-        for leaf in mount.manifest.get('modules', {}).values():
-            if not (Path(folder) / leaf).is_file():
-                raise ValueError(f'{mount.name}: missing module source {leaf}')
+        # A saved world can serve its published code while a later scan reports
+        # missing or invalid source. Fresh boot still needs its initial modules.
+        if require_sources:
+            for leaf in mount.manifest.get('modules', {}).values():
+                if not (Path(folder) / leaf).is_file():
+                    raise ValueError(f'{mount.name}: missing module source {leaf}')
         result.append((mount, Path(folder).resolve(), args, module))
     return result
 

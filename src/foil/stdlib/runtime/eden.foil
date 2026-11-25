@@ -1,4 +1,5 @@
 - vanes
+- stdlib/json
 - stdlib/runtime/fs_foot
 - stdlib/runtime/helm
 - stdlib/runtime/http_foot
@@ -7,7 +8,7 @@
 
 '  Eden boots the namespace and core services; mounts supply applications.
 '  Base installation runs through Lain before Eden starts actors.
-'  Grove instances install later through the helm.
+'  Mount installers populate applications before services are registered.
 +  eden
   '  boot builds a namespace and installs its initial service records.
   '  serve_keeping starts a helm with that state and registers
@@ -177,58 +178,107 @@
      > .none (_ idx.inc)
      > (./some why) (error why)
 
+  + service
+    ' Saved entrypoints, with fresh host arguments supplied on each launch.
+    : name=str start={\ nat row[str]}nat
+  + startup
+    : services=row[eden/service] mounts=row[path]
+  + host_error
+    (@ t)
+    \ fallback=t
+    ^ t
+    ; (error (pails/t "Invalid Eden host arguments"))
+    fallback
+  + host_arguments
+    \ text=str
+    ^ row[[str row[str]]]
+    ? (eq text "") []
+    > (./ok value _) (parse text)
+      | eden/host_error[row[[str row[str]]]] []
+    > value=json/arr value
+      | eden/host_error[row[[str row[str]]]] []
+    | value.xs.map
+      \ item=json
+      ^ [str row[str]]
+      > pair=json/arr item (eden/host_error[[str row[str]]] ["" []])
+      ? !(eq pair.xs.len 2) (eden/host_error[[str row[str]]] ["" []])
+      > name=json/str pair.xs.at(0) (eden/host_error[[str row[str]]] ["" []])
+      > args=json/arr pair.xs.at(1) (eden/host_error[[str row[str]]] ["" []])
+      = values
+          | args.xs.map
+            \ item=json
+            ^ str
+            > text=json/str item (eden/host_error[str] "")
+            text.s
+      [name.s values]
+  + start_services
+    \ server=nat startup=eden/startup hosts=row[[str row[str]]]
+    ^ nat
+    % idx=nat 0
+    ^ nat
+    ? (eq idx startup.services.len) server
+    = service startup.services.at(idx)
+      matches (hosts.filter((\ [name args] (equal name service.name))))
+    ? !(eq matches.len 1) (error (pails/t "Missing or duplicate Eden host arguments"))
+    = start service.start
+      [name args] matches.at(0)
+    ; (start server args)
+    | _ idx.inc
+  + scan_mounts
+    ' Use the same request/scan/publication path as a running world.
+    \ server=nat mounts=row[path]
+    ^ nat
+    % idx=nat 0
+    ^ nat
+    ? (eq idx mounts.len) server
+    ; (SendCaps server (source_control/request idx mounts.at(idx) .true) [0])
+    = ;[reply caps] (Recv[feet/reply] 0)
+    ; (helm/close_caps caps)
+    > reply=feet/reply/committed reply (error (pails/t "Invalid startup scan reply"))
+    ? reply.err.is_some (error (pails/t "Startup scan request rejected"))
+    | _ idx.inc
   + serve_saved
-    '  Serve, and save the world as the store root after every event:
-    '  running the snapshot again resumes it (eden/resume).  install
-    '  installs the compiler; the runtime forgets it between processes.
-    '  remount scans the mounts again from the checkout a resumed process
-    '  started from and rebuilds the HTTP entry, so a kept world runs the
-    '  mounts as they are now, over the records as they were saved.
+    ' Save the prepared world before any actor starts. Both fresh boot and
+    ' resume restart the same services; host credentials are never captured
+    ' by the saved root. Scans arrive through the ordinary compiler hand.
     \ access=helm/access[namespace]
       reader={\ str}either[str row[fs_read/file]]
       state=namespace entry={\ feet/init nat}nat
-      install={\ nat}nat
-      remount={\ {\ str}either[str row[fs_read/file]] namespace}[namespace {\ feet/init nat}nat]
+      install={\ nat}nat startup=eden/startup hosts=row[[str row[str]]]
     ^ nat
-    | eden/serve_keeping access reader state entry
-      (eden/keeper access entry install remount)
+    = keep (eden/keeper access entry install startup)
+    ; (keep state)
+    = ;server (eden/serve_keeping access reader state entry keep)
+    | eden/start_services server startup hosts
   + keeper
-    '  The keep that saves the world: the store root becomes the program
-    '  that serves this state again.
+    ' The store root is the program that restarts this saved world.
     \ access=helm/access[namespace]
-      entry={\ feet/init nat}nat install={\ nat}nat
-      remount={\ {\ str}either[str row[fs_read/file]] namespace}[namespace {\ feet/init nat}nat]
+      entry={\ feet/init nat}nat install={\ nat}nat startup=eden/startup
     ^ {\ namespace}nat
     \ state=namespace
     ^ nat
-    | Save (pin (eden/resume access entry install remount state))
+    | Save (pin (eden/resume access entry install startup state))
   + resume
-    '  The program a saved world's store root holds.  The runtime applies
-    '  it to its argument row, the scanner port and token (fs_read/remote,
-    '  both optional): it installs the compiler, remounts the mounts from
-    '  the checkout, prints EDEN-RESUMED and serves the state, saving
-    '  after every event as before.
+    ' Launch the saved code and state with new process-local resources.
+    ' Arguments: scanner port, scanner token, JSON mount host arguments.
     \ access=helm/access[namespace]
-      entry={\ feet/init nat}nat install={\ nat}nat
-      remount={\ {\ str}either[str row[fs_read/file]] namespace}[namespace {\ feet/init nat}nat]
+      entry={\ feet/init nat}nat install={\ nat}nat startup=eden/startup
       state=namespace
     ^ {\ row[str]}nat
     \ args=row[str]
     ^ nat
     = port (eden/arg_nat args 0)
       token (eden/arg_str args 1)
+      hosts (eden/host_arguments (eden/arg_str args 2))
       reader
         \ root=str
         ^ either[str row[fs_read/file]]
         | fs_read/remote port token root
     ; (install 0)
-    = [current fresh] (remount reader state)
+    = ;server (eden/serve_saved access reader state entry install startup hosts)
+    ; (eden/scan_mounts server startup.mounts)
     ; (Trace "EDEN-RESUMED" 0)
-    = ;server (eden/serve_saved access reader current fresh install remount)
-    '  The runtime ends every actor when the root program returns, and
-    '  on a fresh boot it is the repl reading stdin that keeps the world
-    '  alive.  Read stdin the same way: the launcher holds the pipe open,
-    '  and closing it is the stop.  Whatever arrives is ignored.
+    ' The root stays alive until the launcher closes stdin.
     % served=nat server
     ^ nat
     = ;got (Input 65536)

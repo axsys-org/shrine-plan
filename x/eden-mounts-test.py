@@ -38,6 +38,15 @@ class MountTests(unittest.TestCase):
         (folder / 'mount.json').write_text(json.dumps(data))
         return folder
 
+    def test_resume_prepares_hosts_without_requiring_source_files(self):
+        self.bag('saved', modules={'saved': 'missing.foil'})
+        mounts = select(self.root, ['saved'])
+        with ExitStack() as cleanup:
+            with self.assertRaisesRegex(ValueError, 'missing module source'):
+                prepare(mounts, self.root, False, cleanup, {})
+            prepared = prepare(mounts, self.root, False, cleanup, {}, require_sources=False)
+        self.assertEqual(prepared[0][0].name, 'saved')
+
     def test_dependency_order_and_deduplication(self):
         self.bag('shared')
         self.bag('left', dependencies=['shared'])
@@ -72,6 +81,30 @@ class MountTests(unittest.TestCase):
         self.assertTrue(complete, log)
         self.assertIn('"MOUNT-ENCODING-PASS"', log)
         self.assertNotIn('"MOUNT-ENCODING-FAIL"', log)
+
+    @unittest.skipUnless(os.environ.get('WISP'), 'Native handoff check requires WISP')
+    def test_run_handoff_preserves_the_programs_saved_root(self):
+        import test_runner as runner
+        runtime = os.environ['WISP']
+        template = runner.stage(runtime, False, 120)
+        worker = self.root / 'handoff'
+        runner.copy_template(template, worker / 'snap')
+        script = '\n'.join([
+            '(#bind std (#module std))', '(#import std)',
+            '(#run (begin (Save (Pin (lambda (args) (print "SAVED-ROOT-RAN")))) (print "HANDOFF-DONE")))',
+            '(print "REPL-MUST-NOT-RESUME")', ''])
+        command = [runtime, '--file-root', str(runner.ROOT / 'src'), 'snap', 'root', '_']
+        code, complete, _ = runner.run_process(command, worker, script, 60)
+        log = (worker / 'out.log').read_text()
+        self.assertEqual(code, 0, log)
+        self.assertTrue(complete, log)
+        self.assertIn('"HANDOFF-DONE"', log)
+        self.assertNotIn('"REPL-MUST-NOT-RESUME"', log)
+        code, complete, _ = runner.run_process(command, worker, '', 60)
+        log = (worker / 'out.log').read_text()
+        self.assertEqual(code, 0, log)
+        self.assertTrue(complete, log)
+        self.assertIn('"SAVED-ROOT-RAN"', log)
 
     def test_runtime_grove_default_prelude_resolves(self):
         bag = self.bag('example', grove=[dict(root=['gov', 'example'], files=['main.grove'])])
