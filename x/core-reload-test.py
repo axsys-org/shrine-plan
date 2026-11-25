@@ -5,6 +5,7 @@ Requires WISP and permission to bind loopback listeners.
 --split-runtime and --split-stdlib reconstruct monoliths before boot, then
 introduce the current component files during the first live replacement.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,11 @@ def port():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--compiler', choices=['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'none'], default='P6')
+    parser.add_argument('--split-runtime', action='store_true')
+    parser.add_argument('--split-stdlib', action='store_true')
+    args = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix='core-reload-live-', dir=ROOT / '.check'))
     checkout = work / 'checkout'
     checkout.mkdir()
@@ -98,8 +104,8 @@ def main():
 ''')
     types = checkout / 'src/foil/types.foil'
     types.write_text(types.read_text() + '\n+ reload_fixture\n  : value=nat\n')
-    split = '--split-stdlib' in sys.argv
-    split_runtime = '--split-runtime' in sys.argv
+    split = args.split_stdlib
+    split_runtime = args.split_runtime
     foil = checkout / 'src/foil'
     split_sources = {}
     if split or split_runtime:
@@ -150,7 +156,7 @@ def main():
     print(f'Live reload validation: {work}', flush=True)
     with log_path.open('w') as log:
         child = subprocess.Popen([sys.executable, str(checkout / 'x/eden'), '--mount', 'probe',
-            '--port', str(http_port), '--wire-port', str(wire_port), '--compiler', 'none',
+            '--port', str(http_port), '--wire-port', str(wire_port), '--compiler', args.compiler,
             '--startup-timeout', '1800', '--request-timeout', '1800'],
             env=env, stdout=log, stderr=log, start_new_session=True)
         try:
@@ -169,12 +175,19 @@ def main():
                 with response:
                     assert response.status == status, response.read().decode()
                     return response.read().decode()
-            def reload(ok):
+            runtime_log = Path(re.search(r'^Compiling Eden\. Log: (.+)$', log_path.read_text(), re.M)[1])
+            def reload(ok, unchanged=False):
+                offset = runtime_log.stat().st_size
                 started = time.monotonic()
                 result = wire_request({'op': 'core/reload'}, wire_port, 1800)
                 print('reload', round(time.monotonic() - started, 1), result, flush=True)
                 assert bool(result.get('ok')) == ok, result
                 assert child.poll() is None
+                if unchanged:
+                    with runtime_log.open('rb') as raw:
+                        raw.seek(offset)
+                        excerpt = raw.read().decode(errors='replace')
+                    assert re.search(r'^\("CORE-RELOAD"\s+0\s+', excerpt, re.M), excerpt[-4000:]
             def retained():
                 assert http('latest') == '84'
                 assert http('history') == '42'
@@ -187,6 +200,9 @@ def main():
             http('latest', 84)
             retained()
             assert http('fuel') == '32768'
+            reload(True, unchanged=True)
+            retained()
+            print('Unchanged core reload retained history: PASS', flush=True)
             if split or split_runtime:
                 for name, text in split_sources.items():
                     (checkout / 'src/foil' / name).write_text(text)
@@ -207,6 +223,10 @@ def main():
             http('latest', 999, status=409)
             retained()
             print('Changed supervisor behavior and retained history: PASS', flush=True)
+            reload(True, unchanged=True)
+            retained()
+            assert http('fuel') == '32769'
+            http('latest', 999, status=409)
             # Compilation failure cannot partially publish or change active routes.
             core.write_text(original + '\n+ broken unknown_function(1)\n')
             reload(False)
@@ -233,6 +253,8 @@ def main():
             reload(True)
             retained()
             assert http('fuel') == '32768'
+            reload(True, unchanged=True)
+            retained()
             http('latest', 126)
             assert http('latest') == '126'
             assert http('history') == '42'
