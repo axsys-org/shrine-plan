@@ -21,8 +21,26 @@
     = bindings=row[[str str]] [["/a" "main.css"]]
     = get (http_foot/request "GET" "/a?cache=1" "")
     = plan (http_foot/live_plan home bindings (transport_tests/route 200))
-    [(testing/nat "declared GET reads current mount" 1
-        (equal (plan get 0) (http_foot/action/asset home "main.css" "text/plain; charset=utf-8")))
+      initial fixture/namespace_tests/initial
+      first (either/ok_val (grove_install/change home
+        (writ/make (myth/sing mount_assets/slot (mount_assets/bundle [["main.css" 65537]]))) initial))
+      later (either/ok_val (grove_install/change home
+        (writ/poke (myth/sing mount_assets/slot (mount_assets/bundle [["main.css" 65538]]))) first))
+      captured
+        > (./snapshot read) (plan get 0) .false
+        > (./bytes status bytes mime) (read first) .false
+        | and (eq status 200) (and (eq bytes 65537) (eq mime "text/plain; charset=utf-8"))
+      fresh
+        > (./snapshot read) (plan get 0) .false
+        > (./bytes status bytes mime) (read later) .false
+        | eq bytes 65538
+      missing
+        > (./snapshot read) (plan get 0) .false
+        > response=http_response (read initial) .false
+        | eq response.status 404
+    [(testing/nat "declared GET preserves captured asset bytes and MIME" 1 captured)
+     (testing/nat "later snapshots see newly published asset bytes" 1 fresh)
+     (testing/nat "missing published asset returns 404" 1 missing)
      (testing/nat "undeclared URL retains handler" 1
         (equal (plan get.set_target("/other") 0) (transport_tests/route 200 get 0)))
      (testing/nat "POST retains handler" 1
@@ -78,7 +96,7 @@
     ^ nat
     = ;[ignored caps] (Recv[nat] 0)
       initial (feet/init (axal/new[saga] .none) caps.at(0) [($x 17) 'io 'http])
-    | http_foot/continue http_foot/empty initial 0 0 0 [] self
+    | http_foot/continue http_foot/empty initial 0 0 [] self
   + correlated
     \ ignored=unit
     ^ row[testing/check]
@@ -90,17 +108,200 @@
     ; (SendCaps coordinator (http_foot/capture) [0])
     = ;[one caps] (Recv[feet/request] 0)
       ;[two caps] (Recv[feet/request] 0)
-    ; (Send coordinator (feet/reply/snapshot 1 revision state))
-    ; (Send coordinator (feet/reply/snapshot 0 revision state))
-    = ;[second caps] (Recv[feet/reply/snapshot] 0)
-      ;[first caps] (Recv[feet/reply/snapshot] 0)
+    ; (Send coordinator (feet/reply '/request/1 (feet/result/snapshot revision state)))
+    ; (Send coordinator (feet/reply '/request/0 (feet/result/snapshot revision state)))
+    = ;[second caps] (Recv[feet/reply] 0)
+      ;[first caps] (Recv[feet/reply] 0)
     ; (CloseHandle coordinator)
-    [(testing/nat "Replies route by ID when delivered out of order" 1 second.request)
-     (testing/nat "Earlier request remains pending for its own reply" 0 first.request)]
+    [(testing/nat "Replies route by wire when delivered out of order" 1 (equal second.wire two.wire))
+     (testing/nat "Earlier request remains pending for its own reply" 1 (equal first.wire one.wire))]
 
 + tests
   ^ row[testing/case]
-  [(testing/case "correlated protocol replies" transport_tests/correlated)
+  [(testing/case "waits survive successful acknowledgements" transport_tests/waiting)
+   (testing/case "snapshot rendering stays in the connection" transport_tests/isolated_read)
+   (testing/case "commit continuations" transport_tests/committing)
+   (testing/case "rejected commit continuations" transport_tests/rejecting)
+   (testing/case "local response composition" transport_tests/composing)
+   (testing/case "correlated protocol replies" transport_tests/correlated)
    (testing/case "HTTP registration" transport_tests/checks)
    (testing/case "live mount assets" transport_tests/asset_checks)
    (testing/case "response bodies" transport_tests/body_checks)]
+
++ transport_tests
+  + waiting
+    \ ignored=unit
+    ^ row[testing/check]
+    = state fixture/namespace_tests/initial
+      revision (feet/revision_of state)
+      ;coordinator (Spawn transport_tests/coordinator)
+    ; (SendCaps coordinator 0 [0])
+    ; (SendCaps coordinator (http_foot/action/wait myth/new) [0])
+    = ;[write caps] (Recv[feet/request] 0)
+    ; (helm/close_caps caps)
+    ; (Send coordinator (feet/reply write.wire
+        (feet/result/committed .none revision state)))
+    ' A later request must arrive before any response to the unfinished wait.
+    ; (SendCaps coordinator (http_foot/capture) [0])
+    = ;[next caps] (Recv[any] 0)
+    ; (helm/close_caps caps)
+    = pending=bool
+        > query=feet/request next .false
+        | equal[path] query.wire '/request/1
+      record (myth/sing command_hand/slot (command_hand/result 200 "ready"))
+      binding (saga/computed 1 (axal/new[myth] .none).put('/r0 record))
+    ; (Send coordinator (feet/fact revision binding))
+    = ;[response caps] (Recv[any] 0)
+    ; (helm/close_caps caps)
+    = ;[cleanup caps] (Recv[feet/request] 0)
+    ; (helm/close_caps caps)
+    ; (CloseHandle coordinator)
+    = ready=bool
+        > reply=http_response response .false
+        | and (eq reply.status 200) (eq reply.body "ready")
+    [(testing/nat "successful ack leaves an unfinished wait pending" 1 pending)
+     (testing/nat "binding fact delivers the durable hand result" 1 ready)]
+
++ transport_tests
+  + connection
+    \ action=http_foot/action self=nat
+    ^ nat
+    = ;[ignored caps] (Recv[nat] 0)
+      parent caps.at(0)
+      ;answer (http_foot/resolve parent action)
+    ; (Send parent answer)
+    | CloseHandle parent
+  + commit_case
+    \ reject=bool
+    ^ row[testing/check]
+    = state fixture/namespace_tests/initial
+      target=path [state.self 'http_commit]
+      commands=row[foot_command]
+        [(task/vines [[target (writ/make (myth/sing ['value] (pails/n 42)))]])]
+      revision (feet/revision_of state)
+      expected=maybe[feet/revision] (./some revision)
+      [written ignored] (helm/commit '/fixture .none commands state)
+      current (? reject written state)
+      finish
+        \ reply=feet/result/committed
+        ^ http_foot/action
+        ? reply.err.is_some
+          | ./reply (http_driver/response 409
+              (? (and (feet/conflict reply) (equal reply.state current)) "conflict" "wrong rejection"))
+        = value (sovereign_care_value .x target reply.state).fil.fall(myth/new).nat_at(['value] 0)
+          body (nat/show value)
+        | ./broadcast body (./reply (http_driver/response 200 body))
+      ;worker (Spawn (transport_tests/connection (http_foot/action/commit expected commands finish)))
+    ; (SendCaps worker 0 [0])
+    = ;[message caps] (Recv[any] 0)
+    > submitted=http_foot/submit message
+      [(testing/nat "first message is a data submission" 1 0)]
+    = [next ack] (helm/commit '/fixture submitted.expected submitted.commands current)
+    ; (Send caps.at(0) ack)
+    ; (helm/close_caps caps)
+    = ;[message caps] (Recv[any] 0)
+    ; (helm/close_caps caps)
+    = broadcast=bool
+        > line=http_foot/broadcast message .false
+        | equal[str] line.line "42"
+      ;answer=any
+        ? reject message
+        = ;[answer caps] (Recv[any] 0)
+        ; (helm/close_caps caps)
+        answer
+    ; (CloseHandle worker)
+    = correct=bool
+        > response=http_response answer .false
+        | and (eq response.status (? reject 409 200))
+            (equal[str] (http_foot/body_text response) (? reject "conflict" "42"))
+    [(testing/nat "revision guard and grouped commands cross unchanged" 1
+        (and (equal submitted.expected expected) (equal submitted.commands commands)))
+     (testing/nat "submitted commands contain no executable continuation" 1
+        (feet/literal submitted.commands 128 1048576))
+     (testing/nat "only accepted commit broadcasts after acknowledgement" (!reject) broadcast)
+     (testing/nat "response uses exact acknowledgement without recapturing" 1 correct)]
+  + committing
+    \ ignored=unit
+    ^ row[testing/check]
+    | transport_tests/commit_case .false
+  + rejecting
+    \ ignored=unit
+    ^ row[testing/check]
+    | transport_tests/commit_case .true
+  + composing
+    \ ignored=unit
+    ^ row[testing/check]
+    = bytes=http_foot/action (./bytes 201 65537 "image/png")
+      bat=http_foot/action (./bat 202 (wire_proto/failure "fixture") "application/x-protobuf")
+      compose
+        \ action=http_foot/action
+        ^ nat
+        | http_foot/perform 0 (http_foot/action/after action http_foot/respond)
+    [(testing/nat "after preserves binary bytes including trailing zero" 1
+        (eq (compose bytes) (http_foot/perform 0 bytes)))
+     (testing/nat "after preserves protobuf bars and response status" 1
+        (eq (compose bat) (http_foot/perform 0 bat)))]
+
++ transport_tests
+  + slow_connection
+    \ self=nat
+    ^ nat
+    = ;[ignored caps] (Recv[nat] 0)
+      coordinator caps.at(0)
+      parent caps.at(1)
+      action=http_foot/action
+        | ./snapshot
+          \ state=namespace
+          ^ http_foot/answer
+          ; (Send parent 1)
+          = ;[release extra] (Recv[nat] 0)
+          ; (helm/close_caps extra)
+          | http_response 200 (str/to_atom (nat/show state.local.top)) "text/html; charset=utf-8"
+      ;answer (http_foot/resolve coordinator action)
+    ; (Send parent answer)
+    | helm/close_caps caps
+  + coordinated_connection
+    \ action=http_foot/action self=nat
+    ^ nat
+    = ;[ignored caps] (Recv[nat] 0)
+      ;answer (http_foot/resolve caps.at(0) action)
+    ; (Send caps.at(1) answer)
+    | helm/close_caps caps
+  + isolated_read
+    \ ignored=unit
+    ^ row[testing/check]
+    = state fixture/namespace_tests/initial
+      ;coordinator (Spawn transport_tests/coordinator)
+    ; (SendCaps coordinator 0 [0])
+    = ;reader (Spawn transport_tests/slow_connection)
+    ; (SendCaps reader 0 [coordinator 0])
+    = ;[capture caps] (Recv[feet/request] 0)
+    ; (helm/close_caps caps)
+    ; (Send coordinator (feet/reply capture.wire (feet/result/snapshot (feet/revision_of state) state)))
+    = ;[started caps] (Recv[nat] 0)
+    ; (helm/close_caps caps)
+    = action=http_foot/action
+        | ./commit .none [(task/vine [state.self 'during_read] (writ/make myth/new))]
+          (\ reply=feet/result/committed
+           ^ http_foot/action
+           | ./reply (http_driver/response (? reply.err.is_some 409 201) "written"))
+      ;writer (Spawn (transport_tests/coordinated_connection action))
+    ; (SendCaps writer 0 [coordinator 0])
+    = ;[write caps] (Recv[feet/request] 0)
+    ; (helm/close_caps caps)
+    = [next ack] (helm/handle write state)
+    ; (Send coordinator ack)
+    = ;[written caps] (Recv[http_response] 0)
+    ; (helm/close_caps caps)
+    ; (Send reader 0)
+    = ;[rendered caps] (Recv[http_response] 0)
+    ; (helm/close_caps caps)
+    ; (CloseHandle writer)
+    ; (CloseHandle reader)
+    ; (CloseHandle coordinator)
+    [(testing/nat "a blocked renderer does not block another commit" 201 written.status)
+     (testing/nat "the write advanced the live namespace" 1 (gt next.local.top state.local.top))
+     (testing/text "the delayed renderer retains its captured epoch"
+        (nat/show state.local.top) (http_foot/body_text rendered))
+     (testing/nat "snapshot answers preserve HTML content type" 1
+        (eq rendered.ctype "text/html; charset=utf-8"))]

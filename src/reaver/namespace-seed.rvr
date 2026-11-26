@@ -1,0 +1,213 @@
+;;;; Data-only namespace chunks. Imports select already compiled artifacts;
+;;;; seed values are typechecked but never lowered or evaluated as Foil code.
+;;;; read/compose are pure: callers validate every chunk before installation.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind rx (#module foil-rex))
+(#import rx)
+(#bind rex (#module rex))
+(#bind quip (#module quip))
+(#bind parse (#module parse))
+(#bind bits (#module bits))
+(#bind driver (#module foil-new-env))
+(#bind subject (#module foil-subject))
+(#bind contexts (#module foil-context))
+(#bind builtins (#module foil-builtins))
+(#bind sast (#module foil-sast))
+(#bind nt (#module foil-new-types))
+(#bind elab (#module foil-new-elab))
+
+(define (fail file node why detail)
+  (define span (rx-span node))
+  (error ["namespace-seed" file ["line" (span-line span) "col" (span-col span)]
+    why detail]))
+
+(define (children node)
+  (filter not-comment (rx-group-flat (rx-nest-kids node))))
+(define (statements tree)
+  (filter not-comment (rx-group-flat [tree])))
+
+;; A slash path is syntax, not an expression. A leading slash is accepted
+;; for slot keys only; record names always stay beneath the enclosing root.
+(define (path-text file node)
+  (cond
+    ((rx-word? node) (rx-leaf-str node))
+    ((rx-rune? "/" node)
+      (let ((parts (map (path-text file) (rx-nest-kids node))))
+        (If (Eq 1 (Sz parts)) (strWeld "/" (_0 parts))
+          (parse:join-str "/" parts))))
+    ((And (rx-rune? "." node) (Eq 0 (Sz (rx-nest-kids node)))) ".")
+    (else (fail file node "expected-path" node))))
+(define (path file node record?)
+  (define text (path-text file node))
+  (define (parse text)
+    (define result (Try (lambda (text) (force (quip:parse-path text))) text))
+    (If (Eq 1 (Hd result))
+      (fail file node "invalid-path" text) (_0 result)))
+  (cond
+    ((And record? (Eq text ".")) [])
+    ((Eq "/" (Load8 0 text))
+      (If record? (fail file node "record-path-must-be-relative" text)
+        (parse text)))
+    (else (parse (strWeld "/" text)))))
+
+;; Rebase quoted path tokens, including those nested inside typed data.
+;; Strings are untouched. The expansion always uses the caller's root.
+(define (rebase root node)
+  (cond
+    ((rx-leaf? node)
+      (let ((text (rx-leaf-str node)))
+        (If (And (Eq "quip" (rx-leaf-shape node))
+              (Eq "'~/" (bits:size-nat 24 text)))
+          (rx-leaf (rx-span node) "quip"
+            (strWeld "'" (quip:print-path
+              (Weld root (quip:parse-path (Rsh text 16))))))
+          node)))
+    ((rx-nest? node)
+      (rx-nest (rx-span node) (rx-nest-color node) (rx-nest-rune node)
+        (map (rebase root) (rx-nest-kids node))))
+    ((rx-juxt? node)
+      (rx-juxt (rx-span node) (map (rebase root) (rx-juxt-kids node))))
+    (else node)))
+
+;; Restrict surface syntax as well as typed nodes: reflection, casts, lets,
+;; lambdas and method calls must not acquire a second meaning in seed files.
+(define (type-syntax? ast)
+  (define tag (_0 ast))
+  (cond
+    ((Eq tag "s_span") (type-syntax? (_2 ast)))
+    ((Eq tag "s_ref") 1)
+    ((Eq tag "s_var") 1)
+    ((Eq tag "s_tapp") (all type-syntax? (_1 ast)))
+    ((Eq tag "s_trow") (all type-syntax? (_1 ast)))
+    (else 0)))
+
+(define (constructor-syntax? ast)
+  (define tag (_0 ast))
+  (cond
+    ((Eq tag "s_span") (constructor-syntax? (_2 ast)))
+    ((Eq tag "s_ref") 1)
+    ((Eq tag "s_var") 1)
+    ((Eq tag "s_relvar") 1)
+    ((Eq tag "s_spec") (And (constructor-syntax? (_1 ast))
+      (all type-syntax? (_2 ast))))
+    (else 0)))
+(define (data-syntax? ast)
+  (define tag (_0 ast))
+  (cond
+    ((Eq tag "s_span") (data-syntax? (_2 ast)))
+    ((Eq tag "s_lit") 1)
+    ((Eq tag "s_literal") 1)
+    ((Eq tag "s_relvar") 1)
+    ((Eq tag "s_row") (all data-syntax? (_1 ast)))
+    ((Eq tag "s_app") (And (constructor-syntax? (_1 ast))
+      (all data-syntax? (_2 ast))))
+    (else 0)))
+;; Constructor heads are data atoms, never callable closures. No codegen,
+;; global lookup or arbitrary application is available on this path.
+(define (data-value file node tc)
+  (define tag (Hd tc))
+  (cond
+    ((Eq tag "TC_LIT") (subject:tc-lit-val tc))
+    ((Eq tag "TC_ROW")
+      (let ((head (subject:tc-row-hd tc)))
+        (If (IsNat head)
+          (foldl (lambda (out item) (out (data-value file node item)))
+            head (subject:tc-row-items tc))
+          (fail file node "non-data-constructor" head))))
+    (else (fail file node "only-data-constructors-are-allowed" (Hd tc)))))
+
+(define (scope images file imports)
+  (define layers
+    (map (lambda (node)
+      (define name (path-text file node))
+      (define found (find (lambda (pair) (Equal name (_0 pair))) images))
+      (If found (driver:perc-subject (Unpin (_1 (_0 found))))
+        (fail file node "module-not-in-build" name))) imports))
+  (Ifz (Sz layers) (error ["namespace-seed" file "missing-import"]) 0)
+  (DeepSeq (map subject:sut-context layers) 0)
+  (define first (_0 layers))
+  (define unit (subject:sut-context first))
+  (define context (contexts:module-context unit))
+  (define base (builtins:for-context context))
+  (define headed (driver:make-head-mounts context (_3 unit) base
+    (map Pin layers) (map (lambda (layer) [layer []]) layers) []))
+  (elab:compiler-for-mounts (_1 headed) (_0 headed)))
+
+;; -> [[absolute-record-path [[literal-slot-path pail] ...]] ...]
+(define (read images root file text)
+  (define parsed (Try (lambda (text) (force (rex:ParseRexNormFile text))) text))
+  (define tree (If (Eq 1 (Hd parsed))
+    (error ["namespace-seed" file "invalid-rex" (_0 parsed)]) (_0 parsed)))
+  (define top (statements tree))
+  (define imports (filter (rx-rune? "-") top))
+  (define compiler
+    (scope images file (map (lambda (node)
+      (define kids (children node))
+      (If (Eq 1 (Sz kids)) (_0 kids)
+        (fail file node "expected-one-import" kids))) imports)))
+  (define (value node)
+    (define checked (Try (lambda (ignored)
+      (define ast (sast:parse-val-sast (rebase root node)))
+      (Ifz (data-syntax? ast) (fail file node "expected-data-value" ast) 0)
+      (define result (elab:elab-value compiler ast))
+      (define typed (_1 result))
+      ;; Type checks thread through the returned compiler. Force that side
+      ;; too, and require the native pail type, independent of import names.
+      (define checked (elab:ensure-subtype (_0 result)
+        (elab:env-with-span (rx-span node) elab:empty-env)
+        (subject:tc-ty typed) nt:tpail "seed slot must be a pail"))
+      (Seq checked (force (data-value file node typed)))) 0))
+    (If (Eq 1 (Hd checked))
+      (fail file node "invalid-slot-value" (_0 checked)) (_0 checked)))
+  (define (record out parent node)
+    (Ifz (rx-rune? "+" node) (fail file node "expected-record" node) 0)
+    (define kids (children node))
+    (Ifz (Sz kids) (fail file node "missing-record-path" node) 0)
+    (define here (Weld parent (path file (_0 kids) 1)))
+    (If (find (lambda (pair) (Equal here (_0 pair))) out)
+      (fail file node "duplicate-record" here) 0)
+    (define body (drop 1 kids))
+    (define slots
+      (foldl (lambda (slots item)
+        (If (rx-rune? "+" item) slots
+          (let ((parts (If (rx-rune? "=" item) (children item)
+                        (fail file item "expected-slot-or-record" item))))
+            (If (Ne 2 (Sz parts)) (fail file item "expected-slot-and-value" parts) 0)
+            (define key (path file (_0 parts) 0))
+            (If (find (lambda (pair) (Equal key (_0 pair))) slots)
+              (fail file item "duplicate-slot" key)
+              (snoc [key (value (_1 parts))] slots))))) [] body))
+    (foldl (lambda (acc child) (record acc here child))
+      (snoc [here slots] out) (filter (rx-rune? "+") body)))
+  (Seq (If (Sz imports) compiler 0) (force (foldl (lambda (out node)
+    (If (rx-rune? "-" node) out (record out root node))) [] top))))
+
+;; Later chunks override individual slots. Empty records ensure existence.
+(define (merge-pairs combine old new)
+  (foldl (lambda (out pair)
+    (define prior (find (lambda (entry) (Equal (_0 entry) (_0 pair))) out))
+    (If prior
+      (map (lambda (entry) (If (Equal (_0 entry) (_0 pair))
+        [(_0 entry) (combine (_1 entry) (_1 pair))] entry)) out)
+      (snoc pair out))) old new))
+(define (compose chunks)
+  (force (foldl (merge-pairs (merge-pairs (lambda (old new) new))) [] chunks)))
+
+;; Use the build's map operations, preserving its nominal ABI identities.
+(define (records runtime chunks)
+  (define empty (driver:get-perc ["myth" "new"] runtime))
+  (define sing (driver:get-perc ["myth" "sing"] runtime))
+  (define meld (driver:get-perc ["myth" "meld"] runtime))
+  (force (map (lambda (pair)
+    [(_0 pair) (foldl (lambda (out slot)
+      (meld (sing (_0 slot) (_1 slot)) out)) empty (_1 pair))])
+    (compose chunks))))
+
+(define (load runtime images root files)
+  (records runtime (map (lambda (file)
+    (read images root file (read-text-file file))) files)))
+
+(#export read compose records load)

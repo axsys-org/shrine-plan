@@ -99,3 +99,26 @@ A saved world already contains its resume program and launches directly, without
 the bootstrap REPL. Its services receive new host resources on each process
 start; source updates arrive through filesystem scans and the saved compiler
 hand.
+
+For a persistent world's first boot, the launcher records an `initializing`
+descriptor with a unique attempt token. After saving the prepared root, Eden
+writes that token to a checkpoint receipt before starting actors. The launcher
+promotes the descriptor to `ready` when it sees the matching receipt. On the
+next launch it checks this receipt before replacing the staged source tree:
+incomplete initialization is rebuilt, while a checkpointed world resumes even
+if service startup failed. This boundary does not depend on probing the REPL
+or interpreting service readiness as evidence that the root was saved.
+
+## Fresh-world namespace data
+
+`src/namespace/*.seed.rex` supplies Eden's initial records: roots, service
+explanations, and cell registries. Reaver's `namespace-seed` reader imports the
+build's existing type definitions and accepts only typed data. It composes all
+chunks before passing them to `eden/boot`, which adds behavior closures and the
+chosen HTTP configuration and commits the complete set once. The root is an
+ordinary record; bootstrap no longer manufactures a Pact application manifest
+or runs a series of mount events to create these defaults.
+
+Application activation and service startup remain separate later phases. Resume
+and live core reload do not reapply seed files. See
+[the chunk format](../../src/namespace/README.md) for composition and path rules.

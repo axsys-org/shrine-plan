@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from tool_context import CORE, EXTRAS, BAG, fixture_repository
+from tool_context import CORE, EXTRAS, BAG
 import unittest
 import tempfile
 import json

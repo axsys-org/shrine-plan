@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from eden_mounts import catalog, select, runtime_specs, ScanBridge, prepare, runtime_literal
+from eden_world import begin_world, read_world, write_world, CHECKPOINT
 from eden_runtime import startup_ready, startup_failed, terminal_exit_status
 
 
@@ -38,6 +39,40 @@ class MountTests(unittest.TestCase):
         (folder / 'mount.json').write_text(json.dumps(data))
         return folder
 
+    def test_initializing_world_keeps_configuration_without_claiming_a_checkpoint(self):
+        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
+        saved = read_world(self.root)
+        self.assertEqual(saved['state'], 'initializing')
+        self.assertEqual(saved['mounts'], ['probe'])
+        self.assertEqual(saved['port'], 8450)
+        self.assertNotEqual(begin_world(self.root, ['probe'], 8450, '0x11', []), attempt)
+
+    def test_checkpoint_receipt_recovers_after_launcher_interruption(self):
+        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
+        (self.root / 'src').mkdir()
+        receipt = self.root / 'src' / CHECKPOINT
+        receipt.write_text(attempt[:-1])
+        self.assertEqual(read_world(self.root)['state'], 'initializing')
+        receipt.write_text(attempt)
+        self.assertEqual(read_world(self.root)['state'], 'ready')
+        self.assertNotIn('attempt', json.loads((self.root / 'world.json').read_text()))
+        receipt.unlink()
+        self.assertEqual(read_world(self.root)['state'], 'ready')
+
+    def test_receipt_from_an_old_attempt_cannot_complete_a_new_boot(self):
+        attempt = begin_world(self.root, [], 8450, '0x11', [])
+        (self.root / 'src').mkdir()
+        (self.root / 'src' / CHECKPOINT).write_text(attempt)
+        begin_world(self.root, [], 8450, '0x11', [])
+        self.assertEqual(read_world(self.root)['state'], 'initializing')
+
+    def test_legacy_descriptors_remain_resumable_and_invalid_state_is_rejected(self):
+        write_world(self.root, dict(mounts=[], port=8450, node='0x11'))
+        self.assertEqual(read_world(self.root)['state'], 'ready')
+        write_world(self.root, dict(mounts=[], port=8450, node='0x11', state='unknown'))
+        with self.assertRaisesRegex(ValueError, 'invalid lifecycle state'):
+            read_world(self.root)
+
     def test_resume_prepares_hosts_without_requiring_source_files(self):
         self.bag('saved', modules={'saved': 'missing.foil'})
         mounts = select(self.root, ['saved'])
@@ -56,14 +91,14 @@ class MountTests(unittest.TestCase):
         self.assertEqual(select(self.root, []), [])
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
-    def test_descriptor_bytes_and_entrypoint_positions(self):
+    def test_descriptor_bytes_and_named_fields(self):
         import test_runner as runner
         bag = self.bag('example', modules={'example': 'main.foil'},
                        http={'module': 'example', 'entry': ['example', 'http']},
                        description='quotes " and slash \\ and café' * 400)
         source = self.root / 'src'
         shutil.copytree(runner.ROOT / 'src', source)
-        specs = runtime_specs([(select(self.root, ['example'])[0], bag, [], None)], source)
+        specs = runtime_specs([(select(self.root, ['example'])[0], bag, ['session token'], None)], source)
         (source / 'expected.json').write_text(specs[0][2])
         work = self.root / 'worker'
         template = Path(os.environ['TEST_TEMPLATE']) if os.environ.get('TEST_TEMPLATE') else runner.stage(os.environ['WISP'], False, 60)
@@ -71,8 +106,20 @@ class MountTests(unittest.TestCase):
         script = '\n'.join([
             '(#bind std (#module std))', '(#import std)',
             '(#bind reef (#module reef))',
+            '(#bind newtype (#module newtype))', '(#import newtype)',
+            '(#bind eden (#module eden))',
+            '(define MountSpec eden:MountSpec)',
+            '(define MountHook eden:MountHook)',
             '(define spec (_0 ' + runtime_literal(specs) + '))',
-            '(define good (And (Eq (Sz spec) 15) (And (Eq (_2 spec) (reef:read-text-file "expected.json")) (Equal (_6 spec) ["example" ["example" "http"]]))))',
+            '(define stripped (MountSpec.=host-arguments [] spec))',
+            '(define good (And (Eq (Sz spec) 14)',
+            '  (And (Eq (MountSpec.manifest spec) (reef:read-text-file "expected.json"))',
+            '  (And (Equal (MountSpec.name spec) "example")',
+            '  (And (Equal (MountHook.module (MountSpec.http spec)) "example")',
+            '  (And (Equal (MountHook.entry (MountSpec.http spec)) ["example" "http"])',
+            '  (And (Equal (MountSpec.terminal spec) 0)',
+            '  (And (Equal (MountSpec.host-arguments stripped) [])',
+            '       (Equal (MountSpec.=host-arguments ["session token"] stripped) spec)))))))))',
             '(print (If good "MOUNT-ENCODING-PASS" "MOUNT-ENCODING-FAIL"))',
             '(print "TEST-RUN-DONE")', ''])
         code, complete, _ = runner.run_process([os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_'], work, script, 60)
@@ -185,10 +232,10 @@ class MountTests(unittest.TestCase):
         selected = select(self.root, ['reader'])
         source = self.root / 'runtime'; source.mkdir()
         specs = runtime_specs([(m, m.root, [], None) for m in selected], source)
-        self.assertEqual(specs[-1][12], ['/reader', '/reader/style.css'])
-        self.assertEqual(specs[-1][13], 1)
+        self.assertEqual(specs[-1][11], ['/reader', '/reader/style.css'])
+        self.assertEqual(specs[-1][12], 1)
         self.assertEqual(specs[-1][5:7], [[], []])
-        self.assertEqual(specs[0][13], 0)
+        self.assertEqual(specs[0][12], 0)
 
     def test_workspace_schema_rejects_invalid_contracts(self):
         bag = self.workspace_bag()
@@ -291,7 +338,7 @@ class MountTests(unittest.TestCase):
         self.assertTrue((folder / 'cli.foil').exists())
         source = self.root / 'src'; source.mkdir()
         spec = runtime_specs([(mount, folder, [], None)], source)[0]
-        self.assertEqual(spec[14], ['apps/terminal_demo/cli', ['terminal', 'main']])
+        self.assertEqual(spec[13], ['apps/terminal_demo/cli', ['terminal', 'main']])
         launcher = Path(__file__).with_name('eden')
         for flags, error in ((['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
                              (['--world', str(self.root / 'world'), '--terminal', 'terminal-demo'], 'currently supports HTTP'),

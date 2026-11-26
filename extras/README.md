@@ -56,7 +56,6 @@ legacy declarative source bags; they had no Eden startup entrypoint.
   returning a scan bag and string arguments, `scan(root, bag)` for preparation on
   explicit scans, and `check(url, node, timeout)` for integration checks. Register
   companion cleanup on the supplied `ExitStack`.
-- `inspection`: selects the bounded inspection and journal response renderer.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 
@@ -68,8 +67,20 @@ HTTP handler closures remain pinned until explicitly installed or reloaded.
 Published assets update through the source publication path. No watcher or
 automatic migration runs.
 
-With `x/eden --world DIR`, bootstrap saves the prepared namespace before starting
-actors. Resume launches that saved code and namespace, restarts filesystem and
+Fresh boot registers all source mounts, installs the compiler hand, and submits
+initial scans through the same admission and publication path used by the
+filesystem foot. Each mount must publish successfully before application
+installation and service startup.
+
+With `x/eden --world DIR`, `world.json` records `initializing` until bootstrap
+saves the prepared namespace and writes a checkpoint receipt, before starting
+actors. An interrupted initialization is rebuilt on the next launch; a failure
+after that checkpoint resumes the saved world. The launcher checks the receipt
+before refreshing its source tree, so it can recover completion even if it died
+before marking the descriptor `ready`. Older descriptors without a lifecycle
+state are treated as ready.
+
+Resume launches that saved code and namespace, restarts filesystem and
 HTTP feet and every mount's `start` hook, then requests source scans through Helm.
 The saved compiler hand processes scan results just as it does during a running
 session. Unchanged sources reuse their publication; invalid changes record a
@@ -112,9 +123,18 @@ only deployed Goo view consumer; SRS and Grove-dev retain domain/development
 behavior without Goo views. See the
 [application integration guide](mounts/explorer/APPLICATION-INTEGRATION.md).
 
-The extras test runner assembles a disposable test fixture tree from core and the
-flat descriptors. That compatibility layout exists only inside the test worker.
-The production bootstrap reads namespace source snapshots through mount mappings.
-Runners default to core in the parent of `extras/`; `--core-root` or
-`SHRINE_CORE_ROOT` can select another core checkout. `migration.json` records
-the original core paths and their destinations relative to this directory.
+Debugger and SRS declaration tests and debugger transport fixtures call
+`eden:prepare` with captured mount bags. Seeds, source scans, compiler hands,
+publication, and activation follow the production path; synthetic paging data
+is supplied only after preparation. Fixtures capture the real host-built assets
+and route registrations too.
+`python3 x/test_runner.py debugger-boot` boots the unmodified debugger mounts,
+builds their assets, and checks pages, journal reads, physical reads, and assets
+over HTTP. This smoke test is part of the normal core test inventory.
+
+The remaining extras unit tests assemble a disposable fixture tree from core
+and the flat descriptors. That compatibility layout exists only inside the
+unit-test worker. Runners default to core in the parent of `extras/`;
+`--core-root` or `SHRINE_CORE_ROOT` can select another core checkout.
+`migration.json` records the original core paths and their destinations relative
+to this directory.

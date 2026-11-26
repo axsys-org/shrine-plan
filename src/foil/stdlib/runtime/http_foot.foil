@@ -1,11 +1,6 @@
 - vanes
-- stdlib/runtime/goo/runtime
-- stdlib/runtime/grove/dev
 - stdlib/runtime/helm
 - stdlib/runtime/reads/assets
-- stdlib/runtime/reads/inspect
-- stdlib/runtime/reads/physical
-- stdlib/runtime/reads/value
 
 ' --- http_response ---
 
@@ -51,6 +46,14 @@
     \ rec=res[myth]
     ^ maybe[http_response]
     > (./known t) rec .none
+    = done=maybe[command_hand/result]
+        > (./some held) t.get(command_hand/slot) .none
+        > result=command_hand/result held .none
+        | ./some result
+    ? done
+     > (./some result)
+      | ./some (http_response result.status (str/to_atom result.body)
+          "application/json; charset=utf-8")
     = status t.nat_at(['res_status] 0)
     ? status
       | ./some
@@ -87,175 +90,116 @@
     : method=str target=str body=str
   + action
     & http_foot/action/snapshot
-      http_foot/action/snapshot_bat
-      http_foot/action/interact_bat
-      http_foot/action/transact
-      http_foot/action/interact
-      http_foot/action/develop
+      http_foot/action/invoke
       http_foot/action/reply
       http_foot/action/bytes
       http_foot/action/bat
-      http_foot/action/asset
-      http_foot/action/install
-      http_foot/action/write
       http_foot/action/commit
-      http_foot/action/commit_many
-      http_foot/action/batch
-      http_foot/action/batch_told
-      http_foot/action/told
       http_foot/action/stream
       http_foot/action/broadcast
       http_foot/action/join
       http_foot/action/after
       http_foot/action/wait
-      http_foot/action/journal
-      http_foot/action/value
-      http_foot/action/physical
-      http_foot/action/inspect
-    + snapshot_bat
-      : read={\ namespace}[nat any nat]
-    + interact_bat
-      : query=goo_runtime/request encode={\ json}any
     + bat
       : status=nat body=any ctype=nat
     + snapshot
       ' Read callback evaluated in the connection actor against a captured snapshot.
-      : read={\ namespace}[nat str]
-    + transact
-      : run={\ namespace}[namespace nat str]
-    + interact
-      : query=goo_runtime/request
-    + develop
-      : query=grove_dev/request
+      : read={\ namespace}http_foot/answer
+    + invoke
+      ' A published hand receives data and commits its durable result.
+      : handler=path input=pail
     + reply
       : response=http_response
-    + asset
-      : home=path name=str mime=nat
     + bytes
       : status=nat body=nat ctype=nat
-    + install
-      : source=path version=nat target=path back=str
-    + write
-      : pax=path wit=writ back=str
     + commit
-      ' One write. The foot admits or rejects it, then calls done with
-      ' the result (none, or the rejection) to build the response.
-      : pax=path wit=writ done={\ maybe[pail]}http_response
-    + commit_many
-      ' Several writes admitted whole or refused whole as one event
-      ' (one journal entry); answered like commit.
-      : writes=row[[pax=path wit=writ]] done={\ maybe[pail]}http_response
-    + batch
-      ' One commit returns its exact snapshot. The connection runs finish
-      ' against that snapshot, with no second read or intervening-write race.
-      : writes=row[[pax=path wit=writ]] finish={\ maybe[pail] namespace}[nat str]
-    + batch_told
-      ' A batch, plus one line for the open streams. After the commit,
-      ' told runs on the new state and returns the line to send; an
-      ' empty string sends nothing.
-      : writes=row[[pax=path wit=writ]] finish={\ maybe[pail] namespace}[nat str] told={\ maybe[pail] namespace}str
-    + told
-      ' A read that also sends a fixed line to the open streams. Nothing
-      ' is written to the journal.
-      : read={\ namespace}[nat str] line=str
+      ' Commands are data. Finish runs in the connection actor against the
+      ' exact acknowledgement, after persistence and binding delivery.
+      : expected=maybe[feet/revision] commands=row[foot_command]
+        finish={\ feet/result/committed}http_foot/action
     + stream
       ' A GET that stays open. The connection sends the event-stream
       ' head, registers with the fan-out, and then writes each line it
       ' is given until the socket closes. Commits never wait for it.
       :
     + broadcast
-      ' One line for every open stream, from a connection to the foot.
-      : line=str
+      ' Publish a line, then continue in the connection actor.
+      : line=str next=http_foot/action
     + join
       ' A stream connection registering itself with the foot (its
       ' handle rides as the capability).
       :
     + after
-      ' A snapshot whose answer decides the next action: a read that
-      ' feeds a write, in one request.
-      : read={\ namespace}[nat str] next={\ nat str}http_foot/action
+      ' Compose transport operations locally; no continuation crosses the gateway.
+      : action=http_foot/action next={\ http_foot/answer}http_foot/action
     + wait
       : record=myth
-    + journal
-      : before=maybe[nat] limit=nat
-    + value
-      : query=value_read/request
-    + physical
-      : query=physical_read/request
-    + inspect
-      : query=inspect_read/request
   + task
     '  Helm messages and namespace actions from connections.
     & http_foot/routing_request
       runtime_reload/foot
       feet/init
-      feet/reply/fact
-      feet/reply/page
-      feet/reply/journal
-      feet/reply/value
-      feet/reply/physical
-      feet/reply/inspect
-      feet/reply/asset
-      feet/reply/snapshot
-      feet/reply/committed
+      feet/fact
+      feet/reply
       http_foot/capture
       http_foot/submit
-      http_foot/action/broadcast
+      http_foot/broadcast
       http_foot/action/join
       http_foot/action/wait
-      http_foot/action/journal
-      http_foot/action/value
-      http_foot/action/physical
-      http_foot/action/inspect
-      http_foot/action/asset
+      http_foot/action/invoke
+  + broadcast
+    : line=str
   + capture
     :
   + submit
     : expected=maybe[feet/revision] commands=row[foot_command]
   + snapshot
     \ foot=nat
-    ^ feet/reply/snapshot
+    ^ feet/result/snapshot
     ; (SendCaps foot (http_foot/capture) [0])
-    = ;[reply caps] (Recv[feet/reply/snapshot] 0)
+    = ;[reply caps] (Recv[feet/reply] 0)
     ; (helm/close_caps caps)
-    reply
+    > body=feet/result/snapshot reply.body
+      (http_foot/snapshot (error (pails/t "Expected snapshot reply")))
+    body
   + commit
     \ foot=nat expected=maybe[feet/revision] commands=row[foot_command]
-    ^ feet/reply/committed
+    ^ feet/result/committed
     ; (SendCaps foot (http_foot/submit expected commands) [0])
-    = ;[reply caps] (Recv[feet/reply/committed] 0)
+    = ;[reply caps] (Recv[feet/reply] 0)
     ; (helm/close_caps caps)
-    reply
-  + read
-    \ foot=nat read={\ namespace}[nat str]
-    ^ http_response
-    = ;snapshot (http_foot/snapshot foot)
-      result=[nat str]
-        ? (Try read snapshot.state)
-         > (./ok answer) answer
-         > (./err _) [500 "Snapshot read failed"]
-      [status body] result
-    | http_response status (str/to_atom body) "application/json; charset=utf-8"
-  + transact
-    \ foot=nat run={\ namespace}[namespace nat str]
-    ^ http_response
-    = ;snapshot (http_foot/snapshot foot)
-    ? (feet/plan run snapshot.state)
-     > (./err result)
-      = [status body] result
-      (http_driver/response status body)
-     > (./ok result)
-      = [commands status body] result
-      = ;reply (http_foot/commit foot (./some snapshot.revision) commands)
-      ? reply.err
-       > (./some why) (http_driver/response 409 (http_foot/reason why))
+    > body=feet/result/committed reply.body
+      (http_foot/commit (error (pails/t "Expected commit reply")) expected commands)
+    body
+  + json_snapshot
+    \ read={\ namespace}[nat str]
+    ^ http_foot/action
+    | ./snapshot
+      \ state=namespace
+      ^ http_foot/answer
+      = result=[nat str]
+          ? (Try read state)
+           > (./ok answer) answer
+           > (./err _) [500 "Snapshot read failed"]
+        [status body] result
       | http_response status (str/to_atom body) "application/json; charset=utf-8"
+  + bat_snapshot
+    \ read={\ namespace}[nat any nat]
+    ^ http_foot/action
+    | ./snapshot
+      \ state=namespace
+      ^ http_foot/answer
+      = result=[nat any nat]
+          ? (Try read state)
+           > (./ok answer) answer
+           > (./err _) [500 (wire_proto/failure "Snapshot read failed") "application/x-protobuf"]
+        [status body mime] result
+      | http_foot/action/bat status body mime
   + answer
     & http_response http_foot/action/bytes http_foot/action/bat
   + pending
-    ' Text r<serial> keys belong to ordinary HTTP namespace records.
-    ' Numeric serial keys correlate read-only helm requests.
-    : key=iota conn=nat
+    ' /request wires correlate replies; /wait wires follow durable records.
+    : wire=path conn=nat
   + fault
     : reason=str
   + crlf
@@ -686,81 +630,54 @@
      > (./bat status body ctype) (http_foot/encode_bat status body ctype)
      > (./bytes status body ctype) (http_foot/encode_bytes status body ctype)
   + perform
-    ' Callbacks run only in this connection actor. The coordinator routes
-    ' correlated data requests and replies; it never forwards callbacks.
     \ foot=nat action=http_foot/action
     ^ nat
+    | http_foot/encode_answer (http_foot/resolve foot action)
+  + resolve
+    ' Only this connection actor evaluates continuations. The coordinator
+    ' receives data requests and routes their correlated replies.
+    \ foot=nat action=http_foot/action
+    ^ http_foot/answer
     ? action
      > (./snapshot read)
-      | http_foot/encode (http_foot/read foot read)
-     > (./snapshot_bat read)
       = ;snapshot (http_foot/snapshot foot)
-        result=[nat any nat]
-          ? (Try read snapshot.state)
-           > (./ok answer) answer
-           > (./err _) [500 (wire_proto/failure "Snapshot read failed") "application/x-protobuf"]
-        [status body mime] result
-      | http_foot/encode_bat status body mime
-     > (./transact run)
-      | http_foot/encode (http_foot/transact foot run)
-     > (./interact query)
-      | http_foot/encode (http_foot/transact foot (goo_runtime/run query))
-     > (./develop query)
-      | http_foot/encode (http_foot/transact foot (grove_dev/run query))
-     > (./interact_bat query encode)
-      = ;snapshot (http_foot/snapshot foot)
-        [candidate status body] (goo_runtime/run_value query snapshot.state)
-      ? !(and (ge status 200) (lt status 300))
-        | http_foot/encode_bat status (encode body) "application/x-protobuf"
-      ? (feet/plan (\ ignored=namespace [candidate status ""]) snapshot.state)
-       > (./err result)
-        = [code why] result
-        (http_foot/encode (http_driver/response code why))
-       > (./ok result)
-        = [commands code ignored] result
-        = ;reply (http_foot/commit foot (./some snapshot.revision) commands)
-        ? reply.err
-         > (./some why) (http_foot/encode (http_driver/response 409 "Commit rejected"))
-        | http_foot/encode_bat status (encode body) "application/x-protobuf"
-     > (./commit pax wit done)
-      = ;reply (http_foot/commit foot .none [(task/vine pax wit)])
-      | http_foot/encode (done reply.err)
-     > (./commit_many writes done)
-      = ;reply (http_foot/commit foot .none [(task/vines writes)])
-      | http_foot/encode (done reply.err)
-     > (./install source version target back)
-      = ;reply (http_foot/commit foot .none [(foot_command/install source version target)])
-      | http_foot/encode
-        ? reply.err
-         > .none (http_driver/back back)
-         > (./some why) (http_driver/response 409 "Installation rejected; refresh the template")
-     > (./write pax wit back)
-      = ;reply (http_foot/commit foot .none [(task/vine pax wit)])
-      | http_foot/encode
-        ? reply.err
-         > .none (http_driver/back back)
-         > (./some why) (http_driver/response 409 "Namespace write rejected")
-     > (./batch writes finish)
-      = ;reply (http_foot/commit foot .none [(task/vines writes)])
-        [status body] (finish reply.err reply.state)
-      | http_foot/encode (http_response status (str/to_atom body) "application/json; charset=utf-8")
-     > (./batch_told writes finish told)
-      = ;reply (http_foot/commit foot .none [(task/vines writes)])
-        [status body] (finish reply.err reply.state)
-        line (told reply.err reply.state)
-      ; (? line.len (Send foot (http_foot/action/broadcast line)) 0)
-      | http_foot/encode (http_response status (str/to_atom body) "application/json; charset=utf-8")
-     > (./told read line)
-      = ;ready (http_foot/encode (http_foot/read foot read))
-      ; (? line.len (Send foot (http_foot/action/broadcast line)) 0)
-      ready
-     > (./after read next)
-      = ;answer (http_foot/read foot read)
-      | http_foot/perform foot (next answer.status (http_foot/body_text answer))
-     > (./reply response) (http_foot/encode response)
-     > (./bat status body ctype) (http_foot/encode_bat status body ctype)
-     > (./bytes status body ctype) (http_foot/encode_bytes status body ctype)
-    | http_foot/encode_answer (http_foot/ask foot action)
+      ? (Try read snapshot.state)
+       > (./ok answer) answer
+       > (./err _) (http_driver/response 500 "Snapshot read failed")
+     > (./commit expected commands finish)
+      = ;reply (http_foot/commit foot expected commands)
+      | http_foot/resolve foot (finish reply)
+     > (./after first next)
+      = ;answer (http_foot/resolve foot first)
+      | http_foot/resolve foot (next answer)
+     > (./broadcast line next)
+      ; (? line.len (Send foot (http_foot/broadcast line)) 0)
+      | http_foot/resolve foot next
+     > (./reply response) response
+     > value=http_foot/action/bat value
+     > value=http_foot/action/bytes value
+    | http_foot/ask foot action
+  + respond
+    \ answer=http_foot/answer
+    ^ http_foot/action
+    ? answer
+     > response=http_response (./reply response)
+     > value=http_foot/action/bat value
+     > value=http_foot/action/bytes value
+  + redirect
+    \ back=str failure=str reply=feet/result/committed
+    ^ http_foot/action
+    | ./reply (? reply.err.is_some (http_driver/response 409 failure) (http_driver/back back))
+  + write
+    \ target=path command=writ back=str
+    ^ http_foot/action
+    | ./commit .none [(task/vine target command)]
+      (http_foot/redirect back "Namespace write rejected")
+  + install
+    \ source=path version=nat target=path back=str
+    ^ http_foot/action
+    | ./commit .none [(foot_command/install source version target)]
+      (http_foot/redirect back "Installation rejected; refresh the template")
   + routing
     : plan={\ nat}http_foot/planned
       connect={\ nat http_foot/planned nat}nat
@@ -796,59 +713,14 @@
     ^ nat
     ; (Send conn response)
     | CloseHandle conn
-  + render_reload
-    : resume={\ any}nat
-  + render_job
-    : result=either[iota inspect_read/result]
-  + render_message
-    & http_foot/render_job
-      http_foot/render_reload
-  + inspect_renderer
-    ' One renderer retains the immutable Grove registry, not a fresh actor
-    ' and transferred renderer closure per request. The foot/coordinator
-    ' remains free to acknowledge writes and deliver bounded reads.
-    \ render={\ either[iota inspect_read/result]}http_response self=nat
-    ^ nat
-    % ignored=nat 0
-    = ;[message caps] (Recv[http_foot/render_message] 0)
-    ? message
-     > swapped=http_foot/render_reload
-      ; (helm/close_caps caps)
-      = resume swapped.resume
-      | resume self
-     > job=http_foot/render_job
-      ; (http_foot/render_answer render job.result caps)
-      | _ 0
-    | _ 0
-  + render_answer
-    \ render={\ either[iota inspect_read/result]}http_response
-      result=either[iota inspect_read/result] caps=row[nat]
-    ^ nat
-    = response
-        ? (Try render result)
-         > (./ok ready) ready
-         > (./err _) (http_driver/response 500 "Inspection rendering failed")
-    ; (http_foot/reply caps.at(0) response)
-    | 0
-  + value_error
-    \ reason=iota status=nat
-    ^ http_response
-    | http_response status (str/to_atom (value_read/error_json reason)) "application/json; charset=utf-8"
-  + value_response
-    \ result=either[iota value_read/chunk]
-    ^ http_response
-    ? result
-     > (./err reason) (http_foot/value_error reason (value_read/status reason))
-     > (./ok chunk)
-       = ;body (str/to_atom (value_read/json chunk))
-       | http_response 200 body "application/json; charset=utf-8"
-  + physical_response
-    \ result=either[iota str]
-    ^ http_response
-    ? result
-     > (./err reason) (http_foot/value_error reason (physical_projection/status reason))
-     > (./ok body)
-       | http_response 200 (str/to_atom body) "application/json; charset=utf-8"
+  + wire
+    \ serial=nat
+    ^ path
+    ['request ($u serial)]
+  + wait_wire
+    \ key=iota
+    ^ path
+    ['wait key]
   + wait_key
     \ request=nat
     ^ iota
@@ -860,18 +732,18 @@
     ^ [row[http_foot/pending] nat]
     ? (eq i pending.len) [left next]
     = item pending.at(i)
-    ? (maybe/is_some (dig_of item.key))
+    ? (!(pith_prefix '/wait item.wire))
       | _ i.inc left.snoc(item) next
     = response=maybe[http_response]
-        ? binding.get([item.key])
+        ? binding.get(item.wire.drop(1))
          > (./some version) (http_driver/result (./known (unpin version.myth)))
          > .none .none
     ? response
      > .none (_ i.inc left.snoc(item) next)
      > (./some ready)
       ; (http_foot/reply item.conn ready)
-      ; (Send initial.parent (feet/request/commit next .none
-          [(task/vine initial.home.snoc(item.key) .cull)]))
+      ; (Send initial.parent (feet/request (http_foot/wire next) (feet/query/commit .none
+          [(task/vine initial.home.weld(item.wire.drop(1)) .cull)])))
       | _ i.inc left next.inc
   + run
     \ initial=feet/init self=nat
@@ -891,36 +763,46 @@
         0
       ;fd (Listen port)
       ;pump (Spawn (http_foot/listener fd))
-      ;renderer (Spawn (http_foot/inspect_renderer config.inspect))
       ;streams (Spawn http_foot/fanout)
     ; (SendCaps pump root [0])
     ; (CloseHandle pump)
     ; (Trace "HTTP foot listening" 0)
-    | http_foot/continue config initial renderer streams 0 [] self
+    | http_foot/continue config initial streams 0 [] self
   + forward
-    \ request=nat reply=any pending=row[http_foot/pending]
+    \ wire=path reply=any pending=row[http_foot/pending]
     ^ row[http_foot/pending]
     | pending.fold []
       \ ;out=row[http_foot/pending] item=http_foot/pending
-      ? !(equal item.key ($u request)) out.snoc(item)
+      ? !(equal item.wire wire) out.snoc(item)
       ; (Send item.conn reply)
       ; (CloseHandle item.conn)
       out
   + continue
-    \ config=http_foot/config initial=feet/init renderer=nat
-      streams=nat next=nat waiting=row[http_foot/pending] self=nat
+    \ config=http_foot/config initial=feet/init streams=nat
+      next=nat waiting=row[http_foot/pending] self=nat
     ^ nat
     = routing | pin (http_foot/routing
         (http_foot/plan config) http_foot/connection
         http_foot/listener_continue)
     % serial=nat next pending=row[http_foot/pending] waiting
-    = ;[message caps] (Recv[http_foot/task] 0)
+    = ;[envelope caps] (Recv[http_foot/task] 0)
+      wire=path
+        > reply=feet/reply envelope []
+        reply.wire
+      message=any
+        ? envelope
+         > reply=feet/reply reply.body
+         > (http_foot/action/invoke handler input)
+          = root=path [initial.home.at(0) 'lib]
+          | http_foot/action/wait
+            (command_hand/card root.weld(handler) input)
+        envelope
     ? message
      > swapped=runtime_reload/foot
       ; (helm/close_caps caps)
       = resume swapped.resume
       | resume
-        [config initial renderer streams serial pending self]
+        [config initial streams serial pending self]
      > request=http_foot/routing_request
       ? (eq caps.len 0) (_ serial pending)
       ; (Send caps.at(0) routing)
@@ -929,57 +811,40 @@
      > request=http_foot/capture
       ? (eq caps.len 0) (_ serial pending)
       ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/snapshot serial))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) caps.at(0)))
+      ; (Send initial.parent (feet/request (http_foot/wire serial) (feet/query/snapshot)))
+      | _ serial.inc pending.snoc((http_foot/pending (http_foot/wire serial) caps.at(0)))
      > (http_foot/submit expected commands)
       ? (eq caps.len 0) (_ serial pending)
       ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/commit serial expected commands))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) caps.at(0)))
-     > reply=feet/reply/snapshot
+      ; (Send initial.parent (feet/request (http_foot/wire serial) (feet/query/commit expected commands)))
+      | _ serial.inc pending.snoc((http_foot/pending (http_foot/wire serial) caps.at(0)))
+     > (feet/result/snapshot revision state)
+      = reply (feet/result/snapshot revision state)
       ; (helm/close_caps caps)
-      = ;left (http_foot/forward reply.request reply pending)
+      = ;left (http_foot/forward wire (feet/reply wire reply) pending)
       | _ serial left
-     > reply=feet/reply/committed
+     > (feet/result/committed err revision state)
+      = reply (feet/result/committed err revision state)
       ; (helm/close_caps caps)
-      = ;remaining (http_foot/forward reply.request reply pending)
+      = ;remaining
+          ? (pith_prefix '/wait wire) pending
+          | http_foot/forward wire (feet/reply wire reply) pending
         empty=row[http_foot/pending] []
         ;left
           | remaining.fold empty
           \ ;out=row[http_foot/pending] item=http_foot/pending
-          ? !(and (equal item.key (http_foot/wait_key reply.request)) reply.err.is_some) out.snoc(item)
+          ? !(and (equal item.wire wire) reply.err.is_some) out.snoc(item)
           ; (http_foot/reply item.conn (http_foot/outcome reply.err))
           out
       | _ serial left
-     > (http_foot/action/asset home name mime)
-      ? (eq caps.len 0) (_ serial pending)
-      = conn caps.at(0)
-      ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/asset serial home name mime))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) conn))
-     > (feet/reply/asset request mime bytes)
-      ; (helm/close_caps caps)
-      = empty=row[http_foot/pending] []
-        ;left
-          | pending.fold empty
-          \ ;out=row[http_foot/pending] item=http_foot/pending
-          ^ row[http_foot/pending]
-          ? !(eq_iota item.key ($u request)) out.snoc(item)
-          ; (? bytes
-              > (./some body)
-                ; (Send item.conn (http_foot/action/bytes 200 body mime))
-                | CloseHandle item.conn
-              > .none (http_foot/reply item.conn (http_driver/response 404 "Asset not published")))
-          out
-      | _ serial left
-     > .join
+     > joined=http_foot/action/join
       ' a stream connection joining: its handle goes to the fan-out
       ? (eq caps.len 0) (_ serial pending)
       = joined=http_foot/stream_msg .join
       ; (SendCaps streams joined [caps.at(0)])
       ; (helm/close_caps caps)
       | _ serial pending
-     > (http_foot/action/broadcast line)
+     > (http_foot/broadcast line)
       ; (helm/close_caps caps)
       ; (Send streams (http_foot/stream_msg/line line))
       | _ serial pending
@@ -988,90 +853,10 @@
       = conn caps.at(0)
         key (http_foot/wait_key serial)
       ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/commit serial .none [(task/vine initial.home.snoc(key) (writ/make record))]))
-      | _ serial.inc pending.snoc((http_foot/pending key conn))
-     > (http_foot/action/journal before limit)
-      ? (eq caps.len 0) (_ serial pending)
-      = conn caps.at(0)
-      ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/journal serial before limit))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) conn))
-     > (http_foot/action/value query)
-      ? (eq caps.len 0) (_ serial pending)
-      = conn caps.at(0)
-      ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/value serial query))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) conn))
-     > (http_foot/action/physical query)
-      ? (eq caps.len 0) (_ serial pending)
-      = conn caps.at(0)
-      ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/physical serial query))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) conn))
-     > (http_foot/action/inspect query)
-      ? (eq caps.len 0) (_ serial pending)
-      = conn caps.at(0)
-      ; (helm/close_caps caps.drop(1))
-      ; (Send initial.parent (feet/request/inspect serial query))
-      | _ serial.inc pending.snoc((http_foot/pending ($u serial) conn))
-     > (feet/reply/inspect request result)
+      ; (Send initial.parent (feet/request (http_foot/wait_wire key) (feet/query/commit .none [(task/vine initial.home.snoc(key) (writ/make record))])))
+      | _ serial.inc pending.snoc((http_foot/pending (http_foot/wait_wire key) conn))
+     > (feet/fact revision binding)
       ; (helm/close_caps caps)
-      = empty=row[http_foot/pending] []
-        ;left
-          | pending.fold empty
-          \ ;out=row[http_foot/pending] item=http_foot/pending
-          ^ row[http_foot/pending]
-          ? !(eq_iota item.key ($u request)) out.snoc(item)
-          ; (SendCaps renderer (http_foot/render_job result) [item.conn])
-          ; (CloseHandle item.conn)
-          out
-      | _ serial left
-     > (feet/reply/physical request result)
-      ; (helm/close_caps caps)
-      = response
-          ? (Try http_foot/physical_response result)
-           > (./ok ready) ready
-           > (./err _) (http_foot/value_error 'read_failed 500)
-        empty=row[http_foot/pending] []
-        ;left
-          | pending.fold empty
-          \ ;out=row[http_foot/pending] item=http_foot/pending
-          ^ row[http_foot/pending]
-          ? !(eq_iota item.key ($u request)) out.snoc(item)
-          ; (http_foot/reply item.conn response)
-          out
-      | _ serial left
-     > (feet/reply/value request result)
-      ; (helm/close_caps caps)
-      = response
-          ? (Try http_foot/value_response result)
-           > (./ok ready) ready
-           > (./err _) (http_foot/value_error 'read_failed 500)
-        empty=row[http_foot/pending] []
-        ;left
-          | pending.fold empty
-          \ ;out=row[http_foot/pending] item=http_foot/pending
-          ^ row[http_foot/pending]
-          ? !(eq_iota item.key ($u request)) out.snoc(item)
-          ; (http_foot/reply item.conn response)
-          out
-      | _ serial left
-     > (feet/reply/journal request result)
-      ; (helm/close_caps caps)
-      = response
-          ? (Try config.journal result)
-           > (./ok ready) ready
-           > (./err _) (http_driver/response 500 "Journal rendering failed")
-        empty=row[http_foot/pending] []
-        ;left
-          | pending.fold empty
-          \ ;out=row[http_foot/pending] item=http_foot/pending
-          ^ row[http_foot/pending]
-          ? !(eq_iota item.key ($u request)) out.snoc(item)
-          ; (http_foot/reply item.conn response)
-          out
-      | _ serial left
-     > (./fact revision binding)
       = ;[left next] (http_foot/finish initial binding pending serial)
       | _ next left
     ; (helm/close_caps caps)
@@ -1081,8 +866,6 @@
     : prefix=str plan={\ http_foot/request nat}http_foot/action
   + config
     : routes=row[http_foot/route]
-      inspect={\ either[iota inspect_read/result]}http_response
-      journal={\ either[iota helm/journal_page]}http_response
   + asset
     : url=str bytes=nat mime=str
   + asset_body
@@ -1096,8 +879,6 @@
   + empty
     ^ http_foot/config
     | http_foot/config []
-      (\ ignored (http_driver/response 404 "Not found"))
-      (\ ignored (http_driver/response 404 "Not found"))
   + matches
     \ prefix=str url=str
     ^ bool
@@ -1166,7 +947,13 @@
     ^ http_foot/action
     ? (eq idx bindings.len) original
     = [route name] bindings.at(idx)
-    ? (equal route url) (./asset home name mime)
+    ? (equal route url)
+      | ./snapshot
+        \ state=namespace
+        ^ http_foot/answer
+        ? (mount_assets/read home name state)
+         > (./some bytes) (http_foot/action/bytes 200 bytes mime)
+         > .none (http_driver/response 404 "Asset not published")
     | _ idx.inc
   + live_assets
     ' Only manifest-declared asset URLs use the published mount bundle.

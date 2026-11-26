@@ -73,9 +73,24 @@ def main():
     > route=goo/route route_value [500 "route identity changed"]
     ? !(equal route.name "kept") [500 "route value changed"]
     > (./some lore_value) record.get('/lore) [500 "missing compiler lore"]
-    > doc=compiler_lore lore_value [500 "compiler lore identity changed"]
+    > doc=lore lore_value [500 "lore identity changed"]
     ? !(equal doc.head "kept") [500 "compiler lore value changed"]
     [200 value.s.cat(diag.message)]
+  + hand
+    ^ command_hand/grant
+    | command_hand/grant
+      \ input=pail state=namespace
+      > number=pails/n input [state 400 "Expected number"]
+      = target=path [state.self 'user 'hand_value]
+      > (./ok first) (grove_install/change target
+          (writ/make (myth/sing '/value number)) state)
+        [state 409 "First write failed"]
+      = value (sovereign_peek_value target first).fil.fall(myth/new)
+        next_number value.nat_at('/value 0).inc
+      > (./ok next) (grove_install/change target
+          (writ/poke (myth/sing '/value (pails/n next_number))) first)
+        [state 409 "Second write failed"]
+      [next 200 (str/cat_all [next_number.show ":" read_fuel.show])]
   + http
     \ files=row[[str nat]] state=namespace
     ^ http_foot/config
@@ -83,23 +98,29 @@ def main():
       route
         \ request=http_foot/request now=nat
         ^ http_foot/action
+        ? (equal request.target "/probe/hand")
+          | ./invoke '/apps/probe/main/probe/hand
+            (pails/n (nat/parse request.body).fall(0))
+        ? (equal request.target "/probe/hand-read")
+          | http_foot/json_snapshot (probe/read [state.self 'user 'hand_value] 0)
         ? (equal request.method "POST")
           = record (myth/sing '/value (pd (nat/parse request.body).fall(0)))
             record record.put('/json (json/str "json"))
             record record.put('/lint (lint/diag rex/zero_span "rule" "warning" "lint"))
             record record.put('/template (grove_template 1 []))
             record record.put('/route (goo/route "kept" [] []))
-            record record.put('/lore (compiler_lore .true "kept" [] []))
-          | ./commit target
-            (writ/make record)
-            (\ err (http_driver/response (? err.is_some 409 200) "written"))
+            record record.put('/lore (lore "kept" [] []))
+          | ./commit .none [(task/vine target (writ/make record))]
+            (\ reply=feet/result/committed
+             ^ http_foot/action
+             | ./reply (http_driver/response (? reply.err.is_some 409 200) "written"))
         ? (equal request.target "/probe/typed")
-          | ./snapshot (probe/typed target 0)
+          | http_foot/json_snapshot (probe/typed target 0)
         ? (equal request.target "/probe/typed-history")
-          | ./snapshot (probe/typed target 1)
+          | http_foot/json_snapshot (probe/typed target 1)
         ? (equal request.target "/probe/fuel")
           | ./reply (http_driver/response 200 read_fuel.show)
-        | ./snapshot (probe/read target (? (equal request.target "/probe/history") 1 0))
+        | http_foot/json_snapshot (probe/read target (? (equal request.target "/probe/history") 1 0))
     | http_foot/add_routes [(http_foot/route "/probe" route)] http_foot/empty
 ''')
     types = checkout / 'src/foil/types.foil'
@@ -193,8 +214,11 @@ def main():
                 assert http('history') == '42'
                 assert http('typed') == 'jsonlint'
                 assert http('typed-history') == 'jsonlint'
+                assert http('hand-read') == '42'
             assert http('fuel') == '32768'
             print('HTTP route ready', flush=True)
+            assert http('hand', 41) == '42:32768'
+            print('Published hand committed sequential writes', flush=True)
             http('latest', 42)
             print('First write committed', flush=True)
             http('latest', 84)
@@ -218,6 +242,7 @@ def main():
                 "    ? (equal[path] target [state.self 'user 'kept]) .false\n" + marker))
             reload(True)
             retained()
+            assert http('hand', 41) == '42:32769'
             assert http('fuel') == '32769'
             http('latest', 999, status=409)
             retained()

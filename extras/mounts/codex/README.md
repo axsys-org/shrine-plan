@@ -39,7 +39,7 @@ console face at `/<node>/io/codex/kook/face`. Then the trusted start hook calls:
 This registers `codex_foot/run_with port token`. Credentials stay in the actor's
 initial closure. The running foot receives a data-only gateway. Build command
 records with `codex/start`, `codex/steer`, and `codex/interrupt`, and submit them
-using `feet/request/commit`; use the shared read requests for snapshots. There
+using `feet/query/commit`; use the shared read requests for snapshots. There
 are no privileged driver write helpers. Start takes a JSON input array, an
 options object, and an optional existing thread ID.
 
@@ -92,3 +92,6 @@ streaming, answering a request, and interrupting through HTTP.
 
 Run `node extras/mounts/codex/codex_ui_browser_tests.cjs` to check the
 browser submit handler, including form fields that shadow DOM properties.
+
+Solicited requests use `feet/request(wire, query)`; replies echo the same
+caller-relative path in `feet/reply(wire, result)`.

@@ -27,7 +27,6 @@ from html.parser import HTMLParser
 from debug_runtime_helpers import startup_failed
 from debug_transport_fixture import compiler_template, startup_source, require_declaration, RETURNED
 
-ROOT = fixture_repository()
 
 
 def key(*segments):
@@ -75,6 +74,7 @@ def main():
     if not args.wisp or not os.access(args.wisp, os.X_OK):
         parser.error('A working --wisp executable is required.')
     args.template = compiler_template(args.template, args.wisp)
+    ROOT = fixture_repository()
     work = pathlib.Path(tempfile.mkdtemp(prefix=f'shrine-physical-http-{args.scenario}-'))
     (work / 'snap').mkdir()
     shutil.copyfile(args.template / 'arena.dat', work / 'snap' / 'arena.dat')
@@ -206,7 +206,9 @@ def main():
             assert fields[key('zero')]['total'] == '0' and fields[key('zero')]['hex'] == ''
             assert fields[key('huge')]['total'] == '513' and fields[key('huge')]['complete'] is False
             assert fields[key('reference')]['pathKey'] == key('elsewhere')
-            assert fields[key('opaque')] == dict(type='opaque', reason='unsupported_type')
+            opaque = fields[key('opaque')]
+            assert opaque['type'] == 'opaque' and opaque['reason'] == 'unsupported_type'
+            assert 'Opaque as a field' in opaque['code'] and opaque['truncated'] is False
             assert fields[key('a', 'b')]['hex'] == b'one opaque slot key'.hex()
             assert page(collection='slots', limit=1, save='demo-first.json')['own'] == own
             continued = page(collection='slots', epoch=epoch, after='v1', limit=1, save='demo-after-empty.json')

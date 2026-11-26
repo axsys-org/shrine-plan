@@ -1,4 +1,5 @@
-' Proposed namespace seed format; the loader/writer is not implemented yet.
+' Namespace seed format; bootstrap reader: src/reaver/namespace-seed.rvr.
+' Live import and export contracts below are separate from fresh-world boot.
 ' Rex syntax, with Foil data values. Load under a caller-supplied root, normally
 ' [state.self]. This file describes current records, without namespace history.
 '
@@ -8,7 +9,7 @@
 ' Slot keys never inherit the enclosing record path: theme is ['theme], while
 ' /sys/lede is ['sys 'lede]. Multi-segment slot keys remain single slot keys.
 ' + . denotes the enclosing/root record itself. Empty records are significant.
-' ~/ inside a quoted path is a proposed extension: expand against the load root,
+' ~/ inside a quoted path expands against the load root,
 ' even inside nested records. Ordinary quoted absolute paths stay absolute.
 '
 ' Values use Foil literals, rows, and typed data constructors. The initial
@@ -16,7 +17,7 @@
 ' lambdas, and evaluation against records being loaded. Resolve constructors
 ' against this build's definitions; do not write case suffixes into the file.
 
-- lain_types
+- stdlib/base
 
 + config/shuin
   = /sys/lede (pails/t "Shuin configuration")

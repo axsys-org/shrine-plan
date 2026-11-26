@@ -178,7 +178,6 @@ def select(root, names):
     modules, roots, routes = {}, {}, {}
     core = Path(__file__).resolve().parent.parent / 'src/foil'
     reserved = {str(p.relative_to(core).with_suffix('')) for p in core.rglob('*.foil')}
-    inspection = None
     for mount in order:
         data = mount.manifest
         for name in data.get('modules', {}):
@@ -208,10 +207,6 @@ def select(root, names):
             if route in routes:
                 raise ValueError(f'Duplicate HTTP route {route}: {routes[route]} and {mount.name}')
             routes[route] = mount.name
-        if data.get('inspection'):
-            if inspection:
-                raise ValueError(f'Duplicate inspection renderer: {inspection} and {mount.name}')
-            inspection = mount.name
     return order
 
 
@@ -274,7 +269,6 @@ def runtime_specs(prepared, source_root):
                       [[u['root'], u['files'], u.get('prelude', 'stdlib/runtime')]
                        for u in data.get('grove', [])],
                       hook('activate'), hook('http'), hook('start'), args,
-                      int(bool(data.get('inspection'))),
                       dependencies(mount),
                       list(data.get('assets', {}).values()), workspace_routes(data),
                       int(bool(data.get('workspaces'))), hook('terminal')])
@@ -326,7 +320,7 @@ class ScanBridge:
         if hasattr(self, 'manifests'):
             current = json.loads((self.originals[name] / 'mount.json').read_text())
             keys = ('version', 'name', 'dependencies', 'modules', 'grove', 'assets', 'roots',
-                    'activate', 'http', 'start', 'terminal', 'host', 'routes', 'inspection', 'workspaces')
+                    'activate', 'http', 'start', 'terminal', 'host', 'routes', 'workspaces')
             if any(current.get(key) != self.manifests[name].get(key) for key in keys):
                 raise ValueError('Mount descriptor changed; restart Eden to change registrations')
             mount, prepared, module = self.scanners[name]

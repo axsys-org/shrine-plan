@@ -17,6 +17,7 @@ import threading
 import urllib.error
 import urllib.request
 from eden_mounts import catalog, select, prepare, runtime_specs, ScanBridge, runtime_literal
+from eden_world import read_world, begin_world
 from eden_runtime import terminal_exit_status, runtime_exit_status, startup_failed, startup_ready
 from eden_hands import parse_hand, start_hands
 from namespace_identity import parse_node_identity
@@ -49,20 +50,6 @@ def enter_environment(argv):
 
 def literal(value):
     return runtime_literal(value)
-
-
-def read_world(world):
-    """The descriptor a kept world's directory holds, or None for a new one."""
-    if world is None or not (world / 'world.json').is_file():
-        return None
-    try:
-        kept = json.loads((world / 'world.json').read_text())
-        mounts, port, node = kept['mounts'], kept['port'], kept['node']
-    except (ValueError, KeyError, TypeError) as error:
-        raise ValueError(f'{world / "world.json"} is not a world descriptor ({error})')
-    # The descriptor alone says a world is kept here; the runtime is the one
-    # that knows what a store looks like and complains if it is missing.
-    return {'mounts': list(mounts), 'port': int(port), 'node': str(node), 'hands': list(kept.get('hands', []))}
 
 
 def announce_world(url, work, kept, mounts, timeout):
@@ -126,18 +113,19 @@ def main():
     signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(143))
     try:
         world = args.world.resolve() if args.world else None
-        kept = read_world(world)
+        descriptor = read_world(world)
+        kept = bool(descriptor and descriptor['state'] == 'ready')
         hands = [parse_hand(text) for text in args.hand]
-        if kept:
-            given = {'--mount': (sorted(args.mount), sorted(kept['mounts'])) if args.mount else None,
-                     '--port': (args.port, kept['port']) if args.port is not None else None,
-                     '--node': (args.node, kept['node']) if args.node is not None else None,
-                     '--hand': (hands, kept.get('hands', [])) if args.hand else None}
+        if descriptor:
+            given = {'--mount': (sorted(args.mount), sorted(descriptor['mounts'])) if args.mount else None,
+                     '--port': (args.port, descriptor['port']) if args.port is not None else None,
+                     '--node': (args.node, descriptor['node']) if args.node is not None else None,
+                     '--hand': (hands, descriptor.get('hands', [])) if args.hand else None}
             for flag, pair in given.items():
                 if pair and pair[0] != pair[1]:
                     raise ValueError(f'{flag} differs from the world kept in {world} '
                                      f'({pair[1]}); omit it or pass the same')
-            mounts, port, node_text, hands = kept['mounts'], kept['port'], kept['node'], kept.get('hands', [])
+            mounts, port, node_text, hands = descriptor['mounts'], descriptor['port'], descriptor['node'], descriptor.get('hands', [])
         else:
             mounts, port, node_text = args.mount, args.port or 8130, args.node or '0x11'
         number, node = parse_node_identity(node_text)
@@ -177,6 +165,7 @@ def main():
             work = world
         else:
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
+        checkpoint = begin_world(world, mounts, port, node_text, hands) if world and not kept else ''
         # Live core reload republishes the local kernel; a shared /sys library is immutable.
         library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
         if not kept:
@@ -203,10 +192,9 @@ def main():
         shutil.copytree(ROOT / 'src', work / 'src')
         for mount in selected:
             shutil.rmtree(work / mount.name, ignore_errors=True)
-        if world and not kept:
-            (world / 'world.json').write_text(json.dumps(
-                {'mounts': mounts, 'port': port, 'node': node_text, 'hands': hands}) + '\n')
         with ExitStack() as cleanup:
+            if world:
+                cleanup.callback(read_world, world)
             with redirect_stdout(console):
                 prepared = prepare(selected, work, args.check, cleanup,
                                    {"node": node, "timeout": args.startup_timeout}, require_sources=not kept)
@@ -260,21 +248,10 @@ def main():
             if kept:
                 print(f'Resuming the world kept in {work}. Log: {log_path}', flush=True)
                 process = spawn(True)
-                # A saved world ignores its input; the boot repl, still the root
-                # when nothing was admitted since the boot, evaluates it and
-                # prints the probe, which says there is no saved world here.
-                process.stdin.write('(print "EDEN-REPL-ROOT")\n')
-                process.stdin.flush()
                 while True:
                     output = log_path.read_text(errors='replace')
                     if process.poll() is not None:
                         return runtime_exit_status(process.returncode, log_path) or 1
-                    if 'EDEN-REPL-ROOT' in output:
-                        print(f'No event was kept in {work} since its boot; booting it afresh.',
-                              flush=True)
-                        stop(process)
-                        process = None
-                        break
                     if startup_failed(output, 'EDEN-RESUMED'):
                         raise RuntimeError(output[-6000:])
                     if resumed(output) and listening():
@@ -294,8 +271,8 @@ def main():
                     install = f'(#bind opt (#module plangrm))\n(Install opt:compile{args.compiler})\n'
                 installer = '0' if args.compiler == 'none' else f'(Install opt:compile{args.compiler})'
                 start = 'start-terminal' if args.terminal else 'start-session'
-                terminal_name = ' ' + literal(args.terminal) if args.terminal else ''
-                server = '(_0 eden-started)'
+                launch_tail = ' ' + literal(args.terminal if args.terminal else checkpoint)
+                server = '(RunningWorld.helm eden-started)'
                 terminal_imports = '(#bind terminal (#module eden-terminal))\n(#bind driver (#module foil-new-env))\n' if terminal_mode else ''
                 script = install + terminal_imports + f'''(#bind eden (#module eden))
 (#bind bootstrap (#module foil-bootstrap))
@@ -304,6 +281,9 @@ def main():
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
+(define RunningWorld eden:RunningWorld)
 (#bind eden-wire (#module eden-wire))
 (define eden-node {number})
 (define (launch ignored)
@@ -311,7 +291,7 @@ def main():
   (define slot [("x" {number}) ("ts" "compiler") ("ts" "artifact")])
   (define system {'staged_library' if library else '(bootstrap:build-system (Pin eden:start) resolve slot)'})
   (define (install ignored) {installer})
-  [system (eden:{start} ("x" {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} install{terminal_name})])
+  [system (eden:{start} ("x" {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} install{launch_tail})])
 (#run (begin
 (Seq (define eden-session (Try launch 0)) 0)
 (Seq (define eden-system (_0 (_0 eden-session))) 0)
@@ -320,12 +300,12 @@ def main():
 (print ("EDEN-LAUNCH-RETURNED" eden-launched))
 '''
                 if control:
-                    script += f'(Seq (If (Eq 1 (Hd eden-launched)) 0 (eden-wire:start eden-system (_0 eden-launched) (\"x\" eden-node) {control.port} {literal(control.token)} (_2 eden-started) {port} {literal(specs)} {scan_port} {literal(scan_token)})) 0)\n'
+                    script += f'(Seq (If (Eq 1 (Hd eden-launched)) 0 (eden-wire:start eden-system (_0 eden-launched) (\"x\" eden-node) {control.port} {literal(control.token)} (RunningWorld.images eden-started) {port} {literal(specs)} {scan_port} {literal(scan_token)})) 0)\n'
                 result_path = work / 'src/.eden-terminal-result.json'
                 finished_path = work / 'src/.eden-terminal-finished'
                 if terminal_mode:
-                    core = '(eden:module (_2 eden-started) "stdlib/runtime")'
-                    entry = '(_1 eden-started)'
+                    core = '(eden:module (RunningWorld.images eden-started) "stdlib/runtime")'
+                    entry = '(RunningWorld.terminal eden-started)'
                     setup = ''
                     if args.repl:
                         setup = f'(If (Eq 1 (Hd eden-launched)) 0 (Seq ((driver:get-perc ["repl_foot" "install_console"] {core}) {server} ("x" eden-node) 16) 0))\n'
@@ -355,6 +335,8 @@ def main():
                 deadline = time.monotonic() + args.startup_timeout
                 while True:
                     output = log_path.read_text(errors='replace')
+                    if world:
+                        read_world(world)
                     if terminal_mode and finished_path.exists():
                         return terminal_exit_status(0, result_path, log_path)
                     if startup_failed(output, 'EDEN-LAUNCH-RETURNED'):

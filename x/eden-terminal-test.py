@@ -31,7 +31,7 @@ PROGRAM = r'''- stdlib/runtime
     \ server=nat arguments=row[str]
     ^ nat
     ; (terminal/say arguments.at(0))
-    = ;snapshot (feet/capture server 71)
+    = ;snapshot (feet/capture server '/terminal/read)
     ; (terminal/say "live> ")
     % ignored=nat 0
     ^ nat

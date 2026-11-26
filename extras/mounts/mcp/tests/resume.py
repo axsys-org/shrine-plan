@@ -36,12 +36,14 @@ class World:
         self.seq = 0
         self.lines = []
 
-    def boot(self, fail_start=False):
+    def boot(self, fail_start=False, fail_compile=False):
         command = [sys.executable, str(ROOT / 'x/eden'), '--mount', 'mcp', '--mount', 'probe',
                    '--extras-root', str(self.extras), '--port', str(self.port), '--world', str(self.directory)]
         env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
         if fail_start:
             env['EDEN_TEST_START_FAIL'] = '1'
+        if fail_compile:
+            env['EDEN_TEST_BOOT_FAIL'] = '1'
         t0 = time.perf_counter()
         log_start = Path(self.log.name).stat().st_size
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env, text=True)
@@ -193,7 +195,7 @@ def check(port, directory, timeout, count=20, node='0x11'):
         world.stop()
         log.close()
     # A world needs no application writes to resume. Bootstrap saves its initial
-    # root before starting services; the launcher probe remains for older stores.
+    # root before starting services and records checkpoint completion.
     empty = directory.parent / (directory.name + '-empty')
     log2 = (directory.parent / (empty.name + '.log')).open('w')
     world = World(empty, port, log2, timeout)
@@ -221,9 +223,15 @@ def check(port, directory, timeout, count=20, node='0x11'):
     (probe / 'host.py').write_text("""from pathlib import Path
 import uuid
 import os
+import shutil
 def prepare(root, work, check, cleanup, context):
     marker = 'fail' if os.environ.get('EDEN_TEST_START_FAIL') else uuid.uuid4().hex
     (Path(work).parent / 'restart-marker').write_text(marker)
+    if os.environ.get('EDEN_TEST_BOOT_FAIL'):
+        shutil.copytree(root, work)
+        source = work / 'probe.foil'
+        source.write_text(source.read_text() + '\\n+ broken_boot\\n  ^ missing_type\\n  0\\n')
+        return work, [marker]
     return root, [marker]
 """)
     fixture = Path(__file__).with_name('restart.foil').read_text()
@@ -234,6 +242,17 @@ def prepare(root, work, check, cleanup, context):
     world = World(changed, port, log3, timeout, extras=extras)
     try:
         try:
+            world.boot(fail_compile=True)
+            raise AssertionError('Expected invalid initial publication to fail')
+        except RuntimeError:
+            output = (changed / 'out.log').read_text()
+            expect('initial source compilation failed through the hand', 'Initial mount publication failed' in output, True)
+            expect('invalid initial publication starts no HTTP foot', 'HTTP foot listening' in output, False)
+            expect('failed initialization stays retryable', json.loads((changed / 'world.json').read_text())['state'], 'initializing')
+            expect('failed initialization produces no checkpoint receipt', (changed / 'src/.eden-checkpoint').exists(), False)
+        finally:
+            world.stop()
+        try:
             world.boot(fail_start=True)
             raise AssertionError('Expected the fixture service to refuse startup')
         except RuntimeError:
@@ -241,6 +260,7 @@ def prepare(root, work, check, cleanup, context):
                    'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
         finally:
             world.stop()
+        expect('retry reached a complete checkpoint before service failure', json.loads((changed / 'world.json').read_text())['state'], 'ready')
         world.boot()
         expect('the prepared root resumes after a failed first service start',
                'EDEN-RESUMED' in (changed / 'out.log').read_text(), True)

@@ -84,14 +84,14 @@ Create an immutable `requests/1` record:
 
 ```text
 /sys/req = hyp/request(instance_ref,
-    feet/request/commit(1, none,
+    feet/request(/write/1, feet/query/commit(none,
         [task/vine([child_identity, 'hello],
-            writ/poke({ /sys/lede: text("Hello") }))]))
+            writ/poke({ /sys/lede: text("Hello") }))])))
 ```
 
 The scheduler validates and executes the data-only guest commit and writes one
 `/sys/res`: `accepted(revision)`, `rejected(reason)`, or `page(query, value)`.
-`feet/request/peek` uses the same request envelope. Installation is a commit
+`feet/query/peek` uses the same request envelope. Installation is a commit
 containing a `foot_command/install` reference to a published template.
 Trusted host setup calls `hyp_runtime/apply` directly.
 Requests to stopped guests remain pending. Missing instances produce a

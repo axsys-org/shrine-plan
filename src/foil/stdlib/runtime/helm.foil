@@ -1,9 +1,5 @@
 - vanes
 - stdlib/runtime/grove/install
-- stdlib/runtime/reads/assets
-- stdlib/runtime/reads/inspect
-- stdlib/runtime/reads/physical
-- stdlib/runtime/reads/value
 
 ' --- helm ---
 
@@ -24,12 +20,6 @@
 +  helm
   '  Bootstrap holds the helm capability. Feet hold a fixed gateway
   '  accepting data-only snapshot, commit, and bounded read requests.
-  +  journal_page
-    '  One bounded physical /log snapshot at a captured sovereign epoch.
-    '  view contains only the displayed child keys, including keys whose
-    '  own record is absent or malformed. next is an exclusive epoch key.
-    : epoch=nat before=maybe[nat] limit=nat total=nat next=maybe[nat] view=axal[saga] target=path
-
   + startup
     + request
       & helm/startup/register helm/startup/register_scan
@@ -47,42 +37,8 @@
   +  member
     : pax=path actor=nat binding=axal[saga] endpoint=nat
 
-  + journal_key
-    \ entry=bee/kv[axal/k[tome]]
-    ^ bool
-    | maybe/is_some (dig_of entry.key)
-  + journal
-    ' Store-level fixture entry point; production supplies its authority.
-    \ before=maybe[nat] limit=nat state=sov
-    ^ either[iota helm/journal_page]
-    | helm/journal_at ['log] before limit state
-  + journal_at
-    ' Read limit+1 index children only, never the event descendants.
-    \ root=path before=maybe[nat] limit=nat state=sov
-    ^ either[iota helm/journal_page]
-    ? ((eq limit 0) || (gt limit 40)) (./err 'invalid_journal_limit)
-    = epoch state.top
-      source state.idx.dip(root)
-      bound=maybe[iota] before.run(dig_show)
-      selected source.kid.range_rev(bound limit.inc)
-    ? !(selected.all(helm/journal_key)) (./err 'invalid_journal_key)
-    = count (? (lt selected.len limit) selected.len limit)
-      next=maybe[nat]
-        ? (gt selected.len limit) (dig_of selected.at(count.dec).key)
-        .none
-      root_version (ass/saga epoch (tome/hist source.fil))
-      view
-        % i=nat 0 out=axal[saga] (axal/new[saga] root_version)
-        ? (eq i count) out
-        = entry selected.at(i)
-          child (unpin entry.val.held)
-          version (ass/saga epoch (tome/hist child.fil))
-          node (axal/new[saga] version)
-        | _ i.inc out.set_kid(out.kid_put(entry.key node))
-    | ./ok (helm/journal_page epoch before limit source.kid.size next view root)
-
   + commit
-    \ request=nat expected=maybe[feet/revision] commands=row[foot_command]
+    \ wire=path expected=maybe[feet/revision] commands=row[foot_command]
       state=namespace
     ^ [namespace feet/reply]
     = evaluate
@@ -95,7 +51,7 @@
         ? stale (./err 'revision_conflict)
         ? !(feet/literal commands 128 1048576) (./err 'executable_payload)
         ? !(feet/allowed commands state) (./err 'publication_requires_authority)
-        < next (feet/replay commands state)
+        < next (feet/execute commands state)
         | ./ok next
       result=either[iota namespace]
         ? (Try evaluate 0)
@@ -103,32 +59,27 @@
          > (./err _) (./err 'invalid_foot_request)
     ? result
      > (./err why)
-      [state (feet/reply/committed request (./some (feet/rejection why)) (feet/revision_of state) state)]
+      [state (feet/reply wire (feet/result/committed (./some (feet/rejection why)) (feet/revision_of state) state))]
      > (./ok next)
-      [next (feet/reply/committed request .none (feet/revision_of next) next)]
+      [next (feet/reply wire (feet/result/committed .none (feet/revision_of next) next))]
 
   + handle
     \ card=feet/request state=namespace
     ^ [namespace feet/reply]
-    ? card
-     > (./snapshot request)
-       [state (feet/reply/snapshot request (feet/revision_of state) state)]
-     > (./commit request expected commands)
-       | helm/commit request expected commands state
-     > (./peek car cas target)
-       [state (feet/reply/page target
-         (namespace/page car cas target state))]
-     > (./journal request before limit)
-       [state (feet/reply/journal request
-         (helm/journal_at [state.self 'log] before limit state.local))]
-     > (./value request query)
-       [state (feet/reply/value request (value_read/namespace_safe_read query state))]
-     > (./physical request query)
-       [state (feet/reply/physical request (physical_projection/namespace_safe_json query state))]
-     > (./asset request home name mime)
-       [state (feet/reply/asset request mime (mount_assets/read home name state))]
-     > (./inspect request query)
-       [state (feet/reply/inspect request (inspect_read/namespace_safe_read query state))]
+    = wire card.wire
+      result=feet/result
+        ? card.body
+         > .snapshot
+          | feet/result/snapshot (feet/revision_of state) state
+         > (./commit expected commands)
+          = [next reply] (helm/commit wire expected commands state)
+          reply.body
+         > (./peek car cas target)
+          | feet/result/page target (namespace/page car cas target state)
+    ? result
+     > committed=feet/result/committed
+      [committed.state (feet/reply wire result)]
+    [state (feet/reply wire result)]
 
   + access
     (@@ s)
@@ -214,7 +165,7 @@
          > .unknown (axal/new[saga] .none)
     ? (equal binding member.binding)
       out.snoc(member)
-    ; (Send member.actor (feet/reply/fact (revision state) binding))
+    ; (Send member.actor (feet/fact (revision state) binding))
     | out.snoc member.set_binding(binding)
 
   +  enroll_with
@@ -429,7 +380,7 @@
     | (feet/protected before).all
       \ root=path
       | equal (sovereign_care_value .z root before) (sovereign_care_value .z root after)
-  + replay
+  + execute
     ' Only original write commands enter this path. Reactions are recomputed.
     \ commands=row[foot_command] state=namespace
     ^ either[iota namespace]
@@ -457,185 +408,108 @@
        > (./some why) (./err why)
       ? moves.len (./err 'outbound_not_supported)
       | _ i.inc next
-  + planned_command
-    \ command=task/vine after=namespace
-    ^ foot_command
-    > (./make ignored) command.w command
-    = record (sovereign_care_value .x command.p after).fil.fall(myth/new)
-    > (./some held) record.get(grove_templates/source_slot) command
-    > reference=safe held command
-    | foot_command/install reference.path reference.ver command.p
-  + commands
-    ' Extract original commands, never convert derived changes into writes.
-    \ before=namespace after=namespace
-    ^ either[iota row[foot_command]]
-    ? !(and (equal before.self after.self) (equal before.system after.system))
-      | ./err 'planner_changed_authority
-    ? (lt after.local.top before.local.top) (./err 'planner_rewound_state)
-    % epoch=nat before.local.top.inc out=row[foot_command] []
-    ^ either[iota row[foot_command]]
-    ? (gt epoch after.local.top) (./ok out)
-    > (./known record) (after.local.x_at(epoch [after.self 'log ($u epoch)]))
-      | ./err 'planner_missing_event
-    > (./some held) record.get(['namespace_command])
-      | ./err 'planner_unrecorded_write
-    > original=namespace_command held (./err 'planner_invalid_command)
-    ? original.command
-     > (./hear _) (_ epoch.inc out)
-     > command=task/vine (_ epoch.inc out.snoc((feet/planned_command command after)))
-     > command=task/vines (_ epoch.inc out.snoc(command))
-  + plan
-    ' Runs in the caller. No callback or replacement namespace is sent.
-    \ run={\ namespace}[namespace nat str] state=namespace
-    ^ either[[nat str] [row[foot_command] nat str]]
-    = result=[namespace nat str]
-        ? (Try run state)
-         > (./ok result) result
-         > (./err _) [state 500 "Transaction planning failed"]
-      [candidate status body] result
-    ? !(and (ge status 200) (lt status 300)) (./err [status body])
-    ? (feet/commands state candidate)
-     > (./err why) (./err [409 (str/from_atom (iota_show why))])
-     > (./ok commands)
-      ? (feet/replay commands state)
-       > (./err why) (./err [409 (str/from_atom (iota_show why))])
-       > (./ok checked)
-        ? !(equal checked candidate) (./err [409 "Planner changed state outside its commands"])
-        | ./ok [commands status body]
   + capture
     ' Synchronous service-foot helper. Facts may precede the correlated reply.
-    \ parent=nat request=nat
-    ^ feet/reply/snapshot
-    ; (Send parent (feet/request/snapshot request))
+    \ parent=nat wire=path
+    ^ feet/result/snapshot
+    ; (Send parent (feet/request wire (feet/query/snapshot)))
     % ignored=nat 0
-    ^ feet/reply/snapshot
+    ^ feet/result/snapshot
     = ;[message caps] (Recv[feet/message[unit]] 0)
     ; (helm/close_caps caps)
-    ? message
-     > reply=feet/reply/snapshot
-      ? (eq reply.request request) reply (_ 0)
-    | _ 0
-  + transaction
-    ' Service callers wait for the commit acknowledgement before external I/O.
-    \ parent=nat request=nat run={\ namespace}[namespace nat str]
-    ^ [nat str]
-    = ;snapshot (feet/capture parent request)
-    ? (feet/plan run snapshot.state)
-     > (./err result) result
-     > (./ok result)
-      = [commands status body] result
-      ; (Send parent (feet/request/commit request (./some snapshot.revision) commands))
-      % ignored=nat 0
-      ^ [nat str]
-      = ;[message caps] (Recv[feet/message[unit]] 0)
-      ; (helm/close_caps caps)
-      ? message
-       > reply=feet/reply/committed
-        ? !(eq reply.request request) (_ 0)
-        ? reply.err
-         > .none [status body]
-         > (./some why)
-          = reason=str
-              ? why
-               > denied=feet/rejection (str/from_atom (iota_show denied.reason))
-              "commit_rejected"
-          [409 reason]
-      | _ 0
-  + transaction_pure
-    ' Explicit retry for pure service planners, never for the external operation.
-    \ parent=nat request=nat run={\ namespace}[namespace nat str]
-    ^ [nat str]
-    = ;[status body] (feet/transaction parent request run)
-    ? (eq body "revision_conflict")
-      | _ parent request run
-    [status body]
+    > reply=feet/reply message (_ 0)
+    ? !(equal reply.wire wire) (_ 0)
+    > result=feet/result/snapshot reply.body (_ 0)
+    result
+  + commit
+    ' Persistence and binding delivery precede this correlated result.
+    \ parent=nat wire=path expected=maybe[feet/revision]
+      commands=row[foot_command]
+    ^ feet/result/committed
+    ; (Send parent (feet/request wire
+        (feet/query/commit expected commands)))
+    % ignored=nat 0
+    ^ feet/result/committed
+    = ;[message caps] (Recv[feet/message[unit]] 0)
+    ; (helm/close_caps caps)
+    > reply=feet/reply message (_ 0)
+    ? !(equal reply.wire wire) (_ 0)
+    > result=feet/result/committed reply.body (_ 0)
+    result
+  + conflict
+    \ result=feet/result/committed
+    ^ bool
+    > (./some why) result.err .false
+    > denied=feet/rejection why .false
+    | equal[iota] denied.reason 'revision_conflict
+  + invoke
+    ' The hand result lives in the exact snapshot returned by commit.
+    \ parent=nat wire=path target=path source=path input=pail
+    ^ command_hand/result
+    = card (command_hand/card source input)
+      ;reply (feet/commit parent wire .none
+        [(task/vine target (writ/make card))])
+    ? reply.err.is_some (command_hand/result 409 "Command rejected")
+    | (command_hand/result_at target reply.state).fall
+      (command_hand/result 500 "Command did not produce a result")
   + rejection
     : reason=iota
   + init
     : ax=axal[saga] parent=nat home=path
   + message
-    ' Actor mailbox composition; the shared data protocol is reply below.
+    ' Facts are unsolicited. Every solicited result echoes its caller's wire.
     (@ t)
-    & feet/reply/fact feet/reply/page feet/reply/journal feet/reply/value
-      feet/reply/physical feet/reply/inspect feet/reply/asset
-      feet/reply/snapshot feet/reply/committed feet/init runtime_reload/foot t
+    & feet/reply feet/fact feet/init runtime_reload/foot t
+  + fact
+    : revision=feet/revision ax=axal[saga]
   + reply
-    & feet/reply/fact feet/reply/page feet/reply/journal feet/reply/value
-      feet/reply/physical feet/reply/inspect feet/reply/asset
-      feet/reply/snapshot feet/reply/committed
+    : wire=path body=feet/result
+  + result
+    & feet/result/page feet/result/snapshot feet/result/committed
     + snapshot
-      : request=nat revision=feet/revision state=namespace
+      : revision=feet/revision state=namespace
     + committed
-      : request=nat err=maybe[pail] revision=feet/revision state=namespace
-    + fact
-      : revision=feet/revision ax=axal[saga]
+      : err=maybe[pail] revision=feet/revision state=namespace
     + page
       : pax=path axe=res[axal[saga]]
-    + journal
-      : request=nat result=either[iota helm/journal_page]
-    + value
-      : request=nat result=either[iota value_read/chunk]
-    + physical
-      : request=nat result=either[iota str]
-    + asset
-      : request=nat mime=nat bytes=maybe[nat]
-    + inspect
-      : request=nat result=either[iota inspect_read/result]
   + settled
     ' State wrappers return the exact committed snapshot after reconciliation.
     \ reply=feet/reply state=namespace
     ^ feet/reply
-    ? reply
-     > (./committed request err revision ignored)
-      | feet/reply/committed request err (feet/revision_of state) state
+    ? reply.body
+     > (./committed err revision ignored)
+      | feet/reply reply.wire
+        (feet/result/committed err (feet/revision_of state) state)
     reply
   + request
-    & feet/request/commit feet/request/snapshot feet/request/peek
-      feet/request/journal feet/request/value feet/request/physical
-      feet/request/inspect feet/request/asset
+    ' A wire is caller-relative correlation data, never a reply destination.
+    : wire=path body=feet/query
     + accept
       \ message=any
       ^ maybe[feet/request]
-      ? message
-       > query=feet/request/commit (./some query)
-       > query=feet/request/snapshot (./some query)
-       > query=feet/request/peek (./some query)
-       > query=feet/request/journal (./some query)
-       > query=feet/request/value (./some query)
-       > query=feet/request/physical (./some query)
-       > query=feet/request/inspect (./some query)
-       > query=feet/request/asset (./some query)
+      > query=feet/request message .none
+      = body=any query.body
+      ? body
+       > value=feet/query/commit (./some query)
+       > value=feet/query/snapshot (./some query)
+       > value=feet/query/peek (./some query)
       .none
     + admitted
-      ' Whitelist shared requests without translating or widening authority.
+      ' Helm validates commit payloads and returns a correlated rejection.
       \ query=feet/request
       ^ bool
-      ? query
-       > commit=feet/request/commit .true
-       > read=feet/request/snapshot (feet/literal read 128 1048576)
-       > read=feet/request/peek (feet/literal read 128 1048576)
-       > read=feet/request/journal (feet/literal read 128 1048576)
-       > read=feet/request/value (feet/literal read 128 1048576)
-       > read=feet/request/physical (feet/literal read 128 1048576)
-       > read=feet/request/inspect (feet/literal read 128 1048576)
-       > read=feet/request/asset (feet/literal read 128 1048576)
-      .false
+      ? !(feet/literal query.wire 32 4096) .false
+      ? query.body
+       > commit=feet/query/commit .true
+      | feet/literal query.body 128 1048576
+  + query
+    & feet/query/commit feet/query/snapshot feet/query/peek
     + commit
-      : request=nat expected=maybe[feet/revision] commands=row[foot_command]
+      : expected=maybe[feet/revision] commands=row[foot_command]
     + snapshot
-      : request=nat
+      :
     + peek
       : car=care cas=maybe[nat] pax=path
-    + journal
-      : request=nat before=maybe[nat] limit=nat
-    + value
-      : request=nat query=value_read/request
-    + physical
-      : request=nat query=physical_read/request
-    + asset
-      : request=nat home=path name=str mime=nat
-    + inspect
-      : request=nat query=inspect_read/request
 
 + fs_scan
   ' A scanner can report a batch or a failure for one configured mount. It
@@ -643,7 +517,7 @@
   + result
     & fs/batch fs/failure
   + request
-    : request=nat mount=iota result=fs_scan/result
+    : wire=path mount=iota result=fs_scan/result
   + deliver
     ' Constructed only by the fixed scan gateway.
     : home=path query=fs_scan/request
@@ -678,13 +552,13 @@
       ? moves.len (./err 'outbound_not_supported)
       | ./ok next
   + answer
-    \ request=nat result=either[iota namespace] before=namespace
+    \ wire=path result=either[iota namespace] before=namespace
     ^ [namespace feet/reply]
     ? result
      > (./err why)
-      [before (feet/reply/committed request (./some (feet/rejection why)) (feet/revision_of before) before)]
+      [before (feet/reply wire (feet/result/committed (./some (feet/rejection why)) (feet/revision_of before) before))]
      > (./ok next)
-      [next (feet/reply/committed request .none (feet/revision_of next) next)]
+      [next (feet/reply wire (feet/result/committed .none (feet/revision_of next) next))]
   + submit
     \ root=path query=fs_scan/request state=namespace
     ^ [namespace feet/reply]
@@ -705,13 +579,13 @@
         ? (Try run 0)
          > (./ok result) result
          > (./err _) (./err 'invalid_scan_result)
-    | fs_scan/answer query.request result state
+    | fs_scan/answer query.wire result state
 
 + source_control
   ' The editor can request a fresh scan or inspect its resulting snapshot.
   ' This capability cannot submit source bytes or arbitrary mutations.
   + request
-    : request=nat home=path rescan=bool
+    : wire=path home=path rescan=bool
   + handle
     \ query=source_control/request state=namespace
     ^ [namespace feet/reply]
@@ -722,7 +596,7 @@
         ' Preserve the last published fingerprint: an unchanged scan reuses it.
         = input (myth/sing bond/pending (pails/b .true))
         | fs_scan/execute query.home (task/vine query.home (writ/poke input)) state
-    | fs_scan/answer query.request result state
+    | fs_scan/answer query.wire result state
   + gateway
     \ self=nat
     ^ nat

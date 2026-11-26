@@ -6,7 +6,7 @@
 `stop` checks the recorded PID/cwd/port ownership before stopping this controller.
 All artifacts are retained. No HTTP requests are made by this controller.
 """
-from tool_context import CORE, EXTRAS, BAG, fixture_repository
+from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
 from eden_mounts import select, prepare, runtime_specs, ScanBridge, runtime_literal

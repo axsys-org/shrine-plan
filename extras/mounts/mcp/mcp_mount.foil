@@ -59,26 +59,29 @@
         with=maybe[care] (? (eq with_text.len 0) .none (./some (mcp_mount/care with_text)))
         forward (maybe/is_some (mcp_rpc/field "after" args))
         who (mcp_rpc/text_at "who" args)
-      | ./snapshot (\ state=namespace (mcp_mount/events call.id self (mcp_rpc/num_at "before" 0 args) forward (mcp_rpc/num_at "after" 0 args) (mcp_rpc/num_at "limit" 40 args) with who state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/events call.id self (mcp_rpc/num_at "before" 0 args) forward (mcp_rpc/num_at "after" 0 args) (mcp_rpc/num_at "limit" 40 args) with who state))
     ? (and (equal name "mcp/read") (maybe/is_some (mcp_rpc/field "reads" args)))
       = many (mcp_mount/specs self (mcp_rpc/field "reads" args) args)
       ? (eq many.len 0) (mcp_mount/refuse call.id "reads: a list of reads, each a path or {path, care, case, formula, settings, limit, next, present}")
-      | ./snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
     ? (and (equal name "mcp/read") (maybe/is_some (mcp_rpc/field "paths" args)))
       = many (mcp_mount/specs self (mcp_rpc/field "paths" args) args)
       ? (eq many.len 0) (mcp_mount/refuse call.id "paths: a list of segmented namespace addresses")
-      | ./snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
     ? (equal name "mcp/read")
       ? (mcp_mount/read_spec self args args)
        > (./err why) (mcp_mount/refuse call.id why)
        > (./ok spec)
-        ? spec.present (./told (\ state=namespace (mcp_mount/read call.id spec state)) (mcp_mount/shown_line spec))
-        | ./snapshot (\ state=namespace (mcp_mount/read call.id spec state))
+        ? spec.present (./after (http_foot/json_snapshot (\ state=namespace (mcp_mount/read call.id spec state)))
+          (\ answer=http_foot/answer
+           ^ http_foot/action
+           | ./broadcast (mcp_mount/shown_line spec) (http_foot/respond answer)))
+        | http_foot/json_snapshot (\ state=namespace (mcp_mount/read call.id spec state))
     ?> (./some pax) (mcp_mount/target self first)
       | mcp_mount/refuse call.id mcp_mount/path_rule
     ? (equal name "mcp/history")
       = limit (mcp_rpc/num_at "limit" 10 args)
-      | ./snapshot (\ state=namespace (mcp_mount/history call.id pax limit state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/history call.id pax limit state))
     ? (equal name "mcp/write")
       = then (mcp_mount/wanted (mcp_mount/specs self (mcp_rpc/field "then" args) (json/obj [])))
         specs=row[json]
@@ -856,9 +859,13 @@
     ' asked for.
     \ id=json writes=row[[path writ]] tag=row[[path writ]] who=str then=row[mcp_mount/spec]
     ^ http_foot/action
-    | ./batch_told writes.weld(tag)
-        (\ outcome=maybe[pail] state=namespace (mcp_mount/finished id writes then outcome state))
-        (\ outcome=maybe[pail] state=namespace (mcp_mount/told_line writes who outcome state))
+    | ./commit .none [(task/vines writes.weld(tag))]
+      \ reply=feet/result/committed
+      ^ http_foot/action
+      = [status body] (mcp_mount/finished id writes then reply.err reply.state)
+        line (mcp_mount/told_line writes who reply.err reply.state)
+      | ./broadcast line
+        (./reply (http_response status (str/to_atom body) "application/json; charset=utf-8"))
   + told_line
     ' The line every open stream receives for an admitted write:
     ' {epoch, label, who, touched, with}, with the written records
@@ -1004,7 +1011,12 @@
           ? (mcp_mount/writes self filled)
            > (./ok writes) (mcp_mount/batch id writes tag who then)
            > (./err why) (mcp_mount/refuse id why)
-    | ./after read next
+    | ./after (http_foot/json_snapshot read)
+      \ answer=http_foot/answer
+      ^ http_foot/action
+      > response=http_response answer
+        (./reply (http_driver/response 500 "Expected snapshot response"))
+      | next response.status (http_foot/body_text response)
   + no_json
     ^ row[json]
     []
@@ -1212,7 +1224,8 @@
   + commit
     \ id=json pax=path wit=writ
     ^ http_foot/action
-    | ./commit pax wit (\ err=maybe[pail] (mcp_mount/written id pax err))
+    | ./commit .none [(task/vine pax wit)]
+      (\ reply=feet/result/committed (http_foot/action/reply (mcp_mount/written id pax reply.err)))
   + written
     \ id=json pax=path err=maybe[pail]
     ^ http_response

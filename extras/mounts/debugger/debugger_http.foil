@@ -4,19 +4,19 @@
 + debugger_http
   + debug_query
     \ target=str
-    ^ http_foot/action
+    ^ either[http_response inspect_read/request]
     = parts (http_foot/split 63 target)
       pax (browser_routes/target parts.at(0).slice(6 parts.at(0).len))
-      invalid (http_foot/action/reply (http_driver/response 400 "Invalid debugger query"))
+      invalid (either/err[http_response inspect_read/request] (http_driver/response 400 "Invalid debugger query"))
     ? (gt parts.len 2) invalid
     = fields (? (eq parts.len 2) (http_foot/fields parts.at(1)) [])
     % i=nat 0 seen=row[str] [] epoch=maybe[nat] .none
       children=maybe[path] .none slots=maybe[path] .none scope=iota 'document
-    ^ http_foot/action
+    ^ either[http_response inspect_read/request]
     ? (eq i fields.len)
       = continuation ((maybe/is_some children) || (maybe/is_some slots))
       ? (? continuation (maybe/is_none epoch) .false) invalid
-      | ./inspect (debugger_http/query pax epoch children slots scope)
+      | ./ok (debugger_http/query pax epoch children slots scope)
     = [key value] fields.at(i)
     ? (seen.any((\ known=str (equal[str] key known)))) invalid
     = next seen.snoc(key)
@@ -39,11 +39,11 @@
     invalid
 
   + journal_response
-    \ result=either[iota helm/journal_page]
+    \ result=either[iota journal_read/page]
     ^ http_response
     | debugger_http/journal_response_with .none result
   + journal_response_with
-    \ components=maybe[grove_app/binding] result=either[iota helm/journal_page]
+    \ components=maybe[grove_app/binding] result=either[iota journal_read/page]
     ^ http_response
     ? result
      > (./err reason)
@@ -66,7 +66,7 @@
           ? (eq_iota reason 'unknown_authority) 404
           ? (eq_iota reason 'read_failed) 500
           400
-      | http_foot/value_error reason status
+      | http_read/error reason status
      > (./ok read)
       > (./some registry) components
         | http_driver/response 503 "Grove debugger unavailable: install /app/debug."
@@ -91,24 +91,34 @@
     | inspect_read/request pax epoch children slots scope
       !outline !outline !(outline || preview) metadata
   + plan
-    \ assets=row[http_foot/asset] root=path
+    \ components=maybe[grove_app/binding] assets=row[http_foot/asset] root=path
       request=http_foot/request now=nat
     ^ http_foot/action
     = request | browser_routes/local_route root request
       url (http_foot/split 63 request.target).at(0)
     ? !(equal[str] request.method "GET")
+      ? (http_foot/route_is "/debug-read" url)
+        | ./reply (http_read/error 'method_not_allowed 405)
       | ./reply (http_driver/response 405 "GET required")
     ? (equal[str] url "/debug-read/value")
-      | browser_routes/value_query request.target
+      ? (browser_routes/value_query request.target)
+       > (./err response) (./reply response)
+       > (./ok query) (./snapshot (http_read/value query))
     ? (equal[str] url "/debug-read/physical")
-      | browser_routes/physical_query request.target
+      ? (browser_routes/physical_query request.target)
+       > (./err response) (./reply response)
+       > (./ok query) (./snapshot (http_read/physical query))
     ? (http_foot/route_is "/debug-read" url)
-      | ./reply (http_driver/response 404 "Not found")
+      | ./reply (http_read/error 'route_missing 404)
     ? (http_foot/route_is "/debug" url)
       = pax | browser_routes/target url.slice(6 url.len)
       ? (eq_pith pax ['log])
-        | browser_routes/journal_query request.target
-      | debugger_http/debug_query request.target
+        ? (browser_routes/journal_query request.target)
+         > (./err response) (./reply response)
+         > (./ok query) (./snapshot (debugger_http/journal components query))
+      ? (debugger_http/debug_query request.target)
+       > (./err response) (./reply response)
+       > (./ok query) (./snapshot (debugger_http/inspect components query))
     % idx=nat 0
     ^ http_foot/action
     ? (eq idx assets.len)
@@ -119,3 +129,19 @@
           (str/to_atom (http_foot/unbar item.bytes))
           (str/to_atom item.mime))
     | _ idx.inc
+
++ debugger_http
+  + journal
+    \ components=maybe[grove_app/binding] query=journal_read/request state=namespace
+    ^ http_foot/answer
+    = result (journal_read/read_at [state.self 'log] query.before query.limit state.local)
+    ? (Try (debugger_http/journal_response_with components) result)
+     > (./ok response) response
+     > (./err _) (http_driver/response 500 "Journal rendering failed")
+  + inspect
+    \ components=maybe[grove_app/binding] query=inspect_read/request state=namespace
+    ^ http_foot/answer
+    = result (inspect_read/namespace_safe_read query state)
+    ? (Try (debugger_http/debug_response components) result)
+     > (./ok response) response
+     > (./err _) (http_driver/response 500 "Inspection rendering failed")

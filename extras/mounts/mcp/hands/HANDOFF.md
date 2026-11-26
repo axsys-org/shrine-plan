@@ -177,8 +177,8 @@ reboot. 125 node tests: `node --test extras/mounts/explorer/tests/*.test.cjs`.
   (`src/reaver/eden.rvr:250-253`). No HTML parser in Foil; Firecrawl returns markdown, which is enough.
 - **Feet are the in-kernel loop.** A mount activation installs its home record before startup; its start hook calls
   `helm/startup/register home <foot>/run`. The foot receives `feet/init`, then
-  `feet/reply/fact revision binding` when its binding changes. It reads with
-  `feet/request/peek` or `feet/request/snapshot` and writes with `feet/request/commit`
+  `feet/fact revision binding` when its binding changes. It reads with
+  `feet/query/peek` or `feet/query/snapshot` and writes with `feet/query/commit`
   carrying original `task/vine`/`task/vines` commands and an optional expected revision.
   Planners run locally; no callback crosses into the helm. Binding updates precede
   the correlated commit reply. Only bootstrap holds the raw helm capability.
@@ -285,7 +285,7 @@ Pattern for every one (copy `extras/mounts/codex/`): a mount with `mount.json` (
 whose `prepare()` reads the keys from the environment and returns them as start arguments, `<hand>_mount.foil`
 whose `start` makes `/<node>/io/<hand>` and registers `<hand>_foot/run`, and the foot: a `Recv` loop reacting to
 `fact` (new request kids under its home) and to a tick from a helper actor, doing `Fetch` in a spawned worker,
-writing back with `feet/request/commit` containing a `task/vines` batch. Keep each Python hand running
+writing back with `feet/query/commit` containing a `task/vines` batch. Keep each Python hand running
 until its foot passes the same acceptance, then delete the Python file.
 
 1. **sync** (first: no model, pure I/O). Firecrawl `/scrape` with `formats: ["markdown"]`, split markdown at
@@ -617,3 +617,6 @@ Found on the way and fixed: `Writer.finish` replaced a recipient's note with the
 rerun wiped HDT's and Snowbird's ECHO, USPTO and "could supply" sentences); it appends now. A thing named twice
 sat in the first folder naming it, so the recipient's own prose placed the line and the judgement showed as
 "also": `relations_one` now puts the records beneath a thing before its bare slots (compiled after the demo).
+
+Solicited requests use `feet/request(wire, query)`; replies echo the same
+caller-relative path in `feet/reply(wire, result)`.

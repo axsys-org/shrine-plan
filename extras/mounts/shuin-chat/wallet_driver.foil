@@ -105,24 +105,26 @@
     = transfer (shuin_wallet/transfer hash raw sender recipient value fee state.instance "Ready to send" "")
     = history state.transfers.keep((\ prior=shuin_wallet/transfer !(eq prior.hash hash)))
     | state.set_transfers(history.take((? (gt history.len 19) 19 history.len)).cons(transfer)).set_phase("review").set_message("Review the addresses, amount and maximum fee, then send test ETH.")
-  + apply
-    \ sequence=nat self=iota writes=row[[path writ]] original=namespace
-    ^ [namespace nat str]
-    = root (sovereign_care_value .x (shuin_wallet/home self) original).fil.fall(myth/new)
-    ?> (./some held) root.get((shuin_wallet/schema self).snoc('machine)) [original 409 "Wallet removed"]
-    ?> current=shuin_wallet/machine held [original 409 "Wallet replaced"]
-    ? !(eq current.sequence sequence) [original 409 "Wallet changed"]
-    % rest=row[[path writ]] writes state=namespace original
-    ^ [namespace nat str]
-    ? !(rest.len) [state 200 "Committed"]
-    = [target command] rest.at(0)
-      command=writ
-        ?> (./make card) command command
-        ? (maybe/is_some (sovereign_care_value .x target state).fil) (writ/poke card)
-        command
-    ? (grove_install/change target command state)
-     > (./err why) [original 409 "Wallet write rejected"]
-     > (./ok next) (_ rest.drop(1) next)
+  + commands
+    \ sequence=nat self=iota writes=row[[path writ]] state=namespace
+    ^ either[str row[foot_command]]
+    = root (sovereign_care_value .x (shuin_wallet/home self) state).fil.fall(myth/new)
+    > (./some held) root.get((shuin_wallet/schema self).snoc('machine))
+      (./err "Wallet removed")
+    > current=shuin_wallet/machine held (./err "Wallet replaced")
+    ? !(eq current.sequence sequence) (./err "Wallet changed")
+    ' Each generated target is distinct; choose make/poke from this snapshot.
+    | ./ok
+      | writes.map
+        \ [target command]
+        | shuin_wallet_driver/command target command state
+  + command
+    \ target=path command=writ state=namespace
+    ^ foot_command
+    > (./make card) command (task/vine target command)
+    ? (maybe/is_some (sovereign_care_value .x target state).fil)
+      | task/vine target (writ/poke card)
+    | task/vine target command
   + account_write
     \ self=iota writes=row[[path writ]] account=shuin_wallet/account
     ^ row[[path writ]]
@@ -146,8 +148,15 @@
       writes=row[[path writ]] [[home (writ/poke (shuin_wallet/record self state))]]
       writes (row/fold[shuin_wallet/account row[[path writ]]] writes (shuin_wallet_driver/account_write self) state.accounts)
       writes (row/fold[shuin_wallet/transfer row[[path writ]]] writes (shuin_wallet_driver/transfer_write self) state.transfers)
-    = ;[status body] (feet/transaction_pure parent 0 (shuin_wallet_driver/apply state.sequence self writes))
-    | shuin_wallet/require (eq status 200) "Wallet commit rejected"
+    % attempt=nat 0
+    = wire=path ['wallet 'commit ($u state.sequence) ($u attempt)]
+      ;snapshot (feet/capture parent wire.snoc('snapshot))
+    > (./ok commands)
+      (shuin_wallet_driver/commands state.sequence self writes snapshot.state)
+      (error (pails/t "Wallet changed before commit"))
+    = ;reply (feet/commit parent wire (./some snapshot.revision) commands)
+    ? (feet/conflict reply) (_ attempt.inc)
+    | shuin_wallet/require !(reply.err.is_some) "Wallet commit rejected"
   + send
     \ port=nat parent=nat self=iota state=shuin_wallet/machine
     ^ shuin_wallet/machine

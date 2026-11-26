@@ -942,7 +942,13 @@ updates, and replies. Bootstrap registers services with `helm/startup/register`
 or `helm/startup/register_scan`. Each foot receives a fixed gateway and reply
 capability. Ordinary requests use namespace paths and protected-tree validation;
 the foot's home selects its binding subscription. Changed `%y` bindings arrive
-before the correlated write acknowledgement.
+before the correlated write acknowledgement. Requests and replies both carry a
+caller-relative `wire=path` and a query/result body. Facts use `feet/fact`.
+Wires select pending work, never authority or a reply actor. Simple callers
+submit commands directly; sequential application operations use data-only
+invocation records naming published `command_hand/grant` values under `/lib`.
+Their effects and durable results are guarded ordinary namespace work.
+The former callback planner and its journal command copies have been removed.
 
 `src/reaver/eden.rvr` compiles Eden and invokes it. In
 `src/foil/stdlib/runtime/eden.foil`, `eden/boot` builds the namespace and
@@ -951,8 +957,13 @@ before the correlated write acknowledgement.
 acknowledging a changed state. Registration is explicit and in memory.
 Incomplete cascades and unsupported outbound moves reject atomically.
 
-The filesystem foot submits scan data through `fs_scan`; bootstrap installs the
-compiler hand that reacts to those inputs. Editor rescans use `source_control`.
+The filesystem foot submits scan data through `fs_scan`. Fresh bootstrap
+registers source mounts, installs the compiler hand, then submits initial scans
+through that same path. Every mount must publish successfully before application
+installation or services start. Persistent worlds remain `initializing` until
+the runtime saves the prepared root and writes a matching checkpoint receipt;
+the launcher then marks them `ready`. Incomplete initialization retries from
+scratch; checkpointed worlds resume. Editor rescans use `source_control`.
 Privileged runtime replacement uses the separate `runtime_reload` capability.
 
 Run `x/check foil:tests/helm foil:tests/http_foot` and
