@@ -1,0 +1,234 @@
+- stdlib/runtime/repl/language
+- stdlib/runtime/presentation/namespace_console
+
++ repl_console
+  + pager
+    : children=bool pax=path epoch=nat after=path
+  + context
+    : handler=nat bindings=row[repl_language/binding] cwd=path pager=maybe[repl_console/pager]
+  + value
+    & repl_console/value/number repl_console/value/text
+    + number
+      : value=nat
+    + text
+      : value=str
+  + initial
+    \ self=iota handler=nat
+    ^ repl_console/context
+    | repl_console/context handler [] [self] .none
+  + text
+    \ context=repl_console/context text=str
+    ^ [repl_console/context repl_console/value]
+    [context (repl_console/value/text text)]
+  + unwrap
+    (@ a)
+    \ result=either[iota a]
+    ^ a
+    ? result
+     > (./ok value) value
+     > (./err reason)
+      ? (iota_eq reason 'epoch_conflict) (repl/fail[a] "listing changed; rerun :ls or :inspect")
+      | repl/fail[a] "namespace: ".cat((str/from_atom (iota_show reason)))
+  + parse_path
+    \ text=str
+    ^ path
+    > (./some pax) (path_parse text) (repl/fail[path] "invalid namespace path")
+    pax
+  + resolve
+    \ current=path text=str
+    ^ path
+    = parts (str/split_byte 47 text)
+      start=path (? (eq text.at(0) 47) [] current)
+      result=path
+        | parts.fold start
+        \ out=path part=str
+        ? ((equal part "") || (equal part ".")) out
+        ? (equal part "..") out.take(out.len.dec)
+        | out.weld((repl_console/parse_path "/".cat(part)))
+    ? (gt result.len 128) (repl/fail[path] "invalid namespace path")
+    result
+  + snapshot
+    \ pax=path epoch=maybe[nat] after=maybe[path] children=bool operations=bool state=namespace
+    ^ [nat any nat]
+    = ;answer (repl/force (namespace_console/read pax epoch after children operations state))
+    [200 (repl_console/held (pin answer)) 0]
+  + read
+    \ context=repl_console/context pax=path epoch=maybe[nat] after=maybe[path] children=bool operations=bool
+    ^ namespace_console/snapshot
+    = ;reply (repl_io/namespace context.handler (feet/gift/snapshot_bat 0 (repl_console/snapshot pax epoch after children operations)))
+    > answer=feet/task/binary reply (repl/fail[namespace_console/snapshot] "namespace read failed")
+    ? !(eq answer.status 200) (repl/fail[namespace_console/snapshot] "namespace read failed")
+    ' The typed carrier crosses an opaque binary transport, without ABI reflection.
+    > held=repl_console/held answer.body (repl/fail[namespace_console/snapshot] "invalid namespace snapshot")
+    | repl_console/unwrap (unpin held.result)
+  + held
+    : result=pin[either[iota namespace_console/snapshot]]
+  + slot_line
+    \ compact=bool entry=[path pin[pail]]
+    ^ str
+    = [key held] entry
+    | namespace_console/slot_text key held compact
+  + inspection
+    \ snapshot=namespace_console/snapshot after=maybe[path]
+    ^ [maybe[path] nat str]
+    = selected=[maybe[path] nat str]
+        ? (namespace_console/record snapshot)
+         > (./err reason) [.none 0 ""]
+         > (./ok held)
+          = page (namespace_console/slots_record held after)
+          [page.next page.total (str/join (str/from_atom 10) (page.entries.map((repl_console/slot_line .true))))]
+      [next count slots] selected
+      parts=row[str]
+        [(namespace_console/metadata_text snapshot)
+         (namespace_console/operations_text snapshot) slots]
+    [next count (str/join (str/from_atom 10) (parts.filter((\ text=str (gt text.len 0)))))]
+  + listing
+    \ context=repl_console/context children=bool pax=path epoch=maybe[nat] after=maybe[path]
+    ^ [repl_console/context repl_console/value]
+    = ;snapshot (repl/force (repl_console/read context pax epoch (? children after .none) children !(children)))
+      selected=[maybe[path] nat str]
+        ? children [snapshot.next snapshot.total (namespace_console/children_text snapshot)]
+        | repl_console/inspection snapshot after
+      [next count body] selected
+      pager=maybe[repl_console/pager] (next.run((\ key=path (repl_console/pager children pax snapshot.epoch key))))
+      text (str/cat_all [(namespace_console/header snapshot) (str/from_atom 10) body
+        (? body.len (str/from_atom 10) "") count.show (? children " children" " slots")
+        (? (maybe/is_some next) "; :more" "")])
+    | repl_console/text (repl_console/context context.handler context.bindings context.cwd pager) text
+  + print_entries
+    \ handler=nat entries=row[[path pin[pail]]]
+    ^ nat
+    % i=nat 0
+    ? (eq i entries.len) 0
+    ; (repl_io/output handler (repl_console/slot_line .false entries.at(i)).cat((str/from_atom 10)))
+    | _ i.inc
+  + print_slots
+    \ handler=nat held=pin[myth] page=namespace_console/slot_page
+    ^ nat
+    ; (repl_console/print_entries handler page.entries)
+    > (./some after) page.next 0
+    | repl_console/print_slots handler held (namespace_console/slots_record held (./some after))
+  + help
+    ^ str
+    | str/join (str/from_atom 10)
+      [":help                         commands and examples"
+       ":pwd                          canonical current path"
+       ":cd PATH                      change current path"
+       ":ls [PATH]                    page of physical children"
+       ":inspect [PATH]               metadata, operations and slot previews"
+       ":pp [PATH] [SLOT]              multiline value; default slot /sys/content"
+       ":ppp [PATH]                    every slot from one record snapshot"
+       ":more                         next page of the last listing"
+       "Paths: / is the composed root; relative paths start at :pwd."
+       "Examples: :ls / | :inspect io/repl/foot | :ppp io/repl/foot"
+       "Read-only physical inspection; values are bounded previews, never invoked."]
+  + command
+    & repl_console/command/help repl_console/command/pwd repl_console/command/cd
+      repl_console/command/ls repl_console/command/inspect repl_console/command/pp
+      repl_console/command/ppp repl_console/command/more
+    + help
+      :
+    + pwd
+      :
+    + cd
+      : target=str
+    + ls
+      : target=maybe[str]
+    + inspect
+      : target=maybe[str]
+    + pp
+      : target=maybe[str] slot=str
+    + ppp
+      : target=maybe[str]
+    + more
+      :
+  + arity
+    \ count=nat minimum=nat maximum=nat
+    ^ nat
+    ? ((lt count minimum) || (gt count maximum)) (repl/fail[nat] "invalid arguments; use :help")
+    0
+  + parse_command
+    \ words=row[repl_language/token]
+    ^ repl_console/command
+    ? !(words.len) (repl/fail[repl_console/command] "unknown command; use :help")
+    = op words.at(0).text
+      argc words.len.dec
+      target=maybe[str] (? argc (./some words.at(1).text) .none)
+    ? (equal op "help")
+      ; (repl_console/arity argc 0 0)
+      .help
+    ? (equal op "pwd")
+      ; (repl_console/arity argc 0 0)
+      .pwd
+    ? (equal op "cd")
+      ; (repl_console/arity argc 1 1)
+      | ./cd words.at(1).text
+    ? (equal op "ls")
+      ; (repl_console/arity argc 0 1)
+      | ./ls target
+    ? (equal op "inspect")
+      ; (repl_console/arity argc 0 1)
+      | ./inspect target
+    ? (equal op "pp")
+      ; (repl_console/arity argc 0 2)
+      | ./pp target (? (eq argc 2) words.at(2).text "/sys/content")
+    ? (equal op "ppp")
+      ; (repl_console/arity argc 0 1)
+      | ./ppp target
+    ? (equal op "more")
+      ; (repl_console/arity argc 0 0)
+      .more
+    | repl/fail[repl_console/command] "unknown command; use :help"
+  + target
+    \ current=path target=maybe[str]
+    ^ path
+    ? target
+     > .none current
+     > (./some text) (repl_console/resolve current text)
+  + execute
+    \ context=repl_console/context command=repl_console/command
+    ^ [repl_console/context repl_console/value]
+    ? command
+     > .help (repl_console/text context repl_console/help)
+     > .pwd (repl_console/text context (namespace_console/path_text context.cwd))
+     > (./cd target)
+      = pax (repl_console/resolve context.cwd target)
+      ; (repl/force (repl_console/read context pax .none .none .false .false))
+      | repl_console/text (repl_console/context context.handler context.bindings pax .none) (namespace_console/path_text pax)
+     > (./ls target)
+      | repl_console/listing context .true (repl_console/target context.cwd target) .none .none
+     > (./inspect target)
+      | repl_console/listing context .false (repl_console/target context.cwd target) .none .none
+     > .more
+      > (./some pager) context.pager (repl/fail[[repl_console/context repl_console/value]] "no more entries")
+      | repl_console/listing context pager.children pager.pax (./some pager.epoch) (./some pager.after)
+     > (./pp target slot)
+      = pax (repl_console/target context.cwd target)
+        ;snapshot (repl/force (repl_console/read context pax .none .none .false .false))
+        key (repl_console/parse_path slot)
+        ;held (repl/force (repl_console/unwrap (namespace_console/slot snapshot key)))
+      | repl_console/text context (namespace_console/slot_text key held .false)
+     > (./ppp target)
+      = pax (repl_console/target context.cwd target)
+        ;snapshot (repl/force (repl_console/read context pax .none .none .false .false))
+        ;held (repl/force (repl_console/unwrap (namespace_console/record snapshot)))
+        ;page (repl/force (namespace_console/slots_record held .none))
+      ; (repl_io/output context.handler (namespace_console/header snapshot).cat((str/from_atom 10)))
+      ; (repl_console/print_slots context.handler held page)
+      | repl_console/text context page.total.show.cat(" slots")
+  + eval
+    \ context=repl_console/context text=str
+    ^ [repl_console/context repl_console/value]
+    = trimmed (repl_language/trim text)
+    ? (eq trimmed.at(0) 58) (repl_console/execute context (repl_console/parse_command (repl_language/tokens trimmed.slice(1 trimmed.len.dec) .false)))
+    = [bindings value] (repl_language/eval context.bindings text)
+    [(repl_console/context context.handler bindings context.cwd context.pager) (repl_console/value/number value)]
+  + show
+    \ outcome=either[any repl_console/value]
+    ^ str
+    ? outcome
+     > (./err reason) (repl/error_text reason)
+     > (./ok value)
+      ? value
+       > (./number number) number.show
+       > (./text text) text

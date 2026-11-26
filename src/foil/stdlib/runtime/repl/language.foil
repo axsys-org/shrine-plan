@@ -1,0 +1,121 @@
+- stdlib/runtime/repl/model
+
+' Small bootstrap language, independent of the REPL actor and namespace.
++ repl_language
+  + token
+    : text=str quoted=bool
+  + binding
+    : name=str value=nat
+  + expression
+    & repl_language/expression/number repl_language/expression/name repl_language/expression/form
+    + number
+      : value=nat
+    + name
+      : name=str
+    + form
+      : items=row[repl_language/expression]
+  + parsed
+    : expression=repl_language/expression next=nat
+  + blank
+    \ byte=nat
+    ^ bool
+    | (((eq byte 32) || (eq byte 9)) || ((eq byte 10) || (eq byte 13)))
+  + trim
+    \ text=str
+    ^ str
+    % i=nat 0
+    ? (eq i text.len) ""
+    ? !(repl_language/blank text.at(i)) text.slice(i text.len)
+    | _ i.inc
+  + token_end
+    \ text=str start=nat quoted=bool expressions=bool
+    ^ nat
+    % i=nat start
+    ? (eq i text.len)
+      ? quoted (repl/fail[nat] "unterminated quoted argument")
+      i
+    = byte text.at(i)
+    ? quoted
+      ? (eq byte 34) i
+      | _ i.inc
+    ? (repl_language/blank byte) i
+    ? (and expressions ((eq byte 40) || (eq byte 41))) i
+    | _ i.inc
+  + tokens
+    \ text=str expressions=bool
+    ^ row[repl_language/token]
+    % i=nat 0 out=row[repl_language/token] []
+    ? (eq i text.len) out
+    = byte text.at(i)
+    ? (repl_language/blank byte) (_ i.inc out)
+    ? (and expressions ((eq byte 40) || (eq byte 41)))
+      | _ i.inc out.snoc((repl_language/token text.slice(i 1) .false))
+    = quoted (eq byte 34)
+      start (? quoted i.inc i)
+      end (repl_language/token_end text start quoted expressions)
+      next (? quoted end.inc end)
+    ? (and quoted (lt next text.len))
+      ? !(repl_language/blank text.at(next))
+        ? !(and expressions ((eq text.at(next) 40) || (eq text.at(next) 41)))
+          | repl/fail[row[repl_language/token]] "expected whitespace after quoted argument"
+        | _ next out.snoc((repl_language/token text.slice(start (sub end start)) quoted))
+      | _ next out.snoc((repl_language/token text.slice(start (sub end start)) quoted))
+    | _ next out.snoc((repl_language/token text.slice(start (sub end start)) quoted))
+  + parse_at
+    \ tokens=row[repl_language/token] at=nat
+    ^ repl_language/parsed
+    ? (ge at tokens.len) (repl/fail[repl_language/parsed] "invalid syntax")
+    = token tokens.at(at)
+    ? token.quoted (repl_language/parsed (repl_language/expression/number (str/to_atom token.text)) at.inc)
+    ? (equal token.text ")") (repl/fail[repl_language/parsed] "invalid syntax")
+    ? (equal token.text "(") (repl_language/parse_form tokens at.inc [])
+    = expression=repl_language/expression
+        ? (nat/parse token.text)
+         > (./some n) (repl_language/expression/number n)
+         > .none (repl_language/expression/name token.text)
+    | repl_language/parsed expression at.inc
+  + parse_form
+    \ tokens=row[repl_language/token] at=nat items=row[repl_language/expression]
+    ^ repl_language/parsed
+    ? (ge at tokens.len) (repl/fail[repl_language/parsed] "invalid syntax")
+    = token tokens.at(at)
+    ? (and !(token.quoted) (equal token.text ")"))
+      | repl_language/parsed (repl_language/expression/form items) at.inc
+    = parsed (repl_language/parse_at tokens at)
+    | repl_language/parse_form tokens parsed.next items.snoc(parsed.expression)
+  + expression
+    + evaluate
+      \ bindings=row[repl_language/binding] expression=repl_language/expression
+      ^ nat
+      ? expression
+       > (./number value) value
+       > (./name name)
+        = binding (bindings.find((\ binding=repl_language/binding (equal name binding.name)) (repl/fail[repl_language/binding] "unbound name: ".cat(name))))
+        binding.value
+       > (./form items)
+        ? !(eq items.len 3) (repl/fail[nat] "invalid expression")
+        > (repl_language/expression/name op) items.at(0) (repl/fail[nat] "invalid expression")
+        = a (repl_language/expression/evaluate bindings items.at(1))
+          b (repl_language/expression/evaluate bindings items.at(2))
+        ? (equal op "+") (add a b)
+        ? (equal op "*") (mul a b)
+        ? (equal op "-") (sub a b)
+        | repl/fail[nat] "invalid expression"
+  + eval
+    \ bindings=row[repl_language/binding] text=str
+    ^ [row[repl_language/binding] nat]
+    = tokens (repl_language/tokens text .true)
+    ? (eq tokens.len 0) (repl/fail[[row[repl_language/binding] nat]] "expected one expression")
+    = parsed (repl_language/parse_at tokens 0)
+    ? !(eq parsed.next tokens.len) (repl/fail[[row[repl_language/binding] nat]] "expected one expression")
+    = unchanged=[row[repl_language/binding] nat] [bindings (repl_language/expression/evaluate bindings parsed.expression)]
+    > (repl_language/expression/form items) parsed.expression unchanged
+    ? (eq items.len 0) unchanged
+    > (repl_language/expression/name op) items.at(0) unchanged
+    ? !(equal op "def") unchanged
+    ? !(eq items.len 3) (repl/fail[[row[repl_language/binding] nat]] "expected (def name expression)")
+    > (repl_language/expression/name name) items.at(1)
+      (repl/fail[[row[repl_language/binding] nat]] "expected (def name expression)")
+    = ;value (repl_language/expression/evaluate bindings items.at(2))
+      kept (bindings.filter((\ binding=repl_language/binding !(equal binding.name name))))
+    [kept.snoc((repl_language/binding name value)) value]

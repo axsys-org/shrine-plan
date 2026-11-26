@@ -1,0 +1,329 @@
+- stdlib/runtime/repl/console
+
+' Transient state and single-shot reply capabilities live in this actor.
++ repl_foot
+  + chunk_reply
+    : endpoint=nat wire=bool
+  + subscriber
+    : id=nat queue=row[repl_protocol/chunk] reply=maybe[repl_foot/chunk_reply]
+  + offered
+    : line=maybe[str] reply=nat
+  + output
+    : text=str reply=nat
+  + state
+    : started=bool done=bool latest=repl_protocol/chunk subscribers=row[repl_foot/subscriber] next_id=nat offered=maybe[repl_foot/offered] input=nat output=maybe[repl_foot/output] completion=nat namespace=nat
+    + with_started
+      \ value=bool state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state value state.done state.latest state.subscribers state.next_id state.offered state.input state.output state.completion state.namespace
+    + with_done
+      \ value=bool state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started value state.latest state.subscribers state.next_id state.offered state.input state.output state.completion state.namespace
+    + with_latest
+      \ value=repl_protocol/chunk state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done value state.subscribers state.next_id state.offered state.input state.output state.completion state.namespace
+    + with_subscribers
+      \ value=row[repl_foot/subscriber] state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest value state.next_id state.offered state.input state.output state.completion state.namespace
+    + with_next_id
+      \ value=nat state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers value state.offered state.input state.output state.completion state.namespace
+    + with_offered
+      \ value=maybe[repl_foot/offered] state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers state.next_id value state.input state.output state.completion state.namespace
+    + with_input
+      \ value=nat state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers state.next_id state.offered value state.output state.completion state.namespace
+    + with_output
+      \ value=maybe[repl_foot/output] state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers state.next_id state.offered state.input value state.completion state.namespace
+    + with_completion
+      \ value=nat state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers state.next_id state.offered state.input state.output value state.namespace
+    + with_namespace
+      \ value=nat state=repl_foot/state
+      ^ repl_foot/state
+      | repl_foot/state state.started state.done state.latest state.subscribers state.next_id state.offered state.input state.output state.completion value
+  + empty
+    ^ repl_foot/state
+    | repl_foot/state .false .false (repl_protocol/chunk 0 "") [] 1 .none 0 .none 0 0
+  + reply
+    (@ a)
+    \ endpoint=nat value=a
+    ^ nat
+    ; (Send endpoint (either/ok[str a] value))
+    | CloseHandle endpoint
+  + encoded_reply
+    (@ a)
+    \ wire=bool encode={\ a}any endpoint=nat value=a
+    ^ nat
+    ? wire (repl_foot/reply[any] endpoint (encode value))
+    | repl_foot/reply[a] endpoint value
+  + reply_chunk
+    \ target=repl_foot/chunk_reply chunk=maybe[repl_protocol/chunk]
+    ^ nat
+    | repl_foot/encoded_reply[maybe[repl_protocol/chunk]] target.wire repl_protocol/next_wire target.endpoint chunk
+  + reject
+    \ endpoint=nat reason=str
+    ^ nat
+    ; (Send endpoint (either/err[str any] reason))
+    | CloseHandle endpoint
+  + respond
+    (@ a)
+    \ endpoint=nat value=a state=repl_foot/state
+    ^ repl_foot/state
+    ; (repl_foot/reply endpoint value)
+    state
+  + full
+    \ capacity=nat state=repl_foot/state
+    ^ bool
+    | state.subscribers.any((\ sub=repl_foot/subscriber (ge sub.queue.len capacity)))
+  + publish_to
+    \ chunk=repl_protocol/chunk sub=repl_foot/subscriber
+    ^ repl_foot/subscriber
+    ? sub.reply
+     > (./some target)
+      ; (repl_foot/reply_chunk target (./some chunk))
+      | repl_foot/subscriber sub.id sub.queue .none
+     > .none (repl_foot/subscriber sub.id sub.queue.snoc(chunk) .none)
+  + publish
+    \ text=str state=repl_foot/state
+    ^ repl_foot/state
+    = chunk (repl_protocol/chunk state.latest.serial.inc text)
+      subscribers (state.subscribers.map((repl_foot/publish_to chunk)))
+    | state.with_latest(chunk).with_subscribers(subscribers)
+  + flush
+    \ capacity=nat state=repl_foot/state
+    ^ repl_foot/state
+    > (./some pending) state.output state
+    ? (repl_foot/full capacity state) state
+    | repl_foot/respond pending.reply 0 (repl_foot/publish pending.text state.with_output(.none))
+  + finish_subscriber
+    \ sub=repl_foot/subscriber
+    ^ repl_foot/subscriber
+    ? sub.reply
+     > (./some target)
+      ; (repl_foot/reply_chunk target .none)
+      | repl_foot/subscriber sub.id sub.queue .none
+     > .none sub
+  + finish
+    \ state=repl_foot/state
+    ^ repl_foot/state
+    = ;closed=nat
+        ? state.offered
+         > .none 0
+         > (./some offer)
+          ; (repl_foot/reject offer.reply "REPL stopped")
+          0
+    | state.with_done(.true).with_offered(.none).with_subscribers((state.subscribers.map(repl_foot/finish_subscriber)))
+  + worker
+    (@ c v)
+    \ eval={\ c str}[c v] show={\ either[any v]}str initial={\ nat}c ignored=nat
+    ^ nat
+    = ;[seed caps] (Recv[nat] 0)
+      handler caps.at(0)
+      ;result (Try[nat nat] (\ ignored=nat (repl/run[c v] eval show (repl_io/input handler) (repl_io/output handler) (initial handler))) 0)
+    ; (Send handler (repl_protocol/envelope (repl_protocol/request/done)))
+    | CloseHandle handler
+  + remove_subscriber
+    \ id=nat sub=repl_foot/subscriber
+    ^ bool
+    ? !(eq sub.id id) .true
+    ? sub.reply
+     > (./some target)
+      ; (repl_foot/reject target.endpoint "subscription closed")
+      .false
+     > .none .false
+  + next
+    \ capacity=nat id=nat target=repl_foot/chunk_reply state=repl_foot/state
+    ^ repl_foot/state
+    = reply target.endpoint
+      found (state.subscribers.filter((\ sub=repl_foot/subscriber (eq sub.id id))))
+    ? !(found.len) (Seq[repl_foot/state] (repl_foot/reject reply "unknown subscription") state)
+    = sub found.at(0)
+    ? (maybe/is_some sub.reply) (Seq[repl_foot/state] (repl_foot/reject reply "subscription already waiting") state)
+    = ;next=repl_foot/subscriber
+        ? sub.queue.len
+          ; (repl_foot/reply_chunk target (./some sub.queue.at(0)))
+          | repl_foot/subscriber id sub.queue.drop(1) .none
+        ? state.done
+          ; (repl_foot/reply_chunk target .none)
+          sub
+        | repl_foot/subscriber id [] (./some target)
+      subscribers (state.subscribers.map((\ old=repl_foot/subscriber (? (eq old.id id) next old))))
+    | repl_foot/flush capacity state.with_subscribers(subscribers)
+  + start
+    (@ c v)
+    \ eval={\ c str}[c v] show={\ either[any v]}str initial={\ nat}c bootstrap=bool reply=nat state=repl_foot/state
+    ^ repl_foot/state
+    ? state.started (Seq[repl_foot/state] (repl_foot/reject reply "REPL already started") state)
+    ? (and bootstrap (ge state.subscribers.len 8)) (Seq[repl_foot/state] (repl_foot/reject reply "subscriber limit") state)
+    = ready state.with_started(.true)
+      ;running=repl_foot/state
+        ? bootstrap
+          = ;writer (Spawn repl_io/writer)
+            ;reader (Spawn repl_io/reader)
+          ; (SendCaps writer ready.next_id [0])
+          ; (SendCaps reader 0 [0])
+          ; (CloseHandle writer)
+          ; (CloseHandle reader)
+          | ready.with_completion(reply).with_next_id(ready.next_id.inc).with_subscribers(ready.subscribers.snoc((repl_foot/subscriber ready.next_id [] .none)))
+        | repl_foot/respond reply 0 ready
+      ;actor (Spawn (repl_foot/worker[c v] eval show initial))
+    ; (SendCaps actor 0 [0])
+    ; (CloseHandle actor)
+    running
+  + allowed
+    \ home=path target=path request=repl_protocol/request
+    ^ bool
+    ? (equal target home.snoc('foot))
+      ? request
+       > .status .true
+       > (./start _) .true
+       > (./restart _) .true
+      .false
+    ? (equal target home.snoc('input))
+      ? request
+       > (./offer _) .true
+      .false
+    ? (equal target home.snoc('output))
+      ? request
+       > .latest .true
+       > .subscribe .true
+       > (./next _) .true
+       > (./unsubscribe _) .true
+      .false
+    .false
+  + decode
+    \ home=path raw=any
+    ^ either[str repl_protocol/request]
+    > service=feet/task/service raw (repl_protocol/decode raw)
+    ? (repl_protocol/decode service.body)
+     > (./err reason) (./err reason)
+     > (./ok request)
+      ? (repl_foot/allowed home service.target request) (./ok request)
+      | ./err "invalid REPL request"
+  + dispatch
+    (@ c v)
+    \ eval={\ c str}[c v] show={\ either[any v]}str initial={\ nat}c capacity=nat parent=nat wire=bool request=repl_protocol/request reply=nat state=repl_foot/state
+    ^ repl_foot/state
+    ? request
+     > .done (repl_foot/finish state)
+     > .drained
+      ? state.completion (repl_foot/respond state.completion 0 state.with_completion(0))
+      state
+    ? !(reply) state
+    ? request
+     > (./namespace gift)
+      ? state.namespace (Seq[repl_foot/state] (repl_foot/reject reply "namespace call already pending") state)
+      ; (Send parent gift)
+      | state.with_namespace(reply)
+     > .status
+      = status (repl_protocol/status state.started state.done state.latest state.subscribers.len (gt state.input 0) (maybe/is_some state.output))
+      ; (repl_foot/encoded_reply[repl_protocol/status] wire repl_protocol/status_wire reply status)
+      state
+     > .latest
+      ; (repl_foot/encoded_reply[repl_protocol/chunk] wire repl_protocol/chunk_wire reply state.latest)
+      state
+     > .subscribe
+      ? (ge state.subscribers.len 8) (Seq[repl_foot/state] (repl_foot/reject reply "subscriber limit") state)
+      | repl_foot/respond reply state.next_id state.with_next_id(state.next_id.inc).with_subscribers(state.subscribers.snoc((repl_foot/subscriber state.next_id [] .none)))
+     > (./next id) (repl_foot/next capacity id (repl_foot/chunk_reply reply wire) state)
+     > (./unsubscribe id)
+      | repl_foot/respond reply 0 (repl_foot/flush capacity state.with_subscribers((state.subscribers.filter((repl_foot/remove_subscriber id)))))
+     > (./emit text)
+      ? (gt text.len 4096) (Seq[repl_foot/state] (repl_foot/reject reply "output chunk too large") state)
+      ? (maybe/is_some state.output) (Seq[repl_foot/state] (repl_foot/reject reply "output effect already pending") state)
+      ? (repl_foot/full capacity state) state.with_output((./some (repl_foot/output text reply)))
+      | repl_foot/respond reply 0 (repl_foot/publish text state)
+     > .read
+      ? state.input (Seq[repl_foot/state] (repl_foot/reject reply "input effect already pending") state)
+      ? state.offered
+       > (./some offered)
+        ; (repl_foot/reply offered.reply 0)
+        | repl_foot/respond reply offered.line state.with_offered(.none)
+       > .none state.with_input(reply)
+     > (./offer line)
+      ? state.done (Seq[repl_foot/state] (repl_foot/reject reply "REPL stopped") state)
+      ? (maybe/is_some state.offered) (Seq[repl_foot/state] (repl_foot/reject reply "input already pending") state)
+      ? state.input
+        ; (repl_foot/reply state.input line)
+        | repl_foot/respond reply 0 state.with_input(0)
+      | state.with_offered((./some (repl_foot/offered line reply)))
+     > (./start bootstrap) (repl_foot/start[c v] eval show initial bootstrap reply state)
+     > (./restart bootstrap)
+      ? !(and state.done (state.subscribers.all((\ sub=repl_foot/subscriber (eq sub.queue.len 0)))))
+        ; (repl_foot/reject reply "restart requires a stopped, drained REPL")
+        state
+      | repl_foot/start[c v] eval show initial bootstrap reply (repl_foot/empty).with_subscribers(state.subscribers).with_next_id(state.next_id)
+    state
+  + run
+    (@ c v)
+    \ home=path eval={\ c str}[c v] show={\ either[any v]}str initial={\ nat}c capacity=nat init=feet/task/init self=nat
+    ^ nat
+    % state=repl_foot/state repl_foot/empty
+    = ;[raw caps] (Recv[any] 0)
+      reply (? caps.len caps.at(0) 0)
+      wire=bool
+        > typed=repl_protocol/envelope raw .true
+        .false
+      ;next=repl_foot/state
+        ? (and state.namespace (eq caps.len 0))
+          ? raw
+           > fact=feet/task/fact state
+          | repl_foot/respond state.namespace raw state.with_namespace(0)
+        ? (repl_foot/decode home raw)
+         > (./err reason)
+          ? reply (Seq[repl_foot/state] (repl_foot/reject reply reason) state)
+          state
+         > (./ok request) (repl_foot/dispatch[c v] eval show initial capacity init.parent wire request reply state)
+    ; (helm/supervisor/close_caps caps.drop(1))
+    ; (DeepSeq[nat] next 0)
+    | _ next
+  + request
+    \ server=nat target=path body=any
+    ^ any
+    ; (SendCaps server (helm/card/service target body) [0])
+    = ;[answer caps] (Recv[either[str any]] 0)
+    ; (helm/supervisor/close_caps caps)
+    ? answer
+     > (./ok value) value
+     > (./err reason) (repl/fail[any] reason)
+  + install_with
+    (@ c v)
+    \ server=nat self=iota eval={\ c str}[c v] show={\ either[any v]}str initial={\ nat}c capacity=nat
+    ^ path
+    ? ((lt capacity 1) || (gt capacity 256)) (repl/fail[path] "invalid output capacity")
+    = home=path [self 'io 'repl]
+      foot (root/named "REPL foot" "Ephemeral evaluator context; restart discards it.").put(system_vocabulary/content (pails/code (pin repl/run[c v])))
+      writes=row[[path writ]]
+        [[home (writ/make (root/named "REPL" "Transient line input and bounded output."))]
+         [home.snoc('foot) (writ/make foot)]
+         [home.snoc('input) (writ/make (root/named "Input" "Textual input events, including EOF."))]
+         [home.snoc('output) (writ/make (root/named "Output" "Latest chunk; subscribe for ordered bounded delivery."))]]
+    ; (SendCaps server (helm/card/steps writes) [0])
+    = ;[answer caps] (Recv[feet/task[unit]] 0)
+    ; (helm/supervisor/close_caps caps)
+    ? !(equal[feet/task[unit]] answer (feet/task/ack .none)) (repl/fail[path] "REPL installation failed")
+    ; (SendCaps server (helm/supervisor/register home (repl_foot/run[c v] home eval show initial capacity)) [0])
+    = ;[registered caps] (Recv[feet/task[unit]] 0)
+    ; (helm/supervisor/close_caps caps)
+    ? !(equal[feet/task[unit]] registered (feet/task/ack .none)) (repl/fail[path] "REPL registration failed")
+    home
+  + install_console
+    \ server=nat self=iota capacity=nat
+    ^ path
+    | repl_foot/install_with[repl_console/context repl_console/value] server self repl_console/eval repl_console/show (repl_console/initial self) capacity
+  + bootstrap
+    \ server=nat self=iota
+    ^ any
+    = ;home (repl_foot/install_console server self 16)
+    | repl_foot/request server home.snoc('foot) (repl_protocol/envelope (repl_protocol/request/start .true))
