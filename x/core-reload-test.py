@@ -48,11 +48,15 @@ def main():
     mount.mkdir(parents=True)
     (mount / 'mount.json').write_text(json.dumps(dict(
         version=1, name='probe', dependencies=[], modules={'apps/probe/main': 'main.foil'},
-        grove=[], assets={}, files={}, roots=[['lib', 'apps/probe/main']], tests={},
+        grove=[], assets={}, files={}, roots=[['lib', 'apps/probe/main']], tests={}, host='host.py',
         http={'module': 'apps/probe/main', 'entry': ['probe', 'http']}, routes=['/probe'],
         publish={'module': 'apps/probe/main', 'entry': ['probe', 'publish']},
         activate={'module': 'apps/probe/main', 'entry': ['probe', 'activate']},
         install={'module': 'apps/probe/main', 'entry': ['probe', 'install']})))
+    (mount / 'host.py').write_text(
+        'def scan(root, bag):\n'
+        '    if (root / "scan-failure").exists():\n'
+        '        raise OSError("Probe scan unavailable")\n')
     (mount / 'main.foil').write_text(r'''- stdlib/runtime
 + probe
   + reject_publication
@@ -300,6 +304,18 @@ def main():
             reload(True, unchanged=True)
             retained()
             print('Unchanged core reload retained history: PASS', flush=True)
+            # Fail inside the host scan, after wire preflight. Even with an
+            # earlier good snapshot, the candidate must fail atomically.
+            unavailable = mount / 'scan-failure'
+            unavailable.touch()
+            try:
+                reload(False)
+                retained()
+            finally:
+                unavailable.unlink()
+            reload(True, unchanged=True)
+            retained()
+            print('Scan failure rejected candidate; repaired scan recovered: PASS', flush=True)
             source = mount / 'main.foil'
             good = source.read_text()
             bad = good.replace('    ^ bool\n    .false', '    ^ bool\n    .true', 1)
