@@ -1,0 +1,208 @@
+- stdlib/runtime/helm
+
++ repl
+  + fault
+    : message=str
+  + fail
+    (@ a)
+    \ message=str
+    ^ a
+    ; (error (repl/fault message))
+    | repl/fail[a] message
+  + run
+    (@ c v)
+    \ eval={\ c str}[c v] show={\ either[any v]}str
+      input={\ nat}maybe[str] output={\ str}nat initial=c
+    ^ nat
+    % context=c initial
+    ^ nat
+    ; (output "> ")
+    = ;line (input 0)
+    > (./some text) line 0
+    = result=either[any [c v]] (Try[str [c v]] (eval context) text)
+    ? result
+     > (./err error)
+      ; (output (show (either/err[any v] error)).cat((str/from_atom 10)))
+      | _ context
+     > (./ok pair)
+      = [next value] pair
+      ; (output (show (either/ok[any v] value)).cat((str/from_atom 10)))
+      | _ next
+  + force
+    (@ a)
+    \ value=a
+    ^ a
+    | DeepSeq[a] value value
+  + error_text
+    \ value=any
+    ^ str
+    > fault=repl/fault value "error: evaluation failed"
+    | "error: ".cat(fault.message)
+
++ repl_protocol
+  + envelope
+    : request=repl_protocol/request
+  + chunk
+    : serial=nat text=str
+  + status
+    : started=bool done=bool latest=repl_protocol/chunk subscribers=nat input=bool output=bool
+  + request
+    & repl_protocol/request/status repl_protocol/request/latest
+      repl_protocol/request/subscribe repl_protocol/request/next
+      repl_protocol/request/unsubscribe repl_protocol/request/emit
+      repl_protocol/request/read repl_protocol/request/offer
+      repl_protocol/request/start repl_protocol/request/restart
+      repl_protocol/request/done repl_protocol/request/drained
+      repl_protocol/request/namespace
+    + status
+      :
+    + latest
+      :
+    + subscribe
+      :
+    + next
+      : id=nat
+    + unsubscribe
+      : id=nat
+    + emit
+      : text=str
+    + read
+      :
+    + offer
+      : line=maybe[str]
+    + start
+      : bootstrap=bool
+    + restart
+      : bootstrap=bool
+    + done
+      :
+    + drained
+      :
+    + namespace
+      : gift=feet/request
+  + line_read
+    \ value=any
+    ^ either[str maybe[str]]
+    ? (equal[any] value 0) (./ok .none)
+    ? !(and (eq (rep_hd value) 0) (eq (rep_sz value) 1)) (./err "invalid REPL request")
+    = text (rep_hd (rep_ix 0 value))
+    ? !(equal[any] text (rep_ix 0 value)) (./err "invalid REPL request")
+    | ./ok (./some (str/from_atom text))
+  + chunk_wire
+    \ chunk=repl_protocol/chunk
+    ^ any
+    [chunk.serial (str/to_atom chunk.text)]
+  + next_wire
+    \ chunk=maybe[repl_protocol/chunk]
+    ^ any
+    ? chunk
+     > .none 0
+     > (./some value) (repl_protocol/chunk_wire value)
+  + status_wire
+    \ status=repl_protocol/status
+    ^ any
+    [status.started status.done (repl_protocol/chunk_wire status.latest) status.subscribers status.input status.output]
+  + decode
+    ' Public service rows are decoded here. Worker messages are typed.
+    \ raw=any
+    ^ either[str repl_protocol/request]
+    > typed=repl_protocol/envelope raw (repl_protocol/decode_row raw)
+    | ./ok typed.request
+  + decode_row
+    \ raw=any
+    ^ either[str repl_protocol/request]
+    ? !(eq (rep_hd raw) 0) (./err "invalid REPL request")
+    = op (rep_hd (rep_ix 0 raw))
+    ? !(equal[any] op (rep_ix 0 raw)) (./err "invalid REPL request")
+    = size (rep_sz raw)
+    ? (eq size 1)
+      ? (eq op "status") (./ok (repl_protocol/request/status))
+      ? (eq op "latest") (./ok (repl_protocol/request/latest))
+      ? (eq op "subscribe") (./ok (repl_protocol/request/subscribe))
+      (./err "invalid REPL request")
+    ? !(eq size 2) (./err "invalid REPL request")
+    = arg (rep_ix 1 raw)
+    ? (eq op "offer")
+      ? (repl_protocol/line_read arg)
+       > (./err reason) (./err reason)
+       > (./ok line) (./ok (repl_protocol/request/offer line))
+    = n (rep_hd arg)
+    ? !(equal[any] n arg) (./err "invalid REPL request")
+    ? (eq op "next") (./ok (repl_protocol/request/next n))
+    ? (eq op "unsubscribe") (./ok (repl_protocol/request/unsubscribe n))
+    ? (gt n 1) (./err "invalid REPL request")
+    ? (eq op "start") (./ok (repl_protocol/request/start (eq n 1)))
+    ? (eq op "restart") (./ok (repl_protocol/request/restart (eq n 1)))
+    (./err "invalid REPL request")
+
++ repl_io
+  + call
+    (@ a)
+    \ handler=nat request=repl_protocol/request
+    ^ a
+    ; (SendCaps handler (repl_protocol/envelope request) [0])
+    = ;[answer caps] (Recv[either[str a]] 0)
+    ; (helm/close_caps caps)
+    ? answer
+     > (./ok value) value
+     > (./err reason) (repl/fail[a] reason)
+  + input
+    \ handler=nat ignored=nat
+    ^ maybe[str]
+    | repl_io/call[maybe[str]] handler (repl_protocol/request/read)
+  + chunk_length
+    \ text=str
+    ^ nat
+    % n=nat (? (gt text.len 4096) 4096 text.len)
+    ? (and (lt n text.len) (and (ge text.at(n) 128) (lt text.at(n) 192)))
+      ? (eq n 0) (repl/fail[nat] "invalid UTF-8 boundary")
+      | _ n.dec
+    n
+  + output
+    \ handler=nat text=str
+    ^ nat
+    % remaining=str text
+    ? (eq remaining.len 0) 0
+    = size (repl_io/chunk_length remaining)
+    ; (repl_io/call[nat] handler (repl_protocol/request/emit remaining.slice(0 size)))
+    | _ remaining.slice(size remaining.len)
+  + namespace
+    \ handler=nat gift=feet/request
+    ^ feet/reply
+    | repl_io/call[feet/reply] handler (repl_protocol/request/namespace gift)
+  + line
+    \ ignored=nat
+    ^ maybe[str]
+    % text=str ""
+    ^ maybe[str]
+    = ;bytes (Input 1)
+    ? (le bytes 1) (? text.len (./some text) .none)
+    = byte (mod bytes 256)
+    ? (eq byte 10) (./some text)
+    | _ text.cat((str/from_atom byte))
+  + reader
+    \ ignored=nat
+    ^ nat
+    = ;[initial caps] (Recv[nat] 0)
+      handler caps.at(0)
+    % ignored=nat 0
+    = ;line (repl_io/line 0)
+    ; (repl_io/call[nat] handler (repl_protocol/request/offer line))
+    ? (maybe/is_none line) (CloseHandle handler)
+    | _ 0
+  + writer
+    \ ignored=nat
+    ^ nat
+    = ;[id caps] (Recv[nat] 0)
+      handler caps.at(0)
+    % ignored=nat 0
+    = ;answer (repl_io/call[maybe[repl_protocol/chunk]] handler (repl_protocol/request/next id))
+    ? answer
+     > .none
+      ; (repl_io/call[nat] handler (repl_protocol/request/unsubscribe id))
+      ; (Send handler (repl_protocol/envelope (repl_protocol/request/drained)))
+      | CloseHandle handler
+     > (./some chunk)
+      = text (str/to_atom chunk.text)
+      ; (Output (add text (bex (mul 8 (wid text)))))
+      | _ 0

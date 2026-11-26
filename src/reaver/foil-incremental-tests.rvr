@@ -1,0 +1,164 @@
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind ca (#module cairn))
+(#bind rex (#module rex))
+(#bind inc (#module foil-incremental))
+(#bind pub (#module foil-publication))
+(#bind reload (#module foil-reload))
+(#bind driver (#module foil-new-env))
+(#bind context (#module foil-context))
+(#bind subject (#module foil-subject))
+(#bind core (#module foil-type-core))
+(#bind brand (#module shrine-brand))
+
+(define system (Pin (map (lambda (name)
+  [(Weld [("ts" "sys") ("ts" "types")]
+    (map (lambda (part) ("ts" part)) name)) 1]) core:system-names)))
+(define compiler (Pin "incremental-test-compiler"))
+(define who ("x" 7))
+(define (root name) [["x" 7] ["ts" "lib"] ["ts" name]])
+(define originals
+  [["model" "+ token (: value=nat)
++ salt 1
+"]
+   ["left" "- model
++ value (token 1)
+"]
+   ["right" "- model
++ value (token 2)
+"]
+   ["app" "- left [at=l]
+- right [at=r]
++ value [l/value r/value]
+"]])
+(define (read sources name)
+  (rex:ParseRexNormFile (_1 (need (find (lambda (pair) (Equal name (_0 pair))) sources)))))
+(define (edit name text sources)
+  (map (lambda (pair) (If (Equal name (_0 pair)) [name text] pair)) sources))
+(define initial-plan (pub:prepare system compiler (read originals)
+  (map (lambda (pair) [(_0 pair) (root (_0 pair))]) originals) [] (lambda (_) 0)))
+(define initial (pub:compile initial-plan driver:empty-foil-cache))
+(define images (pub:compiled-images initial))
+(define (image images name) (_1 (need (find (lambda (pair) (Equal name (_0 pair))) images))))
+(define (versions images)
+  (foldl (lambda (out pair)
+    (define unit (subject:sut-context (driver:perc-subject (Unpin (_1 pair)))))
+    (foldl (lambda (out entry) (ca:putax (_0 entry) (_1 entry) out)) out
+      (rowify (ca:tapax (_1 unit)))))
+    ca:empty-ax images))
+(define (previous images path) (_0 (ca:getax path (versions images))))
+(define (plan sources images)
+  (inc:prepare (read sources) [] system compiler who root [] (previous images) images ["app"]))
+(define (build sources images)
+  (reload:compile (plan sources images) images driver:empty-foil-cache))
+(define (dirty prepared) (map _0 (pub:definition-names prepared)))
+
+;; No change: empty publication, identical full image graph, no source module
+;; disappears just because it has no entry in the publication delta.
+(define same (build originals images))
+assert(Eq 0 (Sz (pub:definition-names (Unpin (_0 same)))))
+assert(Eq 0 (Sz (pub:definition-records same)))
+assert(Eq 4 (Sz (pub:compiled-images same)))
+assert(all (lambda (pair) (Equal (_1 pair) (image (pub:compiled-images same) (_0 pair)))) images)
+
+;; Only the changed leaf and its importer are rebuilt. Independent modules
+;; keep their exact pins and versions; the dependent observes the new value.
+(define changed-source (edit "left" "- model
++ value (token 9)
+" originals))
+(define changed-plan (plan changed-source images))
+assert(Equal ["app" "left"] (dirty changed-plan))
+(define changed (reload:compile changed-plan images driver:empty-foil-cache))
+(define changed-images (pub:compiled-images changed))
+assert(Equal (image images "model") (image changed-images "model"))
+assert(Equal (image images "right") (image changed-images "right"))
+assert(Nil (Equal (image images "left") (image changed-images "left")))
+assert(Eq 2 (Sz (pub:definition-records changed)))
+(define old-value (driver:get-perc ["value"] (Unpin (image images "app"))))
+(define new-value (driver:get-perc ["value"] (Unpin (image changed-images "app"))))
+assert(Eq 9 (_0 (_0 new-value)))
+assert(Eq 2 (_0 (_1 new-value)))
+assert(Equal (Hd (_0 old-value)) (Hd (_0 new-value)))
+assert(Eq 1 (_0 (_0 old-value)))
+assert(Equal changed (pub:verify-predecessors changed (previous images)))
+assert(Eq 1 (Hd (Try (lambda (_) (pub:verify-predecessors changed (lambda (_) 99))) 0)))
+assert(Eq 0 (Sz (dirty (plan changed-source changed-images))))
+
+;; Rebuilding a type's module preserves its moment and rejects shape changes.
+(define model-edit (edit "model" "+ token (: value=nat)
++ salt 3
+" originals))
+(define model-code (build model-edit images))
+assert(Equal (Hd (_0 old-value))
+  (Hd (_0 (driver:get-perc ["value"] (pub:compiled-module model-code "app")))))
+(define (refused sources)
+  (Eq 1 (Hd (Try (lambda (_) (force (build sources images))) 0))))
+assert(refused (edit "model" "+ token (: value=nat extra=nat)
++ salt 1
+" originals))
+assert(refused (edit "model" "+ salt 1
+" originals))
+assert(refused (edit "left" "- model
++ value unknown_function(1)
+" originals))
+assert(refused (edit "left" "- app
++ value 1
+" originals))
+assert(Equal old-value (driver:get-perc ["value"] (Unpin (image images "app"))))
+assert(Equal new-value (driver:get-perc ["value"] (pub:compiled-module (build changed-source images) "app")))
+
+;; Compiler/owner/version changes cannot be papered over by a source hit.
+assert(Eq 4 (Sz (dirty (inc:prepare (read originals) [] system (Pin "other-compiler")
+  who root [] (previous images) images ["app"]))))
+assert(Eq 1 (Hd (Try (lambda (_) (force (inc:prepare (read originals) [] system compiler
+  ("x" 8) root [] (previous images) images ["app"]))) 0)))
+assert(Eq 4 (Sz (dirty (inc:prepare (read originals) [] system compiler
+  who root [] (lambda (_) 99) images ["app"]))))
+
+;; A changed selected dependency subject invalidates its importers even when
+;; somebody supplies a replacement artifact with identical defining moments.
+(define alternate (pub:compile (pub:prepare system compiler
+  (read (edit "model" "+ token (: value=nat)
++ salt 44
+" originals))
+  [["model" (root "model")]] [] (lambda (_) 0)) driver:empty-foil-cache))
+(define replacement (_2 alternate))
+(define replaced-plan (inc:prepare (read originals) [] system compiler who root
+  replacement (previous images) images ["app"]))
+assert(Equal ["app" "left" "right"] (dirty replaced-plan))
+
+;; A co-owned new source cannot overwrite a declaration in a reused module.
+(define duplicates (snoc ["duplicate" "+ token (: value=nat)
+"]
+  (edit "left" "- model
+- duplicate
++ value (token 1)
+" originals)))
+assert(Eq 1 (Hd (Try (lambda (_) (force (inc:prepare (read duplicates)
+  [["duplicate" "base" "model"]] system compiler who root []
+  (previous images) images ["app"]))) 0)))
+
+;; Retiring a source file cannot hide removal of an existing type. Relocating
+;; the declaration to a new source with the same canonical owner is permitted.
+(define relocated
+  [["parts" (_1 (_0 originals))]
+   ["left" "- parts
++ value (token 1)
+"]
+   ["right" "- parts
++ value (token 2)
+"]
+   ["app" (_1 (Ix 3 originals))]])
+(define moved-plan (inc:prepare (read relocated) [["parts" "base" "model"]]
+  system compiler who root [] (previous images) images ["app"]))
+(define moved (reload:compile moved-plan images driver:empty-foil-cache))
+assert(Equal (Hd (_0 old-value))
+  (Hd (_0 (driver:get-perc ["value"] (pub:compiled-module moved "app")))))
+assert(Eq 4 (Sz (pub:compiled-images moved)))
+assert(Nil (find (lambda (pair) (Equal "model" (_0 pair))) (pub:compiled-images moved)))
+(define removed [["app" "+ value 0
+"]])
+assert(Eq 1 (Hd (Try (lambda (_) (force (plan removed images))) 0)))
+(print "INCREMENTAL-RELOAD-PASS")

@@ -1,0 +1,152 @@
+- stdlib/runtime/reads/physical
+- stdlib/runtime/reads/inspect
+- stdlib/runtime/presentation/value_preview
+
+' Read-only console projections. Helm captures the namespace snapshot;
+' record paging and formatting run in the requesting actor. Payloads stay pinned.
++ namespace_console
+  + snapshot
+    : pax=path epoch=nat own=physical_read/node children=row[[path physical_read/node]]
+      next=maybe[path] total=nat operations=pin[row[[p=path o=op]]]
+  + slot_page
+    : entries=row[[path pin[pail]]] next=maybe[path] total=nat
+  + read
+    \ pax=path expected=maybe[nat] after=maybe[path] children=bool operations=bool state=namespace
+    ^ either[iota namespace_console/snapshot]
+    ? !(value_read/physical pax) (./err 'derived_path)
+    ? (gt pax.len 128) (./err 'invalid_path)
+    ? (eq pax.len 0)
+      ? expected.run((\ epoch=nat !(eq epoch 0))).fall(.false) (./err 'epoch_conflict)
+      ? (maybe/is_some after) (./err 'invalid_cursor)
+      = roots=row[path] [['sys] [state.self]]
+        entries=row[[path physical_read/node]]
+          | roots.map
+          \ target=path
+          > (./some history) state.history(target) [target (physical_read/node .none .none 0)]
+          [target (physical_read/describe history.top history.idx.dip(target))]
+      | ./ok (namespace_console/snapshot [] 0 (physical_read/node .none .none roots.len)
+          (? children entries []) .none roots.len (pin []))
+    > (./some history) state.history(pax) (./err 'unknown_authority)
+    = epoch expected.fall(history.top)
+    ? !(eq epoch history.top) (./err 'epoch_conflict)
+    > (./some source) (physical_read/lookup pax history.idx) (./err 'path_missing)
+    = own (physical_read/describe epoch source)
+      ops=row[[p=path o=op]] (? operations (inspect_read/operations pax history) [])
+    ? !(children)
+      | ./ok (namespace_console/snapshot pax epoch own [] .none source.kid.size (pin ops))
+    ? (physical_read/namespace_read (physical_read/request pax expected 'children after 40) state)
+     > (./err reason) (./err reason)
+     > (./ok page)
+      = entries=row[[path physical_read/node]]
+          | page.entries.map
+          \ entry=physical_read/entry
+          > (physical_read/entry/child key node) entry [pax own]
+          [pax.snoc(key) node]
+      | ./ok (namespace_console/snapshot pax epoch own entries page.next page.total (pin ops))
+  + record
+    \ snapshot=namespace_console/snapshot
+    ^ either[iota pin[myth]]
+    ? (physical_read/record snapshot.own)
+     > (./known record) (./ok record)
+     > .null (./err 'record_deleted)
+     > .unknown (./err 'record_missing)
+  + slots_record
+    \ held=pin[myth] after=maybe[path]
+    ^ namespace_console/slot_page
+    = record (unpin held)
+      selected record.range_after(after 41)
+      count (? (gt selected.len 40) 40 selected.len)
+      next=maybe[path] (? (gt selected.len 40) (./some selected.at(39).key) .none)
+      entries=row[[path pin[pail]]]
+        | selected.take(count).map((\ entry [entry.key (pin entry.val)]))
+    | namespace_console/slot_page entries next record.size
+  + slot
+    \ snapshot=namespace_console/snapshot key=path
+    ^ either[iota pin[pail]]
+    ? (namespace_console/record snapshot)
+     > (./err reason) (./err reason)
+     > (./ok held)
+      > (./some value) (unpin held).get(key) (./err 'slot_missing)
+      | ./ok (pin value)
+  + path_text
+    \ key=path
+    ^ str
+    > (./some text) (physical_key/display key) (namespace_console/opaque_key key)
+    text
+  + opaque_key
+    \ key=path
+    ^ str
+    > (./ok text) (physical_key/encode key) "<key too large>"
+    text
+  + node_text
+    \ node=physical_read/node
+    ^ str
+    ? (physical_read/record node)
+     > (./known _) "record"
+     > .null "deleted"
+     > .unknown "transparent"
+  + header
+    \ snapshot=namespace_console/snapshot
+    ^ str
+    | str/cat_all [(namespace_console/path_text snapshot.pax) "  epoch " snapshot.epoch.show
+        "  " (namespace_console/node_text snapshot.own) "  children " snapshot.own.children.show]
+  + preview
+    \ held=pin[pail] compact=bool
+    ^ str
+    > (./ok preview) (Try namespace_console/preview_value (unpin held)) "<preview unavailable>"
+    = text (? compact (str/join " " (str/split_nonempty 10 preview.text)) preview.text)
+      clipped (? compact (gt text.len 160) .false)
+      shown (? clipped text.slice(0 160).cat("...") text)
+    | str/cat_all [shown (? (preview.clipped || clipped) " [truncated]" "")]
+  + preview_value
+    \ held=pail
+    ^ value_preview/result
+    ? (and !(rep_app held) (nominal_brand held))
+      | value_preview/bounded (str/from_atom (show/tail (rep_hd held))) .false
+    ? held
+     > value=pails/n
+      ? (gt (wid value.n) 128) (value_preview/force held)
+      | value_preview/result value.n.show .false
+     > value=pails/t
+      = shown (show_str value.t.slice(0 1024))
+        readable (value_preview/readable shown)
+      | value_preview/bounded readable.text ((gt value.t.len 1024) || readable.clipped)
+     > value=pails/p
+      | value_preview/bounded (namespace_console/path_text value.p) .false
+    | value_preview/force held
+  + slot_text
+    \ key=path held=pin[pail] compact=bool
+    ^ str
+    | str/cat_all [(namespace_console/path_text key) " = " (namespace_console/preview held compact)]
+  + children_text
+    \ snapshot=namespace_console/snapshot
+    ^ str
+    | str/join (str/from_atom 10) (snapshot.children.map(namespace_console/child_text))
+  + child_text
+    \ entry=[path physical_read/node]
+    ^ str
+    = [key node] entry
+    | str/cat_all [(namespace_console/path_text key) "  " (namespace_console/node_text node)
+        "  children " node.children.show]
+  + operations_text
+    \ snapshot=namespace_console/snapshot
+    ^ str
+    | str/join (str/from_atom 10) ((unpin snapshot.operations).map(namespace_console/operation_text))
+  + operation_text
+    \ entry=[p=path o=op]
+    ^ str
+    = [key operation] entry
+    | str/cat_all ["operation " (namespace_console/path_text key) " = "
+        (namespace_console/preview (pin operation) .true)]
+  + metadata_text
+    \ snapshot=namespace_console/snapshot
+    ^ str
+    > (./ok held) (namespace_console/record snapshot) ""
+    = record (unpin held)
+      keys=row[path] [system_vocabulary/lede system_vocabulary/mold]
+      parts=row[str]
+        | keys.fold []
+        \ out=row[str] key=path
+        > (./some value) record.get(key) out
+        | out.snoc((namespace_console/slot_text key (pin value) .true))
+    | str/join (str/from_atom 10) parts
