@@ -79,6 +79,136 @@
      (testing/nat "failed development operation preserves state" 1 (equal failed_state mounted))
      (testing/nat "failed development operation is conflict" 409 failed_code)]
 
++ grove_draft_checks
+  + build
+    \ root=path text=str prelude=str state=namespace
+    ^ either[grove_backend/diagnostic change_workbench/compiled]
+    ? (eq text "error")
+      | ./err (grove_backend/diagnostic rex/zero_span "Build failed" .none)
+    = version (? (eq text "invalid") 999 grove_templates/version)
+      template (grove_template version
+        [[('/value) (myth/sing '/value (pails/n 42))]])
+      next (grove_draft/write root
+        (myth/sing grove_templates/slot template) state)
+    | ./ok (change_workbench/compiled next [root])
+  + job
+    \ registration=grove_draft/registration state=namespace
+    ^ grove_draft/job
+    = card (grove_dev/record registration.draft state)
+      missing (grove_draft/job "" 0 0 0 0 0 "Missing draft job" 0)
+    > (./some held) card.get(registration.job_slot) missing
+    > job=grove_draft/job held missing
+    job
+  + checks
+    \ ignored=unit
+    ^ row[testing/check]
+    = initial (installer/grove_install_checks/bootstrap [])
+      registration (grove_draft/registration
+        [initial.self 'app 'draft] '/job
+        [initial.self 'gov 'preview] [initial.self 'app 'preview]
+        [initial.self 'gov 'published] [initial.self 'app 'published]
+        "stdlib/runtime")
+      ports (change_workbench/ports grove_draft_checks/build)
+      job (grove_draft/job "valid" 1 0 0 0 0 "" 0)
+      initial (grove_draft/write registration.draft
+        (myth/sing registration.job_slot job) initial)
+      preview (grove_draft/reconcile_one ports registration initial)
+      ready (grove_draft_checks/job registration preview)
+      requested (grove_draft/write registration.draft
+        (myth/sing registration.job_slot ready.set_request(1)) preview)
+      published (grove_draft/reconcile_one ports registration requested)
+      error_state (grove_draft/write registration.draft
+        (myth/sing registration.job_slot
+          ready.set_source("error").set_revision(2)) preview)
+      failed (grove_draft/reconcile_one ports registration error_state)
+      invalid (grove_draft/write registration.draft
+        (myth/sing registration.job_slot
+          ready.set_source("invalid").set_revision(2)) preview)
+      rejected (grove_draft/reconcile_one ports registration invalid)
+    [(testing/nat "shared build result installs preview" 42
+        (grove_dev/record registration.preview_target.snoc('value)
+          preview).nat_at('/value 0))
+     (testing/nat "successful preview advances readiness" 1 ready.ready)
+     (testing/nat "shared build result publishes requested draft" 1
+        (grove_draft_checks/job registration published).published)
+     (testing/nat "publication installs public target" 42
+        (grove_dev/record registration.public_target.snoc('value)
+          published).nat_at('/value 0))
+     (testing/text "build diagnostic reaches draft status" "Build failed"
+        (grove_draft_checks/job registration failed).message)
+     (testing/nat "failed build retains compiled source" 1
+        (equal (grove_dev/record registration.preview_source failed)
+          (grove_dev/record registration.preview_source preview)))
+     (testing/nat "failed installation discards candidate source" 1
+        (equal (grove_dev/record registration.preview_source rejected)
+          (grove_dev/record registration.preview_source preview)))
+     (testing/nat "failed installation retains preview instance" 1
+        (equal (grove_dev/record registration.preview_target rejected)
+          (grove_dev/record registration.preview_target preview)))
+     (testing/text "install diagnostic reaches draft status"
+        "Draft installation failed"
+        (grove_draft_checks/job registration rejected).message)]
+
+  + compile
+    \ state=namespace
+    ^ namespace
+    | grove_draft/reconcile (change_workbench/ports grove_draft_checks/build) state
+  + admission
+    \ ignored=unit
+    ^ row[testing/check]
+    = initial (installer/grove_install_checks/bootstrap [])
+      registration (grove_draft/registration
+        [initial.self 'app 'draft] '/job
+        [initial.self 'gov 'preview] [initial.self 'app 'preview]
+        [initial.self 'gov 'published] [initial.self 'app 'published]
+        "stdlib/runtime")
+      registry (grove_draft/registry initial.self).snoc('test)
+      initial (either/ok_val (publication_hand/install 'compiler
+        (grove_draft/dependencies []) grove_draft_checks/compile initial))
+      initial (grove_draft/write registry
+        (myth/sing grove_draft/slot registration) initial)
+      ' Bootstrap refreshes subscriptions after activation registers inputs.
+      initial (either/ok_val (publication_hand/install 'compiler
+        (grove_draft/dependencies []) grove_draft_checks/compile initial))
+      hand=path [initial.self 'lib 'draft_edit]
+      initial (grove_draft/write hand
+        (myth/sing command_hand/slot (command_hand/grant grove_draft_checks/edit)) initial)
+      job (grove_draft/job "valid" 1 0 0 0 0 "" 0)
+      [preview reply] (helm/commit '/draft .none
+        [(task/vine [initial.self 'io 'edit]
+          (writ/make (command_hand/card hand job)))] initial)
+      ready (grove_draft_checks/job registration preview)
+      [published reply] (helm/commit '/publish .none
+        [(task/vine [initial.self 'io 'edit]
+          (writ/make (command_hand/card hand ready.set_request(1))))] preview)
+      protected=row[path] [registry registration.preview_source registration.public_source]
+      refused
+        | protected.all
+          \ target
+          = [next reply] (helm/commit '/forged .none
+              [(task/vine target (writ/make myth/new))] published)
+          | equal published next
+      [culled reply] (helm/commit '/ancestor .none
+        [(task/vine [initial.self 'gov] .cull)] published)
+    [(testing/nat "foot draft edit compiles before acknowledgement" 1 ready.ready)
+     (testing/nat "foot draft edit installs preview" 42
+       (grove_dev/record registration.preview_target.snoc('value) preview).nat_at('/value 0))
+     (testing/nat "foot publication request uses installed compiler" 1
+       (grove_draft_checks/job registration published).published)
+     (testing/nat "foot cannot forge registration or compiled publications" 1 refused)
+     (testing/nat "ancestor cull cannot erase compiled publications" 1 (equal published culled))]
+  + edit
+    \ input=pail state=namespace
+    ^ [namespace nat str]
+    > job=grove_draft/job input [state 400 "Invalid job"]
+    ? (command_hand/change [state.self 'app 'draft]
+        (writ/make (myth/sing '/job job)) state)
+     > (./ok next) [next 200 "Edited"]
+     > (./err _) [state 409 "Edit failed"]
+
 + tests
   ^ row[testing/case]
-  [(testing/case "Grove development lifecycle" grove_dev_checks/checks)]
+  [(testing/case "Grove development lifecycle" grove_dev_checks/checks)
+   (testing/case "Drafts share the workbench build port"
+     grove_draft_checks/checks)
+   (testing/case "Draft input and publication authority" grove_draft_checks/admission)]

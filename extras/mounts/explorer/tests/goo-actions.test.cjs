@@ -261,6 +261,30 @@ test('cancelled unsent capture releases common selection evidence without dispat
   await assert.rejects(actions.activateCaptured(captured),/Unknown captured/);assert.deepEqual(released,[captured.operationId]);assert.equal(calls.length,0);
 });
 
+test('plain-text permission rejection is terminal and preserves the diagnostic',async()=>{
+  let calls=0;const released=[];
+  const {actions}=setup(()=>{calls++;return {ok:false,status:409,headers:{get:()=> 'text/plain'},
+    text:async()=> 'publication_requires_authority'};});
+  const fixture=bindingFixture(actions);fixture.context.releaseCapture=id=>released.push(id);
+  const captured=actions.captureActivation(fixture.container,fixture.context,fixture.context.controls[0]);
+  await assert.rejects(actions.activateCaptured(captured),/publication_requires_authority/);
+  assert.equal(actions.outcome(captured.operationId).outcome,'rejected');
+  assert.deepEqual(released,[captured.operationId]);
+  await assert.rejects(actions.activateCaptured(captured),/publication_requires_authority/);
+  assert.equal(calls,1);
+});
+
+test('malformed rejection bodies stay rejected while server failures stay unknown',async()=>{
+  for(const status of [409,500]){
+    const {actions}=setup(()=>({ok:false,status,headers:{get:()=> 'application/json'},
+      json:async()=>{throw new SyntaxError('Invalid JSON');}}));
+    const fixture=bindingFixture(actions);
+    const captured=actions.captureActivation(fixture.container,fixture.context,fixture.context.controls[0]);
+    await assert.rejects(actions.activateCaptured(captured));
+    assert.equal(actions.outcome(captured.operationId).outcome,status===409?'rejected':'unknown');
+  }
+});
+
 test('prepared children validate the entire snapshot before seeding the existing layout cache',async()=>{
   const requested=paneContext(240,'sm'), owner={};
   const make=()=>{

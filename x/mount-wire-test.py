@@ -75,14 +75,21 @@ def main():
                 published = saved['reloaded'][0]
                 assert published['publication'] != initial['status']['publication'], saved
                 assert [m['mount'] for m in saved['reloaded']] == ['wire-check', 'wire-child'], saved
+                # Publishing the parent also replaces its Foil artifacts; consumers
+                # must follow those identities even when only Grove text changed.
                 assert saved['reloaded'][1]['publication'] != child['status']['publication'], saved
+                assert saved['reloaded'][1]['epoch'] > child['status']['epoch'], saved
                 # Rebuild the unchanged consumer against changed Foil definitions too.
                 foil = folder / 'main.foil'
                 code = success(request('mount/save', file='main.foil',
                     text=foil.read_text().replace('Hello from wire_check.', 'Hello again.'),
                     expected=initial['files']['main.foil']))
                 assert code['reloaded'][1]['ready'], code
+                assert code['reloaded'][1]['publication'] != saved['reloaded'][1]['publication'], code
                 published = code['reloaded'][0]
+                unchanged = success(request('mount/reload'))
+                assert [m['publication'] for m in unchanged['reloaded']] == [
+                    m['publication'] for m in code['reloaded']], unchanged
                 # A bad source is saved on disk, but cannot replace a good publication.
                 bad = request('mount/save', file='main.grove', text='broken =\n  @unknown\n',
                               expected=saved['sha256'])
