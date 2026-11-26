@@ -19,8 +19,8 @@
 ;;;;
 ;;;; Source publication, fresh activation, and service startup are distinct:
 ;;;; publication may recur; activation runs once; services restart each launch.
-;;;; Goo workspace/documentation/editor setup below is application wiring that
-;;;; currently lives alongside this general bootstrap.
+;;;; Mount hooks own publication validation, installation, and HTTP routes.
+;;;; Documentation/editor bridges below remain bootstrap-owned wiring.
 (#bind std (#module std))
 (#import std)
 (#bind reef (#module reef))
@@ -71,8 +71,9 @@
   [dependencies (tarr tstr)]
   [required-assets (tarr tstr)]
   [routes (tarr tstr)]
-  [workspace (tnat 0)]
-  [terminal OptionalHook])
+  [publish OptionalHook]
+  [terminal OptionalHook]
+  [install OptionalHook])
 
 (declare-row CoreBuild
   [state tany]
@@ -289,12 +290,14 @@
           (lookup state) (qualify self (GroveUnit.root unit)) document)))
         (_0 (need-ok (backend:publish compiled records 0 0 state))))
         candidate (MountSpec.grove spec)))
-    ;; Validate and persist registrations in this candidate, before reconcile
-    ;; makes any of its Grove definitions or assets visible.
+    ;; Hooks are named by the launch descriptor, never by a foot request.
+    ;; Resolve against the candidate's new artifacts. A failing hook discards
+    ;; the entire publication, including its definitions and registrations.
+    (define binding (MountSpec.publish spec))
     (define registered
-      (If (MountSpec.workspace spec)
-        (need-ok ((driver:get-perc ["goo_workspace_mount" "publish"]
-                    (module all-images "goo_workspace_mount"))
+      (If (Sz binding)
+        (need-ok ((driver:get-perc (MountHook.entry binding)
+                    (module all-images (MountHook.module binding)))
                   path (MountSpec.manifest spec) published)) published))
     ((tool ["source_mount" "save_images"]) path (_2 code) registered))
   (define (attempt path state)
@@ -397,14 +400,13 @@
       (If (And (Nil prior) (Sz (MountSpec.activate spec)))
         (Seq (print ["Activating mount" (MountSpec.name spec)])
           (need-ok ((hook state (MountSpec.activate spec)) state))) state)) loaded specs))
-  (define (workspace-tool state name)
-    (driver:get-perc ["goo_workspace_mount" name]
-      (module (images state) "goo_workspace_mount")))
+  ;; Refresh runtime bindings after activation without reapplying seed data.
+  ;; This also runs in an isolated core-reload candidate.
   (define installed
     (foldl (lambda (state spec)
-      (If (MountSpec.workspace spec)
-        (need-ok ((workspace-tool state "install") (home (MountSpec.name spec)) state)) state))
-      activated specs))
+      (If (Sz (MountSpec.install spec))
+        (need-ok ((hook state (MountSpec.install spec))
+          (home (MountSpec.name spec)) state)) state)) activated specs))
   (define documented
     (let ((binding (find (lambda (pair) (Equal (_0 pair) "goo_documentation")) (images installed))))
       (If binding
@@ -417,20 +419,15 @@
         (value-editor:compiler policy) documented))))
   (define http (module core-images "stdlib/runtime"))
   (define empty (driver:get-perc ["http_foot" "empty"] http))
-  ;; The HTTP routes for a state: each mount's http hook over its snapshot,
-  ;; the workspace's, then the declared assets served live from the bundle.
+  ;; Mounts compose their own routes. Declared assets read the live bundle.
   (define (config-for installed)
     (foldl (lambda (config spec)
-      (Ifz (Or (Sz (MountSpec.http spec)) (MountSpec.workspace spec)) config
-        (let* ((manual (If (Sz (MountSpec.http spec))
-                        ((hook installed (MountSpec.http spec))
-                          ((tool ["source_mount" "snapshot"]) (home (MountSpec.name spec)) installed)
-                          installed) empty))
-               (frozen (If (MountSpec.workspace spec)
-                         ((workspace-tool installed "http")
-                           (home (MountSpec.name spec)) (MountSpec.manifest spec) installed manual) manual))
+      (Ifz (Sz (MountSpec.http spec)) config
+        (let* ((routes ((hook installed (MountSpec.http spec))
+                         ((tool ["source_mount" "snapshot"]) (home (MountSpec.name spec)) installed)
+                         installed))
                (extra ((driver:get-perc ["http_foot" "live_assets"] http)
-                         (home (MountSpec.name spec)) (MountSpec.manifest spec) frozen))
+                         (home (MountSpec.name spec)) (MountSpec.manifest spec) routes))
                (joined ((driver:get-perc ["http_foot" "add_routes"] http) (_0 extra) config)))
           (Seq (If (And (Eq (Sz (_0 extra)) (Sz (MountSpec.routes spec)))
                         (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) (_0 extra)))

@@ -49,9 +49,47 @@ def main():
     (mount / 'mount.json').write_text(json.dumps(dict(
         version=1, name='probe', dependencies=[], modules={'apps/probe/main': 'main.foil'},
         grove=[], assets={}, files={}, roots=[['lib', 'apps/probe/main']], tests={},
-        http={'module': 'apps/probe/main', 'entry': ['probe', 'http']}, routes=['/probe'])))
+        http={'module': 'apps/probe/main', 'entry': ['probe', 'http']}, routes=['/probe'],
+        publish={'module': 'apps/probe/main', 'entry': ['probe', 'publish']},
+        activate={'module': 'apps/probe/main', 'entry': ['probe', 'activate']},
+        install={'module': 'apps/probe/main', 'entry': ['probe', 'install']})))
     (mount / 'main.foil').write_text(r'''- stdlib/runtime
 + probe
+  + reject_publication
+    ^ bool
+    .false
+  + count
+    \ key=iota state=namespace
+    ^ nat
+    | (sovereign_peek_value [state.self 'user key] state).fil.fall(myth/new).nat_at('/value 0)
+  + bump
+    \ key=iota state=namespace
+    ^ either[pail namespace]
+    ? (grove_install/change [state.self 'user key]
+        (writ/make (myth/sing '/value (pails/n (probe/count key state).inc))) state)
+     > (./err why) (./err (pails/q why))
+     > (./ok next) (./ok next)
+  + publish
+    \ home=path manifest=str state=namespace
+    ^ either[str namespace]
+    > (./ok next) (probe/bump 'publications state) (./err "Cannot record publication")
+    ? probe/reject_publication (./err "Publication hook rejected candidate")
+    | ./ok next
+  + activate
+    \ state=namespace
+    ^ either[pail namespace]
+    ? !(eq (probe/count 'publications state) 1) (./err (pails/t "Publication must precede activation"))
+    | probe/bump 'activations state
+  + install
+    \ home=path state=namespace
+    ^ either[pail namespace]
+    ? !(eq (probe/count 'activations state) 1) (./err (pails/t "Activation must run exactly once before installation"))
+    | probe/bump 'installations state
+  + hooks
+    \ state=namespace
+    ^ [nat str]
+    = keys=row[iota] ['publications 'activations 'installations]
+    [200 (str/join ":" keys.map((\ key=iota (probe/count key state).show)))]
   + read
     \ target=path version=nat state=namespace
     ^ [nat str]
@@ -98,6 +136,8 @@ def main():
       route
         \ request=http_foot/request now=nat
         ^ http_foot/action
+        ? (equal request.target "/probe/hooks")
+          | http_foot/json_snapshot probe/hooks
         ? (equal request.target "/probe/hand")
           | ./invoke '/apps/probe/main/probe/hand
             (pails/n (nat/parse request.body).fall(0))
@@ -197,13 +237,18 @@ def main():
                     assert response.status == status, response.read().decode()
                     return response.read().decode()
             runtime_log = Path(re.search(r'^Compiling Eden\. Log: (.+)$', log_path.read_text(), re.M)[1])
+            def hooks():
+                return tuple(map(int, http('hooks').split(':')))
             def reload(ok, unchanged=False):
+                before_hooks = hooks()
                 offset = runtime_log.stat().st_size
                 started = time.monotonic()
                 result = wire_request({'op': 'core/reload'}, wire_port, 1800)
                 print('reload', round(time.monotonic() - started, 1), result, flush=True)
                 assert bool(result.get('ok')) == ok, result
                 assert child.poll() is None
+                expected = (before_hooks[0] + 1, 1, before_hooks[2] + 1) if ok else before_hooks
+                assert hooks() == expected, (hooks(), expected)
                 if unchanged:
                     with runtime_log.open('rb') as raw:
                         raw.seek(offset)
@@ -216,6 +261,7 @@ def main():
                 assert http('typed-history') == 'jsonlint'
                 assert http('hand-read') == '42'
             assert http('fuel') == '32768'
+            assert hooks() == (1, 1, 1), hooks()
             print('HTTP route ready', flush=True)
             assert http('hand', 41) == '42:32768'
             print('Published hand committed sequential writes', flush=True)
@@ -227,6 +273,30 @@ def main():
             reload(True, unchanged=True)
             retained()
             print('Unchanged core reload retained history: PASS', flush=True)
+            source = mount / 'main.foil'
+            good = source.read_text()
+            bad = good.replace('    ^ bool\n    .false', '    ^ bool\n    .true', 1)
+            assert bad != good
+            before_hooks = hooks()
+            source.write_text(bad)
+            scanned = wire_request({'op': 'mount/reload', 'mount': 'probe'}, wire_port, 1800)
+            assert not scanned['ok'] and not scanned['reloaded'][0]['ready'], scanned
+            assert hooks() == before_hooks, (hooks(), before_hooks)
+            retained()
+            # The same valid Foil hook must reject an isolated core candidate.
+            reload(False)
+            retained()
+            source.write_text(good)
+            scanned = wire_request({'op': 'mount/reload', 'mount': 'probe'}, wire_port, 1800)
+            assert scanned['ok'] and scanned['reloaded'][0]['ready'], scanned
+            # Returning to the last good input reuses its publication.
+            assert hooks() == before_hooks, (hooks(), before_hooks)
+            source.write_text(good + '\n+ hook_revision 1\n')
+            scanned = wire_request({'op': 'mount/reload', 'mount': 'probe'}, wire_port, 1800)
+            assert scanned['ok'] and scanned['reloaded'][0]['ready'], scanned
+            assert hooks() == (before_hooks[0] + 1, 1, before_hooks[2]), hooks()
+            retained()
+            print('Mount hook ordering, scan publication and atomic rejection: PASS', flush=True)
             if split or split_runtime:
                 for name, text in split_sources.items():
                     (checkout / 'src/foil' / name).write_text(text)

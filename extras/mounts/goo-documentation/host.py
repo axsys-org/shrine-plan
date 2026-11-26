@@ -1,11 +1,14 @@
 """Smoke checks against the real installed namespace, not fixture HTML."""
 import urllib.request
 import urllib.error
+from pathlib import Path
+import runpy
 
 
 def check(url, node, timeout):
     for path, expected in [('/goo-documentation', 'Goo documentation'),
-                           ('/goo-documentation?path=/' + node + '/lib/vanes', 'data-workspace'),
+                           ('/goo-code-reader', 'Code documentation'),
+                           ('/goo-documentation?path=/sys', 'data-workspace'),
                            ('/goo-documentation/style.css', '.goo-documentation')]:
         with urllib.request.urlopen(url + path, timeout=timeout) as response:
             assert response.status == 200
@@ -20,3 +23,9 @@ def check(url, node, timeout):
             raise AssertionError((path, 'Unexpected success'))
         except urllib.error.HTTPError as error:
             assert error.code == status, (path, error.code)
+
+
+# Explorer owns the workspace schema; Eden only invokes host validation.
+def validate(manifest):
+    runpy.run_path(str(Path(__file__).resolve().parent.parent /
+                       'explorer/workspace_manifest.py'))['validate'](manifest)

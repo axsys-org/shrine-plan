@@ -112,7 +112,7 @@ class MountTests(unittest.TestCase):
             '(define MountHook eden:MountHook)',
             '(define spec (_0 ' + runtime_literal(specs) + '))',
             '(define stripped (MountSpec.=host-arguments [] spec))',
-            '(define good (And (Eq (Sz spec) 14)',
+            '(define good (And (Eq (Sz spec) 15)',
             '  (And (Eq (MountSpec.manifest spec) (reef:read-text-file "expected.json"))',
             '  (And (Equal (MountSpec.name spec) "example")',
             '  (And (Equal (MountHook.module (MountSpec.http spec)) "example")',
@@ -214,104 +214,35 @@ class MountTests(unittest.TestCase):
             scanner.refresh('mounts/app')
         self.assertTrue((root/'mounts/app/mount.json').exists())
 
-    def workspace(self):
-        return dict(name='reader', route='/reader', entry=['gov', 'reader', 'workspace'],
-                    receiver=dict(slot=['gov', 'reader', 'source'], initial=['lib']),
-                    shell=dict(stylesheet='/reader/style.css'))
-
-    def workspace_bag(self, **overrides):
-        self.bag('explorer', modules={'goo_workspace_mount': 'host.foil'})
-        options = dict(dependencies=['explorer'],
-                       grove=[dict(root=['gov', 'reader'], files=['reader.grove'])],
-                       assets={'/reader/style.css': 'style.css'}, workspaces=[self.workspace()])
-        options.update(overrides)
-        return self.bag('reader', **options)
-
-    def test_workspace_routes_and_runtime_registration(self):
-        bag = self.workspace_bag()
-        selected = select(self.root, ['reader'])
+    def test_dependency_hooks_are_explicit_and_survive_runtime_encoding(self):
+        self.bag('provider', modules={'shared_hooks': 'hooks.foil'})
+        self.bag('middle', dependencies=['provider'])
+        hooks = {key: dict(module='shared_hooks', entry=['hooks', key])
+                 for key in ('publish', 'install', 'http')}
+        self.bag('consumer', dependencies=['middle'], routes=['/consumer'], **hooks)
+        selected = select(self.root, ['consumer'])
         source = self.root / 'runtime'; source.mkdir()
         specs = runtime_specs([(m, m.root, [], None) for m in selected], source)
-        self.assertEqual(specs[-1][11], ['/reader', '/reader/style.css'])
-        self.assertEqual(specs[-1][12], 1)
-        self.assertEqual(specs[-1][5:7], [[], []])
-        self.assertEqual(specs[0][12], 0)
+        self.assertEqual(specs[-1][12], ['shared_hooks', ['hooks', 'publish']])
+        self.assertEqual(specs[-1][14], ['shared_hooks', ['hooks', 'install']])
+        self.assertEqual(specs[-1][6], ['shared_hooks', ['hooks', 'http']])
+        self.assertEqual(specs[-1][11], ['/consumer'])
+        self.assertEqual(specs[0][12], [])
 
-    def test_workspace_schema_rejects_invalid_contracts(self):
-        bag = self.workspace_bag()
-        original = json.loads((bag / 'mount.json').read_text())
-        mutations = [
-            lambda w: w.update(unknown=True),
-            lambda w: w.update(route='/reader/'),
-            lambda w: w.update(entry=['lib', 'foreign']),
-            lambda w: w.update(panes='read'),
-            lambda w: w.update(panes=[w['entry']]),
-            lambda w: w.update(panes=[['gov', 'foreign', 'workspace']]),
-            lambda w: w.update(panes=[['gov', 'reader', 'compare']] * 2),
-            lambda w: w['receiver'].update(slot=['sys', 'foreign']),
-            lambda w: w['receiver'].update(admission='anything'),
-            lambda w: w['receiver'].update(initial='/sys'),
-            lambda w: w['receiver'].update(routeRoots=[]),
-            lambda w: w['receiver'].update(routeRoots=[[]]),
-            lambda w: w['receiver'].update(routeRoots=[['other']]),
-            lambda w: w['shell'].update(stylesheet='/undeclared.css'),
-            lambda w: w['shell'].update(navigation=[['invalid']]),
-            lambda w: w['shell'].update(breadcrumbs='yes'),
-        ]
-        for mutate in mutations:
-            data = json.loads(json.dumps(original)); mutate(data['workspaces'][0])
-            (bag / 'mount.json').write_text(json.dumps(data))
-            with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'workspace'):
-                select(self.root, ['reader'])
+    def test_hook_provider_must_be_a_dependency(self):
+        self.bag('provider', modules={'shared_hooks': 'hooks.foil'})
+        self.bag('consumer', publish=dict(module='shared_hooks', entry=['publish']))
+        with self.assertRaisesRegex(ValueError, 'entrypoint.*dependency'):
+            select(self.root, ['provider', 'consumer'])
 
-    def test_multiple_workspaces_and_optional_shell(self):
-        first = self.workspace(); first.pop('shell')
-        second = self.workspace()
-        second.update(name='secondary', route='/secondary', entry=['gov', 'reader', 'secondary'])
-        second['receiver'].update(initial=['sys'], admission='record')
-        self.workspace_bag(workspaces=[first, second])
-        selected = select(self.root, ['reader'])
-        self.assertEqual(len(selected[-1].manifest['workspaces']), 2)
-
-    def test_workspace_requires_dependency_not_merely_selected_provider(self):
-        self.workspace_bag(dependencies=[])
-        with self.assertRaisesRegex(ValueError, 'explorer dependency'):
-            select(self.root, ['explorer', 'reader'])
-
-    def test_workspace_duplicate_receivers_and_route_collisions(self):
-        bag = self.workspace_bag()
-        original = json.loads((bag / 'mount.json').read_text())
-        other = self.workspace(); other.update(name='other', route='/other')
-        data = dict(original, workspaces=[self.workspace(), other])
-        (bag / 'mount.json').write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'two hosted receivers'):
-            select(self.root, ['reader'])
-        data = dict(original, routes=['/reader'])
-        (bag / 'mount.json').write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'distinct'):
-            select(self.root, ['reader'])
-        (bag / 'mount.json').write_text(json.dumps(original))
-        self.bag('other', routes=['/reader/style.css'])
-        with self.assertRaisesRegex(ValueError, 'Duplicate HTTP route'):
-            select(self.root, ['reader', 'other'])
-
-    def test_workspace_descriptor_change_requires_restart_and_retains_scan(self):
-        bag = self.workspace_bag()
-        mount = select(self.root, ['reader'])[-1]
-        root = self.root / 'runtime'; (root / 'mounts' / 'reader').mkdir(parents=True)
-        scanner = ScanBridge.__new__(ScanBridge)
-        scanner.roots = {'mounts/reader': bag}; scanner.originals = scanner.roots
-        scanner.manifests = {'mounts/reader': mount.manifest}
-        scanner.scanners = {'mounts/reader': (mount, bag, None)}
-        scanner.destination = root
-        scanner.refresh('mounts/reader')
-        data = json.loads((bag / 'mount.json').read_text())
-        data['workspaces'][0]['receiver']['slot'][-1] = 'changed'
-        (bag / 'mount.json').write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'restart Eden'):
-            scanner.refresh('mounts/reader')
-        captured = json.loads((root / 'mounts/reader/mount.json').read_text())
-        self.assertEqual(captured, mount.manifest)
+    def test_selected_host_validates_its_descriptor(self):
+        bag = self.bag('consumer', host='host.py', options={'allowed': False})
+        (bag / 'host.py').write_text("def validate(data):\n"
+                                    "    if not data['options']['allowed']:\n"
+                                    "        raise ValueError('invalid consumer options')\n")
+        with self.assertRaisesRegex(ValueError, 'invalid consumer options'):
+            select(self.root, ['consumer'])
+        self.assertEqual(select(self.root, []), [])
 
     def test_host_cleanup_after_startup_preparation_failure(self):
         first = self.bag('first', host='host.py')

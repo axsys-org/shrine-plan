@@ -46,18 +46,36 @@ legacy declarative source bags; they had no Eden startup entrypoint.
   compiler `prelude` module.
 - `roots`: complete publication ownership, matching modules and Grove units.
 - `assets`: HTTP asset name to required flat filename.
-- `activate`: `{module, entry}`; namespace to `either[pail namespace]`.
+- Hook entrypoints are explicit `{module, entry}` references to this mount or a
+  declared dependency's module.
+- `publish`: mount home, manifest text, and candidate namespace to
+  `either[str namespace]`. Runs after Foil/Grove compilation on every publication,
+  including initial scans and core reload. Failure discards the entire candidate.
+- `activate`: namespace to `either[pail namespace]`; fresh boot only, after all
+  initial publications succeed. This is where applications seed their data.
+- `install`: mount home and namespace to `either[pail namespace]`; runs after
+  activation on fresh boot and inside each core-reload candidate. Refreshes runtime
+  bindings without resetting application data. Saved-world resume retains them.
 - `http`: `{module, entry}`; captured `[filename, bytes]` rows and namespace to
   `http_foot/config`. `routes` declares claims; duplicate claims are rejected.
 - `start`: `{module, entry}`; helm handle and host argument strings to
   registration result. Runs on fresh boot and saved-world resume, with fresh
   host arguments; it registers actors without reinstalling application records.
-- `host`: Python file with optional `prepare(root, work, check, cleanup, context)`
+- `host`: Python file with optional `validate(manifest)` for application-specific
+  descriptor checks during selection, and `prepare(root, work, check, cleanup, context)`
   returning a scan bag and string arguments, `scan(root, bag)` for preparation on
   explicit scans, and `check(url, node, timeout)` for integration checks. Register
   companion cleanup on the supplied `ExitStack`.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
+
+Declarative workspaces belong to Explorer. Workspace mounts explicitly select
+`goo_workspace_mount/publish`, `goo_workspace_mount/install`, and
+`goo_workspace_mount/routes` as their hooks and list their page/asset URLs in
+`routes`. A mount with manual routes can compose `goo_workspace_mount/routes`
+inside its own HTTP hook. Its host `validate` hook uses Explorer's
+`workspace_manifest.py` schema checks. Eden has no workspace flag or implicit
+workspace registration, installation, or route expansion.
 
 Mount records and captured sources live under `/<node>/io/fs/<name>`. Definitions
 remain under `/lib` and `/gov`; installed instances remain separate. Rescans
