@@ -2,9 +2,12 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
 (#bind ca (#module cairn))
 (#bind rex (#module rex))
 (#bind inc (#module foil-incremental))
+(define MountPlan inc:MountPlan)
 (#bind pub (#module foil-publication))
 (#bind reload (#module foil-reload))
 (#bind driver (#module foil-new-env))
@@ -161,4 +164,71 @@ assert(Nil (find (lambda (pair) (Equal "model" (_0 pair))) (pub:compiled-images 
 (define removed [["app" "+ value 0
 "]])
 assert(Eq 1 (Hd (Try (lambda (_) (force (plan removed images))) 0)))
+
+;; Mount selection borrows unchanged library artifacts at their /sys roots.
+;; Compiling a changed module and its importers must assign local roots while
+;; preserving the exact shared pins (and nominal identities) of other modules.
+(define (shared-root name) [["ts" "sys"] ["ts" "lib"] ["ts" name]])
+(define library-plan (pub:prepare-system compiler (read originals)
+  (map (lambda (pair) [(_0 pair) (shared-root (_0 pair))]) originals)))
+(define library-code (pub:compile library-plan driver:empty-foil-cache))
+(define library (pub:compiled-images library-code))
+(define library-key (context:publication-key (pub:compilation-context library-plan)))
+(define (mount-plan sources local mods)
+  (inc:prepare-mount (read sources) [] library-key compiler root
+    (lambda (_) 0) library library local mods))
+(define borrowed (mount-plan originals [] (map _0 originals)))
+assert(Equal [] (dirty (MountPlan.publication borrowed)))
+assert(Equal library (MountPlan.imports borrowed))
+(define (image-root image)
+  (_0 (subject:sut-context (driver:perc-subject (Unpin image)))))
+assert(all (lambda (pair)
+  (Equal (shared-root (_0 pair)) (image-root (_1 pair))))
+  (MountPlan.imports borrowed))
+
+(define mount-change (mount-plan changed-source [] (map _0 originals)))
+assert(Equal ["left" "app"] (dirty (MountPlan.publication mount-change)))
+assert(Equal ["model" "right"] (map _0 (MountPlan.imports mount-change)))
+(define mount-code (reload:compile (MountPlan.publication mount-change)
+  [] driver:empty-foil-cache))
+assert(Equal who (context:who
+  (pub:compilation-context (Unpin (_0 mount-code)))))
+assert(all (lambda (pair) (Equal (root (_0 pair)) (image-root (_1 pair))))
+  (_2 mount-code))
+assert(Equal (image library "model") (image (pub:compiled-images mount-code) "model"))
+assert(Equal (image library "right") (image (pub:compiled-images mount-code) "right"))
+(define mount-value (driver:get-perc ["value"] (pub:compiled-module mount-code "app")))
+assert(Eq 9 (_0 (_0 mount-value)))
+assert(Equal (Hd (_0 mount-value))
+  (Hd (_0 (driver:get-perc ["value"] (Unpin (image library "app"))))))
+
+;; A dependency compiled locally wins even with byte-identical source. Its
+;; local nominal type forces every importing branch out of the shared library.
+(define local-model (pub:compiled-images (pub:compile
+  (pub:prepare library-key compiler (read originals) [["model" (root "model")]]
+    [] (lambda (_) 0)) driver:empty-foil-cache)))
+(define dependent (mount-plan originals local-model ["left" "right" "app"]))
+assert(Equal ["left" "right" "app"] (dirty (MountPlan.publication dependent)))
+assert(Equal local-model (MountPlan.imports dependent))
+(define dependent-code (pub:compile (MountPlan.publication dependent)
+  driver:empty-foil-cache))
+(define dependent-value
+  (driver:get-perc ["value"] (pub:compiled-module dependent-code "app")))
+assert(Equal (Hd (_0 old-value)) (Hd (_0 dependent-value)))
+assert(Nil (Equal (Hd (_0 mount-value)) (Hd (_0 dependent-value))))
+
+;; Outside-mount imports are selected artifacts, never filesystem fallbacks.
+;; They need no source here, but a missing owned input cannot borrow old code.
+(define opaque (mount-plan [["app" (_1 (Ix 3 originals))]] [] ["app"]))
+assert(Equal [] (dirty (MountPlan.publication opaque)))
+assert(Equal library (MountPlan.imports opaque))
+assert(Eq 1 (Hd (Try (lambda (_) (force
+  (mount-plan [["app" (_1 (Ix 3 originals))]] [] ["left" "app"]))) 0)))
+(define isolated (inc:prepare-mount (read originals) [] system compiler root
+  (lambda (_) 0) [] [] [] (map _0 originals)))
+assert(Equal (map _0 originals) (dirty (MountPlan.publication isolated)))
+(define malformed (edit "left" "+ value unknown_function(1)\n" originals))
+assert(Eq 1 (Hd (Try (lambda (_) (force (pub:compile
+  (MountPlan.publication (mount-plan malformed [] (map _0 originals)))
+  driver:empty-foil-cache))) 0)))
 (print "INCREMENTAL-RELOAD-PASS")

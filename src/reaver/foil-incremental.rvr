@@ -1,4 +1,5 @@
-;;;; Module-level core reload planning. Installed artifact pins are the manifest:
+;;;; Module reuse planning for core reload and captured mount publication.
+;;;; Installed artifact pins are the manifest:
 ;;;; they retain source, moments, owner and the exact direct dependency subjects.
 ;;;; Pin materialization is content-addressed staging. This planner never
 ;;;; advances the installed image graph or the running world's revision.
@@ -6,6 +7,8 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
 (#bind ca (#module cairn))
 (#bind source (#module foil-source))
 (#bind modules (#module foil-modules))
@@ -16,12 +19,70 @@
 (#bind publication (#module foil-publication))
 (#bind reload (#module foil-reload))
 
+(define (find-image images name)
+  (find (lambda (pair) (Equal name (_0 pair))) images))
+
+;; Propagate invalidation through [module imports] rows. Callers choose the
+;; initial invalidations and which artifacts are opaque leaves; this shared
+;; closure does not change either caller's authority or reuse policy.
+(define (affected graph initial)
+  (define (grow dirty)
+    (define next (foldl (lambda (out item)
+      (If (includes (Equal (_0 item)) out) out
+        (If (any (lambda (dep) (includes (Equal dep) out)) (_1 item))
+          (snoc (_0 item) out) out))) dirty graph))
+    (If (Eq (Sz next) (Sz dirty)) dirty (grow next)))
+  (grow initial))
+
+(declare-row MountPlan
+  [publication tany]
+  [imports (tarr tany)])
+
+;; Library artifacts remain under their original /sys roots. Only modules
+;; owned by this mount are compared with captured source. Imports outside the
+;; mount are opaque: a dependency's local publication overrides its library
+;; copy and forces this mount's importers to compile under the local resolver.
+;; library is the reuse candidate set; base is the selected core environment;
+;; local contains publications from the mount's declared dependencies.
+;; The returned imports also serve Grove preludes and named mount hooks, so
+;; retain the complete selected environment, not just the Foil source closure.
+(define (prepare-mount read inventory system compiler resolve previous
+                       library base local mods)
+  (define (matches name image)
+    (define now (Try (lambda (_) (force (source:new-imports (read name)))) 0))
+    (And (Nil (Eq 1 (Hd now)))
+      (Equal (_0 now) (driver:perc-rex (Unpin image)))))
+  (define graph (map (lambda (name)
+    (define held (find-image library name))
+    [name (If held (driver:perc-dependencies (Unpin (_1 (_0 held)))) [])]) mods))
+  (define changed (filter (lambda (name)
+    (define held (find-image library name))
+    (Or (find-image local name)
+      (Or (Nil held) (Nil (matches name (_1 (_0 held))))))) mods))
+  (define external (filter (lambda (name)
+    (Nil (includes (Equal name) mods)))
+    (uniq (sort cmp-total (foldl Weld [] (map _1 graph))))))
+  (define replaced (filter (lambda (name)
+    (Or (find-image local name) (Nil (find-image library name)))) external))
+  (define dirty (affected graph (Weld changed replaced)))
+  (define compile (filter (lambda (name) (includes (Equal name) dirty)) mods))
+  (define imported (filter (lambda (pair)
+    (Nil (includes (Equal (_0 pair)) compile)))
+    (Weld local (filter (lambda (pair) (Nil (find-image local (_0 pair)))) base))))
+  (define (root name)
+    (define found (find-image imported name))
+    (If found
+      (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+      (resolve name)))
+  ($MountPlan
+    (source:prepare-publication-in inventory read system compiler
+      root imported previous compile)
+    imported))
+
 ;; Trusted imports (the fixed /sys selection) are opaque graph leaves. Local
 ;; artifacts are candidates for reuse, never permission to skip source reads.
 ;; The inventory is passed explicitly so file moves retain canonical owners.
 (define (prepare read inventory system compiler who resolve trusted previous installed mods)
-  (define (find-image images name)
-    (find (lambda (pair) (Equal name (_0 pair))) images))
   (define (source-matches tree image)
     (define perc (Unpin image))
     (define origin (context:module-context (subject:sut-context (driver:perc-subject perc))))
@@ -92,13 +153,8 @@
                       (all (lambda (pair) (Eq (_1 pair) (previous (_0 pair))))
                         (rowify (ca:tapax (_1 unit))))))))))))))
   (define first (filter (lambda (item) (Nil (unchanged item))) graph))
-  (define (grow dirty)
-    (define next (foldl (lambda (out item)
-      (If (includes (Equal (_0 item)) out) out
-        (If (any (lambda (dep) (includes (Equal dep) out)) (_2 item))
-          (snoc (_0 item) out) out))) dirty graph))
-    (If (Eq (Sz next) (Sz dirty)) dirty (grow next)))
-  (define dirty (force (grow (map _0 first))))
+  (define dirty (force (affected
+    (map (lambda (item) [(_0 item) (_2 item)]) graph) (map _0 first))))
   (define reused (filter (lambda (pair)
     (And (find (lambda (item) (Equal (_0 pair) (_0 item))) graph)
       (Nil (includes (Equal (_0 pair)) dirty))))
@@ -119,4 +175,4 @@
   ((Hd plan) (context:with-who who (publication:compilation-context plan))
     (_1 plan) (_2 plan) (_3 plan) (_4 plan)))
 
-(#export prepare)
+(#export prepare prepare-mount MountPlan)

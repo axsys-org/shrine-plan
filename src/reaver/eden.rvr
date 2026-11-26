@@ -40,6 +40,7 @@
 (#bind seed (#module namespace-seed))
 (#bind reload (#module foil-reload))
 (#bind incremental (#module foil-incremental))
+(define MountPlan incremental:MountPlan)
 (#bind modules (#module foil-modules))
 (#bind ca (#module cairn))
 (#bind compiler-services (#module compiler-services))
@@ -95,11 +96,6 @@
   [terminal tany]
   [images (tarr tany)])
 
-;; judge threads its memo table through recursive dependency checks.
-(declare-row ReuseDecision
-  [verdicts (tarr tany)]
-  [reusable (tnat 0)])
-
 ;; A module's artifact pin from an image row; module unpins it.  A closure
 ;; that outlives the launch holds the pin and unpins when called, so a
 ;; snapshot references the artifact instead of rewriting it.
@@ -119,7 +115,7 @@
 
 ;; Reuse installed modules only when their sources, identities, versions and
 ;; dependency pins still match. Publish the dirty closure into a candidate;
-;; the supervisor installs its full image graph only after all checks succeed.
+;; Helm installs its full image graph only after all checks succeed.
 (define (rebuild-core self system resolve slot state images)
   (define old (module images "stdlib/runtime"))
   (define version (driver:get-perc ["namespace" "case"] old))
@@ -215,56 +211,14 @@
       (foldl (lambda (out dependency)
         (merge-images out (images-at (home dependency) state)))
         [] (MountSpec.dependencies spec)))
-    ;; A module of this mount stands as the library compiled it when the
-    ;; library holds it, its source reads here as it did there, and nothing it
-    ;; imports was compiled again in this world. judge answers
-    ;; a ReuseDecision; verdicts are [module reusable] for this mount's modules.
-    (define (judge verdicts name)
-      (define seen (find (lambda (pair) (Equal name (_0 pair))) verdicts))
-      (define held (find (lambda (pair) (Equal name (_0 pair))) library-images))
-      (define mine (find (lambda (binding) (Equal name (_0 binding))) own))
-      (cond
-        (seen ($ReuseDecision verdicts (_1 (_0 seen))))
-        ((find (lambda (pair) (Equal name (_0 pair))) compiled-here)
-          ($ReuseDecision verdicts 0))
-        ((Nil held) ($ReuseDecision (If mine (snoc [name 0] verdicts) verdicts) 0))
-        ((Nil mine) ($ReuseDecision verdicts 1))
-        (else
-          (let* ((perc (Unpin (_1 (_0 held))))
-                 (now (Try (lambda (ignored) (force (source:new-imports (read name)))) 0))
-                 (same (If (Eq 1 (Hd now)) 0 (Equal (_0 now) (driver:perc-rex perc)))))
-            (Ifz same ($ReuseDecision (snoc [name 0] verdicts) 0)
-              (let ((deps (foldl (lambda (state dep)
-                            (define next (judge (ReuseDecision.verdicts state) dep))
-                            ($ReuseDecision (ReuseDecision.verdicts next)
-                              (If (ReuseDecision.reusable state)
-                                (ReuseDecision.reusable next) 0)))
-                          ($ReuseDecision verdicts 1) (driver:perc-dependencies perc))))
-                ($ReuseDecision
-                  (snoc [name (ReuseDecision.reusable deps)] (ReuseDecision.verdicts deps))
-                  (ReuseDecision.reusable deps))))))))
-    (define verdicts
-      (Ifz (Sz library-images) []
-        (foldl (lambda (verdicts binding)
-          (ReuseDecision.verdicts (judge verdicts (_0 binding)))) [] own)))
-    (define (stands name)
-      (define verdict (find (lambda (pair) (Equal name (_0 pair))) verdicts))
-      (If verdict (_1 (_0 verdict)) 0))
-    (define compile (filter (lambda (binding) (Nil (stands (_0 binding)))) own))
-    (Seq (print ["Mount modules" (MountSpec.name spec)
-                 "compiled here" (Sz compile) "of" (Sz own)]) 0)
-    (define imported (filter (lambda (pair)
-      (Nil (find (lambda (binding) (Equal (_0 pair) (_0 binding))) compile)))
-      (merge-images compiled-here core-images)))
-    (define (root name)
-      (define found (find (lambda (pair) (Equal name (_0 pair))) imported))
-      (If found
-        (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
-        (resolve name)))
     (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
-    (define prepared (source:prepare-publication-in owners read
+    (define planned (incremental:prepare-mount read owners
       (context:publication-key origin) (context:compiler-key origin)
-      root imported (previous state) (map _0 compile)))
+      resolve (previous state) library-images core-images compiled-here (map _0 own)))
+    (define prepared (MountPlan.publication planned))
+    (define imported (MountPlan.imports planned))
+    (Seq (print ["Mount publication" (MountSpec.name spec)
+      "compiled modules" (Sz (publication:definition-names prepared))]) 0)
     (define code (reload:compile prepared (images-at path state) (_1 (Unpin core-code))))
     (define candidate
       (If (Sz (_2 code))
