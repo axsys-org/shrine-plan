@@ -107,7 +107,8 @@ examples and Unicode remain available in the browser article.
   prepared Goo display accompanies it for native readers.
   The HTML preserves natural document flow and full Unicode. Values combines the Goo value renderer with native edit
   forms; Views embeds the existing Goo presentation host.
-- `goo-documentation-bridge.rvr` supplies that metadata adapter using
+- Explorer’s `compiler_bindings` install hook supplies the metadata adapter.
+  The generic `compiler-services.rvr` inspects pinned definitions using
   `perc-entry-span`, the existing `compiler-inspect/entry-source`,
   `entry-parts`, and the artifact's defining
   context. Its derived reading card does not mutate the namespace record.
@@ -121,8 +122,11 @@ without a Goo spelling are omitted with a visible count; opaque, lossless cursor
 let later pages load even when a raw key ends a page. Those raw keys remain
 available through the physical namespace debugger.
 Navigation/reload and successful saves fetch current state; this mount does not
-add a live watcher. `goo_value.foil` owns validation and versioned writes;
-`goo-value-bridge.rvr` evaluates Foil expressions against a compiled context.
+add a live watcher. `stdlib/runtime/goo/values.foil` owns validation and versioned writes;
+`compiler-services.rvr` evaluates Foil expressions against a compiled context.
+Explorer adapts both compiler capabilities to Goo; Eden installs only the generic
+services, even when Explorer is absent. Core reload refreshes services and mount
+adapters together; saved-world resume retains them.
 
 ## Checks
 

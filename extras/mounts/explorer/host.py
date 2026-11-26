@@ -1,6 +1,8 @@
 import subprocess
 import sys
+import json
 import urllib.request
+import urllib.parse
 from pathlib import Path
 
 
@@ -32,12 +34,21 @@ def check(url, node, timeout):
             assert 'no record at this node' not in response.read().decode(), path
     # Runtime definitions belong to /sys in a shared-library world and to the
     # local node in a world prepared for live core replacement.
-    runtime_present = False
+    runtime_target = None
     for owner in ('sys', node):
         path = '/ns/' + owner + '/lib/stdlib/runtime/eden/boot'
         with urllib.request.urlopen(url + path, timeout=timeout) as response:
-            runtime_present |= 'no record at this node' not in response.read().decode()
-    assert runtime_present, 'runtime bootstrap definition is missing'
+            if 'no record at this node' not in response.read().decode():
+                runtime_target = path.removeprefix('/ns')
+    assert runtime_target, 'runtime bootstrap definition is missing'
+    fields = dict(target=runtime_target, slot='/sys/slot/documentation',
+                  width='800', textScale='1', direction='ltr')
+    request = urllib.request.Request(url + '/goo/render',
+                                     data=urllib.parse.urlencode(fields).encode())
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        article = json.load(response)['html']
+        assert 'doc-source' in article and 'Normalized definition read' in article, \
+            'Explorer did not install the compiler documentation adapter'
     with urllib.request.urlopen(url + '/style.css', timeout=timeout) as response:
         assert response.read()
     for path, mime in [('/static/goo-profile.css', 'text/css'),

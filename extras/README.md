@@ -69,6 +69,15 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 
+Before activation and installation, Eden publishes `compiler_services/capabilities`
+at `/<node>/compiler/services`: artifact-slot locations, read-only definition
+inspection, and expression evaluation against an explicit artifact (or the default
+compiled runtime context). These operations return metadata or values; they do not
+write the namespace. Explorer's `compiler_bindings` install hook adapts them to
+Goo documentation and value editing, and installs Explorer’s local command grants.
+Core reload refreshes the services and
+adapters in the candidate; saved-world resume retains the saved bindings.
+
 Declarative workspaces belong to Explorer. Workspace mounts explicitly select
 `goo_workspace_mount/publish`, `goo_workspace_mount/install`, and
 `goo_workspace_mount/routes` as their hooks and list their page/asset URLs in

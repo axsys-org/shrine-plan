@@ -90,6 +90,29 @@ def main():
     ^ [nat str]
     = keys=row[iota] ['publications 'activations 'installations]
     [200 (str/join ":" keys.map((\ key=iota (probe/count key state).show)))]
+  + services
+    \ state=namespace
+    ^ [nat str]
+    > (./some service) (compiler_services/get state) [500 "Missing compiler services"]
+    ? (maybe/is_some (sovereign_peek_value [state.self 'weft 'goo_documentation_reader] state).fil)
+      [500 "Headless boot installed documentation adapter"]
+    ? (maybe/is_some (sovereign_peek_value (goo_value/compiler_path state.self) state).fil)
+      [500 "Headless boot installed value adapter"]
+    = target=path [state.self 'lib 'apps 'probe 'main 'probe 'reject_publication]
+      card (sovereign_peek_value target state).fil.fall(myth/new)
+    > (./some image) (compiler_services/artifact service.slots card) [500 "Missing probe artifact"]
+    = inspect service.inspect
+      evaluate service.evaluate
+    > (./some metadata) (inspect image target) [500 "Missing definition metadata"]
+    = [source kind] metadata
+    ? !(and source.len kind.len) [500 "Empty definition metadata"]
+    ? (maybe/is_some (inspect image [state.self 'missing])) [500 "Unknown definition inspected"]
+    ? !(either/is_err (evaluate .none "undefined_compiler_service_test_name")) [500 "Invalid expression accepted"]
+    > (./ok value) (evaluate (./some image) "(pails/b probe/reject_publication)") [500 "Artifact evaluation failed"]
+    ? !(equal value (pails/b .false)) [500 "Wrong artifact evaluation"]
+    > (./ok value) (evaluate .none "(pails/n read_fuel)") [500 "Default evaluation failed"]
+    > number=pails/n value [500 "Wrong default evaluation type"]
+    [200 number.n.show]
   + read
     \ target=path version=nat state=namespace
     ^ [nat str]
@@ -136,6 +159,8 @@ def main():
       route
         \ request=http_foot/request now=nat
         ^ http_foot/action
+        ? (equal request.target "/probe/services")
+          | http_foot/json_snapshot probe/services
         ? (equal request.target "/probe/hooks")
           | http_foot/json_snapshot probe/hooks
         ? (equal request.target "/probe/hand")
@@ -249,6 +274,7 @@ def main():
                 assert child.poll() is None
                 expected = (before_hooks[0] + 1, 1, before_hooks[2] + 1) if ok else before_hooks
                 assert hooks() == expected, (hooks(), expected)
+                assert http('services') == http('fuel')
                 if unchanged:
                     with runtime_log.open('rb') as raw:
                         raw.seek(offset)
@@ -262,6 +288,7 @@ def main():
                 assert http('hand-read') == '42'
             assert http('fuel') == '32768'
             assert hooks() == (1, 1, 1), hooks()
+            assert http('services') == '32768'
             print('HTTP route ready', flush=True)
             assert http('hand', 41) == '42:32768'
             print('Published hand committed sequential writes', flush=True)
