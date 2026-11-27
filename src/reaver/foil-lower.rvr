@@ -71,6 +71,10 @@
     (cgen:A (call1 f a) b))
   (define (call3 f a b c)
     (cgen:A (call2 f a b) c))
+  ;; body is already in the binder's scope. Sharing is essential: demanding
+  ;; an effect and then returning its result must not execute it twice.
+  (define (host-let value body)
+    (cgen:L 0 value (call2 SeqHost (cgen:V 0) body)))
   ;; The generated test walks the arm's key tree ["key" cstr arity
   ;; kids]: constructor head + arity at each node, recursing into
   ;; constrained fields (nested variant patterns) through Ix probes.
@@ -125,7 +129,7 @@
       (Ifz bs
         (at d (tc-letrec-body val))
         (let ((v (_0 bs)))
-          (cgen:L (Eq "TC_DEMAND" (Hd v))
+          ((If (Eq "TC_DEMAND" (Hd v)) host-let (cgen:L 0))
             (at d (If (Eq "TC_DEMAND" (Hd v)) (tc-demand-val v) v))
             (go (Inc d) (drop 1 bs))))))
     (go depth (tc-letrec-binds val)))
@@ -133,7 +137,7 @@
     (If (Eq "TC_DEMAND" (Hd x))
       ;; A saturated intermediate operator finishes before this argument.
       (cgen:L 1 f
-        (cgen:L 1 (cgen:shift 1 0 (recur (tc-demand-val x)))
+        (host-let (cgen:shift 1 0 (recur (tc-demand-val x)))
           (cgen:A (cgen:V 1) (cgen:V 0))))
       (cgen:A f (recur x))))
   (define (lower-row row)
@@ -154,9 +158,12 @@
     ("TC_LIT"    (cgen:K (tc-lit-val val)))
     ("TC_FFI"    (cgen:K (tc-ffi-val val)))
     ("TC_APP"    (lower-call (recur (tc-app-f val)) (tc-app-x val)))
-    ("TC_DEMAND" (cgen:L 1 (recur (tc-demand-val val)) (cgen:V 0)))
-    ("TC_BEFORE" (cgen:before (recur (tc-before-val val))
-                              (recur (tc-before-body val))))
+    ("TC_DEMAND" (host-let (recur (tc-demand-val val)) (cgen:V 0)))
+    ;; A strict effect binding may produce an opaque actor/socket capability.
+    ;; Demand it in host position; ordinary value operations (including Seq)
+    ;; still reject capabilities. Never inspect or serialize the result here.
+    ("TC_BEFORE" (fold-app (cgen:K SeqHost)
+                   [(recur (tc-before-val val)) (recur (tc-before-body val))]))
     ("TC_LAM"    (lower-lam val))
     ("TC_ROW"    (lower-row val))
     ("TC_TYP"    (cgen:K val))
