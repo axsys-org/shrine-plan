@@ -187,23 +187,24 @@
 ;; reference const generic parameters cannot lower at the base — their
 ;; instantiations materialize (materialize-consts) and lower instead.
 (define (type-const-param-count typ)
-  (new-ty:require-type-value "lowering" typ)
   (cond
     ((new-ty:scheme? typ) (new-ty:scheme-const-parameter-count typ))
     ((new-ty:monotype? typ) 0)
-    (else (error ["invalid lowering type" typ]))))
+    (else (new-ty:require-type-value "lowering" typ)
+      (error ["invalid lowering type" typ]))))
 
 (define (const-param-base-tc? tc)
-  (Or (tc-has-cparam? tc) (Lt 0 (type-const-param-count (tc-ty tc)))))
+  (Or (Lt 0 (type-const-param-count (tc-ty tc))) (tc-has-cparam? tc)))
 
 (define (lowerable-entry? ent)
-  (define tc (tc-entry-contents ent))
   (And (Eq (Hd ent) "TC")
-    (Nil (Or (Eq (Hd tc) "TC_FFI")
-           (Or (Eq (Hd tc) "TC_TYP")
-             (Or (tc-has-cparam? tc)
-               (And (Nil (ty-ap-path? (_0 ent)))
-                 (Lt 0 (type-const-param-count (tc-ty tc))))))))))
+    (let* ((tc (tc-entry-contents ent))
+           (tag (Hd tc)))
+      (And (Ne tag "TC_FFI")
+        (And (Ne tag "TC_TYP")
+          (Nil (Or (And (Nil (ty-ap-path? (_0 ent)))
+                     (Lt 0 (type-const-param-count (tc-ty tc))))
+                 (tc-has-cparam? tc))))))))
 
 ;;; Sealed-unit lowering ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -211,14 +212,14 @@
 ;; Normalize caller-supplied keys to the final subject's root, discard type/FFI
 ;; entries, deduplicate, and sort by content rather than declaration order.
 (define (unit-own-lowerable-keys final own-keys)
-  (define (canon key)
-    (If (get-const key final) key (root-path final key)))
-  (define keys (uniq (sort cmp-total (map canon own-keys))))
-  (filter
-    (lambda (key)
-      (let ((ent (get-const key final)))
-        (And ent (lowerable-entry? (got-entry key final)))))
-    keys))
+  (define (keep-key acc key)
+    (let* ((hit0 (get-const key final))
+           (k (If hit0 key (root-path final key)))
+           (hit (If hit0 hit0 (get-const k final))))
+      (If (And hit (lowerable-entry? (unpin-soft (_0 hit))))
+        (snoc k acc)
+        acc)))
+  (uniq (sort cmp-total (foldl keep-key [] own-keys))))
 
 ;; lower-tc-unit-go : Subject -> Subject -> [Path] -> Bool -> Subject
 ;; Compile all lowerable entries owned by one sealed unit as one constant
@@ -249,15 +250,21 @@
   ;; logically belongs to the phases after it.  Read it as "keys plus
   ;; whatever forcing the subject costs", not as sorting alone.
   (define paths (lspan "l-keys" (unit-own-lowerable-keys final own-keys)))
+  (define path-slots
+    (_0
+      (foldl
+        (lambda (st p)
+          [(cairn:putax p (_1 st) (_0 st)) (Inc (_1 st))])
+        [cairn:empty-ax 0] paths)))
   (define (slot-of path)
     ;; Runtime erases ordinary type arguments.  Prefer an exact materialized
     ;; const-generic entry, then let a virtual /ty-ap reference share the slot
     ;; of its generic base (the same transparency rule as subject lookup).
-    (define direct (find-idx (Equal path) paths))
+    (define direct (cairn:getax path path-slots))
     (If direct
       direct
       (If (ty-ap-path? path)
-        (find-idx (Equal (ty-ap-base path)) paths)
+        (cairn:getax (ty-ap-base path) path-slots)
         0)))
   (define (resolve-global depth path)
     (define hit (slot-of path))
@@ -394,28 +401,46 @@
     (else tc)))
 
 ;; The ground const-bearing /ty-ap paths a TC references.
+;; Walk only TC expression children (never tc-ty at slot 0, patterns, or type/FFI
+;; leaves) and thread the dedup AX accumulator directly with zero gen/Weld churn.
 (define (const-deps sut x)
   (define (dep? p)
     (And (ty-ap-path? p)
       (And (path-ground? p)
-        (Ifz (get-const (ty-ap-base p) sut)
-          0
-          (const-param-base-tc? (got-entry-tc (ty-ap-base p) sut))))))
-  (define (go x)
-    (If (IsApp x)
-      (If (And (Eq "TC_GLOBAL" (Hd x)) (dep? (tc-global-path x)))
-        [(tc-global-path x)]
-        (foldl (lambda (acc i) (Weld acc (go (Ix i x))))
-          [] (gen (Sz x) (lambda (i) i))))
-      []))
-  ;; dedup via an AX index — the row alone is O(deps^2) deep Equal
-  (_1
-    (foldl
-      (lambda (st d)
-        (Ifz (cairn:getax d (_0 st))
-          [(cairn:putax d 1 (_0 st)) (snoc d (_1 st))]
-          st))
-      [cairn:empty-ax []] (go x))))
+        (let ((hit (get-const (ty-ap-base p) sut)))
+          (And hit
+            (const-param-base-tc? (entry-tc (ty-ap-base p) (unpin-soft (_0 hit)))))))))
+  (define (go st node)
+    (Ifz (IsApp node)
+      st
+      (let ((tag (Hd node)))
+        (cond
+          ((Eq tag "TC_GLOBAL")
+            (let ((p (tc-global-path node)))
+              (If (And (Nil (cairn:getax p (_0 st))) (dep? p))
+                [(cairn:putax p 1 (_0 st)) (snoc p (_1 st))]
+                st)))
+          ((Eq tag "TC_APP")
+            (go (go st (tc-app-f node)) (tc-app-x node)))
+          ((Eq tag "TC_LAM")
+            (go st (tc-lam-body node)))
+          ((Eq tag "TC_ROW")
+            (foldl go st (tc-row-items node)))
+          ((Eq tag "TC_LET")
+            (go (foldl go st (tc-letrec-binds node)) (tc-letrec-body node)))
+          ((Eq tag "TC_MATCH")
+            (let* ((s1 (go st (tc-match-scrut node)))
+                   (s2 (foldl go s1 (tc-match-arms node)))
+                   (f (tc-match-fall node)))
+              (Ifz f s2 (go s2 f))))
+          ((Eq tag "TC_ARM")
+            (go st (tc-arm-val node)))
+          ((Eq tag "TC_DEMAND")
+            (go st (tc-demand-val node)))
+          ((Eq tag "TC_BEFORE")
+            (go (go st (tc-before-val node)) (tc-before-body node)))
+          (else st)))))
+  (_1 (go [cairn:empty-ax []] x)))
 
 ;; Materialize every referenced ground instantiation: walk the order;
 ;; before each referrer, DFS-insert its (transitive) materializations.
@@ -480,7 +505,11 @@
     (define ent (materialize-entry "subject-order" key (_0 st)))
     (define st1
       (If (Eq (Hd ent) "TC")
-        (foldl materialize st (const-deps sut (tc-entry-contents ent)))
+        (let* ((tc (tc-entry-contents ent))
+               (tag (Hd tc)))
+          (If (Or (Eq tag "TC_FFI") (Eq tag "TC_TYP"))
+            st
+            (foldl materialize st (const-deps sut tc))))
         st))
     [(_0 st1) (_1 st1) (snoc key (_2 st1)) (Ix 3 st1)])
   ;; done is a pure membership set (never read as a list) — an AX

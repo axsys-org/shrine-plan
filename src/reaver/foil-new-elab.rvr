@@ -1276,33 +1276,47 @@
     (define c1
       (ensure-subtype (_0 r) env (tc-ty tc) expected "type mismatch"))
     [c1 (set-tc-ty expected tc)])
-  (define (elab-values compiler env surfs goals)
+  (define (elab-values-reusing compiler env surfs goals pre)
     (need env (Or (Nil goals) (Eq (Sz surfs) (Sz goals)))
       "argument arity mismatch" ["want" (Sz goals) "got" (Sz surfs)])
     (nt:thread-map
-      (lambda (c pair)
-        (If goals
-          (check-value c env (_0 pair) (_1 pair))
-          (elab-value-go c (clear-goal env) (_0 pair))))
+      (lambda (c idx)
+        (let ((surf (Ix idx surfs))
+              (goal (If goals (Ix idx goals) 0))
+              (cached (If pre (Ix idx pre) 0)))
+          (If goals
+            (If cached
+              (let* ((tc (_0 cached))
+                     (sr (nt:subtype (compiler-world c) (tc-ty tc) goal))
+                     (c1 (compiler-with-world (_0 sr) c)))
+                (If (_1 sr)
+                  [c1 (set-tc-ty goal tc)]
+                  (check-value c1 env surf goal)))
+              (check-value c env surf goal))
+            (If cached
+              [c (_0 cached)]
+              (elab-value-go c (clear-goal env) surf)))))
       compiler
-      (zip surfs (If goals goals (gen (Sz surfs) (lambda (i) 0))))))
+      (gen (Sz surfs) (lambda (i) i))))
+  (define (elab-values compiler env surfs goals)
+    (elab-values-reusing compiler env surfs goals 0))
   ;; Apply a monomorphic callee.  An under-application is a partial
   ;; application: PLAN application is natively curried, so the runtime
   ;; value is already right and only the type keeps the remaining
   ;; parameters.
-  (define (elab-checked-apply-go compiler env f args fun)
+  (define (elab-checked-apply-go-reusing compiler env f args fun pre)
     (need env (nt:fun-type? fun)
       "application expected a function" (tc-ty f))
     (define params (nt:fun-args fun))
     (need env (Le (Sz args) (Sz params))
       "function arity mismatch" ["want" (Sz params) "got" (Sz args)])
-    (define ar (elab-values compiler env args (take (Sz args) params)))
+    (define ar (elab-values-reusing compiler env args (take (Sz args) params) pre))
     (define ret
       (If (Eq (Sz args) (Sz params))
         (nt:fun-return fun)
         (nt:tfun (drop (Sz args) params) (nt:fun-return fun))))
     [(_0 ar) (fold-tc-app f (_1 ar) ret)])
-  (define (elab-checked-apply compiler env f args)
+  (define (elab-checked-apply-reusing compiler env f args pre)
     (define vr
       (view-type compiler env (tc-ty f) "application expected a function"))
     (define fun (_1 vr))
@@ -1315,7 +1329,7 @@
       ;; lets Any apply to anything, arguments synthesize goal-free,
       ;; and the result is Any.
       ((nt:any-type? fun)
-        (let ((ar (elab-values (_0 vr) env args 0)))
+        (let ((ar (elab-values-reusing (_0 vr) env args 0 pre)))
           [(_0 ar) (fold-tc-app f (_1 ar) nt:tany)]))
       ;; PLAN applies pins transparently: a pinned function calls like
       ;; the function itself ((pin[{a=nat; b=nat; nat}] add) 1 2).
@@ -1323,14 +1337,18 @@
         (let ((ir
                 (view-type (_0 vr) env (nt:pin-item fun)
                   "application expected a function")))
-          (elab-checked-apply-go (_0 ir) env f args (_1 ir))))
-      (else (elab-checked-apply-go (_0 vr) env f args fun))))
+          (elab-checked-apply-go-reusing (_0 ir) env f args (_1 ir) pre)))
+      (else (elab-checked-apply-go-reusing (_0 vr) env f args fun pre))))
+  (define (elab-checked-apply compiler env f args)
+    (elab-checked-apply-reusing compiler env f args 0))
   ;; Two-phase inference for a generic callee without explicit
   ;; specialization: synthesize the non-lambda arguments and match the
   ;; parameter templates against their types (extra-known pairs — the
-  ;; method receiver — join first), then the caller re-checks every
-  ;; argument against the instantiated type, giving lambdas their goals.
-  ;; Returns [compiler specialized-monotype].
+  ;; method receiver — join first), returning the synthesized argument
+  ;; TCs alongside the instantiated monotype so phase 2 reuses arguments
+  ;; whose synthesized type is already a strict subtype of the expected
+  ;; parameter type (avoiding O(2^D) re-elaboration on nested calls).
+  ;; Returns [compiler [specialized-monotype pre-elabbed-args]].
   (define (infer-generic compiler env scm args extra-known what)
     (need env (Ifz (nt:scheme-const-parameter-count scm) 1 0)
       "const-generic call requires explicit specialization" what)
@@ -1343,11 +1361,12 @@
       (foldl
         (lambda (state pair)
           (If (lambda-surf? (_1 pair))
-            state
+            [(_0 state) (_1 state) (snoc 0 (_2 state))]
             (let ((r (elab-value-go (_0 state) (clear-goal env) (_1 pair))))
               [(_0 r)
-               (snoc [(Ix (_0 pair) params) (tc-ty (_1 r))] (_1 state))])))
-        [compiler extra-known]
+               (snoc [(Ix (_0 pair) params) (tc-ty (_1 r))] (_1 state))
+               (snoc [(_1 r)] (_2 state))])))
+        [compiler extra-known []]
         (zip (gen (Sz args) (lambda (i) i)) args)))
     (define arg-mr
       (foldl
@@ -1393,7 +1412,7 @@
                 what))))
         (nt:scheme-parameters scm)))
     (define spr (nt:specialize-scheme (_0 mr) scm gargs))
-    [(compiler-with-world (_0 spr) (_0 sr)) (_1 spr)])
+    [(compiler-with-world (_0 spr) (_0 sr)) [(_1 spr) (_2 sr)]])
   ;; Expression position: a relative variant's arguments fill the member's
   ;; fields positionally, and the construction is typed as the EXPECTED
   ;; type (the union), so casts and call-argument checks pass without a
@@ -1487,10 +1506,11 @@
                 [compiler (tc-row inner (nt:row-cstr body) fields)]))))
         (If (nt:scheme? (tc-ty f))
           ;; Explicit-specialization-free generic call: infer, then
-          ;; apply at the instantiated type.
+          ;; apply at the instantiated type reusing synthesized args.
           (flow compiler
-            ((inst (infer-generic compiler env (tc-ty f) args [] (tc-ty f))))
-            (elab-checked-apply compiler env (set-tc-ty inst f) args))
+            ((inferred (infer-generic compiler env (tc-ty f) args [] (tc-ty f))))
+            (elab-checked-apply-reusing compiler env
+              (set-tc-ty (_0 inferred) f) args (_1 inferred)))
           (elab-checked-apply compiler env f args)))))
   (define (elab-ordinary-call compiler env fsurf args)
     (flow compiler
@@ -2086,10 +2106,11 @@
       ;; method with extra parameters (map's @b) goes through matching.
       ((And (nt:type-app? rcvr-ty)
          (Eq param-count (Sz (nt:ty-app-arguments rcvr-ty))))
-        (let ((sr (nt:specialize-scheme world scm
-                    (nt:ty-app-arguments rcvr-ty))))
-          (specialized-reference compiler sr
-            (nt:ty-app-arguments rcvr-ty))))
+        (let* ((sr (nt:specialize-scheme world scm
+                     (nt:ty-app-arguments rcvr-ty)))
+               (res (specialized-reference compiler sr
+                      (nt:ty-app-arguments rcvr-ty))))
+          [(_0 res) [(_1 res) 0]]))
       ((And (nt:type-ref? rcvr-ty)
          (And (ty-ap-path? (nt:type-ref-path rcvr-ty))
            (Eq param-count
@@ -2097,8 +2118,9 @@
         (let* ((dr (nt:decode-application-arguments nt:lookup-type-entry
                      world (nt:scheme-parameters scm)
                      (drop 1 (ty-ap-decode (nt:type-ref-path rcvr-ty)))))
-               (sr (nt:specialize-scheme (_0 dr) scm (_1 dr))))
-          (specialized-reference compiler sr (_1 dr))))
+               (sr (nt:specialize-scheme (_0 dr) scm (_1 dr)))
+               (res (specialized-reference compiler sr (_1 dr))))
+          [(_0 res) [(_1 res) 0]]))
       (else
         (let ((body (nt:scheme-body scm)))
           (need env (And (nt:fun-type? body) (Eq (Inc (Sz margs)) (Sz (nt:fun-args body))))
@@ -2107,7 +2129,7 @@
                   (infer-generic compiler env scm margs
                     [[(Ix (Sz margs) (nt:fun-args body)) rcvr-ty]]
                     name)))
-            [(_0 gr) (set-tc-ty (_1 gr) f)])))))
+            [(_0 gr) [(set-tc-ty (_0 (_1 gr)) f) (_1 (_1 gr))]])))))
   (define (elab-meth-step env state seg)
     (define rcvr (_1 state))
     (define name (surf-mseg-name seg))
@@ -2125,25 +2147,25 @@
           rcvr (_1 pj))
         rcvr))
     (flow compiler
-      ((f
+      ((f-pre
          (If (nt:scheme? (tc-ty (_1 fr0)))
            (meth-specialize (_0 fr0) env (_1 fr0) (_2 fr0) name margs)
-           [(_0 fr0) (_1 fr0)]))
-       (fun (view-type compiler env (tc-ty f) "method is not a function"))
+           [(_0 fr0) [(_1 fr0) 0]]))
+       (fun (view-type compiler env (tc-ty (_0 f-pre)) "method is not a function"))
        (margs-tc
          (Seq
            (need env (nt:fun-type? fun)
-             "method is not a function" [name (tc-ty f)])
+             "method is not a function" [name (tc-ty (_0 f-pre))])
            (Seq
              (need env (Eq (Inc (Sz margs)) (Sz (nt:fun-args fun)))
                ["method arity mismatch" name]
                ["want" (Sz (nt:fun-args fun)) "got" (Inc (Sz margs))])
-             (elab-values compiler env margs
-               (take (Sz margs) (nt:fun-args fun)))))))
+             (elab-values-reusing compiler env margs
+               (take (Sz margs) (nt:fun-args fun)) (_1 f-pre))))))
       [(ensure-subtype compiler env (tc-ty rcvr1)
          (Ix (Sz margs) (nt:fun-args fun))
          "receiver does not fit the method's trailing parameter")
-       (fold-tc-app f (snoc rcvr1 margs-tc) (nt:fun-return fun))]))
+       (fold-tc-app (_0 f-pre) (snoc rcvr1 margs-tc) (nt:fun-return fun))]))
   (define (elab-meth compiler env surf)
     (define els (_1 surf))
     (define head (_0 els))
