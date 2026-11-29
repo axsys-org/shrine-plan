@@ -94,8 +94,7 @@ The later sections cover [application](#7-functions-and-application),
 **Release boundary:** Foil 1.0 is the language contract only. It covers
 source structure, resolution, types, expressions, evaluation, compiler-generated
 members, the selected import/publication semantics, nominal identity and brands,
-reflection identity, and selected primitive semantics. It relies on the selected
-PLAN semantics. It does not freeze the complete native environment or require a
+reflection identity, and selected primitive semantics. It relies on the PLAN evaluation semantics defined by the runtime profile. It does not freeze the complete native environment or require a
 separate runtime API specification as a 1.0 deliverable. The current implementation
 combines language facilities with host APIs; conformance must distinguish them.
 
@@ -147,12 +146,17 @@ The production compiler's local `reaver` mode is implementation evidence, not
 the 1.0 grammar.
 
 **Word identifiers:** Restrict word identifiers to ASCII letters,
-digits, and underscore for 1.0. Names are case-sensitive; all-digit words in
-value positions are natural-number literals. Unicode is allowed in literal
-text and documentation, subject to valid UTF-8 and the selected Rex literal
-rules, but not in word identifiers. This introduces no Unicode identifier
-normalization or character-category rules. Rune characters and qualified-path
-separators retain their separate grammatical roles.
+digits, and underscore matching `[A-Za-z_][A-Za-z0-9_]*` for 1.0 (identifiers
+cannot start with a digit, so unquoted forms such as `0x1f` or `2d` are
+rejected). Names are case-sensitive. Bare `_` is reserved for wildcards,
+type-inference holes, and self-calls, and cannot name a declaration or record
+field. Natural-number literals use canonical decimal spelling (`0` or
+`[1-9][0-9]*`); reject non-canonical leading zeros such as `00` or `007`.
+Unicode is allowed in literal text and documentation, subject to valid UTF-8
+and the selected Rex literal rules, but not in word identifiers. This
+introduces no Unicode identifier normalization or character-category rules.
+Rune characters and qualified-path separators retain their separate grammatical
+roles.
 
 `snake_case` is a convention; hyphens are rune characters, not name characters.
 Adjacent rune characters form one token, so adding or removing whitespace can
@@ -261,7 +265,25 @@ A trailing lambda may still form an aligned continuation chain, as in the
 preceding `values.map` example.
 
 The initializer is indented under `=`; consecutive continuation runes inside it
-remain aligned. Arguments and nested branches retain the indentation needed for their
+remain aligned. When runes of different widths share a sibling or heir margin
+(for example, 1-character `~`, `'`, `@`, `&`, `\`, `^` alongside 2-character
+`~~`, `!!`, `|>`, `|<`), align them on their **right** edge so every rune in
+the margin ends at the same column (matching `Rex.Tree2`'s right-anchored rune
+column):
+
+```foil
++ ordered_map
+  ~ specialise
+  ' Parameterized map core.
+ !! k v cmp={\ k k ^ ordering}
+  & ,/leaf ,/branch
+ |>
+    + leaf
+      @
+ |<
+```
+
+Arguments and nested branches retain the indentation needed for their
 roles. Static path values use `'/foo/bar`, rather than arrays such as
 `['foo 'bar]`. Dynamic paths still require expressions for their components.
 These conventions govern the authored 1.0 specimens and their style checks.
@@ -311,32 +333,33 @@ This is a form inventory after Rex grouping, not a flat precedence grammar.
 | `+ name BODY` | Declaration |
 | `-@ '/path REV`, `-* '/path`, `-~ :/name` | Pinned absolute, floating absolute, floating relative import |
 | `[at=prefix]` on an import | Prefix its full transitive namespace |
-| `@ x=T y=U` / lone `@` | Named record body / zero-field record |
+| `@ x=T y=U` / lone `@` (optional `\ r=_ BODY`) | Named record body / zero-field record, with optional boundary-checked invariant predicate (`{\ T ^ bool}`) |
 | `& A B` | Sum body with at least one member |
 | Plain type-expression body | Transparent alias |
 | `! a` / `!! a` | Body-local / declaration-tree generic scope |
-| ` x=T BODY` | Lambda; `x=_` requests inference |
+| `\ x=T BODY` | Lambda; `x=_` requests inference |
 | `^ T BODY` | Type ascription |
-| `(f a b)`, `f(a b)`, `f(a)(b)`, `| f a b` | Equivalent curried application |
+| `(f a b)`, `f(a b)`, `f(a)(b)`, `\| f a b` | Equivalent curried application |
 | `f[T]` | Complete explicit specialization |
 | `{* T U}` / `(* a b)` | Tuple type / construction or constant pattern |
 | `{* x=T y=U}` | Faced tuple binding pattern |
 | `[a b]` / tall `*` at a row goal | Nonempty row literal / row construction |
 | `row[T]/empty` | Explicitly typed empty row value; `[]` is rejected |
-| `{ T U ^ R}` | Function type |
-| `recv.field` / `recv.method(a)` | Field / receiver-last method call |
+| `{\ T U ^ R}` | Function type |
+| `recv.field` / `recv.method(a)` | Field or UFCS receiver-last method call |
+| `recv..field` / `\| recv..fn a` | Direct generated record field access (bypasses UFCS) / call field-stored function |
 | `? cond YES` followed by `NO` | Truthy conditional |
 | `? value` with `> PAT BODY` arms | Ordered match |
 | `> PAT&(guard)` | Guarded match-arm head |
 | `> PAT value ELSE` followed by `BODY` | Introduction with fallback |
 | `> PAT value` followed by `BODY` | Irrefutable local introduction |
-| `< PAT value` followed by `BODY` | Builtin `either`/`maybe` propagation |
-| `= name value` followed by `BODY` | Sequential local binding |
+| `< PAT value [MAPPER]` followed by `BODY` | Builtin `either`/`maybe` propagation (`MAPPER` for `either` only) |
+| `= name value` / `= name=T value` / `= PAT value` followed by `BODY` | Sequential local binding (single or multi-binding pairs; irrefutable `PAT`) |
 | `% x=T initial` followed by `BODY` | Loop |
 | `(_ args...)` / `(_)` | Self call / self function |
-| `|>` / `|<` | Open / close a declaration's core body |
-| `(#f a b)` / `(##f a b)` | Saturated reverse-argument call / reverse twice |
-| `./tag` / `| ./tag args` | Expected-type-directed constructor |
+| `\|>` / `\|<` | Open / close a declaration's core body |
+| `(#f a b)` / `\| #f a b` / `#f(a b)` | Saturated reverse-argument call (`##` is rejected) |
+| `./tag` / `\| ./tag args` | Expected-type-directed constructor |
 | `{./tag field=T}` / `(./tag constant)` | Constructor binding / constant pattern |
 | `;expr` / `; expr` followed by `BODY` | Shallow demand / demand before continuation |
 | `~ strict,specialise` / `~~ lazy` | Local / inherited or file directive |
@@ -373,10 +396,13 @@ An unused declaration is not exempt. For generic values, perform this evaluation
 when their compile-time specialization arguments are available; the rule does
 not demand enumeration of all possible specializations. Use the established
 acyclic dependency order. Selection uses the compiled value rather than rerunning
-its initializer at runtime. Failure to produce the required value prevents that
-compilation/publication from succeeding; gas and resource-limit policy remain
-deferred. Local `=` bindings retain their strict/lazy rules. Normalizing a
-function value does not invoke its body on hypothetical arguments.
+its initializer at runtime. After normalizing a non-function declaration value
+to PLAN normal form, validate every reachable nominal record value whose type
+declares a record invariant (section 6.1) bottom-up against its invariant
+predicate. Failure to produce the required value or satisfy an invariant
+prevents that compilation/publication from succeeding; gas and resource-limit
+policy remain deferred. Local `=` bindings retain their strict/lazy rules.
+Normalizing a function value does not invoke its body on hypothetical arguments.
 
 Two source declarations defining the same path within one module are an error.
 Reopening an ordinary namespace with distinct child paths is allowed. This
@@ -403,7 +429,7 @@ shadowing rules.
 | --- | --- | --- |
 | Pinned absolute | `-@ '/lib/text 42` | Exactly module publication revision 42 at the absolute path |
 | Floating absolute | `-* '/lib/text` | The current revision at the absolute path in the compilation's namespace snapshot |
-| Floating relative | `-~ :/text` | Resolve the sibling path from the importing file's publication path; select the current publication-unit target first, otherwise the snapshot target |
+| Floating relative | `-~ :/text`, `-~ :/sub/text` | Resolve the `:/`-anchored sibling path (single or multi-segment; `,/` is rejected) from the importing file's publication path; select the current publication-unit target first, otherwise the snapshot target |
 
 For a file published at `/app/main`, `-~ :/text` targets `/app/text`. All floating
 selection happens at compilation, not during execution. Use one consistent
@@ -502,8 +528,10 @@ For example, `-* '/toolkit [at=t]` exposes a visible dependency name `parse` as
 `t/parse`, not bare `parse`. Names independently supplied by other imports or
 local declarations are unaffected. The prefix changes lookup spelling, not
 the imported definition's identity or the environment in which its body was
-defined. A nested import uses the enclosing declaration path as its mount;
-prefixes are local to the importing scope.
+defined. Imports are allowed at module top level only; reject nested imports
+inside `+` declarations or `|>` cores (use `[at=prefix]` on a top-level import
+to mount an import under a nested namespace prefix). Prefixes are local to the
+importing module.
 
 `[order=...]` is not part of the import syntax. Historical loader annotations
 and compatibility preprocessing are outside the language contract.
@@ -538,12 +566,17 @@ are not a public source namespace or a nominal-identity format.
 
 ### 3.4 Cores
 
-`|>` must form the body of a declaration. It compiles
-that declaration to a **core**, a mutually recursive module. The core lives
-at the enclosing declaration's namespace path. Declarations inside the core
-still use `+`; their names live beneath that path as selectors on the core.
-`|<` closes the body. A standalone group between sibling declarations is not
-a target-language form.
+`|>` must appear directly inside a `+` declaration—either as the sole body of
+a pure core namespace (such as `parity` below) or immediately following the
+owning declaration's own body (`@` record, `&` sum, transparent alias,
+function, or value) to wrap its child declarations in a closed mutually
+recursive **core**. The owning declaration, its generated helpers, and all
+declarations directly inside `|> ... |<` form one mutually recursive core unit
+at the owning declaration's namespace path. Declarations inside `|> ... |<`
+still use `+`; their names live beneath that path as public selectors on the
+core. `|<` closes the core. Do not mix loose `+` child declarations outside
+`|> ... |<` on the same owning declaration. A standalone `|>` group between
+sibling declarations is not a target-language form.
 
 ```foil
 + parity
@@ -622,6 +655,27 @@ member's own type parameters can still use ordinary-call inference. Nested
 external selection supplies the required core arguments at each level, as in
 `outer[A]/inner[B]/member`.
 
+**Enclosing-core prefix:** lexically inside a parameterized core `C`—including
+inside its own body, nested types, methods, and nested cores—bare `C` denotes
+the currently enclosing specialization of `C` (the owning type in type position,
+or the owning record constructor/value/function in value position when `C` has
+its own body), and bare `C/member` without brackets selects `member` from that
+enclosing specialization without repeating its arguments. Selecting a
+*different* specialization of `C` from inside `C` still supplies explicit
+brackets (`C[...]` or `C[...]/member`), and external selection outside `C`
+still requires explicit core arguments.
+
+**Transparent core-specialization aliases:** a declaration whose body is a
+specialized core path (such as `+ user_map ordered_map[str user cmp_str 1]` or,
+inside a core, `+ right_map ordered_map[k w cmp domain_tag]`) defines a
+compile-time transparent alias to that core specialization. When the aliased
+core has its own owning body (such as a record or sum), the alias transparently
+aliases both that owning type/binding and its child core namespace (for
+example, `right_root=:/right_map` and `:/right_map/empty`). Selecting through
+the alias preserves all nominal member identities without creating a runtime
+whole-core value, freshening types, or reopening the aliased core. Core aliases
+obey the same acyclic alias rules as transparent type aliases (section 6.3).
+
 **Revisit after implementation:** requiring explicit external core arguments is
 the current 1.0 design choice. Reassess its usability and possible inference
 once the implementation is finished; this note does not presently permit
@@ -636,18 +690,25 @@ specialization; selection does not require passing the core as an extra source
 argument.
 
 Whole-core runtime values are deferred beyond 1.0. A core name or specialization
-may be used for namespace/member selection, but the whole core cannot itself
+may be used for namespace/member selection (and, when the owning declaration
+has its own `@`/`&`/function/value body, carries that owning declaration's
+ordinary type or value/constructor binding), but a core namespace cannot itself
 be passed as a runtime argument, stored in a record, or returned as a value.
 This also applies to nested cores. Selecting a type member remains a type
 operation; this decision does not introduce runtime-dependent type selection.
 The compiler may use an internal core representation to support member functions.
 
-**Membership:** cores are closed in 1.0. The owning declaration
-body between `|>` and `|<` fixes membership. Later declarations, whether in
-the same source or elsewhere, cannot reopen the core or add selectors. A
-change to membership requires a change to the core definition. External
-functions may still consume its types and call its public selectors without
-becoming members. Ordinary namespace reopening is unaffected.
+**Membership:** cores are closed in 1.0. The owning declaration (including any
+generated helpers on its own `@` or `&` body) together with the declarations
+directly between `|>` and `|<` fixes membership as one closed core unit;
+recursion between the owning declaration and its `|> ... |<` children is
+intra-core recursion rather than cross-core recursion. Later declarations,
+whether in the same source or elsewhere, cannot reopen the core or add
+selectors, and loose `+` child declarations may not be mixed alongside
+`|> ... |<` on the same declaration. A change to membership requires a change
+to the core definition. External functions may still consume its types and call
+its public selectors without becoming members. Ordinary namespace reopening is
+unaffected.
 
 **Core declaration-order independence.** All members of a core
 are visible throughout its owning body regardless of declaration order. Types,
@@ -695,12 +756,18 @@ exception to this rule. The following core is rejected:
 ```
 
 A value may be computed by calling a recursive function; that alone is not
-recursive value initialization. The prohibited case is an initialization
-dependency cycle between values, including a value depending on itself.
-Recursive functions and supported recursive type definitions remain separate
-from this exclusion. Compiler dependency analysis and diagnostics must be
-specified without treating every call to a recursive function as a cyclic
-initializer or promising to decide arbitrary program termination.
+recursive value initialization. The prohibited case is a static initialization
+dependency cycle passing through any value declaration, including a value
+depending on itself directly (`x -> x`), through other values (`x -> y -> x`),
+or transitively through functions it calls (`x -> f -> x` where `f` references
+`x`). Build the static dependency graph by following value and function
+references through function bodies, and reject any strongly connected component
+that contains a non-function value declaration (while permitting a value to
+call a recursive function whose strongly connected component contains no value
+declarations). Recursive functions and supported recursive type definitions
+remain separate from this exclusion. This static rule requires neither treating
+every call to a recursive function as a cyclic initializer nor deciding
+arbitrary program termination.
 
 **Visibility:** all core members are public selectors in 1.0. There
 are no private core declarations or selective core export lists. Optimizations
@@ -723,19 +790,34 @@ lowering is supporting machinery, not proof of named-core conformance.
 string literal such as `"hello"`, `sym` for a symbol literal such as `'hello`,
 the singleton natural constant type for a natural literal such as `42`, and
 `path` (the transparent alias of `row[iota]`) for a path literal such as
-`'/foo/bar`. Natural singleton types may widen to `nat` when required by typing
-or joins. An unconstrained string must not default to the singleton natural
-type of its packed payload. These defaults do not override selected
-expected-type-directed construction or permit implicit conversion of existing
-values. Other aura-literal codec rules and deferred aura validation remain
-separate.
+`'/foo/bar`. Natural singleton types widen to `nat` when required by typing or
+joins, and also when inferred for a generic type parameter (section 11), an
+unconstrained row literal element (section 5.3), or anywhere inside an inferred
+`%` loop parameter initializer (section 10); singleton types are preserved when
+explicitly requested by an annotation or expected constant type. An unconstrained
+string must not default to the singleton natural type of its packed payload.
+These defaults do not override selected expected-type-directed construction or
+permit implicit conversion of existing values. Other aura-literal codec rules
+and deferred aura validation remain separate.
 
 `nat` denotes unbounded nonnegative integers within the host's resource limits.
-The current `uint` and `bool` types unfold to the same unrefined natural type;
-`uint` does not imply a fixed machine width. Conditions use zero as false and
-nonzero as true. `./false` and `./true` denote `0` and `1` respectively.
-The selected constructor spelling is always `./name`, including `./none`.
-Bare `.name` is rejected.
+`uint` unfolds transparently to unrefined `nat` and does not imply a fixed
+machine width.
+
+**Boolean type (`bool`):** `bool` is a distinct built-in type that does not
+unfold to `nat` and is strictly disjoint from `nat` and aura refinements such
+as `nat/f` (neither `bool -> nat` nor `nat -> bool` is implicit). Its exact
+values are `./false` (runtime natural `0`) and `./true` (runtime natural `1`).
+`./false` and `./true` are built-in `bool` literals usable without an expected
+sum context and valid patterns on a `bool` scrutinee, where `> ./true` and
+`> ./false` together exhaust `bool` without a fallback (`./true` and `./false`
+are not `nat` patterns). `bool` has its own canonical type descriptor (so
+`maybe[bool]` and `maybe[nat]` are distinct), and typed projection validates a
+`bool` value as a natural equal to `0` or `1`. Conditions (`? condition` and
+match guards) accept either `bool` or `nat` (including aura refinements that
+widen to `nat`), treating `./false` and `0` as false and `./true` and nonzero
+values as true. The selected constructor spelling is always `./name`, including
+`./none`. Bare `.name` is rejected.
 
 Natural literals, including `0`, initially carry constant types; inference and
 joins can widen them to `nat`. An ascription such as `^ nat` requests the general
@@ -877,8 +959,10 @@ source-level bottom annotation.
 
 | Type form | Meaning |
 | --- | --- |
-| `nat`, `bool`, `uint`, `str`, `sym` | Scalar types described above |
+| `nat`, `uint`, `str`, `sym` | Natural scalar types described above (`uint` unfolds to `nat`) |
+| `bool` | Distinct built-in boolean type (`./false` = `0`, `./true` = `1`); disjoint from `nat` |
 | `nat/ts` | Aura refinement |
+| `unit` | Fixed-brand named zero-field record (`0x1000E`), distinct from `{*}` |
 | `{*}` | Empty tuple type; `(*)` constructs or matches the empty tuple value |
 | `{* T}` | One-element tuple type, distinct from `T`; no automatic wrapping or unwrapping |
 | `{* T U}` | Two-element tuple type; braces distinguish it from a tuple value |
@@ -920,7 +1004,9 @@ Static compatibility has these rules:
   Otherwise the checker compares their unfolded forms, preserving record
   constructor identity.
 - A constant natural flows to unrefined `nat`. Aura refinements widen to
-  unrefined `nat`, not to a different aura.
+  unrefined `nat`, not to a different aura. `bool` is strictly disjoint from
+  `nat` and aura refinements (including `nat/f`); neither flows implicitly to
+  the other.
 - Anonymous tuples require equal arities and compatible components position
   by position. Nominal records require the same nominal constructor identity,
   including specialization; branded generic types remain invariant. Faces do
@@ -929,9 +1015,12 @@ Static compatibility has these rules:
   The reverse does not establish an array's length.
 - Array elements and pinned contents are covariant.
 - Function arities must match; arguments are contravariant and results are
-  covariant.
+  covariant. Multi-argument function types such as `{\ A B ^ C}` and nested
+  curried function types such as `{\ A ^ {\ B ^ C}}` have different arities and
+  are distinct, incompatible types.
 - A member flows to a sum containing a compatible option. A sum flows to a
-  target only when all its options do, subject to the special `pail` rule.
+  target when all its options do (including flowing into `pail`, since every
+  valid sum option is a concrete nominal record).
 - Recursive types are compared coinductively: revisiting the same pair closes
   that comparison rather than unfolding forever.
 
@@ -958,9 +1047,12 @@ to omit strictness; deferred runtime validation of function values is unchanged.
 ### 5.3 Expected types and joins
 
 Annotations, function arguments, record fields, and result types provide
-expected types. Relative member construction requires an expected sum/member
-context. When inference is insufficient, the compiler must reject the program
-or request an annotation rather than silently select an arbitrary member.
+expected types. Relative member construction (`./name`) requires an expected
+type context and resolves constructors or static member values of that expected
+type (such as `./some`, `./none`, `./nil` for `list[T]`, `./empty` for `row[T]`
+or a type declaring `empty`, and `./leaf` for a sum). When inference is
+insufficient, the compiler must reject the program or request an annotation
+rather than silently select an arbitrary member.
 
 **Branch result inference.** When branches have no expected result
 type, use the limited join rules: choose a compatible wider branch type when
@@ -981,8 +1073,10 @@ that is distinct from silently defaulting failed inference to `any`.
 **Nonempty row literal inference.** Nonempty bracket literals are
 homogeneous rows. With an expected `row[T]`, check every element against `T`
 using ordinary compatibility and expected-type-directed elaboration. Otherwise,
-combine element types using the selected branch join rules and infer `row[T]`
-from the resulting element type. For example, `[1 2]` infers `row[nat]`.
+combine element types using the selected branch join rules, widening any
+remaining natural singleton element type to `nat`, and infer `row[T]` from the
+resulting element type. For example, `[1]`, `[1 1]`, and `[1 2]` all infer
+`row[nat]`.
 If those rules cannot determine an element type, require an annotation; do not
 silently fall back to `row[any]`. An explicitly expected `row[any]` remains valid,
 as does an element join that legitimately yields an already-present `any` type.
@@ -995,10 +1089,11 @@ removed in favor of `row[T]/empty`. These are typing rules and introduce no
 additional element forcing or changes to explicit-demand behavior.
 
 **Empty rows.** Remove the empty row literal `[]` from Foil 1.0.
-Use the explicitly specialized value `row[T]/empty`, for example
-`row[nat]/empty`, which has type `row[nat]` and needs no call arguments.
+Use the explicitly specialized value `row[T]/empty` (for example,
+`row[nat]/empty`, which has type `row[nat]` and needs no call arguments), or
+`./empty` when an expected `row[T]` type is supplied by context.
 Reject `[]` even when an expected row type is available; diagnostics should
-point to `row[T]/empty`. Nonempty bracket row literals and generic argument brackets remain supported.
+point to `row[T]/empty` or `./empty`. Nonempty bracket row literals and generic argument brackets remain supported.
 The empty tuple `(*)` with type `{*}` is unchanged and remains distinct from
 an empty homogeneous row.
 
@@ -1105,9 +1200,12 @@ A lone `@` defines a named zero-field record:
 ```
 
 It retains nominal identity: distinct zero-field record declarations define
-distinct types, despite having the same empty field layout. Such records can
-serve as payload-free sum members, constructed with `./none` when the expected
-type supplies the context. The sum-body rune `&` and plain type-expression
+distinct types, despite having the same empty field layout. A zero-field record
+declaration `+ U` `@` defines both the nominal type `U` and a constant value at
+`U` of type `U` (not a zero-argument function); it may be referenced directly by
+its path `U`, or constructed with `./U` when an expected type supplies the
+context. Such records can serve as payload-free sum members, constructed with
+`./none` when the expected type supplies the context. The sum-body rune `&` and plain type-expression
 bodies for transparent aliases are selected. Every field in an `@` record
 must have a name: use `@ x=nat y=nat`, not `@ nat nat` or a mixture of named
 and unnamed fields. Lone `@` remains the zero-field case. Use tuples such as
@@ -1144,11 +1242,56 @@ uses `*` for its elements. This shared value notation does not turn a homogeneou
 row type into a fixed tuple type. Single-line arrays and generic argument lists
 retain square brackets. See **D15**.
 
-Record fields are ordered, and constructor arguments follow that order.
-For each field `x` of `T`, generate `T/x`, `T/set_x`, and `T/over_x`.
-Method forms are `value.x`, `value.set_x(replacement)`, and
-`value.over_x(function)`. Updates produce a new record; they do not mutate the
-original. `.#` and `.%` are rejected.
+Record fields are ordered, and constructor arguments follow that order. A
+non-empty record declaration `+ T` `@ f1=A f2=B` defines both the nominal type
+`T` and a first-class constructor function at `T` of type `{\ A B ^ T}` (lazy by
+default, or CBV when governed by `~ strict`/`~~ strict`). For each field `x` of
+`T`, generate `T/x`, `T/set_x`, and `T/over_x`. Method forms are `value.x`,
+`value.set_x(replacement)`, and `value.over_x(function)`; `value..x` bypasses
+UFCS and targets the generated field accessor `T/x` exclusively (section 8).
+Updates produce a new record; they do not mutate the original. `.#` and `.%`
+are rejected.
+
+**Record invariants:** a nominal `@` record declaration (including lone `@` or
+core-headed `@ ... |> ... |<`) may attach an optional invariant predicate as a
+one-argument lambda `\ r=_ BODY` immediately after the `@` body (and before any
+`|> ... |<` or child `+` declarations):
+
+```foil
++ account
+  @ debits=nat credits=nat
+  \ acc=_
+  | gt acc.credits acc.debits
+```
+
+Invariants are restricted to nominal `@` records; reject invariant predicates
+on sums (`&`) and transparent aliases. The predicate must have type
+`{\ T ^ bool}`, must be pure (enforced by the same runtime sandbox as
+compile-time specialization), and may reference in-scope `!!` compile-time
+parameters (such as a core's `width`). For a record declaring an invariant,
+generate `T/valid : {\ T ^ bool}` (subject to the generated-name collision
+rules of section 6.2 and governing directive conventions).
+
+Record invariants are **boundary-checked**, not constructor-checked: ordinary
+record construction (`T ...`) and updates (`set_*`, `over_*`) do not run the
+predicate, preserving laziness and allowing transient intermediate states during
+multi-field updates. Invariants are enforced automatically at:
+
+- **Publication** (section 3.1): all reachable nominal records in published
+  non-function declaration values must satisfy their invariants bottom-up, or
+  publication fails atomically.
+- **Checked dynamic boundaries** (`pail/as[T]`, `T/try_from_pail` in section
+  6.5, and the deferred A01 `any/to_pail` boundary): after PLAN NF and recursive
+  field validation succeed, run the invariant predicate bottom-up (`./false`
+  yields `./none`; evaluation errors propagate).
+- **Explicit in-memory checks:** user code may call `value.valid` via UFCS at
+  any time.
+
+Because constructors and updates do not execute the predicate, static type `T`
+in memory guarantees shape and nominal brand, while invariant satisfaction is
+guaranteed for published values and values validated via `pail/as`,
+`T/try_from_pail`, or `T/valid`. The normalized invariant function participates
+in `T`'s normalized schema comparison and version assignment (section 6.4).
 
 Anonymous tuples do not become nominal records with the same fields. They have
 no generated named field/update methods; use explicit positional bindings.
@@ -1169,7 +1312,9 @@ apply; when no allowed join exists, require an annotation rather than inventing
 ordinary types; they do not introduce non-pail sum cases.
 
 Retain `&` for sum types. All declarations still use `+`;
-`&` is the declaration's type body, and `@` defines its record members:
+`&` is a declaration's type body (not an inline anonymous type expression), and
+`@` defines its record members. Unnamed sums inferred by branch joins
+(section 5.3) do not introduce a sum declaration or generate sum helpers:
 
 ```foil
 + outcome
@@ -1277,12 +1422,14 @@ in system code are implementation baseline only. Migrate iotas and selected
 other system types to fixed nominal brands as described in section 6.4;
 ordinary cases use named nominal records. See **D05** and **D13**.
 
-`S/is_case` tests a case. For payload-bearing cases, `S/try_case` returns
-`maybe[payload]`: the single field for a one-field case, otherwise the case row.
-Explicit sums consisting entirely of zero-field cases also get
+`S/is_case` tests a case (returning `bool`). For payload-bearing cases,
+`S/try_case` returns `maybe[payload]`: the single field's type for a one-field
+case, otherwise the nominal case record type `C` (preserving its fields and
+methods). Explicit sums consisting entirely of zero-field cases also get
 `S/read_str : {\ str ^ maybe[S]}`, including explicit one-case enums. It compares
 exact, case-sensitive unqualified member names. Unknown names return `./none`;
-payload-bearing sums do not get this reader.
+payload-bearing sums do not get this reader. Named sums also receive generated
+`S/try_from_pail : {\ pail ^ maybe[S]}` (section 6.5).
 
 **Once-per-member sum helper generation.** Generate one helper set
 per distinct resolved member of a sum. Repeated alternatives, including those
@@ -1308,12 +1455,18 @@ exact and case-sensitive. Nested sums expose their leaf members' declared names.
 Generate helpers once per distinct resolved member as selected above. Distinct
 members with the same unqualified name still fail generated-name collision
 checks; aliasing a member does not avoid that collision or introduce another
-reader spelling. Member identities and specialization distinctions are unchanged.
+reader spelling. In particular, a named `+` sum combining distinct
+specializations of the same record or core member (such as `& box[nat] box[str]`
+or `& tagged[nat 1]/item tagged[nat 2]/item`) or distinct records from different
+namespaces sharing a leaf name (`& a/err b/err`) fails collision checking; wrap
+such alternatives in distinct named records when a named sum declaration is
+needed. Member identities and specialization distinctions are unchanged.
 
 **Generated-name rule:** reject every collision involving a generated
 declaration at the same qualified namespace path. This includes user-versus-
 generated and generated-versus-generated collisions, covering field accessors,
-setters, update helpers, sum case helpers, `read_str`, and `try_from_pail`.
+setters, update helpers, generated record invariant predicates (`valid`), sum
+case helpers, `read_str`, and `try_from_pail`.
 There is no silent replacement or declaration-order precedence. For example,
 fields `x` and `set_x` conflict when one generates a setter at `T/set_x` and
 the other generates an accessor at that same path.
@@ -1354,7 +1507,30 @@ These are alternative declarations illustrating the distinction, not duplicate
 names in one module. An alias inside a core follows its target's identity;
 it does not create a new nominal type merely because it is a core member.
 Aliasing a specialized core's member type preserves that member's specialization
-identity.
+identity. A plain declaration body may likewise transparently alias a
+specialized core path at compile time (section 3.4); such an alias is a
+compile-time namespace abbreviation, not a runtime whole-core value.
+
+**Partial-application alias sugar:** a plain transparent alias declaration with
+no explicit `!` or `!!` generic binders may supply a non-empty prefix of a
+generic type's or parameterized core's compile-time arguments:
+
+```foil
++ vm_res
+  either[vm_err]
+```
+
+This desugars transparently by eta-expanding the remaining declared parameters
+(preserving their kinds and order) under `!!` scope (`+ vm_res !! p0
+either[vm_err p0]`), so `vm_res[val]` unfolds transparently to
+`either[vm_err val]` with identical canonical descriptor, applied brand, and
+normalized schema. The same sugar applies to parameterized core aliases (for
+example, `+ str_map ordered_map[str]`). This sugar is restricted strictly to
+plain alias declaration bodies with no explicit `!`/`!!` binders: reject mixing
+explicit generic binders with partial application, reject `_` placeholders in
+specialization lists, and continue rejecting unsaturated type or core
+applications in annotations, fields, signatures, and generic arguments (higher-kinded
+parameters remain deferred under section 11).
 
 An alias can have its own namespace members;
 method resolution considers those before following the target's methods.
@@ -1373,15 +1549,22 @@ these distinctions; the baseline's erased generic brands do not meet this rule.
 public definition identity and a positive version, with applicable specialization
 arguments retained. Reuse identity for an unchanged normalized definition;
 changes receive the next version under the same publication rules. For functions,
-compare the function definition, not just its function type: changes to executable
-body, calling convention, or resolved dependencies participate. Unrelated file
-edits or republication alone do not freshen identity. Identity is determined
-before optional optimization and is not inferred from behavioral equivalence.
-Distinct function origins remain distinct. Anonymous function origins must be
-preserved within the owning definition; their concrete internal identifiers are
-an implementation matter. Constant closures additionally compare their captured
-environments by the already selected equality rules. This replaces treating
-function code identity as an unrelated compiler-local or emitted-code identity.
+compare the normalized function definition, not just its function type: changes
+to executable body, calling convention, or resolved dependencies (including
+referenced type or function versions) participate, while formatting, comments,
+transparent alias substitutions, and consistent binder renaming do not.
+Unrelated file edits or republication alone do not freshen identity. Mutually
+recursive function groups use the same atomic group-versioning rule as
+mutually dependent type groups below; members of a core version per strongly
+connected dependency component, so editing an unrelated function inside a core
+does not increment the version of an unchanged type declared in that core.
+Identity is determined before optional optimization and is not inferred from
+behavioral equivalence. Distinct function origins remain distinct. Anonymous
+function origins must be preserved within the owning definition; their concrete
+internal identifiers are an implementation matter. Constant closures
+additionally compare their captured environments by the already selected
+equality rules. This replaces treating function code identity as an unrelated
+compiler-local or emitted-code identity.
 
 **Path-based type publication.** When a file is compiled to namespace
 path `P` and `+ foo` declares a type, publish that type at `P/foo`. A new type
@@ -1413,7 +1596,9 @@ selected below; no explicit source version annotation is required.
 
 **Normalized schema comparison.** Determine type changes by comparing
 normalized, elaborated schemas rather than source text. Changes to record field
-names, field order, or resolved field types increment the type version. Changes
+names, field order, resolved field types, or the presence/normalized definition
+of a record invariant predicate (compared under the function-identity
+normalization rules above) increment the type version. Changes
 to sum membership or generic parameter count, order, or kinds also increment it.
 A change to the version or specialization of a nominal type referenced by the
 schema counts as a schema change.
@@ -1461,9 +1646,11 @@ version once; new members start at 1. Then resolve internal references to the
 assigned versions together. Do not repeatedly increment versions while chasing
 internal reference updates.
 
-The group is the mutually dependent component of the type-schema dependency
-graph, not every type in a file or core. Self-recursive definitions follow the
-same rule. External references retain their resolved nominal identities during
+The group is the mutually dependent component (strongly connected component) of
+the definition dependency graph, not every type or function in a file or core.
+Self-recursive definitions and mutually recursive function groups follow the
+same atomic rule, so an edit to an unrelated function in a core does not bump
+the version of an unchanged type declared in the same core. External references retain their resolved nominal identities during
 comparison, so changes to external dependency versions still count as schema
 changes. The existing exclusion of recursion across core boundaries remains.
 Concrete comparison and publication implementation remain conformance work.
@@ -1524,11 +1711,12 @@ generic entries in specialized brands follows the applied-brand model below.
 
 All other numbers in the reserved interval remain unassigned.
 
-**Generic specialization targets.** Generic system types must support
+**Generic specialization targets.** As minimum runtime and conformance targets
+under the general applied-brand model below, generic system types must support
 specializations for `any`, `pail`, and `nat`. For single-parameter families this
 includes `maybe[any]`, `maybe[pail]`, `maybe[nat]`, and the corresponding `list`
-specializations. This does not restrict all source-level generic arguments
-to these three types.
+specializations. This does not restrict source-level generic arguments to these
+three types or allocate separate numeric brands for them.
 
 **`either` combinations.** Specialize each parameter independently over
 `any`, `pail`, and `nat`, preserving error-first, success-second parameter order.
@@ -1579,8 +1767,10 @@ the expected result type; this is not implicit branded-generic widening.
 
 **Canonical type arguments.** Represent type arguments in applied
 brands with canonical type descriptors, shared with the type-identity information
-used by reflection. Builtin types such as `any`, `pail`, and `nat` have stable
-descriptors. Transparent aliases resolve to the same descriptor as their target.
+used by reflection. Builtin types such as `any`, `pail`, `nat`, and `bool`, as well as
+constant types (such as singleton naturals and constant symbol types `'$name`),
+have stable descriptors. Transparent aliases resolve to the same descriptor as
+their target.
 Nominal descriptors preserve exact nominal identity and specialization; nested
 type constructors encode their arguments recursively. Source spelling, import
 aliases, and compiler-local IDs must not affect descriptor identity. The same
@@ -1676,14 +1866,25 @@ ordinary published-definition encoding merely because the baseline does.
 
 ### 6.5 Pail and record projection
 
-`pail` is an open carrier for records. A declared named record can flow into
-it; a general anonymous row or a multi-option sum cannot flow into it merely
-because the members have suitable shapes. An open match requires a fallback.
+`pail` is an open carrier for records. Any declared named record—and any valid
+sum, since every valid sum option is a concrete nominal record under section
+6.2—can flow implicitly into `pail`. An anonymous tuple or homogeneous row
+cannot flow into `pail` merely because its elements have suitable shapes. An
+open match requires a fallback.
 
 **Typed projection:** `pail/as[T]` and generated `T/try_from_pail`
-return `maybe[T]`. Check the expected nominal identity (including the core
-specialization overlay), arity, and fields recursively against their declared
-types after substituting generic arguments and resolving transparent aliases.
+return `maybe[T]`. Valid targets `T` (after resolving transparent aliases) are
+concrete nominal records and valid sums (which consist of concrete nominal
+record alternatives); statically reject non-record, non-sum targets such as
+`nat`, `bool`, anonymous tuples, `row[T]`, `pin[T]`, `any`, or `pail`. Named
+records and named sums both receive generated `T/try_from_pail`. Check the
+expected nominal identity (including the core
+specialization overlay, or matching one of the sum's resolved concrete record
+alternatives), arity, and fields recursively against their declared
+types after substituting generic arguments and resolving transparent aliases;
+for a constant type (a singleton natural or constant symbol type `'$name`),
+verify that the runtime value is a natural equal to that exact constant; for
+`bool`, verify that the runtime value is a natural equal to `0` or `1`.
 A brand and arity match alone is insufficient. Return `./none` on a discovered
 shape or field-type mismatch; successful projection preserves the record.
 
@@ -1718,7 +1919,12 @@ elements from left to right. Complete validation of each nested value before
 moving to the next field or element: traversal is depth-first. For pins, check
 the pin category and validate contents where required by the selected `pin[T]`
 rules before continuing to the next sibling. Apply these rules recursively and
-stop at the first mismatch. Fields typed as `any` or `pail` retain their selected
+stop at the first mismatch. When a nominal record `T` declares an invariant
+predicate (section 6.1), run that predicate after all of `T`'s fields (including
+any nested records and their invariants) have passed validation: `./true`
+succeeds, `./false` counts as a validation mismatch returning `./none`, and
+evaluation errors inside the predicate propagate rather than becoming `./none`.
+Fields typed as `any` or `pail` retain their selected
 validation contracts; traversal adds no more specific type claim.
 
 This order governs validation only, after normalization. PLAN continues to
@@ -1781,17 +1987,30 @@ contract and function-type rejection under **D07**.
 
 Ordinary `foo(bar)`, `(foo bar)`, and `| foo bar`
 denote the same application. Similarly, `foo.bar(baz)`, `(foo.bar baz)`, and
-`| foo.bar baz` denote the same receiver-last call. The latter group resolves
-`bar` by the same method rules and applies the resolved callable to `baz` and
-then `foo`. A parenthesized dotted head must retain the following operand `baz`; grouping
-must not invoke it prematurely.
+`| foo.bar baz` denote the same receiver-last method call: they resolve `bar`
+by the same method rules and apply the resolved callable to `baz` and then
+`foo`. Parenthesizing the whole call as `(foo.bar baz)` must retain `baz` as a
+method operand rather than evaluating `foo.bar` alone. By contrast, `foo..bar`
+bypasses UFCS to read the generated record field accessor `T/bar` directly
+(section 8), so `foo..bar(baz)`, `foo..bar(a)(b)`, `(foo..bar baz)`, and
+`| foo..bar baz` evaluate `foo..bar` as `(T/bar foo)` first and apply the
+resulting field-stored function to the operands. To evaluate a
+zero-extra-argument UFCS method first and then call the returned function,
+parenthesize the dotted head itself: `(foo.bar)(baz)`, `((foo.bar) baz)`, and
+`| (foo.bar) baz` all evaluate `foo.bar` as `(resolved_bar foo)` and apply the
+resulting callable to `baz`, obeying the same curried call equivalence as other
+function values.
 
 **Currying rule:** `f(a b)`, `f(a)(b)`, `(f a b)`, and `| f a b`
 are equivalent applications. Grouping successive arguments into separate
-parentheses does not introduce a distinct semantic call boundary. This also
-applies when an intermediate application returns a function. It does not
-reassociate an argument expression: `f(g(a) b)` still passes `g(a)` as its
-first argument rather than passing `g` and `a` separately.
+parentheses does not introduce a distinct semantic call boundary. This
+equivalence governs application chains, not function-type equality: calling a
+two-argument function `f : {\ A B ^ C}` via `f(a)(b)` or `(f a b)` passes both
+arguments to `f`, while calling a one-argument function returning a function
+`g : {\ A ^ {\ B ^ C}}` via `g(a b)` or `g(a)(b)` saturates `g` with `a` first
+and applies the returned function to `b`. It does not reassociate an argument
+expression: `f(g(a) b)` still passes `g(a)` as its first argument rather than
+passing `g` and `a` separately.
 
 Normalization must retain source spans and preserve lookup, typing, and demand
 behavior across equivalent spellings. Marked operands and strict parameters follow section 12 consistently across
@@ -1829,7 +2048,11 @@ tuples remain supported; they are not nullary functions. Grouping/reference
 forms do not introduce a zero-argument invocation or execute a function body.
 
 A lambda is written `\ parameters BODY`. Parameter types may be explicit
-faces or inferred from an expected function type. Nested tuple/constructor parameter patterns are allowed only when proven
+faces or inferred from an expected function type. A single `\ x=A y=B BODY`
+constructs a two-argument function of type `{\ A B ^ C}`, whereas nested
+`\ x=A \ y=B BODY` constructs a one-argument function returning a one-argument
+function (`{\ A ^ {\ B ^ C}}`); arity determines saturation and when strict or
+marked parameters fire. Nested tuple/constructor parameter patterns are allowed only when proven
 unable to fail for the parameter type; see section 9.3. A closure captures
 lexical bindings. Function application is prefix and positional;
 commas and named arguments are not part of the application syntax.
@@ -1849,10 +2072,17 @@ if present, becomes the last operand. With only a function and no operands it
 denotes that function. A dotted head appends operands to its last method segment:
 `| receiver.method a b` is `receiver.method(a b)`.
 
-`(#f a b)` reverses the supplied arguments. `##` reverses twice. A flipped
+`(#f a b)`, `| #f a b`, `#f(a b)`, and `#f(a)(b)` reverse the supplied
+arguments across all equivalent curried call spellings (`(#f a b c)` passes
+`c`, `b`, `a` to `f`). Reject `##` as a redundant double flip. A flipped
 function call must be saturated; a bare flipped function or partial flipped
-function call is rejected. The prefix is attached to the call head, not a
-general standalone higher-order combinator. This does not add other flip spellings or a general argument-reordering operator.
+function call is rejected. Caller-side marked operands (such as `(#f ;a ;b)`)
+are forced in left-to-right source order at the call boundary (`;a`, then `;b`),
+while strict or marked callee parameters are forced in the callee's declaration
+order on body entry (the reversed argument order). The prefix `#` is attached
+to the call head (not a dotted method receiver) and is not a standalone
+higher-order combinator. This does not add other flip spellings or a general
+argument-reordering operator.
 
 ## 8 Fields and methods
 
@@ -1860,6 +2090,21 @@ UFCS calls are receiver-last. `tree.insert(key value)` resolves a method and
 applies it as `(resolved_method key value tree)`. Method segments evaluate
 conceptually left to right. A name or a parenthesized expression can be the
 initial receiver; `(make_point 1 2).x` is supported.
+
+**Direct field access (`..`):** `recv..field` bypasses UFCS method lookup
+(including methods attached to transparent aliases and competing-method
+resolution) and targets exclusively the generated field accessor `T/field` of
+the receiver's underlying nominal record type `T` (unfolding transparent
+aliases and preserving any enclosing or receiver core specialization). Reject
+`recv..field` if the underlying type is not a nominal record or has no declared
+field named `field`, even when a user-defined method `T/field` exists. Chains
+such as `a..b..c` project fields left to right. When operands are applied to a
+`..` head (`recv..fn(a b)`, `recv..fn(a)(b)`, `(recv..fn a b)`, or
+`| recv..fn a b`), `recv..fn` evaluates `(T/fn recv)` first and applies the
+resulting function to the operands (not receiver-last). To invoke a function
+returned by a zero-extra-argument UFCS *method* (rather than a record field),
+parenthesize the dotted head (`| (obj.get_handler) arg`, `(obj.get_handler)(arg)`,
+or `((obj.get_handler) arg)`); see section 7.
 
 Resolution first looks in the receiver's named type or
 alias namespace. If no member exists there, follow transparent aliases to the
@@ -1889,20 +2134,33 @@ A method call is not dynamic object dispatch. Import visibility still controls w
 extension definitions the caller may use.
 
 **Competing-method precedence:** within a method lookup stage, when
-multiple visible paths provide competing methods for the same receiver, select
-the one found later in the environment tree. Use the same environment ordering
-as same-path lookup, including the selected top-to-bottom import overlays;
-different prefixes do not introduce an ambiguity error or a separate ranking.
+multiple visible paths provide competing methods for the same receiver, rank
+candidates by semantic lookup priority: the current module's own declarations
+first, then imported bindings ordered by their top-to-bottom import overlays
+(later imports override earlier imports), then builtins. Different import
+prefixes do not create a separate ranking, and multiple paths resolving to the
+same method definition do not conflict. If two distinct paths at the same
+priority (such as two own declarations in the same module, or two paths exposed
+by the same single import) provide different competing methods for the same
+receiver type, report an ambiguity error and require an explicit qualified call.
 This does not change the type/alias-before-underlying-type lookup order.
 
-For example, if `a/widget` and `b/widget` expose the same receiver type and
-`a/widget/render` and `b/widget/render` provide different methods, a dotted
-`value.render(config)` selects whichever method occurs later in the environment
-tree. Both remain explicitly callable through their visible qualified paths.
-Multiple paths to the same method definition preserve that definition's identity.
-If the later selected method has incompatible arguments, report an error rather
-than retrying the earlier method. This lookup rule does not allow adding members
-to a closed core or relax generated-name collision checks during declaration.
+For example, if an earlier import exposes `a/widget/render` and a later import
+exposes `b/widget/render` for the same receiver type `widget`, `value.render(config)`
+selects `b/widget/render`. Both remain explicitly callable through their visible
+qualified paths. If the selected method has incompatible arguments, report an
+error rather than retrying an earlier candidate. This lookup rule does not
+allow adding members to a closed core or relax generated-name collision checks
+during declaration.
+
+**Core-member receivers:** when the receiver has a core-headed type (such as
+`ordered_map[nat str cmp 2]`) or a type declared inside a parameterized core
+(such as `ordered[nat comparator]/item`), UFCS method lookup uses the
+receiver's known core specialization to resolve methods under that type's
+namespace (`ordered_map[nat str cmp 2]/lookup`,
+`ordered[nat comparator]/item/show`) without requiring explicit core arguments
+at the dotted call site. External non-UFCS references still require explicit
+core arguments (section 3.4).
 
 Expression `|>` pipelines are rejected. Use ordinary calls or local bindings.
 
@@ -1910,18 +2168,19 @@ Expression `|>` pipelines are rejected. Use ordinary calls or local bindings.
 
 ### 9.1 Conditionals and booleans
 
-`? condition YES` followed by `NO` selects one branch using natural truth.
-Only the selected branch is demanded. A three-operand inline conditional is
-also accepted. Branches share an expected result type or use the limited join
-rules in section 5.3.
+`? condition YES` followed by `NO` accepts a `bool` or `nat` condition
+(including aura refinements that widen to `nat`), selecting `NO` on `./false`
+or `0` and `YES` on `./true` or any nonzero natural. Only the selected branch
+is demanded. A three-operand inline conditional is also accepted. Branches
+share an expected result type or use the limited join rules in section 5.3.
 
 Use the ordinary `not` function for negation; `!` introduces generic parameters.
 Executable `?=` and `!?=` predicates are rejected.
 **Boolean functions.** Use ordinary `and`, `or`, and `not`;
 reject `||` and `&&` as executable syntax. `and` and `or` are lazy functions:
 `and` skips its second argument when the first is false; `or` skips its second
-argument when the first is true. They use natural truth and normalize the result
-to `0` or `1`, as does `not`. A strict caller forces the returned result but
+argument when the first is true. They return `bool` (`./false` = `0`,
+`./true` = `1`), as does `not`. A strict caller forces the returned result but
 preserves the lazy callee's argument convention, so short-circuiting still works.
 Explicit eager local bindings can demand operands before the call.
 
@@ -1955,6 +2214,22 @@ its validation boundary remain deferred under A01; this sentence does not
 authorize unchecked typed bindings. Ordinary pattern checking and coverage
 follow the rules below, not merely outer constructor/arity dispatch.
 
+**Pattern admissibility:** a pattern must be statically compatible with the
+scrutinee's type (or with an alternative of a sum scrutinee). Reject static
+narrowing that has no checked runtime test—including narrowing `nat` to an aura
+refinement such as `str` or `sym`, narrowing a function type, narrowing
+`pin[any]` to `pin[T]`, or unchecked extraction from `any` outside the deferred
+A01 boundary.
+
+**Matching homogeneous rows against tuple patterns:** a scrutinee of type
+`row[T]` may be matched against tuple patterns `{* p1 ... pk}`, `{*}`, and
+constant tuple patterns `(* c1 ... ck)`. Such a pattern is refutable: it checks
+that the runtime row has exact length `k`, then tests subpatterns `p1 ... pk`
+left to right against element type `T` under the ordinary admissibility and
+pattern-demand rules (so matching `row[any]` against `{* a=any b=any}` checks
+length without bypassing `any` extraction). Tuple patterns alone never exhaust
+`row[T]`; a catch-all arm or fallback is required.
+
 **Pattern demand and test order.** Test ordinary refutable patterns from left
 to right, depth first, stopping at the first mismatch. Complete the required
 tests for a component before moving to the next component; a failed component
@@ -1964,7 +2239,9 @@ or demand already required by the selected calling convention or explicit `;`.
 
 Keep irrefutable destructuring lazy when its bindings are unused. Introducing
 such bindings alone does not force the value or its fields; strictness and
-explicit demand still apply. When a binding is used, demand what is needed to
+explicit demand still apply. In a strict body, an irrefutable `> PAT value`
+introduction forces `value` shallowly (like `=`) without forcing unused
+destructured fields. When a binding is used, demand what is needed to
 obtain that component. This applies to irrefutable introductions and function
 parameter destructuring. Pattern evaluation failures propagate; they do not
 count as mismatches. Guards still run only after the whole pattern succeeds.
@@ -1983,7 +2260,7 @@ mismatch and does not retry later arms.
 Reject provably unreachable arms, including arms completely covered by earlier
 patterns. Analyze nested patterns, not merely repeated outer constructor keys.
 Overlapping arms are allowed when the later arm still covers possible cases.
-A match without an `else` fallback must be provably exhaustive for the scrutinee's
+A match without a fallback must be provably exhaustive for the scrutinee's
 type. If any possible input may fall through, or coverage cannot be established,
 reject it and require more covering arms or a fallback. With a fallback, failure
 to match all arms selects that fallback. These are compile-time requirements;
@@ -1999,11 +2276,22 @@ of the containing pattern form; adding nesting does not expose them outside
 that scope. Unguarded introductions and function parameters require provably
 irrefutable patterns, as specified below.
 
-**Value patterns:** allow named constants and natural-number, string,
-and symbol literals, including inside nested tuple and constructor patterns.
-Match by typed value equality. The selected source ordering, reachability,
-exhaustiveness, and irrefutability rules also apply to these patterns. A finite
-set of literals cannot exhaust an unrestricted `nat` or `str` input; add a
+**Value patterns:** allow named constants and all selected non-floating literal
+families from section 4—naturals, `bool` (`./true`, `./false`), text literals
+(cord, tape, span, and page), symbols, non-floating aura literals, and path
+literals—including inside nested tuple and constructor patterns. Literal
+patterns use the scrutinee's expected type under the selected literal
+elaboration rules (for example, `"hello"` or `'foo` matches the corresponding
+tagged `iota` on an `iota` scrutinee). Match by typed value equality, tested
+left to right, depth first, stopping at the first mismatch: equality is defined
+for finite data types—`nat` and its aura refinements, `bool`, tuples, nominal
+records (comparing nominal brand, specialization, and fields), sums, `row[T]`,
+and `pin[T]` (comparing pinned contents) when every component type is also
+equality-eligible. Reject value-pattern equality on functions, `any`, `pail`,
+and containers whose components include them. The selected source ordering,
+reachability, exhaustiveness, and irrefutability rules also apply to these
+patterns. `> ./true` and `> ./false` together exhaust `bool`; a finite set of
+literals cannot exhaust an unrestricted `nat`, `str`, or `path` input, so add a
 covering catch-all or fallback. Equal literal/constant values must be considered
 when checking whether an earlier pattern covers a later one.
 
@@ -2078,12 +2366,19 @@ against the constant. Separate match arms have separate binding scopes and may
 reuse names. This rule does not change ordinary shadowing between distinct
 lexical scopes or sequential local bindings.
 
-**Match-guard syntax:** attach a parenthesized guard expression to the
+**Match-guard syntax:** attach a parenthesized guard expression to a
 pattern with `&`: `> {./some n=_}&(gt n 10)`. Match the pattern first; its
-bindings are in scope in the guard. A true guard selects the arm, while a false
-guard continues to the next arm. The guard is an ordinary expression, so function
-calls are allowed here even though computed comparison-value patterns are not.
-This contextual use of `&` does not change sum-type declarations.
+bindings are in scope in the guard. The guard expression must have type `bool`
+or `nat` (including aura refinements that widen to `nat`), using the same
+truthiness rule as `?` conditions: true selects the arm/continuation, while
+false continues to the next arm (or selects `ELSE` in `> PAT&(guard) value ELSE`).
+The guard is an ordinary expression, so function calls are allowed here even
+though computed comparison-value patterns are not. Guards are allowed on any
+refutable pattern shape in `?` match arms and in `> PAT&(guard) value ELSE`
+(never on irrefutable `> PAT value`, `=`, `<`, or function parameters),
+subject to pinned `Rex.Tree2` grouping (use grouping such as
+`{n=_}&(gt n 10)` if tight `=` and `&` would otherwise misgroup). This
+contextual use of `&` does not change sum-type declarations.
 
 ```foil
 ? value
@@ -2115,6 +2410,8 @@ arms still applies. Implement and test these rules under **D08**.
 
 `> PAT value ELSE` followed by a body selects that body
 with the pattern's binders in scope on success; otherwise it selects `ELSE`.
+`PAT` may carry a `&(guard)` guard; failing the guard selects `ELSE` just like
+a pattern mismatch.
 The failure expression is an operand of `>`; the success body follows as its
 continuation. The baseline alias `?>` is removed from the target language.
 
@@ -2169,9 +2466,21 @@ declared or otherwise supplied result goal at that position.
   | ./ok | inc value
 ```
 
-For `either`, success is `ok` and failure is `err`. An optional indented
-mapper transforms the error payload before reconstruction. For `maybe`,
-success is `some`, failure is `none`, and a mapper is rejected.
+For `either`, success is `ok` and failure is `err`. `PAT` must be provably
+irrefutable for the success payload type under the recursive irrefutability
+rules of section 9.3. An optional indented mapper of function type
+`{\ E1 ^ E2}` transforms the error payload before reconstruction in the
+expected result type:
+
+```foil
+< value=nat source
+  \ err=nat | nat/show err
+| ./ok | inc value
+```
+
+The mapper expression is evaluated only on the `./err` path (even in a strict
+body). For `maybe`, success is `some`, failure is `none`, and a mapper is
+rejected.
 
 `<` is restricted to the builtin `either` and `maybe`
 families. An `either` source propagates into an expected `either` result with
@@ -2190,13 +2499,16 @@ result; see **D08**. Existing member-based sum compatibility is otherwise unchan
 
 ## 10 Bindings and recursion
 
-`=` introduces sequential local bindings. Each initializer sees earlier
-bindings and the outer scope, not its own new name or later bindings. Reusing
-a name shadows the earlier binding in the continuation. The explicit local
-binding form `= name expression` still introduces `name`. For destructuring,
-the target uses curly type patterns with faced entries and matching arity;
-`_` discards an element. Bracket destructuring and implicit bare-name pattern
-binders describe the baseline rather than the selected 1.0 notation.
+`=` introduces one or more sequential local bindings (`name value`,
+`name=T value`, or `PAT value` pairs). Each initializer sees earlier bindings
+and the outer scope, not its own new name or later bindings. Reusing a name
+shadows the earlier binding in the continuation. The explicit local binding
+forms `= name expression` and `= name=T expression` introduce `name` directly.
+For destructuring, the target uses curly tuple or single-record type patterns
+with faced entries (`_`, wildcards, and nested patterns included) and must pass
+the same recursive irrefutability check as unguarded `> PAT value`
+introductions (section 9.3). Bracket destructuring and implicit bare-name
+pattern binders describe the baseline rather than the selected 1.0 notation.
 
 **Local evaluation:** in a strict body, evaluate each `=` initializer
 eagerly in source order before continuing, even if the name is never used.
@@ -2248,9 +2560,11 @@ their existing explicit-signature rule and the exception for types trivially
 supplied by context. Generic-recursion restrictions remain unchanged.
 
 **Natural-literal loop parameter inference.** When a `%` loop
-parameter requests inference from a natural-literal initializer, widen that
-literal's singleton type to `nat`. For example, `% n=_ 0 ...` establishes `n`
-as `nat`, allowing subsequent iterations to pass other natural values.
+parameter requests inference from an initializer, widen natural singleton types
+to `nat` anywhere they occur within the inferred initializer type (not only for
+bare natural literals). For example, `% n=_ 0 ...` establishes `n` as `nat`,
+and `% p=_ (* 0 0) ...` establishes `p` as `{* nat nat}`, allowing subsequent
+iterations to pass other natural values.
 The established parameter type remains fixed: check every recursive re-entry
 argument against it rather than widening it from recursive calls. An explicit
 parameter annotation takes precedence and may retain a singleton constraint;
@@ -2338,7 +2652,10 @@ Unused parameters do not disappear merely because they cannot be inferred.
 
 **Ordinary-call inference:** infer type parameters from ordinary
 argument types and the expected result type when those constraints uniquely
-determine them. Require explicit specialization for any parameter left
+determine them. When inferring a generic type parameter from argument types
+without a more specific expected constant type, widen natural singleton types
+to `nat` (so `| make_maybe 42` infers `maybe[nat]` rather than an invariant
+`maybe[42]`). Require explicit specialization for any parameter left
 undetermined; there are no defaults for unused parameters. For a `keep` function
 with `! a b` and a value argument of type `a`, the value can determine `a` but
 not unused `b`, so a caller needs an explicit specialization such as
@@ -2359,8 +2676,22 @@ or inference placeholders are supported in 1.0. For a function declaring
 `b` or producing a partially specialized generic function. Already-fixed core
 arguments are not repeated in the member list: `core[A]/member[B]` retains
 separate complete lists for core and member parameters. These rules apply to
-explicit type, function, and core specialization. Ordinary value-argument
+explicit type, function, and core specialization, with the single syntax-sugar
+exception of prefix partial application on plain transparent alias declarations
+without explicit `!`/`!!` binders (section 6.3). Ordinary value-argument
 currying and optional partial evaluation under `specialise` remain unchanged.
+
+**Non-core `!!` children and generated helpers:** for a non-core declaration
+parameterized with `!!` (such as a generic record `box` or sum `maybe`),
+explicit specialization of its child declarations and generated helpers uses the
+same parent-before-slash form as cores and `row[T]/empty`: for example,
+`box[nat]/value`, `box[nat]/set_value`, `box[nat]/try_from_pail`,
+`maybe[nat]/some`, `maybe[nat]/none`, `maybe[nat]/is_some`, and
+`maybe[nat]/try_some` (followed by `/member[B]` if the child introduces its own
+parameters). Unlike external core selection, omitting brackets on a non-core
+`!!` child or generated helper (such as `| box/value b` or `| maybe/some 42`)
+uses ordinary-call inference to determine the parent's type parameters whenever
+uniquely determined by call arguments and expected result type.
 
 A faced binder denotes a compile-time constant, for example
 `!! a compare={\ a a ^ nat}`. Core parameters use this declaration-wide scope
@@ -2444,7 +2775,11 @@ application; they do not become part of its function type.
 
 **Caller-side explicit demand.** Retain marked call operands,
 as in `| f ;(expensive x) y`. When the containing application is evaluated,
-force the marked operand even if the callee is lazy and would ignore it.
+force marked operands left to right at their call boundary, even if the callee
+is lazy and would ignore them. When an application chain continues into a
+returned function (such as `g(a ;b)` or `g(a)(;b)` for `g : {\ A ^ {\ B ^ C}}`),
+marked operands for the inner call (`;b`) are forced at that inner call boundary
+after `g(a)` produces the returned callable; both spellings behave identically.
 This demand also occurs when the application only produces a partially applied
 function; it does not wait for entry to the original function body. In contrast,
 a strict parameter waits for that body entry. An entirely unused lazy application
@@ -2468,7 +2803,8 @@ run; the rule applies when the binding itself is reached.
 
 **Tuple and row element demand.** Retain explicit demand markers
 on tuple and row elements, as in `* ;(compute x) y`. When the construction is
-demanded, force each marked element shallowly; unmarked elements remain lazy.
+demanded, force marked elements shallowly from left to right; unmarked elements
+remain lazy.
 An entirely unused construction does not force its marked elements. A marker
 does not request recursive normalization of the element's fields or contents,
 or make the whole structure deeply strict. A failed marked-element demand
@@ -2530,8 +2866,12 @@ optimizations must preserve the selected observable demand behavior.
 ### 12.1 Compiler directives
 
 `~` attaches a directive locally to a declaration;
-`~ strict` does not automatically propagate into nested function definitions
-or nested cores. The comma-separated form `~ strict,specialise` remains valid.
+`~ strict` governs the declaration's own body—including `%` loops and inline
+lambdas written inside that body—but does not propagate into nested `+`
+declarations or nested cores. When `~ strict` or `~~ strict` governs a record
+or sum declaration, its generated constructor and generated helpers (`T/x`,
+`T/set_x`, `T/over_x`, `S/is_case`, `S/try_case`, `S/read_str`) use CBV;
+`T/try_from_pail` still demands its input pail to NF regardless. The comma-separated form `~ strict,specialise` remains valid.
 Declaration directives come first in the body, immediately after the `+`
 header:
 
@@ -2545,10 +2885,11 @@ header:
 
 **Declaration-header order:** After `+`, require declaration directives,
 then documentation, then generic binders, then the body. Omit absent stages;
-`!` and `!!` occupy the generic-binder stage. Do not move documentation before
-present directives, or place directives after binders or the body. This order
-applies to record, sum, alias, function, and core declarations without changing
-the scope of their binders or directives.
+`!` and `!!` occupy the generic-binder stage, and when a declaration uses both,
+`!!` must precede `!`. Do not move documentation before present directives, or
+place directives after binders or the body. This order applies to record, sum,
+alias, function, and core declarations without changing the scope of their
+binders or directives.
 
 ```foil
 + identity
@@ -2753,9 +3094,11 @@ and `<` propagation remain available.
 payloads, and failures in nested result contents. Reconcile the adapter with the
 selected specialized system brands and checked `any`.
 
-**`Try` result demand.** Run the supplied function on its input inside
-the protected PLAN evaluation and demand its returned value to normal form
-before producing `./ok`. Failures caught by PLAN `Try` during that normalization,
+**`Try` result demand.** `Try` is lazy in its input argument so that failures
+in computing that input occur inside the protected region even when called from
+a strict (`~ strict` or `~~ strict`) caller. Run the supplied function on its
+input inside the protected PLAN evaluation and demand its returned value to
+normal form before producing `./ok`. Failures caught by PLAN `Try` during that normalization,
 including failures in nested result contents, produce `./err`; they must not
 escape later because a success wrapper was returned before demanding the result. The protection covers this invocation and result normalization, not
 future applications of a returned function. Follow PLAN normal-form semantics
@@ -2768,13 +3111,18 @@ or rollback of effects.
 ## 13 Reflection and runtime operations
 
 **Static type reflection.** Retain `(^ expression)` as static,
-non-evaluating type reflection, distinct from `^ T BODY`. The operand must
-elaborate and type-check normally; reflect its assigned static type without
-executing the operand at runtime, including in strict code. If `x` has static
-type `any`, `(^ x)` reflects `any`, not the concrete type of its hidden value.
-Type errors and unresolved names in the operand remain errors; non-evaluation
-is not permission to reflect ill-typed code. Compile-time elaboration still
-performs the work required by the selected type and specialization rules.
+non-evaluating type reflection, distinct from `^ T BODY`. Only the one-operand
+parenthesized form reflects, and its operand elaborates strictly in value
+position; reflect its assigned static type without executing the operand at
+runtime, including in strict code. For a non-empty record `point`, `(^ point)`
+therefore reflects its constructor function type `{\ nat nat ^ point}` rather
+than the record type `point` itself (reflect `point` through a value expression
+of type `point`); type-only declarations with no value binding are not valid
+operands. If `x` has static type `any`, `(^ x)` reflects `any`, not the
+concrete type of its hidden value. Type errors and unresolved names in the
+operand remain errors; non-evaluation is not permission to reflect ill-typed
+code. Compile-time elaboration still performs the work required by the selected
+type and specialization rules.
 
 Preserve the already-selected nominal path/version identities, specialization
 distinctions, alias equivalence, and canonical identity representation. This
@@ -2841,7 +3189,8 @@ not necessarily an implemented expression.
 Floating-point literal codecs (`0fs...` and `0fd...`) are explicitly deferred
 beyond 1.0; their aura types and fixed-brand iota cases remain.
 
-Known unsupported or retired forms include `.#`, `.%`,
+Known unsupported or retired forms include `.#`, `.%`, `##`, nested imports
+inside `+` declarations or `|>` cores,
 old `$ [fields]` row declarations, old function-type spellings, deprecated percent text literal aliases, `|` loops with
 `>` parameters, `||`, and `&&`. Recursive local value bindings are rejected. Computed expressions in patterns are excluded for 1.0;
 selected literal and named-constant patterns still require implementation. Reference-Rex

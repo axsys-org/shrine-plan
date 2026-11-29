@@ -1,225 +1,268 @@
-- vanes
-- stdlib/runtime/grove/dev
-- stdlib/runtime/helm
-- stdlib/runtime/fs_foot
-- stdlib/runtime/presentation/show
-- stdlib/runtime/reads/assets
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/grove/dev
+-* '/stdlib/runtime/helm
+-* '/stdlib/runtime/fs_foot
+-* '/stdlib/runtime/presentation/show
+-* '/stdlib/runtime/reads/assets
 
-' --- source_mount ---
+ ' --- source_mount ---
 
-' A source scan is retained even when its publication fails.
-'  A scan and a publication have separate clocks. reconcile_one ignores
-'  stale completions and compares files and imported compiler artifacts with
-'  the last successful input. Unchanged input can reuse the publication. If
-'  compilation fails, the newer scan reports its diagnostic while
-'  readers still see the previous assets and compiled output. Follow
-'  the failed and fixed states in tests/source_mount.foil.
+ ' A source scan is retained even when its publication fails.
+ ' A scan and a publication have separate clocks. reconcile_one ignores
+ ' stale completions and compares files and imported compiler artifacts
+ ' with the last successful input. Unchanged input can reuse the
+ ' publication. If compilation fails, the newer scan reports its
+ ' diagnostic while readers still see the previous assets and compiled
+ ' output. Follow the failed and fixed states in
+ ' tests/source_mount.foil.
 
-+ source_mount
-  '  Scan progress and published output can disagree. Inspect status_at
-  '  for the last attempt; use the publication field to identify the
-  '  last successful output. See reconcile_one for the failure path.
-  + failure
-    : message=str cause=any
-  + spec
-    : name=str manifest=str
-  + status
-    : epoch=nat ready=bool message=str publication=nat
-  + image
-    : modules=any
-  + ports
-    ' The installed compiler supplies import identities; scanners supply files.
-    : imports={\ path namespace}any
-      publish={\ path namespace}either[pail namespace]
-  + slot
-    \ name=iota
-    ^ path
-    | system_vocabulary/source_slot name
-  + crash
-    \ state=namespace message=str
-    ^ namespace
-    ; (error (pails/t message))
-    state
-  + record
-    \ home=path state=namespace
-    ^ myth
-    | (sovereign_peek_value home state).fil.fall(myth/new)
-  + write
-    \ home=path record=myth state=namespace
-    ^ namespace
-    ? (grove_install/change home (writ/poke record) state)
-     > (./ok next) next
-     > (./err why) (source_mount/crash state "Mount record write rejected")
-  + images
-    \ home=path state=namespace
-    ^ maybe[any]
-    . (source_mount/record home state)
-      get((source_mount/slot 'image))
-      then(source_mount/image/try_from_pail)
-      run(source_mount/image/modules)
-  + save_images
-    \ home=path images=any state=namespace
-    ^ namespace
-    = value (source_mount/image images)
-    = record (myth/sing (source_mount/slot 'image) value)
-    | source_mount/write home record state
-  + snapshot
-    ' Missing files stay in history but never enter compiler input.
-    \ home=path state=namespace
-    ^ row[[str nat]]
-    = record (source_mount/record home state)
-    > (./some held) record.get(bond/res) []
-    > report=fs/report held []
-    = tree
-        % idx=nat 0 out=axal[nat] (axal/new[nat] .none)
-        ^ axal[nat]
-        ? (eq idx report.known.len) out
-        = name report.known.at(idx)
-        ? (report.missing.has(name)) (_ idx.inc out)
-        = path (report.target.snoc(($ta name)))
-        = item (source_mount/record path state)
-        | _ idx.inc out.put([($ta name)] item.nat_at(bond/content 0))
-    | row/map[[path nat] [str nat]]
-      (\ [key bytes] [(str/from_atom (quip_val key.at(0))) bytes])
-      tree.tap
-  + status_at
-    \ home=path state=namespace
-    ^ source_mount/status
-    . (source_mount/record home state)
-      get((source_mount/slot 'status))
-      then(source_mount/status/try_from_pail)
-      fall((source_mount/status 0 .false "Not scanned" 0))
-  + status_record
-    \ status=source_mount/status
-    ^ myth
-    . (myth/sing (source_mount/slot 'status) status)
-      put((source_mount/slot 'epoch) (pails/n status.epoch))
-      put((source_mount/slot 'ready) (pails/n (? status.ready 1 0)))
-      put((source_mount/slot 'message) (pails/t status.message))
-      put((source_mount/slot 'publication) (pails/n status.publication))
-  + reconcile_one
-    \ ports=source_mount/ports home=path state=namespace
-    ^ namespace
-    = record (source_mount/record home state)
-    = prior (source_mount/status_at home state)
-    > (./some held) record.get(bond/res) state
-    ? held
-     > failure=fs/failure
-      ? !(gt failure.epoch prior.epoch) state
-      = status (source_mount/status failure.epoch .false
-          failure.reason prior.publication)
-      | source_mount/write home
-        (source_mount/status_record status) state
-    > report=fs/report held state
-    ? (lt report.epoch prior.epoch) state
-    = imports ports.imports
-    = imported (pin (imports home state))
-    = previous (record.get((source_mount/slot 'imports)))
-    = unchanged
-        > (./some held) previous .false
-        > saved=pails/code held .false
-        | equal saved.v imported
-    ? (and (eq report.epoch prior.epoch) unchanged) state
-    = files (source_mount/snapshot home state)
-    = fingerprint (pin [files imported])
-    = old (record.get((source_mount/slot 'snapshot)))
-    = same
-        > (./some held) old .false
-        > saved=pails/code held .false
-        | equal saved.v fingerprint
-    = publish ports.publish
-    = result=either[pail namespace]
-        ? same (./ok state)
-        | publish home state
-    = next
-        ? result
-         > (./ok updated) updated
-         > (./err _) state
-    = status
-        ? result
-         > (./ok _)
-          (source_mount/status report.epoch .true "Published"
-            (? same prior.publication next.local.top))
-         > (./err why)
-          (source_mount/status report.epoch .false
-            "Publication failed; inspect diagnostic" prior.publication)
-    ' Remember attempted imports even on failure: retry only after a new scan
-    ' or dependency change, retaining the last successful publication.
-    = update
-        . (source_mount/status_record status)
-          put((source_mount/slot 'imports) (pails/code imported))
-    = update
-        ? result
-         > (./ok _)
-          . update
-            put((source_mount/slot 'snapshot) (pails/code fingerprint))
-            put(mount_assets/slot (mount_assets/publish
-              record.txt_at(grove_dev/metadata_slot) files))
-            put((source_mount/slot 'diagnostic) (pails/t ""))
-            put((source_mount/slot 'diagnostic_text) (pails/t ""))
-         > (./err why)
-          update.put((source_mount/slot 'diagnostic) why).put((source_mount/slot 'diagnostic_text)
-            (pails/t (str/from_atom (show/pail why))))
-    | source_mount/write home update next
-  + reconcile
-    \ ports=source_mount/ports homes=row[path] state=namespace
-    ^ namespace
-    | homes.fold state
-      \ state=namespace home=path
-      | source_mount/reconcile_one ports home state
-  + rescan
-    \ ignored=myth current=myth
-    ^ myth
-    . current
-      put(bond/epoch (pails/n current.nat_at(bond/epoch 0).inc))
-      put(bond/pending (pails/b .true))
-  + mount_key
-    ' Mount names may contain hyphens, which are bare text rather than symbols.
-    \ name=str
-    ^ iota
-    > (./some parts) (path_parse (str/cat_all ["/" name])) ($ta name)
-    ? (eq parts.len 1) parts.at(0)
-    | $ta name
-  + register
-    ' Create ingestion records without reading or publishing source.
-    \ name=str folder=str manifest=str state=namespace
-    ^ namespace
-    = home=path [state.self 'io 'fs (source_mount/mount_key name)]
-    = target (home.snoc('source))
-    = base (fs/cfg folder target (fs/extensions (mop/empty))
-        [state.self 'kook 'fs])
-    = spec (source_mount/spec name manifest)
-    = cfg base.put((source_mount/slot 'spec) spec).put(grove_dev/metadata_slot (pails/t manifest))
-    > (./ok ready) (grove_install/change home (writ/make cfg) state)
-      (source_mount/crash state "Mount installation rejected")
-    = operation
-        | myth/sing system_vocabulary/op
-          (op 'rescan 'host [] 'scan "Request a fresh source scan" source_mount/rescan)
-    > (./ok ready) (grove_install/change home.weld(['op 'rescan]) (writ/make operation) ready)
-      (source_mount/crash state "Mount operation installation rejected")
-    ready
-  + admitted
-    \ result=[namespace feet/reply]
-    ^ namespace
-    = [state reply] result
-    > reply=feet/result/committed reply.body
-      (source_mount/crash state "Invalid bootstrap scan reply")
-    ? reply.err.is_some (source_mount/crash state "Bootstrap scan rejected")
-    state
-  + scan
-    ' Admit a scan through the same protocol as the live foot, without actors.
-    ' An installed compiler hand settles publication. Core-reload candidates
-    ' leave that hand absent and reconcile explicitly with their new compiler.
-    \ reader={\ str}either[str row[fs_read/file]] home=path state=namespace
-    ^ namespace
-    = pending (source_mount/admitted
-        (source_control/handle (source_control/request '/request/0 home .true) state))
-      ;result (fs_foot/read_scan reader (source_mount/record home pending))
-    | source_mount/admitted
-        (fs_scan/submit [state.self 'io 'fs]
-          (fs_scan/request '/request/1 home.at(3) result) pending)
-  + require_ready
-    \ homes=row[path] state=namespace
-    ^ namespace
-    ? (homes.all((\ home=path (source_mount/status_at home state).ready))) state
-    | source_mount/crash state "Initial mount publication failed"
+ + source_mount
+   ' Scan progress and published output can disagree. Inspect status_at
+   ' for the last attempt; use the publication field to identify the
+   ' last successful output. See reconcile_one for the failure path.
+   + failure
+     @ message=str cause=any
+   + spec
+     @ name=str manifest=str
+   + status
+     @ epoch=nat ready=bool message=str publication=nat
+   + image
+     @ modules=any
+   + ports
+     ' The installed compiler supplies import identities; scanners
+     ' supply files.
+     @ imports={\ path namespace ^ any}
+       publish={\ path namespace ^ either[pail namespace]}
+   + slot
+     \ name=iota
+     ^ path
+     | system_vocabulary/source_slot name
+   + crash
+     \ state=namespace message=str
+     ^ namespace
+     ; (error (pails/t message))
+     state
+   + record
+     \ home=path state=namespace
+     ^ myth
+     = tree | sovereign_peek_value home state
+     tree.fil.fall(myth/new)
+   + write
+     \ home=path record=myth state=namespace
+     ^ namespace
+     ? (grove_install/change home (writ/poke record) state)
+       > {./ok next=_} next
+       > {./err why=_}
+         | source_mount/crash state "Mount record write rejected"
+   + images
+     \ home=path state=namespace
+     ^ maybe[any]
+     = rec  | source_mount/record home state
+       slot | source_mount/slot 'image
+       img  rec.get(slot).then(source_mount/image/try_from_pail)
+     img.run(source_mount/image/modules)
+   + save_images
+     \ home=path images=any state=namespace
+     ^ namespace
+     = value  | source_mount/image images
+       slot   | source_mount/slot 'image
+       record | myth/sing slot value
+     | source_mount/write home record state
+   + snapshot
+     ' Missing files stay in history but never enter compiler input.
+     \ home=path state=namespace
+     ^ row[{* str nat}]
+     = empty  row[{* str nat}]/empty
+       record | source_mount/record home state
+     > {./some held=_} record.get(bond/res) empty
+     > report=fs/report held empty
+     = tree
+       | report.known.fold (axal/empty[nat])
+       \ out=_ name=_
+       ? report.missing.has(name) out
+       = seg=iota ($ta name)
+         pax      report.target.snoc(seg)
+         item     | source_mount/record pax state
+         key=path [seg]
+         val      item.nat_at(bond/content 0)
+       out.put(key val)
+     | tree.tap.map
+     \ {* key=_ bytes=_}
+     (* (str/from_atom (quip_val key.at(0))) bytes)
+   + status_at
+     \ home=path state=namespace
+     ^ source_mount/status
+     = rec   | source_mount/record home state
+       slot  | source_mount/slot 'status
+       found rec.get(slot).then(source_mount/status/try_from_pail)
+       dflt  | source_mount/status 0 ./false "Not scanned" 0
+     found.fall(dflt)
+   + status_record
+     \ status=source_mount/status
+     ^ myth
+     = s_st    | source_mount/slot 'status
+       s_ep    | source_mount/slot 'epoch
+       s_rdy   | source_mount/slot 'ready
+       s_msg   | source_mount/slot 'message
+       s_pub   | source_mount/slot 'publication
+       rdy_n   (? status.ready 1 0)
+       r0=myth | myth/sing s_st status
+       r1=myth r0.put(s_ep pails/n(status.epoch))
+       r2=myth r1.put(s_rdy pails/n(rdy_n))
+       r3=myth r2.put(s_msg pails/t(status.message))
+     r3.put(s_pub pails/n(status.publication))
+   + code_matches
+     \ slot=maybe[pail] target=any
+     ^ bool
+     > {./some held=_} slot ./false
+     > saved=pails/code held ./false
+     | equal saved.v target
+   + reconcile_update
+     \ home=path record=myth prior=source_mount/status
+       report=fs/report files=row[{* str nat}] imported=any
+       fingerprint=any same=bool result=either[pail namespace]
+       state=namespace
+     ^ namespace
+     = next result.fall(state)
+     = pub (? same prior.publication next.local.top)
+     = status
+       ? result
+         > {./ok _}
+           | source_mount/status report.epoch ./true "Published" pub
+         > {./err _}
+           = msg=str "Publication failed; inspect diagnostic"
+           | source_mount/status report.epoch ./false msg
+             prior.publication
+     ' Remember attempted imports even on failure: retry only after a
+     ' new scan or dependency change, retaining the last successful
+     ' publication.
+     = s_imp   | source_mount/slot 'imports
+       s_snap  | source_mount/slot 'snapshot
+       s_diag  | source_mount/slot 'diagnostic
+       s_text  | source_mount/slot 'diagnostic_text
+       base    | source_mount/status_record status
+       u0=myth base.put(s_imp pails/code(imported))
+     = update=myth
+       ? result
+         > {./ok _}
+           = meta    record.txt_at(grove_dev/metadata_slot)
+             assets  | mount_assets/publish meta files
+             u1=myth u0.put(s_snap pails/code(fingerprint))
+             u2=myth u1.put(mount_assets/slot assets)
+             u3=myth u2.put(s_diag pails/t(""))
+           u3.put(s_text pails/t(""))
+         > {./err why=_}
+           = txt     | str/from_atom (show/pail why)
+             u1=myth u0.put(s_diag why)
+           u1.put(s_text pails/t(txt))
+     | source_mount/write home update next
+   + reconcile_one
+     \ ports=source_mount/ports home=path state=namespace
+     ^ namespace
+     = record | source_mount/record home state
+       prior  | source_mount/status_at home state
+     > {./some held=_} record.get(bond/res) state
+     ? held
+       > failure=fs/failure
+         ? (not (gt failure.epoch prior.epoch)) state
+         = status
+           | source_mount/status failure.epoch ./false
+             failure.reason prior.publication
+         = rec | source_mount/status_record status
+         | source_mount/write home rec state
+     > report=fs/report held state
+     ? (lt report.epoch prior.epoch) state
+     = s_imp    | source_mount/slot 'imports
+       imported | pin ports..imports(home state)
+       prev_imp record.get(s_imp)
+       same_imp | source_mount/code_matches prev_imp imported
+     ? (and (eq report.epoch prior.epoch) same_imp) state
+     = files   | source_mount/snapshot home state
+       fp      | pin (* files imported)
+       s_snap  | source_mount/slot 'snapshot
+       prev_sn record.get(s_snap)
+       same    | source_mount/code_matches prev_sn fp
+     = result=either[pail namespace]
+       ? same (./ok state)
+       ports..publish(home state)
+     | source_mount/reconcile_update home record prior report files
+       imported fp same result state
+   + reconcile
+     \ ports=source_mount/ports homes=row[path] state=namespace
+     ^ namespace
+     | homes.fold state
+     \ state=namespace home=path
+     | source_mount/reconcile_one ports home state
+   + rescan
+     \ ignored=myth current=myth
+     ^ myth
+     = next | pails/n current.nat_at(bond/epoch 0).inc
+     current.put(bond/epoch next).put(bond/pending pails/b(./true))
+   + mount_key
+     ' Mount names may contain hyphens, which are bare text rather than
+     ' symbols.
+     \ name=str
+     ^ iota
+     = raw | str/cat_all ["/" name]
+     > {./some parts=_} (path_parse raw) ($ta name)
+     ? (eq parts.len 1) parts.at(0)
+     | $ta name
+   + register
+     ' Create ingestion records without reading or publishing source.
+     \ name=str folder=str manifest=str state=namespace
+     ^ namespace
+     = home=path   [state.self 'io 'fs (source_mount/mount_key name)]
+       target      home.snoc('source)
+       kfs=path    [state.self 'kook 'fs]
+       exts        | fs/extensions (mop/empty)
+       base=myth   | fs/cfg folder target exts kfs
+       spec        | source_mount/spec name manifest
+       s_spec      | source_mount/slot 'spec
+       c0=myth     base.put(s_spec spec)
+       cfg=myth    c0.put(grove_dev/metadata_slot pails/t(manifest))
+     > {./ok ready=_} (grove_install/change home (writ/make cfg) state)
+       | source_mount/crash state "Mount installation rejected"
+     = no_in    row[{* slot=path ty=nat}]/empty
+       desc=str "Request a fresh source scan"
+       body     | op 'rescan 'host no_in 'scan desc source_mount/rescan
+       oper     | myth/sing system_vocabulary/op body
+       op_p     home.weld('/op/rescan)
+     = op_err=str "Mount operation installation rejected"
+     > {./ok ready=_} (grove_install/change op_p (writ/make oper) ready)
+       | source_mount/crash ready op_err
+     ready
+   + admitted
+     \ result={* namespace feet/reply}
+     ^ namespace
+     = {* state=_ reply=_} result
+     > reply=feet/result/committed reply.body
+       | source_mount/crash state "Invalid bootstrap scan reply"
+     ? reply.err.is_some
+       | source_mount/crash state "Bootstrap scan rejected"
+     state
+   + scan
+     ' Admit a scan through the same protocol as the live foot, without
+     ' actors. An installed compiler hand settles publication.
+     ' Core-reload candidates leave that hand absent and reconcile
+     ' explicitly with their new compiler.
+     \ reader={\ str ^ either[str row[fs_read/file]]} home=path
+       state=namespace
+     ^ namespace
+     = req     | source_control/request '/request/0 home ./true
+       handled | source_control/handle req state
+       pending | source_mount/admitted handled
+       rec     | source_mount/record home pending
+       ;result | fs_foot/read_scan reader rec
+     = root=path [state.self 'io 'fs]
+       sreq      | fs_scan/request '/request/1 home.at(3) result
+     | source_mount/admitted (fs_scan/submit root sreq pending)
+   + require_ready
+     \ homes=row[path] state=namespace
+     ^ namespace
+     = ok
+       | homes.all
+       \ home=path
+       (source_mount/status_at home state).ready
+     ? ok state
+     | source_mount/crash state "Initial mount publication failed"

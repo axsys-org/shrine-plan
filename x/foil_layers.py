@@ -17,6 +17,10 @@ def imports(text):
             body = re.sub(r'\[[^\]]*\]', '', match[1].split("'", 1)[0])
             for name in body.split():
                 yield name, number
+        else:
+            star = re.match(r"^\s*-\*[ \t]+'\/([^\s\[\]']+)", line)
+            if star:
+                yield star[1], number
 
 
 def check(root, entries=None):

@@ -1,180 +1,357 @@
-- vanes
-- stdlib/runtime/goo/model
-- stdlib/runtime/grove/syntax
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/grove/syntax
 
-' --- goo_vocabulary ---
+ ' --- goo_vocabulary ---
 
-' Surface v1 checks over the existing Rex AST, not a second authoring parser.
-+ goo_vocabulary
-  + family
-    \ kind=str
-    ^ str
-    ? ((row/has[str] kind ["text" "show" "resource" "image" "number" "time" "duration" "boolean" "link" "path" "code" "avatar" "media"])) "content"
-    ? ((row/has[str] kind ["row" "col" "flow" "stack" "group" "opt" "or" "repeat" "chain" "present"])) "composition"
-    ? ((row/has[str] kind ["columns" "lines"])) "constraint"
-    ? (eq kind "input") "control"
-    ? ((row/has[str] kind ["action" "button"])) "affordance"
-    ? ((row/has[str] kind ["progress" "status" "bar" "presence"])) "value"
-    ? ((row/has[str] kind ["menu" "dialog" "tooltip"])) "scope"
-    ? ((row/has[str] kind ["commentary" "reading_value" "reading_index" "reading_when" "anchored_columns" "reading_stream" "patch" "patch_node" "patch_port" "patch_connection" "patch_label" "patch_handle" "patch_operation" "pane" "_pane_instance" "selection" "list" "diagram_tree" "list_tree" "follow" "split" "deck" "pane_stack" "navigate" "operation" "operation_status"])) "workspace"
-    "unknown"
-  + named
-    \ name=str node=goo/node
-    ^ maybe[rex]
-    % rest=list[rex] node.arguments
-    ^ maybe[rex]
-    ? rest.is_nil .none
-    > (./nest _ _ rune kids) rest.head (_ rest.tail)
-    ? !(and (eq rune "=") (eq kids.len 2)) (_ rest.tail)
-    ? !(eq kids.at(0).print name) (_ rest.tail)
-    | ./some kids.at(1)
-  + word
-    \ value=rex
-    ^ str
-    ? value
-     > (./leaf _ _ text) text
-     > (./nest _ _ rune kids)
-      ? (and (eq rune ".") (eq kids.len 1)) (goo_vocabulary/word kids.at(0))
-      ""
-    ""
-  + track
-    \ value=rex
-    ^ either[str [str nat]]
-    = word (goo_vocabulary/word value)
-    ? (eq word "content") (./ok ["content" 0])
-    = call=maybe[rex]
-        > (./ok node) (goo/head value) .none
-        ? !(and (eq node.constructor "fr") (eq node.arguments.len 1)) .none
-        | ./some node.arguments.head
-      fractional=bool call.is_some
-      digits=str (? fractional call.fall(value).print word)
-    > (./some number) (nat/parse digits) (./err "Track must be fixed pixels, .content, or fr(weight).")
-    ? ((gt number (? fractional 256 10000)) || (and fractional !(number))) (./err "Track exceeds its bound.")
-    | ./ok [(? fractional "fractional" "fixed") number]
-  + attr
-    \ name=str node=goo/node
-    ^ str
-    > (./some value) (goo_vocabulary/named name node) ""
-    | goo_vocabulary/word value
-  + defaults
-    \ nodes=list[goo/node]
-    ^ nat
-    | nodes.fold 0
-      \ count=nat node=goo/node
-      | add count (add (? (eq (goo_vocabulary/attr "default" node) "1") 1 0) (goo_vocabulary/defaults node.children))
-  + significant
-    \ nodes=list[goo/node]
-    ^ list[str]
-    | nodes.bind
-      \ node=goo/node
-      = here=list[str] (? (eq (goo_vocabulary/attr "significance" node) "significant") (list/one (str/cat_all [node.constructor "@" (nat/show node.span.line) ":" (nat/show node.span.column)])) .nil)
-      ? (maybe/is_some (goo_vocabulary/named "context" node)) here
-      | here.weld((goo_vocabulary/significant node.children))
-  + region
-    \ nodes=list[goo/node] name=str span=rex/source_span
-    ^ either[grove/error unit]
-    = found (goo_vocabulary/significant nodes)
-    ? (gt found.len 1)
-      | goo/fail[unit] span (str/cat_all ["region has " (nat/show found.len) " significant nodes; at most 1 allowed: " (str/join ", " found.row) "; region " name])
-    | ./ok []
-  + check
-    \ node=goo/node
-    ^ either[grove/error unit]
-    = kind node.constructor
-      attr (goo_vocabulary/attr)
-      has (\ key=str (maybe/is_some (goo_vocabulary/named key node)))
-    ? ((has "current") || (has "selected"))
-      | goo/fail[unit] node.span "Current state is derived from the accepted context pail; it cannot be authored."
-    ? ((row/has[str] kind ["icon" "divider"]))
-      | goo/fail[unit] node.span (str/cat_all [kind " is retired; use text/resource or group(treatment = rule)."])
-    ? (and (has "context") !((row/has[str] kind ["row" "col" "group"])))
-      | goo/fail[unit] node.span "context is allowed only on row, col and group"
-    ? (and (has "context") !((row/has[str] (attr "context" node) ["compact" "regular" "reading"])))
-      | goo/fail[unit] node.span "context must be compact, regular or reading"
-    ? (and (has "significance") !((row/has[str] (attr "significance" node) ["quiet" "default" "strong" "significant"])))
-      | goo/fail[unit] node.span "Unknown significance."
-    ? (and (eq (attr "treatment" node) "button") !(row/has[str] kind ["action" "button"]))
-      | goo/fail[unit] node.span "treatment button belongs to action; style cannot change a family"
-    ? (and (eq kind "action") (and (has "invoke") (has "write")))
-      | goo/fail[unit] node.span "action takes exactly one of invoke or write"
-    ? (and (eq kind "action") (and (has "write") !(has "pail")))
-      | goo/fail[unit] node.span "write requires pail"
-    ? (and (eq kind "resource") !(has "alt"))
-      | goo/fail[unit] node.span "resource requires alt; empty alt only with role = .decorative"
-    ? (and (eq kind "resource") (and (has "kind") !(eq (attr "kind" node) "image")))
-      | goo/fail[unit] node.span "resource supports images only"
-    = bound (attr "max" node)
-      depth (attr "depth" node)
-    ' PROVISIONAL: truncate at max; runtime missing/depth/cycle cuts.
-    ? (and (eq kind "repeat") (and bound.len (gt (nat/parse bound).fall(257) 256)))
-      | goo/fail[unit] node.span (str/cat_all ["max " bound " exceeds 256; an unbounded list is a topos, not a repeat"])
-    ? (and (eq kind "chain") (and depth.len (gt (nat/parse depth).fall(17) 16)))
-      | goo/fail[unit] node.span (str/cat_all ["depth " depth " exceeds 16"])
-    ? (and (eq kind "menu") !(node.children.all((\ child=goo/node (eq child.constructor "action")))))
-      | goo/fail[unit] node.span "menu children must be actions"
-    ? (and (eq kind "dialog") !(eq (goo_vocabulary/defaults node.children) 1))
-      | goo/fail[unit] node.span "dialog needs one action marked default"
-    = typed (and (eq kind "input") (has "kind"))
-      input_kind (attr "kind" node)
-    ? (and typed !(row/has[str] input_kind ["text" "rich" "scalar" "boolean" "choice" "colour" "path"]))
-      | goo/fail[unit] node.span "Unknown input kind."
-    ? (and typed (and (eq input_kind "scalar") !(and (has "min") (has "max"))))
-      | goo/fail[unit] node.span "scalar requires min and max"
-    ? (and typed (and (eq input_kind "choice") !(has "options")))
-      | goo/fail[unit] node.span "choice requires options"
-    ? (has "context") (goo_vocabulary/region node.children kind node.span)
-    | ./ok []
-  + literal
-    \ value=rex
-    ^ str
-    > (./leaf _ _ text) value ""
-    | text
-  + row_label
-    \ node=goo/node
-    ^ str
-    ? node.children.is_nil ""
-    = first node.children.head
-    ? !(and (eq first.constructor "text") (eq (goo_vocabulary/attr "role" first) "label")) ""
-    ? first.arguments.is_nil ""
-    | goo_vocabulary/literal first.arguments.head
-  + tree
-    \ nodes=list[goo/node] columns=nat borrowed=str
-    ^ either[grove/error unit]
-    % rest=list[goo/node] nodes
-    ^ either[grove/error unit]
-    ? rest.is_nil (./ok [])
-    = node rest.head
-      kind node.constructor
-      typed (and (eq kind "input") (maybe/is_some (goo_vocabulary/named "kind" node)))
-      label (goo_vocabulary/attr "label" node)
-    ? (and typed (and !(label.len) !(borrowed.len)))
-      | goo/fail[unit] node.span "input needs a label; it is not in a columns row that opens with label text"
-    ? (and (eq kind "resource") (and !((goo_vocabulary/attr "alt" node).len) !(eq (goo_vocabulary/attr "role" node) "decorative")))
-      | goo/fail[unit] node.span "resource requires alt; empty alt only with role = .decorative"
-    ? (and (eq kind "row") (and columns !(eq node.children.len columns)))
-      | goo/fail[unit] node.span (str/cat_all ["row has " (nat/show node.children.len) " child; tracks declare " (nat/show columns)])
-    = tracks=nat
-        ? !(eq kind "columns") 0
-        > (./some value) (goo_vocabulary/named "tracks" node) 0
-        | value.children.len
-      next_label=str (? (and (eq kind "row") columns) (goo_vocabulary/row_label node) "")
-    ? (and (eq kind "columns") !(tracks))
-      | goo/fail[unit] node.span "columns requires tracks"
-    ? (and (eq kind "columns") ((gt tracks 64) || !(node.children.all((\ row=goo/node (eq row.constructor "row"))))))
-      | goo/fail[unit] node.span "columns requires rows and at most 64 tracks"
-    = checked_tracks=either[grove/error unit]
-        ? !(eq kind "columns") (./ok [])
-        > (./some value) (goo_vocabulary/named "tracks" node) (./ok [])
-        % rest=list[rex] value.children.stream
-        ^ either[grove/error unit]
-        ? rest.is_nil (./ok [])
-        ? (goo_vocabulary/track rest.head)
-         > (./err why) (goo/fail[unit] node.span why)
-        | _ rest.tail
-    < checked_tracks checked_tracks
-    ? (and (eq kind "lines") (node.children.is_nil || !(node.children.all((\ row=goo/node (eq row.constructor "row"))))))
-      | goo/fail[unit] node.span "lines requires explicit rows"
-    ? (and (maybe/is_some (goo_vocabulary/named "indent" node)) (gt (nat/parse (goo_vocabulary/attr "indent" node)).fall(65) 64))
-      | goo/fail[unit] node.span "Line indent exceeds 64"
-    < checked (goo_vocabulary/tree node.children tracks next_label)
-    | _ rest.tail
+ ' Surface v1 checks over the existing Rex AST, not a second parser.
+ + goo_vocabulary
+   + content_kinds
+     ^ row[str]
+     *
+       "text"
+       "show"
+       "resource"
+       "image"
+       "number"
+       "time"
+       "duration"
+       "boolean"
+       "link"
+       "path"
+       "code"
+       "avatar"
+       "media"
+   + composition_kinds
+     ^ row[str]
+     *
+       "row"
+       "col"
+       "flow"
+       "stack"
+       "group"
+       "opt"
+       "or"
+       "repeat"
+       "chain"
+       "present"
+   + workspace_kinds
+     ^ row[str]
+     *
+       "commentary"
+       "reading_value"
+       "reading_index"
+       "reading_when"
+       "anchored_columns"
+       "reading_stream"
+       "patch"
+       "patch_node"
+       "patch_port"
+       "patch_connection"
+       "patch_label"
+       "patch_handle"
+       "patch_operation"
+       "pane"
+       "_pane_instance"
+       "selection"
+       "list"
+       "diagram_tree"
+       "list_tree"
+       "follow"
+       "split"
+       "deck"
+       "pane_stack"
+       "navigate"
+       "operation"
+       "operation_status"
+   + family
+     \ kind=str
+     ^ str
+     = cns=row[str] ["columns" "lines"]
+       aff=row[str] ["action" "button"]
+       val=row[str] ["progress" "status" "bar" "presence"]
+       scp=row[str] ["menu" "dialog" "tooltip"]
+     ? goo_vocabulary/content_kinds.has(kind) "content"
+     ? goo_vocabulary/composition_kinds.has(kind) "composition"
+     ? cns.has(kind) "constraint"
+     ? (eq kind "input") "control"
+     ? aff.has(kind) "affordance"
+     ? val.has(kind) "value"
+     ? scp.has(kind) "scope"
+     ? goo_vocabulary/workspace_kinds.has(kind) "workspace"
+     "unknown"
+   + named_in
+     \ name=str arguments=list[rex]
+     ^ maybe[rex]
+     % rest=list[rex] arguments
+     ^ maybe[rex]
+     ? rest.is_nil ./none
+     > {./nest _ _ rune=_ kids=_} rest.head (_ rest.tail)
+     ? (not (and (eq rune "=") (eq kids.len 2))) (_ rest.tail)
+     ? (not (eq kids.at(0).print name)) (_ rest.tail)
+     | ./some kids.at(1)
+   + named
+     \ name=str node=goo/node
+     ^ maybe[rex]
+     | goo_vocabulary/named_in name node.arguments
+   + word
+     \ value=rex
+     ^ str
+     ? value
+       > {./leaf _ _ text=_} text
+       > {./nest _ _ rune=_ kids=_}
+         ? (and (eq rune ".") (eq kids.len 1))
+           | goo_vocabulary/word kids.at(0)
+         ""
+     ""
+   + track
+     \ value=rex
+     ^ either[str {* str nat}]
+     = w | goo_vocabulary/word value
+     ? (eq w "content") (./ok (* "content" 0))
+     = call=maybe[rex]
+       > {./ok node=_} (goo/head value) ./none
+       = ok_fr | eq node.constructor "fr"
+         ok_ar | eq node.arguments.len 1
+       ? (not (and ok_fr ok_ar)) ./none
+       | ./some node.arguments.head
+     = frac=bool  call.is_some
+       digits=str (? frac call.fall(value).print w)
+       bad=str    "Track must be fixed pixels, .content, or fr(weight)."
+     > {./some num=_} (nat/parse digits) (./err bad)
+     = cap  | if frac 256 10000
+       over | or (gt num cap) (and frac (not num))
+     ? over (./err "Track exceeds its bound.")
+     = kind=str (? frac "fractional" "fixed")
+     | ./ok (* kind num)
+   + attr
+     \ name=str node=goo/node
+     ^ str
+     > {./some value=_} (goo_vocabulary/named name node) ""
+     | goo_vocabulary/word value
+   + defaults
+     \ nodes=list[goo/node]
+     ^ nat
+     | nodes.fold 0
+     \ count=nat node=goo/node
+     = one | if (eq (goo_vocabulary/attr "default" node) "1") 1 0
+       sub | goo_vocabulary/defaults node.children
+     | add count (add one sub)
+   + significant
+     \ nodes=list[goo/node]
+     ^ list[str]
+     | nodes.bind
+     \ node=goo/node
+     = sig    | goo_vocabulary/attr "significance" node
+       is_sig | eq sig "significant"
+       ln     node.span.line.show
+       cl     node.span.column.show
+       loc    | str/cat_all [node.constructor "@" ln ":" cl]
+     = here=list[str] (? is_sig (list/one loc) ./nil)
+     ? (goo_vocabulary/named "context" node).is_some here
+     | here.weld goo_vocabulary/significant(node.children)
+   + region
+     \ nodes=list[goo/node] name=str span=rex/source_span
+     ^ either[grove/error unit]
+     = found | goo_vocabulary/significant nodes
+     ? (gt found.len 1)
+       = n  found.len.show
+         ls | str/join ", " found.row
+       = parts=row[str]
+         *
+           "region has "
+           n
+           " significant nodes; at most 1 allowed: "
+           ls
+           "; region "
+           name
+       | goo/fail[unit] span (str/cat_all parts)
+     | ./ok (*)
+   + check_common
+     \ node=goo/node
+     ^ either[grove/error unit]
+     = has (\ k=str (goo_vocabulary/named k node).is_some)
+     = kind          node.constructor
+       attr          goo_vocabulary/attr
+       sp            node.span
+       ctxs=row[str] ["compact" "regular" "reading"]
+       sigs=row[str] ["quiet" "default" "strong" "significant"]
+       retd=row[str] ["icon" "divider"]
+       c_on=row[str] ["row" "col" "group"]
+       acts=row[str] ["action" "button"]
+       cur1=str      "Current state is derived from the accepted "
+       cur2=str      "context pail; it cannot be authored."
+       retm=str      " is retired; use text/resource or "
+       ret2=str      "group(treatment = rule)."
+       btn1=str      "treatment button belongs to action; "
+       btn2=str      "style cannot change a family"
+       ctx_on=str    "context is allowed only on row, col and group"
+       ctx_bad=str   "context must be compact, regular or reading"
+     ? (or (has "current") (has "selected"))
+       | goo/fail[unit] sp cur1.cat(cur2)
+     ? retd.has(kind)
+       | goo/fail[unit] sp (str/cat_all [kind retm ret2])
+     ? (and (has "context") (not c_on.has(kind)))
+       | goo/fail[unit] sp ctx_on
+     = ok_cv ctxs.has(attr("context" node))
+     ? (and (has "context") (not ok_cv))
+       | goo/fail[unit] sp ctx_bad
+     = bad_sig | not sigs.has(attr("significance" node))
+     ? (and (has "significance") bad_sig)
+       | goo/fail[unit] sp "Unknown significance."
+     = is_btn | eq (attr "treatment" node) "button"
+       no_act | not acts.has(kind)
+     ? (and is_btn no_act)
+       | goo/fail[unit] sp btn1.cat(btn2)
+     | ./ok (*)
+   + check_kind
+     \ node=goo/node
+     ^ either[grove/error unit]
+     = kind     node.constructor
+       attr     goo_vocabulary/attr
+       has      (\ k=str (goo_vocabulary/named k node).is_some)
+       sp       node.span
+       alt1=str "resource requires alt; empty alt only with "
+       alt2=str "role = .decorative"
+     ? (and (eq kind "action") (and (has "invoke") (has "write")))
+       | goo/fail[unit] sp "action takes exactly one of invoke or write"
+     ? (and (eq kind "action") (and (has "write") (not (has "pail"))))
+       | goo/fail[unit] sp "write requires pail"
+     ? (and (eq kind "resource") (not (has "alt")))
+       | goo/fail[unit] sp alt1.cat(alt2)
+     = bad_rk | and (has "kind") (not (eq (attr "kind" node) "image"))
+     ? (and (eq kind "resource") bad_rk)
+       | goo/fail[unit] sp "resource supports images only"
+     = bound    | attr "max" node
+       depth    | attr "depth" node
+       ov1=str  " exceeds 256; an unbounded list is a topos, "
+       ov2=str  "not a repeat"
+     ' PROVISIONAL: truncate at max; runtime missing/depth/cycle cuts.
+     = over_max | and bound.len (gt (nat/parse bound).fall(257) 256)
+     ? (and (eq kind "repeat") over_max)
+       | goo/fail[unit] sp (str/cat_all ["max " bound ov1 ov2])
+     = over_dep | and depth.len (gt (nat/parse depth).fall(17) 16)
+     ? (and (eq kind "chain") over_dep)
+       | goo/fail[unit] sp (str/cat_all ["depth " depth " exceeds 16"])
+     = act_p   (\ c=goo/node eq(c.constructor "action"))
+       all_act node.children.all(act_p)
+     ? (and (eq kind "menu") (not all_act))
+       | goo/fail[unit] sp "menu children must be actions"
+     = one_def | eq (goo_vocabulary/defaults node.children) 1
+     ? (and (eq kind "dialog") (not one_def))
+       | goo/fail[unit] sp "dialog needs one action marked default"
+     | ./ok (*)
+   + input_kinds
+     ^ row[str]
+     ["text" "rich" "scalar" "boolean" "choice" "colour" "path"]
+   + check_input
+     \ node=goo/node
+     ^ either[grove/error unit]
+     = kind  node.constructor
+       attr  goo_vocabulary/attr
+       has   (\ k=str (goo_vocabulary/named k node).is_some)
+       sp    node.span
+       typed | and (eq kind "input") (has "kind")
+       ikind | attr "kind" node
+       valid goo_vocabulary/input_kinds
+     ? (and typed (not valid.has(ikind)))
+       | goo/fail[unit] sp "Unknown input kind."
+     = no_range | not (and (has "min") (has "max"))
+     ? (and typed (and (eq ikind "scalar") no_range))
+       | goo/fail[unit] sp "scalar requires min and max"
+     ? (and typed (and (eq ikind "choice") (not (has "options"))))
+       | goo/fail[unit] sp "choice requires options"
+     ? (has "context") (goo_vocabulary/region node.children kind sp)
+     | ./ok (*)
+   + check
+     \ node=goo/node
+     ^ either[grove/error unit]
+     < _ (goo_vocabulary/check_common node)
+     < _ (goo_vocabulary/check_kind node)
+     | goo_vocabulary/check_input node
+   + literal
+     \ value=rex
+     ^ str
+     > {./leaf _ _ text=_} value ""
+     text
+   + row_label
+     \ node=goo/node
+     ^ str
+     ? node.children.is_nil ""
+     = first node.children.head
+       is_t  | eq first.constructor "text"
+       is_l  | eq (goo_vocabulary/attr "role" first) "label"
+     ? (not (and is_t is_l)) ""
+     ? first.arguments.is_nil ""
+     | goo_vocabulary/literal first.arguments.head
+   + check_tracks
+     \ node=goo/node
+     ^ either[grove/error unit]
+     ? (not (eq node.constructor "columns")) (./ok (*))
+     > {./some value=_} (goo_vocabulary/named "tracks" node) (./ok (*))
+     % rest=list[rex] value.children.stream
+     ^ either[grove/error unit]
+     ? rest.is_nil (./ok (*))
+     ? (goo_vocabulary/track rest.head)
+       > {./err why=_} (goo/fail[unit] node.span why)
+     | _ rest.tail
+   + tree_node_check
+     \ node=goo/node columns=nat borrowed=str
+     ^ either[grove/error unit]
+     = kind     node.constructor
+       sp       node.span
+       has_k    (goo_vocabulary/named "kind" node).is_some
+       typed    | and (eq kind "input") has_k
+       label    | goo_vocabulary/attr "label" node
+       alt      | goo_vocabulary/attr "alt" node
+       role     | goo_vocabulary/attr "role" node
+       lbl1=str "input needs a label; it is not in a columns row that "
+       lbl2=str "opens with label text"
+       alt1=str "resource requires alt; empty alt only with "
+       alt2=str "role = .decorative"
+     ? (and typed (and (not label.len) (not borrowed.len)))
+       | goo/fail[unit] sp lbl1.cat(lbl2)
+     = bad_alt | and (not alt.len) (not (eq role "decorative"))
+     ? (and (eq kind "resource") bad_alt)
+       | goo/fail[unit] sp alt1.cat(alt2)
+     = bad_row | and columns (not (eq node.children.len columns))
+     ? (and (eq kind "row") bad_row)
+       = got     node.children.len.show
+         want    columns.show
+         mid=str " child; tracks declare "
+         msg     | str/cat_all ["row has " got mid want]
+       | goo/fail[unit] sp msg
+     | ./ok (*)
+   + tree
+     \ nodes=list[goo/node] columns=nat borrowed=str
+     ^ either[grove/error unit]
+     % rest=list[goo/node] nodes
+     ^ either[grove/error unit]
+     ? rest.is_nil (./ok (*))
+     = node rest.head
+       kind node.constructor
+       sp   node.span
+     < _ (goo_vocabulary/tree_node_check node columns borrowed)
+     = tracks=nat
+       ? (not (eq kind "columns")) 0
+       > {./some value=_} (goo_vocabulary/named "tracks" node) 0
+       value.children.len
+     = next_label=str
+       ? (and (eq kind "row") columns) (goo_vocabulary/row_label node)
+       ""
+     ? (and (eq kind "columns") (not tracks))
+       | goo/fail[unit] sp "columns requires tracks"
+     = row_p    (\ r=goo/node eq(r.constructor "row"))
+       all_rows node.children.all(row_p)
+     ? (and (eq kind "columns") (or (gt tracks 64) (not all_rows)))
+       | goo/fail[unit] sp "columns requires rows and at most 64 tracks"
+     < _ (goo_vocabulary/check_tracks node)
+     ? (and (eq kind "lines") (or node.children.is_nil (not all_rows)))
+       | goo/fail[unit] sp "lines requires explicit rows"
+     = has_i (goo_vocabulary/named "indent" node).is_some
+       ind_v | (nat/parse (goo_vocabulary/attr "indent" node)).fall(65)
+     ? (and has_i (gt ind_v 64))
+       | goo/fail[unit] sp "Line indent exceeds 64"
+     < _ (goo_vocabulary/tree node.children tracks next_label)
+     | _ rest.tail

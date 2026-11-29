@@ -59,7 +59,9 @@ to Foil's restrictions. Compatible implementations are allowed; the local
 
 Require valid UTF-8; normalize CRLF to LF including multiline literal contents;
 use spaces for syntax, preserving tabs in literal text. Word identifiers are
-ASCII-only; literal/documentation text may be Unicode. Keep separated-tick
+ASCII-only matching `[A-Za-z_][A-Za-z0-9_]*` with bare `_` reserved; natural
+literals use canonical decimal spelling (reject leading zeros);
+literal/documentation text may be Unicode. Keep separated-tick
 documentation and the doctest marker. Add no new comments or escapes.
 Use only the new syntax. See [source rules](FOIL_1_0_SPEC.md#2-source-text-and-rex-structure)
 and the [selected profile](note/foil-1.0-rex-literal-profile.md).
@@ -73,8 +75,13 @@ forms. `f` uses yes=1/no=0. Accept reference cords, tapes, spans, and pages with
 literal backslashes.
 
 Literals use expected types; existing values require explicit conversion.
-Defaults are natural singleton types, `str`, `sym`, and `path`; selected joins
-and loop initializers widen naturals. Floating-point aura types and fixed brands
+Defaults are natural singleton types, `str`, `sym`, and `path`; natural
+singletons widen to `nat` in joins and when inferred for generic type
+parameters, unconstrained row literals, or anywhere inside `%` loop
+initializers. `bool` is a distinct built-in type (`./false` = `0`, `./true` =
+`1`) strictly disjoint from `nat` and `nat/f`, with exhaustive matching and
+`0`/`1` projection validation; `?` conditions and guards accept either `bool`
+or `nat`. Floating-point aura types and fixed brands
 remain despite their literal exclusion. **Runtime aura validation is deferred**:
 codec acceptance does not choose representation-only checks or per-aura predicates.
 See [literals](FOIL_1_0_SPEC.md#4-values-and-literal-forms).
@@ -82,9 +89,12 @@ See [literals](FOIL_1_0_SPEC.md#4-values-and-literal-forms).
 ## D04 Import precedence and transitive visibility
 
 `-@` pins an absolute revision; `-*` floats an absolute path against the fixed
-namespace snapshot; `-~` resolves relative to the file's publication path,
-checking the current publication unit first and the snapshot second. Compiled
-artifacts retain exact dependencies. Different revisions may coexist.
+namespace snapshot; `-~` resolves `:/`-anchored sibling paths (single or
+multi-segment; `,/` rejected) relative to the file's publication path,
+checking the current publication unit first and the snapshot second. Imports
+are allowed at module top level only (reject nested imports inside `+`
+declarations or `|>` cores). Compiled artifacts retain exact dependencies.
+Different revisions may coexist.
 
 Transitive imports are ordered top to bottom, with later imports overriding
 earlier ones. Prefix the full transitive namespace without leakage. Lexical
@@ -99,23 +109,28 @@ Types publish at their public path, starting at version 1. Unchanged normalized
 schemas retain versions; changes increment versions. Mutually dependent type
 groups compare with stable internal references and receive versions atomically.
 Sum order and duplicate occurrences do not change normalized membership; field
-order and declared generic parameter order do matter. Kernel path/version
+order, declared generic parameter order, and nominal record invariant
+predicates (`@ ... \ r=_ BODY`) do matter. Kernel path/version
 uniqueness is relied on, not re-specified by Foil.
 
-Canonical descriptors resolve aliases and retain nominal identity, version,
-and all specialization arguments, including unused ones. Finite nominal
+Canonical descriptors cover builtin types (including distinct `bool`), constant
+types, and nominal types, resolving aliases and retaining nominal identity,
+version, and all specialization arguments, including unused ones. Finite nominal
 references avoid recursively embedded schemas. Identity comparison requires no
 runtime schema lookup; namespace-backed `any` to `pail` validation is deferred
-separately under A01. Branded generics are invariant. Core specialization distinctions
+separately under A01. Branded generics are invariant. Valid sums flow implicitly
+into `pail`. Core specialization distinctions
 survive reflection and runtime checks through the branded-application overlay.
 
 The fixed brand allocation and payload schemas are selected; the full reserved
 interval is protected, the registry is append-only, and retired numbers are never
-reused. Generic system types support `any`, `pail`, and `nat`, including all nine
-`either` combinations. Concrete byte encodings are implementation work.
+reused. Generic system types support `any`, `pail`, and `nat` as minimum
+runtime/conformance targets under the general applied-brand model, including all
+nine `either` combinations. Concrete byte encodings are implementation work.
 Function identity uses the same public definition/version/specialization model,
-retaining unchanged normalized definitions across republication; constant
-closures also compare captures.
+retaining unchanged normalized definitions across republication and versioning
+mutually recursive function groups and core members per strongly connected
+component; constant closures also compare captures.
 See [identity, registry, and schemas](FOIL_1_0_SPEC.md#64-nominal-identity-brands-and-publication).
 
 ## D06 The safety contract of any
@@ -134,11 +149,18 @@ See [the dynamic boundary](FOIL_1_0_SPEC.md#54-the-dynamic-boundary).
 ## D07 Pail membership and erased generic projections
 
 Carrier entry requires a valid Foil nominal-record brand and specialization
-overlay, not just a nonzero tag. Typed projection demands the entire pail to PLAN
-NF before checking identity, specialization, arity, and fields. Validate depth
+overlay, not just a nonzero tag; valid sums also flow implicitly into `pail`.
+Typed projection (`pail/as[T]` and generated `T/try_from_pail` for records and
+named sums) accepts concrete nominal records and valid sums, statically
+rejecting non-record/non-sum targets. It demands the entire pail to PLAN
+NF before checking identity, specialization, arity, and fields (checking exact
+values for constant types and `0`/`1` for `bool`). Validate depth
 first, in field declaration order and left-to-right element order; stop at the
-first mismatch. Success preserves the original value; evaluation failures
-propagate. Validate pinned contents except where `pin[any]` promises only a pin.
+first mismatch. For nominal records declaring an invariant predicate
+(`{\ T ^ bool}`, nominal `@` records only), run the predicate bottom-up after
+all fields pass (`./false` yields `./none`; predicate errors propagate). Success
+preserves the original value; evaluation failures propagate. Validate pinned
+contents except where `pin[any]` promises only a pin.
 Finite recursive data is supported through generated validators.
 
 Reject projection targets requiring function validation. `any` and `pail`
@@ -149,39 +171,56 @@ See [projection](FOIL_1_0_SPEC.md#65-pail-and-record-projection).
 ## D08 Pattern coverage and propagation protocol
 
 Try arms top to bottom; the first complete match wins. Support nested tuple and
-constructor patterns, natural/string/symbol literals, named constants, type-only
-patterns, faced bindings, inferred `name=_`, and wildcards. Computed patterns are
-excluded. Reject duplicate bound names, provably unreachable arms, and possible
-fallthrough without a fallback. Unguarded introductions and parameters must be
-provably irrefutable.
+constructor patterns, refutable `row[T]`-to-tuple length/element matching, all
+non-floating literal families (with expected-type-directed elaboration), named
+constants, type-only patterns, faced bindings, inferred `name=_`, and wildcards.
+Value-pattern equality covers finite data and `pin[T]` (rejecting functions,
+`any`, and `pail`). Reject unchecked static narrowing, computed patterns,
+duplicate bound names, provably unreachable arms, and possible fallthrough
+without a fallback (`> ./true` and `> ./false` exhaust `bool`). Unguarded
+introductions (`>`), `=` destructuring, `<` payload patterns, and function
+parameters must be provably irrefutable.
 
 Test ordinary refutable patterns left to right, depth first, stopping at the
 first mismatch. Wildcard fields add no demand. Keep unused irrefutable
-destructuring lazy, subject to strictness and explicit demand. Full-NF checked
+destructuring lazy, subject to strictness (in strict bodies, `> PAT value`
+forces `value` shallowly like `=`) and explicit demand. Full-NF checked
 projection remains a separate boundary. Named-constant reference eligibility
 was not additionally selected by this demand-order decision.
 
-`> PAT&(guard)` checks the pattern before evaluating its guard once. False tries
-the next arm; errors propagate. Guards do not establish coverage. `<` supports
-only builtin `either`/`maybe` identities, including aliases; error mapping is
-`either`-only, and failure reconstruction uses the destination specialization.
+`PAT&(guard)` is allowed on `?` match arms and `> PAT&(guard) value ELSE`: it
+checks the pattern before evaluating the `bool`/`nat` guard once. False tries
+the next arm (or selects `ELSE`); errors propagate. Guards do not establish
+coverage. `<` supports only builtin `either`/`maybe` identities, including
+aliases; the optional `{\ E1 ^ E2}` error mapper is `either`-only and evaluates
+only on `./err`, and failure reconstruction uses the destination specialization.
 See [patterns and control flow](FOIL_1_0_SPEC.md#9-control-flow-and-patterns).
 
 ## D09 Generic parameters and inference boundaries
 
-`!` is body-local and `!!` is inherited through declarations. Preserve all
-parameters and their order. Reject generic shadowing and duplicate binders.
-Explicit argument lists are complete; ordinary inference uses argument and
-expected-result types only when unique. Constant parameters are explicit unless
+`!` is body-local and `!!` is inherited through declarations (`!!` precedes `!`
+when both appear). Preserve all parameters and their order. Reject generic
+shadowing and duplicate binders. Explicit argument lists are complete (with the
+sole syntax-sugar exception of prefix partial application on plain transparent
+type/core alias declarations without explicit `!`/`!!` binders, which eta-expands
+remaining parameters under `!!` without introducing higher-kinded parameters or
+`_` holes); non-core `!!` children and generated helpers use parent-before-slash
+explicit spelling (`box[nat]/value`, `maybe[nat]/some`) and allow omitted-bracket
+call inference.
+Ordinary inference uses argument and expected-result types only when unique,
+widening natural singletons to `nat`. Constant parameters are explicit unless
 fixed by the enclosing specialization. Method inference treats the receiver as
 the last argument. External core arguments remain explicit, to revisit after
 implementation.
 
+Function types distinguish arity (`{\ A B ^ C}` vs. `{\ A ^ {\ B ^ C}}`);
+currying equivalence governs application chains, not function-type equality.
 Recursive functions require signatures unless trivially supplied by context.
 `%` loops have the selected limited initializer/nonrecursive-exit inference,
-including natural-literal widening; re-entry checks established types. Self
-references select the nearest lexical function/loop. Branch and row joins require
-annotations when unresolved rather than inventing `any`/`row[any]`.
+widening natural singletons anywhere inside inferred initializers; re-entry
+checks established types. Self references select the nearest lexical
+function/loop. Branch and row joins widen natural singletons to `nat` and
+require annotations when unresolved rather than inventing `any`/`row[any]`.
 First-class polymorphism and higher kinds are excluded. Recursive function/type
 dependencies must retain all resolved compile-time arguments, including value
 parameters and inherited core arguments; runtime arguments may change. See [bindings](FOIL_1_0_SPEC.md#10-bindings-and-recursion),
@@ -190,15 +229,23 @@ parameters and inherited core arguments; runtime arguments may change. See [bind
 
 ## D10 Laziness, effects, failure, and optimization
 
-Follow PLAN evaluation. A strict callee forces arguments left to right on body
-entry and forces its result; a lazy callee controls argument demand even when
-called from strict code. A strict caller forces the lazy callee's result.
-Function values preserve conventions, which are absent from function types.
-Declaration values evaluate to NF at compile time, including specialized core
-values. Strict locals are eager in source order; lazy locals are shared and demand-driven.
-Retain explicit strict parameters, operands, both strict-local spellings,
-element demand, sequencing, and terminal demand with their distinct shallow
-boundaries. Equivalent curried spellings preserve demand.
+Follow PLAN evaluation semantics as defined by the runtime profile. A strict
+callee forces arguments left to right on body entry and forces its result; a
+lazy callee controls argument demand even when called from strict code. A strict
+caller forces the lazy callee's result. Function values preserve conventions,
+which are absent from function types. Declaration values evaluate to NF at
+compile time, including specialized core values, and must satisfy all reachable
+nominal record invariants bottom-up before publication succeeds. Strict locals
+are eager in source order; lazy locals are shared and demand-driven. `~ strict` governs the
+declaration's own body (including `%` loops and inline lambdas inside it) but
+not nested `+` declarations or cores; `~~ strict` propagates into nested
+declarations, cores, and generated record/sum constructors and helpers. Retain
+explicit strict parameters, operands (forced left to right at their call
+boundary, including inner call boundaries on chained returned functions), both
+strict-local spellings, left-to-right element demand, sequencing, and terminal
+demand with their distinct shallow boundaries. Equivalent curried spellings
+preserve demand; `#` reverses arguments across curried spellings while forcing
+marked operands left to right in source order.
 
 `specialise` optionally requests partial evaluation using known constants;
 constant functions require both code and captured environment to be known.
@@ -207,29 +254,44 @@ Explicit specialization still performs required pure compile-time evaluation,
 with purity enforced by runtime sandboxing. Gas/failure policy is deferred.
 
 Keep internal bottom without a source spelling. Retain the `try` primop (current
-binding `Try`) and NF of the result inside its protected region. Runtime-owned
-catchable failures and sandbox mechanisms are not new Foil decisions.
+binding `Try`), lazy in its input argument so input failures are caught inside
+the protected region even from strict callers, with NF of the result inside its
+protected region. Runtime-owned catchable failures and sandbox mechanisms are
+not new Foil decisions.
 See [evaluation](FOIL_1_0_SPEC.md#12-evaluation-and-explicit-demand).
 
 ## D11 Lookup and generated names
 
 Bare names resolve normally; there is no implicit field lookup. Methods search
 the receiver's alias/type namespace, then the underlying type, with no global
-fallback or retry after incompatible arguments. Competing visible paths use the
-later environment-tree entry.
+fallback or retry after incompatible arguments. Competing visible paths use
+semantic precedence (`own declarations > later imports > earlier imports >
+builtins`), reporting an ambiguity error when distinct paths at the same
+priority provide different competing methods. UFCS on a core-headed type (`ordered_map[A]`) or a specialized core member
+type (`core[A]/item`) uses the receiver's known specialization. Direct field
+access `recv..field` bypasses UFCS (including alias methods) and targets
+exclusively the underlying nominal record's generated field accessor `T/field`,
+so `| recv..fn x`, `recv..fn(x)`, and `(recv..fn x)` read the field first and
+call the stored function; parenthesizing a single-dot head (`| (obj.get_fn) x`)
+still calls a function returned by a zero-extra-argument UFCS method.
 
-Reject every generated-name collision, reporting both origins. Sum helper sets
-are generated once per distinct resolved member. Helper suffixes and enum-reader
-strings use that member's own declared unqualified name through aliases, nested
-sums, and import prefixes; distinct members with colliding names still fail.
+Reject every generated-name collision, reporting both origins (including
+generated `T/valid` predicates for nominal records with invariants). Sum helper sets
+are generated once per distinct resolved member (`S/try_case` returns the single
+field or the nominal case record `C` for multi-field cases). Helper suffixes and
+enum-reader strings use that member's own declared unqualified name through
+aliases, nested sums, and import prefixes; distinct members with colliding names
+(including distinct specializations of the same record) still fail in named `+`
+sum declarations and require wrapper records.
 See [methods](FOIL_1_0_SPEC.md#8-fields-and-methods) and
 [generated operations](FOIL_1_0_SPEC.md#62-sums-and-generated-operations).
 
 ## D12 Reflection and conformance artifacts
 
-Static `(^ expression)` elaborates and checks its operand but does not execute
-it at runtime, even in strict code. Reflect the assigned static type (`any`
-remains `any`) and preserve selected nominal/version/specialization identities.
+Static `(^ expression)` (the one-operand parenthesized form) elaborates and
+checks its operand strictly in value position without executing it at runtime,
+even in strict code. Reflect the assigned static type (`any` remains `any`) and
+preserve selected nominal/version/specialization identities.
 No reflection API catalogue, concrete descriptor encoding, or universal runtime
 schema resolver is required.
 
@@ -240,9 +302,10 @@ and [implementation acceptance](FOIL_1_0_SPEC.md#16-status-deferrals-and-conform
 
 ## D13 Alternate spellings and compatibility policy
 
-Only new syntax is accepted. Reject legacy imports, anchors, bare constructors,
-generic binders, glued-return function types, expression pipelines, executable
-`?=`/`!?=`, `||`/`&&`, structural variants, and empty bracket rows. Keep the
+Only new syntax is accepted. Reject legacy imports, nested imports, anchors,
+bare constructors, generic binders, glued-return function types, expression
+pipelines, `##`, executable `?=`/`!?=`, `||`/`&&`, structural variants, and
+empty bracket rows. Keep the
 documentation doctest marker and ordinary lazy boolean functions. Builder
 activation is excluded. Move system types to the selected fixed nominal brands
 through a system breach: no old-data migration or dual-format support is required.
@@ -251,18 +314,31 @@ See [diagnostics and exclusions](FOIL_1_0_SPEC.md#15-diagnostics-and-unsupported
 
 ## D14 Cores for mutual recursion and joint optimization
 
-`|>` is a declaration body and `|<` closes it. Its members are public selectors
+`|>` appears directly inside a `+` declaration—either as the sole body of a
+pure core namespace or following the owning declaration's own body (`@`, `&`,
+alias, function, or value) to wrap its child declarations—and `|<` closes it
+(without mixing loose `+` children outside `|> ... |<`). The owning
+declaration, its generated helpers, and its `|> ... |<` children form one
+closed mutually recursive core unit, with members exposed as public selectors
 beneath the owning path. Cores are closed, allow nested cores, and expose all
 members regardless of declaration order. Infer acyclic definitions by dependency
-order. Recursive value initialization and recursion across core boundaries are
-excluded; ordinary namespace reopening and sequential local bindings are separate.
+order. Recursive value initialization (including static cycles passing
+transitively through function bodies, `x -> f -> x`) and recursion across core
+boundaries are excluded; ordinary namespace reopening and sequential local
+bindings are separate.
 
 Parameters are compile-time only. Equal definition/arguments give equal member
 types; different arguments give distinct types. Equality uses resolved types,
 typed data, and function code identity plus constant captures, before optional
-optimization. Use `core[A]/member[B]`; sibling references retain specialization.
-Individual members may be runtime values; whole cores may not. No particular
-joint optimization or internal core representation is mandated.
+optimization. Use `core[A]/member[B]`; sibling references (`:/member`) and bare
+enclosing-core references (`core` and `core/member` lexically inside `core`)
+retain the enclosing specialization. Plain declaration bodies may also define
+compile-time transparent aliases to specialized cores (`+ my_map
+ordered[nat cmp]`), aliasing both any owning body and its child core namespace
+without introducing runtime whole-core values. Individual members (and an
+owning declaration's own record constructor/value/function) may be runtime
+values; whole-core namespaces may not. No particular joint optimization or
+internal core representation is mandated.
 See [cores](FOIL_1_0_SPEC.md#34-cores).
 
 ## D15 Selected rune grammar and compiler directives

@@ -1,0 +1,504 @@
+;;;; Copyright (c) 2026 xoCore Technologies, Benjamin Summers
+;;;; SPDX-License-Identifier: MIT
+;;;; See LICENSE for full terms.
+
+;; Tests for the `~~ next` module directive and the Foil 1.0 surface frontend
+;; (foil-sast-next.rvr), covering both SAST structure and full compilation +
+;; execution through the extant backend.
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind rex (#module rex))
+(#bind sast (#module foil-sast))
+(#bind next (#module foil-sast-next))
+(#bind foil-surface (#module foil-surface))
+(#import foil-surface)
+(#bind foil (#module foil-new-env))
+(#bind cases (#module foil-test-cases))
+
+(define (parse-mod txt)
+  (sast:parse-module-sast 0 (sast:parse-foil-rex txt)))
+
+(define (parse-type txt)
+  (next:parse-type-sast (rex:ParseRexNormWith "haskell" txt)))
+
+(define (parse-pat txt)
+  (next:parse-pat-sast (rex:ParseRexNormWith "haskell" txt)))
+
+(define (parse-val txt)
+  (next:parse-val-sast (rex:ParseRexNormWith "haskell" txt)))
+
+(define (assert-sast-bad name txt)
+  (define r
+    (Try (lambda (_)
+           (let ((rows (parse-mod txt)))
+             (DeepSeq rows
+               (any (lambda (row) (And (IsApp row) (Eq "s_bad" (_0 row)))) rows))))
+      0))
+  (If (Or (Eq 1 (Hd r)) (Truth (_0 r)))
+    0
+    (error ["foil-sast-next-expected-error" name txt])))
+
+(define (assert-val-bad name txt)
+  (define r (Try (lambda (_) (DeepSeq (parse-val txt) 0)) 0))
+  (If (Eq 1 (Hd r)) 0 (error ["foil-sast-next-val-expected-error" name txt])))
+
+(define (assert-type-bad name txt)
+  (define r (Try (lambda (_) (DeepSeq (parse-type txt) 0)) 0))
+  (If (Eq 1 (Hd r)) 0 (error ["foil-sast-next-type-expected-error" name txt])))
+
+(define (assert-pat-bad name txt)
+  (define r (Try (lambda (_) (DeepSeq (parse-pat txt) 0)) 0))
+  (If (Eq 1 (Hd r)) 0 (error ["foil-sast-next-pat-expected-error" name txt])))
+
+
+;;; 1. Directive parsing and dispatch ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Valid `~~ next` (and idempotent `~~ next,next` / repeated `~~ next`)
+(define mod-basic (parse-mod "~~ next
+ + a 1
+ + b 2
+"))
+assert(Equal 2 (Sz mod-basic))
+assert(Equal ["a"] (_1 (_0 mod-basic)))
+assert(Equal ["b"] (_1 (_1 mod-basic)))
+
+(define mod-idemp (parse-mod "~~ next,next
+~~ next
+ + a 1
+"))
+assert(Equal 1 (Sz mod-idemp))
+assert(Equal ["a"] (_1 (_0 mod-idemp)))
+
+;; CRLF line endings normalize cleanly on ~~ next modules
+(define crlf-src (strcat ["~~ next" 13 10 " + a 1" 13 10]))
+(define mod-crlf (parse-mod crlf-src))
+assert(Equal 1 (Sz mod-crlf))
+assert(Equal ["a"] (_1 (_0 mod-crlf)))
+
+;; Haskell/reference Rex mode is active for ~~ next (right-aligned mixed-width
+;; margins, flat poem children, non-final +1 col lambda, = continuation chains)
+(define mod-hs-layout (parse-mod "~~ next
+ + box
+   ' Generic container.
+  !! a
+   @ val=a
+   + apply_twice
+     ! b
+     \ f={\ a ^ b} bx=box[a]
+     ^ b
+     = y
+         | f bx.val
+     y
+ + nonfinal_lam
+   \ xs=row[nat]
+   ^ nat
+   | foo
+    \ item=_
+    = x | bar item
+    x
+   xs.len
+"))
+assert(Equal 3 (Sz mod-hs-layout))
+assert(Equal ["box"] (_1 (_0 mod-hs-layout)))
+assert(Equal ["box" "apply_twice"] (_1 (_1 mod-hs-layout)))
+assert(Equal ["nonfinal_lam"] (_1 (_2 mod-hs-layout)))
+assert(Nil (any (lambda (r) (And (IsApp r) (Eq "s_bad" (_0 r)))) mod-hs-layout))
+
+;; Invalid directives rejected
+(assert-sast-bad "unknown directive" "~~ bogus
+ + a 1")
+(assert-sast-bad "unsupported strict directive" "~~ strict
+ + a 1")
+(assert-sast-bad "space-separated directive flags" "~~ next strict
+ + a 1")
+(assert-sast-bad "spaced comma directive" "~~ next, next
+ + a 1")
+(assert-sast-bad "empty directive" "~~
+ + a 1")
+(assert-sast-bad "directive after decl" "~~ next
+ + a 1
+~~ next
+ + b 2")
+(assert-sast-bad "local ~ at top level" "~~ next
+ ~ next
+ + a 1")
+
+;; Legacy modules without `~~` remain unaffected
+(define mod-legacy (parse-mod "+ p
+  : x=nat y=nat
+"))
+assert(Equal 1 (Sz mod-legacy))
+assert(Equal "s_decl" (_0 (_0 mod-legacy)))
+
+
+;;; 2. Imports (-* '/path) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define mod-imps (parse-mod "~~ next
+-* '/stdlib/base
+-* '/types [at=t]
+-* '/sys/types [order=10]
+ + a 1
+"))
+assert(Equal 4 (Sz mod-imps))
+assert(Equal "s_import" (_0 (_0 mod-imps)))
+assert(Equal "stdlib/base" (surf-import-modname (_0 mod-imps)))
+assert(Equal [] (surf-import-at (_0 mod-imps)))
+assert(Equal "types" (surf-import-modname (_1 mod-imps)))
+assert(Equal ["t"] (surf-import-at (_1 mod-imps)))
+assert(Equal "sys/types" (surf-import-modname (_2 mod-imps)))
+assert(Equal [10] (surf-import-order (_2 mod-imps)))
+
+(assert-sast-bad "plain - import rejected" "~~ next
+ - stdlib/base
+ + a 1")
+(assert-sast-bad "pinned -@ import rejected in phase 1" "~~ next
+-@ '/stdlib/base 1
+ + a 1")
+(assert-sast-bad "relative -~ import rejected in phase 1" "~~ next
+-~ :/foo
+ + a 1")
+(assert-sast-bad "nested import rejected" "~~ next
+ + a
+  -* '/types
+   1")
+(assert-sast-bad "non-quip -* rejected" "~~ next
+-* stdlib/base
+ + a 1")
+
+
+;;; 3. Types and patterns ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Function types: {\ A B ^ R}
+assert(Equal
+  (surf-tfun [(surf-ref ["nat"]) (surf-ref ["str"])] (surf-ref ["bool"]))
+  (parse-type "{\ nat str ^ bool}"))
+assert(Equal
+  (surf-tfun [(surf-ref ["a"])]
+    (surf-tfun [(surf-ref ["b"])] (surf-ref ["c"])))
+  (parse-type "{\ a ^ {\ b ^ c}}"))
+assert(Equal
+  (surf-tfun [(surf-ref ["v"])]
+    (surf-tapp [(surf-ref ["maybe"]) (surf-ref ["w"])]))
+  (parse-type "{\ v ^ maybe[w]}"))
+(assert-type-bad "legacy glued fn type" "{\ nat}nat")
+(assert-type-bad "legacy glued fn path" "{\ nat}a/b")
+(assert-type-bad "zero-arg fn type" "{\ ^ nat}")
+(assert-type-bad "missing ^ in fn type" "{\ nat nat}")
+
+;; Tuple types: {*}, {* T}, {* T U}, {* x=T y=U}
+assert(Equal (surf-trow []) (parse-type "{*}"))
+assert(Equal (surf-trow [(surf-ref ["nat"])]) (parse-type "{* nat}"))
+assert(Equal (surf-trow [(surf-ref ["nat"]) (surf-ref ["str"])]) (parse-type "{* nat str}"))
+assert(Equal
+  (surf-trow [(surf-face "x" (surf-ref ["nat"])) (surf-face "y" (surf-ref ["str"]))])
+  (parse-type "{* x=nat y=str}"))
+(assert-type-bad "legacy bracket tuple type" "[nat str]")
+
+;; Anchors: :/ and ,/ (and glued =:/, =,/)
+assert(Equal (surf-cref ["foo"]) (parse-type ":/foo"))
+assert(Equal (surf-child-ref ["bar"]) (parse-type ",/bar"))
+assert(Equal (surf-cref ["a" "b"]) (parse-type ":/a/b"))
+assert(Equal (surf-child-ref ["a" "b"]) (parse-type ",/a/b"))
+assert(Equal (surf-face "x" (surf-cref ["foo"])) (parse-type "x=:/foo"))
+assert(Equal (surf-face "x" (surf-child-ref ["bar"])) (parse-type "x=,/bar"))
+assert(Equal (surf-face "foo" (surf-cref ["foo"])) (parse-type "=:/foo"))
+assert(Equal (surf-face "bar" (surf-child-ref ["bar"])) (parse-type "=,/bar"))
+assert(Equal
+  (surf-union [(surf-child-ref ["empty"])
+               (surf-tapp [(surf-child-ref ["node"]) (surf-ref ["v"])])])
+  (parse-val "& ,/empty ,/node[v]"))
+(assert-type-bad "legacy ;/ anchor" ";/foo")
+(assert-type-bad "legacy #/ anchor" "#/foo")
+(assert-type-bad "legacy =;/ face" "x=;/foo")
+(assert-type-bad "legacy =#/ face" "x=#/foo")
+
+;; Patterns: x=_, {* x=_ y=_}, {./some x=_}, ./none
+assert(Equal (surf-ref ["x"]) (parse-pat "x=_"))
+assert(Equal (surf-face "x" (surf-ref ["nat"])) (parse-pat "x=nat"))
+assert(Equal (surf-strict (surf-ref ["x"])) (parse-pat ";x=_"))
+assert(Equal
+  (surf-trow [(surf-ref ["x"]) (surf-ref ["y"])])
+  (parse-pat "{* x=_ y=_}"))
+assert(Equal
+  (surf-tapp [(surf-relvar "some") (surf-ref ["x"])])
+  (parse-pat "{./some x=_}"))
+assert(Equal (surf-relvar "none") (parse-pat "./none"))
+(assert-pat-bad "legacy bare .none" ".none")
+(assert-pat-bad "legacy paren ctor pat" "(./some x)")
+(assert-pat-bad "legacy bracket tuple pat" "[x y]")
+(assert-pat-bad "duplicate tuple binder" "{* x=_ x=_}")
+(assert-pat-bad "duplicate ctor binder" "{./pair x=_ x=_}")
+(assert-type-bad "hole in type pos" "x=_")
+(assert-type-bad "bare _ field name" "_=nat")
+(assert-type-bad "leading zero nat type" "007")
+
+
+;;; 4. Values, calls, tuples, rows, and retired forms ;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Equivalent curried calls: f(a b), f(a)(b), (f a b), | f a b
+assert(Equal (surf-app (surf-var "f") [(surf-var "a") (surf-var "b")])
+  (parse-val "f(a b)"))
+assert(Equal
+  (surf-app (surf-app (surf-var "f") [(surf-var "a")]) [(surf-var "b")])
+  (parse-val "f(a)(b)"))
+assert(Equal (surf-app (surf-var "f") [(surf-var "a") (surf-var "b")])
+  (parse-val "(f a b)"))
+assert(Equal (surf-app (surf-var "f") [(surf-var "a") (surf-var "b")])
+  (parse-val "| f a b"))
+
+;; Equivalent dotted calls vs field-stored fn calls:
+;;   foo.bar(baz) == (foo.bar baz) == | foo.bar baz
+;;   (foo.bar)(baz) == | (foo.bar) baz  (keeps inner call boundary)
+;;   (foo..bar baz) == | foo..bar baz == foo..bar(baz)
+assert(Equal
+  (surf-meth ["foo" (surf-mseg "bar" [(surf-var "baz")])])
+  (parse-val "foo.bar(baz)"))
+assert(Equal
+  (surf-meth ["foo" (surf-mseg "bar" [(surf-var "baz")])])
+  (parse-val "(foo.bar baz)"))
+assert(Equal
+  (surf-meth ["foo" (surf-mseg "bar" [(surf-var "baz")])])
+  (parse-val "| foo.bar baz"))
+assert(Equal
+  (surf-app (surf-meth ["foo" (surf-mseg "bar" [])]) [(surf-var "baz")])
+  (parse-val "(foo.bar)(baz)"))
+assert(Equal
+  (surf-app (surf-meth ["foo" (surf-mseg "bar" [])]) [(surf-var "baz")])
+  (parse-val "| (foo.bar) baz"))
+assert(Equal
+  (surf-app (surf-meth ["foo" (surf-mseg "bar" [])]) [(surf-var "baz")])
+  (parse-val "foo..bar(baz)"))
+assert(Equal
+  (surf-app (surf-meth ["foo" (surf-mseg "bar" [])]) [(surf-var "baz")])
+  (parse-val "(foo..bar baz)"))
+assert(Equal
+  (surf-app (surf-meth ["foo" (surf-mseg "bar" [])]) [(surf-var "baz")])
+  (parse-val "| foo..bar baz"))
+
+;; Parent-before-slash specialization & row[T]/empty
+assert(Equal
+  (surf-cast (surf-tapp [(surf-ref ["row"]) (surf-ref ["nat"])]) (surf-row []))
+  (parse-val "row[nat]/empty"))
+assert(Equal
+  (surf-spec (surf-ref ["maybe" "run"]) [(surf-ref ["nat"]) (surf-ref ["str"])])
+  (parse-val "maybe[nat]/run[str]"))
+assert(Equal
+  (surf-app (surf-spec (surf-ref ["maybe" "run"]) [(surf-ref ["nat"]) (surf-ref ["str"])])
+    [(surf-var "f") (surf-var "m")])
+  (parse-val "maybe[nat]/run[str](f m)"))
+
+;; Tuples (* ...) and tall *
+assert(Equal (surf-row []) (parse-val "(*)"))
+assert(Equal (surf-row [(surf-lit 1) (surf-lit 2)]) (parse-val "(* 1 2)"))
+assert(Equal
+  (surf-row [(surf-app (surf-var "f") [(surf-lit 1)])
+             (surf-app (surf-var "g") [(surf-lit 2)])
+             (surf-lit 3)])
+  (parse-val "*
+   | f 1
+  | g 2
+  3"))
+
+;; Flip (#) works, double flip (##) rejected
+assert(Equal (surf-app (surf-flip (surf-var "f")) [(surf-lit 1) (surf-lit 2)])
+  (parse-val "#f(1 2)"))
+(assert-val-bad "double flip ##" "(##f 1 2)")
+(assert-val-bad "double flip path ##" "(##str/cat a b)")
+
+;; Retired value forms rejected
+(assert-val-bad "empty row []" "[]")
+(assert-val-bad "legacy : record" ": x=nat")
+(assert-val-bad "legacy bare .true" ".true")
+(assert-val-bad "legacy ;/ val" ";/foo")
+(assert-val-bad "legacy #/ val" "#/foo")
+(assert-val-bad "legacy ! negation" "!x")
+(assert-val-bad "legacy ||" "(a || b)")
+(assert-val-bad "legacy &&" "(a && b)")
+(assert-val-bad "legacy ?=" "?=(./some x)")
+(assert-val-bad "legacy !?=" "!?=(./some x)")
+(assert-val-bad "legacy ?>" "?> ./some m 0
+1")
+(assert-val-bad "legacy .#" "x.#a(1)")
+(assert-val-bad "legacy .%" "x.%a(f)")
+(assert-val-bad "legacy |>" "|> x f")
+(assert-val-bad "legacy ~ builder" "~ html")
+(assert-val-bad "leading zero nat" "007")
+(assert-val-bad "digit-leading ident" "2d")
+(assert-val-bad "duplicate lambda params" "\ x=nat x=nat x")
+
+;; Declaration header ordering & generic shadowing checks
+(assert-sast-bad "legacy (@ a)" "~~ next
+ + f
+   (@ a)
+   \ x=a
+   x")
+(assert-sast-bad "legacy (@@ a)" "~~ next
+ + box
+   (@@ a)
+   @ v=a")
+(assert-sast-bad "! before !!" "~~ next
+ + box
+   ! b
+  !! a
+   @ v=a")
+(assert-sast-bad "!! after body" "~~ next
+ + box
+   @ v=a
+  !! a")
+(assert-sast-bad "shadowing enclosing !!" "~~ next
+ + box
+  !! a
+   @ v=a
+   + id
+     ! a
+     \ x=a
+     x")
+(assert-sast-bad "duplicate field in @" "~~ next
+ + p
+   @ x=nat x=str")
+(assert-sast-bad "empty sum &" "~~ next
+ + s
+   &")
+(assert-sast-bad "bare _ decl name" "~~ next
+ + _ 1")
+
+(print "foil-sast-next SAST unit tests passed")
+
+
+;;; 5. End-to-end compilation & execution through extant backend ;;;;;;;;;;;;;;;;
+
+(define compiled-next
+  (cases:compile "~~ next
+-* '/sys/types
+
+ + point
+   @ x=nat y=nat
+   + sum
+     \ p=point
+     ^ nat
+     | add p.x p.y
+
+ + marker
+   @
+
+ + box
+  !! a
+   @ val=a
+   + map
+     ! b
+     \ f={\ a ^ b} bx=box[a]
+     ^ box[b]
+     | box[b] (f bx.val)
+
+ + shape
+   & ,/dot ,/rect
+   + dot
+     @
+   + rect
+     @ w=nat h=nat
+   + area
+     \ s=shape
+     ^ nat
+     ? s
+       > ./dot 0
+       > {./rect w=_ h=_} (mul w h)
+
+ + fn_holder
+   @ cb={\ nat ^ nat}
+
+ + add_two
+   \ a=nat b=nat
+   ^ nat
+   | add a b
+
+ + call_equivs
+   \ x=nat
+   ^ nat
+   = r1 | add_two x 1
+     r2 (add_two x 2)
+     r3 add_two(x 3)
+     r4 add_two(x)(4)
+     p (point 10 20)
+     s1 p.sum
+     s2 (p.sum)
+     h (fn_holder (\ n=_ (mul n 2)))
+     h1 (h..cb 5)
+     h2 | h..cb 6
+     h3 h..cb(7)
+     {* u=_ v=_} (* x 100)
+     empty_len row[nat]/empty.len
+     tall_sum=row[nat]
+       *
+          | add 1 2
+         | add 3 4
+         5
+     m1 (maybe/some[nat] x)
+     m2 (maybe[nat]/run[nat] (\ n=_ (inc n)) m1)
+     mv
+       ? m2
+         > {./some k=_} k
+         > ./none 0
+     bx (box[nat] x)
+     bx2 (bx.map (\ n=_ (add n 10)))
+     a1 (shape/area ./dot)
+     a2 (shape/area (shape/rect 3 4))
+   | add r1
+   | add r2
+   | add r3
+   | add r4
+   | add s1
+   | add s2
+   | add h1
+   | add h2
+   | add h3
+   | add u
+   | add v
+   | add empty_len
+   | add (tall_sum.fold 0 add)
+   | add mv
+   | add bx2.val
+   | add a1 a2
+
+ + prop_test
+   \ m=maybe[nat]
+   ^ maybe[nat]
+   < x=_ m
+   | ./some (add x 5)
+
+ + prop_check
+   \ flag=nat n=nat
+   ^ nat
+   = m=maybe[nat] (? flag (./some n) ./none)
+   ? (prop_test m)
+     > {./some k=_} k
+     > ./none 99
+
+ + bool_test
+   \ n=nat
+   ^ bool
+   ? (eq n 0) ./true
+   ./false
+"))
+
+;; For x = 2:
+;; r1=3, r2=4, r3=5, r4=6 (sum=18)
+;; s1=30, s2=30 (sum=60)
+;; h1=10, h2=12, h3=14 (sum=36)
+;; u=2, v=100 (sum=102)
+;; empty_len=0
+;; tall_sum=3+7+5=15
+;; mv=3
+;; bx2.val=12
+;; a1=0, a2=12
+;; total = 18 + 60 + 36 + 102 + 0 + 15 + 3 + 12 + 12 = 258
+(cases:run compiled-next
+  [["call_equivs" [2] 258]
+   ["prop_check" [1 7] 12]
+   ["prop_check" [0 7] 99]
+   ["bool_test" [0] 1]
+   ["bool_test" [5] 0]])
+
+(print "foil-sast-next end-to-end compilation tests passed")

@@ -42,7 +42,25 @@ def load(path):
     return sorted(doc['slots'], key=lambda slot: slot['path'])
 
 
-def declarations(slots, aliases=False):
+def wrap_comment(indent, text, limit=72):
+    prefix = indent + "' "
+    width = limit - len(prefix.encode('utf-8'))
+    words = text.split(' ')
+    lines = []
+    cur = ''
+    for word in words:
+        cand = word if not cur else cur + ' ' + word
+        if cur and len(cand.encode('utf-8')) > width:
+            lines.append(prefix + cur)
+            cur = word
+        else:
+            cur = cand
+    if cur:
+        lines.append(prefix + cur)
+    return lines
+
+
+def declarations(slots, aliases=False, gutter=' '):
     lines = []
     prior = []
     for slot in slots:
@@ -51,10 +69,11 @@ def declarations(slots, aliases=False):
         while shared < min(len(prior), len(parts) - 1) and prior[shared] == parts[shared]:
             shared += 1
         for depth in range(shared, len(parts)):
-            lines.append('  ' * depth + '+ ' + parts[depth])
-        indent = '  ' * len(parts)
+            lines.append(gutter + '  ' * depth + '+ ' + parts[depth])
+        indent = gutter + '  ' * len(parts)
         if not aliases:
-            lines.extend([indent + "' " + slot['title'], indent + "' " + slot['summary']])
+            lines.extend(wrap_comment(indent, slot['title']))
+            lines.extend(wrap_comment(indent, slot['summary']))
         lines.extend([indent + '^ path', indent + ("'" + slot['path'])])
         prior = parts
     return '\n'.join(lines) + '\n'
@@ -67,6 +86,8 @@ def replace_generated(text, name, body):
         raise ValueError('expected exactly one generated section: ' + name)
     start = text.index(begin) + len(begin)
     finish = text.index(end)
+    if finish > start and text[finish - 1] == ' ' and (finish - 1 == start or text[finish - 2] == '\n'):
+        finish -= 1
     if finish < start:
         raise ValueError('reversed generated section: ' + name)
     return text[:start] + body + text[finish:]
@@ -77,39 +98,125 @@ def generated_file(module, name, body):
 
 
 def outputs(slots):
-    banner = "' Generated from slots/system.slots.json by x/slot_catalog.py; edit the catalog.\n"
-    system = '- sys/types\n\n' + banner + declarations(slots)
+    banner = (
+        " ' Generated from slots/system.slots.json by x/slot_catalog.py;\n"
+        " ' edit the catalog.\n"
+    )
+    system = "~~ next\n-* '/sys/types\n\n" + banner + declarations(slots)
     # Foil's transitive imports do not retain a direct import's at= prefix.
     # Emit the same catalog constants under a namespace instead of importing
     # sys/slots, whose bare form/res/etc. would shadow application types.
-    facade = banner + '+ system_vocabulary\n'
-    facade += ''.join('  ' + line + '\n' for line in declarations(slots, True).splitlines())
-    facade += '''  + locate
-    ' Dynamic families use the same fixed system authority.
-    \\ suffix=path
-    ^ path
-    | row/weld[iota] suffix ['sys]
-  + source_slot
-    \\ name=iota
-    ^ path
-    | system_vocabulary/locate ['fs 'source name]
+    facade = banner + ' + system_vocabulary\n'
+    facade += declarations(slots, True, gutter='   ')
+    facade += '''   + locate
+     ' Dynamic families use the same fixed system authority.
+     \\ suffix=path
+     ^ path
+     | row/weld[iota] suffix ['sys]
+   + source_slot
+     \\ name=iota
+     ^ path
+     | system_vocabulary/locate ['fs 'source name]
 '''
     def cord(value):
         return '"' + value.replace('"', '""') + '"'
-    seeds = banner + '''+ slot_documentation
-  + entries
-    ^ row[[path str str]]
-    ['''
-    seeds += '\n     '.join("['" + slot['path'] + ' ' + cord(slot['title']) + ' ' + cord(slot['summary']) + ']'
-                            for slot in slots)
-    seeds += ''']
-  + cards
-    ^ axal[myth]
-    = entries slot_documentation/entries
-    | entries.fold (axal/new[myth] .none)
-      \\ out [name title summary]
-      | out.put name ((myth/sing bond/lede (pails/t title)).put(bond/help (lore "" [summary] [])))
-'''
+
+    def format_str_arg(value, indent, limit=72):
+        lit = cord(value)
+        if len((indent + lit).encode('utf-8')) <= limit:
+            return [indent + lit]
+        # Split into <= limit byte chunks wrapped in (str/cat_all [...])
+        chunks = []
+        cur = ''
+        max_chunk = limit - len((indent + '    ""').encode('utf-8'))
+        for word in value.split(' '):
+            piece = word if not cur else ' ' + word
+            if cur and len(cord(cur + piece).encode('utf-8')) > max_chunk:
+                chunks.append(cur + ' ')
+                cur = word
+            else:
+                cur = cur + piece
+        if cur:
+            chunks.append(cur)
+        out = [indent + '| str/cat_all']
+        for idx, ch in enumerate(chunks):
+            open_b = '[' if idx == 0 else ' '
+            close_b = ']' if idx == len(chunks) - 1 else ''
+            out.append(indent + '  ' + open_b + cord(ch) + close_b)
+        return out
+
+    def format_entry(slot):
+        head = "       | slot_documentation/entry '" + slot['path'] + ' ' + cord(slot['title'])
+        if len(head.encode('utf-8')) <= 72:
+            lines = [head]
+        else:
+            lines = [
+                "       | slot_documentation/entry '" + slot['path'],
+                '         ' + cord(slot['title']),
+            ]
+        lines.extend(format_str_arg(slot['summary'], '         '))
+        return lines
+
+    chunks = []
+    cur_lines = []
+    for slot in slots:
+        entry_lines = format_entry(slot)
+        if cur_lines and len(cur_lines) + len(entry_lines) > 34:
+            chunks.append(cur_lines)
+            cur_lines = []
+        cur_lines.extend(entry_lines)
+    if cur_lines:
+        chunks.append(cur_lines)
+
+    seed_lines = [
+        banner.rstrip('\n'),
+        ' + slot_documentation',
+        '   + entry',
+        '     \\ p=path title=str summary=str',
+        '     ^ {* path str str}',
+        '     (* p title summary)',
+        '',
+    ]
+    for idx, ch_lines in enumerate(chunks):
+        seed_lines.append(f'   + entries_{idx}')
+        seed_lines.append('     ^ row[{* path str str}]')
+        seed_lines.append('     *')
+        seed_lines.extend(ch_lines)
+        seed_lines.append('')
+    seed_lines.append('   + entries')
+    seed_lines.append('     ^ row[{* path str str}]')
+    seed_lines.append('     = chunks=row[row[{* path str str}]]')
+    refs = [f'slot_documentation/entries_{idx}' for idx in range(len(chunks))]
+    row_lines = []
+    cur_row = ''
+    for ref in refs:
+        cand = ref if not cur_row else cur_row + ' ' + ref
+        if cur_row and len(('        ' + cand + ']').encode('utf-8')) > 72:
+            row_lines.append(cur_row)
+            cur_row = ref
+        else:
+            cur_row = cand
+    if cur_row:
+        row_lines.append(cur_row)
+    for idx, rl in enumerate(row_lines):
+        open_b = '[' if idx == 0 else ' '
+        close_b = ']' if idx == len(row_lines) - 1 else ''
+        seed_lines.append('       ' + open_b + rl + close_b)
+    seed_lines.extend([
+        '     | chunks.fold row[{* path str str}]/empty',
+        '     \\ acc=_ chunk=_',
+        '     | acc.weld chunk',
+        '',
+        '   + cards',
+        '     ^ axal[myth]',
+        '     = entries slot_documentation/entries',
+        '       no_t    row[{* src=text want=text}]/empty',
+        '     | entries.fold (axal/new[myth] ./none)',
+        '     \\ out=_ {* name=_ title=_ summary=_}',
+        '     = card=myth | myth/sing bond/lede (pails/t title)',
+        '     | out.put name card.put(bond/help lore("" [summary] no_t))',
+    ])
+    seeds = '\n'.join(seed_lines) + '\n'
     return {ROOT / 'src/foil/sys/slots.foil': system,
             ROOT / 'src/foil/stdlib/base.foil': generated_file('stdlib/base', 'system_vocabulary', facade),
             ROOT / 'src/foil/stdlib/runtime/slot_documentation.foil': generated_file(

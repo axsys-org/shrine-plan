@@ -30,6 +30,18 @@ class LayerTests(unittest.TestCase):
             'stdlib/runtime': '- vanes\n', 'tests/example': '- stdlib/runtime\n',
         }))
 
+    def test_foil_next_star_imports(self):
+        self.assertEqual([], self.errors({
+            'sys/types': '',
+            'types': "~~ next\n-* '/sys/types\n",
+            'stdlib/base': "~~ next\n-* '/types [at=t]\n",
+        }))
+        errors = self.errors({
+            'types': "~~ next\n-* '/vanes\n",
+            'vanes': '',
+        })
+        self.assertEqual(['types:2: upward import vanes'], errors)
+
     def test_nested_and_multiple_imports_cannot_bypass_boundary(self):
         errors = self.errors({
             'types': "+ nested\n  - sys/types vanes [at=http] ' comment\n",
