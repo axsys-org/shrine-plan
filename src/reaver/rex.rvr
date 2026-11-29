@@ -377,7 +377,7 @@
 (define (rex-lex-note src src-len sl sc so i)
   (define end (_0 (scan8 src i rex-mask-nl 0)))
   (define n (Sub end so))
-  [ (rex-tok "WYTE" sl sc so n (LoadVar so n src))
+  [ (rex-tok "WYTE" sl sc so n "")
     end
     (If (Ge end src-len) (Add sc n) 0)
     sl ])
@@ -482,7 +482,7 @@
           ((Test ch rex-mask-space)
             (let* ((end (_0 (scan8 src off rex-mask-space 1)))
                    (n (Sub end off)))
-              [(rex-tok "WYTE" lin (Inc col) off n (LoadVar off n src))
+              [(rex-tok "WYTE" lin (Inc col) off n "")
                (rex-lex-go src src-len lin (Add col n) end)]))
           ((Test ch rex-mask-word)
             (let* ((end (_0 (scan8 src off rex-mask-word 1)))
@@ -651,6 +651,10 @@
 (define (rex-mk-ctx ty color lin pos off)
   (rex-ctx ty color lin pos off off 0 0 0 0))
 
+;; Single-allocation constructor for a fresh non-root ctx containing 1 node.
+(define (rex-mk-ctx-1 ty color lin pos off end n is-rune ncol)
+  ($RexParseCtx ty color lin pos off (If (Gt end off) end off) [n 0] [ncol] is-rune is-rune))
+
 (define rex-root-ctx
   (rex-ctx "nest" "clear" 1 0 REX_MAX_INT 0 0 0 0 0))
 
@@ -745,8 +749,37 @@
       (lcons (rex-stack-ctx (rex-mk-ctx "clump" "clear" lin col coff)) st)))
 
 (define (rex-push-leaf node nlin noff end st)
-  (rex-push-into node nlin noff end
-    (rex-open-clump nlin (rex-node-col node) noff st)))
+  (define top (_0 st))
+  (If (And (Eq (rex-stack-tag top) "ctx")
+           (Eq (rex-ctx-ty (rex-stack-val top)) "clump"))
+      (lcons (rex-stack-ctx (rex-append-node node nlin noff end (rex-stack-val top)))
+             (_1 st))
+      (let ((col (rex-node-col node)))
+        (lcons (rex-stack-ctx (rex-mk-ctx-1 "clump" "clear" nlin col noff end node 0 col))
+               st))))
+
+(define (rex-push-clump-tok tok st)
+  (define nlin (rex-tok-lin tok))
+  (define col (rex-tok-col tok))
+  (define noff (rex-tok-off tok))
+  (define end (Add noff (rex-tok-len tok)))
+  (define node (rex-clmp-node tok))
+  (define top (_0 st))
+  (If (And (Eq (rex-stack-tag top) "ctx")
+           (Eq (rex-ctx-ty (rex-stack-val top)) "clump"))
+      (lcons (rex-stack-ctx (rex-append-node node nlin noff end (rex-stack-val top)))
+             (_1 st))
+      (lcons (rex-stack-ctx (rex-mk-ctx-1 "clump" "clear" nlin col noff end node 1 col))
+             st)))
+
+(define (rex-push-poem-tok tok st)
+  (define nlin (rex-tok-lin tok))
+  (define noff (rex-tok-off tok))
+  (define nlen (rex-tok-len tok))
+  (define pos (Add (Dec (rex-tok-col tok)) nlen))
+  (define node (rex-node-rune (rex-span nlin pos noff nlen) (rex-tok-text tok)))
+  (lcons (rex-stack-ctx (rex-mk-ctx-1 "poem" "clear" nlin pos noff (Add noff nlen) node 1 pos))
+         st))
 
 (define (rex-pop st)
   (define top (_0 st))
@@ -858,16 +891,12 @@
     (cond
       ((Or (Eq ty "WYTE") (Eq ty "EOL"))
         st)
-      ((rex-leaf-token? ty)
-        (rex-push-into (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-          (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
+      ((Eq ty "WORD")
+        (rex-push-leaf (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok) st))
       ((Eq ty "CLMP")
-        (rex-push-into (rex-clmp-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-          (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
+        (rex-push-clump-tok tok st))
       ((Eq ty "FREE")
-        (rex-push-into (rex-free-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-          (lcons (rex-stack-ctx (rex-mk-ctx "poem" "clear" (rex-tok-lin tok) (rex-free-pos tok) (rex-tok-off tok)))
-                 st)))
+        (rex-push-poem-tok tok st))
       ((Eq ty "BEGIN")
         (lcons (rex-stack-ctx
                  (rex-mk-ctx "nest" (rex-open-color (rex-tok-text tok))
@@ -876,6 +905,8 @@
       ((Eq ty "QUIP")
         (lcons (rex-stack-quip (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok))
                (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
+      ((rex-leaf-token? ty)
+        (rex-push-leaf (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok) st))
       (else
         (dispatch tok rest)))))
 
@@ -883,25 +914,19 @@
   (let* ((ty (rex-tok-ty tok)))
     (If (Or (Eq ty "WYTE") (Eq ty "EOL"))
       st
-      (let* ((is-real (rex-real-token? ty))
-             (heir-rune
+      ;; After WYTE/EOL (and EOF/EOB filtered in loop), every lexer token is real.
+      (let* ((heir-rune
                (And (Eq mode "haskell")
                     (And (Eq ty "FREE")
                          (Eq (rex-free-pos tok) (rex-ctx-pos ctx))))))
-        (If (And is-real
-                 (And (Lt (rex-tok-col tok) (rex-ctx-pos ctx))
-                      (Nil heir-rune)))
+        (If (And (Lt (rex-tok-col tok) (rex-ctx-pos ctx))
+                 (Nil heir-rune))
             (dispatch tok (rex-pop st))
             (cond
-              ((rex-leaf-token? ty)
+              ((Eq ty "WORD")
                 (rex-push-leaf (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok) st))
-              ((Eq ty "CLMP")
-                (rex-push-into (rex-clmp-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-                  (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
               ((Eq ty "FREE")
-                (rex-push-into (rex-free-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-                  (lcons (rex-stack-ctx (rex-mk-ctx "poem" "clear" (rex-tok-lin tok) (rex-free-pos tok) (rex-tok-off tok)))
-                         st)))
+                (rex-push-poem-tok tok st))
               ((Eq ty "BEGIN")
                 (lcons (rex-stack-ctx
                          (rex-mk-ctx "nest" (rex-open-color (rex-tok-text tok))
@@ -909,8 +934,12 @@
                        (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
               ((Eq ty "END")
                 (dispatch tok (rex-pop st)))
+              ((Eq ty "CLMP")
+                (rex-push-clump-tok tok st))
               ((Eq ty "QUIP")
                 (lcons (rex-stack-quip (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok)) st))
+              ((rex-leaf-token? ty)
+                (rex-push-leaf (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok) st))
               (else st)))))))
 
 (define (rex-step-spaced dispatch tok ctx rest st)
@@ -931,19 +960,20 @@
           (rex-pop (rex-update-top-end (rex-tok-end tok) st))))
       ((Eq ty "FREE")
         (If (Or (rex-ctx-empty? ctx) (rex-ctx-last-rune ctx))
-            (rex-push-into (rex-free-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-              (lcons (rex-stack-ctx (rex-mk-ctx "poem" "clear" (rex-tok-lin tok) (rex-free-pos tok) (rex-tok-off tok)))
-                     st))
+            (rex-push-poem-tok tok st)
             (lcons (rex-stack-ctx
                      (rex-append-node (rex-free-node tok) (rex-tok-lin tok)
                                       (rex-tok-off tok) (rex-tok-end tok) ctx))
                    rest)))
       ((Eq ty "CLMP")
-        (rex-push-into (rex-clmp-node tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-          (rex-open-clump (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok) st)))
+        (rex-push-clump-tok tok st))
       ((Eq ty "SLUG")
-        (rex-push-into (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok)
-          (lcons (rex-stack-ctx (rex-mk-ctx "poem" "clear" (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok)))
+        (let* ((nlin (rex-tok-lin tok))
+               (col (rex-tok-col tok))
+               (noff (rex-tok-off tok))
+               (end (rex-tok-end tok))
+               (node (rex-mk-leaf tok)))
+          (lcons (rex-stack-ctx (rex-mk-ctx-1 "poem" "clear" nlin col noff end node 0 col))
                  st)))
       ((rex-leaf-token? ty)
         (rex-push-leaf (rex-mk-leaf tok) (rex-tok-lin tok) (rex-tok-off tok) (rex-tok-end tok) st))
@@ -955,38 +985,32 @@
   (let* ((ty (rex-tok-ty tok)))
     (If (Eq ty "WYTE")
       st
-      (let* ((is-real (rex-real-token? ty)))
-        (cond
-          ((And is-real (Lt (rex-tok-col tok) (rex-ctx-pos ctx)))
-            (dispatch tok (rex-pop st)))
-          ((And is-real (And (Eq (rex-tok-col tok) (rex-ctx-pos ctx)) (Nil (rex-ctx-empty? ctx))))
-            (dispatch tok (rex-pop st)))
-          ((Eq ty "END")
-            (dispatch tok (rex-pop st)))
-          (else
-            (rex-step-spaced dispatch tok ctx rest st)))))))
+      (If (Eq ty "EOL")
+        (rex-try-open-block st)
+        (let ((col (rex-tok-col tok))
+              (pos (rex-ctx-pos ctx)))
+          (cond
+            ((Lt col pos) (dispatch tok (rex-pop st)))
+            ((And (Eq col pos) (Nil (rex-ctx-empty? ctx))) (dispatch tok (rex-pop st)))
+            ((Eq ty "END") (dispatch tok (rex-pop st)))
+            (else (rex-step-spaced dispatch tok ctx rest st))))))))
 
 (define (rex-step-block dispatch tok ctx rest st)
   (let* ((ty (rex-tok-ty tok)))
     (If (Or (Eq ty "WYTE") (Eq ty "EOL"))
       st
-      (let* ((is-real (Or (rex-leaf-token? ty)
-                          (Or (Eq ty "CLMP")
-                              (Or (Eq ty "FREE")
-                                  (Or (Eq ty "BEGIN") (Eq ty "QUIP")))))))
-        (cond
-          ((And is-real (Lt (rex-tok-col tok) (rex-ctx-pos ctx)))
-            (dispatch tok (rex-pop st)))
-          ((And is-real (Ge (rex-tok-col tok) (rex-ctx-pos ctx)))
-            (let* ((ctx1 (RexParseCtx.=position (rex-tok-col tok) ctx)))
+      (If (Eq ty "END")
+        (If (Nil rest)
+          (rex-error ["unbalanced close paren" "line" (rex-tok-lin tok) "col" (rex-tok-col tok)])
+          (dispatch tok (rex-pop st)))
+        (let ((col (rex-tok-col tok))
+              (pos (rex-ctx-pos ctx)))
+          (If (Lt col pos)
+            (dispatch tok (rex-pop st))
+            (let ((ctx1 (RexParseCtx.=position col ctx)))
               (dispatch tok
-                (lcons (rex-stack-ctx (rex-mk-ctx "item" "clear" (rex-tok-lin tok) (rex-tok-col tok) (rex-tok-off tok)))
-                       (lcons (rex-stack-ctx ctx1) rest)))))
-          ((And (Eq ty "END") (Nil rest))
-            (rex-error ["unbalanced close paren" "line" (rex-tok-lin tok) "col" (rex-tok-col tok)]))
-          ((Eq ty "END")
-            (dispatch tok (rex-pop st)))
-          (else st))))))
+                (lcons (rex-stack-ctx (rex-mk-ctx "item" "clear" (rex-tok-lin tok) col (rex-tok-off tok)))
+                       (lcons (rex-stack-ctx ctx1) rest))))))))))
 
 (define (rex-mode-check mode)
   (If (Or (Eq mode "reaver") (Eq mode "haskell"))
@@ -1000,18 +1024,19 @@
       1)
     (let* ((top (_0 st))
            (rest (_1 st)))
-      (? RexStackEntry top
-        (Ctx [value]
-          (let* ((ty (rex-ctx-ty value)))
+      (If (Eq (Hd top) "ctx")
+        (let* ((value (Ctx.value top))
+               (ty (rex-ctx-ty value)))
+          (If (Eq (rex-tok-ty tok) "WYTE")
+            (If (Eq ty "clump") (dispatch tok (rex-pop st)) st)
             (cond
               ((Eq ty "clump") (rex-step-clump dispatch tok value rest st))
               ((Eq ty "poem")  (rex-step-poem mode dispatch tok value rest st))
               ((Eq ty "block") (rex-step-block dispatch tok value rest st))
               ((Eq ty "item")  (rex-step-item dispatch tok value rest st))
               (else            (rex-step-spaced dispatch tok value rest st)))))
-        (Quip [line column offset]
-          (rex-step-quip dispatch tok
-            line column offset rest st)))))
+        (rex-step-quip dispatch tok
+          (Quip.line top) (Quip.column top) (Quip.offset top) rest st))))
   dispatch)
 
 (define (rex-dispatch-in mode tok st)
@@ -1030,12 +1055,18 @@
 
 (define (rex-parse-trees-in mode toks)
   (define dispatch (rex-make-dispatcher mode))
-  (define (step p tok)
-    (define ty (rex-tok-ty tok))
-    (If (Or (Eq ty "EOF") (Eq ty "EOB"))
-        (rex-emit-root 1 p)
-        [(dispatch tok (_0 p)) (_1 p)]))
-  (lrev (_1 (lfoldl step [[(rex-stack-ctx rex-root-ctx)] 0] toks))))
+  (define root-st [(rex-stack-ctx rex-root-ctx)])
+  (define (go st out ls)
+    (Ifz ls
+      (lrev out)
+      (let* ((tok (_0 ls))
+             (ty (rex-tok-ty tok)))
+        (If (Or (Eq ty "EOF") (Eq ty "EOB"))
+          (let* ((st1 (rex-pop-all st))
+                 (tree (rex-finalize (rex-stack-val (_0 st1)))))
+            (go root-st (lcons tree out) (_1 ls)))
+          (go (dispatch tok st) out (_1 ls))))))
+  (go root-st 0 toks))
 
 (define (rex-parse-trees toks)
   (rex-parse-trees-in "reaver" toks))
@@ -1560,18 +1591,26 @@
 ;; Reference poem conversion (Rex.hs convertPoem): children are
 ;; converted flat and in order — no operand/body split, no per-line
 ;; juxts, no sub-blocks — and the heirs flatten behind the open.
-(define (rex-convert-poem-hs convert src block-off sp pos rune rest)
-  (let* ((split (rex-split-heir-hs pos rest))
-         (children (_0 split))
-         (heir-nodes (_1 split))
-         (conv (lambda (n) (rex-convert-node convert src block-off n)))
-         (open ($Open sp rune (map conv children))))
-    (If (Eq 0 (Sz heir-nodes))
-        open
-        (rex-mk-heir sp
-          (lcons open
-            (rex-concat-flattened
-              (lmap conv (stream heir-nodes))))))))
+;; Scans `nodes` directly from index 1 to avoid copying via (drop 1 nodes)
+;; or allocating intermediate children/heir rows.
+(define (rex-convert-poem-hs convert src block-off sp pos rune nodes)
+  (define n (Sz nodes))
+  (define (find-split i)
+    (If (Ge i n) n
+      (If (Le (rex-node-col (Ix i nodes)) pos) i (find-split (Inc i)))))
+  (define split-i (find-split 1))
+  (define open
+    ($Open sp rune
+      (gen (Dec split-i)
+        (lambda (j) (rex-convert-node convert src block-off (Ix (Inc j) nodes))))))
+  (If (Ge split-i n)
+    open
+    (let ()
+      (define (conv-heirs i)
+        (If (Ge i n) 0
+          (lweld (rex-flatten-heir (rex-convert-node convert src block-off (Ix i nodes)))
+            (conv-heirs (Inc i)))))
+      (rex-mk-heir sp (lcons open (conv-heirs split-i))))))
 
 (define (rex-convert-poem mode convert src block-off sp pos nodes)
   (If (Eq 0 (Sz nodes))
@@ -1580,7 +1619,7 @@
         (? RexNode first
           (Rune [rune]
            (If (Eq mode "haskell")
-            (rex-convert-poem-hs convert src block-off sp pos rune (drop 1 nodes))
+            (rex-convert-poem-hs convert src block-off sp pos rune nodes)
             ;; Split against the ANCHOR — the head rune's last char,
             ;; which is exactly the rune node's span col (rex-free-node
             ;; stores free-pos).  Peers START at or left of the anchor
@@ -1630,11 +1669,10 @@
          (s (rex-str-slice (Sub qoff block-off) qlen src)))
     ($Leaf (rex-tree-span tree) "quip" (rex-normalize-quip-indent s))))
 
-(define (rex-convert-in mode src block-off tree)
+(define (rex-convert-tree mode convert src block-off tree)
   (let* ((sh (rex-tree-shape tree))
          (sp (rex-tree-span tree))
-         (nodes (rex-tree-nodes tree))
-         (convert (rex-convert-in mode)))
+         (nodes (rex-tree-nodes tree)))
     (cond
       ((Eq sh "nest")  (rex-convert-nest convert src block-off sp (rex-tree-color tree) nodes))
       ((Eq sh "clump") (rex-convert-clump convert src block-off sp nodes))
@@ -1642,6 +1680,10 @@
       ((Eq sh "item")  (rex-convert-spaced convert src block-off sp "clear" nodes))
       ((Eq sh "quip")  (rex-quip-to-rex src block-off tree))
       (else (rex-error ["bad-tree-shape" sh])))))
+
+(define (rex-convert-in mode src block-off tree)
+  (define (convert s bo t) (rex-convert-tree mode convert s bo t))
+  (convert src block-off tree))
 
 (define (rex-convert-with src block-off tree)
   (rex-convert-in "reaver" src block-off tree))

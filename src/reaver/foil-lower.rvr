@@ -208,14 +208,26 @@
 
 ;;; Sealed-unit lowering ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Fast constant lookup over a subject using a prebuilt import-finder.
+(define (fast-get-const head-ax finder path)
+  (define (find-one k)
+    (let ((h (cairn:getax k head-ax)))
+      (If h h (finder k))))
+  (If (ty-ap-path? path)
+    (let ((direct (find-one path)))
+      (Ifz direct (find-one (ty-ap-base path)) direct))
+    (find-one path)))
+
 ;; unit-own-lowerable-keys : Subject -> [Path] -> [Path]
 ;; Normalize caller-supplied keys to the final subject's root, discard type/FFI
 ;; entries, deduplicate, and sort by content rather than declaration order.
 (define (unit-own-lowerable-keys final own-keys)
+  (define final-ax (sut-ax final))
+  (define final-finder (make-import-finder final))
   (define (keep-key acc key)
-    (let* ((hit0 (get-const key final))
+    (let* ((hit0 (fast-get-const final-ax final-finder key))
            (k (If hit0 key (root-path final key)))
-           (hit (If hit0 hit0 (get-const k final))))
+           (hit (If hit0 hit0 (fast-get-const final-ax final-finder k))))
       (If (And hit (lowerable-entry? (unpin-soft (_0 hit))))
         (snoc k acc)
         acc)))
@@ -266,19 +278,25 @@
       (If (ty-ap-path? path)
         (cairn:getax (ty-ap-base path) path-slots)
         0)))
+  (define base-ax (sut-ax base))
+  (define base-finder (make-import-finder base))
+  (define final-ax (sut-ax final))
+  (define final-finder (make-import-finder final))
   (define (resolve-global depth path)
     (define hit (slot-of path))
     (Ifz hit
-      (let ((external? (get-const path base)))
-        (Ifz external?
+      (let ((external (fast-get-const base-ax base-finder path)))
+        (Ifz external
           (error ["foil-lower-unit-unsealed-global" ["path" path]])
-          (cgen:G (got-const path base))))
+          (cgen:G (_0 external))))
       ;; The member row is the enclosing member law's argument: slot 1 of
       ;; the outermost frame (slot 0 is that law's self).
       (let ((row (cgen:V (Add depth 1))))
         (cgen:A (cgen:A (cgen:A (cgen:K Ix) (cgen:K (_0 hit))) row) row))))
+  (define (got-final-entry key)
+    (unpin-soft (need (fast-get-const final-ax final-finder key))))
   (define (lower-one key)
-    (define ent (got-entry key final))
+    (define ent (got-final-entry key))
     (cgen:F yes yes yes "ROW" 1
       (lower-tc-go-named (law-label key) resolve-global final 0 (tc-entry-contents ent))))
   (define (lower-all z)
@@ -302,24 +320,34 @@
                (profile-zone:force-zone "foil.lower.unit.codegen"
                  (cgen:compile-expr row-ir))
                (lspan "l-codegen" (cgen:compile-expr row-ir))))
-           (values-pin (lspan "l-pin" (Pin values)))
-           (insert-one
-             (lambda (out pair[i key])
-               (let* ((old (got-entry key final))
-                      (tc (tc-entry-contents old))
-                      ;; The retained IR is debug metadata with no
-                      ;; production consumer, and measured ~20x the
-                      ;; size of the compiled code itself: persisting
-                      ;; it dominated snapshot mass.  Tooling that
-                      ;; wants IR re-lowers the entry's TC on demand.
-                      (ent (make-ir-entry key (tc-entry-span old)
-                             ["#group" values-pin i] tc 0)))
-                 (insert-entry-sut key ent out)))))
+           (values-pin (lspan "l-pin" (Pin values))))
       ;; The row is compiled once; every entry stores its index into it and
       ;; a projection IR suitable for downstream caches/debugging.
+      ;; Build an AX set of existing subject-order keys once so replacing all
+      ;; unit entries is O(N log N) instead of O(N^2) linear `includes` scans.
       (lspan "l-insert"
-        (foldl insert-one final
-          (zip (gen (Sz paths) (lambda (i) i)) paths))))))
+        (let* ((n (Sz paths))
+               (order0 (subject-order final))
+               (order-set
+                 (foldl (lambda (s k) (cairn:putax k 1 s)) cairn:empty-ax order0)))
+          (define (ins-go i ax ord oset)
+            (If (Ge i n)
+              (set-subject-order ord (snap 0 (lambda (_) ax) final))
+              (let* ((key (Ix i paths))
+                     (old (got-final-entry key))
+                     (tc (tc-entry-contents old))
+                     ;; The retained IR is debug metadata with no
+                     ;; production consumer, and measured ~20x the
+                     ;; size of the compiled code itself: persisting
+                     ;; it dominated snapshot mass.  Tooling that
+                     ;; wants IR re-lowers the entry's TC on demand.
+                     (ent (make-ir-entry key (tc-entry-span old)
+                            ["#group" values-pin i] tc 0))
+                     (ax1 (cairn:putax key (Pin ent) ax)))
+                (If (cairn:getax key oset)
+                  (ins-go (Inc i) ax1 ord oset)
+                  (ins-go (Inc i) ax1 (snoc key ord) (cairn:putax key 1 oset))))))
+          (ins-go 0 final-ax order0 order-set))))))
 
 ;; lower-tc-unit : Subject -> Subject -> [Path] -> Subject
 ;; `base` contains mounted/imported lowered entries; `final` is the sealed,
@@ -445,6 +473,7 @@
 ;; Materialize every referenced ground instantiation: walk the order;
 ;; before each referrer, DFS-insert its (transitive) materializations.
 (define (materialize-consts-go sut profiled?)
+  (define sut-finder (make-import-finder sut))
   ;; materialize-entry :: Cord -> Path -> Ax -> Entry
   ;; Keep cache/linking projection bugs inside the compiler's structured
   ;; diagnostic vocabulary instead of leaking an unlocated `need-fail`.
@@ -453,7 +482,7 @@
     ;; then the subject's lazy mounts — an imported generic base or
     ;; instantiation is no longer materialized into the trie
     (define hit0 (cairn:getax key ax))
-    (define hit (If hit0 hit0 (foil-subject:sut-find key sut)))
+    (define hit (If hit0 hit0 (sut-finder key)))
     (Ifz hit
       (error ["foil-materialize-missing-entry" ["phase" phase] ["path" key]])
       (unpin-soft (_0 hit))))
@@ -480,7 +509,7 @@
       ((Ifz (cairn:getax key ax) 0 1)
         [ax (cairn:putax key 1 done) order (Ix 3 st)])
       ;; an import already materialized it — behind the mount stack now
-      ((Ifz (foil-subject:sut-find key sut) 0 1)
+      ((Ifz (sut-finder key) 0 1)
         [ax (cairn:putax key 1 done) order (Ix 3 st)])
       (else
         (let* ((base (ty-ap-base key))

@@ -267,9 +267,15 @@ def instrument_sources(src_dir: Path) -> None:
     )
     s = _replace_exact(
         s,
-        '(lspan "l-insert"\n        (foldl insert-one final\n          (zip (gen (Sz paths) (lambda (i) i)) paths)))',
-        '(DeepSeq values-pin (lspan "l-insert" (foldl insert-one final (zip (gen (Sz paths) (lambda (i) i)) paths))))',
-        "foil-lower l-insert",
+        '      (lspan "l-insert"\n        (let* ((n (Sz paths))',
+        '      (DeepSeq values-pin (lspan "l-insert"\n        (let* ((n (Sz paths))',
+        "foil-lower l-insert open",
+    )
+    s = _replace_exact(
+        s,
+        '          (ins-go 0 final-ax order0 order-set))))))',
+        '          (ins-go 0 final-ax order0 order-set)))))))',
+        "foil-lower l-insert close",
     )
 
     # Emit materialized_consts count at the end of materialize-consts-go.
