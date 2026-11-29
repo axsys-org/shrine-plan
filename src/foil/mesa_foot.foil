@@ -25,28 +25,30 @@
 ' root to each peer, /<self>/our/<peer>, and one to every peer it knows,
 ' /<self>/our/public. The audience of a page from a peer's root is that
 ' peer's number. The audience of a page from the public root is 0.
-' mesa_foot/mine gives the root of an audience, and the key that seals a
-' page comes from the audience (mesa_foot/lock_of).
+' mesa_foot/mine gives the root of an audience, and a page is sealed for
+' the peer that is its audience (mesa_foot/lock_of).
 '
 ' The name of a page is publ/<kind>|<audience>|<x>|<y>.
 '   e|aud|base|head   an epic of that root from version base (0: from
 '                     nothing) to version head, without its records
 '   p|aud|head|hash   the pin with that hash, shown in the epic at head
 '   s|aud|page|n      slice n of a page too long for Mesa to send as one
-'   h|aud|0|head      not a page: the name in a hint. It gives the version
-'                     of a root
+'   h|which|held|head not a page: the name a hint tells. which is 0 for the
+'                     public root and 1 for the root published to the peer.
+'                     head is the version of the sender's root, and held is
+'                     the version the sender holds of the receiver's root
+'   t|0|0|0           the small page a hint travels with
 ' A version is a stamp (net/stamp). So a name always refers to the same
 ' content, and a page does not change once the foot has bound it.
 '
-' Everything a world publishes to one peer is sealed for that peer. The two
+' Everything a world publishes to one peer is for that peer alone. The two
 ' worlds share a secret that Mesa makes, on each side, from its own key and
-' the other's accepted key. The secret stays in Mesa. The world seals a
-' page of a peer's root with it and binds the page to its name. A reader
-' asks for a pin of that root by a keyed alias of the pin's hash. So
-' someone watching the wire learns no record, and cannot tell whether a
-' guess at a record was right.
+' the other's accepted key. The secret stays in Mesa. With it Mesa seals the
+' name of a page, encrypts the page, and serves the page to that peer only.
+' The reader makes the same sealed name and asks for it. So someone watching
+' the wire learns no name and no record.
 '
-' Public content is sent as it is. Mesa signs every page, sealed or not.
+' Public content is sent as it is, and Mesa signs it.
 + mesa_foot
   + limits
     ' The sizes of a packet, a name and a fragment: Mesa's defaults. The
@@ -137,10 +139,8 @@
     ' The foot asks for only a window of these at a time.
     : from=nat aud=nat epic=net/epic streams=row[mesa_foot/stream] wanted=row[nat] queued=row[nat] size=nat
   + lock
-    ' What this world shares with one peer: a secret to seal with, a secret to
-    ' make nonces from, and a secret to make name aliases with. Each is a
-    ' handle on a secret that stays in Mesa.
-    : id=nat seal=nat nonce=nat name=nat
+    ' A peer this world shares a secret with. The secret is in Mesa's engine.
+    : id=nat
   + long
     ' A page that arrives in slices: the ask it answers, its length, and the
     ' slices that have arrived so far.
@@ -172,9 +172,8 @@
       mesa_foot/effect/admit
       mesa_foot/effect/renew
     + send
-      ' Send this packet, which the foot itself made, to a peer. The engine
-      ' sends its own packets through the socket.
-      : to=nat packet=nat
+      ' Tell a peer this name, as a hint. The engine sends it as a poke.
+      : to=nat said=nat
     + admit
       ' Ask the world to make a change. `request` is the number the foot
       ' knows the answer by (0: the foot waits for no answer).
@@ -236,13 +235,6 @@
       found foot.locks.keep((\ item=mesa_foot/lock (eq item.id id)))
     ? !(found.len) none
     | ./some found.at(0)
-  + veil
-    ' The number a reader uses to ask for a pin. For a public root it is the
-    ' pin's hash. For a peer's root it is a keyed alias of that hash.
-    \ with=maybe[mesa_foot/lock] hash=nat
-    ^ nat
-    ?> (./some held) with hash
-    | MesaVeil held.name hash
   + hashlike
     ' True if a number has the form of a content hash: 32 bytes.
     \ h=nat
@@ -250,23 +242,41 @@
     ? !(eq 33 (wid h)) .false
     | eq 1 (load8 32 h)
   + wrap
-    ' A page sealed for a peer and bound to its name. The nonce is made from
-    ' the page and its name, with a key used only for nonces. So the same page
-    ' under the same name gives the same bytes, and one nonce is never used for
-    ' two contents.
-    \ with=mesa_foot/lock spelled=nat page=nat
+    ' A page as it goes to one peer. Mesa encrypts it under the sealed name of
+    ' the page, with what the two worlds share. The same page under the same
+    ' name gives the same bytes. 0 when Mesa does not serve that peer.
+    \ engine=nat with=mesa_foot/lock spelled=nat page=nat
     ^ nat
-    = made (Blake3Keyed (MesaVeil with.nonce (Sha256 page)) spelled)
-      raw (mod made (bex 192))
-      sealed (MesaSeal with.seal (add raw (bex 192)) spelled page)
-    | add raw (lsh sealed 192)
+    = at (MesaSealPath engine with.id spelled)
+    ? (eq 0 at) 0
+    | MesaEncrypt engine with.id at page
   + unwrap
-    ' The page inside sealed bytes. 0 when this peer did not seal them, the
-    ' seal is not for this name, or the bytes were changed.
-    \ with=mesa_foot/lock spelled=nat bytes=nat
+    ' The page inside the bytes a peer sent for this world. Mesa checked the
+    ' bytes as that peer's page before the foot got them. 0 when Mesa does not
+    ' serve that peer, or the bytes are not an encrypted page.
+    \ engine=nat with=mesa_foot/lock spelled=nat bytes=nat
     ^ nat
-    ? (lt (wid bytes) 42) 0
-    | MesaOpen with.seal (add (mod bytes (bex 192)) (bex 192)) spelled (rsh bytes 192)
+    = at (MesaSealPath engine with.id spelled)
+    ? (eq 0 at) 0
+    | MesaDecrypt engine with.id at bytes
+  + travels
+    ' The name a page travels under. For a peer's root it is the name sealed
+    ' for that peer (0 when Mesa does not serve the peer). For the public root
+    ' it is the name as it is.
+    \ engine=nat peer=nat spelled=nat
+    ^ nat
+    ? (eq 0 peer) spelled
+    | MesaSealPath engine peer spelled
+  + carrier
+    ' The name of the small page a hint travels with.
+    ^ nat
+    | mesa_foot/name 116 0 0 0
+  + prefix
+    ' What Mesa binds each signature of a world to: the start of the world's
+    ' names. An engine holds no page of a peer it was given no prefix for.
+    \ id=nat
+    ^ nat
+    | mesa_foot/tag (str/to_atom (str/cat_all ["/shrine/" (nat/show id) "/"]))
   + raised
     ' The same foot on a new engine. The wire makes a new engine when the old
     ' one has no room left for a page. The new foot derives a bound page again
@@ -349,22 +359,22 @@
     [($u aud) ($u hash)]
   + parts
     ' A pin and every pin below it, as this world shows them to an audience.
-    ' Each is filed under the number a reader uses to ask for it.
-    \ aud=nat with=maybe[mesa_foot/lock] top=pin[any] out=mop[path mesa_foot/shown lt_pith]
+    ' Each is filed under its hash, which a reader asks for it by.
+    \ aud=nat top=pin[any] out=mop[path mesa_foot/shown lt_pith]
     ^ mop[path mesa_foot/shown lt_pith]
-    = at (mesa_foot/spot aud (mesa_foot/veil with (PinHash top)))
+    = at (mesa_foot/spot aud (PinHash top))
     ? out.has(at) out
     = kept out.put(at (mesa_foot/shown (PinBytes top)))
       inner=row[pin[any]] (PinParts top)
     | inner.fold kept
       \ acc=mop[path mesa_foot/shown lt_pith] part=pin[any]
       ^ mop[path mesa_foot/shown lt_pith]
-      | mesa_foot/parts aud with part acc
+      | mesa_foot/parts aud part acc
   + show
     ' Keeps what an epic shows its audience: every record the epic names, and
     ' the pins those records hold. This is a cache. Anything not in it the foot
     ' derives again from the head in the name.
-    \ aud=nat with=maybe[mesa_foot/lock] epic=net/epic out=mop[path mesa_foot/shown lt_pith]
+    \ aud=nat epic=net/epic out=mop[path mesa_foot/shown lt_pith]
     ^ mop[path mesa_foot/shown lt_pith]
     = fresh=mop[path mesa_foot/shown lt_pith] (mop/empty)
       room (? (gt out.size 16384) fresh out)
@@ -373,7 +383,7 @@
       ^ mop[path mesa_foot/shown lt_pith]
       ?> (./some record) item.record acc
       = held=pin[any] (pin record)
-      | mesa_foot/parts aud with held acc
+      | mesa_foot/parts aud held acc
   + served
     : foot=mesa_foot/foot acts=row[row[nat]]
   + keep
@@ -419,16 +429,16 @@
       ?> (./some change) (mesa_foot/epic root name.at(2) name.at(3) state foot) [none foot]
       = sent=[base=nat head=nat lines=row[[rel=path stamp=nat hash=nat]]] (net/wired change)
         page (PinBytes (pin sent))
-        shown (mesa_foot/show aud with change foot.shown)
-      [(./some (mesa_foot/dress with spelled page)) foot.set_shown(shown)]
+        shown (mesa_foot/show aud change foot.shown)
+      [(./some (mesa_foot/dress foot.engine with spelled page)) foot.set_shown(shown)]
     ? !(eq kind 112) [none foot]
     = at (mesa_foot/spot aud name.at(3))
       known
         ? foot.shown.has(at) foot.shown
         ?> (./some all) (mesa_foot/epic root 0 name.at(2) state foot) foot.shown
-        | mesa_foot/show aud with all foot.shown
+        | mesa_foot/show aud all foot.shown
     ?> (./some item) known.get(at) [none foot.set_shown(known)]
-    [(./some (mesa_foot/dress with spelled item.bytes)) foot.set_shown(known)]
+    [(./some (mesa_foot/dress foot.engine with spelled item.bytes)) foot.set_shown(known)]
   + serve
     ' Binds the page a name asks for, the first time a reader asks. A slice is
     ' part of a long page (mesa_foot/whole). Any other page is made from its
@@ -454,11 +464,11 @@
     ?> (./some page) found (mesa_foot/served next none)
     | mesa_foot/bind aud key spelled page next
   + dress
-    ' A page as the foot sends it: sealed when there is a peer to seal it for.
-    \ with=maybe[mesa_foot/lock] spelled=nat page=nat
+    ' A page as the foot sends it: encrypted when it is for one peer.
+    \ engine=nat with=maybe[mesa_foot/lock] spelled=nat page=nat
     ^ nat
     ?> (./some held) with page
-    | mesa_foot/wrap held spelled page
+    | mesa_foot/wrap engine held spelled page
   + refused_call
     ' True if the engine refused a call outright.
     \ acts=row[row[nat]]
@@ -484,7 +494,9 @@
       = count (div (add total (dec mesa_foot/page)) mesa_foot/page)
         holding (mesa_foot/keep (mesa_foot/spot aud (Sha256 spelled)) spelled page foot)
       | mesa_foot/bind aud key spelled (mesa_foot/slip total count) holding
-    = ;acts (MesaBind foot.engine foot.endpoint spelled page)
+    = at (mesa_foot/travels foot.engine aud spelled)
+    ? (eq 0 at) (mesa_foot/served foot none)
+    = ;acts (MesaBind foot.engine foot.endpoint at page aud)
     ? !(mesa_foot/refused_call acts) (mesa_foot/served foot.set_bound(foot.bound.put(key 1)) acts)
     | mesa_foot/served foot acts
   + slip
@@ -495,18 +507,19 @@
     | add (add "LONG" (lsh total 32)) (add (lsh count 96) (bex 128))
   + slipped
     ' True if bytes are such a slip. No real page is one: a stream starts with
-    ' SILO and a sealed page is longer.
+    ' SILO, and a page for one peer is encrypted.
     \ bytes=nat
     ^ bool
     ? !(eq 17 (wid bytes)) .false
     | eq "LONG" (mod bytes (bex 32))
   + read_page
-    ' Asks a peer for a page. When the name carries only an alias of the
-    ' content hash, `want` is the hash the page's bytes must have.
+    ' Asks a peer for a page, under the name the page travels by. `want` is
+    ' the content hash the bytes of a pin must have.
     \ from=nat kind=nat aud=nat a=nat b=nat want=nat state=namespace foot=mesa_foot/foot
     ^ mesa_foot/turn
     = request foot.next
-      ;acts (MesaRead foot.engine foot.endpoint request from (mesa_foot/name kind aud a b))
+      at (mesa_foot/travels foot.engine (? (eq 0 aud) 0 from) (mesa_foot/name kind aud a b))
+      ;acts (MesaRead foot.engine foot.endpoint request from at (? (eq 0 aud) 0 1))
       asked foot.set_next(request.inc).set_asks(foot.asks.snoc((mesa_foot/ask request from kind aud a b want)))
     ? (mesa_foot/refused_call acts) (mesa_foot/finished request 1 0 state asked)
     | mesa_foot/acted acts state asked
@@ -533,13 +546,10 @@
     ' compares, then reads.
     \ to=mesa_foot/peer public=bool state=namespace foot=mesa_foot/foot
     ^ mesa_foot/effect
-    = me (mesa_foot/id foot.self)
-      root=path (? public [foot.self 'our 'public] [foot.self 'our to.world])
+    = root=path (? public [foot.self 'our 'public] [foot.self 'our to.world])
       offered (mesa_foot/head root state foot)
       held (net/held ['head] (mesa_foot/card to public foot) state)
-      holds (mesa_foot/name 104 (? public 0 me) 0 held)
-      offers (mesa_foot/name 104 (? public 0 to.id) 0 offered)
-    | mesa_foot/effect/send to.id (MesaHint mesa_foot/domain me to.id holds offers 1 mesa_foot/limits)
+    | mesa_foot/effect/send to.id (mesa_foot/name 104 (? public 0 1) held offered)
   + mark
     ' What a hint to a peer carries, as one number.
     \ to=mesa_foot/peer public=bool state=namespace foot=mesa_foot/foot
@@ -628,18 +638,25 @@
     ' - every other packet goes to the engine
     '
     ' A packet from a sender Mesa accepted no key for is ignored, and so is a
-    ' hint about a name that is not its sender's. The socket gives the sender
+    ' hint whose name its sender did not seal. The socket gives the sender
     ' from the packet's source address, and the link the engine knows that
     ' address by.
     \ from=nat link=nat packet=nat state=namespace foot=mesa_foot/foot
     ^ mesa_foot/turn
     ? (eq from (mesa_foot/id foot.self)) (mesa_foot/quiet foot)
-    = seen (MesaLook packet mesa_foot/limits)
+    ?> (./some sender) (mesa_foot/peer_of from foot) (mesa_foot/quiet foot)
+    = seen (MesaLook foot.engine from packet mesa_foot/limits mesa_foot/domain)
       kind seen.at(0)
     ? (eq kind 9) (mesa_foot/quiet foot)
-    ?> (./some sender) (mesa_foot/peer_of from foot) (mesa_foot/quiet foot)
     ? (and (eq kind 2) !(eq seen.at(4) from)) (mesa_foot/quiet foot)
-    ? (eq kind 2) (mesa_foot/hinted sender seen.at(1) seen.at(2) state foot)
+    ? (eq kind 2)
+      = told (mesa_foot/parse seen.at(1))
+      ? !(eq told.len 4) (mesa_foot/quiet foot)
+      ? !(eq told.at(0) 104) (mesa_foot/quiet foot)
+      = public (eq told.at(1) 0)
+        holds (mesa_foot/name 104 (? public 0 from) 0 told.at(2))
+        offers (mesa_foot/name 104 (? public 0 (mesa_foot/id foot.self)) 0 told.at(3))
+      | mesa_foot/hinted sender holds offers state foot
     ? !(eq kind 0) (mesa_foot/receive from link packet mesa_foot/none state foot)
     = name (mesa_foot/parse seen.at(1))
     ? !(eq name.len 4) (mesa_foot/quiet foot)
@@ -678,7 +695,7 @@
         ? !(eq status 0) 0
         ? (eq 0 asked.aud) bytes
         ?> (./some with) (mesa_foot/lock_of asked.from foot) 0
-        | mesa_foot/unwrap with (mesa_foot/name asked.kind asked.aud asked.a asked.b) bytes
+        | mesa_foot/unwrap foot.engine with (mesa_foot/name asked.kind asked.aud asked.a asked.b) bytes
       state_of (? (eq 0 plain) 1 status)
     ? (eq asked.kind 101) (mesa_foot/got_epic sender asked state_of plain state foot)
     | mesa_foot/got_pin sender asked state_of plain state foot
@@ -832,8 +849,6 @@
       asking=row[nat] gathering.queued.take(count)
       next gathering.set_wanted(gathering.wanted.weld(asking)).set_queued(gathering.queued.drop(count))
       loading foot.set_loads(foot.loads.snoc(next))
-      open=maybe[mesa_foot/lock] .none
-      with (? (eq 0 gathering.aud) open (mesa_foot/lock_of from.id foot))
     ? (and (eq 0 next.wanted.len) (eq 0 next.queued.len)) (mesa_foot/complete from next state loading)
     | asking.fold (mesa_foot/quiet loading)
       \ acc=mesa_foot/turn hash=nat
@@ -841,7 +856,7 @@
       | mesa_foot/after acc
         \ now=mesa_foot/foot
         ^ mesa_foot/turn
-        | mesa_foot/read_page from.id 112 gathering.aud gathering.epic.head (mesa_foot/veil with hash) hash state now
+        | mesa_foot/read_page from.id 112 gathering.aud gathering.epic.head hash hash state now
   + staged
     ' True if a stream can load into the store now. A stream loads after every
     ' pin it names has loaded. A stream that holds code does not load.

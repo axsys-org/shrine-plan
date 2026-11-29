@@ -54,9 +54,9 @@
 ;; Makes an engine for one world. The engine holds no key of the world: it is
 ;; closed until the world's keys activate it (activate). It learns each peer
 ;; from the authority (sync). So one engine serves a world for as long as its
-;; process runs.
-(define (engine self domain limits bounds)
-  (made (call "MesaEngineConfigured" [(config limits bounds)] [self domain])))
+;; process runs. prefix is what Mesa binds each signature of this world to.
+(define (engine self domain limits bounds prefix)
+  (made (call "MesaEngineConfigured" [(config limits bounds)] [self domain prefix])))
 
 ;; What an engine reports to its host, as plain rows:
 ;;   [2 request status bytes]     a read stopped (status 0: the page). Mesa
@@ -94,10 +94,18 @@
             (Weld (acts-of results)
                   (step made-engine endpoint (Slice done (Sz events) events)))))))))
 
-(define (read made-engine endpoint request peer-id path)
-  (step made-engine endpoint [[(word "Read" 4) request peer-id path]]))
-(define (bind made-engine endpoint path bytes)
-  (step made-engine endpoint [[(word "Bind" 4) path bytes 0]]))
+;; A page for everyone (peer 0) is signed. A page for one peer is served to
+;; that peer only, and Mesa checks it with what the two worlds share.
+(define (read made-engine endpoint request peer-id path private)
+  (step made-engine endpoint
+    [[(If private (word "ReadPrivate" 11) (word "Read" 4)) request peer-id path]]))
+(define (bind made-engine endpoint path bytes peer-id)
+  (step made-engine endpoint
+    [[(word "Bind" 4) path bytes (If (Eq peer-id 0) 0 [peer-id])]]))
+;; Gives the engine the prefix of a peer's names. An engine holds no page of
+;; a peer it has no prefix for.
+(define (prefix made-engine endpoint peer-id spelled)
+  (step made-engine endpoint [[(word "Namespace" 9) peer-id spelled]]))
 (define (receive made-engine endpoint from attachment bytes)
   (step made-engine endpoint [[(word "Receive" 7) from attachment bytes]]))
 (define (advance made-engine endpoint tick)
@@ -300,40 +308,56 @@
             (Seq (call "MesaKeysStep" [made-keys made-authority] [(word "Delete" 6) version])
               (Seq (call "MesaRemove" 0 [ring 0])
                 (Ix 1 token)))))))))
-;; What two worlds share, for one use named by a label, and hashing and
-;; sealing with it. The secret stays in the bridge.
-(define (lock made-keys made-authority peer-id label)
-  (#let ((shared (made (call "MesaKeysAgree" [made-keys made-authority] [peer-id]))))
-    (made (call "MesaSecretDerive" [shared] [label]))))
-(define (veil secret message) (told (call "MesaSecretHash" [secret] [message])))
-(define (seal secret nonce name message)
-  (told (call "MesaSecretSeal" [secret] [nonce name message])))
-(define (open secret nonce name sealed)
-  (#let ((reply (call "MesaSecretOpen" [secret] [nonce name sealed])))
-    (If (Ix 0 reply) 0
-      (If (IsNat (Ix 1 reply)) 0 (Ix 0 (Ix 1 reply))))))
+;; What this world and one accepted peer share is in the engine. Mesa seals a
+;; name with it: the two worlds get the same sealed name, and nobody else can
+;; make or read it. Mesa encrypts a page with it under the page's sealed name.
+;; Each gives 0 when Mesa does not serve the peer, or the bytes are not such
+;; a name or such a page.
+(define (space made-engine command peer-id fields)
+  (#let ((reply (call "MesaEngineSpace" [made-engine] (Weld [command peer-id] fields))))
+    (If (Ix 0 reply) 0 (Ix 1 reply))))
+(define (opened answer)
+  (If (IsNat answer) 0 (Ix 0 answer)))
+(define (seal-path made-engine peer-id path)
+  (space made-engine (word "SealPath" 8) peer-id [path]))
+(define (open-path made-engine peer-id sealed)
+  (opened (space made-engine (word "OpenPath" 8) peer-id [sealed])))
+(define (encrypt made-engine peer-id sealed bytes)
+  (space made-engine (word "Encrypt" 7) peer-id [sealed bytes]))
+(define (decrypt made-engine peer-id sealed bytes)
+  (opened (space made-engine (word "Decrypt" 7) peer-id [sealed bytes])))
 ;; Writes a file so that it is whole on disk when the call returns.
 (define (persist file bytes) (fine (call "MesaPersist" 0 [file bytes])))
 
 ;; Says what a packet is before the engine sees it: [kind path other data
-;; who]. Kind 0 is an ask for the page at path. Kind 2 is a hint. A hint's
-;; two names are what the sender holds of ours (path) and what the sender
-;; offers (other). who is the publisher the offered name is under. Kind 9 is
-;; not a packet.
-(define (look bytes limits)
-  (#let ((decoded (call "MesaWireDecode" 0 [bytes limits])))
-    (If (Ix 0 decoded) [9 0 0 0 0]
-      (#let ((body (Ix 1 (Ix 1 (call "MesaPacketFields" (Ix 2 decoded) 0)))))
-        (#let ((kind (Ix 0 body)))
-          [kind (Ix 5 (Ix 1 body)) (If (Eq kind 2) (Ix 5 (Ix 2 body)) 0)
-           (If (Eq kind 2) (Ix 2 (Ix 3 body)) 0)
-           (If (Eq kind 2) (Ix 0 (Ix 2 body)) 0)])))))
+;; who]. Kind 0 is an ask for the page at path. Kind 2 is a hint: path is the
+;; name the sender told, and who is the sender the packet names. Kind 1 is a
+;; page. Kind 9 is not a packet, or a hint whose name the sender did not
+;; seal. A sealed name is given as it was before it was sealed.
+(define (plain made-engine from path)
+  (#let ((inner (open-path made-engine from path)))
+    (If (Eq inner 0) path inner)))
+(define (look made-engine from bytes limits domain)
+  (#let ((reply (call "MesaPacketNames" 0 [bytes limits domain])))
+    (If (Ix 0 reply) [9 0 0 0 0]
+      (#let ((seen (Ix 1 reply)))
+        (If (IsNat seen) [9 0 0 0 0]
+          (#let ((kind (Ix 0 seen)))
+            (If (Eq kind 0) [0 (plain made-engine from (Ix 2 (Ix 1 seen))) 0 0 0]
+              (If (Eq kind 2)
+                (#let ((told (open-path made-engine from (Ix 2 (Ix 1 seen)))))
+                  (If (Eq told 0) [9 0 0 0 0]
+                    [2 told 0 0 (Ix 0 (Ix 2 seen))]))
+                [1 0 0 0 0]))))))))
 
-;; As the bridge shapes it, a hint is two names and a few bytes. The caller
-;; decides what the names and the bytes mean.
-(define (name-of domain publisher path) [publisher domain 0 13 [0 0] path])
-(define (hint domain me them held offered data limits)
-  (#let ((carried [(bar-len data) [0 (bar 0 0)] data]))
-    (#let ((packet (made (call "MesaPacket" 0
-                           [0 [2 (name-of domain them held) (name-of domain me offered) carried] limits]))))
-      (told (call "MesaWireEncode" [packet] 0)))))
+;; Tells a peer one name, as a poke. Mesa sends a poke with a page of the
+;; sender for that peer, so one small page is bound for the peer under the
+;; carrier name. The name told travels as the poke's other name. Both names
+;; are sealed for the peer. 1 when the engine sent the poke.
+(define (poke made-engine endpoint peer-id carrier told)
+  (#let ((under (seal-path made-engine peer-id carrier)))
+    (#let ((said (seal-path made-engine peer-id told)))
+      (If (Or (Eq under 0) (Eq said 0)) 0
+        (Seq (step made-engine endpoint [[(word "Bind" 4) under (bar 1 1) [peer-id]]])
+          (If (refused? (step made-engine endpoint [[(word "Poke" 4) peer-id under said]]))
+            0 1))))))
