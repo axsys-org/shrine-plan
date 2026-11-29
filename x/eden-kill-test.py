@@ -38,8 +38,9 @@ RESETS = 30
 
 
 class World:
-    def __init__(self, directory, port, mounts=('mcp', 'probe')):
+    def __init__(self, directory, port, mounts=('mcp', 'probe'), node=NODE, ring=None):
         self.directory, self.port, self.mounts = directory, port, mounts
+        self.node, self.ring = node, ring
         self.base = f'http://127.0.0.1:{port}'
         self.launcher = self.wisp = None
         self.boots = 0
@@ -50,7 +51,8 @@ class World:
         started = time.monotonic()
         with log.open('w') as stream:
             self.launcher = subprocess.Popen(
-                [sys.executable, str(ROOT / 'x/eden'), '--world', str(self.directory),
+                [sys.executable, str(ROOT / 'x/eden'), '--world', str(self.directory), '--node', self.node,
+                 *(['--ring', str(self.ring)] if self.ring else []),
                  '--extras-root', str(ROOT / 'extras'),
                  *[part for mount in self.mounts for part in ('--mount', mount)],
                  '--port', str(self.port), '--startup-timeout', '1500'],
@@ -61,7 +63,7 @@ class World:
                 raise RuntimeError(f'launcher exited {self.launcher.returncode}: {log.read_text()[-3000:]}')
             if 'Eden: http://' in log.read_text(errors='replace'):
                 try:
-                    self.read('/' + NODE)
+                    self.read('/' + self.node)
                     break
                 except (OSError, ValueError, http.client.HTTPException):
                     pass
@@ -217,9 +219,13 @@ class KillTest(unittest.TestCase):
         """What Mesa keeps for a world is outside the store. A kill at any moment leaves it whole."""
         (ROOT / '.check').mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='eden-kill-mesa-', dir=ROOT / '.check') as temporary:
-            world = World(Path(temporary) / 'world', free_port(), ('mcp', 'probe', 'mesa'))
+            # A world's name comes from its first key: the key is made first, and the world starts under its name.
+            ring = Path(temporary) / 'ring'
+            node = subprocess.run([sys.executable, str(ROOT / 'x/mint'), str(ring)], capture_output=True, text=True,
+                                  env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), check=True).stdout.strip()
+            world = World(Path(temporary) / 'world', free_port(), ('mcp', 'probe', 'mesa'), node, ring)
             kept = world.directory / 'src' / 'io' / 'mesa'
-            foot = f'/{NODE}/io/mesa'
+            foot = f'/{node}/io/mesa'
 
             def key():
                 try:
@@ -231,7 +237,7 @@ class KillTest(unittest.TestCase):
                 """The epoch of the world once it has not moved for a time, with the key on the foot's record."""
                 deadline, last, since = time.monotonic() + seconds, None, time.monotonic()
                 while time.monotonic() < deadline:
-                    now = world.read('/' + NODE)[1]['epoch']
+                    now = world.read('/' + node)[1]['epoch']
                     if now != last:
                         last, since = now, time.monotonic()
                     elif key() and time.monotonic() - since >= quiet:
@@ -258,14 +264,14 @@ class KillTest(unittest.TestCase):
 
                 # The world publishes, so that its foot has something to tell.
                 for i, name in enumerate(('', '/note')):
-                    self.assertEqual(world.put('make', f'/{NODE}/our/public{name}', i), 200)
+                    self.assertEqual(world.put('make', f'/{node}/our/public{name}', i), 200)
                 epoch = settled()
 
                 # Killed while it runs, then started: the same key, the same key file, and no event.
                 world.kill()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + NODE)[1]['epoch'], epoch)
+                self.assertEqual(world.read('/' + node)[1]['epoch'], epoch)
                 self.assertEqual(key(), first)
                 self.assertEqual(files()['ring'], ring)
 
@@ -273,7 +279,7 @@ class KillTest(unittest.TestCase):
                 world.stop()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + NODE)[1]['epoch'], epoch)
+                self.assertEqual(world.read('/' + node)[1]['epoch'], epoch)
                 self.assertEqual(key(), first)
                 self.assertEqual(sorted(files()), ['mark', 'ring', 'ring.authority', 'ring.manifest'])
 
@@ -283,7 +289,7 @@ class KillTest(unittest.TestCase):
                 killer.start()
                 while True:
                     try:
-                        if world.put('make', f'/{NODE}/our/public/b{len(acknowledged)}', 1) != 200:
+                        if world.put('make', f'/{node}/our/public/b{len(acknowledged)}', 1) != 200:
                             break
                     except (OSError, http.client.HTTPException):
                         break
@@ -292,14 +298,14 @@ class KillTest(unittest.TestCase):
                 self.assertGreater(len(acknowledged), 0)
                 world.boot()
                 for i in acknowledged:
-                    self.assertEqual(world.read(f'/{NODE}/our/public/b{i}')[0], 200)
+                    self.assertEqual(world.read(f'/{node}/our/public/b{i}')[0], 200)
                 after = settled()
                 self.assertEqual(key(), first)
                 self.assertEqual(files()['ring'], ring)
                 world.kill()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + NODE)[1]['epoch'], after)
+                self.assertEqual(world.read('/' + node)[1]['epoch'], after)
                 print(json.dumps(dict(mesa_restart_epoch=after, mesa_burst_acknowledged=len(acknowledged))), flush=True)
             finally:
                 world.stop()
