@@ -1,0 +1,105 @@
+# Foil Compiler Performance Comparison
+
+- **Compared cases:** 96
+- **Threshold:** ±10.0% (min ±1.0 ms)
+- **Regressions:** 0
+- **Improvements:** 96
+
+| Case | Baseline (ms) | Current (ms) | Delta (ms) | Delta % | Top Mover | Status |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `corpus_bst` | 201.0 | 103.4 | -97.65 | -48.6% | `parse.rex` (-34.69ms) | improvement |
+| `corpus_map` | 104.2 | 65.3 | -38.91 | -37.4% | `phase.materialize` (-24.18ms) | improvement |
+| `corpus_namespace` | 7,269.9 | 3,522.3 | -3747.65 | -51.5% | `phase.elaborate` (-1597.54ms) | improvement |
+| `corpus_perfbench` | 554.4 | 167.5 | -386.86 | -69.8% | `imports.resolve` (-329.02ms) | improvement |
+| `corpus_stdlib_base` | 8,026.9 | 3,916.3 | -4110.64 | -51.2% | `phase.elaborate` (-1679.31ms) | improvement |
+| `corpus_stdlib_json` | 400.3 | 228.1 | -172.22 | -43.0% | `phase.elaborate` (-114.33ms) | improvement |
+| `corpus_stdlib_lint` | 1,793.8 | 877.3 | -916.50 | -51.1% | `phase.elaborate` (-408.72ms) | improvement |
+| `corpus_stdlib_rex` | 237.1 | 166.4 | -70.63 | -29.8% | `phase.elaborate` (-20.58ms) | improvement |
+| `corpus_sys_shrine` | 429.1 | 242.7 | -186.45 | -43.5% | `phase.materialize` (-78.66ms) | improvement |
+| `corpus_sys_types` | 1,609.0 | 886.0 | -722.98 | -44.9% | `phase.elaborate` (-259.89ms) | improvement |
+| `corpus_types` | 390.5 | 274.4 | -116.17 | -29.8% | `phase.lower` (-67.01ms) | improvement |
+| `corpus_vanes` | 1,750.5 | 961.3 | -789.20 | -45.1% | `phase.elaborate` (-316.06ms) | improvement |
+| `feature_alias_depth:1` | 35.8 | 28.7 | -7.04 | -19.7% | `phase.materialize` (-3.02ms) | improvement |
+| `feature_alias_depth:2` | 32.5 | 25.2 | -7.29 | -22.4% | `phase.materialize` (-2.72ms) | improvement |
+| `feature_alias_depth:4` | 32.7 | 27.7 | -5.05 | -15.4% | `phase.materialize` (-2.69ms) | improvement |
+| `feature_alias_depth:6` | 34.7 | 28.0 | -6.75 | -19.4% | `phase.materialize` (-2.73ms) | improvement |
+| `feature_closures_locals:10` | 51.6 | 40.8 | -10.79 | -20.9% | `phase.materialize` (-3.74ms) | improvement |
+| `feature_closures_locals:100` | 203.6 | 129.2 | -74.41 | -36.5% | `parse.rex` (-26.21ms) | improvement |
+| `feature_closures_locals:25` | 77.0 | 48.5 | -28.48 | -37.0% | `phase.elaborate` (-7.65ms) | improvement |
+| `feature_closures_locals:50` | 111.9 | 83.5 | -28.45 | -25.4% | `phase.lower` (-15.83ms) | improvement |
+| `feature_import_surface:0` | 34.1 | 28.8 | -5.28 | -15.5% | `phase.materialize` (-2.96ms) | improvement |
+| `feature_import_surface:1` | 124.7 | 37.4 | -87.29 | -70.0% | `imports.resolve` (-79.56ms) | improvement |
+| `feature_import_surface:2` | 100.5 | 69.6 | -30.89 | -30.8% | `imports.resolve` (-14.98ms) | improvement |
+| `feature_import_surface:3` | 499.1 | 116.8 | -382.38 | -76.6% | `imports.resolve` (-336.94ms) | improvement |
+| `feature_import_surface:4` | 300.0 | 143.6 | -156.45 | -52.1% | `imports.resolve` (-137.01ms) | improvement |
+| `feature_import_surface:5` | 209.4 | 143.8 | -65.56 | -31.3% | `imports.resolve` (-28.91ms) | improvement |
+| `feature_record_count:10` | 115.1 | 81.9 | -33.23 | -28.9% | `parse.rex` (-16.57ms) | improvement |
+| `feature_record_count:100` | 1,156.3 | 605.3 | -550.94 | -47.6% | `phase.lower` (-239.56ms) | improvement |
+| `feature_record_count:25` | 280.3 | 146.1 | -134.16 | -47.9% | `phase.lower` (-59.92ms) | improvement |
+| `feature_record_count:50` | 536.5 | 285.8 | -250.68 | -46.7% | `phase.lower` (-109.58ms) | improvement |
+| `feature_record_fields:16` | 57.8 | 32.4 | -25.40 | -43.9% | `phase.lower` (-4.14ms) | improvement |
+| `feature_record_fields:32` | 73.2 | 42.4 | -30.80 | -42.1% | `phase.lower` (-9.10ms) | improvement |
+| `feature_record_fields:4` | 38.9 | 31.2 | -7.78 | -20.0% | `phase.materialize` (-3.36ms) | improvement |
+| `feature_record_fields:64` | 105.9 | 73.2 | -32.70 | -30.9% | `phase.lower` (-18.77ms) | improvement |
+| `feature_record_fields:8` | 39.2 | 28.9 | -10.28 | -26.2% | `phase.materialize` (-3.17ms) | improvement |
+| `feature_subtyping_joins:16` | 115.9 | 76.8 | -39.04 | -33.7% | `phase.lower` (-18.95ms) | improvement |
+| `feature_subtyping_joins:32` | 235.3 | 159.5 | -75.77 | -32.2% | `phase.lower` (-54.13ms) | improvement |
+| `feature_subtyping_joins:4` | 51.1 | 38.0 | -13.06 | -25.6% | `phase.lower` (-4.10ms) | improvement |
+| `feature_subtyping_joins:8` | 71.0 | 60.3 | -10.73 | -15.1% | `phase.lower` (-7.79ms) | improvement |
+| `feature_sums_matching:16` | 137.0 | 76.8 | -60.26 | -44.0% | `head.build` (-27.07ms) | improvement |
+| `feature_sums_matching:32` | 253.4 | 126.5 | -126.84 | -50.1% | `phase.lower` (-55.00ms) | improvement |
+| `feature_sums_matching:4` | 58.4 | 38.1 | -20.34 | -34.8% | `head.build` (-4.55ms) | improvement |
+| `feature_sums_matching:64` | 541.1 | 254.3 | -286.81 | -53.0% | `phase.lower` (-147.16ms) | improvement |
+| `feature_sums_matching:8` | 82.7 | 44.4 | -38.26 | -46.3% | `phase.lower` (-8.87ms) | improvement |
+| `feature_syntax_legacy:10` | 84.3 | 54.9 | -29.41 | -34.9% | `phase.lower` (-8.75ms) | improvement |
+| `feature_syntax_legacy:100` | 709.1 | 414.9 | -294.22 | -41.5% | `phase.lower` (-127.03ms) | improvement |
+| `feature_syntax_legacy:25` | 162.8 | 105.9 | -56.86 | -34.9% | `head.build` (-23.03ms) | improvement |
+| `feature_syntax_legacy:50` | 334.8 | 203.4 | -131.46 | -39.3% | `phase.lower` (-46.61ms) | improvement |
+| `feature_syntax_next:10` | 89.3 | 73.5 | -15.79 | -17.7% | `phase.lower` (-9.07ms) | improvement |
+| `feature_syntax_next:100` | 698.9 | 420.9 | -278.03 | -39.8% | `phase.lower` (-125.38ms) | improvement |
+| `feature_syntax_next:25` | 176.6 | 115.6 | -61.00 | -34.5% | `phase.lower` (-35.27ms) | improvement |
+| `feature_syntax_next:50` | 333.0 | 252.5 | -80.46 | -24.2% | `phase.lower` (-55.30ms) | improvement |
+| `feature_ufcs_chains:10` | 46.9 | 35.2 | -11.73 | -25.0% | `phase.materialize` (-3.53ms) | improvement |
+| `feature_ufcs_chains:100` | 94.3 | 63.2 | -31.04 | -32.9% | `phase.elaborate` (-15.26ms) | improvement |
+| `feature_ufcs_chains:25` | 49.8 | 34.1 | -15.76 | -31.6% | `phase.elaborate` (-4.13ms) | improvement |
+| `feature_ufcs_chains:50` | 71.1 | 41.3 | -29.84 | -42.0% | `phase.elaborate` (-7.15ms) | improvement |
+| `poly_const_generics:16` | 265.6 | 143.8 | -121.81 | -45.9% | `phase.materialize` (-50.74ms) | improvement |
+| `poly_const_generics:2` | 86.2 | 53.7 | -32.51 | -37.7% | `phase.materialize` (-8.39ms) | improvement |
+| `poly_const_generics:24` | 370.0 | 206.6 | -163.41 | -44.2% | `phase.materialize` (-64.74ms) | improvement |
+| `poly_const_generics:4` | 110.9 | 70.3 | -40.53 | -36.6% | `phase.materialize` (-13.10ms) | improvement |
+| `poly_const_generics:8` | 156.8 | 96.4 | -60.41 | -38.5% | `phase.materialize` (-21.56ms) | improvement |
+| `poly_explicit_flat:10` | 69.3 | 49.0 | -20.33 | -29.3% | `phase.materialize` (-4.07ms) | improvement |
+| `poly_explicit_flat:100` | 385.5 | 247.4 | -138.05 | -35.8% | `head.build` (-46.03ms) | improvement |
+| `poly_explicit_flat:25` | 124.2 | 83.7 | -40.56 | -32.6% | `parse.rex` (-23.21ms) | improvement |
+| `poly_explicit_flat:50` | 203.5 | 132.0 | -71.50 | -35.1% | `parse.rex` (-23.97ms) | improvement |
+| `poly_explicit_nested:10` | 30.7 | 24.4 | -6.25 | -20.4% | `phase.materialize` (-2.70ms) | improvement |
+| `poly_explicit_nested:12` | 31.8 | 25.1 | -6.72 | -21.1% | `phase.materialize` (-2.72ms) | improvement |
+| `poly_explicit_nested:2` | 33.3 | 28.0 | -5.36 | -16.1% | `phase.materialize` (-2.81ms) | improvement |
+| `poly_explicit_nested:4` | 29.5 | 23.5 | -6.07 | -20.6% | `phase.materialize` (-2.65ms) | improvement |
+| `poly_explicit_nested:6` | 30.0 | 24.0 | -5.96 | -19.9% | `phase.materialize` (-2.69ms) | improvement |
+| `poly_explicit_nested:8` | 30.8 | 24.8 | -6.00 | -19.5% | `phase.materialize` (-2.70ms) | improvement |
+| `poly_infer_flat:10` | 85.5 | 47.1 | -38.37 | -44.9% | `head.build` (-7.88ms) | improvement |
+| `poly_infer_flat:100` | 345.5 | 213.8 | -131.69 | -38.1% | `phase.elaborate` (-49.67ms) | improvement |
+| `poly_infer_flat:25` | 121.7 | 74.3 | -47.46 | -39.0% | `head.build` (-24.43ms) | improvement |
+| `poly_infer_flat:50` | 185.7 | 116.1 | -69.58 | -37.5% | `head.build` (-28.38ms) | improvement |
+| `poly_infer_nested:10` | 154.3 | 23.0 | -131.30 | -85.1% | `phase.elaborate` (-122.72ms) | improvement |
+| `poly_infer_nested:12` | 516.1 | 25.5 | -490.66 | -95.1% | `phase.elaborate` (-485.44ms) | improvement |
+| `poly_infer_nested:2` | 33.6 | 27.2 | -6.37 | -19.0% | `phase.materialize` (-3.13ms) | improvement |
+| `poly_infer_nested:4` | 34.2 | 22.8 | -11.44 | -33.4% | `head.builtins` (-2.89ms) | improvement |
+| `poly_infer_nested:6` | 36.2 | 22.8 | -13.46 | -37.1% | `phase.elaborate` (-6.65ms) | improvement |
+| `poly_infer_nested:8` | 58.4 | 23.1 | -35.35 | -60.5% | `phase.elaborate` (-27.52ms) | improvement |
+| `poly_instantiations:15` | 199.7 | 121.2 | -78.53 | -39.3% | `phase.elaborate` (-21.86ms) | improvement |
+| `poly_instantiations:30` | 344.1 | 218.5 | -125.64 | -36.5% | `phase.elaborate` (-42.50ms) | improvement |
+| `poly_instantiations:5` | 98.7 | 71.5 | -27.19 | -27.6% | `phase.elaborate` (-6.94ms) | improvement |
+| `poly_instantiations:60` | 717.6 | 402.0 | -315.56 | -44.0% | `phase.elaborate` (-138.18ms) | improvement |
+| `poly_nesting_depth:1` | 41.9 | 35.4 | -6.58 | -15.7% | `phase.materialize` (-3.12ms) | improvement |
+| `poly_nesting_depth:12` | 154.3 | 109.0 | -45.37 | -29.4% | `phase.elaborate` (-29.51ms) | improvement |
+| `poly_nesting_depth:2` | 40.0 | 31.6 | -8.37 | -20.9% | `phase.materialize` (-3.05ms) | improvement |
+| `poly_nesting_depth:4` | 64.7 | 38.3 | -26.44 | -40.9% | `phase.materialize` (-3.59ms) | improvement |
+| `poly_nesting_depth:6` | 78.6 | 48.1 | -30.42 | -38.7% | `phase.elaborate` (-4.97ms) | improvement |
+| `poly_nesting_depth:8` | 94.5 | 69.6 | -24.95 | -26.4% | `phase.elaborate` (-6.05ms) | improvement |
+| `scale_monomorphic:10` | 46.2 | 36.0 | -10.23 | -22.1% | `phase.materialize` (-3.35ms) | improvement |
+| `scale_monomorphic:100` | 204.7 | 128.2 | -76.49 | -37.4% | `head.build` (-40.79ms) | improvement |
+| `scale_monomorphic:200` | 416.8 | 272.5 | -144.31 | -34.6% | `head.build` (-73.99ms) | improvement |
+| `scale_monomorphic:25` | 71.1 | 58.8 | -12.37 | -17.4% | `head.build` (-4.14ms) | improvement |
+| `scale_monomorphic:50` | 109.9 | 79.3 | -30.58 | -27.8% | `phase.lower` (-15.97ms) | improvement |

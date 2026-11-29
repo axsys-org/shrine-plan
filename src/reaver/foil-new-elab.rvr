@@ -42,7 +42,9 @@
 (declare-cstr NewCompiler FOIL_NEW_ELAB_ROOT
   [subject tany]
   [world tany]
-  [resolutions (tarr tany)]
+  ;; [rev-list seen-paths-ax]: O(1) prepend per resolution and O(log R)
+  ;; lookup for method-alias preference, converted to a row once at retain.
+  [resolutions tany]
   ;; The visibility inverse as a query (canonical -> written aliases),
   ;; fixed once per compiler from the head it was built over and carried
   ;; row-wrapped ([aliases-of]) so the constructor's WHNF force does not
@@ -54,7 +56,10 @@
   ;; storage root once, not by walking the import DAG for every literal or
   ;; generic specialization. Row-wrapping keeps discovery lazy, like the
   ;; member inverse; declaration passes preserve this same cached root.
-  [system-root tany])
+  [system-root tany]
+  ;; Prefix-indexed lookup over immutable imported layers (row-wrapped for
+  ;; laziness); head writes still check (sut-ax subject) first.
+  [import-finder tany])
 
 (declare-cstr LocalBinding FOIL_NEW_ELAB_ROOT
   [name (tnat 0)]
@@ -68,11 +73,14 @@
   [span tany]
   [name (tarr (tnat 0))])
 
+(define empty-resolutions [0 cairn:empty-ax])
+
 (define compiler-subject NewCompiler.subject)
 (define compiler-world NewCompiler.world)
 (define compiler-with-subject NewCompiler.=subject)
 (define compiler-with-world NewCompiler.=world)
-(define compiler-resolutions NewCompiler.resolutions)
+(define (compiler-resolutions compiler)
+  (rowify (lrev (_0 (NewCompiler.resolutions compiler)))))
 (define compiler-with-resolutions NewCompiler.=resolutions)
 (define compiler-member-inverse NewCompiler.member-inverse)
 
@@ -131,11 +139,23 @@
 (define (lift-world compiler wr)
   [(compiler-with-world (_0 wr) compiler) (_1 wr)])
 
+;; Fast constant lookup: check mutable head layer first, then dispatch directly
+;; into the prefix-indexed immutable import layers without DFS/Slice/Weld.
+(define (compiler-get-const path compiler)
+  (define sut (compiler-subject compiler))
+  (define (find-one k)
+    (let ((head (cairn:getax k (sut-ax sut))))
+      (If head head ((_0 (NewCompiler.import-finder compiler)) k))))
+  (If (ty-ap-path? path)
+    (let ((direct (find-one path)))
+      (Ifz direct (find-one (ty-ap-base path)) direct))
+    (find-one path)))
+
 ;; A declaration which failed to elaborate is poisoned with a TC_MEAN entry
 ;; (see run-decl-pass below).  References must fail with a readable cascade
 ;; diagnostic instead of consuming the poison as a type.
 (define (failed-declaration? compiler path)
-  (define hit (get-const path (compiler-subject compiler)))
+  (define hit (compiler-get-const path compiler))
   (And hit
     (Eq "TC_MEAN" (Hd (entry-tc path (unpin-soft (_0 hit)))))))
 
@@ -293,9 +313,10 @@
   (If (Sz root) root 0))
 
 (define (compiler-for subject)
-  ($NewCompiler subject (world-from-subject subject) []
+  ($NewCompiler subject (world-from-subject subject) empty-resolutions
     [(foil-subject:vis-aliases subject)]
-    [(resolve-system-root subject)]))
+    [(resolve-system-root subject)]
+    [(foil-subject:make-import-finder subject)]))
 
 ;; compiler-for-mounts :: Row [LayerRoot Spell] -> Subject -> NewCompiler
 ;;
@@ -303,9 +324,10 @@
 ;; module driver's): aliases come from the mount table instead of inverting
 ;; every name in the import closure.  See foil-subject:mount-aliases.
 (define (compiler-for-mounts mounts subject)
-  ($NewCompiler subject (world-from-subject subject) []
+  ($NewCompiler subject (world-from-subject subject) empty-resolutions
     [(foil-subject:mount-aliases mounts (foil-subject:sut-visible subject))]
-    [(resolve-system-root subject)]))
+    [(resolve-system-root subject)]
+    [(foil-subject:make-import-finder subject)]))
 
 ;; compiler-for-with :: TypeWorld -> Subject -> NewCompiler
 ;;
@@ -314,9 +336,10 @@
 ;; cache row's lazily shared copy) instead of re-deriving it per
 ;; expression.
 (define (compiler-for-with world subject)
-  ($NewCompiler subject world []
+  ($NewCompiler subject world empty-resolutions
     [(foil-subject:vis-aliases subject)]
-    [(resolve-system-root subject)]))
+    [(resolve-system-root subject)]
+    [(foil-subject:make-import-finder subject)]))
 
 
 (define (normalize-tc compiler tc)
@@ -382,12 +405,13 @@
     compiler
     (let ((res (foil-env:resolve written environment)))
       (If (foil-env:res-known? res)
-        (compiler-with-resolutions
-          (snoc
-            (foil-env:make-resolution (env-span env) written
-              (foil-env:res-from res) (foil-env:res-tag res))
-            (compiler-resolutions compiler))
-          compiler)
+        (let* ((rs (NewCompiler.resolutions compiler))
+               (item
+                 (foil-env:make-resolution (env-span env) written
+                   (foil-env:res-from res) (foil-env:res-tag res))))
+          (compiler-with-resolutions
+            [(lcons item (_0 rs)) (cairn:putax written 1 (_1 rs))]
+            compiler))
         compiler))))
 
 ;; Method dispatch selects a canonical (occasionally unit-qualified)
@@ -398,37 +422,32 @@
 ;; writtens: the member's written aliases (the visibility inverse row
 ;; for its canonical key) — already filtered, no index scan here.
 (define (record-member-resolution compiler env member writtens)
-  (define subject (compiler-subject compiler))
-  (Ifz (Sz writtens)
+  (define n (Sz writtens))
+  (Ifz n
     compiler
-    (let* ((root (sut-root subject))
-           (sources
-             (map
-               (lambda (written)
-                 (If (foil-env:path-prefix? root written)
-                   (drop (Sz root) written)
-                   written))
-               writtens))
-           (prior (compiler-resolutions compiler))
-           (preferred
-             (find
-               (lambda (source)
-                 (let ((parent (Ifz (Sz source) [] (Init source))))
-                   (Truth
-                     (find
-                       (lambda (resolution)
-                         (Or
-                           (Equal source
-                             (foil-env:resolution-path resolution))
-                           (Equal parent
-                             (foil-env:resolution-path resolution))))
-                       prior))))
-               sources))
-           (source
-             (Ifz preferred (Ifz (Sz sources) 0 [(_0 sources)]) preferred)))
-      (Ifz source
-        compiler
-        (record-resolution compiler env (_0 source))))))
+    (let* ((subject (compiler-subject compiler))
+           (root (sut-root subject))
+           (strip-root
+             (lambda (written)
+               (If (foil-env:path-prefix? root written)
+                 (drop (Sz root) written)
+                 written))))
+      (If (Eq 1 n)
+        (record-resolution compiler env (strip-root (_0 writtens)))
+        (let* ((sources (map strip-root writtens))
+               (seen (_1 (NewCompiler.resolutions compiler)))
+               (preferred
+                 (find
+                   (lambda (source)
+                     (Or (cairn:getax source seen)
+                       (let ((parent (Ifz (Sz source) [] (Init source))))
+                         (cairn:getax parent seen))))
+                   sources))
+               (source
+                 (Ifz preferred (Ifz (Sz sources) 0 [(_0 sources)]) preferred)))
+          (Ifz source
+            compiler
+            (record-resolution compiler env (_0 source))))))))
 
 (define (const-surface-argument compiler env arg)
   (define tag (_0 arg))
@@ -462,7 +481,7 @@
       (let* ((path0
                (If (Eq tag "s_var") [(_1 arg)] (surf-ref-path arg)))
              (path (type-path compiler path0)))
-        (If (get-const path (compiler-subject compiler))
+        (If (compiler-get-const path compiler)
           (nt:const-arg path)
           (new-elab-error env "unbound const argument reference" arg))))
     (else
@@ -710,21 +729,32 @@
 ;;; Value lookup and checking ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (find-local env name)
-  (define hit
-    (find-idx (lambda (binding) (Eq name (local-name binding)))
-      (env-locals env)))
-  (And hit [(_0 hit) (Ix (_0 hit) (env-locals env))]))
+  (define locals (env-locals env))
+  (define n (Sz locals))
+  (define (go i)
+    (If (Ge i n) 0
+      (let ((binding (Ix i locals)))
+        (If (Eq name (local-name binding)) [i binding] (go (Inc i))))))
+  (go 0))
 
-;; The already-canonical entry point: unit-qualified member keys (a
-;; mounted type's methods) must not pass through canon-path again, which
-;; would bounce them off the visibility index.
-(define (global-reference-canonical compiler env path)
+;; The already-canonical entry point with pre-fetched subject hit: unit-qualified
+;; member keys (a mounted type's methods) must not pass through canon-path again,
+;; which would bounce them off the visibility index.
+(define (global-reference-canonical-hit compiler env path hit)
   (define world (compiler-world compiler))
-  ;; One lookup serves poison checking, presence checking and decoding.
-  ;; Imported entries are immutable; no cross-compilation state is retained.
-  (define hit (get-const path (compiler-subject compiler)))
   (define raw (And hit (entry-tc path (unpin-soft (_0 hit)))))
+  (define rtag (And raw (Hd raw)))
   (cond
+    ;; Fast path: stored non-type, non-poison value entries cannot be bound in
+    ;; TypeWorld and already carry validated type annotations.
+    ((And hit (And (Ne "TC_TYP" rtag) (Ne "TC_MEAN" rtag)))
+      (If (prototype-tc? raw)
+        (new-elab-error env
+          "forward reference requires an explicit type annotation" path)
+        [compiler
+         (If (Or (Eq "TC_FFI" rtag) (Eq "TC_LIT" rtag))
+           raw
+           (tc-global (tc-ty raw) path))]))
     ((nt:type-bound? world path)
       (let* ((lr (nt:lookup-type-entry world path))
              (entry (_1 lr))
@@ -734,30 +764,38 @@
                  (nt:type-ref path)
                  scm)))
         [(compiler-with-world (_0 lr) compiler) (tc-typ inner)]))
-    ((And hit (Eq "TC_MEAN" (Hd raw)))
+    ((And hit (Eq "TC_MEAN" rtag))
       (new-elab-error env
         "reference to a declaration that failed to elaborate" path))
     (hit
-      (let* ((nr (normalize-tc compiler raw))
-             (tc (_1 nr)))
-        (If (prototype-tc? tc)
-          (new-elab-error env
-            "forward reference requires an explicit type annotation" path)
-          [(_0 nr)
-           (If (Or (Eq "TC_FFI" (Hd tc)) (Eq "TC_LIT" (Hd tc)))
-             tc
-             (tc-global (tc-ty tc) path))])))
+      (If (prototype-tc? raw)
+        (new-elab-error env
+          "forward reference requires an explicit type annotation" path)
+        [compiler
+         (If (Or (Eq "TC_FFI" rtag) (Eq "TC_LIT" rtag))
+           raw
+           (tc-global (tc-ty raw) path))]))
     (else (new-elab-error env "unbound reference" path))))
 
-(define (global-reference compiler env path0)
-  (define canonical (type-path compiler path0))
+(define (global-reference-canonical compiler env path)
+  (global-reference-canonical-hit compiler env path
+    (compiler-get-const path compiler)))
+
+(define (global-reference-resolved compiler env path0 canonical hit)
   ;; Visibility tombstones are internal. Diagnose the spelling the author
   ;; actually used, not the sentinel installed for a hidden/cut reference.
   (If (Equal canonical ["/foil-env/unbound"])
     (new-elab-error env "unbound reference" path0)
     (flow compiler
-      ((tc (global-reference-canonical compiler env canonical)))
+      ((tc (global-reference-canonical-hit compiler env canonical hit)))
       [(record-resolution compiler env path0) tc])))
+
+(define (global-reference compiler env path0)
+  (define canonical (type-path compiler path0))
+  (If (Equal canonical ["/foil-env/unbound"])
+    (new-elab-error env "unbound reference" path0)
+    (global-reference-resolved compiler env path0 canonical
+      (compiler-get-const canonical compiler))))
 
 ;; An aura'd nat type (str, sym, nat/<aura>): the refinement an
 ;; explicit ^ cast may claim for any nat.
@@ -1141,7 +1179,7 @@
   (define key (Weld path ["try_from_pail"]))
   (define env (env-with-name path empty-env))
   (need env
-    (And (Nil (includes (Equal key) declared))
+    (And (Nil (cairn:getax key declared))
       (Nil (includes
         (lambda (item) (Equal "try_from_pail" (nt:row-item-face item)))
         (nt:row-items row))))
@@ -1191,7 +1229,7 @@
            (typ (nt:tfun [(nt:type-ref (system-path c1 ["str"]))]
                   (nt:type-app (system-path c1 ["maybe"]) [(nt:type-arg self-ty)])))
            (options (option-brands c1)))
-      (need env (Nil (includes (Equal key) declared))
+      (need env (Nil (cairn:getax key declared))
         ["derived enum reader collides with a declaration" (print-path key)]
         ["enum" (print-path path)])
       (define checked
@@ -1226,7 +1264,7 @@
   (define options (option-brands compiler))
   (define (derived-key stem tag)
     (define key (Weld path [(strWeld stem tag)]))
-    (need env (Nil (includes (Equal key) declared))
+    (need env (Nil (cairn:getax key declared))
       ["derived union member collides with a declaration - rename the declared member"
        (print-path key)]
       ["union" (print-path path)])
@@ -1273,31 +1311,39 @@
   (define (check-value compiler env surf expected)
     (define r (elab-value-go compiler (env-with-goal expected env) surf))
     (define tc (_1 r))
-    (define c1
-      (ensure-subtype (_0 r) env (tc-ty tc) expected "type mismatch"))
-    [c1 (set-tc-ty expected tc)])
+    (define ty (tc-ty tc))
+    (If (Equal ty expected)
+      r
+      (let ((c1 (ensure-subtype (_0 r) env ty expected "type mismatch")))
+        [c1 (set-tc-ty expected tc)])))
   (define (elab-values-reusing compiler env surfs goals pre)
-    (need env (Or (Nil goals) (Eq (Sz surfs) (Sz goals)))
-      "argument arity mismatch" ["want" (Sz goals) "got" (Sz surfs)])
-    (nt:thread-map
-      (lambda (c idx)
-        (let ((surf (Ix idx surfs))
-              (goal (If goals (Ix idx goals) 0))
-              (cached (If pre (Ix idx pre) 0)))
-          (If goals
-            (If cached
-              (let* ((tc (_0 cached))
-                     (sr (nt:subtype (compiler-world c) (tc-ty tc) goal))
-                     (c1 (compiler-with-world (_0 sr) c)))
-                (If (_1 sr)
-                  [c1 (set-tc-ty goal tc)]
-                  (check-value c1 env surf goal)))
-              (check-value c env surf goal))
-            (If cached
-              [c (_0 cached)]
-              (elab-value-go c (clear-goal env) surf)))))
-      compiler
-      (gen (Sz surfs) (lambda (i) i))))
+    (define n (Sz surfs))
+    (need env (Or (Nil goals) (Eq n (Sz goals)))
+      "argument arity mismatch" ["want" (Sz goals) "got" n])
+    (Ifz n
+      [compiler []]
+      (nt:thread-map
+        (lambda (c idx)
+          (let ((surf (Ix idx surfs))
+                (goal (If goals (Ix idx goals) 0))
+                (cached (If pre (Ix idx pre) 0)))
+            (If goals
+              (If cached
+                (let* ((tc (_0 cached))
+                       (ty (tc-ty tc)))
+                  (If (Equal ty goal)
+                    [c tc]
+                    (let* ((sr (nt:subtype (compiler-world c) ty goal))
+                           (c1 (compiler-with-world (_0 sr) c)))
+                      (If (_1 sr)
+                        [c1 (set-tc-ty goal tc)]
+                        (check-value c1 env surf goal)))))
+                (check-value c env surf goal))
+              (If cached
+                [c (_0 cached)]
+                (elab-value-go c (clear-goal env) surf)))))
+        compiler
+        (gen n (lambda (i) i)))))
   (define (elab-values compiler env surfs goals)
     (elab-values-reusing compiler env surfs goals 0))
   ;; Apply a monomorphic callee.  An under-application is a partial
@@ -1811,11 +1857,16 @@
     (define arm-tcs (map (Ix 0) infos))
     (define arm-keys (map (Ix 1) infos))
     ;; Equal keys dispatch identically, so a later duplicate is dead code.
-    (define (dup? keys)
-      (Ifz (Sz keys) 0
-        (Or (includes (Equal (_0 keys)) (drop 1 keys))
-          (dup? (drop 1 keys)))))
-    (need env (Nil (dup? arm-keys))
+    ;; Build one AX set of arm keys for both duplicate detection and coverage.
+    (define arm-key-res
+      (foldl
+        (lambda (st k)
+          (If (cairn:getax k (_0 st))
+            [(_0 st) 1]
+            [(cairn:putax k 1 (_0 st)) (_1 st)]))
+        [cairn:empty-ax 0] arm-keys))
+    (define arm-key-set (_0 arm-key-res))
+    (need env (Nil (_1 arm-key-res))
       "match arm unreachable (an earlier arm already matches everything it matches)"
       arm-keys)
     (define no-heir? (Eq foil-no-heir fall))
@@ -1823,7 +1874,7 @@
       (Ifz opt-keys
         ["(the open pail universe)"]
         (filter
-          (lambda (k) (Or (Nil k) (Nil (includes (Equal k) arm-keys))))
+          (lambda (k) (Or (Nil k) (Nil (cairn:getax k arm-key-set))))
           opt-keys)))
     (need env (Nil (And no-heir? (Sz uncovered)))
       "non-exhaustive match" ["missing" uncovered])
@@ -1998,46 +2049,62 @@
     ;; state.
     (define aliases-of (_0 (compiler-member-inverse compiler)))
     (define (extension-member nominal)
-      (define (try-written written)
-        (let ((m (cairn:getax (Weld written [name]) vis)))
-          (And m (And (get-const (_0 m) subject) (_0 m)))))
-      (let ((hit (find (lambda (w) (Truth (try-written w))) (aliases-of nominal))))
-        (If hit (try-written (_0 hit)) 0)))
-    (define (visible-canonical? key)
-      (Truth (Sz (aliases-of key))))
+      (define als (aliases-of nominal))
+      (define n (Sz als))
+      (define (go i)
+        (If (Ge i n) 0
+          (let ((m (cairn:getax-prefix (Ix i als) [name] vis)))
+            (If m
+              (let ((hit (compiler-get-const (_0 m) compiler)))
+                (If hit [(_0 m) hit 0] (go (Inc i))))
+              (go (Inc i))))))
+      (go 0))
+    ;; Returns [member-path stored-hit precomputed-aliases-or-0] or 0.
     (define (member-for nominal)
       (And nominal
         (let* ((raw (snoc name nominal))
-               (stored (get-const raw subject)))
+               (stored (compiler-get-const raw compiler)))
           (cond
             ;; Legacy subjects infer visibility from storage: probe the
             ;; raw key, then the canonical spelling.
             ((Nil vis)
               (If stored
-                raw
-                (let ((mp (canon-path raw subject)))
-                  (And (get-const mp subject) mp))))
+                [raw stored []]
+                (let* ((mp (canon-path raw subject))
+                       (hit (compiler-get-const mp compiler)))
+                  (And hit [mp hit []]))))
             ;; A stored canonical key is admissible only through a
             ;; written alias: hidden transitive linking storage must
             ;; not leak methods into scope.
-            ((And stored (visible-canonical? raw)) raw)
+            (stored
+              (let ((al (aliases-of raw)))
+                (If (Sz al)
+                  [raw stored al]
+                  (let* ((mp (If (sut-context subject)
+                               (resolve-source-path raw subject)
+                               (canon-path raw subject)))
+                         (hit (If (Equal mp ["/foil-env/unbound"]) 0
+                                (compiler-get-const mp compiler)))
+                         (ext (Ifz hit (extension-member nominal) 0)))
+                    (cond
+                      (hit [mp hit 0])
+                      (ext ext)
+                      (else
+                        ;; The detail row leads with the legacy tag so
+                        ;; tooling that scans error trees by head keeps
+                        ;; recognizing the fence.
+                        (new-elab-error env "no source-visible method"
+                          ["no source-visible method"
+                           ["method" name] ["receiver" nominal]])))))))
             (else
               (let* ((mp (If (sut-context subject)
                            (resolve-source-path raw subject)
                            (canon-path raw subject)))
-                     (hit (And (get-const mp subject) mp))
-                     (ext (Ifz hit (extension-member nominal) 0)))
-                (cond
-                  (hit hit)
-                  (ext ext)
-                  (stored
-                    ;; The detail row leads with the legacy tag so
-                    ;; tooling that scans error trees by head keeps
-                    ;; recognizing the fence.
-                    (new-elab-error env "no source-visible method"
-                      ["no source-visible method"
-                       ["method" name] ["receiver" nominal]]))
-                  (else 0))))))))
+                     (hit (If (Equal mp ["/foil-env/unbound"]) 0
+                            (compiler-get-const mp compiler))))
+                (If hit
+                  [mp hit 0]
+                  (extension-member nominal))))))))
     ;; A transparent alias contributes its own members first, then
     ;; unfolds one weak-head layer at a time so the target's method set
     ;; (and, transitively, the builtin structural namespaces) is
@@ -2051,11 +2118,15 @@
     ;; payload with one projection per unwrapped layer; the bare-global
     ;; fallback ([0 []]) takes the receiver as written.
     (define (resolve c t depth)
-      (define member (member-for (nominal-of t)))
+      (define mres (member-for (nominal-of t)))
       (cond
-        (member
-          (let ((gr (global-reference-canonical c env member)))
-            [(record-member-resolution (_0 gr) env member (aliases-of member))
+        (mres
+          (let* ((member (_0 mres))
+                 (mhit (_1 mres))
+                 (mal (_2 mres))
+                 (gr (global-reference-canonical-hit c env member mhit))
+                 (writtens (If mal mal (aliases-of member))))
+            [(record-member-resolution (_0 gr) env member writtens)
              (_1 gr) t [1 []]]))
         ;; A brand (one faceless item) forwards to its payload: the
         ;; member resolves against the item's type and the receiver is
@@ -2190,7 +2261,8 @@
              (gc (_0 gv))
              (goal (_1 gv))
              (iota-goal? (And goal
-               (Equal (nt:relocate-type (system-path compiler) iota-body) goal)))
+               (And (nt:sum-type? goal)
+                 (Equal (nt:relocate-type (system-path compiler) iota-body) goal))))
              (aura-goal
                (If (And goal
                      (And (nt:nat-type? goal)
@@ -2240,21 +2312,24 @@
               ;; constructs even when a local carries a .lock field;
               ;; a bare face only captures names the namespace cannot
               ;; see.
-              (let* ((gpath
-                       (type-path compiler [(_1 surf)]))
-                     (bound
-                       (Or
-                         (nt:type-bound?
-                           (compiler-world compiler) gpath)
-                         (get-const gpath (compiler-subject compiler)))))
-                (If bound
-                  (global-reference compiler env [(_1 surf)])
-                  (let ((fr
-                          (local-face-reference compiler env (_1 surf))))
-                    (If fr
-                      fr
-                      (global-reference compiler env
-                        [(_1 surf)]))))))))))
+              (let* ((name (_1 surf))
+                     (path0 [name])
+                     (gpath (type-path compiler path0))
+                     (unbound-tomb? (Equal gpath ["/foil-env/unbound"]))
+                     (hit
+                       (If unbound-tomb? 0
+                         (compiler-get-const gpath compiler))))
+                (cond
+                  (hit
+                    (global-reference-resolved compiler env path0 gpath hit))
+                  ((And (Nil unbound-tomb?)
+                     (nt:type-bound? (compiler-world compiler) gpath))
+                    (global-reference-resolved compiler env path0 gpath 0))
+                  (else
+                    (let ((fr (local-face-reference compiler env name)))
+                      (If fr
+                        fr
+                        (new-elab-error env "unbound reference" path0)))))))))))
     ;; ^ T v: v elaborates at goal T and must fit it.  One coercion
     ;; lives here and nowhere else: when T views to an aura'd nat
     ;; (str, sym, nat/<aura>) any nat fits.  The aura is a refinement
@@ -2702,9 +2777,10 @@
       ;; declaration's Try (see run-decl-pass); an unforced error would
       ;; otherwise fire in whichever neighbor demands it first.
       (Seq (DeepSeq scm 1)
-        ($NewCompiler subject1 world1 (compiler-resolutions compiler)
+        ($NewCompiler subject1 world1 (NewCompiler.resolutions compiler)
           (compiler-member-inverse compiler)
-          (NewCompiler.system-root compiler))))))
+          (NewCompiler.system-root compiler)
+          (NewCompiler.import-finder compiler))))))
 
 (define (refine-type-declaration compiler row)
   (define path (root-path (compiler-subject compiler) (_1 row)))
@@ -2738,9 +2814,10 @@
                (gen-accessors path scm subject1)
                subject1)))
       (Seq (DeepSeq scm 1)
-        ($NewCompiler subject2 world1 (compiler-resolutions compiler)
+        ($NewCompiler subject2 world1 (NewCompiler.resolutions compiler)
           (compiler-member-inverse compiler)
-          (NewCompiler.system-root compiler))))))
+          (NewCompiler.system-root compiler)
+          (NewCompiler.import-finder compiler))))))
 
 ;; Between refine and seed-value: records get T/try_from_pail and
 ;; unions get S/is_c, S/try_c, and nullary enums S/read_str. This must follow
@@ -3030,7 +3107,10 @@
   (define seeded-types (ez "e-seed-types" (run-pass seed-type-declaration state0 decls)))
   (define refined-types (ez "e-refine-types" (run-pass refine-type-declaration seeded-types decls)))
   ;; derived union members: after every refine, before seed-value
-  (define declared (map (lambda (r) (root-path base-subject (_1 r))) decls))
+  (define declared
+    (foldl
+      (lambda (acc r) (cairn:putax (root-path base-subject (_1 r)) 1 acc))
+      cairn:empty-ax decls))
   (define derived-sums
     (ez "e-derive-sums"
       (run-pass (derive-type-members-pass declared) refined-types decls)))
