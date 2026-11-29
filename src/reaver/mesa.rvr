@@ -45,11 +45,14 @@
 (define (config limits bounds)
   (#let ((base (made (call "MesaConfig" 0 0))))
     (#let ((fields (told (call "MesaConfigFields" [base] 0))))
-      (made (call "MesaConfig" 0
-              (Up 13 (Ix 6 bounds) (Up 12 (Ix 5 bounds) (Up 11 (Ix 4 bounds)
-                (Up 8 (Ix 3 bounds) (Up 6 (Ix 2 bounds)
-                  (Up 4 (Ix 1 bounds) (Up 3 (Ix 0 bounds)
-                    (Up 0 limits fields)))))))))))))
+      ;; The defaults are read before their config is closed.
+      (Seq fields
+        (Seq (call "MesaClose" [base] 0)
+          (made (call "MesaConfig" 0
+                  (Up 13 (Ix 6 bounds) (Up 12 (Ix 5 bounds) (Up 11 (Ix 4 bounds)
+                    (Up 8 (Ix 3 bounds) (Up 6 (Ix 2 bounds)
+                      (Up 4 (Ix 1 bounds) (Up 3 (Ix 0 bounds)
+                        (Up 0 limits fields)))))))))))))))
 
 ;; Makes an engine for one world. The engine holds no key of the world: it is
 ;; closed until the world's keys activate it (activate). It learns each peer
@@ -163,13 +166,6 @@
                   [[(word "ReplaceAttachment" 17) peer-id 0 generation 1]]))
     0 1))
 
-;; A packet the foot itself made (a hint) goes to the socket as it is.
-(define (send made-endpoint peer-id attachment packet)
-  (#let ((reply (call "MesaEndpointStep" [made-endpoint]
-                  [[[(word "Send" 4) peer-id attachment packet]]])))
-    (If (Ix 0 reply) 0
-      (#let ((result (Ix 0 (Ix 1 reply))))
-        (If (Ix 0 result) 0 (If (Ix 1 result) 0 1))))))
 ;; The packets the socket holds, at most 64, each as [peer attachment bytes].
 ;; The endpoint tells the peer from the packet's source address. A packet
 ;; from an address that is not a route is not given as a packet. When the
@@ -193,13 +189,17 @@
 ;; and rift it accepted, the domains, and each block. Its checkpoint is a
 ;; file outside the world's store. A change is on disk before Mesa uses it:
 ;; the checkpoint goes to the file, and then the authority is told (settle).
+;; settle gives 0, or the reason the file was not written or the authority
+;; was not told. The change then stays uncommitted in the authority, and the
+;; next change that is settled holds it.
 (define (settle made-authority file data)
   (#let ((pending (Ix 1 data)))
     (If (IsNat pending) 0
-      (Seq (ok (call "MesaPersist" 0 [file (Ix 2 pending)]))
-        (Seq (ok (call "MesaAuthorityStep" [made-authority]
-                   [[[(word "Commit" 6) (Ix 0 (Ix 0 pending)) (Ix 1 (Ix 0 pending))]]]))
-          0)))))
+      (#let ((written (call "MesaPersist" 0 [file (Ix 2 pending)])))
+        (If (Ix 0 written) (Ix 1 written)
+          (#let ((kept (call "MesaAuthorityStep" [made-authority]
+                         [[[(word "Commit" 6) (Ix 0 (Ix 0 pending)) (Ix 1 (Ix 0 pending))]]])))
+            (If (Ix 0 kept) (Ix 1 kept) 0)))))))
 ;; Tells the authority the time and gives it one command. It gives the
 ;; authority's reason when the command was refused, or 0 when it was accepted
 ;; and the change is on disk.
@@ -209,7 +209,7 @@
     (#let ((results (Ix 0 data)))
       (#let ((result (Ix (Dec (Sz results)) results)))
         (If (Ix 0 result) (Ix 1 result)
-          (Seq (settle made-authority file data) 0))))))
+          (settle made-authority file data))))))
 ;; Says whether Mesa takes an authority checkpoint: 0, or the reason. A
 ;; caller asks before it makes the authority, so a damaged file stops the
 ;; foot with a reason and nothing starts as if the file were missing.
@@ -251,6 +251,26 @@
             [(word "Accept" 6) (Ix 0 data) [peer-id domain life rift key (bar 0 0)]]))))))
 (define (block made-authority file now peer-id blocked)
   (rule made-authority file now [(word "Block" 5) peer-id blocked]))
+;; Lifts the block of a world and asks the authority to accept a key, life
+;; and rift for it, as one change. 0 when the authority holds that point and
+;; the change is on disk. Otherwise the reason, and the world is blocked as
+;; before: the file never says that the world is free with its old key.
+(define (last-of data)
+  (#let ((results (Ix 0 data)))
+    (Ix (Dec (Sz results)) results)))
+(define (readmit made-authority file now peer-id domain life rift key)
+  (#let ((lifted (told (call "MesaAuthorityStep" [made-authority]
+                         [[[(word "Advance" 7) now] [(word "Block" 5) peer-id 0]]]))))
+    (If (Ix 0 (last-of lifted)) (Ix 1 (last-of lifted))
+      (#let ((standing (told (call "MesaAuthorityPeer" [made-authority] [peer-id]))))
+        (#let ((asked (told (call "MesaAuthorityStep" [made-authority]
+                              [[[(word "Accept" 6) (Ix 0 standing)
+                                 [peer-id domain life rift key (bar 0 0)]]]]))))
+          (If (Ix 0 (last-of asked))
+            (#let ((back (told (call "MesaAuthorityStep" [made-authority]
+                                 [[[(word "Block" 5) peer-id 1]]]))))
+              (Seq (settle made-authority file back) (Ix 1 (last-of asked))))
+            (settle made-authority file asked)))))))
 ;; Gives the engine what the authority holds of each peer. The engine stops
 ;; every read of a peer whose credential changed.
 (define (sync made-authority made-engine made-endpoint peers)
@@ -286,14 +306,15 @@
   (#let ((offer (call "MesaKeysStep" [made-keys made-authority] [(word "Prepare" 7) version])))
     (If (Ix 0 offer) [[5 0 0 (Ix 1 offer)]]
       (#let ((token (Ix 0 (Ix 1 offer))))
-        (Seq (ok (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))]))
-          (#let ((kept (call "MesaKeysStep" [made-keys made-authority]
-                         [(word "Commit" 6) (Ix 0 token) (Ix 1 token)])))
-            (If (Ix 0 kept) [[5 0 0 (Ix 1 kept)]]
-              (#let ((synced (call "MesaKeysSync"
-                               [made-keys made-authority made-engine made-endpoint] 0)))
-                (If (Ix 0 synced) [[5 0 0 (Ix 1 synced)]]
-                  (Weld (acts-of [(Ix 0 (Ix 1 synced))]) [[6 (Ix 1 token) 0 0]]))))))))))
+        (#let ((written (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))])))
+          (If (Ix 0 written) [[5 0 0 (Ix 1 written)]]
+            (#let ((kept (call "MesaKeysStep" [made-keys made-authority]
+                           [(word "Commit" 6) (Ix 0 token) (Ix 1 token)])))
+              (If (Ix 0 kept) [[5 0 0 (Ix 1 kept)]]
+                (#let ((synced (call "MesaKeysSync"
+                                 [made-keys made-authority made-engine made-endpoint] 0)))
+                  (If (Ix 0 synced) [[5 0 0 (Ix 1 synced)]]
+                    (Weld (acts-of [(Ix 0 (Ix 1 synced))]) [[6 (Ix 1 token) 0 0]])))))))))))
 ;; Retires an old version of the key and removes its file. It gives the
 ;; manifest revision, or 0 when the keys did not retire it. Mesa closes the
 ;; engine at every manifest change, so the caller activates the key again
@@ -312,12 +333,14 @@
           (Seq (call "MesaRemove" 0 [ring 0]) 0))
         0)
       (#let ((token (Ix 0 (Ix 1 offer))))
-        (Seq (ok (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))]))
-          (Seq (ok (call "MesaKeysStep" [made-keys made-authority]
-                     [(word "Commit" 6) (Ix 0 token) (Ix 1 token)]))
-            (Seq (call "MesaKeysStep" [made-keys made-authority] [(word "Delete" 6) version])
-              (Seq (call "MesaRemove" 0 [ring 0])
-                (Ix 1 token)))))))))
+        (#let ((written (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))])))
+          (If (Ix 0 written) 0
+            (#let ((kept (call "MesaKeysStep" [made-keys made-authority]
+                           [(word "Commit" 6) (Ix 0 token) (Ix 1 token)])))
+              (If (Ix 0 kept) 0
+                (Seq (call "MesaKeysStep" [made-keys made-authority] [(word "Delete" 6) version])
+                  (Seq (call "MesaRemove" 0 [ring 0])
+                    (Ix 1 token)))))))))))
 ;; What this world and one accepted peer share is in the engine. Mesa seals a
 ;; name with it: the two worlds get the same sealed name, and nobody else can
 ;; make or read it. Mesa encrypts a page with it under the page's sealed name.

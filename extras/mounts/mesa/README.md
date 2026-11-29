@@ -47,6 +47,9 @@ signed the proof. A stranger that passes is recorded where its card would be, as
 A knock makes nobody a peer and lets nothing in. Someone accepts the stranger by writing its card from what
 the knock says. Nothing of a stranger reaches the world before that.
 
+Anyone can make a key and knock, so a world keeps at most 64 knocks. When it holds that many, a new stranger is
+not recorded until someone removes a knock or accepts one and removes it.
+
 Two limits:
 
 - the world that speaks first needs the other world's card, with its key. Only the world that is spoken to
