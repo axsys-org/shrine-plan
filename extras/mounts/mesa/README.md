@@ -21,10 +21,8 @@ So at life 1 nobody can put a wrong key on a card.
 ## After the first key, identity is a trusted setup
 
 **Whoever writes a later key on a peer's card decides that it is the peer's.** A person, a script or a hand
-writes each card. The foot hands the card to Mesa and Mesa accepts it. There is no verifier and no first
-contact, so:
+writes each card. The foot hands the card to Mesa and Mesa accepts it. There is no verifier, so:
 
-- a world with no card is not heard
 - when a peer changes its key, someone has to write the new key on its card, and nothing from that peer lands
   until they do
 - a wrong key written at a later life is accepted, and the right key then needs a life after that
@@ -36,6 +34,25 @@ What Mesa does with the keys: it signs every public page with the world's key, a
 from a peer against the key it accepted for that peer (`mesa-jael`). A page for one peer is checked with a
 secret the two worlds share, which Mesa makes from their keys. The rules of this mount sign nothing and check
 no signature.
+
+## First contact
+
+A world with no card here can knock. When it hints this world, the hint comes from an address that no card
+names. The foot's socket keeps the packet from the engine and asks that address for a proof: the stranger's
+pass, signed by the stranger's key. Mesa checks that the pass gives the stranger's name and that its key
+signed the proof. A stranger that passes is recorded where its card would be, as `knock`:
+
+- `/<self>/io/mesa/<stranger>/knock`: its `key`, the `life` of that key, and the `host` and `port` it spoke from
+
+A knock makes nobody a peer and lets nothing in. Someone accepts the stranger by writing its card from what
+the knock says. Nothing of a stranger reaches the world before that.
+
+Two limits:
+
+- the world that speaks first needs the other world's card, with its key. Only the world that is spoken to
+  learns the key from the proof
+- the proof holds for the first key. After a stranger changed its key, its proof shows a key that the name
+  alone does not give, and whoever accepts it trusts that key
 
 ## What it does
 
@@ -84,7 +101,7 @@ not start. It says why and overwrites nothing.
   bytes. A page for one peer has no signature at all. Mesa checks it with the secret the two worlds share, so
   either of them could have made it. The smallest fix is in libmesa: a finished read of a public page that also
   gives its signature. Shrine makes no signatures of its own in their place.
-- **No verifier, no first contact.** See the second section.
+- **No verifier.** See the second section. First contact covers the first key only.
 - **The private key is on the machine.** It is a file only the runtime reads, and it is in the runtime's
   memory. Someone who takes over the host can take it. There is no signer outside the process.
 - **The key files travel with the folder.** Restoring only the store (the folder `snap`) leaves them alone, so
