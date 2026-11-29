@@ -129,17 +129,6 @@
 (define (type-error what detail)
   (error ["foil-new-types" what detail]))
 
-;; Thread a state value through a per-item step which returns [state item].
-;; This is the calling convention used throughout this kernel and the
-;; surface elaborator; thread-map replaces the hand-written fold plumbing
-;; that convention otherwise forces at every call site.
-(define (thread-map f state xs)
-  (foldl
-    (lambda (acc x)
-      (let ((r (f (_0 acc) x)))
-        [(_0 r) (snoc (_1 r) (_1 acc))]))
-    [state []] xs))
-
 ;; Unit-qualified storage keys carry a content pin as a segment, so path
 ;; segments are naturals or pins.
 (define (path-segment? seg) (Or (IsNat seg) (IsPin seg)))
@@ -208,21 +197,12 @@
 (define (monotype? typ)
   (define tag (type-node-tag typ))
   (Ifz tag 0
-    (Or (Eq tag tpath-pax)
-      (Or (Eq tag tnat-pax)
-        (Or (Eq tag tfun-pax)
-          (Or (Eq tag trow-pax)
-            (Or (Eq tag tsum-pax)
-              (Or (Eq tag tarr-pax)
-                (Or (Eq tag "/foil/new-types/tyvar")
-                  (Or (Eq tag "/foil/new-types/tyapp")
-                    (Or (Eq tag tconst-pax)
-                      (Or (Eq tag tany-pax)
-                        (Or (Eq tag trow-item-pax)
-                          (Or (Eq tag tpail-pax)
-                            (Or (Eq tag tpin-pax)
-                              (Or (Eq tag tbot-pax)
-                                (Eq tag "/foil/new-types/constvar")))))))))))))))))
+    (switch tag
+      ([tpath-pax tnat-pax tfun-pax trow-pax tsum-pax tarr-pax
+        "/foil/new-types/tyvar" "/foil/new-types/tyapp"
+        tconst-pax tany-pax trow-item-pax tpail-pax
+        tpin-pax tbot-pax "/foil/new-types/constvar"] 1)
+      (else 0))))
 
 (define (type-value? typ) (Or (scheme? typ) (monotype? typ)))
 
@@ -264,9 +244,8 @@
 
 (define (make-type-entry path scm runtime-brand runtime-arity source)
   (need-path "bad type-entry path" path)
-  (unless (scheme? scm)
-    (type-error "bad type-entry scheme" scm)
-    1)
+  (guard (scheme? scm)
+    (type-error "bad type-entry scheme" scm))
   ($TypeEntry path path [] scm
     (Ifz (Sz (Scheme.parameters scm)) (Scheme.body scm) 0)
     runtime-brand runtime-arity source))
@@ -274,9 +253,8 @@
 (define (insert-type-entry world entry)
   (define path (TypeEntry.path entry))
   (need-path "bad inserted path" path)
-  (unless (Nil (world-find-direct world path))
-    (type-error "duplicate type entry" path)
-    1)
+  (guard (Nil (world-find-direct world path))
+    (type-error "duplicate type entry" path))
   (pipe world
     (TypeWorld.=namespace (cairn:putax path entry (TypeWorld.namespace world)))
     world-bump-revision
@@ -291,9 +269,8 @@
 ;; by a fixed-point prototype pass) without changing its path identity.
 (define (replace-type world path scm runtime-brand runtime-arity source)
   (need-path "bad replacement type path" path)
-  (unless (world-find-direct world path)
-    (type-error "cannot replace missing type entry" path)
-    1)
+  (guard (world-find-direct world path)
+    (type-error "cannot replace missing type entry" path))
   (define entry
     (make-type-entry path scm runtime-brand runtime-arity source))
   ;; Materialized applications are specializations of namespace entries, so
@@ -527,9 +504,8 @@
   (cond
     ((ty-ap-path? path)
       (let ((parts (ty-ap-decode path)))
-        (unless parts
-          (type-error "malformed /ty-ap path" path)
-          1)
+        (guard parts
+          (type-error "malformed /ty-ap path" path))
         (ty-ap-encode (map (relocate-path rewrite) parts))))
     ((ty-val-path? path) path)
     ((ty-var-path? path) path)
@@ -548,9 +524,8 @@
     typ))
 
 (define (relocate-scheme rewrite scm)
-  (unless (scheme? scm)
-    (type-error "relocate-scheme expected a Scheme" scm)
-    1)
+  (guard (scheme? scm)
+    (type-error "relocate-scheme expected a Scheme" scm))
   (scheme
     (map (lambda (param)
       (? SchemeParameter param
@@ -592,10 +567,9 @@
     (ConstParam [name] (const-arg (const-var name)))))
 
 (define (bind-parameters params arguments)
-  (unless (arguments-match-parameters? params arguments)
+  (guard (arguments-match-parameters? params arguments)
     (type-error "generic argument mismatch"
-      ["parameters" params "arguments" arguments])
-    1)
+      ["parameters" params "arguments" arguments]))
   (map (lambda (pair)
     ($TypeBinding (parameter-name (_0 pair)) (_1 pair)))
     (zip params arguments)))
@@ -687,9 +661,8 @@
   (define (deref w t)
     (If (type-ref? t)
       (let ((lr (resolve w (Path.p t))))
-        (unless (TypeEntry.body (_1 lr))
-          (type-error "const parameter type is an unspecialized generic" t)
-          1)
+        (guard (TypeEntry.body (_1 lr))
+          (type-error "const parameter type is an unspecialized generic" t))
         (deref (_0 lr) (TypeEntry.body (_1 lr))))
       [w t]))
   ;; Parameters are ordered.  A const parameter's declared type may mention
@@ -717,21 +690,19 @@
                      (wr (deref (_0 r) (_1 r)))
                      (want (_1 wr))
                      (value (ConstArg.value arg)))
-                (unless (shallow-type-fits? want value)
+                (guard (shallow-type-fits? want value)
                   (type-error "const generic argument type mismatch"
                     ["parameter" (ConstParam.name param)
-                     "expected" want "actual" value])
-                  1)
+                     "expected" want "actual" value]))
                 (walk (_0 wr) (snoc param done-params) (snoc arg done-args)
                   (drop 1 rest-params) (drop 1 rest-args)))))))))
   (walk world [] [] params arguments))
 
 (define (specialize-scheme-at-resolving resolve world scm arguments self-path)
   (define params (Scheme.parameters scm))
-  (unless (arguments-match-parameters? params arguments)
+  (guard (arguments-match-parameters? params arguments)
     (type-error "scheme specialization mismatch"
-      ["parameters" params "arguments" arguments])
-    1)
+      ["parameters" params "arguments" arguments]))
   (let ((checked-world
           (specialize-const-parameter-types resolve world params arguments)))
     (specialize-template-resolving resolve checked-world
@@ -740,10 +711,9 @@
 (define (decode-application-arguments resolve world params parts)
   ;; This is the other /ty-ap decoding boundary.  Nothing downstream sees
   ;; path syntax; it receives ordinary GenericArgument values.
-  (unless (Eq (Sz params) (Sz parts))
+  (guard (Eq (Sz params) (Sz parts))
     (type-error "type application arity mismatch"
-      ["expected" (Sz params) "actual" (Sz parts)])
-    1)
+      ["expected" (Sz params) "actual" (Sz parts)]))
   (thread-map
     (lambda (w pair)
       (define param (_0 pair))
@@ -751,9 +721,8 @@
       (? SchemeParameter param
         (TyParam
           (let ((bad-const-path (ty-val-path? part)))
-            (unless (Nil bad-const-path)
-              (type-error "const path supplied for type parameter" part)
-              1)
+            (guard (Nil bad-const-path)
+              (type-error "const path supplied for type parameter" part))
             ;; Resolve nested applications now.  Plain paths are validated by
             ;; ordinary lookup as well, making bad arguments fail at the seam.
             (let ((lr (resolve w part)))
@@ -767,9 +736,8 @@
     world (zip params parts)))
 
 (define (materialize-type-application-resolving resolve world path)
-  (unless (ground-application-path? path)
-    (type-error "application path must be canonical and ground" path)
-    1)
+  (guard (ground-application-path? path)
+    (type-error "application path must be canonical and ground" path))
   (let* ((parts (ty-ap-decode path))
          (base (_0 parts))
          (base-result (resolve world base))
@@ -800,9 +768,8 @@
            (specialize-scheme-at-resolving resolve world-tied
              (TypeEntry.scheme generic) args path))
          (body (_1 body-result)))
-    (unless (resolved-type? body)
-      (type-error "materialized application is not ground" [path body])
-      1)
+    (guard (resolved-type? body)
+      (type-error "materialized application is not ground" [path body]))
     (let* ((entry
              ($TypeEntry path base args (mono body) body
                (TypeEntry.runtime-brand generic)
@@ -835,9 +802,8 @@
 ;;; Weak-head views and validation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (unfold-type world ref)
-  (unless (type-ref? ref)
-    (type-error "unfold-type expected Path" ref)
-    1)
+  (guard (type-ref? ref)
+    (type-error "unfold-type expected Path" ref))
   (let* ((path (Path.p ref))
          (direct-hit (world-find-direct world path)))
     ;; Monomorphic entries (and materialized /ty-ap overlays) already carry
@@ -931,9 +897,8 @@
       w
       (let* ((kr (runtime-key w (Ix i options)))
              (key (_1 kr)))
-        (unless (Nil (And key (cairn:getax key seen)))
-          (type-error "sum alternatives collide at runtime" key)
-          1)
+        (guard (Nil (And key (cairn:getax key seen)))
+          (type-error "sum alternatives collide at runtime" key))
         (walk (_0 kr) (If key (cairn:putax key 1 seen) seen) (Inc i)))))
   (walk world cairn:empty-ax 0))
 
@@ -1337,13 +1302,11 @@
       (let* ((opt (Ix i options))
              (kr (runtime-key w opt))
              (key (_1 kr)))
-        (unless key
+        (guard key
           (type-error "join requires an annotation (no runtime dispatch key)"
-            opt)
-          1)
-        (unless (Nil (cairn:getax key seen))
-          (type-error "join requires an annotation (runtime key collision)" key)
-          1)
+            opt))
+        (guard (Nil (cairn:getax key seen))
+          (type-error "join requires an annotation (runtime key collision)" key))
         (walk (_0 kr) (cairn:putax key 1 seen) (Inc i)))))
   (walk world cairn:empty-ax 0))
 

@@ -29,6 +29,11 @@
   (#fun pin noinline "macwrap" (macwrap macro ctx uniq glo loc depth form)
     (0 uniq glo (macro form))))
 
+(#bind macwrap-u
+  (#fun pin noinline "macwrap-u" (macwrap-u macro ctx uniq glo loc depth form)
+    (#let ((res (macro uniq form)))
+      (0 (_0 res) glo (_1 res)))))
+
 
 ;;; Basic Syntactic Sugar ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -567,6 +572,19 @@ assert(Eq 6
           [(1 macwrap)
            (make-lambda "pin" "noinline" nm nm [arg] bodies)]]))))
 
+;; Like define-syntax, but receives (uniq form) and returns [next-uniq expanded].
+(define-syntax (define-macro form)
+  (#let ((sig (_1 form))
+         (bodies (drop 2 form)))
+    (Ifz (Eq 3 (Sz sig))
+      error("define-macro requires (name uniq form)" form)
+      (#let ((nm   (_0 sig))
+             (uarg (_1 sig))
+             (farg (_2 sig)))
+        ["#macro" nm
+          [(1 macwrap-u)
+           (make-lambda "pin" "noinline" nm nm [uarg farg] bodies)]]))))
+
 assert(Eq 18 ((lambda (x) (define xx (Add x x)) xx) 9))
 
 
@@ -689,10 +707,22 @@ assert(Eq "wild"  (cond ((Nil 1) "no") ((Nil 2) "no") (else "wild")))
 assert(Eq "multi" (cond (else (define x "multi") x)))
 
 
-; ;;; arbitrary-arity or ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; ;;; arbitrary-arity and / or ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define-syntax (and form)
+  (#let ((args (drop 1 form)))
+    (Ifz (Sz args) (1 1)
+      (foldr1 (lambda (x acc) [(1 And) x acc]) args))))
 
 (define-syntax (or form)
-  (foldr (lambda (x acc) [(1 Or) x acc]) (1 0) (drop 1 form)))
+  (#let ((args (drop 1 form)))
+    (Ifz (Sz args) (1 0)
+      (foldr1 (lambda (x acc) [(1 Or) x acc]) args))))
+
+assert(Eq 1 (and))
+assert(Eq 2 (and 2))
+assert(Eq 0 (and 0 2))
+assert(Eq 3 (and 1 2 3))
 
 assert(Nil (or))
 assert(Eq 1 (or 1))
@@ -733,3 +763,74 @@ assert(Equal "abcdefg" (lstrcat ~["a" "bc" "d" "" "efg"]))
 assert(Equal "0"   (showNat 0))
 assert(Equal "1"   (showNat 1))
 assert(Equal "100" (showNat 100))
+
+
+;;; Control & Threading Macros ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (gensym uniq)
+  (strWeld "#g/" (showNat uniq)))
+
+(define-syntax (when form)
+  [(1 If) (_1 form) (unblock (drop 2 form)) (1 0)])
+
+(define-syntax (guard form)
+  [(1 Ifz) (_1 form) (unblock (drop 2 form)) (1 1)])
+
+;; (flow st ((name expr) ...) body...) — thread a [state value] pair under
+;; the same state variable name across sequential bindings.
+(define-syntax (flow form)
+  (foldr
+    (lambda (binding acc)
+      ["#let" [[(_1 form) (_1 binding)]]
+       ["#let" [[(_0 binding) [(1 _1) (_1 form)]]
+                [(_1 form) [(1 _0) (_1 form)]]]
+        acc]])
+    (unblock (drop 3 form))
+    (_2 form)))
+
+;; (if-some var expr then [else]) — unwrap Reaver's 0 | [val] Maybe convention.
+(define-macro (if-some u form)
+  (#let ((n (Sz form)))
+    (Ifz (Or (Eq 4 n) (Eq 5 n))
+      error("if-some expects (if-some var expr then [else])" form)
+      (#let ((g (gensym u))
+             (var (_1 form))
+             (expr (_2 form))
+             (then-e (_3 form))
+             (else-e (If (Eq 5 n) (_4 form) (1 0))))
+        [(Inc u)
+         ["#let" [[g expr]]
+           [(1 Ifz) g else-e
+             ["#let" [[var [(1 _0) g]]] then-e]]]]))))
+
+;; (switch expr (key body...) ([k1 k2 ...] body...) (else body...))
+;; Evaluates expr once and dispatches with Eq (guarding literal 0 against
+;; PLAN's Eq coercion of non-nats to 0).
+(define (switch-key-test g k)
+  (If (And (IsApp k) (And (Eq 1 (Hd k)) (And (Eq 1 (Sz k)) (And (IsNat (_0 k)) (Nil (_0 k))))))
+    [(1 And) [(1 IsNat) g] [(1 Nil) g]]
+    [(1 Eq) k g]))
+
+(define (switch-clause-test g key)
+  (If (is-brak? key)
+    (#let ((ks (drop 1 key)))
+      (Ifz (Sz ks) (1 0)
+        (foldr1 (lambda (t acc) [(1 Or) t acc])
+                (map (switch-key-test g) ks))))
+    (switch-key-test g key)))
+
+(define-macro (switch u form)
+  (#let ((g (gensym u))
+         (scrut (_1 form))
+         (clauses (drop 2 form)))
+    [(Inc u)
+     ["#let" [[g scrut]]
+       (foldr
+         (lambda (clause acc)
+           (If (Eq "else" (_0 clause))
+             (unblock (drop 1 clause))
+             [(1 If) (switch-clause-test g (_0 clause))
+               (unblock (drop 1 clause))
+               acc]))
+         (1 0)
+         clauses)]]))

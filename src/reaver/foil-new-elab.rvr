@@ -120,20 +120,6 @@
 (define (need env ok what detail)
   (unless ok (new-elab-error env what detail) 1))
 
-;; (flow st ((name expr) ...) body...) — the [state value] threading
-;; convention as a binding form.  Each expr sees the freshest state
-;; under the SAME name; its result pair splits into the bound name and
-;; a rebound state, so the body never touches (_0 r)/(_1 r) plumbing.
-(define-syntax (flow form)
-  (foldr
-    (lambda (binding acc)
-      ["#let" [[(_1 form) (_1 binding)]]
-       ["#let" [[(_0 binding) [(1 _1) (_1 form)]]
-                [(_1 form) [(1 _0) (_1 form)]]]
-        acc]])
-    (unblock (drop 3 form))
-    (_2 form)))
-
 ;; Lift a kernel [world value] pair into the compiler convention, so
 ;; kernel calls participate in a compiler-stated flow.
 (define (lift-world compiler wr)
@@ -510,7 +496,7 @@
 (define (type-application-arguments-using elab compiler env params args)
   (need env (Eq (Sz params) (Sz args))
     "wrong number of type arguments" ["want" (Sz params) "got" (Sz args)])
-  (nt:thread-map
+  (thread-map
     (lambda (c pair)
       (define param (_0 pair))
       (define arg (_1 pair))
@@ -524,20 +510,19 @@
 ;;           -> [Compiler MonotypeTemplate]
 (define (elab-type compiler env surf top-brand)
   (define (type-row-items compiler env kids)
-    (nt:thread-map
-      (lambda (c pair)
-        (define i (_0 pair))
-        (define kid (_1 pair))
-        (define faced (Eq "s_face" (_0 kid)))
-        (define face (If faced (surf-face-name kid) i))
-        (define raw (If faced (surf-face-kid kid) kid))
-        (let ((r (elab-type c env raw 0)))
-          [(_0 r) (nt:trow-item face (_1 r))]))
-      compiler
-      (zip (gen (Sz kids) (lambda (i) i)) kids)))
+    (let ((res
+            (ifoldl
+              (lambda (acc i kid)
+                (define faced (Eq "s_face" (_0 kid)))
+                (define face (If faced (surf-face-name kid) i))
+                (define raw (If faced (surf-face-kid kid) kid))
+                (let ((r (elab-type (_0 acc) env raw 0)))
+                  [(_0 r) (lcons (nt:trow-item face (_1 r)) (_1 acc))]))
+              [compiler 0] kids)))
+      [(_0 res) (rowify (lrev (_1 res)))]))
   (define tag (_0 surf))
   (define (recur c x) (elab-type c env x 0))
-  (define (many c xs) (nt:thread-map recur c xs))
+  (define (many c xs) (thread-map recur c xs))
   (cond
     ((Eq tag "s_span")
       (elab-type compiler (env-with-span (_1 surf) env) (_2 surf) top-brand))
@@ -602,11 +587,7 @@
             [compiler (nt:tconst (_1 head))])
           ((Eq "s_variant" (_0 head))
             (let ((r (many compiler args)))
-              [(_0 r)
-               (nt:trow (_1 head)
-                 (map (lambda (pair)
-                   (nt:trow-item (_0 pair) (_1 pair)))
-                   (zip (gen (Sz (_1 r)) (lambda (i) i)) (_1 r))))]))
+              [(_0 r) (nt:trow (_1 head) (imap nt:trow-item (_1 r)))]))
           ;; pin[a] is type-grammar syntax, not a namespace entry — the
           ;; bare name stays the FFI value.
           ((And (Eq "s_ref" (_0 head))
@@ -851,10 +832,9 @@
   (If (Eq "s_strict" (_0 node)) (unmark (_1 node)) node))
 
 (define (lambda-parameters compiler env args goal-fun)
-  (foldl
-    (lambda (state pair)
-      (define i (_0 pair))
-      (define arg (unmark (_1 pair)))
+  (ifoldl
+    (lambda (state i raw-arg)
+      (define arg (unmark raw-arg))
       (define tag (_0 arg))
       (define inferred
         (If goal-fun (Ix i (nt:fun-args goal-fun)) 0))
@@ -875,7 +855,7 @@
           [(_0 state) (snoc [($LocalBinding 0 inferred) inferred] (_1 state))])
         (else (new-elab-error env "unsupported lambda parameter" arg))))
     [compiler []]
-    (zip (gen (Sz args) (lambda (i) i)) args)))
+    args))
 
 (define (constructor-path compiler surf tc)
   (define (go node)
@@ -1076,9 +1056,7 @@
   ;; one batched insert for the whole record's accessor set (three
   ;; entries per field — the per-entry path paid an order snoc each),
   ;; then the visibility marks, which are already incremental
-  (define (field-rows pair)
-    (define idx (_0 pair))
-    (define item (_1 pair))
+  (define (field-rows idx item)
     (define face (nt:row-item-face item))
     (define fty (nt:row-item-value item))
     (define get-key (Weld path [face]))
@@ -1093,9 +1071,8 @@
         (tc-ffi (qua (nt:tfun [(nt:tfun [fty] fty) self-ty] self-ty))
           (row-over-at idx))]]))
   (define rows
-    (foldl (lambda (acc pair) (Weld acc (field-rows pair)))
-      []
-      (zip (gen (Sz (nt:row-items row)) (lambda (i) i)) (nt:row-items row))))
+    (ifoldl (lambda (acc idx item) (Weld acc (field-rows idx item)))
+      [] (nt:row-items row)))
   (foldl (lambda (s r) (mark-derived (_0 r) s))
     (insert-tcs rows subject)
     rows))
@@ -1322,7 +1299,7 @@
       "argument arity mismatch" ["want" (Sz goals) "got" n])
     (Ifz n
       [compiler []]
-      (nt:thread-map
+      (thread-map
         (lambda (c idx)
           (let ((surf (Ix idx surfs))
                 (goal (If goals (Ix idx goals) 0))
@@ -1404,16 +1381,16 @@
     (need env (Le (Sz args) (Sz params))
       "function arity mismatch" ["want" (Sz params) "got" (Sz args)])
     (define sr
-      (foldl
-        (lambda (state pair)
-          (If (lambda-surf? (_1 pair))
+      (ifoldl
+        (lambda (state i arg)
+          (If (lambda-surf? arg)
             [(_0 state) (_1 state) (snoc 0 (_2 state))]
-            (let ((r (elab-value-go (_0 state) (clear-goal env) (_1 pair))))
+            (let ((r (elab-value-go (_0 state) (clear-goal env) arg)))
               [(_0 r)
-               (snoc [(Ix (_0 pair) params) (tc-ty (_1 r))] (_1 state))
+               (snoc [(Ix i params) (tc-ty (_1 r))] (_1 state))
                (snoc [(_1 r)] (_2 state))])))
         [compiler extra-known []]
-        (zip (gen (Sz args) (lambda (i) i)) args)))
+        args))
     (define arg-mr
       (foldl
         (lambda (state pair)
@@ -1572,9 +1549,7 @@
         [(_0 ar)
          (tc-row
            (nt:trow tag
-             (map
-               (lambda (pair) (nt:trow-item (_0 pair) (tc-ty (_1 pair))))
-               (zip (gen (Sz (_1 ar)) (lambda (i) i)) (_1 ar))))
+             (imap (lambda (i item) (nt:trow-item i (tc-ty item))) (_1 ar)))
            tag
            (_1 ar))])))
   ;; (#f a b): the head's argument order reversed.  # is an involution
@@ -1682,10 +1657,9 @@
     ;; must fit it), and a structural-row binder is a hidden faced
     ;; binder whose faces spread as bare names.  -> [compiler env binds]
     (define (bind-positional c0 e0 items binders)
-      (foldl
-        (lambda (state pair)
-          (define i (_0 pair))
-          (define binder (surf-strip-spans (_1 pair)))
+      (ifoldl
+        (lambda (state i raw-binder)
+          (define binder (surf-strip-spans raw-binder))
           (define fty (nt:row-item-value (Ix i items)))
           (define c (_0 state))
           (define e (_1 state))
@@ -1713,7 +1687,7 @@
             (else
               (new-elab-error env "unsupported pattern binder" binder))))
         [c0 e0 []]
-        (zip (gen (Sz binders) (lambda (i) i)) binders)))
+        binders))
     ;; The arm body over the binders' lets -> [compiler [arm-tc key]].
     (define (finish-arm bound narrowed key)
       (define br (arm-body (_0 bound) (_1 bound)))
@@ -2396,10 +2370,8 @@
       ;; word can collide with them.
       (let* ((raw-args (surf-fun-args surf))
              (dr
-               (foldl
-                 (lambda (st pair)
-                   (define i (_0 pair))
-                   (define a (_1 pair))
+               (ifoldl
+                 (lambda (st i a)
                    (define clean (unmark a))
                    (define stripped (surf-strip-spans clean))
                    (If (Eq "s_trow" (_0 stripped))
@@ -2407,7 +2379,7 @@
                       (snoc [0 stripped ["s_var" (Inc i)]] (_1 st))]
                      [(snoc clean (_0 st)) (_1 st)]))
                  [[] []]
-                 (zip (gen (Sz raw-args) (lambda (i) i)) raw-args)))
+                 raw-args))
              (fun-args (_0 dr))
              (body-surf
                (Ifz (Sz (_1 dr))
@@ -2533,9 +2505,7 @@
              (body
                (If row-goal row-goal
                  (nt:trow 0
-                   (map (lambda (pair)
-                     (nt:trow-item (_0 pair) (tc-ty (_1 pair))))
-                     (zip (gen (Sz (_1 er)) (lambda (i) i)) (_1 er))))))
+                   (imap (lambda (i item) (nt:trow-item i (tc-ty item))) (_1 er)))))
              (typ
                (If (Or array-goal row-goal) (env-goal env) body)))
         [(_0 er)
