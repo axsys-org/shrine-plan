@@ -22,23 +22,14 @@
      ^ http_response
      ' Escape the URL before placing it in either HTML attribute.
      = url | http_driver/escape loc
-     = pieces=row[nat]
-       *
-         "<!doctype html><html><head><meta http-equiv="
-         34
-         "refresh"
-         34
-         " content="
-         34
-         "0;url="
-         url
-         34
-         "></head><body>committed; <a href="
-         34
-         url
-         34
-         ">back</a></body></html>"
-     = html | cord/cat_all pieces
+       q   34
+       p1  "<!doctype html><html><head><meta http-equiv="
+       p2  "refresh"
+       p3  " content="
+       p4  "0;url="
+       p5  "></head><body>committed; <a href="
+       p6  ">back</a></body></html>"
+     = html | cord/cat_all [p1 q p2 q p3 q p4 url q p5 q url q p6]
      | http_response 200 html "text/html; charset=utf-8"
    + escape
      \ text=nat
@@ -172,25 +163,28 @@
      @
    + submit
      @ expected=maybe[feet/revision] commands=row[foot_command]
+   + rpc
+     \ foot=nat msg=any
+     ^ any
+     ; (SendCaps foot msg [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     reply.body
    + snapshot
      \ foot=nat
      ^ feet/result/snapshot
-     ; (SendCaps foot (http_foot/capture) [0])
-     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
-     ; (helm/close_caps caps)
-     > body=feet/result/snapshot reply.body
+     = ;body | http_foot/rpc foot (http_foot/capture)
+     > res=feet/result/snapshot body
        | http_foot/snapshot (error (pails/t "Expected snapshot reply"))
-     body
+     res
    + commit
      \ foot=nat expected=maybe[feet/revision] commands=row[foot_command]
      ^ feet/result/committed
-     ; (SendCaps foot (http_foot/submit expected commands) [0])
-     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
-     ; (helm/close_caps caps)
-     > body=feet/result/committed reply.body
+     = ;body | http_foot/rpc foot (http_foot/submit expected commands)
+     > res=feet/result/committed body
        | http_foot/commit (error (pails/t "Expected commit reply"))
          expected commands
-     body
+     res
    + json_snapshot
      \ read={\ namespace ^ {* nat str}}
      ^ http_foot/action
@@ -241,14 +235,6 @@
      \ response=http_response
      ^ str
      | str/from_atom response.body
-   + split
-     \ separator=nat text=str
-     ^ row[str]
-     | str/split_byte separator text
-   + find
-     \ needle=str text=str
-     ^ maybe[nat]
-     | str/find needle text
    + hex
      \ c=nat
      ^ maybe[nat]
@@ -259,8 +245,8 @@
      \ plus=bool text=str
      ^ str
      % i=nat 0
-       out=str ""
-     ? (eq i text.len) out
+       out=list[nat] ./nil
+     ? (eq i text.len) (str/from_atom (cord/cat_all out.row.rev))
      = c text.at(i)
      ? (eq c 37)
        > {./some hi=_} (http_foot/hex text.at(i.inc))
@@ -269,19 +255,19 @@
          | error (http_foot/fault "Invalid percent escape")
        = byte | add (mul 16 hi) lo
        ? (eq byte 0) (error (http_foot/fault "NUL is not valid text"))
-       | _ (add i 3) out.snoc_byte(byte)
+       | _ (add i 3) out.cons(byte)
      = ch (? plus (? (eq c 43) 32 c) c)
-     | _ i.inc out.snoc_byte(ch)
+     | _ i.inc (? (eq ch 0) out out.cons(ch))
    + fields
      \ body=str
      ^ row[{* key=str value=str}]
-     = parts | http_foot/split 38 body
-     | parts.map
+     | (str/split_byte 38 body).map
      \ field=_
-     > {./some at=_} (http_foot/find "=" field)
+     > {./some at=_} (str/find "=" field)
        (* (http_foot/decode ./true field) "")
-     = k | http_foot/decode ./true field.slice(0 at)
-       v | http_foot/decode ./true field.slice(at.inc field.len)
+     = rest field.slice(at.inc sub(field.len at.inc))
+       k    | http_foot/decode ./true field.slice(0 at)
+       v    | http_foot/decode ./true rest
      (* k v)
    + field
      \ key=str fields=row[{* key=str value=str}]
@@ -331,16 +317,16 @@
    + content_length
      \ headers=str
      ^ nat
-     = lines | http_foot/split 10 headers
+     = lines | str/split_byte 10 headers
      % i=nat 1
        length=maybe[nat] ./none
      ? (ge i lines.len) length.fall(0)
      = line lines.at(i).trim_ascii
      ? (eq line.len 0) (_ i.inc length)
-     > {./some colon=_} (http_foot/find ":" line)
+     > {./some colon=_} (str/find ":" line)
        | error (http_foot/fault "Malformed header")
      = name  line.slice(0 colon).ascii_lower
-       value line.slice(colon.inc line.len).trim_ascii
+       value line.slice(colon.inc sub(line.len colon.inc)).trim_ascii
      ? (equal[str] name "transfer-encoding")
        | error (http_foot/fault "Transfer-Encoding is unsupported")
      ? (not (equal[str] name "content-length")) (_ i.inc length)
@@ -382,10 +368,10 @@
    + parse_request_head
      \ input=str at=nat length=nat
      ^ http_foot/request
-     = line (http_foot/split 10 input).at(0)
+     = line (str/split_byte 10 input).at(0)
      ? (not (http_foot/request_line_valid line))
        | http_foot/bad_request "Invalid request target bytes"
-     = words | http_foot/split 32 line.trim_ascii
+     = words | str/split_byte 32 line.trim_ascii
      ? (not (eq words.len 3))
        | http_foot/bad_request "Malformed request line"
      = ver words.at(2)
@@ -400,43 +386,33 @@
      % input=str ""
      ^ http_foot/request
      = end | http_foot/header_end input
-     ? end
-       > {./some at=_}
-         ? (gt at 65536) (http_foot/bad_request "Headers too large")
-         = length | http_foot/content_length input.slice(0 at)
-         ? (ge input.len (add at length))
-           | http_foot/parse_request_head input at length
-         = ;bytes | Read fd 16384
-         ? (eq bytes 0)
-           | http_foot/bad_request "Incomplete request body"
-         | _ input.cat(http_foot/request_chunk(bytes))
-       > ./none
-         ? (gt input.len 65536)
-           | http_foot/bad_request "Headers too large"
-         = ;bytes | Read fd 16384
-         ? (eq bytes 0)
-           | http_foot/bad_request "Incomplete request headers"
-         | _ input.cat(http_foot/request_chunk(bytes))
+     ? (gt end.fall(input.len) 65536)
+       | http_foot/bad_request "Headers too large"
+     = done=maybe[http_foot/request]
+       > {./some at=_} end ./none
+       = length | http_foot/content_length input.slice(0 at)
+       ? (ge input.len (add at length))
+         | ./some (http_foot/parse_request_head input at length)
+       ./none
+     ? done
+       > {./some req=_} req
+     = ;bytes     | Read fd 16384
+       m_body=str "Incomplete request body"
+       m_hdr=str  "Incomplete request headers"
+     ? (eq bytes 0) (http_foot/bad_request (? end.is_some m_body m_hdr))
+     | _ input.cat(http_foot/request_chunk(bytes))
    + response_head
      \ status=nat ctype=nat length=nat
      ^ str
-     = crlf http_foot/crlf
-     = parts=row[str]
+     = lines=row[str]
        *
-         "HTTP/1.0 "
-         status.show
-         " Response"
-         crlf
-         "Content-Type: "
-         (str/from_atom ctype)
-         crlf
-         "Content-Length: "
-         length.show
-         crlf
+         (str/cat_all ["HTTP/1.0 " status.show " Response"])
+         "Content-Type: ".cat(str/from_atom(ctype))
+         "Content-Length: ".cat(length.show)
          "Connection: close"
-         crlf
-         crlf
-     | str/cat_all parts
+         ""
+         ""
+     | str/join http_foot/crlf lines
    + encode
      \ response=http_response
      ^ nat
@@ -565,22 +541,17 @@
      ' The event-stream response head: no length, the body runs until
      ' the socket closes.
      ^ str
-     = crlf http_foot/crlf
-     = parts=row[str]
+     = lines=row[str]
        *
          "HTTP/1.0 200 Response"
-         crlf
          "Content-Type: text/event-stream"
-         crlf
          "Cache-Control: no-cache"
-         crlf
          "Connection: close"
-         crlf
-         crlf
+         ""
          ": open"
-         crlf
-         crlf
-     | str/cat_all parts
+         ""
+         ""
+     | str/join http_foot/crlf lines
    + frame
      ' One server-sent event carrying the line.
      \ text=str
@@ -877,6 +848,14 @@
        ; (http_foot/reply item.conn (http_foot/outcome reply.err))
        out
      kept.row.rev
+   + enqueue_query
+     \ parent=nat w=path q=feet/query caps=row[nat] serial=nat
+       pending=row[http_foot/pending]
+     ^ {* nat row[http_foot/pending]}
+     ? (eq caps.len 0) (* serial pending)
+     ; (helm/close_caps caps.drop(1))
+     ; (Send parent (feet/request w q))
+     * serial.inc pending.snoc(http_foot/pending(w caps.at(0)))
    + continue_step
      \ initial=feet/init streams=nat routing=pin[http_foot/routing]
        wire=path message=any caps=row[nat] serial=nat
@@ -889,21 +868,16 @@
          ; (helm/close_caps caps)
          * serial pending
        > request=http_foot/capture
-         ? (eq caps.len 0) (* serial pending)
-         ; (helm/close_caps caps.drop(1))
          = w | http_foot/wire serial
-         ; (Send initial.parent (feet/request w ./snapshot))
-         * serial.inc pending.snoc(http_foot/pending(w caps.at(0)))
+         | http_foot/enqueue_query initial.parent w ./snapshot caps
+           serial pending
        > {http_foot/submit expected=_ commands=_}
-         ? (eq caps.len 0) (* serial pending)
-         ; (helm/close_caps caps.drop(1))
-         = w   | http_foot/wire serial
-           req | feet/request w (feet/query/commit expected commands)
-         ; (Send initial.parent req)
-         * serial.inc pending.snoc(http_foot/pending(w caps.at(0)))
+         = w | http_foot/wire serial
+           q | feet/query/commit expected commands
+         | http_foot/enqueue_query initial.parent w q caps serial
+           pending
        > {feet/result/snapshot revision=_ state=_}
-         = reply | feet/result/snapshot revision state
-           msg   | feet/reply wire reply
+         = msg | feet/reply wire (feet/result/snapshot revision state)
          ; (helm/close_caps caps)
          = ;left | http_foot/forward wire msg pending
          (* serial left)
@@ -931,16 +905,13 @@
          ; (Send streams (http_foot/stream_msg/line line))
          * serial pending
        > {http_foot/action/wait record=_}
-         ? (eq caps.len 0) (* serial pending)
-         = conn caps.at(0)
-           key  | http_foot/wait_key serial
+         = key  | http_foot/wait_key serial
            w    | http_foot/wait_wire key
            cmd  | task/vine initial.home.snoc(key) (writ/make record)
          = cmds=row[foot_command] [cmd]
-         = req | feet/request w (feet/query/commit ./none cmds)
-         ; (helm/close_caps caps.drop(1))
-         ; (Send initial.parent req)
-         * serial.inc pending.snoc(http_foot/pending(w conn))
+         = q | feet/query/commit ./none cmds
+         | http_foot/enqueue_query initial.parent w q caps serial
+           pending
        > {feet/fact revision=_ binding=_}
          ; (helm/close_caps caps)
          = ;{* left=_ next=_}
@@ -1002,7 +973,7 @@
    + dispatch
      \ routes=row[http_foot/route] request=http_foot/request now=nat
      ^ http_foot/action
-     = url  (http_foot/split 63 request.target).at(0)
+     = url  (str/split_byte 63 request.target).at(0)
        hits routes.keep(\ r=_ http_foot/matches(r.prefix url))
      ? (eq hits.len 0)
        | ./reply (http_driver/response 404 "Not found")
@@ -1044,7 +1015,7 @@
            ? (eq response.status 200) (./some response.ctype) ./none
        ./none
      > {./some mime=_} mime original
-     = url  (http_foot/split 63 request.target).at(0)
+     = url  (str/split_byte 63 request.target).at(0)
        hits bindings.keep(\ {* route=_ _} equal(route url))
      ? (eq hits.len 0) original
      = {* _ name=_} hits.at(0)
