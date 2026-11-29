@@ -1800,17 +1800,66 @@
           (define c (_0 tailHit))
           (weld (take (Dec n) prefix)
             [($CALL (_0 c) (_1 c) (_2 c)) ($RET ($REF (_0 c)))])))))
-  ;; The let-prelude stays one REC knot: judge builds it as a bulk
-  ;; allocation (one reserve, 3-cell kal thunks sharing the env), which
-  ;; beats per-bind MK_THK code for residual-lazy binds — lowering the
-  ;; prelude to LETs at ingest regressed ~16-20% twice.  Instead,
-  ;; dethunkOpt eats INDIVIDUAL knot binds (single-use, force-only);
-  ;; a fully-eaten knot leaves no chain-slot references, max_var drops
-  ;; to the arity, and the law enters chain-free at runtime.
+  ;; Retain the REC shape at ingest for lower-tier/parity behavior.
+  ;; P6 lowers acyclic groups before optimization with lowerAcyclicPrelude;
+  ;; actual recursive knots keep the bulk environment allocation. dethunkOpt
+  ;; can still consume individual single-use, force-only knot binds.
   (define block
     (Ifz (Sz (_2 lr)) bodyBlock (cons ($REC (_2 lr)) bodyBlock)))
   (define pargs (gen (Inc arity) (lambda (i) ($ARG i $LAZY))))
   [depth (mkProc pargs block)])
+
+;; Lower an acyclic law prelude to the existing lazy allocation/slot IR.
+;; Ingested binding bodies contain only LET allocations followed by RET;
+;; opening that graph evaluates no calls.  All references to a binding use
+;; the SAME returned atom, preserving sharing (including effects on demand).
+;; Resolve dependencies first, including forward references.  If any knot
+;; remains, retain the entire original REC: partially lowering it would still
+;; make judge allocate every original chain slot and could duplicate work.
+;; Run before optimization, while the allocation-only shape is guaranteed.
+(define (lowerAcyclicPrelude top)
+  (define block (procCode top))
+  (Ifz (Sz block) top
+    (? Stmt (_0 block)
+      (REC [binds]
+        (begin
+          (define keys (map (lambda (kv) (_0 kv)) binds))
+          (define (bodyOf kv)
+            (? Alloc (_1 kv) (DELAY [body] body) (CLOSE 0)))
+          (define (ready table kv)
+            (define body (bodyOf kv))
+            (And body
+              (all (lambda (k)
+                     (Or (Nil (set-member k keys)) (bst-has k table)))
+                (procFree body))))
+          (define (choose table pending i)
+            (If (Ge i (Sz pending)) 0
+              (If (ready table (Ix i pending)) (Inc i)
+                (choose table pending (Inc i)))))
+          (define (lower table out pending)
+            (Ifz (Sz pending) [[table out]]
+              (begin
+                (define pick (choose table pending 0))
+                (Ifz pick 0
+                  (begin
+                    (define kv (Ix (Dec pick) pending))
+                    (define opened
+                      (openBasicBlock (overCode (subst table) (bodyOf kv))))
+                    (Ifz opened 0
+                      (begin
+                        (define r[prefix atom] (_0 opened))
+                        (Ifz (all (lambda (s) (? Stmt s (LET 1) (_ 0))) prefix)
+                          0
+                          (lower (bst-insert (_0 kv) atom table)
+                            (weld out prefix)
+                            (filter (lambda (other) (Ne (_0 other) (_0 kv)))
+                              pending))))))))))
+          (define lowered (lower E [] binds))
+          (Ifz lowered top
+            (mkProc (procArgs top)
+              (weld (_1 (_0 lowered))
+                (subst (_0 (_0 lowered)) (drop 1 block)))))))
+      (_ top))))
 
 ;; recurLower: a saturated call through the self reference (var 0) IS
 ;; recursion — represent it as RECUR (prototype parity: RECUR is the
@@ -3078,6 +3127,20 @@
         (mkProc (procArgs p0) (weld kept (procCode (_1 (_0 hit))))))))
   (go p))
 
+;; Placement can expose a single-use tail thunk whose call is itself If.
+;; Close that structural loop after the final strictness/alias passes, so
+;; newly placed branch-local producers cannot leak aliases into siblings.
+;; This does not rerun the general optimization round after sinking (its
+;; transient FORCE aliases must not escape an arm). Placement moves only
+;; downwards; eagerTailCalls consumes tail DELAYs, and brLower consumes If
+;; calls without introducing any, so the loop terminates structurally.
+;; Thread the unique supply, including branch labels, across every step.
+(define (finishTailBranches p uq)
+  (define placed (eagerTailCalls (reforce (brSink p))))
+  (define rb[uq1 branched] (brLower placed uq))
+  (If (Equal placed branched) [uq1 placed]
+    (finishTailBranches branched uq1)))
+
 ;; Signature memoization: every distinct non-primop FAST head in a
 ;; proc is a callee whose signature the pipeline will ask for — at
 ;; every call site, in every round.  Collect them once, sig each once,
@@ -3251,7 +3314,7 @@
       ;; source of truth both sides compute.
       (begin
         (define (go i p0 uq0)
-          (Ifz i p0
+          (Ifz i [uq0 p0]
             (begin
               (define r[uq1 dethunked p1] (round p0 uq0))
               ;; BR-era rewrites (uncurry, wrapper-inline, BR) can
@@ -3264,8 +3327,8 @@
               (define continue
                 (Or dethunked
                   (And (Ge level 6) (Nil (Equal p1 p0)))))
-              (Ifz continue p1 (go (Dec i) p1 uq1)))))
-        (define pf (go 8 p uq))
+              (Ifz continue [uq1 p1] (go (Dec i) p1 uq1)))))
+        (define fixed[uqFixed pf] (go 8 p uq))
         ;; Placement can move allocations below an existing FORCE.
         ;; Refresh their operand aliases before exposing returned calls.
         (Ifz (Ge level 6) [(eagerTailCalls (reforce (brSink pf))) 0]
@@ -3278,12 +3341,13 @@
               (sigLookup (sigTableAdd sigOfLaw [] (fastHeads pf))))
             (define rf[uqf pf1]
               (strictify finalSig selfSig
-                (Dec (Sz (procArgs pf))) depth pf
-                (bstMaxKey (refcounts pf))))
+                (Dec (Sz (procArgs pf))) depth pf uqFixed))
             (define pr (brCondClean (reforce pf1)))
             (define rd[dethunked pd] (dethunkOpt pr))
             (define ri[uqi pi] (inlineSingleUseProcs pd uqf))
-            [(eagerTailCalls (reforce (brSink (deadCodeElim pi)))) finalSig]))))))
+            (define finished[uqDone pDone]
+              (finishTailBranches (deadCodeElim pi) uqi))
+            [pDone finalSig]))))))
 
 (define (compileOptLevel level noupd l)
   (define attempt
@@ -3291,7 +3355,7 @@
       (lambda (z)
         (begin
           (define r[depth p0] (ingestLawOpt l))
-          (define p (recurLower p0))
+          (define p (recurLower (If (Ge level 6) (lowerAcyclicPrelude p0) p0)))
           (define maxk (bstMaxKey (refcounts p)))
           (define selfSig (If (Ge level 6) (sigOfLaw l) 0))
           (define rp[p2 lawSig] (optPasses level selfSig depth p maxk))

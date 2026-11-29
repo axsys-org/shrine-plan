@@ -696,4 +696,259 @@ assert(Eq 1 (sigOfLaw t-gg))
 assert(Eq 1 (sigOfLaw t-ff))
 assert(Eq 0 (sigOfLawB 0 t-ff)) ;; prim-only base case sees nothing
 
+;;; Acyclic local bindings: one shared graph, no legacy environment slots.
+
+(define (preludeTest binds rest)
+  (mkProc [($ARG 0 $LAZY) ($ARG 1 $LAZY)]
+    (cons ($REC binds) rest)))
+
+(define localCall
+  ($DELAY (blockProc
+    [($CALL 11 ($FAST Add) [($REF 1) ($CNS 1)]) ($RET ($REF 11))])))
+
+(define test_prelude_forward_alias_and_sharing
+  (testcase "prelude forward alias/sharing" lowerAcyclicPrelude
+    (preludeTest
+      [[2 ($DELAY (blockProc [($RET ($REF 3))]))]
+       [3 ($DELAY (blockProc [($LET 10 localCall) ($RET ($REF 10))]))]]
+      [($FORCE 12 ($REF 2)) ($FORCE 13 ($REF 3))
+       ($CALL 14 ($FAST Add) [($REF 12) ($REF 13)]) ($RET ($REF 14))])
+    (mkProc [($ARG 0 $LAZY) ($ARG 1 $LAZY)]
+      [($LET 10 localCall) ($FORCE 12 ($REF 10)) ($FORCE 13 ($REF 10))
+       ($CALL 14 ($FAST Add) [($REF 12) ($REF 13)]) ($RET ($REF 14))])))
+assert(test_prelude_forward_alias_and_sharing)
+
+(define test_prelude_constant_and_argument_aliases
+  (testcase "prelude constants/arguments" lowerAcyclicPrelude
+    (preludeTest
+      [[2 ($DELAY (blockProc [($RET ($REF 1))]))]
+       [3 ($DELAY (blockProc [($RET ($CNS 42))]))]]
+      [($CALL 4 ($FAST Add) [($REF 2) ($REF 3)]) ($RET ($REF 4))])
+    (mkProc [($ARG 0 $LAZY) ($ARG 1 $LAZY)]
+      [($CALL 4 ($FAST Add) [($REF 1) ($CNS 42)]) ($RET ($REF 4))])))
+assert(test_prelude_constant_and_argument_aliases)
+
+(define cyclicPrelude
+  (preludeTest
+    [[2 ($DELAY (blockProc [($RET ($REF 3))]))]
+     [3 ($DELAY (blockProc [($RET ($REF 2))]))]
+     [4 ($DELAY (blockProc [($RET ($CNS 7))]))]]
+    [($RET ($REF 4))]))
+assert(Equal cyclicPrelude (lowerAcyclicPrelude cyclicPrelude))
+
+(define selfPrelude
+  (preludeTest [[2 ($DELAY (blockProc [($RET ($REF 2))]))]]
+    [($RET ($REF 2))]))
+assert(Equal selfPrelude (lowerAcyclicPrelude selfPrelude))
+
+;; Do not lift an eager call out of an arbitrary delayed proc.  The pass
+;; accepts only ingest's allocation-only prefix, not general optimized IR.
+(define eagerPrelude
+  (preludeTest [[2 ($DELAY (blockProc
+    [($CALL 10 ($FAST Print) [($CNS "must-stay-lazy")])
+     ($RET ($REF 10))]))]] [($RET ($CNS 0))]))
+assert(Equal eagerPrelude (lowerAcyclicPrelude eagerPrelude))
+assert(Equal (blockProc [($RET ($CNS 7))])
+             (lowerAcyclicPrelude (blockProc [($RET ($CNS 7))])))
+
+;; Demand remains inside the branch; only allocation moves out.  The single
+;; delayed computation is shared by both arms, rather than cloned or forced.
+(define test_prelude_branch_laziness
+  (testcase "prelude branch laziness" lowerAcyclicPrelude
+    (preludeTest
+      [[2 ($DELAY (blockProc [($LET 10 localCall) ($RET ($REF 10))]))]]
+      [($BR ($REF 1)
+        [[20 (blockProc [($RET ($CNS 0))])]
+         [21 (blockProc [($FORCE 12 ($REF 2)) ($RET ($REF 12))])]])])
+    (mkProc [($ARG 0 $LAZY) ($ARG 1 $LAZY)]
+      [($LET 10 localCall)
+       ($BR ($REF 1)
+         [[20 (blockProc [($RET ($CNS 0))])]
+          [21 (blockProc [($FORCE 12 ($REF 10)) ($RET ($REF 12))])]])])))
+assert(test_prelude_branch_laziness)
+
+;;; Runtime differential checks: first the shipped compiler, then frozen P6.
+
+(define (binding-shared n)
+  (define x (Add n 1))
+  (Add x x))
+
+(define (binding-forward n)
+  (letrec ((x (Add y 1)) (y (Mul n 2)))
+    (Add x y)))
+
+(define (binding-nested n)
+  (define a (Add n 2))
+  (define b (Mul a 3))
+  (define c (Add b a))
+  (Add c b))
+
+(define (binding-lazy n)
+  (define bad (Throw 77))
+  (If n 9 bad))
+
+(define (binding-cycle n)
+  (letrec ((xs [n xs]))
+    (Add (_0 xs) (_0 (_1 xs)))))
+
+(define (binding-capture n)
+  (define x (Add n 1))
+  (define f (lambda (z) (Add x z)))
+  (Add (f 1) (f 2)))
+
+(define (binding-effect n)
+  (define x (Seq (Print (strcat ["BINDING_SHARED" 10])) (Add n 1)))
+  (Add x x))
+
+(define (binding-check label got want)
+  (If (Equal got want) 1 (error ["binding regression" label got want])))
+
+(define (run-binding-checks nonce)
+  (define n (Add 20 nonce))
+  (Seq (binding-check "shared" (binding-shared n) (Mul (Add n 1) 2))
+   (Seq (binding-check "forward" (binding-forward n) (Add (Mul n 4) 1))
+    (Seq (binding-check "nested" (binding-nested n) (Mul (Add n 2) 7))
+     (Seq (binding-check "unchosen throw" (binding-lazy 1) 9)
+      (Seq (binding-check "chosen throw" (Hd (Try binding-lazy 0)) 1)
+       (Seq (binding-check "throw value" (_0 (Try binding-lazy 0)) 77)
+        (Seq (binding-check "recursive row" (binding-cycle n) (Mul n 2))
+         (Seq (binding-check "capture" (binding-capture n) (Add (Mul (Add n 1) 2) 3))
+          (binding-check "shared effect" (binding-effect n) (Mul (Add n 1) 2)))))))))))
+
+;; Scan emitted instructions rather than raw row elements, whose literals can
+;; also be opcode-shaped nats.  A DAG example must not reference chain slots;
+;; this catches silent fallback to codegenLaw as well as missed lowering.
+(define (binding-code-max-var code)
+  (define (go i highest)
+    (If (Ge i (Sz code)) highest
+      (begin
+        (define op (Ix i code))
+        (cond
+          ((Eq op OP_PUSH_VAR) (go (Add i 2) (max highest (Ix (Inc i) code))))
+          ((Eq op OP_MK_THK)
+            (go (Add i (If (Eq (Mod (Ix (Add i 2) code) 8) BANE_PRIM_KNOWN) 5 3)) highest))
+          ((Eq op OP_BR) (go (Add i (Add 2 (Ix (Inc i) code))) highest))
+          ((Eq op OP_CALL_KNOWN) (go (Add i 4) highest))
+          ((Or (Eq op OP_CALL) (Eq op OP_CALL_FAST)) (go (Add i 3) highest))
+          ((Or (Eq op OP_PUSH_LIT) (Or (Eq op OP_MK_APP)
+             (Or (Eq op OP_PUSH_SLOT) (Or (Eq op OP_JMP)
+               (Or (Eq op OP_ENTRY) (Eq op OP_CALL_SLOW))))))
+            (go (Add i 2) highest))
+          ((Or (Eq op OP_FORCE) (Eq op OP_RET)) (go (Inc i) highest))
+          (else (error ["unexpected emitted opcode" op]))))))
+  (go 0 0))
+
+assert(Le (binding-code-max-var (compileP6 binding-shared)) 1)
+assert(Le (binding-code-max-var (compileP6 binding-forward)) 1)
+assert(Le (binding-code-max-var (compileP6 binding-nested)) 1)
+
+;;; Tail conditionals exposed by final thunk placement.
+
+(define (branch-ack m n)
+  (Seq m (Seq n
+    (If (Eq m 0) (Add n 1)
+      (If (Eq n 0) (branch-ack (Sub m 1) 1)
+        (branch-ack (Sub m 1) (branch-ack m (Sub n 1))))))))
+
+(define (branch-nested n flag)
+  (If (Eq n 0)
+    (Ifz flag 11 (Throw 71))
+    (If (Eq n 1)
+      (If flag 22 (Throw 72))
+      (Ifz flag (Throw 73) 33))))
+
+(define (branch-order n)
+  (If n
+    (If (Seq (Throw 81) 0) (Throw 82) (Throw 83))
+    (Ifz 0 42 (Throw 84))))
+
+;; Both consumers must share the selected conditional's result and effect.
+(define (branch-shared n)
+  (define x
+    (If n
+      (If (Eq n 1)
+        (Seq (Print (strcat ["BRANCH_SHARED" 10])) (Add n 10))
+        (Throw 91))
+      (Ifz n (Throw 92) (Throw 93))))
+  (Add x x))
+
+(define (run-branch-checks nonce)
+  (Seq (binding-check "ack base" (branch-ack 0 9) 10)
+   (Seq (binding-check "ack zero" (branch-ack 3 0) 5)
+    (Seq (binding-check "ack nested recursion" (branch-ack 3 4) 125)
+     (Seq (binding-check "nested Ifz zero" (branch-nested 0 0) 11)
+      (Seq (binding-check "nested If nonboolean" (branch-nested 1 7) 22)
+       (Seq (binding-check "nested Ifz nonboolean" (branch-nested 2 7) 33)
+        (Seq (binding-check "nested first throw" (_0 (Try (branch-nested 0) 1)) 71)
+         (Seq (binding-check "nested second throw" (_0 (Try (branch-nested 1) 0)) 72)
+          (Seq (binding-check "nested third throw" (_0 (Try (branch-nested 2) 0)) 73)
+           (Seq (binding-check "unchosen condition" (branch-order 0) 42)
+            (Seq (binding-check "condition before arms" (_0 (Try branch-order 1)) 81)
+             (binding-check "shared conditional effect" (branch-shared 1) 22)))))))))))))
+
+;; Decode op boundaries: do not mistake operands/literals for instructions.
+;; [branches, known If/Ifz applications, fast-law tail applications].
+(define (branch-code-shape code)
+  (define (go i branches conditionals tails)
+    (If (Ge i (Sz code)) [branches conditionals tails]
+      (begin
+        (define op (Ix i code))
+        (define known (Or (Eq op OP_CALL_KNOWN)
+          (And (Eq op OP_MK_THK)
+            (Eq (Mod (Ix (Add i 2) code) 8) BANE_PRIM_KNOWN))))
+        (define width
+          (cond
+            ((Eq op OP_MK_THK) (If known 5 3))
+            ((Eq op OP_BR) (Add 2 (Ix (Inc i) code)))
+            ((Eq op OP_CALL_KNOWN) 4)
+            ((Or (Eq op OP_CALL) (Eq op OP_CALL_FAST)) 3)
+            ((Or (Eq op OP_FORCE) (Eq op OP_RET)) 1)
+            (else 2)))
+        (define next (Add i width))
+        (define isIf (And known
+          (let1 name (Ix (Sub next 1) code)
+            (Or (Eq name "If") (Eq name "Ifz")))))
+        (define tail (And (Eq op OP_MK_THK)
+          (And (Eq (Mod (Ix (Add i 2) code) 8) BANE_FAST)
+            (And (Lt next (Sz code)) (Eq (Ix next code) OP_RET)))))
+        (go next (Add branches (Eq op OP_BR))
+          (Add conditionals isIf) (Add tails tail)))))
+  (go 0 0 0 0))
+
+(define branch-ack-shape (branch-code-shape (compileP6 branch-ack)))
+assert(Equal branch-ack-shape [2 0 2])
+assert(Equal (take 2 (branch-code-shape (compileP6 branch-nested))) [5 0])
+
+;; A late tail DELAY around If must become a branch, then stay stable.
+(define late-if
+  (blockProc
+    [($LET 1 ($CLOSE ($CNS "If") [($CNS 1) ($CNS 11) ($CNS 22)]))
+     (thunk 2 [($CALL 3 ($FAST (Pin "B")) [($REF 1)]) ($RET ($REF 3))])
+     ($RET ($REF 2))]))
+(define late-if-lowered (finishTailBranches late-if 100))
+assert(hasBR (_1 late-if-lowered))
+assert(Equal late-if-lowered
+  (finishTailBranches (_1 late-if-lowered) (_0 late-if-lowered)))
+
+;; A shared lazy conditional is not duplicated into separate eager calls.
+(define shared-if
+  (blockProc
+    [($LET 1 ($CLOSE ($CNS "If") [($CNS 1) ($CNS 11) ($CNS 22)]))
+     (thunk 2 [($CALL 3 ($FAST (Pin "B")) [($REF 1)]) ($RET ($REF 3))])
+     ($LET 4 ($CLOSE ($CNS 0) [($REF 2) ($REF 2)]))
+     ($RET ($REF 4))]))
+assert(Equal shared-if (_1 (finishTailBranches shared-if 100)))
+
+(define (run-binding-runtime-tests ignored)
+  (define funcs [binding-shared binding-forward binding-nested binding-lazy
+    binding-cycle binding-capture binding-effect binding-check run-binding-checks
+    branch-ack branch-nested branch-order branch-shared run-branch-checks])
+  (Seq (Save (Pin funcs))
+    (Seq (Seq (run-binding-checks 0) (run-branch-checks 0))
+      (Seq (Save compileP6)
+        (Seq (Install compileP6)
+          (Seq (Save (Pin funcs))
+            (Seq (Seq (run-binding-checks 1) (run-branch-checks 1))
+              (Seq (Print (strcat ["BINDING_RUNTIME_OK" 10])) 1))))))))
+
 (print "plangrm tests passed")
