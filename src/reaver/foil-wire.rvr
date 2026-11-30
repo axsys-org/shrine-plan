@@ -4,10 +4,8 @@
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
-(#bind parse (#module parse))
-(#import parse)
 (#bind driver (#module foil-new-env))
-(#bind inc (#module ilc-compiler))
+(#bind sast (#module foil-sast))
 (#bind bst (#module bst))
 (#bind source (#module foil-source))
 (#bind publication (#module foil-publication))
@@ -24,6 +22,66 @@
 
 (define (ok fields) (json:jobj (Weld [["ok" "true"]] fields)))
 (define compiler (Pin driver:compile-with))
+
+;; Module-keyed memo cache for editor recompilation.  Each module key pins
+;; its compilation scope, normalized Rex tree, and dependency artifact pins.
+(define (wire-doc tree)
+  (define normalized (source:new-imports tree))
+  [(Pin normalized)
+   (map driver:import-module
+     (filter driver:mod-import? (sast:parse-module-sast 0 normalized)))])
+(define (wire-forest pairs)
+  (foldl (lambda (out pair)
+    (If (bst:bst-idx (_0 pair) out) (error ["duplicate compiler source" (_0 pair)])
+      (bst:bst-insert (_0 pair) (wire-doc (_1 pair)) out))) 0 pairs))
+(define (wire-compile-one template key name tree dependencies)
+  (define ctx (Up 2 key template))
+  (define (import cache imported)
+    (define pin (bst:bst-idx imported dependencies))
+    (If pin [cache (Unpin pin)] (error ["unresolved incremental import" imported])))
+  (define result (Try (lambda (z)
+    (define built (driver:compile-inner ctx import driver:empty-foil-cache name tree))
+    (DeepSeq built (_1 built))) 0))
+  (If (Eq 1 (Hd result)) (error ["foil-in-module" name (_0 result)]) (_0 result)))
+(define (wire-scope ctx)
+  (Pin [wire-compile-one driver:compile-context (Up 2 (Pin 0) ctx)]))
+(define (wire-walk ctx forest kernel identity stack state name)
+  (define done (bst:bst-idx name (_0 state)))
+  (cond
+    (done state)
+    ((includes (Equal name) stack) (error ["foil-import-cycle" (snoc name stack)]))
+    ((context:artifact ctx name)
+      (define result (driver:compile-context ctx
+        (lambda (n) (error ["unexpected artifact source read" n]))
+        driver:empty-foil-cache name))
+      [(bst:bst-insert name (Pin (_1 result)) (_0 state)) (_1 state)
+       (Up 2 (Inc (_2 (_2 state))) (_2 state))])
+    (else
+      (define doc (bst:bst-idx name forest))
+      (guard doc (error ["missing compiler source" name]))
+      (define ready (foldl (wire-walk ctx forest kernel identity (snoc name stack)) state (_1 doc)))
+      (define dependencies (map (lambda (n) [n (bst:bst-idx n (_0 ready))]) (_1 doc)))
+      (define key (Pin [identity name (_0 doc) dependencies]))
+      (define hit (bst:bst-idx key (_1 ready)))
+      (define artifact (If hit hit
+        (Pin (kernel key name (Unpin (_0 doc))
+          (bst:bst-from-pairs-row dependencies)))))
+      [(bst:bst-insert name artifact (_0 ready))
+       (If hit (_1 ready) (bst:bst-insert key artifact (_1 ready)))
+       (Up (If hit 1 0) (Inc (Ix (If hit 1 0) (_2 ready))) (_2 ready))])))
+;; Cache = [artifacts history scope stats].
+(define (wire-refresh ctx root limit old forest)
+  (define ctx1 (context:require-context ctx))
+  (define identity (wire-scope ctx1))
+  (define history (If (and old (Equal identity (_2 old)) (Le (bst:bst-sz (_1 old)) limit))
+    (_1 old) 0))
+  (define kernel (wire-compile-one ctx1))
+  (define result (wire-walk ctx1 forest kernel identity [] [0 history [0 0 0]] root))
+  (DeepSeq result [(_0 result) (_1 result) identity (_2 result)]))
+(define (wire-artifact code name)
+  (define pin (bst:bst-idx name (_0 code)))
+  (If pin (Unpin pin) (error ["module not compiled" name])))
+
 ;; State = [prepared-system-pin compiled-system root->retained active-percs].
 ;; Invalidation hides all old query results but keeps bounded compilation
 ;; histories for repair/undo. A failed request never installs a partial graph.
@@ -43,17 +101,17 @@
     (context:publication-key (publication:compilation-context system-plan))
     compiler root images (lambda (path) 0) [name]))
   (define histories (If state (_2 state) 0))
-  (define cfg (inc:config (publication:compilation-context plan) [name] 1024))
-  (define code (inc:refresh cfg (bst:bst-idx name histories) (inc:from-trees (_1 plan))))
+  (define code (wire-refresh (publication:compilation-context plan) name 1024
+    (bst:bst-idx name histories) (wire-forest (_1 plan))))
   (define percs (foldl (lambda (out pair)
     (driver:put-foil-cache (_0 pair) (Unpin (_1 pair)) out))
-    (active state) (Weld images (rowify (bst:bst-ltap (_1 code))))))
+    (active state) (Weld images (rowify (bst:bst-ltap (_0 code))))))
   ;; Bound the number of retained roots as well as each root's history.
   (define kept (If (And (Ge (bst:bst-sz histories) 32)
     (Nil (bst:bst-idx name histories))) 0 histories))
-  [[system-key system (bst:bst-insert name code kept) percs] (inc:artifact code name)])
+  [[system-key system (bst:bst-insert name code kept) percs] (wire-artifact code name)])
 (define (compile-stats state name)
-  (define counts (inc:stats (bst:bst-idx name (_2 state))))
+  (define counts (_3 (bst:bst-idx name (_2 state))))
   (json:jobj [["compiled" (showNat (_0 counts))]
     ["reused" (showNat (_1 counts))] ["external" (showNat (_2 counts))]]))
 

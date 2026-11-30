@@ -81,8 +81,7 @@ class ProtocolTests(unittest.TestCase):
         for name in retired:
             self.assertNotIn(name, (runner.ROOT / 'test-inventory.json').read_text())
         # Old tags are allowed only as deliberately invalid test inputs.
-        rejection_tests = {'typed-reaver-tests', 'foil-relocate-tests',
-                           'compiler-inspect-tests'}
+        rejection_tests = {'compiler-inspect-tests'}
         for path in sources:
             if path.stem not in rejection_tests:
                 self.assertNotIn('/foil/types/', path.read_text(), str(path))
@@ -93,13 +92,13 @@ class ProtocolTests(unittest.TestCase):
                           'typed-reaver', 'foil-new-elab', 'foil-new-env'} & closure)
 
     def test_ffi_producers_do_not_depend_on_retired_types(self):
-        closure = runner.reaver_closure(['foil-builtins', 'typed-reaver'])
+        closure = runner.reaver_closure(['foil-builtins'])
         self.assertFalse({'foil-types', 'foil-core-types',
                           'foil-new-elab', 'foil-new-env'} & closure)
 
     def test_compiler_consumers_do_not_import_retired_types(self):
         closure = runner.reaver_closure([
-            'foil-new-env', 'foil-lower', 'foil-render', 'foil-relocate',
+            'foil-new-env', 'foil-lower', 'foil-render',
             'foil-entry', 'compiler-inspect', 'compiler-build',
         ])
         self.assertFalse({'foil-types', 'foil-core-types'} & closure)

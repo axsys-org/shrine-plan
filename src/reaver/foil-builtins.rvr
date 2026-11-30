@@ -16,11 +16,7 @@
 (#bind core (#module foil-type-core))
 (#import core)
 
-(#bind typed-reaver (#module typed-reaver))
-(#import typed-reaver)
-
 (#bind quip (#module quip))
-(#bind native-http (#module http-client))
 (#bind bat (#module bat))
 (#bind crypto (#module crypto))
 (#bind rex (#module rex))
@@ -88,6 +84,10 @@
                  (nt:trow-item "buffer" (row-of (nt:tnat 0)))])]
     (either-of (nt:tnat 0) fetch-response-ty)))
 (define binary-nat-ty (nt:tfun [(nt:tnat 0) (nt:tnat 0)] (nt:tnat 0)))
+(define pin-ty
+  (core:quantify ["a"] (nt:tfun [(nt:type-var "a")] (nt:tpin (nt:type-var "a")))))
+(define unpin-ty
+  (core:quantify ["a"] (nt:tfun [(nt:tpin (nt:type-var "a"))] (nt:type-var "a"))))
 (define ternary-nat-ty
   (nt:tfun [(nt:tnat 0) (nt:tnat 0) (nt:tnat 0)] (nt:tnat 0)))
 (define eq-ty (nt:tfun [nt:tany nt:tany] (nt:tnat 0)))
@@ -129,6 +129,10 @@
   (core:quantify ["a"] (nt:tfun [(row-of (nt:type-var "a")) (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
 (define row-cons-ty
   (core:quantify ["a"] (nt:tfun [(nt:type-var "a") (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
+(define row-map-ty
+  (core:quantify ["a" "b"]
+    (nt:tfun [(nt:tfun [(nt:type-var "a")] (nt:type-var "b")) (row-of (nt:type-var "a"))]
+      (row-of (nt:type-var "b")))))
 (define row-filter-ty
   (core:quantify ["a"]
     (nt:tfun [(nt:tfun [(nt:type-var "a")] (nt:tnat 0)) (row-of (nt:type-var "a"))]
@@ -221,11 +225,7 @@
 (define (pail-as-unspecialized p)
   (error "pail/as must be specialized: pail/as[t]"))
 
-(define/typed typed-add (-> (Nat Nat) Nat) Add)
-(define/typed typed-pin (All (a) (-> (a) (Pin a))) Pin)
-(define/typed typed-unpin (All (a) (-> ((Pin a)) a)) Unpin)
-
-(define/typed (uint-add-m y x) (-> (UInt UInt) UInt) (Add x y))
+(define (uint-add-m y x) (Add x y))
 (define (uint-sub-m y x) (Sub x y))
 (define (uint-mul-m y x) (Mul x y))
 (define (uint-div-m y x) (Div x y))
@@ -324,9 +324,7 @@
 (define (row-snoc x xs) (snoc x xs))
 (define (row-take n xs) (take n xs))
 (define (row-drop n xs) (drop n xs))
-(define/typed (row-map f xs)
-  (All (a b) (-> ((-> (a) b) (Row a)) (Row b)))
-  (map f xs))
+(define (row-map f xs) (map f xs))
 (define (row-filter f xs) (filter f xs))
 (define (row-fold f z xs) (foldl f z xs))
 (define (row-find f def xs)
@@ -390,7 +388,7 @@
 (define (native-result r)
   (If (Eq 0 (Hd r)) (either-ok (_0 r)) (either-err (_0 r))))
 (define (foil-try f x) (native-result (Try f x)))
-(define (foil-fetch request config) (native-result (native-http:Fetch request config)))
+(define (foil-fetch request config) (native-result (Fetch request config)))
 
 (define (maybe-some x) (maybe-some-brand x))
 (define maybe-none maybe-none-brand)
@@ -460,17 +458,9 @@
 (define (maybe-is-some x) (And (IsApp x) (Eq maybe-some-brand (Hd x))))
 (define (maybe-is-none x) (Eq maybe-none-brand x))
 
-(define typed-foil-api
-  (provide/foil
-    (typed-add (foil add))
-    (typed-pin (foil pin))
-    (typed-unpin (foil unpin))
-    (uint-add-m (foil uint add))
-    (row-map (foil row map))))
-
-
 (define (insert-uint-methods prefix sut)
   (pipe sut
+    (insert-ffi (Weld prefix ["add"]) uint-add-m binary-uint-ty)
     (insert-ffi (Weld prefix ["sub"]) uint-sub-m binary-uint-ty)
     (insert-ffi (Weld prefix ["mul"]) uint-mul-m binary-uint-ty)
     (insert-ffi (Weld prefix ["div"]) uint-div-m binary-uint-ty)
@@ -515,7 +505,7 @@
         (And (Eq 1 (Sz shape)) (Nat (_0 shape)))))
     (maybe-some (_0 shape)) maybe-none))
 
-(define ffi-subject
+(define default-subject
   (pipe (set-sut-root boot-root empty-subject)
     ;; pipe applies bottom-up: these aliases run LAST, over the full
     ;; subject below.
@@ -574,6 +564,9 @@
     ;; version deduplication needs extensional equality of whole myths, so
     ;; expose the runtime's forcing structural comparison separately.
     (insert-ffi ["equal"] Equal equal-ty)
+    (insert-ffi ["add"] Add binary-nat-ty)
+    (insert-ffi ["pin"] Pin pin-ty)
+    (insert-ffi ["unpin"] Unpin unpin-ty)
     (insert-ffi ["sub"] Sub binary-nat-ty)
     (insert-ffi ["lt"] Lt binary-nat-ty)
     (insert-ffi ["le"] Le binary-nat-ty)
@@ -646,7 +639,6 @@
     (insert-ffi ["rep_pin"] IsPin rep-nat-ty)
     (insert-ffi ["rep_law"] IsLaw rep-nat-ty)
     (insert-ffi ["rep_unpin"] Unpin rep-unpin-ty)
-    (insert-ffi ["nat" "add"] uint-add-m binary-uint-ty)
     (insert-uint-methods ["nat"])
     (insert-uint-methods ["uint"])
     (insert-ffi ["unit" "unit"] "/unit" unit-ty)
@@ -660,6 +652,7 @@
     (insert-ffi ["row" "append"] row-weld row-weld-ty)
     (insert-ffi ["row" "cons"] row-cons row-cons-ty)
     (insert-ffi ["row" "snoc"] row-snoc row-cons-ty)
+    (insert-ffi ["row" "map"] row-map row-map-ty)
     (insert-ffi ["row" "filter"] row-filter row-filter-ty)
     (insert-ffi ["row" "fold"] row-fold row-fold-ty)
     (insert-ffi ["row" "find"] row-find row-find-ty)
@@ -705,15 +698,6 @@
     (insert-ffi ["iota" "text"] iota-text iota-text-ty)
     (insert-ffi ["path_show"] path-show path-show-ty)
     (insert-ffi ["path_parse"] path-parse path-parse-ty)))
-
-;; Raw install: the provide/foil boundary wrappers shape-check every
-;; argument and result on every call, adding overhead to primitives.
-;; Keep raw bindings for pin/unpin/add, which the shrine
-;; kernel hits on every namespace-tree edge.  define/typed already
-;; checked the definitions statically; the boundary contract is a
-;; debugging aid, re-enable by swapping back to install-foil-provides.
-(define default-subject
-  (install-foil-provides-raw typed-foil-api ffi-subject))
 
 ;; Host primitives share the selected native type definitions. Adapt only
 ;; the option returned by the host boundary: its payload may itself be an
