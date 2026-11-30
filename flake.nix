@@ -4,8 +4,11 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
+  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
+  # capabilities, libmesa is in the runtime as opset-83 operations) and the warm-up and huge
+  # pages of a fast start (enki PR #70).
   inputs.enki = {
-    url = "github:axsys-org/enki/ic-fast-start";
+    url = "github:axsys-org/enki";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
@@ -16,11 +19,15 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems f;
+      # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
+      # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
+      runtimeFor = system: enki.packages.${system}.default;
     in {
+      packages = forAllSystems (system: { runtime = runtimeFor system; });
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          enkiPkg = enki.packages.${system}.default;
+          enkiPkg = runtimeFor system;
           edenTools = [ enkiPkg pkgs.python3 pkgs.lsof ];
 
           hsPkgs = pkgs.haskellPackages.override {
@@ -52,7 +59,7 @@
       checks = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          enkiPkg = enki.packages.${system}.default;
+          enkiPkg = runtimeFor system;
         in {
           default = pkgs.runCommand "reaver-tests" {
             nativeBuildInputs = [ enkiPkg pkgs.python3 ];
