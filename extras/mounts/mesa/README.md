@@ -63,6 +63,10 @@ A world publishes what it writes beneath `/<self>/our/<peer>` to that peer, and 
 `/<self>/our/public` to every peer it knows. What goes to one peer is for that peer alone: Mesa seals the name
 of each page, encrypts the page, and serves it to that peer only. What is public is sent as it is.
 
+A root is a record: `/<self>/our/public`, or `/<self>/our/<peer>`. A world makes the public root, and the root
+for each peer it has a card for, when it starts. A root must be there before anything is written below it. Write
+the root first, or in the same write as what is below it. A reader refuses a root that was made after its names.
+
 A reader holds a publisher's names under the same names, in a store it keeps for that publisher beside its own
 (`namespace.peers`): what `A` writes at `/A/our/B/doc`, `B` reads at `/A/our/B/doc`. That store is not part of
 the reader's own names, and the reader runs no behaviour and judges no contract in it. What the reader knows
