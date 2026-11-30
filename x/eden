@@ -20,9 +20,11 @@ from eden_mounts import catalog, select, prepare, runtime_specs, ScanBridge, run
 from eden_runtime import runtime_exit_status, startup_failed, startup_ready
 from eden_hands import parse_hand, start_hands
 from namespace_identity import parse_node_identity
-from test_runner import stage, copy_snapshot
+from test_runner import stage, stage_modules, stage_library, copy_snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
+# How many times a world's runtime enters a law before compiling it (nix/enki-code-warmup.patch).
+WARMUP = '1000'
 
 
 def enter_environment(argv):
@@ -142,10 +144,24 @@ def main():
             except BlockingIOError:
                 raise ValueError(f'This world is already running: {work}')
             restored = (work / 'snap/arena.dat').is_file() and (work / 'world.json').is_file()
+            # The library: the kernel and these mounts' modules, compiled and published once under the
+            # system's authority for every world that starts from this checkout with these mounts.
+            # EDEN_LIBRARY=world makes the world compile its own. A world keeps the choice it started with.
+            library = os.environ.get('EDEN_LIBRARY', 'system') != 'world'
+            if restored:
+                library = recorded.get('library', False) if recorded else False
             if not restored:
                 if (work / 'snap').exists() or (work / 'src').exists():
                     raise ValueError(f'Incomplete world retained at {work}; refusing to replace it')
-                template = stage(runtime, False, args.startup_timeout)
+                # The compiler, and on it the modules a world's bootstrap binds: compiled once for a
+                # checkout and a runtime, not again in every world.
+                template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
+                                         ['std', 'plangrm', 'eden', 'foil-bootstrap'], args.startup_timeout)
+                if library:
+                    template = stage_library(runtime, template, [
+                        (mount.name, {module: mount.root / leaf
+                                      for module, leaf in mount.manifest.get('modules', {}).items()})
+                        for mount in selected], args.startup_timeout, WARMUP)
                 shutil.copytree(ROOT / 'src', work / 'src')
                 if args.ring:
                     # A world's name comes from its first key, so the key was made before the world (x/mint).
@@ -158,7 +174,8 @@ def main():
                 # hands: the hands this world runs beside it, when it has any.
                 (work / 'world.json').write_text(json.dumps(dict(format=1, node=node,
                     extras=str(extras), workspace=str(workspace), compiler=args.compiler,
-                    mounts=[m.name for m in selected], **({'hands': hands} if hands else {})), indent=2) + '\n')
+                    mounts=[m.name for m in selected], library=library,
+                    **({'hands': hands} if hands else {})), indent=2) + '\n')
             # The foot gets its address at every start, and only what this start says: an address
             # from an earlier start does not stay.
             handed = work / 'src' / 'io' / 'mesa' / 'address'
@@ -206,17 +223,22 @@ def main():
 (define (launch ignored)
   (define (resolve name) [["x" {number}] ["ts" "lib"] ["ts" name]])
   (define slot [("x" {number}) ("ts" "compiler") ("ts" "artifact")])
-  (define system (bootstrap:build-system (Pin eden:start) resolve slot))
+  (define system {'staged_library' if library else '(bootstrap:build-system (Pin eden:start) resolve slot)'})
   (eden:start-with-tier ("x" {number}) system resolve slot {args.port} {literal(specs)} {scan_port} {literal(scan_token)} {literal(args.compiler)}))
 (print ("EDEN-LAUNCH-RETURNED" (Try launch 0)))
 ''')
             bootstrap_input.flush()
             bootstrap_input.seek(0)
+            # A law is compiled once it has been entered PL_CODE_WARMUP times and is interpreted until
+            # then: a start runs most of its laws once, and compiling each of them before its first step
+            # was half of a first start. A runtime without the warm-up reads nothing from this and
+            # compiles on first entry.
             process = subprocess.Popen([runtime, '--file-root', str(work / 'src'),
                                         'snap', 'root', '_', *runtime_args], cwd=work,
                                        stdin=bootstrap_input, stdout=log, stderr=log,
                                        text=True, restore_signals=False,
-                                       pass_fds=(lock.fileno(),))
+                                       pass_fds=(lock.fileno(),),
+                                       env=dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP)))
             def stop():
                 if process.poll() is None:
                     process.terminate()

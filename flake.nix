@@ -4,10 +4,11 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # Liam's wormholes branch (enki PR #59): actor and Mesa handles are host capabilities, and
-  # libmesa is in the runtime as opset-83 operations.
+  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
+  # capabilities, libmesa is in the runtime as opset-83 operations) and the warm-up and huge
+  # pages of a fast start (enki PR #70).
   inputs.enki = {
-    url = "github:axsys-org/enki/lf/wormholes";
+    url = "github:axsys-org/enki";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
