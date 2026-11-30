@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Make the key of a new world and say the world's name.
+
+A world's name comes from its first key. So the key is made before the world: this writes a new key file and
+prints the name that key gives, as x/eden spells a node. Start the world with both:
+
+    node=$(x/mint ring)
+    x/eden --node "$node" --ring ring --mount mesa ...
+
+The runtime makes the key and derives the name (the Mesa bridge, in the domain every Shrine world is in). Run
+it where a runtime is on the path (inside `nix develop path:.#eden`, or with WISP set).
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from test_runner import stage, copy_snapshot
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# The domain is mesa_foot/domain. The bridge gives the public key of the file it makes, and the name of that
+# key.
+PROGRAM = '''(#bind std (#module std))
+(#import std)
+(#bind bplan (#module bplan))
+(#import bplan)
+(#bind mesa (#module mesa))
+(define (bar bytes n) (Add bytes (Lsh 1 (Mul 8 n))))
+(define domain (bar "shrine" 6))
+(define (mint ignored)
+  (Seq (Folder "io/mesa")
+    (#let ((keys (mesa:keys 1 domain 1 1 0 0)))
+      (#let ((got (mesa:key-import keys (bar "io/mesa/ring" 12) 1 1 0 1)))
+        (mesa:name-of (Ix 0 got) domain)))))
+(print ("MINTED" (mint 0)))
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('ring', type=Path, help='the key file to make; it must not be there')
+    parser.add_argument('--timeout', type=int, default=2400)
+    args = parser.parse_args()
+    if args.ring.exists():
+        raise SystemExit(f'x/mint: {args.ring} is there; a key file is never replaced')
+    runtime = os.environ.get('WISP') or shutil.which('wisp')
+    if not runtime or not os.access(runtime, os.X_OK):
+        raise SystemExit('x/mint: no runtime on the path; run inside nix develop path:.#eden, or set WISP')
+    template = stage(runtime, False, args.timeout)
+    with tempfile.TemporaryDirectory(prefix='shrine-mint-') as held:
+        work = Path(held)
+        # The runtime reads the modules it loads from its file root, and the key file goes under that root.
+        (work / 'src').mkdir()
+        shutil.copytree(ROOT / 'src' / 'reaver', work / 'src' / 'reaver')
+        copy_snapshot(template, work / 'snap')
+        done = subprocess.run([runtime, '--file-root', str(work / 'src'), 'snap', 'root', '_'], cwd=work,
+                              input=PROGRAM, capture_output=True, text=True, timeout=args.timeout)
+        found = re.search(r'"MINTED"\s+(\d+)', done.stdout + done.stderr)
+        made = work / 'src' / 'io' / 'mesa' / 'ring'
+        if not found or int(found.group(1)) == 0 or not made.is_file() or made.stat().st_size != 32:
+            raise SystemExit('x/mint: the runtime made no key:\n' + (done.stdout + done.stderr)[-2000:])
+        name = int(found.group(1))
+        args.ring.parent.mkdir(parents=True, exist_ok=True)
+        target = os.open(args.ring, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(target, 'wb') as out:
+            out.write(made.read_bytes())
+    print('0x' + name.to_bytes((name.bit_length() + 7) // 8, 'little').hex())
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

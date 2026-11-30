@@ -18,8 +18,8 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems f;
-      # the world runtime: enki's wormholes branch as pinned. It holds what the kernel's networking needs
-      # of the runtime: SeqHost, pins as values, sockets that answer, sealing, Entropy and Folder.
+      # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
+      # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
     in {
       packages = forAllSystems (system: { runtime = runtimeFor system; });
