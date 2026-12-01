@@ -1,0 +1,219 @@
+-  sept
+-  testing
+-  btc_bytes
+-  btc_crypto
+-  btc_types
+-  btc_block
+-  btc_b158
+-  btc_chain
+
+'  Deterministic unit tests for the pure SPV header-chain and BIP-157
+'  filter-header state machine (btc_chain).
+
++  btc_chain_tests
+  +  mine_regtest
+    '  Find a valid regtest nonce (pow_limit = 0x207fffff, ~2 tries on average).
+    \ prev_hash=nat merkle=nat ts=nat
+    ^ btc_types/header
+    = limit (btc_block/pow_limit_target .regtest)
+      bits (btc_block/pow_limit_bits .regtest)
+    % nonce=nat 0
+    ^ btc_types/header
+    = hdr (btc_types/header 1 prev_hash merkle ts bits nonce)
+    ? (btc_block/check_pow hdr limit) hdr
+    | _ nonce.inc
+
+  +  extend_n
+    '  Mine n valid regtest headers sequentially on top of st.
+    \ n=nat base_ts=nat tag=str st=btc_chain/state
+    ^ btc_chain/state
+    % i=nat 0 cur=btc_chain/state st
+    ^ btc_chain/state
+    ? (eq i n) cur
+    = merkle (btc_crypto/sha256 (btc_bytes/from_str (str/cat_all [tag "-" (nat/show i)])))
+      hdr (%/mine_regtest cur.best_hash merkle (add base_ts (mul i.inc 60)))
+    ?> (./ok pair) (btc_chain/add_header hdr cur) cur
+    = [next _] pair
+    | _ i.inc next
+
+  +  genesis_and_extension
+    \ _=unit
+    ^ row[testing/check]
+    = st0 (btc_chain/init .regtest)
+      g_hash (btc_block/genesis_hash .regtest)
+      h1 (%/mine_regtest g_hash (btc_crypto/sha256 (btc_bytes/from_str "b1")) 1300000000)
+      h1_hash (btc_block/header_hash h1)
+      step1 (btc_chain/add_header h1 st0)
+      [st1 ev1_ok]
+        ?> (./ok pair) step1 [st0 .false]
+        = [s mev] pair
+        ? mev
+         > .none [s .false]
+         > (./some ev)
+          ? ev
+           > (./new h bh) [s (and (eq h 1) (btc_bytes/eq_bar bh h1_hash))]
+           > (./reorg_rollback _ _ _ _ _) [s .false]
+      ' Duplicate header is a clean idempotent no-op
+      dup_none
+        ?> (./ok pair) (btc_chain/add_header h1 st1) .false
+        = [_ mev] pair
+        | maybe/is_none mev
+      lookup1
+        ?> (./some bh) (btc_chain/hash_by_height 1 st1) .false
+        | btc_bytes/eq_bar bh h1_hash
+    [(testing/nat "genesis height is 0" 0 st0.best_height)
+     (testing/nat "genesis hash matches" 1 (btc_bytes/eq_bar st0.best_hash g_hash))
+     (testing/nat "header 1 extends chain and emits new event" 1 ev1_ok)
+     (testing/nat "best height advances to 1" 1 st1.best_height)
+     (testing/nat "best work increases to 4" 4 st1.best_work)
+     (testing/nat "hash_by_height 1 matches" 1 lookup1)
+     (testing/nat "duplicate header is idempotent" 1 dup_none)]
+
+  +  consensus_rejections
+    \ _=unit
+    ^ row[testing/check]
+    = st0 (btc_chain/init .regtest)
+      g_hash (btc_block/genesis_hash .regtest)
+      ' Unknown parent
+      orphan (%/mine_regtest (btc_bytes/zeros 32) (btc_bytes/zeros 32) 1300000000)
+      r_orphan (btc_chain/add_header orphan st0)
+      ' Bad PoW (mainnet bits on regtest with nonce 0)
+      bad_pow (btc_types/header 1 g_hash (btc_bytes/zeros 32) 1300000000 486604799 0)
+      r_pow (btc_chain/add_header bad_pow st0)
+      ' Timestamp <= MTP (genesis timestamp is 1296688602)
+      old_ts (%/mine_regtest g_hash (btc_bytes/zeros 32) 1296688602)
+      r_mtp (btc_chain/add_header old_ts st0)
+      ' Mainnet retarget calculations
+      main_limit (btc_block/pow_limit_target .mainnet)
+      ' Start from difficulty 4x harder than pow_limit: bits = 0x1c3fffff (473956351)
+      base_bits 473956351
+      same_span
+        ?> (./ok b) (btc_chain/compute_retarget_bits base_bits 1209600 0 main_limit) 0
+        b
+      fast_clamp
+        ?> (./ok b) (btc_chain/compute_retarget_bits base_bits 100 0 main_limit) 0
+        b
+      fast_want
+        ?> (./ok b) (btc_chain/compute_retarget_bits base_bits 302400 0 main_limit) 0
+        b
+      slow_clamp
+        ?> (./ok b) (btc_chain/compute_retarget_bits base_bits 99999999 0 main_limit) 0
+        b
+      pow_cap_bits (btc_block/target_to_bits main_limit)
+    [(testing/nat "reject unknown parent" 1 (either/is_err r_orphan))
+     (testing/nat "reject invalid PoW" 1 (either/is_err r_pow))
+     (testing/nat "reject timestamp <= MTP" 1 (either/is_err r_mtp))
+     (testing/nat "retarget exact 14d preserves bits" base_bits same_span)
+     (testing/nat "retarget <3.5d clamps at 1/4x" fast_want fast_clamp)
+     (testing/nat "retarget >56d caps at pow_limit" pow_cap_bits slow_clamp)]
+
+  +  fork_choice_and_reorg
+    \ _=unit
+    ^ row[testing/check]
+    = st0 (btc_chain/init .regtest)
+      st3 (%/extend_n 3 1300000000 "branchA" st0)
+      h0 (btc_block/genesis_hash .regtest)
+      a1
+        ?> (./some h) (btc_chain/hash_by_height 1 st3) h0
+        h
+      a2
+        ?> (./some h) (btc_chain/hash_by_height 2 st3) h0
+        h
+      a3
+        ?> (./some h) (btc_chain/hash_by_height 3 st3) h0
+        h
+      ' Sync BIP-157 filter headers for heights 0..3 on branch A
+      f0 (btc_crypto/sha256 (btc_bytes/from_str "f0"))
+      f1 (btc_crypto/sha256 (btc_bytes/from_str "f1"))
+      f2 (btc_crypto/sha256 (btc_bytes/from_str "f2"))
+      f3 (btc_crypto/sha256 (btc_bytes/from_str "f3"))
+      cfh_a (btc_types/cfheaders_msg 0 a3 (btc_bytes/zeros 32) [f0 f1 f2 f3])
+      st3f
+        ?> (./ok s) (btc_chain/apply_cfheaders 0 cfh_a st3) st3
+        s
+      ' Build competing branch B starting from a1: b2, b3 (equal work), then b4 (wins!)
+      b2_hdr (%/mine_regtest a1 (btc_crypto/sha256 (btc_bytes/from_str "b2")) 1300000500)
+      b2_hash (btc_block/header_hash b2_hdr)
+      b3_hdr (%/mine_regtest b2_hash (btc_crypto/sha256 (btc_bytes/from_str "b3")) 1300000600)
+      b3_hash (btc_block/header_hash b3_hdr)
+      b4_hdr (%/mine_regtest b3_hash (btc_crypto/sha256 (btc_bytes/from_str "b4")) 1300000700)
+      b4_hash (btc_block/header_hash b4_hdr)
+      ' Ingest b2 and b3: equal work must NOT switch tip
+      [st_eq eq_no_switch]
+        ?> (./ok pair) (btc_chain/add_headers [b2_hdr b3_hdr] st3f) [st3f .false]
+        = [s evs] pair
+        [s (and (eq evs.len 0) (btc_bytes/eq_bar s.best_hash a3))]
+      ' Ingest b4: strictly greater work triggers reorg_rollback from a1 with stale [a3, a2]
+      [st_reorg reorg_ok]
+        ?> (./ok pair) (btc_chain/add_header b4_hdr st_eq) [st_eq .false]
+        = [s mev] pair
+        ? mev
+         > .none [s .false]
+         > (./some ev)
+          ? ev
+           > (./new _ _) [s .false]
+           > (./reorg_rollback lca_h lca_hash stale new_h new_hash)
+            = stale_ok
+                ? !(eq stale.len 2) .false
+                = s0 stale.at(0)
+                  s1 stale.at(1)
+                | and (and (eq s0.height 3) (btc_bytes/eq_bar s0.hash a3))
+                      (and (eq s1.height 2) (btc_bytes/eq_bar s1.hash a2))
+              good
+                | and (and (eq lca_h 1) (btc_bytes/eq_bar lca_hash a1))
+                      (and stale_ok (and (eq new_h 4) (btc_bytes/eq_bar new_hash b4_hash)))
+            [s good]
+      act2_is_b2
+        ?> (./some h) (btc_chain/hash_by_height 2 st_reorg) .false
+        | btc_bytes/eq_bar h b2_hash
+      fh1_kept (maybe/is_some (btc_chain/filter_header_by_height 1 st_reorg))
+      fh2_rewound (maybe/is_none (btc_chain/filter_header_by_height 2 st_reorg))
+    [(testing/nat "filter headers synced to 3 before reorg" 3 st3f.best_filter_height)
+     (testing/nat "equal-work competing fork does not switch tip" 1 eq_no_switch)
+     (testing/nat "heavier fork emits exact reorg_rollback" 1 reorg_ok)
+     (testing/nat "active height 2 updated to branch B" 1 act2_is_b2)
+     (testing/nat "filter header at lca height 1 preserved" 1 fh1_kept)
+     (testing/nat "filter header above lca height 2 rewound" 1 fh2_rewound)
+     (testing/nat "best_filter_height rewound to 1" 1 st_reorg.best_filter_height)]
+
+  +  locator_and_cfilter_verify
+    \ _=unit
+    ^ row[testing/check]
+    = st0 (btc_chain/init .regtest)
+      st15 (%/extend_n 15 1300000000 "loc" st0)
+      loc (btc_chain/block_locator st15)
+      ' 15,14,13,12,11,10,9,8,7,6 (10 items), then 4, then 0 => 12 items total
+      first_is_tip (btc_bytes/eq_bar loc.at(0) st15.best_hash)
+      last_is_gen (btc_bytes/eq_bar loc.at((dec loc.len)) (btc_block/genesis_hash .regtest))
+      ' BIP-157 filter header & cfilter verification
+      st1 (%/extend_n 1 1300000000 "cf" st0)
+      g_hash (btc_block/genesis_hash .regtest)
+      h1
+        ?> (./some h) (btc_chain/hash_by_height 1 st1) g_hash
+        h
+      filt0 (btc_bytes/from_str "genesis-filter")
+      filt1 (btc_bytes/from_str "block1-filter")
+      fh0 (btc_b158/filter_hash filt0)
+      fh1 (btc_b158/filter_hash filt1)
+      cfh (btc_types/cfheaders_msg 0 h1 (btc_bytes/zeros 32) [fh0 fh1])
+      st1f
+        ?> (./ok s) (btc_chain/apply_cfheaders 0 cfh st1) st1
+        s
+      good_cf (btc_chain/verify_cfilter 1 (btc_types/cfilter_msg 0 h1 filt1) st1f)
+      tampered_cf (btc_chain/verify_cfilter 1 (btc_types/cfilter_msg 0 h1 (btc_bytes/from_str "tampered")) st1f)
+      wrong_hash_cf (btc_chain/verify_cfilter 1 (btc_types/cfilter_msg 0 g_hash filt1) st1f)
+      bad_prev (btc_chain/apply_cfheaders 0 (btc_types/cfheaders_msg 0 h1 h1 [fh0 fh1]) st1)
+    [(testing/nat "locator length for height 15 is 12" 12 loc.len)
+     (testing/nat "locator starts at best_hash" 1 first_is_tip)
+     (testing/nat "locator ends at genesis_hash" 1 last_is_gen)
+     (testing/nat "cfilter passes authenticated filter-header check" 1 (either/is_ok good_cf))
+     (testing/nat "tampered cfilter rejected" 1 (either/is_err tampered_cf))
+     (testing/nat "wrong block hash cfilter rejected" 1 (either/is_err wrong_hash_cf))
+     (testing/nat "wrong prev_filter_header rejected" 1 (either/is_err bad_prev))]
+
++  tests
+  ^ row[testing/case]
+  [(testing/case "genesis and header extension" btc_chain_tests/genesis_and_extension)
+   (testing/case "consensus rejections and mainnet retarget" btc_chain_tests/consensus_rejections)
+   (testing/case "fork choice, reorg rollback, and filter rewind" btc_chain_tests/fork_choice_and_reorg)
+   (testing/case "block locator and BIP-157 cfilter verification" btc_chain_tests/locator_and_cfilter_verify)]

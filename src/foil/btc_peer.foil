@@ -1,0 +1,116 @@
+-  sept
+-  btc_bytes
+-  btc_types
+-  btc_block
+-  btc_p2p
+
+'  Bitcoin P2P TCP peer transport over Shrine native socket operations
+'  (Connect, Read, Write, CloseFd) and dedicated spawned actors.
+
++  btc_peer
+  +  is_ipv4_literal
+    '  True iff host consists solely of ASCII digits and dots (no DNS lookup needed).
+    \ host=str
+    ^ bool
+    ? (eq host.len 0) .false
+    % i=nat 0
+    ^ bool
+    ? (eq i host.len) .true
+    = ch host.at(i)
+      ok ((eq ch 46) || (and (ge ch 48) (le ch 57)))
+    ? !ok .false
+    | _ i.inc
+
+  +  connect_tcp
+    '  Open a TCP connection to host:port using Connect (IPv4 literal or DNS).
+    \ host=str port=nat
+    ^ either[str nat]
+    = dns (? (%/is_ipv4_literal host) 0 1)
+    ? (Try (\ _=nat (Connect dns host port)) 0)
+     > (./ok fd) (./ok fd)
+     > (./err _) (./err "tcp connect failed")
+
+  +  send_msg
+    '  Encode and write one framed Bitcoin P2P message on fd.
+    \ fd=nat magic=nat msg=btc_types/p2p_msg
+    ^ either[str nat]
+    = wire (btc_p2p/encode_msg magic msg)
+    ? (Try (\ b=nat (Write fd b)) wire)
+     > (./ok _) (./ok 0)
+     > (./err _) (./err "tcp write failed")
+
+  +  close_fd_safe
+    \ fd=nat
+    ^ nat
+    = ;_ (Try (\ h=nat (CloseFd h)) fd)
+    0
+
+  +  make_version
+    '  Build an SPV P2P version message for handshake.
+    \ net=btc_types/network start_height=nat nonce=nat
+    ^ btc_types/p2p_msg
+    = ;now_ns (Now 0)
+      ts (div now_ns 1000000000)
+      port (btc_block/network_port net)
+      addr (btc_types/net_addr 0 (btc_p2p/ipv4_mapped 127 0 0 1) port)
+      ua (btc_bytes/from_str "/shrine-spv:0.1/")
+    | btc_types/p2p_msg/version
+        (btc_types/version_msg btc_p2p/protocol_version 0 ts addr addr nonce ua start_height .false)
+
+  +  has_required_services
+    '  Verify peer advertises NODE_WITNESS (bit 3) and NODE_COMPACT_FILTERS (bit 6).
+    \ services=nat
+    ^ bool
+    | and (eq (get_bit 3 services) 1) (eq (get_bit 6 services) 1)
+
+  +  drain_result
+    &  btc_peer/drain_result/more
+       btc_peer/drain_result/fail
+    +  more
+      : buf=nat
+    +  fail
+      : reason=str
+
+  +  drain_frames
+    '  Extract and dispatch every complete P2P message currently buffered in buf.
+    \ coord=nat peer_id=nat magic=nat on_msg={\ nat btc_types/p2p_msg}any buf=nat
+    ^ btc_peer/drain_result
+    % cur=nat buf
+    ^ btc_peer/drain_result
+    ? (btc_p2p/deframe_one magic cur btc_p2p/max_payload_bytes)
+     > .need_more (./more cur)
+     > (./bad why) (./fail why)
+     > (./frame cmd payload rest)
+      ? (btc_p2p/decode_payload cmd payload)
+       > (./err why) (./fail why)
+       > (./ok msg)
+        ; (Send coord (on_msg peer_id msg))
+        | _ rest
+
+  +  reader_loop
+    '  Spawned per-peer TCP reader actor: accumulates Read chunks, deframes P2P
+    '  messages, and forwards them to the coordinator capability.
+    \ peer_id=nat fd=nat magic=nat
+      on_msg={\ nat btc_types/p2p_msg}any
+      on_closed={\ nat str}any
+      self=nat
+    ^ nat
+    = ;[hello caps] (Recv[nat] 0)
+      coord caps.at(0)
+    % buf=nat btc_bytes/empty
+    ^ nat
+    = ;got (Try (\ _=nat (Read fd 16384)) 0)
+    ? got
+     > (./err _)
+      ; (Send coord (on_closed peer_id "tcp read failed"))
+      | CloseHandle coord
+     > (./ok chunk)
+      ? (eq chunk 0)
+        ; (Send coord (on_closed peer_id "eof"))
+        | CloseHandle coord
+      = next_buf (btc_bytes/cat buf chunk)
+      ? (%/drain_frames coord peer_id magic on_msg next_buf)
+       > (./more rem) (_ rem)
+       > (./fail why)
+        ; (Send coord (on_closed peer_id why))
+        | CloseHandle coord

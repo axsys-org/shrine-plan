@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Live Stage 2 SPV integration test against local bitcoind -regtest.
+
+Exercises over real TCP (Shrine's Connect/Read/Write + spawned actors):
+  1. P2P handshake (version/verack/wtxidrelay/sendheaders) with NODE_COMPACT_FILTERS
+  2. Initial 105-block header sync + BIP-157 filter-header sync
+  3. Real Taproot (P2TR) transaction: authenticated BIP-158 filter hit & miss,
+     verified full block fetch (Merkle root), and active-chain tx extraction
+  4. Real 3-block chain reorg (invalidateblock + 5-block competing fork):
+     verifies explicit REORG rollback event, orphaned block rejection,
+     and post-reorg BIP-157/158 filter resync on the winning branch
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / 'x'))
+from test_runner import stage
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def parse_kv(line):
+    out = {}
+    for tok in line.split():
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            out[k] = v
+    return out
+
+
+class BitcoinRegtest:
+    def __init__(self, datadir, p2p_port, rpc_port):
+        self.datadir = datadir
+        self.p2p_port = p2p_port
+        self.rpc_port = rpc_port
+        self.proc = None
+
+    def start(self):
+        bitcoind = shutil.which('bitcoind')
+        if not bitcoind:
+            raise RuntimeError('bitcoind not found on PATH')
+        cmd = [
+            bitcoind,
+            '-regtest',
+            '-server',
+            '-listen=1',
+            '-bind=127.0.0.1',
+            f'-port={self.p2p_port}',
+            f'-rpcport={self.rpc_port}',
+            '-rpcbind=127.0.0.1',
+            '-rpcuser=shrine',
+            '-rpcpassword=shrine',
+            f'-datadir={self.datadir}',
+            '-blockfilterindex=1',
+            '-peerblockfilters=1',
+            '-fallbackfee=0.0001',
+            '-txindex=0',
+            '-printtoconsole=0',
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f'bitcoind exited early: {self.proc.stderr.read()}')
+            try:
+                info = self.rpc('getblockchaininfo')
+                if info.get('chain') == 'regtest':
+                    return
+            except RuntimeError:
+                time.sleep(0.2)
+        raise RuntimeError('bitcoind RPC did not become ready in 30s')
+
+    def rpc(self, *args, wallet=None):
+        cli = shutil.which('bitcoin-cli')
+        cmd = [
+            cli,
+            '-regtest',
+            f'-rpcport={self.rpc_port}',
+            '-rpcuser=shrine',
+            '-rpcpassword=shrine',
+            f'-datadir={self.datadir}',
+        ]
+        if wallet:
+            cmd.append(f'-rpcwallet={wallet}')
+        cmd.extend(str(a) for a in args)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f'bitcoin-cli {args}: {res.stderr.strip()}')
+        out = res.stdout.strip()
+        if not out:
+            return None
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            return out
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.rpc('stop')
+                self.proc.wait(timeout=10)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            self.proc = None
+
+
+class ProbeClient:
+    def __init__(self, port):
+        self.sock = socket.create_connection(('127.0.0.1', port), timeout=30)
+        self.sock.settimeout(30)
+        self.rfile = self.sock.makefile('r', encoding='utf-8')
+        self.wfile = self.sock.makefile('w', encoding='utf-8')
+
+    def cmd(self, text):
+        self.wfile.write(text + '\n')
+        self.wfile.flush()
+        line = self.rfile.readline()
+        if not line:
+            raise RuntimeError(f'EOF waiting for reply to {text!r}')
+        return line.strip()
+
+    def wait_status(self, pred, desc, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        last = ''
+        while time.monotonic() < deadline:
+            last = self.cmd('STATUS')
+            assert last.startswith('OK '), f'unexpected STATUS: {last}'
+            kv = parse_kv(last[3:])
+            if pred(kv):
+                return kv
+            self.cmd('SYNC')
+            time.sleep(0.15)
+        raise RuntimeError(f'Timed out waiting for {desc}; last status: {last}')
+
+    def close(self):
+        try:
+            self.cmd('QUIT')
+        except Exception:
+            pass
+        self.rfile.close()
+        self.wfile.close()
+        self.sock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--startup-timeout', type=int, default=120)
+    args = parser.parse_args()
+
+    runtime = os.environ.get('WISP') or shutil.which('wisp') or str(root / 'wisp')
+    if not os.access(runtime, os.X_OK):
+        raise SystemExit('Set WISP to a working Enki/wisp executable.')
+
+    template = stage(runtime, False, args.startup_timeout)
+    work = Path(tempfile.mkdtemp(prefix='btc-spv-regtest-'))
+    btc_dir = work / 'btc'
+    btc_dir.mkdir()
+    foil_dir = work / 'foil'
+    foil_dir.mkdir()
+    (foil_dir / 'snap').mkdir()
+    shutil.copyfile(template / 'arena.dat', foil_dir / 'snap' / 'arena.dat')
+
+    p2p_port = free_port()
+    rpc_port = free_port()
+    ctrl_port = free_port()
+    btc = BitcoinRegtest(btc_dir, p2p_port, rpc_port)
+    wisp_proc = None
+    probe = None
+
+    try:
+        print(f'[1/5] Starting bitcoind -regtest (p2p={p2p_port}, rpc={rpc_port})...', flush=True)
+        btc.start()
+        btc.rpc('createwallet', 'test')
+        miner_addr = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+        btc.rpc('generatetoaddress', 105, miner_addr, wallet='test')
+        tip_105 = btc.rpc('getbestblockhash')
+        print(f'      Mined 105 blocks; tip={tip_105}', flush=True)
+
+        # Wait briefly for blockfilterindex to catch up to 105
+        for _ in range(50):
+            idx = btc.rpc('getindexinfo')
+            if idx.get('basic block filter index', {}).get('best_block_height', 0) >= 105:
+                break
+            time.sleep(0.1)
+
+        log_path = foil_dir / 'out.log'
+        print(f'[2/5] Launching Foil btc_spv_probe on ctrl_port={ctrl_port} (log: {log_path})...', flush=True)
+        with log_path.open('w') as log:
+            wisp_proc = subprocess.Popen(
+                [runtime, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+                cwd=foil_dir, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
+            launch = f"""(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind publication (#module foil-publication))
+(#bind contexts (#module foil-context))
+(#bind lower (#module foil-lower))
+(#bind foil-subject (#module foil-subject))
+(#import foil-subject)
+(define (go ignored)
+  (define system-plan (publication:prepare-system (Pin driver:compile) source:read-module bootstrap:system-roots))
+  (define system-code (publication:compile system-plan driver:empty-foil-cache))
+  (define (module-root name)
+    (define found (find (lambda (pair) (Equal name (_0 pair))) bootstrap:system-roots))
+    (If found (_1 (_0 found)) [["x" 1] ["ts" "lib"] ["ts" name]]))
+  (define plan (source:prepare-publication
+    (contexts:publication-key (publication:compilation-context system-plan))
+    (Pin driver:compile) module-root (_2 system-code) (lambda (path) 0) ["btc_spv_probe"]))
+  (define perc (force (_1 (source:compile (publication:compilation-context plan)
+    (_1 system-code) "btc_spv_probe"))))
+  (define sut (driver:perc-subject perc))
+  (define run-fn (driver:source-entry-val ["btc_spv_probe" "run"] sut))
+  (Seq (print "BTC-LAUNCH-START") (DeepSeq run-fn (run-fn {p2p_port} {ctrl_port}))))
+(Seq (go 0) 0)
+"""
+            wisp_proc.stdin.write(launch)
+            wisp_proc.stdin.flush()
+            wisp_proc.stdin.close()
+
+            deadline = time.monotonic() + args.startup_timeout
+            while time.monotonic() < deadline:
+                out = log_path.read_text(errors='replace')
+                if 'BTC-SPV-CONNECT-ERR' in out or '("ERROR"' in out or wisp_proc.poll() is not None:
+                    marker = out.find('BTC-LAUNCH-START')
+                    snippet = out[marker:] if marker >= 0 else out[-4000:]
+                    raise RuntimeError(f'wisp failed during startup:\n{snippet}')
+                if 'BTC-SPV-PROBE-READY' in out:
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f'Timed out waiting for BTC-SPV-PROBE-READY; log={log_path}')
+
+            probe = ProbeClient(ctrl_port)
+
+            # 1. Verify handshake + initial sync to height 105 (headers + BIP-157 filter headers)
+            st = probe.wait_status(
+                lambda kv: kv.get('synced') == '1' and kv.get('best_height') == '105' and kv.get('filter_height') == '105',
+                'initial sync to height 105')
+            assert st['best_hash'] == tip_105, f"tip mismatch: {st['best_hash']} != {tip_105}"
+            print(f'      Synced 105 headers + 105 BIP-157 filter headers; tip matches bitcoind!', flush=True)
+
+            # 2. Real Taproot (P2TR) tx: BIP-158 filter hit & miss + block + tx verification
+            print('[3/5] Mining real Taproot (P2TR) tx and verifying BIP-158 filter + block + tx...', flush=True)
+            addr_hit = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+            addr_miss = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+            spk_hit = btc.rpc('getaddressinfo', addr_hit, wallet='test')['scriptPubKey']
+            spk_miss = btc.rpc('getaddressinfo', addr_miss, wallet='test')['scriptPubKey']
+            txid = btc.rpc('sendtoaddress', addr_hit, 1.0, wallet='test')
+            btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')
+            h106 = btc.rpc('getblockhash', 106)
+
+            st = probe.wait_status(
+                lambda kv: kv.get('best_height') == '106' and kv.get('filter_height') == '106',
+                'sync to height 106')
+            assert st['best_hash'] == h106
+
+            hdr_line = probe.cmd('HEADER 106')
+            assert hdr_line.startswith(f'OK {h106} '), f'HEADER 106 mismatch: {hdr_line}'
+
+            hit_line = probe.cmd(f'FILTER 106 {spk_hit}')
+            assert hit_line.startswith(f'OK {h106} ') and hit_line.endswith(' 1'), f'FILTER hit failed: {hit_line}'
+
+            miss_line = probe.cmd(f'FILTER 106 {spk_miss}')
+            assert miss_line.startswith(f'OK {h106} ') and miss_line.endswith(' 0'), f'FILTER miss failed: {miss_line}'
+
+            blk_line = probe.cmd('BLOCK 106')
+            assert blk_line == f'OK {h106} 2', f'BLOCK 106 mismatch: {blk_line}'
+
+            tx_line = probe.cmd(f'TX {h106} {txid}')
+            assert tx_line.startswith('OK 106 1 ') and tx_line.endswith(' 1'), f'TX 106 mismatch: {tx_line}'
+            print(f'      Verified P2TR tx {txid[:16]}... via BIP-158 hit/miss, Merkle block, and active-chain tx lookup!', flush=True)
+
+            # 3. Real 3-block chain reorganization via invalidateblock + 5-block competing fork
+            print('[4/5] Executing real 3-block reorg (invalidateblock + 5-block fork)...', flush=True)
+            btc.rpc('generatetoaddress', 3, miner_addr, wallet='test')
+            a107 = btc.rpc('getblockhash', 107)
+            a108 = btc.rpc('getblockhash', 108)
+            a109 = btc.rpc('getblockhash', 109)
+            probe.wait_status(
+                lambda kv: kv.get('best_height') == '109' and kv.get('filter_height') == '109' and kv.get('best_hash') == a109,
+                'sync branch A to height 109')
+            probe.cmd('EVENTS')  # clear pre-reorg events
+
+            fork_addr = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+            fork_spk = btc.rpc('getaddressinfo', fork_addr, wallet='test')['scriptPubKey']
+            btc.rpc('invalidateblock', a107)
+            btc.rpc('generatetoaddress', 5, fork_addr, wallet='test')
+            b110 = btc.rpc('getblockhash', 110)
+            b111 = btc.rpc('getbestblockhash')
+            assert b111 != a109
+
+            probe.cmd('SYNC')
+            st = probe.wait_status(
+                lambda kv: kv.get('best_height') == '111' and kv.get('filter_height') == '111' and kv.get('best_hash') == b111,
+                'reorg sync to branch B height 111')
+
+            ev_line = probe.cmd('EVENTS')
+            want_reorg = f'REORG lca=106 lca_hash={h106} stale=109:{a109},108:{a108},107:{a107} new=110:{b110}'
+            want_new = f'NEW height=111 hash={b111}'
+            assert want_reorg in ev_line, f'Missing exact REORG event!\n  want: {want_reorg}\n  got:  {ev_line}'
+            assert want_new in ev_line, f'Missing post-reorg NEW 111 event!\n  want: {want_new}\n  got:  {ev_line}'
+            assert 'SYNCED height=' in ev_line, f'Missing post-reorg SYNCED event!\n  got:  {ev_line}'
+
+            # Orphaned branch A block must be refused on active-chain tx query
+            orphan_tx = probe.cmd(f'TX {a107} {txid}')
+            assert orphan_tx == 'ERR block hash not on active chain', f'Expected orphaned block rejection, got: {orphan_tx}'
+
+            # Post-reorg BIP-157/158 filter on winning branch B height 111 must authenticate and match fork_spk
+            post_filt = probe.cmd(f'FILTER 111 {fork_spk}')
+            assert post_filt.startswith(f'OK {b111} ') and post_filt.endswith(' 1'), f'Post-reorg filter failed: {post_filt}'
+            print(f'      Verified exact REORG rollback (lca=106, 3 orphaned blocks), orphan rejection, and post-reorg BIP-158 sync!', flush=True)
+
+            # 4. Real peer disconnect handling + clean shutdown
+            print('[5/5] Stopping bitcoind to verify live disconnect handling and clean shutdown...', flush=True)
+            btc.stop()
+            probe.wait_status(
+                lambda kv: kv.get('connected') == '0' and kv.get('handshake') == '0',
+                'peer disconnect transition')
+            disc_ev = probe.cmd('EVENTS')
+            assert 'DISCONNECTED ' in disc_ev, f'Expected DISCONNECTED event, got: {disc_ev}'
+            probe.close()
+            probe = None
+            wisp_proc.wait(timeout=15)
+            assert wisp_proc.returncode == 0, f'wisp exited with {wisp_proc.returncode}'
+            assert 'BTC-SPV-PROBE-DONE' in log_path.read_text(errors='replace'), 'missing BTC-SPV-PROBE-DONE'
+            print('BTC-SPV-REGTEST-PASS', flush=True)
+    finally:
+        if probe is not None:
+            probe.close()
+        if wisp_proc is not None and wisp_proc.poll() is None:
+            wisp_proc.terminate()
+            try:
+                wisp_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                wisp_proc.kill()
+        btc.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()

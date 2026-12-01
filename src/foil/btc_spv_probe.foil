@@ -1,0 +1,255 @@
+-  sept
+-  btc_bytes
+-  btc_types
+-  btc_tx
+-  btc_block
+-  btc_b158
+-  btc_chain
+-  btc_foot
+
+'  Live TCP control probe for driving btc_foot against a local bitcoind regtest node.
+'  Accepts newline-delimited commands on a localhost control port so x/check-btc-spv
+'  can interleave bitcoin-cli mining, Taproot spends, and invalidateblock reorgs.
+
++  btc_spv_probe
+  +  sub_cmd
+    &  btc_spv_probe/sub_cmd/ev
+       btc_spv_probe/sub_cmd/drain
+       btc_spv_probe/sub_cmd/stop
+    +  ev
+      : event=btc_foot/sub_event
+    +  drain
+      :
+    +  stop
+      :
+
+  +  cmd_drain
+    ^ btc_spv_probe/sub_cmd
+    .drain
+
+  +  cmd_stop_sub
+    ^ btc_spv_probe/sub_cmd
+    .stop
+
+  +  format_stale
+    \ refs=row[btc_chain/block_ref]
+    ^ str
+    = parts
+        | refs.map
+          (\ r=btc_chain/block_ref
+            (str/cat_all [(nat/show r.height) ":" (btc_bytes/hash_to_display_hex r.hash)]))
+    | str/join "," parts
+
+  +  format_sub_event
+    \ ev=btc_foot/sub_event
+    ^ str
+    ? ev
+     > (./synced h bh)
+      | str/cat_all ["SYNCED height=" (nat/show h) " hash=" (btc_bytes/hash_to_display_hex bh)]
+     > (./disconnected why)
+      | str/cat_all ["DISCONNECTED " why]
+     > (./best bev)
+      ? bev
+       > (./new h bh)
+        | str/cat_all ["NEW height=" (nat/show h) " hash=" (btc_bytes/hash_to_display_hex bh)]
+       > (./reorg_rollback lca_h lca_hash stale new_h new_hash)
+        | str/cat_all
+            ["REORG lca=" (nat/show lca_h)
+             " lca_hash=" (btc_bytes/hash_to_display_hex lca_hash)
+             " stale=" (%/format_stale stale)
+             " new=" (nat/show new_h) ":" (btc_bytes/hash_to_display_hex new_hash)]
+
+  +  sub_collector
+    '  Buffers btc_foot/sub_event notifications until drained by the control loop.
+    \ self=nat
+    ^ nat
+    % lines=list[str] .nil
+    ^ nat
+    = ;[msg caps] (Recv[any] 0)
+    ? (btc_foot/sub_event/best/try_from_pail msg)
+     > (./some e)
+      ; (btc_foot/close_caps caps)
+      | _ (list/cons[str] (%/format_sub_event e) lines)
+     > .none
+      ? (btc_foot/sub_event/synced/try_from_pail msg)
+       > (./some e)
+        ; (btc_foot/close_caps caps)
+        | _ (list/cons[str] (%/format_sub_event e) lines)
+       > .none
+        ? (btc_foot/sub_event/disconnected/try_from_pail msg)
+         > (./some e)
+          ; (btc_foot/close_caps caps)
+          | _ (list/cons[str] (%/format_sub_event e) lines)
+         > .none
+          ? (btc_spv_probe/sub_cmd/drain/try_from_pail msg)
+           > (./some _)
+            = out (str/join ";" lines.row.rev)
+            ; (? (gt caps.len 0) (btc_foot/reply_once[str] caps.at(0) out) 0)
+            | _ .nil
+           > .none
+            ; (btc_foot/close_caps caps)
+            0
+
+  +  read_line
+    '  Read one LF-terminated command line from fd, carrying leftover bytes in buf.
+    \ fd=nat buf=str
+    ^ [line=maybe[str] rest=str]
+    % cur=str buf
+    ^ [line=maybe[str] rest=str]
+    ? (str/find (str/from_atom 10) cur)
+     > (./some idx)
+      = raw_line cur.slice(0 idx)
+        clean (str/trim_ascii raw_line)
+        rem cur.slice(idx.inc (sub cur.len idx.inc))
+      [(./some clean) rem]
+     > .none
+      = ;got (Try (\ _=nat (Read fd 4096)) 0)
+      ? got
+       > (./err _) [.none cur]
+       > (./ok chunk)
+        ? (eq chunk 0) [.none cur]
+        = text (btc_bytes/to_str chunk)
+        | _ cur.cat(text)
+
+  +  write_line
+    \ fd=nat text=str
+    ^ nat
+    = bar (btc_bytes/from_str (str/cat_all [text (str/from_atom 10)]))
+    ; (Try (\ b=nat (Write fd b)) bar)
+    0
+
+  +  handle_cmd
+    \ foot=nat sub=nat line=str
+    ^ [reply=str quit=bool]
+    = parts (str/split_nonempty 32 line)
+    ? (eq parts.len 0) ["OK" .false]
+    = op parts.at(0)
+    ? (equal[str] op "QUIT") ["OK" .true]
+    ? (equal[str] op "SYNC")
+      ; (Send foot btc_foot/cmd_sync_now)
+      ["OK" .false]
+    ? (equal[str] op "STATUS")
+      ; (SendCaps foot btc_foot/cmd_get_status [0])
+      = ;[st caps] (Recv[btc_foot/status] 0)
+      ; (btc_foot/close_caps caps)
+      = txt
+          | str/cat_all
+              ["OK connected=" (nat/show st.connected)
+               " handshake=" (nat/show st.handshake)
+               " synced=" (nat/show st.synced)
+               " best_height=" (nat/show st.best_height)
+               " best_hash=" (btc_bytes/hash_to_display_hex st.best_hash)
+               " filter_height=" (nat/show st.best_filter_height)
+               " peer_height=" (nat/show st.peer_height)]
+      [txt .false]
+    ? (equal[str] op "EVENTS")
+      ; (SendCaps sub %/cmd_drain [0])
+      = ;[evtxt caps] (Recv[str] 0)
+      ; (btc_foot/close_caps caps)
+      [(str/cat_all ["OK " evtxt]) .false]
+    ? (equal[str] op "HEADER")
+      ? (lt parts.len 2) ["ERR missing height" .false]
+      ?> (./some h) (nat/parse parts.at(1)) ["ERR bad height" .false]
+      ; (SendCaps foot (btc_foot/msg/get_header_by_height h) [0])
+      = ;[ans caps] (Recv[either[str btc_chain/entry]] 0)
+      ; (btc_foot/close_caps caps)
+      ? ans
+       > (./err why) [(str/cat_all ["ERR " why]) .false]
+       > (./ok ent)
+        = txt
+            | str/cat_all
+                ["OK " (btc_bytes/hash_to_display_hex ent.hash)
+                 " " (nat/show ent.header.bits)
+                 " " (nat/show ent.header.timestamp)]
+        [txt .false]
+    ? (equal[str] op "FILTER")
+      ? (lt parts.len 3) ["ERR usage: FILTER height spk_hex" .false]
+      ?> (./some h) (nat/parse parts.at(1)) ["ERR bad height" .false]
+      ?> (./ok spk) (btc_bytes/from_hex parts.at(2)) ["ERR bad spk hex" .false]
+      ; (SendCaps foot (btc_foot/msg/get_filter_by_height h) [0])
+      = ;[ans caps] (Recv[either[str btc_foot/filter_found]] 0)
+      ; (btc_foot/close_caps caps)
+      ? ans
+       > (./err why) [(str/cat_all ["ERR " why]) .false]
+       > (./ok found)
+        ? (btc_b158/match_any found.block_hash found.filter [spk])
+         > (./err why) [(str/cat_all ["ERR " why]) .false]
+         > (./ok matched)
+          = txt
+              | str/cat_all
+                  ["OK " (btc_bytes/hash_to_display_hex found.block_hash)
+                   " " (nat/show (btc_bytes/len found.filter))
+                   " " (nat/show matched)]
+          [txt .false]
+    ? (equal[str] op "BLOCK")
+      ? (lt parts.len 2) ["ERR missing height" .false]
+      ?> (./some h) (nat/parse parts.at(1)) ["ERR bad height" .false]
+      ; (SendCaps foot (btc_foot/msg/get_block_by_height h) [0])
+      = ;[ans caps] (Recv[either[str btc_types/block]] 0)
+      ; (btc_foot/close_caps caps)
+      ? ans
+       > (./err why) [(str/cat_all ["ERR " why]) .false]
+       > (./ok blk)
+        = bh (btc_block/header_hash blk.header)
+          txt (str/cat_all ["OK " (btc_bytes/hash_to_display_hex bh) " " (nat/show blk.txs.len)])
+        [txt .false]
+    ? (equal[str] op "TX")
+      ? (lt parts.len 3) ["ERR usage: TX block_hash_hex txid_hex" .false]
+      ?> (./ok bh) (btc_bytes/hash_from_display_hex parts.at(1)) ["ERR bad block hash" .false]
+      ?> (./ok tid) (btc_bytes/hash_from_display_hex parts.at(2)) ["ERR bad txid" .false]
+      ; (SendCaps foot (btc_foot/msg/get_tx bh tid) [0])
+      = ;[ans caps] (Recv[either[str btc_foot/tx_found]] 0)
+      ; (btc_foot/close_caps caps)
+      ? ans
+       > (./err why) [(str/cat_all ["ERR " why]) .false]
+       > (./ok found)
+        = txt
+            | str/cat_all
+                ["OK " (nat/show found.height)
+                 " " (nat/show found.index)
+                 " " (nat/show found.tx.outputs.len)
+                 " " (nat/show found.tx.has_witness)]
+        [txt .false]
+    [(str/cat_all ["ERR unknown command " op]) .false]
+
+  +  run
+    '  Start regtest SPV foot, connect to 127.0.0.1:btc_port, and serve ctrl_port.
+    \ btc_port=nat ctrl_port=nat
+    ^ nat
+    = ;foot (btc_foot/start .regtest)
+      ;sub (Spawn %/sub_collector)
+    ; (SendCaps foot btc_foot/cmd_subscribe_best [sub])
+    ; (SendCaps foot (btc_foot/msg/connect "127.0.0.1" btc_port) [0])
+    = ;[conn_res conn_caps] (Recv[either[str nat]] 0)
+    ; (btc_foot/close_caps conn_caps)
+    ? conn_res
+     > (./err why)
+      ; (Print (str/cat_all ["BTC-SPV-CONNECT-ERR " why]))
+      ; (Send foot btc_foot/cmd_stop)
+      ; (Send sub %/cmd_stop_sub)
+      ; (CloseHandle foot)
+      ; (CloseHandle sub)
+      1
+     > (./ok _)
+      = ;listener (Listen ctrl_port)
+      ; (Print "BTC-SPV-PROBE-READY")
+      = ;conn (Accept listener)
+        ;done
+          % buf=str ""
+          ^ nat
+          = [mline rest] (%/read_line conn buf)
+          ? mline
+           > .none 0
+           > (./some line)
+            = [reply quit] (%/handle_cmd foot sub line)
+            ; (%/write_line conn reply)
+            ? quit 0
+            | _ rest
+      ; (CloseFd conn)
+      ; (CloseFd listener)
+      ; (Send foot btc_foot/cmd_stop)
+      ; (Send sub %/cmd_stop_sub)
+      ; (CloseHandle foot)
+      ; (CloseHandle sub)
+      ; (Print "BTC-SPV-PROBE-DONE")
+      done

@@ -1,0 +1,628 @@
+-  sept
+-  btc_bytes
+-  btc_crypto
+-  btc_types
+-  btc_tx
+-  btc_block
+-  btc_b158
+-  btc_p2p
+-  btc_chain
+-  btc_peer
+
+'  Bitcoin P2P SPV light-client foot actor (modeled on gwbtc/node %bitcoin-client).
+'
+'  Maintains an authenticated header chain and BIP-157/158 compact filter header
+'  chain over Shrine TCP sockets, notifies subscribers of new blocks and reorg
+'  rollbacks, and serves verified header, filter, block, and transaction queries.
+
++  btc_foot
+  +  status
+    : connected=bool
+      handshake=bool
+      synced=bool
+      best_height=nat
+      best_hash=nat
+      best_filter_height=nat
+      peer_height=nat
+
+  +  filter_found
+    : height=nat block_hash=nat filter=nat
+
+  +  tx_found
+    : height=nat block_hash=nat index=nat tx=btc_types/tx
+
+  +  sub_event
+    &  btc_foot/sub_event/best
+       btc_foot/sub_event/synced
+       btc_foot/sub_event/disconnected
+    +  best
+      : event=btc_chain/best_event
+    +  synced
+      : height=nat hash=nat
+    +  disconnected
+      : reason=str
+
+  +  msg
+    &  btc_foot/msg/connect
+       btc_foot/msg/sync_now
+       btc_foot/msg/get_status
+       btc_foot/msg/subscribe_best
+       btc_foot/msg/get_header_by_height
+       btc_foot/msg/get_filter_by_height
+       btc_foot/msg/get_block_by_height
+       btc_foot/msg/get_tx
+       btc_foot/msg/stop
+       btc_foot/msg/peer_connected
+       btc_foot/msg/peer_connect_err
+       btc_foot/msg/peer_msg
+       btc_foot/msg/peer_closed
+    +  connect
+      : host=str port=nat
+    +  sync_now
+      :
+    +  get_status
+      :
+    +  subscribe_best
+      :
+    +  get_header_by_height
+      : height=nat
+    +  get_filter_by_height
+      : height=nat
+    +  get_block_by_height
+      : height=nat
+    +  get_tx
+      : block_hash=nat txid=nat
+    +  stop
+      :
+    +  peer_connected
+      : peer_id=nat fd=nat
+    +  peer_connect_err
+      : peer_id=nat reason=str
+    +  peer_msg
+      : peer_id=nat p2p=btc_types/p2p_msg
+    +  peer_closed
+      : peer_id=nat reason=str
+
+  +  pending_filter
+    : height=nat block_hash=nat reply=nat
+
+  +  pending_block
+    : block_hash=nat reply=nat
+
+  +  pending_tx
+    : height=nat block_hash=nat txid=nat reply=nat
+
+  +  state
+    : net=btc_types/network
+      magic=nat
+      chain=btc_chain/state
+      next_peer_id=nat
+      peer_id=nat
+      fd=nat
+      connected=bool
+      got_version=bool
+      got_verack=bool
+      handshake=bool
+      peer_height=nat
+      peer_services=nat
+      headers_inflight=bool
+      cfheaders_inflight=bool
+      cfheaders_start=nat
+      synced_notified=bool
+      connect_reply=maybe[nat]
+      subs=row[nat]
+      filter_cache=btc_map[nat]
+      block_cache=btc_map[btc_types/block]
+      pending_filters=row[btc_foot/pending_filter]
+      pending_blocks=row[btc_foot/pending_block]
+      pending_txs=row[btc_foot/pending_tx]
+
+  +  init_state
+    \ net=btc_types/network
+    ^ btc_foot/state
+    | btc_foot/state
+        net (btc_block/network_magic net) (btc_chain/init net)
+        1 0 0 .false .false .false .false 0 0
+        .false .false 0 .false .none []
+        (btc_map/empty) (btc_map/empty) [] [] []
+
+  '  --- Helper operations ---
+
+  +  close_caps
+    \ caps=row[nat]
+    ^ nat
+    % i=nat 0
+    ^ nat
+    ? (eq i caps.len) 0
+    ; (CloseHandle caps.at(i))
+    | _ i.inc
+
+  +  reply_once
+    (@ v)
+    \ cap=nat val=v
+    ^ nat
+    ; (Try (\ _=nat (Send cap val)) 0)
+    | CloseHandle cap
+
+  +  notify_subs
+    \ subs=row[nat] ev=btc_foot/sub_event
+    ^ nat
+    % i=nat 0
+    ^ nat
+    ? (eq i subs.len) 0
+    ; (Try (\ _=nat (Send subs.at(i) ev)) 0)
+    | _ i.inc
+
+  +  notify_best_events
+    \ subs=row[nat] evs=row[btc_chain/best_event]
+    ^ nat
+    % i=nat 0
+    ^ nat
+    ? (eq i evs.len) 0
+    ; (%/notify_subs subs (btc_foot/sub_event/best evs.at(i)))
+    | _ i.inc
+
+  +  make_status
+    \ st=btc_foot/state
+    ^ btc_foot/status
+    = synced (and st.handshake (btc_chain/is_synced st.peer_height st.chain))
+    | btc_foot/status st.connected st.handshake synced
+        st.chain.best_height st.chain.best_hash
+        st.chain.best_filter_height st.peer_height
+
+  +  request_headers
+    \ st=btc_foot/state
+    ^ btc_foot/state
+    ? !(st.handshake) st
+    ? st.headers_inflight st
+    = loc (btc_chain/block_locator st.chain)
+      req (btc_types/p2p_msg/getheaders (btc_types/getheaders_msg btc_p2p/protocol_version loc (btc_bytes/zeros 32)))
+    ; (btc_peer/send_msg st.fd st.magic req)
+    | st.set_headers_inflight(.true)
+
+  +  request_cfheaders
+    \ st=btc_foot/state
+    ^ btc_foot/state
+    ? !(st.handshake) st
+    ? st.cfheaders_inflight st
+    ? (btc_chain/filters_caught_up st.chain) st
+    = start (btc_chain/next_filter_sync_height st.chain)
+      max_stop (add start 1999)
+      stop_h (? (lt max_stop st.chain.best_height) max_stop st.chain.best_height)
+    ?> (./some stop_hash) (btc_chain/hash_by_height stop_h st.chain) st
+    = req (btc_types/p2p_msg/getcfheaders (btc_types/getcf_msg 0 start stop_hash))
+    ; (btc_peer/send_msg st.fd st.magic req)
+    | (st.set_cfheaders_inflight(.true)).set_cfheaders_start(start)
+
+  +  maybe_notify_synced
+    \ st=btc_foot/state
+    ^ btc_foot/state
+    ? !(st.handshake) st
+    ? st.synced_notified st
+    ? !(btc_chain/is_synced st.peer_height st.chain) st
+    ; (%/notify_subs st.subs (btc_foot/sub_event/synced st.chain.best_height st.chain.best_hash))
+    | st.set_synced_notified(.true)
+
+  +  fail_all_pending
+    \ reason=str st=btc_foot/state
+    ^ btc_foot/state
+    = f_done
+        % i=nat 0
+        ^ nat
+        ? (eq i st.pending_filters.len) 0
+        = pf st.pending_filters.at(i)
+          e=either[str btc_foot/filter_found] (./err reason)
+        ; (%/reply_once[either[str btc_foot/filter_found]] pf.reply e)
+        | _ i.inc
+      b_done
+        % i=nat 0
+        ^ nat
+        ? (eq i st.pending_blocks.len) 0
+        = pb st.pending_blocks.at(i)
+          e=either[str btc_types/block] (./err reason)
+        ; (%/reply_once[either[str btc_types/block]] pb.reply e)
+        | _ i.inc
+      t_done
+        % i=nat 0
+        ^ nat
+        ? (eq i st.pending_txs.len) 0
+        = pt st.pending_txs.at(i)
+          e=either[str btc_foot/tx_found] (./err reason)
+        ; (%/reply_once[either[str btc_foot/tx_found]] pt.reply e)
+        | _ i.inc
+    ; (Seq f_done (Seq b_done t_done))
+    | ((st.set_pending_filters([])).set_pending_blocks([])).set_pending_txs([])
+
+  +  drop_peer
+    \ reason=str st=btc_foot/state
+    ^ btc_foot/state
+    ; (? st.connected (btc_peer/close_fd_safe st.fd) 0)
+    ; (%/notify_subs st.subs (btc_foot/sub_event/disconnected reason))
+    = st1 (%/fail_all_pending reason st)
+      st2
+        ? st1.connect_reply
+         > .none st1
+         > (./some rcap)
+          = e=either[str nat] (./err reason)
+          ; (%/reply_once[either[str nat]] rcap e)
+          | st1.set_connect_reply(.none)
+      st3 st2.set_connected(.false).set_fd(0).set_got_version(.false)
+      st4 st3.set_got_verack(.false).set_handshake(.false).set_headers_inflight(.false)
+    | st4.set_cfheaders_inflight(.false).set_synced_notified(.false).set_peer_id(0)
+
+  +  find_tx_in_block
+    \ height=nat block_hash=nat txid=nat blk=btc_types/block
+    ^ either[str btc_foot/tx_found]
+    % i=nat 0
+    ^ either[str btc_foot/tx_found]
+    ? (eq i blk.txs.len) (./err "tx not found in block")
+    = t blk.txs.at(i)
+    ? (btc_bytes/eq_bar (btc_tx/txid t) txid)
+      | ./ok (btc_foot/tx_found height block_hash i t)
+    | _ i.inc
+
+  +  resolve_block_waiters
+    \ bh=nat blk=btc_types/block st=btc_foot/state
+    ^ btc_foot/state
+    = ;rem_blocks
+        % i=nat 0 keep=list[btc_foot/pending_block] .nil
+        ^ row[btc_foot/pending_block]
+        ? (eq i st.pending_blocks.len) keep.row.rev
+        = pb st.pending_blocks.at(i)
+        ? (btc_bytes/eq_bar pb.block_hash bh)
+          = r=either[str btc_types/block] (./ok blk)
+          ; (%/reply_once[either[str btc_types/block]] pb.reply r)
+          | _ i.inc keep
+        | _ i.inc (list/cons[btc_foot/pending_block] pb keep)
+      ;rem_txs
+        % i=nat 0 keep=list[btc_foot/pending_tx] .nil
+        ^ row[btc_foot/pending_tx]
+        ? (eq i st.pending_txs.len) keep.row.rev
+        = pt st.pending_txs.at(i)
+        ? (btc_bytes/eq_bar pt.block_hash bh)
+          = r (%/find_tx_in_block pt.height bh pt.txid blk)
+          ; (%/reply_once[either[str btc_foot/tx_found]] pt.reply r)
+          | _ i.inc keep
+        | _ i.inc (list/cons[btc_foot/pending_tx] pt keep)
+    | (st.set_pending_blocks(rem_blocks)).set_pending_txs(rem_txs)
+
+  +  fail_block_waiters
+    \ bh=nat why=str st=btc_foot/state
+    ^ btc_foot/state
+    = ;rem_blocks
+        % i=nat 0 keep=list[btc_foot/pending_block] .nil
+        ^ row[btc_foot/pending_block]
+        ? (eq i st.pending_blocks.len) keep.row.rev
+        = pb st.pending_blocks.at(i)
+        ? (btc_bytes/eq_bar pb.block_hash bh)
+          = r=either[str btc_types/block] (./err why)
+          ; (%/reply_once[either[str btc_types/block]] pb.reply r)
+          | _ i.inc keep
+        | _ i.inc (list/cons[btc_foot/pending_block] pb keep)
+      ;rem_txs
+        % i=nat 0 keep=list[btc_foot/pending_tx] .nil
+        ^ row[btc_foot/pending_tx]
+        ? (eq i st.pending_txs.len) keep.row.rev
+        = pt st.pending_txs.at(i)
+        ? (btc_bytes/eq_bar pt.block_hash bh)
+          = r=either[str btc_foot/tx_found] (./err why)
+          ; (%/reply_once[either[str btc_foot/tx_found]] pt.reply r)
+          | _ i.inc keep
+        | _ i.inc (list/cons[btc_foot/pending_tx] pt keep)
+    | (st.set_pending_blocks(rem_blocks)).set_pending_txs(rem_txs)
+
+  +  resolve_filter_waiters
+    \ cmsg=btc_types/cfilter_msg st=btc_foot/state
+    ^ btc_foot/state
+    = ;[rem_filters next_cache]
+        % i=nat 0 keep=list[btc_foot/pending_filter] .nil fc=btc_map[nat] st.filter_cache
+        ^ [rem=row[btc_foot/pending_filter] cache=btc_map[nat]]
+        ? (eq i st.pending_filters.len) [keep.row.rev fc]
+        = pf st.pending_filters.at(i)
+        ? (btc_bytes/eq_bar pf.block_hash cmsg.block_hash)
+          ? (btc_chain/verify_cfilter pf.height cmsg st.chain)
+           > (./err why)
+            = r=either[str btc_foot/filter_found] (./err why)
+            ; (%/reply_once[either[str btc_foot/filter_found]] pf.reply r)
+            | _ i.inc keep fc
+           > (./ok verified)
+            = r=either[str btc_foot/filter_found] (./ok (btc_foot/filter_found pf.height pf.block_hash verified))
+              fc1 (btc_map/put[nat] pf.block_hash verified fc)
+            ; (%/reply_once[either[str btc_foot/filter_found]] pf.reply r)
+            | _ i.inc keep fc1
+        | _ i.inc (list/cons[btc_foot/pending_filter] pf keep) fc
+    | (st.set_pending_filters(rem_filters)).set_filter_cache(next_cache)
+
+  '  --- Incoming P2P message handling ---
+
+  +  finish_handshake_if_ready
+    \ st=btc_foot/state
+    ^ btc_foot/state
+    ? st.handshake st
+    ? !(and st.got_version st.got_verack) st
+    ; (btc_peer/send_msg st.fd st.magic .sendheaders)
+    = ;st1 (st.set_handshake(.true))
+      ;st2
+        ? st1.connect_reply
+         > .none st1
+         > (./some rcap)
+          = ok_id=either[str nat] (./ok st1.peer_id)
+          ; (%/reply_once[either[str nat]] rcap ok_id)
+          | st1.set_connect_reply(.none)
+      ;st3 (%/request_headers st2)
+    | %/maybe_notify_synced st3
+
+  +  handle_p2p
+    \ p2p=btc_types/p2p_msg st=btc_foot/state
+    ^ btc_foot/state
+    ? p2p
+     > (./version v)
+      ? !(btc_peer/has_required_services v.services)
+        | %/drop_peer "peer lacks witness or compact filters" st
+      ; (btc_peer/send_msg st.fd st.magic .wtxidrelay)
+      ; (btc_peer/send_msg st.fd st.magic .verack)
+      = st1 (((st.set_got_version(.true)).set_peer_height(v.start_height)).set_peer_services(v.services))
+      | %/finish_handshake_if_ready st1
+     > .verack
+      = st1 (st.set_got_verack(.true))
+      | %/finish_handshake_if_ready st1
+     > (./ping nonce)
+      ; (btc_peer/send_msg st.fd st.magic (btc_types/p2p_msg/pong nonce))
+      st
+     > (./inv items)
+      = has_block
+          | items.any((\ it=btc_types/inv_item ((eq it.kind btc_p2p/inv_block) || (eq it.kind btc_p2p/inv_witness_block))))
+      ? has_block (%/request_headers st)
+      st
+     > (./headers hdrs)
+      = st0 (st.set_headers_inflight(.false))
+      ? (btc_chain/add_headers hdrs st0.chain)
+       > (./err why) (%/drop_peer why st0)
+       > (./ok pair)
+        = [next_chain evs] pair
+          reorged (evs.any((\ e=btc_chain/best_event (?=((./reorg_rollback _ _ _ _ _) e)))))
+        ; (%/notify_best_events st0.subs evs)
+        = ;st1 (st0.set_chain(next_chain))
+          ;st2 (? reorged ((st1.set_cfheaders_inflight(.false)).set_synced_notified(.false)) st1)
+          ;st3 (? (eq hdrs.len btc_p2p/max_headers_per_msg) (%/request_headers st2) st2)
+          ;st4 (%/request_cfheaders st3)
+        | %/maybe_notify_synced st4
+     > (./cfheaders cfh)
+      = ;st0 (st.set_cfheaders_inflight(.false))
+      ? (btc_chain/apply_cfheaders st0.cfheaders_start cfh st0.chain)
+       > (./err why) (%/drop_peer why st0)
+       > (./ok next_chain)
+        = ;st1 (st0.set_chain(next_chain))
+          ;st2 (%/request_cfheaders st1)
+        | %/maybe_notify_synced st2
+     > (./cfilter cf)
+      | %/resolve_filter_waiters cf st
+     > (./block blk)
+      = bh (btc_block/header_hash blk.header)
+      ? !(btc_block/validate_merkle_root blk)
+        | %/fail_block_waiters bh "block merkle root invalid" st
+      = st1 (st.set_block_cache((btc_map/put[btc_types/block] bh blk st.block_cache)))
+      | %/resolve_block_waiters bh blk st1
+     > (./notfound items)
+      % i=nat 0 cur=btc_foot/state st
+      ^ btc_foot/state
+      ? (eq i items.len) cur
+      | _ i.inc (%/fail_block_waiters items.at(i).hash "peer returned notfound" cur)
+     > .wtxidrelay st
+     > .sendheaders st
+     > (./pong _) st
+     > (./getheaders _) st
+     > (./getcfheaders _) st
+     > (./getcfilters _) st
+     > (./getdata _) st
+     > (./tx _) st
+     > (./unknown _ _) st
+
+  '  --- Spawned connector actor ---
+
+  +  connector_actor
+    \ peer_id=nat host=str port=nat self=nat
+    ^ nat
+    = ;[_ caps] (Recv[nat] 0)
+      coord caps.at(0)
+    ? (btc_peer/connect_tcp host port)
+     > (./err why)
+      ; (Send coord (btc_foot/msg/peer_connect_err peer_id why))
+      | CloseHandle coord
+     > (./ok fd)
+      ; (Send coord (btc_foot/msg/peer_connected peer_id fd))
+      | CloseHandle coord
+
+  '  --- Main SPV coordinator actor loop ---
+
+  +  on_peer_msg
+    \ pid=nat m=btc_types/p2p_msg
+    ^ any
+    | btc_foot/msg/peer_msg pid m
+
+  +  on_peer_closed
+    \ pid=nat why=str
+    ^ any
+    | btc_foot/msg/peer_closed pid why
+
+  +  actor
+    '  Entry point for Spawn: runs the SPV light-client service for net.
+    \ net=btc_types/network self=nat
+    ^ nat
+    % st=btc_foot/state (%/init_state net)
+    ^ nat
+    = ;[message caps] (Recv[btc_foot/msg] 0)
+    ? message
+     > .stop
+      ; (%/close_caps caps)
+      ; (? st.connected (btc_peer/close_fd_safe st.fd) 0)
+      ; (%/close_caps st.subs)
+      ; (%/fail_all_pending "spv foot stopped" st)
+      0
+     > (./connect host port)
+      = st0 (? st.connected (%/drop_peer "reconnecting" st) st)
+        pid st0.next_peer_id
+        rcap=maybe[nat] (? (gt caps.len 0) (./some caps.at(0)) .none)
+        st1 st0.set_next_peer_id(pid.inc).set_peer_id(pid).set_connect_reply(rcap)
+        ;worker (Spawn (%/connector_actor pid host port))
+      ; (SendCaps worker 0 [0])
+      ; (CloseHandle worker)
+      | _ st1
+     > (./peer_connect_err pid why)
+      ; (%/close_caps caps)
+      ? !(eq pid st.peer_id) (_ st)
+      = ;next (%/drop_peer why st)
+      | _ next
+     > (./peer_connected pid fd)
+      ; (%/close_caps caps)
+      ? !(eq pid st.peer_id)
+        ; (btc_peer/close_fd_safe fd)
+        | _ st
+      = ;reader (Spawn (btc_peer/reader_loop pid fd st.magic %/on_peer_msg %/on_peer_closed))
+      ; (SendCaps reader 0 [0])
+      ; (CloseHandle reader)
+      = ;vmsg (btc_peer/make_version st.net st.chain.best_height pid)
+        ;sent (btc_peer/send_msg fd st.magic vmsg)
+      ? sent
+       > (./err why)
+        = ;next (%/drop_peer why (st.set_fd(fd).set_connected(.true)))
+        | _ next
+       > (./ok _)
+        = ;next (st.set_fd(fd).set_connected(.true))
+        | _ next
+     > (./peer_msg pid p2p)
+      ; (%/close_caps caps)
+      ? !(eq pid st.peer_id) (_ st)
+      = ;next (%/handle_p2p p2p st)
+      | _ next
+     > (./peer_closed pid why)
+      ; (%/close_caps caps)
+      ? !(eq pid st.peer_id) (_ st)
+      = ;next (%/drop_peer why st)
+      | _ next
+     > .sync_now
+      ; (%/close_caps caps)
+      = ;st1 (%/request_headers (st.set_headers_inflight(.false)))
+        ;st2 (%/request_cfheaders st1)
+      | _ st2
+     > .get_status
+      ? (gt caps.len 0)
+        ; (%/reply_once[btc_foot/status] caps.at(0) (%/make_status st))
+        | _ st
+      | _ st
+     > .subscribe_best
+      ? (gt caps.len 0)
+        | _ (st.set_subs(st.subs.snoc(caps.at(0))))
+      | _ st
+     > (./get_header_by_height height)
+      ? (eq caps.len 0) (_ st)
+      = ans=either[str btc_chain/entry]
+          ?> (./some ent) (btc_chain/header_by_height height st.chain) (./err "header height not available")
+          | ./ok ent
+      ; (%/reply_once[either[str btc_chain/entry]] caps.at(0) ans)
+      | _ st
+     > (./get_filter_by_height height)
+      ? (eq caps.len 0) (_ st)
+      = rcap caps.at(0)
+      ? (btc_chain/hash_by_height height st.chain)
+       > .none
+        = e=either[str btc_foot/filter_found] (./err "height above active tip")
+        ; (%/reply_once[either[str btc_foot/filter_found]] rcap e)
+        | _ st
+       > (./some bh)
+        ? (btc_map/get[nat] bh st.filter_cache)
+         > (./some cached)
+          = okr=either[str btc_foot/filter_found] (./ok (btc_foot/filter_found height bh cached))
+          ; (%/reply_once[either[str btc_foot/filter_found]] rcap okr)
+          | _ st
+         > .none
+          ? !(st.handshake)
+            = e=either[str btc_foot/filter_found] (./err "peer not connected")
+            ; (%/reply_once[either[str btc_foot/filter_found]] rcap e)
+            | _ st
+          ? (maybe/is_none (btc_chain/filter_header_by_height height st.chain))
+            = e=either[str btc_foot/filter_found] (./err "filter header not synced")
+            ; (%/reply_once[either[str btc_foot/filter_found]] rcap e)
+            | _ st
+          = req (btc_types/p2p_msg/getcfilters (btc_types/getcf_msg 0 height bh))
+            pf (btc_foot/pending_filter height bh rcap)
+          ; (btc_peer/send_msg st.fd st.magic req)
+          | _ (st.set_pending_filters(st.pending_filters.snoc(pf)))
+     > (./get_block_by_height height)
+      ? (eq caps.len 0) (_ st)
+      = rcap caps.at(0)
+      ? (btc_chain/hash_by_height height st.chain)
+       > .none
+        = e=either[str btc_types/block] (./err "height above active tip")
+        ; (%/reply_once[either[str btc_types/block]] rcap e)
+        | _ st
+       > (./some bh)
+        ? (btc_map/get[btc_types/block] bh st.block_cache)
+         > (./some blk)
+          = okr=either[str btc_types/block] (./ok blk)
+          ; (%/reply_once[either[str btc_types/block]] rcap okr)
+          | _ st
+         > .none
+          ? !(st.handshake)
+            = e=either[str btc_types/block] (./err "peer not connected")
+            ; (%/reply_once[either[str btc_types/block]] rcap e)
+            | _ st
+          = req (btc_types/p2p_msg/getdata [(btc_types/inv_item btc_p2p/inv_witness_block bh)])
+            pb (btc_foot/pending_block bh rcap)
+          ; (btc_peer/send_msg st.fd st.magic req)
+          | _ (st.set_pending_blocks(st.pending_blocks.snoc(pb)))
+     > (./get_tx bh txid)
+      ? (eq caps.len 0) (_ st)
+      = rcap caps.at(0)
+      ? (btc_chain/header_by_hash bh st.chain)
+       > .none
+        = e=either[str btc_foot/tx_found] (./err "block hash unknown")
+        ; (%/reply_once[either[str btc_foot/tx_found]] rcap e)
+        | _ st
+       > (./some ent)
+        ? (btc_chain/hash_by_height ent.height st.chain)
+         > .none
+          = e=either[str btc_foot/tx_found] (./err "block height above active tip")
+          ; (%/reply_once[either[str btc_foot/tx_found]] rcap e)
+          | _ st
+         > (./some act_h)
+          ? !(btc_bytes/eq_bar act_h bh)
+            = e=either[str btc_foot/tx_found] (./err "block hash not on active chain")
+            ; (%/reply_once[either[str btc_foot/tx_found]] rcap e)
+            | _ st
+          ? (btc_map/get[btc_types/block] bh st.block_cache)
+           > (./some blk)
+            = r (%/find_tx_in_block ent.height bh txid blk)
+            ; (%/reply_once[either[str btc_foot/tx_found]] rcap r)
+            | _ st
+           > .none
+            ? !(st.handshake)
+              = e=either[str btc_foot/tx_found] (./err "peer not connected")
+              ; (%/reply_once[either[str btc_foot/tx_found]] rcap e)
+              | _ st
+            = req (btc_types/p2p_msg/getdata [(btc_types/inv_item btc_p2p/inv_witness_block bh)])
+              pt (btc_foot/pending_tx ent.height bh txid rcap)
+            ; (btc_peer/send_msg st.fd st.magic req)
+            | _ (st.set_pending_txs(st.pending_txs.snoc(pt)))
+
+  +  cmd_stop
+    ^ btc_foot/msg
+    .stop
+
+  +  cmd_sync_now
+    ^ btc_foot/msg
+    .sync_now
+
+  +  cmd_get_status
+    ^ btc_foot/msg
+    .get_status
+
+  +  cmd_subscribe_best
+    ^ btc_foot/msg
+    .subscribe_best
+
+  +  start
+    '  Spawn a new Bitcoin SPV light-client actor for net and return its handle.
+    \ net=btc_types/network
+    ^ nat
+    | Spawn (%/actor net)
