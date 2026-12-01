@@ -24,7 +24,8 @@ class InputTests(unittest.TestCase):
                      'foil/modules.tsv': 'owners', 'spec/openrouter.json': '{}',
                      'reaver/foil-test-cache.rvr': '(#module helper)',
                      'reaver/foil-test-runner.rvr': 'runner', 'reaver/helper.rvr': 'helper',
-                     'reaver/unrelated-tests.rvr': 'unrelated'}
+                     'reaver/unrelated-tests.rvr': 'unrelated',
+                     'hs/Plan.hs': 'module Plan where', 'foil/README.md': '# Foil'}
             for name, content in files.items():
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,8 +41,8 @@ class InputTests(unittest.TestCase):
                     if name == 'foil/example.foil':
                         self.assertEqual(key, initial)
                         self.assertNotEqual(after, hashes)
-                    elif name == 'reaver/unrelated-tests.rvr':
-                        self.assertEqual((key, after), (initial, hashes))
+                    elif name in ('reaver/unrelated-tests.rvr', 'hs/Plan.hs', 'foil/README.md'):
+                        self.assertEqual((key, after), (initial, hashes), name)
                     else:
                         self.assertNotEqual(key, initial, name)
                     path.write_text(files[name])
@@ -110,8 +111,10 @@ class RuntimeTests(unittest.TestCase):
                 committed = current()
                 prepared = namespace / committed['generation']
                 self.assertNotIn('(runner:run', (prepared / 'input').read_text())
-                # Mutating a disposable execution arena cannot taint the cache.
-                (Path(warm['log']).parent / 'snap/arena.dat').write_bytes(b'discarded worker')
+                # Mutating a disposable cloned execution arena cannot taint the cache.
+                disposable = root / 'disposable-arena/snap'
+                cache.clone_prepared(warm['artifact_cache'], disposable)
+                (disposable / 'arena.dat').write_bytes(b'discarded worker')
                 values(run(), 41)
                 dep = source / 'foil/profile_dep.foil'
                 stamp = dep.stat()
