@@ -152,6 +152,8 @@ def inventory():
     if found_helpers != helpers.keys():
         raise ValueError(f'missing native helpers: {sorted(helpers.keys() - found_helpers)}')
     for command in data['commands']:
+        if not (ROOT / command['target']).is_file():
+            raise ValueError('missing command target: ' + command['target'])
         suites.append(dict(command, kind='command', group=command['name'], enabled=True))
     return suites
 
@@ -371,26 +373,10 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
     if phase_timings:
         import test_phase_profile as timing
     directory = root / suites[0]['group']
-    copying = time.perf_counter()
+    command_suite = suites[0]['kind'] == 'command'
     cache_info = None
     prepared = False
-    if incremental and all(s['kind'] in ('native', 'docs') for s in suites):
-        import test_artifact_cache
-        try:
-            cache_info = test_artifact_cache.prepare(
-                wisp, template, root / 'src', [s['target'] for s in suites],
-                directory / 'snap', timeout, phase_timings, fresh_artifacts)
-            prepared = True
-        except RuntimeError as error:
-            # Preserve ordinary adapter diagnostics on failed preparation.
-            # Its execution snapshot is disposable, never a cache candidate.
-            cache_info = dict(error=str(error), prepare_seconds=time.perf_counter() - copying)
-            print(str(error), flush=True)
-    if not prepared:
-        copying = time.perf_counter()
-        copy_template(template, directory / 'snap')
-    snapshot_seconds = cache_info['snapshot_copy_seconds'] if prepared else time.perf_counter() - copying
-    command_suite = suites[0]['kind'] == 'command'
+    snapshot_seconds = 0.0
     if command_suite:
         env = dict(os.environ, WISP=wisp, TEST_TEMPLATE=str(template),
                    TEST_SOURCE_ROOT=str(root / 'src'),
@@ -402,7 +388,31 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                     and re.search(suites[0]['completion'], log, re.M))
         records = []
     else:
+        copying = time.perf_counter()
+        if incremental and all(s['kind'] in ('native', 'docs') for s in suites):
+            import test_artifact_cache
+            try:
+                cache_info = test_artifact_cache.prepare(
+                    wisp, template, root / 'src', [s['target'] for s in suites],
+                    directory / 'snap', timeout, phase_timings, fresh_artifacts)
+                prepared = True
+            except RuntimeError as error:
+                # Preserve ordinary adapter diagnostics on failed preparation.
+                # Its execution snapshot is disposable, never a cache candidate.
+                cache_info = dict(error=str(error), prepare_seconds=time.perf_counter() - copying)
+                print(str(error), flush=True)
+        if not prepared:
+            copying = time.perf_counter()
+            copy_template(template, directory / 'snap')
+        snapshot_seconds = cache_info['snapshot_copy_seconds'] if prepared else time.perf_counter() - copying
         lines = []
+        # X_CHECK_TIER=P6 runs the suites under the optimizer tier worlds use (x/eden's default). The
+        # default leaves the boot compiler in place.
+        tier = os.environ.get('X_CHECK_TIER', '')
+        if tier:
+            if not re.fullmatch(r'P[1-6]', tier):
+                raise ValueError('X_CHECK_TIER must be P1..P6')
+            lines.extend(['(#bind test_tier (#module plangrm))', f'(Install test_tier:compile{tier})'])
         if any(s.get('entrypoint') for s in suites):
             lines.extend(['(#bind test_std (#module std))', '(#import test_std)'])
         if any(s['kind'] != 'reaver' for s in suites):
@@ -545,6 +555,10 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
         timing.save(directory, phases)
     result['total_seconds'] = time.perf_counter() - started
     (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    if good and not command_suite:
+        # Retain frozen sources, inputs and diagnostics, not successful workers'
+        # disposable arenas. The compiler template remains reusable.
+        shutil.rmtree(directory / 'snap')
     description = f'{result["total_seconds"]:.1f}s'
     if prepared:
         description += f'; {cache_info["compiled"]} modules compiled, {cache_info["artifacts"]} cached'

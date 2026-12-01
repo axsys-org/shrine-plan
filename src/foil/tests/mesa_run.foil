@@ -1,0 +1,191 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/test_fixtures/namespace_fixture [at=fixture]
+
+ ' Two worlds in one process, run the way real worlds run. Each is a
+ ' supervisor actor with the foot registered at /io/mesa, its socket,
+ ' and the actor that waits on it. Mesa holds each world's key: the
+ ' test writes the key file and only the runtime reads it. The worlds
+ ' exchange UDP datagrams on loopback. Writes go in through one
+ ' supervisor, and the test reads them back through the other, by the
+ ' name the publisher gave them.
+ + run_tests
+   + seed
+     \ n=nat
+     ^ nat
+     = w32  4294967296
+       w64  | mul w32 w32
+       w128 | mul w64 w64
+     | add (mul w128 w128) n
+
+   + apply
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ namespace
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err why=_} state
+
+   + accepted
+     \ reply=feet/reply
+     ^ bool
+     > {feet/result/committed err=_ rev=_ st=_} reply.body ./false
+     | not err.is_some
+
+   + numbered
+     ' The number of the test world with a label: the number its key
+     ' gives.
+     \ label=nat
+     ^ nat
+     | mesa_foot/named (Ed25519PublicKey (run_tests/seed label))
+
+   + serve
+     ' Makes a supervisor for a state, with the foot registered at its
+     ' home.
+     \ state=namespace
+     ^ nat
+     = home=path [state.self 'io 'mesa]
+       ;server   | Spawn (helm/run state)
+       ;seated   | mesa_wire/seat server state.self
+       reg       | helm/startup/register home mesa_wire/run
+     = caps0=row[nat] [0]
+     ; (SendCaps server reg caps0)
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     server
+
+   + world
+     ' Makes a running world and gives its supervisor. The world has a
+     ' foot listening on a port and a card for one peer. n and other
+     ' are labels: each world's number comes from the key of its label.
+     \ n=nat port=nat other=nat other_port=nat
+     ^ nat
+     = self=iota ($x (run_tests/numbered n))
+       ring      | str/cat_all ["mesa_run_ring_" (nat/show n)]
+       mark      | str/cat_all ["mesa_run_mark_" (nat/show n)]
+       home=path [self 'io 'mesa]
+       card=path [self 'io 'mesa ($x (run_tests/numbered other))]
+       own0      | myth/sing '/port (pails/n port)
+       own1      own0.put('/ring pails/t(ring))
+       own       own1.put('/mark pails/t(mark))
+       pk        | Ed25519PublicKey (run_tests/seed other)
+       p0        | myth/sing '/key (pails/n pk)
+       p1        p0.put('/host pails/t("127.0.0.1"))
+       peer      p1.put('/port pails/n(other_port))
+     = writes=row[{* p=path w=writ}]
+       *
+         (* home (writ/make own))
+         (* card (writ/make peer))
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+       state | run_tests/apply writes blank
+       ;done | WriteFile ring (run_tests/seed n)
+     | run_tests/serve state
+
+   + slot
+     ' A number kept on a record of a running world.
+     \ server=nat name=path key=iota
+     ^ nat
+     = query | feet/query/peek ./y ./none name
+       req   | feet/request '/run/peek query
+     = caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;{* answer=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > {feet/result/page pax=_ result=_} answer.body 0
+     > {./known tree=_} result 0
+     > {./some version=_} tree.fil 0
+     (unpin version.myth).nat_at([key] 0)
+
+   + write
+     \ server=nat target=path change=writ
+     ^ bool
+     = cmds=row[foot_command] [(task/vine target change)]
+       query                  | feet/query/commit ./none cmds
+       req                    | feet/request '/run/write query
+     = caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     | run_tests/accepted reply
+
+   + value
+     \ server=nat name=path
+     ^ nat
+     | run_tests/slot server name 'value
+
+   + await
+     ' True if a name holds a value before a number of seconds pass.
+     \ server=nat name=path want=nat seconds=nat
+     ^ bool
+     % left=nat seconds
+     ^ bool
+     = ;now | run_tests/value server name
+     ? (eq now want) ./true
+     ? (eq left 0) ./false
+     ; (Sleep 1)
+     | _ left.dec
+
+   + rec
+     \ v=nat
+     ^ myth
+     | myth/sing '/value (pails/n v)
+
+   + put_rec
+     \ server=nat target=path v=nat
+     ^ bool
+     | run_tests/write server target (writ/make (run_tests/rec v))
+
+   + poke_rec
+     \ server=nat target=path v=nat
+     ^ bool
+     | run_tests/write server target (writ/poke (run_tests/rec v))
+
+   + stop_foot
+     \ server=nat who=iota
+     ^ bool
+     = foot=path [who 'io 'mesa]
+       stop      | myth/sing '/stop (pails/n 1)
+     | run_tests/write server foot (writ/poke stop)
+
+   + checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;a          | run_tests/world 81 39581 82 39582
+       ;b          | run_tests/world 82 39582 81 39581
+       n81=iota    ($x (run_tests/numbered 81))
+       n82=iota    ($x (run_tests/numbered 82))
+       a_root=path [n81 'our n82]
+       a_doc=path  [n81 'our n82 'doc]
+       b_root=path [n82 'our n81]
+       b_rep=path  [n82 'our n81 'reply]
+       ;made       | run_tests/put_rec a a_root 1
+       ;first      | run_tests/put_rec a a_doc 10
+       ;arrived    | run_tests/await b a_doc 10 30
+       ;second     | run_tests/poke_rec a a_doc 11
+       ;changed    | run_tests/await b a_doc 11 30
+       ;back_root  | run_tests/put_rec b b_root 1
+       ;back       | run_tests/put_rec b b_rep 77
+       ;returned   | run_tests/await a b_rep 77 30
+       ;gone       | run_tests/write a a_doc ./cull
+       ;removed    | run_tests/await b a_doc 0 30
+       ;stop_a     | run_tests/stop_foot a n81
+       ;stop_b     | run_tests/stop_foot b n82
+     ; (Sleep 4)
+     ; (CloseHandle a)
+     ; (CloseHandle b)
+     *
+       | testing/true "the publisher takes its writes" (and made first)
+       | testing/true "a record crosses between two running worlds"
+         arrived
+       | testing/true "a change crosses" changed
+       | testing/true "the other direction too"
+         (and (and back_root back) returned)
+       | testing/true "a removal crosses" (and gone removed)
+       | testing/true "a foot stops when its record says to"
+         (and stop_a stop_b)
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "two running worlds over loopback" run_tests/checks

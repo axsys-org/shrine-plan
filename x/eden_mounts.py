@@ -58,6 +58,11 @@ def catalog(root):
         if any(not re.fullmatch(r'[A-Za-z0-9_/-]+', module) or '..' in module
                for module in data.get('modules', {})):
             raise ValueError(f'{name}: invalid logical module name')
+        pinned = data.get('pinned_modules', [])
+        if (not isinstance(pinned, list) or
+                any(not isinstance(module, str) or module not in data.get('modules', {})
+                    for module in pinned) or len(set(pinned)) != len(pinned)):
+            raise ValueError(f'{name}: pinned_modules must name distinct owned modules')
         leaves = list(data.get('modules', {}).values()) + list(data.get('assets', {}).values())
         for unit in data.get('grove', []):
             leaves.extend(unit['files'])
@@ -172,7 +177,7 @@ def prepare(mounts, work, check, cleanup, context, *, require_sources=True):
 def runtime_specs(prepared, source_root):
     """Allocate scan bags in the runtime file root; never overlay core modules."""
     directory = source_root / 'mounts'
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     specs = []
     selected = {mount.name: mount for mount, _, _, _ in prepared}
     def dependencies(mount):
@@ -186,7 +191,7 @@ def runtime_specs(prepared, source_root):
         return result
     for mount, folder, args, _ in prepared:
         # A request-scoped scanner refreshes this bag from the live checkout.
-        (directory / mount.name).mkdir()
+        (directory / mount.name).mkdir(exist_ok=True)
         data = mount.manifest
         def hook(key):
             value = data.get(key)
@@ -199,7 +204,8 @@ def runtime_specs(prepared, source_root):
                       hook('activate'), hook('http'), hook('start'), args,
                       dependencies(mount),
                       list(data.get('assets', {}).values()), data.get('routes', []),
-                      hook('publish'), hook('terminal'), hook('install')])
+                      hook('publish'), hook('terminal'), hook('install'),
+                      data.get('pinned_modules', [])])
     return specs
 
 

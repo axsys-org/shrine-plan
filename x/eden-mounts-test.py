@@ -22,6 +22,8 @@ class MountTests(unittest.TestCase):
         success = '("DONE" (0 17))\n'
         self.assertFalse(startup_ready(success, 'DONE'))
         self.assertTrue(startup_ready(listening + success, 'DONE'))
+        self.assertTrue(startup_ready(listening + '("EDEN-WORLD-READY" "committed")\n', 'DONE'))
+        self.assertTrue(startup_ready(listening + '(0 "EDEN-WORLD-READY"\n "committed")\n', 'DONE'))
         failure = listening + '("DONE" (1 "activation failed"))\n'
         self.assertFalse(startup_ready(failure, 'DONE'))
         self.assertTrue(startup_failed(failure, 'DONE'))
@@ -93,12 +95,13 @@ class MountTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
     def test_descriptor_bytes_and_named_fields(self):
         import test_runner as runner
-        bag = self.bag('example', modules={'example': 'main.foil'},
+        bag = self.bag('example', modules={'example': 'main.foil'}, pinned_modules=['example'],
                        http={'module': 'example', 'entry': ['example', 'http']},
                        description='quotes " and slash \\ and café' * 400)
         source = self.root / 'src'
         shutil.copytree(runner.ROOT / 'src', source)
         specs = runtime_specs([(select(self.root, ['example'])[0], bag, ['session token'], None)], source)
+        self.assertEqual(specs[0][15], ['example'])
         (source / 'expected.json').write_text(specs[0][2])
         work = self.root / 'worker'
         template = Path(os.environ['TEST_TEMPLATE']) if os.environ.get('TEST_TEMPLATE') else runner.stage(os.environ['WISP'], False, 60)
@@ -112,14 +115,15 @@ class MountTests(unittest.TestCase):
             '(define MountHook eden:MountHook)',
             '(define spec (_0 ' + runtime_literal(specs) + '))',
             '(define stripped (MountSpec.=host-arguments [] spec))',
-            '(define good (And (Eq (Sz spec) 15)',
+            '(define good (And (Eq (Sz spec) 16)',
             '  (And (Eq (MountSpec.manifest spec) (reef:read-text-file "expected.json"))',
             '  (And (Equal (MountSpec.name spec) "example")',
             '  (And (Equal (MountHook.module (MountSpec.http spec)) "example")',
             '  (And (Equal (MountHook.entry (MountSpec.http spec)) ["example" "http"])',
             '  (And (Equal (MountSpec.terminal spec) 0)',
+            '  (And (Equal (MountSpec.pinned-modules spec) ["example"])',
             '  (And (Equal (MountSpec.host-arguments stripped) [])',
-            '       (Equal (MountSpec.=host-arguments ["session token"] stripped) spec)))))))))',
+            '       (Equal (MountSpec.=host-arguments ["session token"] stripped) spec))))))))))',
             '(print (If good "MOUNT-ENCODING-PASS" "MOUNT-ENCODING-FAIL"))',
             '(print "TEST-RUN-DONE")', ''])
         code, complete, _ = runner.run_process([os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_'], work, script, 60)
