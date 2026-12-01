@@ -564,6 +564,7 @@ op 66 ["Bits", x]      = N $ fromIntegral $ bitWidth (nat x)
 op 66 ["Bytes", x]     = N $ fromIntegral $ (bitWidth (nat x) + 7) `div` 8
 op 66 ["Unpin", x]     = case x of P _ _ i -> i; _ -> N 0
 op 66 ["Seq", x, y]    = x `seq` y
+op 66 ["SeqHost", x, y] = x `seq` y
 op 66 ["Seq2",x,y,z]   = x `seq` (y `seq` z)
 op 66 ["Seq3",a,b,c,d] = a `seq` (b `seq` (c `seq` d))
 op 66 ["Sap",f,x]      = x `seq` (f % x)
