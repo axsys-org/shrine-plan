@@ -1,6 +1,6 @@
 # Hyp: nodes controlled by namespace records
 
-Hyp runs independent, socket-free guest namespaces in a local supervisor.
+Hyp runs independent, socket-free guest namespaces in a local helm.
 Each guest has its own sovereign, selected system publication, journal and
 Lain dependency index. The scheduler holds these values privately; control
 records contain an opaque instance reference, never a native actor handle.
@@ -16,14 +16,14 @@ From the repository root, `extras/x/hyp` compiles the real Grove schema,
 publishes it under `/<host>/gov/hyp`,
 installs its tree at `/<host>/hyp`, and creates two guests through control
 record mutations. It writes into one guest through a request record and
-checks a `/hyp/dev/0x22/hello` read through the live supervisor actor. Both
+checks a `/hyp/dev/0x22/hello` read through the live helm actor. Both
 commands are finite checks; they do not leave a background server running.
 `--node` selects the host identity; the default `0x11` is a local fixture.
 
 For embedding, `hyp_app/boot` publishes and installs the control app,
-`hyp_app/serve` returns the live supervisor capability, and
-`hyp_runtime/access` plugs into the existing Helm supervisor loop. Native
-`hyp:start` builds a complete demo and returns its supervisor capability.
+`hyp_app/serve` returns the live helm capability, and
+`hyp_runtime/access` plugs into the existing Helm loop. Native
+`hyp:start` builds a complete demo and returns its helm capability.
 The demo guest authority is `0x22`; aliases and identities are separate.
 
 ## Namespace API
@@ -73,7 +73,7 @@ Culling a mount removes only the alias. It does not delete guest data.
 Culling an instance control record also retains its existing guest; recreating
 that control path allocates a fresh reference rather than reusing old work.
 
-Explicit supervisor reads under `/hyp/dev/...` select the guest namespace.
+Explicit helm reads under `/hyp/dev/...` select the guest namespace.
 Host subtree traversal never expands a guest, and guest transactions never
 advance host ancestor cases. Requests use canonical guest paths, preserving
 slot identities, brands and references. Version arguments belong to the guest.
@@ -84,20 +84,23 @@ Create an immutable `requests/1` record:
 
 ```text
 /sys/req = hyp/request(instance_ref,
-    helm/card/step([child_identity, 'hello],
-        writ/poke({ /sys/lede: text("Hello") })))
+    feet/request(/write/1, feet/query/commit(none,
+        [task/vine([child_identity, 'hello],
+            writ/poke({ /sys/lede: text("Hello") }))])))
 ```
 
-The scheduler executes the ordinary guest Helm transaction and writes one
+The scheduler validates and executes the data-only guest commit and writes one
 `/sys/res`: `accepted(revision)`, `rejected(reason)`, or `page(query, value)`.
-`helm/card/peek` and `helm/card/install` use the same request envelope.
+`feet/query/peek` uses the same request envelope. Installation is a commit
+containing a `foot_command/install` reference to a published template.
+Trusted host setup calls `hyp_runtime/apply` directly.
 Requests to stopped guests remain pending. Missing instances produce a
 rejection receipt. Aliases are resolved before request construction: rebinding
 cannot redirect a request that already contains an instance reference.
 
 Guest rejection does not undo host submission. Completed request records are
 not executed again. The updated guest state and receipt are retained together
-in the supervisor's next immutable runtime value. A new request path is a new
+in the helm's next immutable runtime value. A new request path is a new
 invocation, even if its payload is identical.
 
 ### Maintain a standing read
@@ -121,10 +124,10 @@ The native Grove compiler's `prepare-with` selects a prelude from the same
 prepared publication. Hyp's transparent aliases retain the original Foil
 moments. The default Grove compiler prelude is unchanged.
 
-Grove roles enforce record shapes. The Hyp supervisor additionally enforces
+Grove roles enforce record shapes. The Hyp helm additionally enforces
 immutable configuration/requests, driver-owned observations/results, allowed
 collection paths, and known mount targets. These rules apply to writes through
-the Hyp supervisor, including ordinary `make` and `poke` mutations. Access to
+the Hyp helm, including ordinary `make` and `poke` mutations. Access to
 its raw underlying namespace value is trusted embedding code, not a bypass
 exposed to its clients. Pure Grove actions are published definitions; runtime
 normalization also supports direct record edits without requiring `/sys/op`.
@@ -132,7 +135,7 @@ normalization also supports direct record edits without requiring `/sys/op`.
 ## Current execution boundary
 
 This is an in-process scheduler inside one Helm actor, with separate guest
-supervisor state. It does not spawn a native process or device actor per guest.
+helm state. It does not spawn a native process or device actor per guest.
 All guest progress comes from submitted requests. Native networking, guest
 feet, durable process restart, checkpoint/restore, destructive deletion and
 recursive hypervisor installation are not implemented. Ordinary HTTP Explorer

@@ -1,0 +1,189 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/grove/syntax
+
+ ' --- goo ---
+
+ ' Goo surface nodes and lowered IR share the same tree shape. The
+ ' frontend removes show and fills present.children; all argument
+ ' expressions stay Rex.
+ + goo
+   + node
+     @ span=rex/source_span constructor=str arguments=list[rex]
+       children=list[goo/node]
+   + body
+     @ binding=str children=list[goo/node]
+   + view
+     @ span=rex/source_span name=path role=path slot=path
+       binding=str children=list[goo/node] is_pane=bool
+       ports=list[path]
+   + field
+     @ name=str slot=path type=path optional=bool
+   + role
+     @ name=path fields=list[goo/field]
+   + renderer
+     @ type=path constructor=str
+   + html_types
+     ' The caller supplies the canonical namespace of the value codecs.
+     \ root=path
+     ^ list[goo/renderer]
+     = r_dur  | goo/renderer root.snoc('duration) "duration"
+       r_time | goo/renderer root.snoc('time) "time"
+       r_path | goo/renderer root.snoc('path) "link"
+       r_text | goo/renderer root.snoc('text) "text"
+       l0     | list/one r_dur
+     l0.cons(r_time).cons(r_path).cons(r_text)
+   + fail
+     ! a
+     \ span=rex/source_span message=str
+     ^ either[grove/error a]
+     | grove/fail_span[a] span message
+   + curly
+     \ tree=rex
+     ^ maybe[row[rex]]
+     ? tree
+       > {./expr span=_ color=_ kids=_}
+         ? (eq color "curly") (./some kids) ./none
+     ./none
+   + arguments
+     \ tree=rex
+     ^ either[grove/error list[rex]]
+     ? tree
+       > {./expr span=_ color=_ kids=_}
+         ? (eq color "paren") (./ok kids.stream.map(rex/normalize))
+         | goo/fail[list[rex]] span "Expected Goo call arguments."
+       > {./nest span=_ color=_ rune=_ kids=_}
+         ? (eq color "paren")
+           ? (eq rune ",") (./ok kids.stream.map(rex/normalize))
+           = one | rex/normalize (rex/nest span "clear" rune kids)
+           | ./ok (list/one[rex] one)
+         | goo/fail[list[rex]] span "Expected Goo call arguments."
+     | goo/fail[list[rex]] tree.span "Expected Goo call arguments."
+   + head
+     \ tree=rex
+     ^ either[grove/error goo/node]
+     ? tree
+       > {./leaf span=_ shape=_ text=_}
+         < name=_ (grove/word tree)
+         | ./ok (goo/node span name ./nil ./nil)
+       > {./juxt span=_ kids=_}
+         ? (eq kids.len 2)
+           < name=_ (grove/word kids.at(0))
+           < args=_ (goo/arguments kids.at(1))
+           | ./ok (goo/node span name args ./nil)
+         | goo/fail[goo/node] span "Expected a Goo call."
+     = msg=str "Expected a Goo constructor or call."
+     | goo/fail[goo/node] tree.span msg
+   + nodes
+     \ trees=row[rex]
+     ^ either[grove/error list[goo/node]]
+     | goo/nodes_list trees.stream
+   + nodes_list
+     \ trees=list[rex]
+     ^ either[grove/error list[goo/node]]
+     ? trees.is_nil (./ok ./nil)
+     = first trees.head
+     ? (grove/is_leaf "slug" first)
+       | goo/nodes_list trees.tail
+     ' A spaced head and child block may form a clear expression.
+     ? first
+       > {./expr span=_ color=_ kids=_}
+         ? (eq color "clear")
+           | goo/nodes_list kids.stream.weld(trees.tail)
+         | goo/nodes_head trees
+     | goo/nodes_head trees
+   + nodes_head
+     \ trees=list[rex]
+     ^ either[grove/error list[goo/node]]
+     < node=_ (goo/head trees.head)
+     = rest trees.tail
+     ? rest.is_nil (./ok (list/one node))
+     ? (goo/curly rest.head)
+       > {./some kids=_}
+         < children=_ (goo/nodes kids)
+         < tail=_ (goo/nodes_list rest.tail)
+         | ./ok tail.cons(node.set_children(children))
+     < tail=_ (goo/nodes_list rest)
+     | ./ok tail.cons(node)
+   + rhs
+     \ tree=rex
+     ^ either[grove/error list[goo/node]]
+     ? tree
+       > {./expr span=_ color=_ kids=_}
+         ? (or (eq color "clear") (eq color "curly")) (goo/nodes kids)
+         | goo/nodes [tree]
+     | goo/nodes [tree]
+   + parse
+     \ code=row[rex]
+     ^ either[grove/error goo/body]
+     ' After ! goo, Rex may represent the binding as a leaf followed by
+     ' an Open => rather than a Nest =>. Both carry the same Goo body.
+     ? (eq code.len 2) (goo/open_binding code.at(0) code.at(1))
+     = msg=str "Expected one Goo binding: name => body."
+     ? (not (eq code.len 1)) (goo/fail[goo/body] rex/zero_span msg)
+     = tree    code.at(0)
+       bad=str "Expected a Goo binding: name => body."
+     ? tree
+       > {./nest span=_ color=_ rune=_ kids=_}
+         ? (and (eq color "clear") (and (eq rune "=>") (eq kids.len 2)))
+           < binding=_ (grove/word kids.at(0))
+           < nodes=_ (goo/rhs kids.at(1))
+           | ./ok (goo/body binding nodes)
+         | goo/fail[goo/body] span bad
+     | goo/fail[goo/body] tree.span bad
+   + open_binding
+     \ binding=rex tree=rex
+     ^ either[grove/error goo/body]
+     > {./open span=_ rune=_ kids=_} tree
+       | goo/fail[goo/body] tree.span "Expected => after Goo binding."
+     ? (not (eq rune "=>"))
+       | goo/fail[goo/body] span "Expected => after Goo binding."
+     < binding=_ (grove/word binding)
+     = body (? (eq kids.len 1) kids.at(0) (rex/expr span "clear" kids))
+     < nodes=_ (goo/rhs body)
+     | ./ok (goo/body binding nodes)
+   + substitute
+     ' Substitute a binding only in expression positions, never member
+     ' names, namespace paths, enum names, or named-argument keys.
+     \ binding=str value=rex tree=rex
+     ^ rex
+     = sub_fn | goo/substitute binding value
+     ? tree
+       > {./leaf span=_ shape=_ text=_}
+         ? (and (eq text binding) (grove/is_leaf "word" tree)) value
+         tree
+       > {./nest span=_ color=_ rune=_ kids=_}
+         ? (or (eq rune "/") (eq rune ";/")) tree
+         ? (eq rune ".")
+           ? (not (eq kids.len 2)) tree
+           = lhs | sub_fn kids.at(0)
+           | rex/nest span color rune [lhs kids.at(1)]
+         ? (and (eq rune "=") (eq kids.len 2))
+           = rhs | sub_fn kids.at(1)
+           | rex/nest span color rune [kids.at(0) rhs]
+         | tree.map_children sub_fn
+     | tree.map_children sub_fn
+   + bind_node
+     \ binding=str value=rex node=goo/node
+     ^ goo/node
+     = sub_fn | goo/substitute binding value
+       bnd_fn | goo/bind_node binding value
+       node   node.set_arguments(node.arguments.map(sub_fn))
+     | node.set_children node.children.map(bnd_fn)
+
+ + goo
+   + published
+     @ view=goo/view fields=list[goo/field] contract=lash
+       result=either[grove/error goo/view]
+
+ + goo
+   + route
+     @ name=str arguments=row[{* str path}] reveal=path
+     + source
+       \ spec=goo/route
+       ^ path
+       = {* name=_ slot=_} spec.arguments.at(0)
+       slot
+     + slot
+       ^ path
+       '/sys/goo/route

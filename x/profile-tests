@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Measure fresh test workers with unchanged sources, test edits and dependency edits.
+
+Uses the normal runner/compiler cache in a disposable checkout. Native/doctest
+fixtures compile against the real stdlib/base. Test execution is never cached.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+KINDS = ['native', 'docs', 'reaver', 'reaver-legacy']
+
+
+def fixtures(checkout, argument, increment, kind=None):
+    foil = checkout / 'src/foil'
+    reaver = checkout / 'src/reaver'
+    files = {
+        foil / 'profile_dep.foil': f'''- stdlib/base
++ profile_bump
+  \\ n=nat
+  ^ nat
+  | add n {increment}
+''',
+        foil / 'profile_suite.foil': f'''- profile_dep
++ profile_identity
+  ' ?= ((profile_bump {argument}) (add (profile_bump 0) {argument}))
+  \\ n=nat
+  ^ nat
+  n
++ profile_check
+  \\ ignored=unit
+  ^ row[testing/check]
+  [(testing/nat "dependency result" (add (profile_bump 0) {argument}) (profile_bump {argument}))]
++ tests
+  ^ row[testing/case]
+  [(testing/case "arithmetic" profile_check)]
+''',
+        reaver / 'profile_dep.rvr': f'''(#bind std (#module std))
+(#import std)
+(define (bump n) (Add n {increment}))
+(#export bump)
+''',
+        reaver / 'profile_fixture.rvr': '''(#bind std (#module std))
+(#import std)
+(#bind dep (#module profile_dep))
+(define (create ignored) [(dep:bump 0)])
+(#export create)
+''',
+        reaver / 'profile_suite.rvr': f'''(#bind std (#module std))
+(#import std)
+(#bind dep (#module profile_dep))
+(define (check fixture)
+  (define got (dep:bump {argument}))
+  (Seq (print ("TEST-OBSERVED" (showNat got))) (Eq got (Add (_0 fixture) {argument}))))
+(#export check)
+''',
+        reaver / 'profile_legacy.rvr': f'''(#bind std (#module std))
+(#import std)
+(#bind dep (#module profile_dep))
+(define (check ignored)
+  (define got (dep:bump {argument}))
+  (Seq (print ("TEST-OBSERVED" (showNat got))) (Eq got (Add (dep:bump 0) {argument}))))
+assert(check 0)
+''',
+    }
+    changed = []
+    for path, text in files.items():
+        if kind in ('native', 'docs') and path.parent != foil:
+            continue
+        if kind and kind.startswith('reaver'):
+            selected = {'profile_dep.rvr', 'profile_fixture.rvr',
+                        'profile_legacy.rvr' if kind == 'reaver-legacy' else 'profile_suite.rvr'}
+            if path.parent != reaver or path.name not in selected:
+                continue
+        if not path.exists() or path.read_text() != text:
+            path.write_text(text)
+            changed.append(path.relative_to(checkout).as_posix())
+    return changed, {p.relative_to(checkout).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                     for p in files if p.exists()}
+
+
+def save(output, metadata, samples):
+    (output / 'profile.json').write_text(json.dumps(dict(metadata=metadata, samples=samples), indent=2) + '\n')
+    samples = [sample for sample in samples if sample.get('validated')]
+    lines = ['# Test cycle phase profile', '',
+             'Fresh workers, warm compiler snapshot. Seconds; medians of serial samples.',
+             'Runtime phases are nested. Host process time also includes startup, snapshot commit and teardown.',
+             'Native case execution includes fixtures created inside the case. Legacy Reaver assertions run during module loading.', '',
+             '| Kind | Scenario | n | Cycle median | Cycle range | Process median | Source copy median | Snapshot copy median |',
+             '|---|---|---:|---:|---:|---:|---:|---:|']
+    for kind in dict.fromkeys(s['kind'] for s in samples):
+        for scenario in dict.fromkeys(s['scenario'] for s in samples if s['kind'] == kind):
+            selected = [s for s in samples if s['kind'] == kind and s['scenario'] == scenario]
+            cycles = [s['cycle_seconds'] for s in selected]
+            median = lambda name: statistics.median(s[name] for s in selected)
+            snapshots = [s['result']['phases']['snapshot_copy_seconds'] for s in selected if 'phases' in s['result']]
+            snapshot_cell = f'{statistics.median(snapshots):.6f}' if len(snapshots) == len(selected) else '—'
+            lines.append(f'| {kind} | {scenario} | {len(selected)} | {statistics.median(cycles):.6f} | '
+                         f'{min(cycles):.6f}–{max(cycles):.6f} | {median("process_seconds"):.6f} | '
+                         f'{median("source_copy_seconds"):.6f} | {snapshot_cell} |')
+    lines += ['', '## Artifact preparation', '',
+              '| Kind | Scenario | Preparation median (s) | Compiled modules | Cached artifacts |',
+              '|---|---|---:|---|---|']
+    cache_groups = {}
+    for sample in samples:
+        info = sample['result'].get('artifact_cache')
+        if info:
+            cache_groups.setdefault((sample['kind'], sample['scenario']), []).append(info)
+    for key, infos in cache_groups.items():
+        lines.append('| ' + ' | '.join(key) +
+                     f' | {statistics.median(i["prepare_seconds"] for i in infos):.6f} | ' +
+                     ', '.join(str(i['compiled']) for i in infos) + ' | ' +
+                     ', '.join(str(i['artifacts']) for i in infos) + ' |')
+    lines += ['', '## Runtime phases', '',
+              'Sum repeated instances within a sample, then take the median. Inclusive parents contain their children.', '',
+              '| Kind | Scenario | Phase | Inclusive median (s) | Exclusive median (s) |',
+              '|---|---|---|---:|---:|']
+    groups = {}
+    traces = []
+    for sample in samples:
+        rows = sample['result'].get('phases', {}).get('runtime', [])
+        totals = {}
+        preparation = sample['result'].get('artifact_cache', {}).get('runtime', [])
+        if preparation:
+            # Preparation and execution run in distinct processes and lanes.
+            origin = preparation[0]['start_ns']
+            rows = [dict(r, name='preparation.' + r['name']) for r in preparation] + rows
+        for row in rows:
+            pair = totals.setdefault(row['name'], [0, 0])
+            pair[0] += row['seconds']
+            pair[1] += row['exclusive_seconds']
+            traces.append(dict(name=row['name'], cat='test', ph='X', pid=1, tid=sample['id'] * 2 + int(row['name'].startswith('preparation.')),
+                               ts=(row['start_ns']-(origin if row['name'].startswith('preparation.') else sample['result']['phases']['runtime'][0]['start_ns']))/1000, dur=row['seconds']*1e6,
+                               args=dict(kind=sample['kind'], scenario=sample['scenario'], scope=row['scope'])))
+        for name, pair in totals.items():
+            groups.setdefault((sample['kind'], sample['scenario'], name), []).append(pair)
+    for key, pairs in groups.items():
+        lines.append('| ' + ' | '.join(key) + f' | {statistics.median(p[0] for p in pairs):.6f} | '
+                     f'{statistics.median(p[1] for p in pairs):.6f} |')
+    (output / 'summary.md').write_text('\n'.join(lines) + '\n')
+    # Each lane has its own origin; this compares durations, not actual overlap.
+    (output / 'runtime.trace.json').write_text(json.dumps(dict(traceEvents=traces)) + '\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--samples', type=int, default=3)
+    parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument('--kinds', nargs='+', choices=KINDS, default=KINDS)
+    parser.add_argument('--no-incremental', action='store_true')
+    parser.add_argument('--no-control', action='store_true', help='Skip the uninstrumented unchanged spot check.')
+    args = parser.parse_args()
+    if args.samples < 1 or args.timeout <= 0:
+        parser.error('samples and timeout must be positive')
+    wisp = os.environ.get('WISP') or shutil.which('wisp')
+    if not wisp or not os.access(wisp, os.X_OK):
+        parser.error('Set WISP to the locked runtime, or enter nix develop .#eden')
+    wisp = str(Path(wisp).resolve())
+    (ROOT / '.check').mkdir(exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix='test-profile-', dir=ROOT / '.check'))
+    checkout = output / 'checkout'
+    checkout.mkdir()
+    for name in ('src', 'x'):
+        shutil.copytree(ROOT / name, checkout / name, ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copy2(ROOT / 'test-inventory.json', checkout / 'test-inventory.json')
+    sys.path.insert(0, str(checkout / 'x'))
+    import test_runner as runner
+    import test_phase_profile as timing
+    metadata = dict(revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+                    source_status=subprocess.check_output(['git', 'status', '--short'], cwd=ROOT, text=True),
+                    started_utc=datetime.now(timezone.utc).isoformat(), platform=platform.platform(),
+                    runtime=wisp, runtime_sha256=hashlib.sha256(Path(wisp).read_bytes()).hexdigest(),
+                    compiler='normal test_runner stage; no extra compiler tier installed',
+                    samples=args.samples, kinds=args.kinds, checkout=str(checkout), incremental=not args.no_incremental,
+                    excludes=['inventory/preflight execution', 'Nix startup', 'full suite', 'network services'])
+    try:
+        runner.inventory()
+        metadata['inventory_error'] = None
+    except ValueError as error:
+        metadata['inventory_error'] = str(error)
+    started = time.perf_counter()
+    template = runner.stage(wisp, False, args.timeout)
+    metadata['cold_compiler_stage_seconds'] = time.perf_counter() - started
+    metadata['compiler_key'] = (template / 'ready').read_text()
+    metadata['source_hashes'] = {p.relative_to(checkout).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                 for p in sorted((checkout / 'src').rglob('*')) if p.is_file()}
+    metadata['tool_hashes'] = {name: hashlib.sha256((checkout / name).read_bytes()).hexdigest()
+                              for name in ['x/profile-tests', 'x/test_runner.py', 'x/test_phase_profile.py',
+                                           'x/devex_reload_profile.py', 'x/test_artifact_cache.py', 'test-inventory.json']}
+    samples = []
+    print(f'Test profile: {output}', flush=True)
+
+    def run(kind, scenario, index, argument, increment, measured=True):
+        started = time.perf_counter()
+        changed, hashes = fixtures(checkout, argument, increment, kind)
+        edit_seconds = time.perf_counter() - started
+        tick = time.perf_counter()
+        selected_template = runner.stage(wisp, False, args.timeout)
+        stage_seconds = time.perf_counter() - tick
+        assert selected_template == template, 'Fixture edits changed compiler cache identity'
+        worker = output / f'{len(samples):02}-{kind}-{scenario}'
+        worker.mkdir()
+        tick = time.perf_counter()
+        shutil.copytree(checkout / 'src', worker / 'src')
+        source_copy_seconds = time.perf_counter() - tick
+        tick = time.perf_counter()
+        if measured:
+            timing.instrument(worker / 'src')
+        instrument_seconds = time.perf_counter() - tick
+        suite = dict(name=kind, kind='reaver' if kind.startswith('reaver') else kind,
+                     target='profile_legacy' if kind == 'reaver-legacy' else 'profile_suite', group='suite')
+        if kind == 'reaver':
+            suite.update(entrypoint='check', fixture=['profile_fixture', 'create'])
+        result = runner.run_group([suite], wisp, template, worker, args.timeout, phase_timings=measured, incremental=not args.no_incremental)
+        cycle_seconds = time.perf_counter() - started
+        sample = dict(id=len(samples), kind=kind, scenario=scenario, sample=index, changed=changed,
+                      fixture_hashes=hashes, argument=argument, increment=increment,
+                      edit_seconds=edit_seconds, compiler_cache_check_seconds=stage_seconds,
+                      source_copy_seconds=source_copy_seconds, instrumentation_seconds=instrument_seconds,
+                      cycle_seconds=cycle_seconds, process_seconds=result['phases']['process_seconds'] if measured else result['seconds'],
+                      result=result)
+        samples.append(sample)
+        save(output, metadata, samples)
+        assert result['passed'], result
+        expected = str(argument + increment)
+        if kind.startswith('reaver'):
+            excerpt = (worker / 'suite/out.log').read_text()
+            observed = re.findall(r'^\("TEST-OBSERVED"\s+' + runner.ATOM + r'\)', excerpt, re.M)
+            assert [runner.decode_atom(v) for v in observed] == [expected], observed
+        else:
+            passed = [r for r in result['records'] if r[0] == 'pass']
+            rendered = expected
+            if kind == 'docs':
+                # The existing untyped doctest renderer prints printable atom
+                # bytes as text (e.g. nat 41 becomes ")"), otherwise decimal.
+                value = int(expected)
+                raw = value.to_bytes((value.bit_length()+7)//8, 'little')
+                if raw and all(32 <= byte <= 126 for byte in raw):
+                    rendered = raw.decode('ascii')
+            assert len(passed) == 1 and passed[0][3:] == (rendered, rendered), passed
+        if measured:
+            names = [p['name'] for p in result['phases']['runtime']]
+            required = ['runtime.group']
+            if args.no_incremental or kind.startswith('reaver'):
+                required += ['module.load']
+            if kind in ('native', 'docs'):
+                required += ['artifact.select', 'execute', 'case.execute',
+                             'native.setup' if kind == 'native' else 'docs.setup']
+            if kind == 'reaver':
+                required += ['fixture.setup', 'entrypoint.execute']
+            assert all(name in names for name in required), names
+        if not args.no_incremental and kind in ('native', 'docs'):
+            cache = result['artifact_cache']
+            assert 'error' not in cache, cache
+            if scenario == 'unchanged':
+                assert cache['hit'] and cache['compiled'] == 0, cache
+            if scenario == 'test-edit':
+                assert cache['compiled'] == 1, cache
+            if scenario == 'dependency-edit':
+                assert cache['compiled'] == 2, cache
+        sample['validated'] = True
+        save(output, metadata, samples)
+        print(f'{kind} {scenario} #{index}: {cycle_seconds:.3f}s cycle; observed={expected}', flush=True)
+
+    for kind in args.kinds:
+        fixtures(checkout, 40, 1, kind)
+        if not args.no_incremental and kind in ('native', 'docs'):
+            run(kind, 'initial-preparation', 1, 40, 1)
+        for i in range(args.samples):
+            run(kind, 'unchanged', i+1, 40, 1)
+        for i in range(args.samples):
+            run(kind, 'test-edit', i+1, 41+i, 1)
+        fixtures(checkout, 40, 1, kind)
+        for i in range(args.samples):
+            run(kind, 'dependency-edit', i+1, 40, 2+i)
+        if not args.no_control:
+            fixtures(checkout, 40, 1, kind)
+            if not args.no_incremental and kind in ('native', 'docs'):
+                run(kind, 'control-preparation', 1, 40, 1, measured=False)
+            run(kind, 'control-unchanged', 1, 40, 1, measured=False)
+    print(f'Report: {output}/summary.md', flush=True)
+
+
+if __name__ == '__main__':
+    main()

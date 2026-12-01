@@ -29,7 +29,6 @@ from html.parser import HTMLParser
 from debug_runtime_helpers import startup_failed
 from debug_transport_fixture import compiler_template, startup_source, require_declaration, RETURNED
 
-ROOT = fixture_repository()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--template', type=pathlib.Path,
                     help='Compiler bootstrap snapshot containing arena.dat')
@@ -41,6 +40,7 @@ args = parser.parse_args()
 if not args.wisp or not os.access(args.wisp, os.X_OK):
     parser.error('A working --wisp executable is required.')
 args.template = compiler_template(args.template, args.wisp)
+ROOT = fixture_repository()
 WORK = pathlib.Path(tempfile.mkdtemp(prefix='shrine-journal-http-'))
 SNAP = args.template
 RUNTIME = args.wisp

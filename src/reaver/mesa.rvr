@@ -1,0 +1,429 @@
+;;;; The Mesa bridge as the kernel uses it. This is the only file that names a
+;;;; bridge call (enki pkg/mesa/API.md). Each call takes a row of handles and a
+;;;; data row and answers [status data handles]. A handle is a live capability:
+;;;; the kernel passes it along and never forces, saves or sends it.
+;;;;
+;;;; Bytes are bars: the bytes and then a 0x01 terminator, as a nat.
+(#bind std (#module std))
+(#import std)
+(#bind bplan (#module bplan))
+(#import bplan)
+(#bind reef (#module reef))
+(#import reef)
+
+(define (call name handles data) (S (name handles data)))
+
+(define (bar bytes n) (Add bytes (Lsh 1 (Mul 8 n))))
+(define (bar-len b) (Dec (Bytes b)))
+(define (bar-nat b) (Sub b (Lsh 1 (Mul 8 (bar-len b)))))
+
+(define (ok reply)
+  (If (Ix 0 reply) (error ["mesa" (Ix 1 reply)]) reply))
+(define (made reply) (Ix 0 (Ix 2 (ok reply))))
+(define (told reply) (Ix 1 (ok reply)))
+
+;; This file decides nothing. These belong to the caller
+;; (src/foil/mesa_foot.foil and src/foil/mesa_wire.foil):
+;; - the domain
+;; - the life and rift of each world
+;; - the bounds and retry policy of an engine
+;; - the names of pages
+;; - the files that hold what must stay out of the world's store
+;;
+;; What is here is the shape of the bridge.
+
+(define (fine reply) (If (Ix 0 reply) 0 1))
+(define (word text n) (bar text n))
+
+;; Makes a config from Mesa's defaults with the caller's numbers put in.
+;; core_config is [wire_limits bloq max_peers max_bindings max_binding_bytes
+;; max_read_bytes max_reassembly_bytes max_unverified_bytes max_reads
+;; max_fragments window retry_after read_timeout max_attempts] (API.md).
+;; limits is the wire's [max_packet max_path max_fragment]. bounds is
+;; [max_bindings max_binding_bytes max_reassembly_bytes max_reads retry_after
+;; read_timeout max_attempts].
+(define (config limits bounds)
+  (#let ((base (made (call "MesaConfig" 0 0))))
+    (#let ((fields (told (call "MesaConfigFields" [base] 0))))
+      ;; The defaults are read before their config is closed.
+      (Seq fields
+        (Seq (call "MesaClose" [base] 0)
+          (made (call "MesaConfig" 0
+                  (Up 13 (Ix 6 bounds) (Up 12 (Ix 5 bounds) (Up 11 (Ix 4 bounds)
+                    (Up 8 (Ix 3 bounds) (Up 6 (Ix 2 bounds)
+                      (Up 4 (Ix 1 bounds) (Up 3 (Ix 0 bounds)
+                        (Up 0 limits fields)))))))))))))))
+
+;; Makes an engine for one world. The engine holds no key of the world: it is
+;; closed until the world's keys activate it (activate). It learns each peer
+;; from the authority (sync). So one engine serves a world for as long as its
+;; process runs. prefix is what Mesa binds each signature of this world to.
+(define (engine self domain limits bounds prefix)
+  (made (call "MesaEngineConfigured" [(config limits bounds)] [self domain prefix])))
+
+;; What an engine reports to its host, as plain rows:
+;;   [2 request status bytes]     a read stopped (status 0: the page). Mesa
+;;                                checked the page as the page of the peer
+;;                                the read named.
+;;   [3 0 0 text]                 something was dropped or not sent
+;;   [4 0 0 0]                    any other record (a send the socket took,
+;;                                a timer)
+;;   [5 0 0 text]                 the engine refused the event
+;; The engine sends through its endpoint in the same call. The foot never
+;; sees a packet of the engine.
+(define finished-tag (bar "ReadFinished" 12))
+(define dropped-tag (bar "Dropped" 7))
+(define unsent-tag (bar "Unsent" 6))
+(define (action raw)
+  (#let ((tag (Ix 0 raw)))
+    (If (Eq tag finished-tag) [2 (Ix 1 raw) (Ix 2 raw) (Ix 3 raw)]
+      (If (Eq tag dropped-tag) [3 0 0 (Ix 1 raw)]
+        (If (Eq tag unsent-tag) [3 0 0 (Ix 3 raw)]
+          [4 0 0 0])))))
+(define (acts-of results)
+  (foldl (lambda (out result)
+           (If (Ix 0 result) (Weld out [[5 0 0 (Ix 1 result)]])
+             (Weld out (map action (Ix 1 result)))))
+         [] results))
+;; The bridge stops a batch after an event the engine refuses, or when the
+;; output gets large. This hands the remaining events back to the bridge
+;; until every event has its result.
+(define (step made-engine endpoint events)
+  (#let ((reply (call "MesaEngineStep" [made-engine endpoint] [events])))
+    (If (Ix 0 reply) [[5 0 0 (Ix 1 reply)]]
+      (#let ((results (Ix 0 (Ix 1 reply))))
+        (#let ((done (Sz results)))
+          (If (Or (Eq done 0) (Ge done (Sz events))) (acts-of results)
+            (Weld (acts-of results)
+                  (step made-engine endpoint (Slice done (Sz events) events)))))))))
+
+;; A page for everyone (peer 0) is signed. A page for one peer is served to
+;; that peer only, and Mesa checks it with what the two worlds share.
+(define (read made-engine endpoint request peer-id path private)
+  (step made-engine endpoint
+    [[(If private (word "ReadPrivate" 11) (word "Read" 4)) request peer-id path]]))
+(define (bind made-engine endpoint path bytes peer-id)
+  (step made-engine endpoint
+    [[(word "Bind" 4) path bytes (If (Eq peer-id 0) 0 [peer-id])]]))
+;; Gives the engine the prefix of a peer's names. An engine holds no page of
+;; a peer it has no prefix for.
+(define (prefix made-engine endpoint peer-id spelled)
+  (step made-engine endpoint [[(word "Namespace" 9) peer-id spelled]]))
+(define (receive made-engine endpoint from attachment bytes)
+  (step made-engine endpoint [[(word "Receive" 7) from attachment bytes]]))
+(define (advance made-engine endpoint tick)
+  (step made-engine endpoint [[(word "AdvanceTo" 9) tick]]))
+
+;; The next time the engine must be told the time, or 0 when it waits for
+;; nothing.
+(define (deadline made-engine endpoint)
+  (#let ((reply (call "MesaEngineStep" [made-engine endpoint] [0])))
+    (If (Ix 0 reply) 0
+      (#let ((next (Ix 1 (Ix 1 reply))))
+        (If (IsNat next) 0 (Ix 0 next))))))
+
+;; One socket carries the packets of all peers. The bridge's second answer is
+;; the number of that socket, which a waiting actor polls (wait).
+(define (endpoint address max-packet)
+  (made (call "MesaEndpoint" 0 [address max-packet 256])))
+(define (socket made-endpoint)
+  (Ix 1 (told (call "MesaEndpointSocket" [made-endpoint] 0))))
+(define (wait fd milliseconds)
+  (told (call "MesaWaitReadable" 0 [fd milliseconds])))
+(define (close handle) (fine (call "MesaClose" [handle] 0)))
+
+;; The first numeric address of a host and port, or 0.
+(define (resolve host port)
+  (#let ((reply (call "MesaResolve" 0 [host port])))
+    (If (Ix 0 reply) 0
+      (If (IsNat (Ix 1 reply)) 0 (Ix 0 (Ix 1 reply))))))
+
+;; A route is where a peer's packets go, at a generation. The route's
+;; generation is the peer's attachment in the engine.
+;; - `track` sets the route only: a new endpoint gets the routes the engine
+;;   already has
+;; - `route` moves the two together
+;; - `attach` sets the attachment only: a new engine gets the routes the
+;;   endpoint has
+;; An address of 0 is no route.
+(define (track made-endpoint peer-id old new address)
+  (#let ((reply (call "MesaEndpointStep" [made-endpoint]
+                  [[[(word "SetRoute" 8) peer-id old new address]]])))
+    (If (Ix 0 reply) 0
+      (If (Ix 0 (Ix 0 (Ix 1 reply))) 0 1))))
+(define (refused? acts) (any (lambda (act) (Eq 5 (Ix 0 act))) acts))
+(define (route made-engine made-endpoint peer-id old new address)
+  (If (track made-endpoint peer-id old new address)
+    (If (refused? (step made-engine made-endpoint
+                    [[(word "ReplaceAttachment" 17) peer-id old new (If (Eq address 0) 0 1)]]))
+      0 1)
+    0))
+
+;; Gives a new engine a peer's attachment, at the generation the peer's route
+;; has.
+(define (attach made-engine made-endpoint peer-id generation)
+  (If (refused? (step made-engine made-endpoint
+                  [[(word "ReplaceAttachment" 17) peer-id 0 generation 1]]))
+    0 1))
+
+;; The packets the socket holds, at most 64, each as [peer attachment bytes].
+;; The endpoint tells the peer from the packet's source address. A packet
+;; from an address that is not a route is not given as a packet. When the
+;; endpoint hears strangers (contact), a stranger that proved its name is
+;; given after the packets, as a knock: [name life key pass host port].
+(define (hear made-endpoint)
+  (#let ((reply (call "MesaEndpointStep" [made-endpoint] [[[(word "Receive" 7) 64]]])))
+    (If (Ix 0 reply) []
+      (#let ((result (Ix 0 (Ix 1 reply))))
+        (If (Ix 0 result) [] (Weld (Ix 1 result) (Ix 4 result)))))))
+;; Makes the endpoint hear strangers: a world that pokes this one from an
+;; address that is not a route is asked for a proof of its name. wait is how
+;; long the endpoint waits for the proof, in the unit of tend.
+(define (contact made-endpoint self life domain incarnation wait)
+  (fine (call "MesaEndpointContact" [made-endpoint] [self life domain incarnation wait])))
+;; Gives the endpoint the time, for the proofs it waits for.
+(define (tend made-endpoint tick)
+  (fine (call "MesaEndpointStep" [made-endpoint] [[[(word "Advance" 7) tick]]])))
+
+;; The authority is what Mesa holds of each world (mesa-jael): the key, life
+;; and rift it accepted, the domains, and each block. Its checkpoint is a
+;; file outside the world's store. A change is on disk before Mesa uses it:
+;; the checkpoint goes to the file, and then the authority is told (settle).
+;; settle gives 0, or the reason the file was not written or the authority
+;; was not told. The change then stays uncommitted in the authority, and the
+;; next change that is settled holds it.
+(define (settle made-authority file data)
+  (#let ((pending (Ix 1 data)))
+    (If (IsNat pending) 0
+      (#let ((written (call "MesaPersist" 0 [file (Ix 2 pending)])))
+        (If (Ix 0 written) (Ix 1 written)
+          (#let ((kept (call "MesaAuthorityStep" [made-authority]
+                         [[[(word "Commit" 6) (Ix 0 (Ix 0 pending)) (Ix 1 (Ix 0 pending))]]])))
+            (If (Ix 0 kept) (Ix 1 kept) 0)))))))
+;; The reason a step of the authority did not do what was asked, or 0. The
+;; bridge refuses a step it cannot read (a key that is not 32 bytes, a life
+;; that is too large) before any command runs. Otherwise the reason is the
+;; authority's, for the last command.
+(define (last-of data)
+  (#let ((results (Ix 0 data)))
+    (Ix (Dec (Sz results)) results)))
+(define (refusal reply)
+  (If (Ix 0 reply) (Ix 1 reply)
+    (#let ((result (last-of (Ix 1 reply))))
+      (If (Ix 0 result) (Ix 1 result) 0))))
+;; Tells the authority the time and gives it one command. It gives the
+;; reason when the command was refused, or 0 when it was accepted and the
+;; change is on disk.
+(define (rule made-authority file now command)
+  (#let ((reply (call "MesaAuthorityStep" [made-authority]
+                  [[[(word "Advance" 7) now] command]])))
+    (#let ((why (refusal reply)))
+      (If why why (settle made-authority file (Ix 1 reply))))))
+;; Says whether Mesa takes an authority checkpoint: 0, or the reason. A
+;; caller asks before it makes the authority, so a damaged file stops the
+;; foot with a reason and nothing starts as if the file were missing.
+(define (authority-fit incarnation checkpoint)
+  (#let ((reply (call "MesaAuthority" 0 [incarnation checkpoint 0])))
+    (If (Ix 0 reply) (Ix 1 reply)
+      (Seq (call "MesaClose" (Ix 2 reply) 0) 0))))
+;; Makes the authority of a world from its checkpoint (0: there is none).
+;; Until a domain has a verifier, the world is the verifier of its own
+;; domain: it says which key it wants Mesa to accept for each world, and
+;; Mesa decides. Mesa keeps the numbers from going back.
+(define (authority incarnation checkpoint file domain now)
+  (#let ((made-authority (made (call "MesaAuthority" 0 [incarnation checkpoint 0]))))
+    (Seq (If (Eq checkpoint 0) (rule made-authority file now [(word "Register" 8) domain 0 1]) 0)
+      (Seq (rule made-authority file now [(word "Ready" 5) domain 1 1])
+        made-authority))))
+;; What the authority holds of a world: [known key life rift ordinary
+;; blocked]. A world is ordinary when Mesa serves it and reads from it.
+(define (standing made-authority peer-id)
+  (#let ((data (told (call "MesaAuthorityPeer" [made-authority] [peer-id]))))
+    (#let ((point (Ix 1 data)))
+      (#let ((policy (Ix 2 data)))
+        (If (IsNat point) [0 0 0 0 0 0]
+          [1 (Ix 3 point) (Ix 1 point) (Ix 2 point) (Ix 0 policy) (Ix 1 policy)])))))
+;; Asks the authority to accept the key, life and rift of a world. 0 when the
+;; authority holds that point and it is on disk. Otherwise the reason:
+;; Rollback for a lower life or rift, Conflict for a different key at the
+;; same life, Unavailable for a blocked world.
+(define (vouch made-authority file now peer-id domain life rift key)
+  (#let ((data (told (call "MesaAuthorityPeer" [made-authority] [peer-id]))))
+    (#let ((point (Ix 1 data)))
+      (#let ((policy (Ix 2 data)))
+        (If (And (If (IsNat point) 0 1)
+              (And (And (Eq (Ix 1 point) life) (Eq (Ix 2 point) rift))
+                (And (Eq (Ix 3 point) key)
+                  (And (Ix 5 policy) (And (Ix 6 policy) (If (Ix 2 policy) 0 1))))))
+          0
+          (rule made-authority file now
+            [(word "Accept" 6) (Ix 0 data) [peer-id domain life rift key (bar 0 0)]]))))))
+(define (block made-authority file now peer-id blocked)
+  (rule made-authority file now [(word "Block" 5) peer-id blocked]))
+;; Lifts the block of a world and asks the authority to accept a key, life
+;; and rift for it, as one change. 0 when the authority holds that point and
+;; the change is on disk. Otherwise the reason, and the world is blocked as
+;; before: the file never says that the world is free with its old key.
+(define (readmit made-authority file now peer-id domain life rift key)
+  (#let ((lifted (call "MesaAuthorityStep" [made-authority]
+                   [[[(word "Advance" 7) now] [(word "Block" 5) peer-id 0]]])))
+    (If (refusal lifted) (refusal lifted)
+      (#let ((standing (told (call "MesaAuthorityPeer" [made-authority] [peer-id]))))
+        (#let ((asked (call "MesaAuthorityStep" [made-authority]
+                        [[[(word "Accept" 6) (Ix 0 standing)
+                           [peer-id domain life rift key (bar 0 0)]]]])))
+          (If (refusal asked)
+            (#let ((back (call "MesaAuthorityStep" [made-authority]
+                           [[[(word "Block" 5) peer-id 1]]])))
+              (Seq (If (Ix 0 back) 0 (settle made-authority file (Ix 1 back)))
+                (refusal asked)))
+            (settle made-authority file (Ix 1 asked))))))))
+;; Gives the engine what the authority holds of each peer. The engine stops
+;; every read of a peer whose credential changed.
+(define (sync made-authority made-engine made-endpoint peers)
+  (#let ((reply (call "MesaAuthoritySync" [made-authority made-engine made-endpoint] [peers])))
+    (If (Ix 0 reply) [[5 0 0 (Ix 1 reply)]]
+      (acts-of (Ix 0 (Ix 1 reply))))))
+
+;; A world's keys live in the runtime. The seed of a key goes from its file
+;; to the bridge, and this file gets only the public key. manifest is the
+;; bytes of the manifest file (0: there is none), and floor is the lowest
+;; revision of it the world accepts.
+(define (keys self domain incarnation epoch manifest floor)
+  (made (call "MesaKeys" 0
+          [self domain incarnation epoch 60000 (If (Eq manifest 0) 0 [manifest floor])])))
+;; Says whether Mesa takes the key manifest of a world: 0, or the reason
+;; (Rollback for a manifest older than the floor, or one of another world).
+(define (keys-fit self domain incarnation epoch manifest floor)
+  (#let ((reply (call "MesaKeys" 0
+                  [self domain incarnation epoch 60000 (If (Eq manifest 0) 0 [manifest floor])])))
+    (If (Ix 0 reply) (Ix 1 reply)
+      (Seq (call "MesaClose" (Ix 2 reply) 0) 0))))
+;; Gives [public created]. It gives no fields when the key file is not a key,
+;; or when there is no key file and the caller did not allow the bridge to
+;; make one.
+(define (key-import made-keys ring version life rift create)
+  (#let ((reply (call "MesaKeysImport" [made-keys] [ring [version life rift create]])))
+    (If (Ix 0 reply) [] (Ix 1 reply))))
+;; Makes one version of the key the one the world signs with. The manifest is
+;; on disk before the keys are told. Then the engine gets the key. The answer
+;; is what the engine reports (reads that stopped), then [6 revision 0 0]
+;; with the manifest revision.
+(define (activate made-keys made-authority made-engine made-endpoint file version)
+  (#let ((offer (call "MesaKeysStep" [made-keys made-authority] [(word "Prepare" 7) version])))
+    (If (Ix 0 offer) [[5 0 0 (Ix 1 offer)]]
+      (#let ((token (Ix 0 (Ix 1 offer))))
+        (#let ((written (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))])))
+          (If (Ix 0 written) [[5 0 0 (Ix 1 written)]]
+            (#let ((kept (call "MesaKeysStep" [made-keys made-authority]
+                           [(word "Commit" 6) (Ix 0 token) (Ix 1 token)])))
+              (If (Ix 0 kept) [[5 0 0 (Ix 1 kept)]]
+                (#let ((synced (call "MesaKeysSync"
+                                 [made-keys made-authority made-engine made-endpoint] 0)))
+                  (If (Ix 0 synced) [[5 0 0 (Ix 1 synced)]]
+                    (Weld (acts-of [(Ix 0 (Ix 1 synced))]) [[6 (Ix 1 token) 0 0]])))))))))))
+;; Retires an old version of the key and removes its file. It gives the
+;; manifest revision, or 0 when the keys did not retire it. Mesa closes the
+;; engine at every manifest change, so the caller activates the key again
+;; after this.
+;;
+;; A version the keys do not hold was retired before, or was never there. A
+;; process that stops between the retirement and the removal leaves the file
+;; behind. For such a version this finishes the job: it tells the keys the
+;; version is deleted and removes the file.
+(define missing-key (bar "MissingKey" 10))
+(define (retire made-keys made-authority file version ring)
+  (#let ((offer (call "MesaKeysStep" [made-keys made-authority] [(word "Retire" 6) version])))
+    (If (Ix 0 offer)
+      (If (Eq (Ix 1 offer) missing-key)
+        (Seq (call "MesaKeysStep" [made-keys made-authority] [(word "Delete" 6) version])
+          (Seq (call "MesaRemove" 0 [ring 0]) 0))
+        0)
+      (#let ((token (Ix 0 (Ix 1 offer))))
+        (#let ((written (call "MesaPersist" 0 [file (Ix 2 (Ix 1 offer))])))
+          (If (Ix 0 written) 0
+            (#let ((kept (call "MesaKeysStep" [made-keys made-authority]
+                           [(word "Commit" 6) (Ix 0 token) (Ix 1 token)])))
+              (If (Ix 0 kept) 0
+                (Seq (call "MesaKeysStep" [made-keys made-authority] [(word "Delete" 6) version])
+                  (Seq (call "MesaRemove" 0 [ring 0])
+                    (Ix 1 token)))))))))))
+;; What this world and one accepted peer share is in the engine. Mesa seals a
+;; name with it: the two worlds get the same sealed name, and nobody else can
+;; make or read it. Mesa encrypts a page with it under the page's sealed name.
+;; Each gives 0 when Mesa does not serve the peer, or the bytes are not such
+;; a name or such a page.
+(define (space made-engine command peer-id fields)
+  (#let ((reply (call "MesaEngineSpace" [made-engine] (Weld [command peer-id] fields))))
+    (If (Ix 0 reply) 0 (Ix 1 reply))))
+(define (opened answer)
+  (If (IsNat answer) 0 (Ix 0 answer)))
+(define (seal-path made-engine peer-id path)
+  (space made-engine (word "SealPath" 8) peer-id [path]))
+(define (open-path made-engine peer-id sealed)
+  (opened (space made-engine (word "OpenPath" 8) peer-id [sealed])))
+(define (encrypt made-engine peer-id sealed bytes)
+  (space made-engine (word "Encrypt" 7) peer-id [sealed bytes]))
+(define (decrypt made-engine peer-id sealed bytes)
+  (opened (space made-engine (word "Decrypt" 7) peer-id [sealed bytes])))
+;; The name a first key gives a world in a domain (suite C), or 0. The name is
+;; wider than 64 bits. A later key of the world does not change it.
+(define (name-of key domain)
+  (#let ((reply (call "MesaNamePass" 0 [key key domain])))
+    (If (Ix 0 reply) 0 (Ix 1 (Ix 1 reply)))))
+;; The pass of a world: its first key, the key it signs with now, and its
+;; domain. 0 when the bytes are not keys.
+(define (pass-of first live domain)
+  (#let ((reply (call "MesaNamePass" 0 [first live domain])))
+    (If (Ix 0 reply) 0 (Ix 0 (Ix 1 reply)))))
+;; Where a world's proof for one receiver is, and the proof: the world's
+;; pass, said to that receiver at its life. A world binds the page for
+;; everyone, and its engine signs it.
+(define (proof-path receiver life)
+  (#let ((reply (call "MesaProofPath" 0 [receiver life])))
+    (If (Ix 0 reply) 0 (Ix 1 reply))))
+(define (proof-page pass sender sender-life receiver receiver-life)
+  (#let ((reply (call "MesaProofPage" 0 [pass sender sender-life receiver receiver-life])))
+    (If (Ix 0 reply) 0 (Ix 1 reply))))
+;; What Mesa binds each signature of a world to, in the form every Mesa-v1
+;; peer of this kind uses. 0 when Mesa has no such form for the number.
+(define (prefix-of id)
+  (#let ((reply (call "MesaPrefix" 0 [id])))
+    (If (Ix 0 reply) 0 (Ix 1 reply))))
+;; Writes a file so that it is whole on disk when the call returns.
+(define (persist file bytes) (fine (call "MesaPersist" 0 [file bytes])))
+
+;; Says what a packet is before the engine sees it: [kind path other data
+;; who]. Kind 0 is an ask for the page at path. Kind 2 is a hint: path is the
+;; name the sender told, and who is the sender the packet names. Kind 1 is a
+;; page. Kind 9 is not a packet, or a hint whose name the sender did not
+;; seal. A sealed name is given as it was before it was sealed.
+(define (plain made-engine from path)
+  (#let ((inner (open-path made-engine from path)))
+    (If (Eq inner 0) path inner)))
+(define (look made-engine from bytes limits domain)
+  (#let ((reply (call "MesaPacketNames" 0 [bytes limits domain])))
+    (If (Ix 0 reply) [9 0 0 0 0]
+      (#let ((seen (Ix 1 reply)))
+        (If (IsNat seen) [9 0 0 0 0]
+          (#let ((kind (Ix 0 seen)))
+            (If (Eq kind 0) [0 (plain made-engine from (Ix 2 (Ix 1 seen))) 0 0 0]
+              (If (Eq kind 2)
+                (#let ((told (open-path made-engine from (Ix 2 (Ix 1 seen)))))
+                  (If (Eq told 0) [9 0 0 0 0]
+                    [2 told 0 0 (Ix 0 (Ix 2 seen))]))
+                [1 0 0 0 0]))))))))
+
+;; Tells a peer one name, as a poke. Mesa sends a poke with a page of the
+;; sender for that peer, so one small page is bound for the peer under the
+;; carrier name. The name told travels as the poke's other name. Both names
+;; are sealed for the peer. The carrier's path has the form of the profile's
+;; pages for one peer, with the peer's life: a world that does not know the
+;; sender yet takes such a poke as a knock. 1 when the engine sent the poke.
+(define (poke made-engine endpoint peer-id peer-life carrier told)
+  (#let ((under (space made-engine (word "CarrierPath" 11) peer-id [carrier peer-life])))
+    (#let ((said (seal-path made-engine peer-id told)))
+      (If (Or (Eq under 0) (Eq said 0)) 0
+        (Seq (step made-engine endpoint [[(word "Bind" 4) under (bar 1 1) [peer-id]]])
+          (If (refused? (step made-engine endpoint [[(word "Poke" 4) peer-id under said]]))
+            0 1))))))

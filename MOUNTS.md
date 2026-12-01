@@ -3,7 +3,11 @@
 For a complete notes application using the existing workspace host, see
 [Making a Grove and Goo mount](extras/tutorials/grove-goo-mount.md).
 
-`x/eden` boots Shrine's namespace, Pact, supervisor, filesystem driver and HTTP
+The [native Shrine application mounts](extras/shuin/README.md) provide chat,
+namespace navigation, commentary, a local wallet, agents and a change workbench.
+Their server tests and study setup tools live in `extras/shuin`.
+
+`x/eden` boots Shrine's namespace, Pact, helm, filesystem driver and HTTP
 transport. It does not install a browser application or build browser assets.
 Unregistered HTTP routes return 404.
 
@@ -14,19 +18,233 @@ x/eden --mount debugger --mount srs
 x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
-The `shrine-extras` input in `flake.lock` selects the default extras revision.
-`--extras-root` selects an editable checkout, including that checkout's Nix
-configuration. Dependencies are loaded once, before their consumers. Only selected
+Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
+(default `~/.local/share/shrine/worlds/`). `--world PATH` selects an explicit
+directory; the mount selection and source workspace are remembered there.
+`--workspace PATH` selects the source workspace used by host captures.
+The namespace, history, cells and executable definitions are committed together
+through native `Save` before a write is acknowledged. Restarts reconnect I/O
+services before rescanning evidence; they do not reinstall application seeds or
+replay completed work. `--ephemeral` and `--check` use disposable worlds.
+
+The world uses the native runtime selected by `flake.lock`. Native `Save` and
+reconnection establish persistence independently of arena-sharing optimizations
+or compaction. This stack does not change the runtime's arena format or install
+prototype storage-maintenance patches. Checkpoint space reclamation remains a
+separate runtime concern; pinning contracts does not solve checkpoint growth.
+
+An existing arena written by the layout-2 sharing prototype still requires a
+layout-2-compatible runtime. Removing that patch from this stack does not downgrade
+or convert the arena, and an older upstream runtime cannot reopen it. Keep the
+compatible runtime for such a world; independent review of storage optimization
+does not remove this existing format dependency.
+
+A saved world resumes its captured service and compiler. Editing repository
+sources does not alter that saved program, and restarting does not load a new
+core runtime. Bootstrap closure patching and the `--upgrade` path are removed.
+Publication updates namespace definitions and explicit behavior registrations;
+it does not replace the captured service. There is no replacement-service API
+or launcher handoff. A running world's compiler, transport and persistence
+changes cannot be activated by pretending they are mount publications.
+
+The existing publication path has narrower, useful boundaries:
+
+| Change | Existing update path | What stays captured |
+| --- | --- | --- |
+| Mounted Foil modules and Grove definitions | Explicit source scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
+| Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
+| HTTP route handlers and post-start hooks | Restart resolves them from the saved mount images under the captured mount contracts | Core HTTP transport, supervisor and compiler closures |
+| A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
+| Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
+
+Native publication appends new definitions; it does not rewrite historical laws
+or infer type identity from unchanged declarations. A mount can list owned
+`pinned_modules` in its descriptor. First publication compiles missing artifacts;
+subsequent scans import those exact artifacts from the mount's existing native
+image record, including their original dependency graphs. Their source files are
+bootstrap inputs, not refresh inputs once pinned. To change a contract, publish a
+new explicitly selected module/version and handle compatibility at activation.
+
+The mount descriptor and compiler belong to the saved service. These changes
+govern newly compiled services, not an automatic upgrade of a running saved world.
+
+Startup first computes reconnect and draft reconciliation, constructs and
+validates routes, and resolves provider and foot entrypoints. These pure
+preparations must finish before checkpointing the candidate or spawning the
+supervisor. A preparation failure on restart leaves the prior native root
+unchanged. The supervisor adopts the graph returned by that checkpoint. Providers then reconnect through ordinary supervisor messages,
+followed by filesystem and HTTP foot registration. This is not a transaction
+over external I/O: a provider/listener failure after checkpointing retains the
+checkpoint and any acknowledged provider writes. Retry reconnects that state;
+it must not roll back already acknowledged work. A first boot retains its
+initial native continuation before serving, so interrupted initialization is
+recoverable through the same saved program.
+
+Native command admission uses one budget of 128 reaction rounds after the
+submitted event. Supervisor writes, guarded operations and Grove installation
+share this policy. A quiescent candidate can commit; exhaustion, reaction failure
+or unsupported outbound effects discard the candidate and its dependency index.
+The budget limits reaction rounds, not execution time inside an individual hand.
+
+The default mount sources are this checkout's `extras/` directory.
+`--extras-root` selects another source directory, including its Nix configuration.
+Dependencies are loaded once, before their consumers. Only selected
 mounts and their dependencies prepare host tools or assets. Mash and Node belong
 to the debugger's extras environment, not the core Eden shell.
 
 Each flat bag has a version-1 `mount.json`. It maps logical Foil module names to
 filenames, declares ordered Grove units and their publication roots, and declares
 assets, dependencies and optional activation, HTTP and host entrypoints. See the
-[extras repository](https://github.com/axsys-org/shrine-extras) for the schema and
-application checks. Core rejects unknown names, cycles, core-module overrides,
+[extras guide](extras/README.md) for the schema and application checks.
+Core rejects unknown names, cycles, core-module overrides,
 overlapping publication ownership and duplicate route claims. HTTP dispatch uses
 the longest matching path prefix, with segment boundaries.
+
+## Mount authoring tools
+
+The small commands under `x/` use the same version-1 descriptors as Eden. They
+default to this checkout's `extras/`; pass `--extras-root ../shrine-extras` to
+work on another checkout.
+
+```sh
+x/create-mount clockwork
+x/add-file clockwork actors.grove
+x/add-file clockwork rules.foil
+x/add-file clockwork tests.foil --kind test
+x/add-file clockwork style.css --kind asset --url /clockwork/style.css
+x/list-mounts
+x/show-mount clockwork
+x/eden --mount clockwork --wire-port 8679
+```
+
+`create-mount` writes a manifest, a Foil module, a small Grove tree, and a README.
+Use `--kind foil` to omit Grove, and repeat `--dependency NAME` to select existing
+mount dependencies. `add-file` creates missing files or registers existing ones
+without overwriting their contents. `.foil` and `.grove` infer their kind; other
+files default to unregistered support files. Override Foil names with
+`--module apps/clockwork/rules`, or choose a Grove unit with `--root gov/clockwork`.
+Files appended to a Grove unit compile in their manifest order. `--from FILE`
+(or `--from -` for stdin) supplies initial contents for a new file. Roots are
+updated with the registrations and validated before the descriptor is written.
+Generated module paths use underscores for hyphens in mount/file names so they
+can be written directly in Foil imports (for example, `apps/my_game/main`).
+
+With Eden running, use the same loopback wire endpoint as the editor:
+
+```sh
+# Inspect live publication status and source hashes.
+x/show-mount clockwork --live
+
+# Reload files already edited on disk.
+x/reload-mount clockwork
+
+# Save replacement text through the wire, then reload.
+x/save-mount clockwork main.grove --from /tmp/main.grove
+cat /tmp/main.grove | x/save-mount clockwork main.grove --from -
+```
+
+Wire commands accept `--port` (default `8679`) and `--timeout` in seconds. With no
+`--from`, `save-mount` reads the named file from the local extras checkout. A save
+atomically replaces an existing flat text file in the server's selected mount;
+it never adds a registration or edits `mount.json`. Reload requests Eden's
+filesystem rescan, waits for publication, and then refreshes selected dependent
+mounts in dependency order. It requires no Explorer or HTTP application.
+
+A failed publication returns an error and diagnostics, keeps the previous live
+publication, and leaves the edited source on disk for repair. The response's
+`saved` field tells you whether the disk write succeeded. A timeout can leave a
+reload in progress; inspect live status before retrying. Reload republishes
+definitions and assets; it does not rerun activation or migrate existing
+application instances. Manifest registration changes require an Eden restart.
+
+The standalone `x/repl --mount clockwork` server supports status and
+`save-mount --no-reload`; live reload requires `x/eden --wire-port`. The wire is a
+trusted local development interface, bound to `127.0.0.1`.
+
+For editor clients, requests are newline-terminated JSON, one per TCP connection:
+
+```json
+{"op":"mount/status","mount":"clockwork"}
+{"op":"mount/save","mount":"clockwork","file":"main.grove","text":"…","expected":"SHA-256 from status.files","reload":true}
+{"op":"mount/reload","mount":"clockwork"}
+```
+
+Save requires the last observed SHA-256 in `expected`; a mismatch returns
+`conflict: true` without writing. `reload` defaults to true. Status returns file
+hashes and, on Eden, the current epoch, readiness, publication, and diagnostics.
+Replies use `ok`; descriptor changes return `restart_required: true`. Commands
+exit nonzero on errors and print wire replies as JSON.
+
+## Terminal mounts
+
+Create a mount with a Foil terminal entrypoint and run it directly:
+
+```sh
+x/create-mount clockwork --terminal
+x/eden --terminal clockwork --wire-port 8679
+```
+
+The generated `cli.foil` is an echo loop using `(Input 4096)` and `Output`.
+Replace it with your command parser and application logic. `--terminal NAME`
+selects that mount and its dependencies automatically; `--mount` can select
+additional mounts. Arguments after `--` are passed as a `row[str]`:
+
+```sh
+x/eden --terminal clockwork --wire-port 8679 -- campaign-one
+printf 'look\n' | x/eden --terminal clockwork
+```
+
+For an existing mount, register a Foil module and add a `terminal` entry to
+`mount.json`, using the same entrypoint format as `start`:
+
+```json
+"modules": {
+  "apps/clockwork/cli": "cli.foil"
+},
+"terminal": {
+  "module": "apps/clockwork/cli",
+  "entry": ["terminal", "main"]
+}
+```
+
+Its function has the signature:
+
+```foil
++ terminal
+  + main
+    \ server=nat arguments=row[str]
+    ^ nat
+    ' Read commands, use server to talk to the live helm, then return.
+    0
+```
+
+Activation and background `start` hooks run first. The terminal function runs
+on the main actor with the helm capability in `server`. Use `SendCaps`
+and `Recv` for live namespace operations. Keep blocking terminal input out of
+background `start` hooks: only the selected `terminal` entrypoint owns stdin.
+
+The runtime inherits stdin and stdout directly, including a real terminal's
+line discipline or a pipeline's bytes. Bootstrap expressions are read from a
+separate file, so command text cannot become Reaver expressions. `Input` takes
+a byte limit and returns a byte bar; reads can be partial, and a value at most
+1 indicates EOF. `Output` writes byte bars to stdout, including prompts without
+a newline. Compiler diagnostics and `Print` output remain in the runtime log;
+launcher messages go to stderr.
+
+Return a number from 0 to 255 as the command's exit status. Returning shuts down
+Eden's background actors; an uncaught error reports failure and exits 1.
+Ctrl-C stops the launcher. Terminal mode cannot be combined with `--check`.
+Saved-world launch (`--world`) currently supports HTTP only; it cannot be
+combined with `--terminal` or `--wire-port`.
+
+With `--wire-port`, `save-mount` and `reload-mount` continue to work while the
+terminal is waiting in `Input`. Control requests run through a separate actor
+connection. Reload updates published source and assets; the already running
+terminal function retains its compiled code. Restart to run an edited terminal
+loop or change its manifest registration.
+
+The `eden-terminal` suite in `x/check` exercises a real PTY, helm calls,
+save/reload while waiting for input, EOF, argument passing, and exit status.
 
 ## Declarative Goo workspaces
 
@@ -109,8 +327,8 @@ rejects the candidate and retains the previous published definitions, registrati
 and assets. Installation reuses `goo_workspace/install` and hosted receivers;
 HTTP and hydration continue through the existing Goo boundaries.
 
-Registration changes (including shell and receiver settings) require restarting
-Eden in this first version. Grove and asset rescans retain the existing atomic
+Mount descriptor changes (including shell and receiver settings) require a service
+built with those registrations; restarting a saved service retains its descriptor. Grove and asset rescans retain the existing atomic
 publication behavior. Custom receiver constructors, guards beyond the two
 admission policies, host operation mappings, and custom page shells still use
 the manual Foil endpoint interface. Documentation's compiler-metadata reader is
@@ -159,8 +377,11 @@ migrate instances. New installations can use the newer definitions. Route handle
 remain captured by the running HTTP foot. Declared asset URLs read bytes from
 the latest successful mount publication, so rescan followed by browser reload
 picks up HTML, CSS and JavaScript changes. Failed publication retains the previous
-assets. Restart to select new mounts, change a descriptor's runtime contract
-(including asset URL mappings), or replace handler/driver code.
+assets. Restart can select explicitly published handlers from retained mount images
+under the saved service's existing registrations. New mounts, descriptor contracts
+(including asset URL mappings), or core driver code require a service built with
+those registrations and implementations; restarting the saved service does not
+change them.
 
 Watching, persistence and automatic instance migration are outside this interface.
 
@@ -243,7 +464,7 @@ old instance is retained and the differing published/installed versions remain
 visible. A concurrent instance edit or newer publication rejects a stale request.
 The management controls operate on independent Grove installations below `/app`;
 they cannot remove publication roots or unrelated occupied roots. Core/Foil driver
-changes still require a restart. Browser assets reload through mount rescan;
+changes require a service built with that code; restarting retains the saved service. Browser assets reload through mount rescan;
 the Goo inspector provides a **Reload mount assets** button.
 
 For an automated rehearsal against a disposable demo instance:

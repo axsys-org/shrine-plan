@@ -1,5 +1,5 @@
 """Production Grove startup shared by the disposable transport harnesses."""
-from tool_context import CORE, EXTRAS, BAG, fixture_repository
+from tool_context import CORE, EXTRAS, BAG
 import json
 from pathlib import Path
 from html.parser import HTMLParser

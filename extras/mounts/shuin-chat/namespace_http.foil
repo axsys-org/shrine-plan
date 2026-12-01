@@ -1,0 +1,163 @@
+- stdlib/json [at=json_codec]
+- stdlib/runtime
+- stdlib/base
+
+' Generic HTTP effect adapter. Requests and results are ordinary namespace data;
+' credentials are supplied by the registered foot, never stored in those records.
++ namespace_http
+  + bar
+    \ text=str
+    ^ nat
+    | add (str/to_atom text) (bex (mul 8 text.len))
+  + unbar
+    \ bytes=nat
+    ^ str
+    ? (le bytes 1) ""
+    | str/from_atom (mod bytes (bex (mul 8 (dec (wid bytes)))))
+  + request
+    \ url=str body=str credential=str
+    ^ myth
+    | (myth/sing ['method] (pails/t "POST")).put(system_vocabulary/lede (pails/t "HTTP request")).put(system_vocabulary/help (pails/t "An outbound request and its recorded response. Credentials are held by the HTTP actor.")).put(['url] (pails/t url)).put(['body] (pails/t body)).put(['credential] (pails/t credential)).put(['state] (pails/t "pending"))
+  + perform
+    \ bearer=str request=myth
+    ^ myth
+    = method request.txt_at(['method]) url request.txt_at(['url]) body request.txt_at(['body])
+      headers=row[[nat nat]] [[(namespace_http/bar "Content-Type") (namespace_http/bar "application/json")]]
+      headers (? bearer.len headers.snoc([(namespace_http/bar "Authorization") (namespace_http/bar (str/cat_all ["Bearer " bearer]))]) headers)
+      ;result (Fetch [(namespace_http/bar method) (namespace_http/bar url) headers [(namespace_http/bar body)]] [[5000] 120000 0 [1048576]])
+    ? result
+     > (./err code) (myth/sing ['state] (pails/t "failed")).put(['error] (pails/t (str/cat_all ["HTTP transport error " (nat/show code)])))
+     > (./ok response)
+      = [status final_url headers bytes] response
+      | (myth/sing ['state] (pails/t "complete")).put(['status] (pails/n status)).put(['response] (pails/t (namespace_http/unbar bytes)))
+  + get
+    \ name=str value=json
+    ^ str
+    ?> (./obj fields) value ""
+    = found fields.keep((\ field (eq field.k name)))
+    ? !(found.len) ""
+    ?> (./str text) found.at(0).v ""
+    text
+  + decode
+    \ text=str
+    ^ json
+    ?> (./ok value end) (json_codec/parse text) jnull
+    value
+  + pending
+    \ state=namespace
+    ^ maybe[path]
+    = root=path [state.self 'io 'http 'outbound]
+    % entries=row[[path myth]] (sovereign_care_value .z root state).tap
+    ^ maybe[path]
+    ? !(entries.len) .none
+    = [relative card] entries.at(0)
+    ? !(eq card.txt_at('/state) "pending") (_ entries.drop(1))
+    | ./some root.weld(relative)
+  + claim
+    \ parent=nat wire=path
+    ^ [nat str]
+    % attempt=nat 0
+    ^ [nat str]
+    = route=path wire.snoc(($u attempt))
+      ;snapshot (feet/capture parent route.snoc('snapshot))
+    > (./some target) (namespace_http/pending snapshot.state) [204 ""]
+    = patch (myth/sing '/state (pails/t "inflight"))
+      ;reply (feet/commit parent route (./some snapshot.revision)
+        [(task/vine target (writ/poke patch))])
+    ? (feet/conflict reply) (_ attempt.inc)
+    ? reply.err.is_some [409 "HTTP claim rejected"]
+    ' Derive the job and its version from the acknowledged snapshot.
+    = state reply.state
+      card (sovereign_care_value .x target state).fil.fall(myth/new)
+      job (json/obj
+        [(jkv "path" (json/str (path_show target)))
+         (jkv "version" (json/str
+           (nat/show (state.case(.x target)).fall(0))))
+         (jkv "url" (json/str card.txt_at('/url)))
+         (jkv "method" (json/str card.txt_at('/method)))
+         (jkv "body" (json/str card.txt_at('/body)))
+         (jkv "credential" (json/str card.txt_at('/credential)))])
+    [200 (show job)]
+  + complete
+    \ parent=nat wire=path target=path version=nat response=myth
+    ^ bool
+    % attempt=nat 0
+    ^ bool
+    = route=path wire.snoc(($u attempt))
+      ;snapshot (feet/capture parent route.snoc('snapshot))
+      state snapshot.state
+      card (sovereign_care_value .x target state).fil.fall(myth/new)
+    ? !(and (eq card.txt_at('/state) "inflight")
+        (eq version (state.case(.x target)).fall(0))) .false
+    = commands=row[foot_command] [(task/vine target (writ/poke response))]
+      commands=row[foot_command]
+        > (./some receiver) card.path_at('/reply_to) commands
+        ? !(maybe/is_some (sovereign_care_value .x receiver state).fil)
+          commands
+        | commands.snoc (task/vine receiver
+          (writ/poke (myth/sing '/http_response (pails/p target))))
+      ;reply (feet/commit parent route (./some snapshot.revision) commands)
+    ? (feet/conflict reply) (_ attempt.inc)
+    !(reply.err.is_some)
+  + read
+    \ target=path state=namespace
+    ^ [nat str]
+    = card (sovereign_care_value .x target state).fil.fall(myth/new)
+      status card.txt_at(['state])
+    ? !(row/has[str] status ["complete" "failed"]) [202 ""]
+    [200 (show (json/obj [(jkv "state" (json/str status)) (jkv "status" (json/str (nat/show card.nat_at(['status] 0)))) (jkv "response" (json/str card.txt_at(['response]))) (jkv "error" (json/str card.txt_at(['error])))]))]
+  + wait
+    \ ignored=nat
+    ^ nat
+    = ;[message caps] (Recv[feet/message[unit]] 0)
+    ; (helm/close_caps caps)
+    ? message
+     > (./fact revision binding) 0
+    | _ ignored
+  + loop
+    \ parent=nat endpoint=str credential=str sequence=nat
+    ^ nat
+    = ;[status body] (namespace_http/claim parent ['http 'claim ($u sequence)])
+    ? !(eq status 200)
+      ; (namespace_http/wait 0)
+      | _ parent endpoint credential sequence.inc
+    = job (namespace_http/decode body)
+      target (path_parse (namespace_http/get "path" job)).fall([])
+      auth (namespace_http/get "credential" job)
+      url (namespace_http/get "url" job)
+      body (namespace_http/get "body" job)
+      method (namespace_http/get "method" job)
+      request (namespace_http/request url body auth).put(['method] (pails/t method))
+      ;response=myth
+        ? (gt body.len 524288) (myth/sing ['state] (pails/t "failed")).put(['error] (pails/t "HTTP request body exceeds 512 KiB."))
+        ? auth.len
+          ? !(and (eq auth "openrouter") (and (eq url endpoint) credential.len))
+            | (myth/sing ['state] (pails/t "failed")).put(['error] (pails/t "OpenRouter credential unavailable or not valid for this endpoint. Set OPENROUTER_API_KEY, restart Shrine, then Resume."))
+          | namespace_http/perform credential request
+        | namespace_http/perform "" request
+    = ;ack (namespace_http/complete parent ['http 'complete ($u sequence)] target (nat/parse (namespace_http/get "version" job)).fall(0) response)
+    | _ parent endpoint credential (add sequence 2)
+  + run
+    \ endpoint=str keyfile=str initial=feet/init actor=nat
+    ^ nat
+    = ;bytes (ReadFile keyfile)
+    | namespace_http/loop initial.parent endpoint (namespace_http/unbar bytes) 1
+  + start
+    \ server=nat home=path endpoint=str keyfile=str
+    ^ nat
+    ; (SendCaps server (helm/startup/register home (namespace_http/run endpoint keyfile)) [0])
+    = ;[reply caps] (Recv[helm/startup/ack] 0)
+    ; (helm/close_caps caps)
+    = err reply.err
+    ? (maybe/is_some err) (error (pails/t "HTTP service registration rejected"))
+    server
+  + await
+    \ parent=nat target=path sequence=nat
+    ^ myth
+    = ;snapshot (feet/capture parent ['http 'await ($u sequence)])
+      [status body] (namespace_http/read target snapshot.state)
+    ? !(eq status 200)
+      ; (namespace_http/wait 0)
+      | _ parent target sequence.inc
+    = result (namespace_http/decode body)
+    | (myth/sing ['state] (pails/t (namespace_http/get "state" result))).put(['status] (pails/n (nat/parse (namespace_http/get "status" result)).fall(0))).put(['response] (pails/t (namespace_http/get "response" result))).put(['error] (pails/t (namespace_http/get "error" result)))

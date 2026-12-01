@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Profile real development feedback loops in a disposable checkout.
+
+Run in `nix develop .#eden`, or set WISP. Results, logs and the frozen
+checkout are retained in .check/devex-*/. No developer sources are edited.
+"""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Profile:
+    def __init__(self, root, metadata):
+        self.root, self.metadata = root, metadata
+        self.events = []
+        self.started = time.perf_counter()
+        self.stack = []
+
+    @contextmanager
+    def span(self, name, **details):
+        start = time.perf_counter()
+        event = dict(id=len(self.events), name=name, parent=self.stack[-1] if self.stack else None,
+                     start_seconds=start - self.started, status='running', **details)
+        self.events.append(event)
+        self.stack.append(event['id'])
+        print(f'START {name}', flush=True)
+        try:
+            yield event
+            event['status'] = 'ok'
+        except BaseException as error:
+            event.update(status='failed', error=str(error))
+            raise
+        finally:
+            event['seconds'] = time.perf_counter() - start
+            self.stack.pop()
+            self.save()
+            print(f"{event['status'].upper()} {name}: {event['seconds']:.3f}s", flush=True)
+
+    def save(self):
+        (self.root / 'profile.json').write_text(json.dumps(dict(metadata=self.metadata, events=self.events), indent=2) + '\n')
+        trace = [dict(name=e['name'], cat='devex', ph='X', pid=1, tid=1,
+                      ts=e['start_seconds'] * 1e6, dur=e['seconds'] * 1e6,
+                      args={k: v for k, v in e.items() if k not in ('name', 'seconds', 'start_seconds')})
+                 for e in self.events if 'seconds' in e]
+        (self.root / 'trace.json').write_text(json.dumps(dict(traceEvents=trace)) + '\n')
+        groups = {}
+        for e in self.events:
+            if e['status'] == 'ok':
+                groups.setdefault(e['name'], []).append(e['seconds'])
+        lines = ['# Development cycle profile', '',
+                 'Inclusive wall times; nested spans overlap and must not be added. Sequential samples, no percentile claims.', '',
+                 '| Event | n | Median (s) | Min (s) | Max (s) |', '|---|---:|---:|---:|---:|']
+        for name, values in groups.items():
+            lines.append(f'| {name} | {len(values)} | {statistics.median(values):.3f} | {min(values):.3f} | {max(values):.3f} |')
+        failed = [e for e in self.events if e['status'] == 'failed']
+        if failed:
+            lines += ['', 'Failures:'] + [f"- {e['name']}: {e['error']}" for e in failed]
+        (self.root / 'summary.md').write_text('\n'.join(lines) + '\n')
+
+
+def checked(result, expected=True):
+    if bool(result.get('ok')) != expected:
+        raise RuntimeError(json.dumps(result))
+    return result
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--samples', type=int, default=3)
+    parser.add_argument('--timeout', type=float, default=900)
+    parser.add_argument('--compiler', choices=['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'none'], default='P6')
+    parser.add_argument('--reload-phases', action='store_true',
+                        help='Instrument reload phases in copied sources; repeat core edits --samples times.')
+    parser.add_argument('--core-edit', choices=['namespace', 'runtime-leaf'], default='namespace',
+                        help='Edit read_fuel, or a constant in runtime/task_helpers (two-module closure).')
+    parser.add_argument('--sections', nargs='+', choices=['editor', 'boot', 'live', 'tests'], default=['editor', 'boot', 'live', 'tests'])
+    args = parser.parse_args()
+    if args.samples < 1 or args.timeout <= 0:
+        parser.error('samples and timeout must be positive')
+    if args.reload_phases and 'live' not in args.sections:
+        parser.error('--reload-phases requires the live section')
+    wisp = os.environ.get('WISP') or shutil.which('wisp')
+    if not wisp or not os.access(wisp, os.X_OK):
+        parser.error('Enter nix develop .#eden or set WISP to the locked runtime executable')
+    wisp = str(Path(wisp).resolve())
+    (ROOT / '.check').mkdir(exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix='devex-', dir=ROOT / '.check'))
+    print(f'Profile: {output}', flush=True)
+    p = Profile(output, dict(revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+                            source_status=subprocess.check_output(['git', 'status', '--short'], cwd=ROOT, text=True),
+                            started_utc=datetime.now(timezone.utc).isoformat(), platform=platform.platform(),
+                            cpu=platform.processor(), cpu_count=os.cpu_count(), python=sys.version,
+                            runtime=wisp, runtime_sha256=hashlib.sha256(Path(wisp).read_bytes()).hexdigest(),
+                            compiler=args.compiler, samples=args.samples, sections=args.sections,
+                            reload_phases=args.reload_phases,
+                            core_edit=args.core_edit,
+                            cache='empty checkout-local .check; existing Nix store and OS caches',
+                            excludes=['Nix dependency download/build', 'browser rendering', 'network services', 'full test gate']))
+    checkout = output / 'checkout'
+    with p.span('setup.freeze_sources'):
+        checkout.mkdir()
+        for name in ('src', 'x', 'slots'):
+            shutil.copytree(ROOT / name, checkout / name, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy2(ROOT / 'test-inventory.json', checkout / 'test-inventory.json')
+        probe = checkout / 'extras/mounts/probe'
+        shutil.copytree(ROOT / 'extras/mounts/probe', probe)
+        # Import helpers from the frozen checkout: their ROOT and caches must be isolated too.
+        sys.path.insert(0, str(checkout / 'x'))
+    import test_runner as tr
+    from foil_wire import Compiler, Server
+    from mount_tools import wire_request
+    if args.reload_phases:
+        import devex_reload_profile as reload_profile
+        with p.span('setup.instrument_reload'):
+            reload_profile.instrument(checkout / 'src')
+    process_run = tr.run_process
+    def timed_process(*a, **kw):
+        with p.span('setup.boot_repl' if a[0][0] == 'sh' else 'setup.load_compiler', command=a[0]):
+            return process_run(*a, **kw)
+    tr.run_process = timed_process
+    with p.span('setup.compiler_cold'):
+        template = tr.stage(wisp, False, args.timeout)
+    for i in range(args.samples):
+        with p.span('setup.compiler_cache_hit', sample=i + 1):
+            tr.stage(wisp, False, args.timeout)
+    tr.run_process = process_run
+    env = dict(os.environ, WISP=wisp, _EDEN_NIX_ROOT=str(checkout))
+
+    if 'editor' in args.sections:
+        dep = checkout / 'src/foil/devex_dependency.foil'
+        fixture = checkout / 'src/foil/devex_fixture.foil'
+        dep_good = '+ twice\n  \\ n=nat\n  ^ nat\n  | mul 2 n\n'
+        good = "- sys/types\n- devex_dependency\n+ answer\n  ' A documented answer.\n  ' ?= ((twice 3) 6)\n  (twice 21)\n"
+        dep.write_text(dep_good)
+        fixture.write_text(good)
+        with p.span('editor.start_to_ready') as event:
+            compiler = Compiler(wisp, checkout / 'src', timeout=args.timeout, compiler=args.compiler)
+            event['log'] = str(compiler.work / 'out.log')
+        refresh, execute = compiler.refresh, compiler.execute
+        def timed_refresh():
+            with p.span('editor.scan_sources'):
+                return refresh()
+        def timed_execute(request, *a, **kw):
+            with p.span('editor.execute.' + request['op']):
+                return execute(request, *a, **kw)
+        compiler.refresh, compiler.execute = timed_refresh, timed_execute
+        try:
+            with Server(0, compiler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                port = server.server_address[1]
+                def request(label, op='compile', expected=True, value=None, **kw):
+                    with p.span(label, request=op):
+                        result = checked(wire_request(dict(op=op, module='devex_fixture', **kw), port, args.timeout), expected)
+                        if value is not None and result.get('value') != value:
+                            raise RuntimeError(f'Expected value {value}: {result}')
+                        if expected and op == 'compile' and not result.get('lint_ok'):
+                            raise RuntimeError(f'Lint failed: {result}')
+                        if not expected and not result.get('diags'):
+                            raise RuntimeError(f'Missing failure diagnostics: {result}')
+                        return result
+                try:
+                    request('editor.first_compile')
+                    for i in range(args.samples):
+                        request('editor.unchanged_compile')
+                        request('editor.completion', 'complete', prefix='ans')
+                        request('editor.describe', 'describe', name='answer')
+                        request('editor.eval', 'eval', text='answer', value='42')
+                        result = request('editor.doctest', 'doctest')
+                        if result.get('passed') != 1 or result.get('failed'):
+                            raise RuntimeError(f'Doctest failed: {result}')
+                        fixture.write_text(good.replace('(twice 21)', f'(twice {22 + i})'))
+                        request('editor.leaf_edit_compile')
+                        request('editor.leaf_edit_verify', 'eval', text='answer', value=str((22 + i) * 2))
+                        dep.write_text(dep_good.replace('mul 2', 'mul 3'))
+                        request('editor.dependency_edit_eval', 'eval', text='answer', value=str((22 + i) * 3))
+                        fixture.write_text(good + '+ broken\n  missing_name\n')
+                        request('editor.error_diagnostics', expected=False)
+                        fixture.write_text(good)
+                        dep.write_text(dep_good)
+                        request('editor.repair_compile')
+                finally:
+                    server.shutdown()
+                    thread.join()
+        finally:
+            compiler.close()
+            dep.unlink()
+            fixture.unlink()
+
+    # Record launcher subphases without changing the implementation being measured.
+    launcher = output / 'launch.py'
+    launcher.write_text("""import functools, json, runpy, sys, time
+sys.path.insert(0, sys.argv[1] + '/x')
+import test_runner, eden_mounts
+def wrap(module, name):
+    original = getattr(module, name)
+    @functools.wraps(original)
+    def measured(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            print('DEVEX-PHASE ' + json.dumps(dict(name=name, seconds=time.perf_counter()-start)), flush=True)
+    setattr(module, name, measured)
+for name in ('stage', 'stage_modules', 'stage_library'):
+    wrap(test_runner, name)
+wrap(eden_mounts, 'prepare')
+root = sys.argv.pop(1)
+sys.argv[0] = root + '/x/eden'
+runpy.run_path(sys.argv[0], run_name='__main__')
+""")
+
+    def phases(log_path):
+        return [json.loads(line.removeprefix('DEVEX-PHASE '))
+                for line in log_path.read_text().splitlines() if line.startswith('DEVEX-PHASE ')]
+
+    if 'boot' in args.sections:
+        port = free_port()
+        def boot(label, world=None):
+            log_path = output / (label + '.log')
+            command = [sys.executable, str(launcher), str(checkout), '--mount', 'probe', '--port', str(port),
+                       '--compiler', args.compiler, '--startup-timeout', str(int(args.timeout))]
+            if world:
+                command += ['--world', str(world)]
+            with log_path.open('w') as log:
+                with p.span(label, command=command) as event:
+                    child = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+                    try:
+                        deadline = time.monotonic() + args.timeout
+                        while 'Eden: http:' not in log_path.read_text():
+                            if child.poll() is not None or time.monotonic() > deadline:
+                                raise RuntimeError(f'Boot failed; inspect {log_path}')
+                            time.sleep(.05)
+                        event['phases'] = phases(log_path)
+                    except BaseException:
+                        child.terminate()
+                        child.wait(timeout=20)
+                        raise
+                try:
+                    url = f'http://127.0.0.1:{port}/probe/'
+                    if label == 'boot.kept_resume':
+                        if 'EDEN-RESUMED' not in Path(world / 'out.log').read_text():
+                            raise RuntimeError('Kept world booted afresh instead of resuming')
+                        with urllib.request.urlopen(url + 'read?path=/0x11/devex', timeout=args.timeout) as response:
+                            if json.load(response).get('n') != 'kept':
+                                raise RuntimeError('Kept record did not survive restart')
+                    elif world:
+                        with urllib.request.urlopen(urllib.request.Request(url + 'make',
+                                b'path=/0x11/devex&n=kept'), timeout=args.timeout) as response:
+                            response.read()
+                finally:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
+        boot('boot.library_cold_to_http')
+        for i in range(args.samples):
+            boot(f'boot.library_warm_to_http.{i + 1}')
+        world = output / 'kept-world'
+        boot('boot.kept_first_start', world)
+        boot('boot.kept_resume', world)
+
+    if 'live' in args.sections:
+        http_port, wire_port = free_port(), free_port()
+        while wire_port == http_port:
+            wire_port = free_port()
+        log_path = output / 'eden-launcher.log'
+        command = [sys.executable, str(launcher), str(checkout), '--mount', 'probe', '--port', str(http_port),
+                   '--wire-port', str(wire_port), '--compiler', args.compiler,
+                   '--startup-timeout', str(int(args.timeout)), '--request-timeout', str(int(args.timeout))]
+        with log_path.open('w') as log:
+            child = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+            try:
+                def await_marker(marker):
+                    deadline = time.monotonic() + args.timeout
+                    while marker not in log_path.read_text():
+                        if child.poll() is not None or time.monotonic() > deadline:
+                            raise RuntimeError(f'Eden not ready; inspect {log_path}')
+                        time.sleep(.05)
+                with p.span('live.launch_to_http', command=command) as event:
+                    await_marker('Eden: http:')
+                    event['phases'] = phases(log_path)
+                with p.span('live.http_to_editor_ready'):
+                    await_marker('Foil editor wire:')
+                def http(path, data=None):
+                    req = urllib.request.Request(f'http://127.0.0.1:{http_port}' + path, data)
+                    with urllib.request.urlopen(req, timeout=args.timeout) as response:
+                        return response.read().decode()
+                phase_samples = []
+                if args.reload_phases:
+                    import re
+                    match = re.search(r'^Compiling Eden\. Log: (.+)$', log_path.read_text(), re.M)
+                    if not match:
+                        raise RuntimeError('Missing Eden runtime log location')
+                    runtime_log = Path(match[1])
+                def reload_core(label, sample, edit=None, **details):
+                    offset = runtime_log.stat().st_size if args.reload_phases else None
+                    with p.span(label, sample=sample, **details) as event:
+                        if edit:
+                            edit()
+                        checked(wire_request(dict(op='core/reload'), wire_port, args.timeout))
+                    if args.reload_phases:
+                        with p.span('measurement.validate_reload_phases'):
+                            with runtime_log.open('rb') as raw:
+                                raw.seek(offset)
+                                excerpt = raw.read().decode(errors='replace')
+                            (output / f'reload-{event["id"]}.log').write_text(excerpt)
+                            rows = reload_profile.parse(excerpt)
+                            counts = reload_profile.workload(excerpt)
+                            exchange = rows[0]['seconds']
+                            if exchange > event['seconds'] + .05:
+                                raise RuntimeError('Runtime phase exceeds client request duration')
+                            phase_samples.append(dict(event_id=event['id'], scenario=label, sample=sample,
+                                                      client_seconds=event['seconds'], phases=rows, **counts))
+                            reload_profile.save(output, phase_samples)
+                            event['phase_sample'] = len(phase_samples) - 1
+                            event.update(counts)
+                            print('RELOAD PHASES: ' + json.dumps({r['name']: round(r['seconds'], 4)
+                                  for r in rows if r['name'].startswith(('core.', 'commit.', 'reload.'))}), flush=True)
+                for i in range(args.samples):
+                    with p.span('live.write_to_ack', sample=i + 1):
+                        http('/probe/make', f'path=/0x11/devex&n={i}'.encode())
+                    with p.span('live.read_snapshot', sample=i + 1):
+                        value = json.loads(http('/probe/read?path=/0x11/devex'))
+                        if value.get('n') != str(i):
+                            raise RuntimeError(f'Write was not visible: {value}')
+                    source = probe / 'probe.foil'
+                    before = source.read_text()
+                    with p.span('live.mount_edit_to_reload', sample=i + 1, edit='append a comment'):
+                        source.write_text(before + f"\n' devex edit {i}\n")
+                        checked(wire_request(dict(op='mount/reload', mount='probe'), wire_port, args.timeout))
+                    reload_core('live.core_unchanged_reload', i + 1,
+                                context='after mount comment reload; core sources unchanged')
+                core = checkout / 'src/foil' / ('namespace.foil' if args.core_edit == 'namespace'
+                                               else 'stdlib/runtime/task_helpers.foil')
+                before = core.read_text()
+                if args.core_edit == 'namespace' and before.count('\n  32768\n') != 1:
+                    raise RuntimeError('Update the core-edit fixture: read_fuel definition changed')
+                def core_edit(sample):
+                    if args.core_edit == 'namespace':
+                        core.write_text(before.replace('\n  32768\n', f'\n  {32769 + sample}\n'))
+                    else:
+                        core.write_text(before + f'\n+ devex_reload_probe {sample + 1}\n')
+                try:
+                    for i in range(args.samples if args.reload_phases else 1):
+                        reload_core('live.core_edit_to_reload', i + 1,
+                                    edit=lambda: core_edit(i),
+                                    edit_description=(f'read_fuel = {32769 + i}' if args.core_edit == 'namespace'
+                                                      else f'task_helpers.devex_reload_probe = {i + 1}'))
+                        with p.span('live.verify_after_core_reload'):
+                            value = json.loads(http('/probe/read?path=/0x11/devex'))
+                            if value.get('n') != str(args.samples - 1):
+                                raise RuntimeError(f'Reload lost the preceding write: {value}')
+                finally:
+                    core.write_text(before)
+            finally:
+                # The editor compiler owns a separate process group. Let Eden's ExitStack stop it first.
+                child.terminate()
+                try:
+                    child.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+
+    if 'tests' in args.sections:
+        try:
+            with p.span('tests.targeted_gate', suites=['pe-tests']):
+                code, complete, seconds = tr.run_process(['sh', str(checkout / 'x/check'), '--jobs', '1', 'pe-tests'],
+                    output / 'test-gate', '', args.timeout, env, cwd=checkout)
+                if code or not complete:
+                    raise RuntimeError(f'Test gate failed: {output}/test-gate/out.log')
+        except RuntimeError:
+            # Preserve a baseline gate failure; also measure the selected suite directly.
+            pass
+        suite = dict(name='pe-tests', target='pe-tests', group='pe-tests', kind='reaver')
+        for i in range(args.samples):
+            run = output / f'focused-test-{i + 1}'
+            run.mkdir()
+            shutil.copytree(checkout / 'src', run / 'src')
+            with p.span('tests.focused_suite', sample=i + 1, suites=['pe-tests'], excludes='inventory and preflight'):
+                result = tr.run_group([suite], wisp, template, run, args.timeout)
+                if not result['passed']:
+                    raise RuntimeError(f'Test failed: {result["log"]}')
+    p.save()
+    print(f'Report: {output}/summary.md', flush=True)
+    if args.reload_phases:
+        print(f'Reload phases: {output}/reload-phases.md', flush=True)
+    return int(any(e['status'] == 'failed' for e in p.events))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

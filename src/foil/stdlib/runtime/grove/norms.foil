@@ -1,0 +1,232 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/grove/model
+-* '/stdlib/runtime/grove/roles
+-* '/stdlib/runtime/grove/stencils
+-* '/stdlib/runtime/grove/syntax
+
+ ' --- grove_norms ---
+
+ ' A path pattern constrains occupied paths; roles assert minimum
+ ' slots and types.
+ + grove_norms
+   + segment
+     \ span=rex/source_span text=str
+     ^ either[grove/error grove_norm_segment]
+     ? (eq (str/slice 0 1 text) "[")
+       ? (not (eq (str/slice text.len.dec 1 text) "]"))
+         | grove/fail_span[grove_norm_segment] span
+           "Unclosed norm capture."
+       = inner | str/slice 1 (sub text.len 2) text
+         parts | str/split_byte 61 inner
+       ? (not (eq parts.len 2))
+         | grove/fail_span[grove_norm_segment] span
+           "Norm captures use [name=@aura]."
+       | grove_norms/capture span parts.at(0) parts.at(1)
+     > {./some parts=_} (path_parse (str/cat_all ["/" text]))
+       | grove/fail_span[grove_norm_segment] span
+         "Invalid literal norm path segment."
+     ? (not (eq parts.len 1))
+       | grove/fail_span[grove_norm_segment] span
+         "Expected one literal norm path segment."
+     | ./ok (grove_norm_segment "" (zeta/lit parts.at(0)))
+
+   + capture
+     \ span=rex/source_span label=str type=str
+     ^ either[grove/error grove_norm_segment]
+     > {./some name=_} (str/sym label)
+       | grove/fail_span[grove_norm_segment] span
+         "Invalid norm capture name."
+     ? (not (eq (str/slice 0 1 type) "@"))
+       | grove/fail_span[grove_norm_segment] span
+         "Norm captures require an aura."
+     = raw_aura | str/slice 1 type.len.dec type
+       aura=str (? (eq raw_aura "tas") "ts" raw_aura)
+     = allowed=row[str]
+       ["dm" "dr" "ds" "f" "r" "rd" "rs" "s"
+        "ta" "ts" "tu" "u" "w" "x"]
+     ? (not allowed.has(aura))
+       | grove/fail_span[grove_norm_segment] span
+         "Unknown norm capture aura."
+     = pat | zeta/var (str/to_atom aura)
+     | ./ok (grove_norm_segment label pat)
+
+   + pattern
+     \ tree=rex
+     ^ either[grove/error list[grove_norm_segment]]
+     > {./leaf span=_ shape=_ text=_} tree
+       | grove/fail_span[list[grove_norm_segment]] tree.span
+         "#here requires a quoted path pattern."
+     = cord | grove/is_leaf "cord" tree
+       quip | grove/is_leaf "quip" tree
+     ? (not (or cord quip))
+       | grove/fail_span[list[grove_norm_segment]] span
+         "#here requires a quoted path pattern."
+     = prefix=str (? cord "/" "'/")
+     ? (not (eq (str/slice 0 prefix.len text) prefix))
+       | grove/fail_span[list[grove_norm_segment]] span
+         "Norm patterns require an absolute path."
+     = source | str/slice prefix.len (sub text.len prefix.len) text
+     ? source.is_empty (./ok ./nil)
+     = init={* list[grove_norm_segment] list[str]} (* ./nil ./nil)
+     < res=_
+       | (str/split_byte 47 source).fold_ok init
+       \ acc=_ raw=_
+       = {* out=_ names=_} acc
+       ? raw.is_empty
+         | ./err (grove/error/syntax span "Empty norm path segment.")
+       < segment=_ (grove_norms/segment span raw)
+       ? (not segment.name.is_empty)
+         ? names.has(segment.name)
+           = msg=str "Duplicate norm capture name."
+           | ./err (grove/error/syntax span msg)
+         | ./ok (* out.cons(segment) names.cons(segment.name))
+       | ./ok (* out.cons(segment) names)
+     = {* out=_ names=_} res
+     | ./ok out.reverse
+
+   + body
+     \ span=rex/source_span body=list[grove/statement]
+     ^ either[grove/error rex]
+     = init=maybe[rex] ./none
+     < target=_
+       | body.fold_ok init
+       \ target=maybe[rex] stmt=grove/statement
+       ^ either[grove/error maybe[rex]]
+       ? stmt
+         > {grove/tag at=_ kind=_}
+           ? (or kind.is_norm kind.is_slot) (./ok target)
+           | grove/fail_span[maybe[rex]] at "Incompatible norm tag."
+         > {grove/directive at=_ kind=_ tree=_}
+           ? (not kind.is_here) (./ok target)
+           ? target.is_some
+             | grove/fail_span[maybe[rex]] at
+               "Duplicate norm path pattern."
+           | ./ok (./some tree)
+       | ./ok target
+     = msg=str "Norm requires one #here pattern."
+     target.ok_or(grove/error/syntax(span msg))
+
+   + role_body
+     \ body=list[grove/statement]
+     ^ list[grove/statement]
+     | body.keep
+     \ stmt=_
+     ? stmt
+       > {grove/tag span=_ kind=_} ./false
+       > {grove/directive span=_ kind=_ target=_} (not kind.is_here)
+     ./true
+
+   + segment_code
+     \ segment=grove_norm_segment
+     ^ rex
+     = pattern
+       ? segment.pattern
+         > {zeta/var aura=_}
+           = hd | rex/path ["zeta" "var"]
+             au | rex/cord (str/from_atom aura)
+           | rex/paren [hd au]
+         > {zeta/lit value=_}
+           = one=path [value]
+             values   | grove_roles/path_value one
+             hd       | rex/path ["zeta" "lit"]
+           | rex/paren [hd values.children.at(0)]
+     = word | rex/word "grove_norm_segment"
+       nm   | rex/cord segment.name
+     | rex/paren [word nm pattern]
+
+   + code_schema
+     \ span=rex/source_span seg_rex=rex shape=grove_roles/shape
+     ^ rex
+     = word   | rex/word "grove_norm_schema"
+       s_code | grove_roles/schema_code shape
+       val    | rex/paren [word seg_rex s_code]
+     | grove_emit/located span (grove_emit/cast word val)
+
+   + code_check
+     \ span=rex/source_span self=rex
+     ^ rex
+     = tree  | rex/word "tree"
+       ax_m  | grove_emit/tapp "axal" (rex/word "myth")
+       scrut | rex/paren [(grove_roles/member ["validate"] self) tree]
+       p_s   | grove_emit/pat_some "path"
+       a0    | grove_emit/arm p_s grove_emit/none
+       a1    | grove_emit/arm grove_emit/none (grove_emit/some tree)
+       p_t   | grove_emit/bind "tree" ax_m
+       ret   | grove_emit/tapp "maybe" ax_m
+       body  | grove_emit/match scrut [a0 a1]
+     | grove_emit/located span (grove_emit/fun [p_t] ret [body])
+
+   + code
+     \ span=rex/source_span name=str
+       segments=list[grove_norm_segment] shape=grove_roles/shape
+     ^ row[rex]
+     = self     | rex/path [name]
+       item     | grove_roles/member ["item"] self
+       seg_ty   | rex/word "grove_norm_segment"
+       seg_rows segments.map(grove_norms/segment_code).row
+       seg_rex  | grove_emit/row_of seg_ty seg_rows
+       schema   | grove_norms/code_schema span seg_rex shape
+       from_m   | grove_roles/member ["from_myth"] item
+       f_card   | rex/paren [from_m (rex/word "card")]
+       is_some  | rex/path ["maybe" "is_some"]
+       acc_call | rex/paren [is_some f_card]
+       p_card   | grove_emit/bind "card" (rex/word "myth")
+       acc_fn   | grove_emit/fun [p_card] (rex/word "bool") [acc_call]
+       accepts  | grove_emit/located span acc_fn
+       v_path   | rex/path ["grove_norm_runtime" "validate"]
+       acc_m    | grove_roles/member ["accepts"] self
+       v_call   | rex/paren [v_path seg_rex acc_m]
+       validate | grove_emit/located span v_call
+       check    | grove_norms/code_check span self
+       s_path   | rex/path ["grove_norm_runtime" "spec"]
+       spec_m   | grove_roles/member ["spec"] item
+       s_call   | rex/paren [s_path seg_rex spec_m]
+       spec     | grove_emit/located span s_call
+       ax_m     | grove_emit/tapp "axal" (rex/word "myth")
+       alias    | grove_emit/located span ax_m
+       it_code  | rex/group (grove_roles/code_at span item shape)
+     *
+       alias
+       (grove_emit/decl "item" it_code)
+       (grove_emit/decl "schema" schema)
+       (grove_emit/decl "accepts" accepts)
+       (grove_emit/decl "validate" validate)
+       (grove_emit/decl "check" check)
+       (grove_emit/decl "spec" spec)
+
+   + wrap_decl
+     \ span=rex/source_span name=grove/name text=str
+       body=list[grove/statement] segments=list[grove_norm_segment]
+       shape=grove_roles/shape
+     ^ grove/item
+     = schema | grove_roles/member ["schema"] (rex/path [text])
+       n_key  | rex/cord (path_show system_vocabulary/grove/norm)
+       trees  | grove_norms/code span text segments shape
+       loc    trees.map(grove_roles/located(span))
+       prop   | grove/property span n_key schema
+     | grove/wrap_decl span name body (list/one prop) loc
+
+   + prepare
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error grove/document]
+     = pass
+       \ span=rex/source_span name=grove/name text=str
+         body=list[grove/statement]
+       ^ either[grove/error grove/item]
+       < target=_ (grove_norms/body span body)
+       < segments=_ (grove_norms/pattern target)
+       = r_body | grove_norms/role_body body
+       < shape=_
+         | grove_roles/analyze root doc lookup row[str]/empty text
+           r_body
+       = wrapped
+         | grove_norms/wrap_decl span name text body segments shape
+       | ./ok wrapped
+     | grove/prepare_tagged ./norm "Norms need a name." pass doc
+
+   + prepare_all
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error grove/document]
+     < doc=_ (grove_norms/prepare root doc lookup)
+     | grove_stencils/prepare_all root doc lookup

@@ -36,11 +36,16 @@ class World:
         self.seq = 0
         self.lines = []
 
-    def boot(self):
+    def boot(self, fail_start=False, fail_compile=False):
         command = [sys.executable, str(ROOT / 'x/eden'), '--mount', 'mcp', '--mount', 'probe',
                    '--extras-root', str(self.extras), '--port', str(self.port), '--world', str(self.directory)]
         env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
+        if fail_start:
+            env['EDEN_TEST_START_FAIL'] = '1'
+        if fail_compile:
+            env['EDEN_TEST_BOOT_FAIL'] = '1'
         t0 = time.perf_counter()
+        log_start = Path(self.log.name).stat().st_size
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env, text=True)
         deadline = time.monotonic() + self.timeout
         while True:
@@ -56,11 +61,30 @@ class World:
             time.sleep(.25)
         # The MCP mount answers once its routes are up; the first call warms it.
         for _ in range(200):
+            if self.process.poll() is not None:
+                raise RuntimeError(f'x/eden exited with {self.process.returncode}; see {self.log.name}')
             try:
                 self.read('/')
                 break
             except Exception:
                 time.sleep(.25)
+        # Service startup and source publication are asynchronous. The launcher
+        # announces service readiness; tests that inspect publications also wait
+        # for the initial scan replies below.
+        while 'Eden: ' not in Path(self.log.name).read_text()[log_start:]:
+            if self.process.poll() is not None:
+                raise RuntimeError(f'x/eden exited with {self.process.returncode}; see {self.log.name}')
+            if time.monotonic() > deadline:
+                raise RuntimeError(f'the launcher did not finish within {self.timeout}s; see {self.log.name}')
+            time.sleep(.25)
+        for name in ('mcp', 'probe'):
+            while True:
+                props = self.read('/io/fs/' + name)['properties']
+                if props.get('/sys/fs/source/epoch') == props.get('/sys/epoch'):
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f'{name} startup scan did not finish: {props}')
+                time.sleep(.1)
         return time.perf_counter() - t0
 
     def stop(self):
@@ -134,7 +158,8 @@ def check(port, directory, timeout, count=20, node='0x11'):
         expect('writes before the stop land', world.read('/user/keep/r3')['properties'].get('/n'), '3')
         expect('the launcher says this world is kept', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         expect('a cell counts the folder before the stop', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '121')
-        scanned = int(world.read('/io/fs/mcp')['properties'].get('/sys/epoch') or 0)
+        mount_before = world.read('/io/fs/mcp')['properties']
+        scanned = int(mount_before.get('/sys/epoch') or 0)
         world.stop()
         print('stopped', flush=True)
         resume = world.boot()
@@ -146,9 +171,15 @@ def check(port, directory, timeout, count=20, node='0x11'):
         expect('the world record is written again on resume', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         history = world.tool('history', after=epoch_before - 1)
         expect('history continues from the saved epoch', history['events'][0]['epoch'], epoch_before)
-        # the remount is a few events of its own (a scan, a batch and a status per mount), all under /io/fs
+        # Rescans update ingestion/status records, retaining published code and
+        # the installed compiler hand when the source bytes did not change.
         resumed_at = json.loads(world.get(f'/probe/read?path=/{node}'))['epoch']
-        expect('the remount spent its events on the mounts, nothing else', (resumed_at > epoch_before, all(t.startswith(f'/{node}/io/fs') or t == f'/{node}' or t == f'/{node}/io' for e in world.tool('history', after=epoch_before)['events'] for t in e['touched'])), (True, True))
+        expect('unchanged source reuses its saved publication',
+               world.read('/io/fs/mcp')['properties'].get('/sys/fs/source/publication'),
+               mount_before.get('/sys/fs/source/publication'))
+        touched = [t for e in world.tool('history', after=epoch_before)['events'] for t in e['touched']]
+        expect('resume does not reinstall the compiler hand or publish unchanged code',
+               any(t.startswith(f'/{node}/compiler') or t.startswith(f'/{node}/lib') for t in touched), False)
         after = world.write([{'path': '/user/keep/again', 'slots': {'n': 1}}])
         expect('the next epoch continues the count', after['epoch'], resumed_at + 1)
         expect('the cell is live after the resume', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '122')
@@ -163,9 +194,8 @@ def check(port, directory, timeout, count=20, node='0x11'):
     finally:
         world.stop()
         log.close()
-    # A kept directory that saw nothing but its boot still resumes: the launcher's own world record is the
-    # first event of every kept world, so the saved root is never the boot repl. (The launcher keeps its probe
-    # for a directory whose boot was cut before that write.)
+    # A world needs no application writes to resume. Bootstrap saves its initial
+    # root before starting services and records checkpoint completion.
     empty = directory.parent / (directory.name + '-empty')
     log2 = (directory.parent / (empty.name + '.log')).open('w')
     world = World(empty, port, log2, timeout)
@@ -178,25 +208,102 @@ def check(port, directory, timeout, count=20, node='0x11'):
     finally:
         world.stop()
         log2.close()
-    # A resumed world runs the mounts as the checkout has them now: a change to a mount's code between the stop
-    # and the resume is published on the resume, and its routes serve it. The mounts are copied so the change
-    # touches nothing in the checkout.
+    # Saved HTTP closures start immediately. Source changes go through the live
+    # scan/compiler hand path, including failures; no bootstrap remount runs.
+    # A test service records its fresh host argument after each restart.
     extras = directory.parent / (directory.name + '-extras')
     for name in ('mcp', 'probe'):
         shutil.copytree(ROOT / 'extras/mounts' / name, extras / 'mounts' / name)
+    probe = extras / 'mounts/probe'
+    manifest = json.loads((probe / 'mount.json').read_text())
+    manifest['start'] = {'module': 'probe_mount', 'entry': ['resume_probe', 'start']}
+    manifest['activate'] = {'module': 'probe_mount', 'entry': ['resume_probe', 'install']}
+    manifest['host'] = 'host.py'
+    (probe / 'mount.json').write_text(json.dumps(manifest))
+    (probe / 'host.py').write_text("""from pathlib import Path
+import uuid
+import os
+import shutil
+def prepare(root, work, check, cleanup, context):
+    marker = 'fail' if os.environ.get('EDEN_TEST_START_FAIL') else uuid.uuid4().hex
+    (Path(work).parent / 'restart-marker').write_text(marker)
+    if os.environ.get('EDEN_TEST_BOOT_FAIL'):
+        shutil.copytree(root, work)
+        source = work / 'probe.foil'
+        source.write_text(source.read_text() + '\\n+ broken_boot\\n  ^ missing_type\\n  0\\n')
+        return work, [marker]
+    return root, [marker]
+""")
+    fixture = Path(__file__).with_name('restart.foil').read_text()
+    source = probe / 'probe.foil'
+    source.write_text(source.read_text() + '\n' + fixture)
     changed = directory.parent / (directory.name + '-changed')
     log3 = (directory.parent / (changed.name + '.log')).open('w')
     world = World(changed, port, log3, timeout, extras=extras)
     try:
+        try:
+            world.boot(fail_compile=True)
+            raise AssertionError('Expected invalid initial publication to fail')
+        except RuntimeError:
+            output = (changed / 'out.log').read_text()
+            expect('initial source compilation failed through the hand', 'Initial mount publication failed' in output, True)
+            expect('invalid initial publication starts no HTTP foot', 'HTTP foot listening' in output, False)
+            expect('failed initialization stays retryable', json.loads((changed / 'world.json').read_text())['state'], 'initializing')
+            expect('failed initialization produces no checkpoint receipt', (changed / 'src/.eden-checkpoint').exists(), False)
+        finally:
+            world.stop()
+        try:
+            world.boot(fail_start=True)
+            raise AssertionError('Expected the fixture service to refuse startup')
+        except RuntimeError:
+            expect('service startup failed before the launcher wrote its world record',
+                   'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
+        finally:
+            world.stop()
+        expect('retry reached a complete checkpoint before service failure', json.loads((changed / 'world.json').read_text())['state'], 'ready')
         world.boot()
+        expect('the prepared root resumes after a failed first service start',
+               'EDEN-RESUMED' in (changed / 'out.log').read_text(), True)
+        expect('initial save avoids the bootstrap REPL fallback',
+               'No event was kept' in Path(log3.name).read_text(), False)
         world.write([{'path': '/user/keep/one', 'slots': {'n': 1}}])
-        expect('the probe answers as written', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        def wait_marker():
+            marker = (changed / 'restart-marker').read_text()
+            deadline = time.monotonic() + timeout
+            while world.read('/io/restart')['properties'].get('/marker') != marker:
+                if time.monotonic() > deadline:
+                    raise AssertionError('Service did not restart with fresh host arguments')
+                time.sleep(.1)
+            return marker
+        first_marker = wait_marker()
+        publication = int(world.read('/io/fs/probe')['properties']['/sys/fs/source/publication'])
+        expect('the probe answers as written' , world.get(f'/probe/ok?path=/{node}'), 'ok')
         world.stop()
         source = extras / 'mounts/probe/probe.foil'
         source.write_text(source.read_text().replace('(http_driver/response 200 "ok")', '(http_driver/response 200 "ok again")'))
         world.boot()
-        expect('a mount changed between the stop and the resume serves its new code', world.get(f'/probe/ok?path=/{node}'), 'ok again')
+        expect('all services restart with fresh host arguments', wait_marker() != first_marker, True)
+        expect('source changes are published through the saved compiler hand',
+               int(world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']) > publication, True)
+        expect('saved HTTP closures serve until explicit runtime reload', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('resume does not run the old remount path', 'Remounted' in (changed / 'out.log').read_text(), False)
         expect('over the records as they were saved', world.read('/user/keep/one')['properties'].get('/n'), '1')
+        publication = world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']
+        world.stop()
+        source.write_text(source.read_text() + '\n+ broken\n  ^ missing_type\n  0\n')
+        world.boot()
+        wait_marker()
+        props = world.read('/io/fs/probe')['properties']
+        expect('invalid changed source does not prevent saved services starting', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('compiler hand records the failed publication', props['/sys/fs/source/ready'], '0')
+        expect('failed update retains the last publication', props['/sys/fs/source/publication'], publication)
+        world.stop()
+        source.unlink()
+        world.boot()
+        wait_marker()
+        expect('missing source does not block saved-world startup', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('missing source retains the last publication',
+               world.read('/io/fs/probe')['properties']['/sys/fs/source/publication'], publication)
     finally:
         world.stop()
         log3.close()

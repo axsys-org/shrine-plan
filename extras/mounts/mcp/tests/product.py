@@ -298,7 +298,7 @@ def check(base, node, timeout):
     expect('14 the cell over the poked record reads the final value', prop('counter_first', '/first'), '5')
     expect('14 the world answers a plain read afterwards', read(arena + '/c0', 'x')['properties']['/n'], '4')
 
-    # 15. the request that once took the supervisor down, replayed
+    # 15. the request that once took the helm down, replayed
     expect('15 reading a flatten cell (keys made from paths) answers', len(x('flat', 'y', kind='read /x (replay)')['children']), 3)
     expect('15 and the world goes on', prop('headcount', '/headcount'), '2')
 

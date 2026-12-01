@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build current Grove + Mash sources and verify the native declaration in an inert browser.
 
-Use nix develop path:./extras#debugger, or supply WISP, Node, pnpm, and an explicit
-MASH_ROOT checkout with locked dependencies. Never reads a live namespace.
+Use nix develop path:./extras#debugger. Native fixtures run the production mount
+asset hooks too; --backend-only skips the browser checks. Never reads a live namespace.
 """
 from tool_context import CORE, EXTRAS, BAG, fixture_repository
 import argparse
@@ -29,12 +29,14 @@ def source_digest(root):
 def check(args):
     wisp = os.environ.get('WISP') or shutil.which('wisp')
     node = os.environ.get('NODE') or shutil.which('node')
-    if not wisp or not node:
-        raise RuntimeError('Set WISP and NODE or put wisp and node on PATH.')
+    if not wisp:
+        raise RuntimeError('Set WISP or put wisp on PATH.')
+    if not args.backend_only and not node:
+        raise RuntimeError('Set NODE or put node on PATH.')
     if not args.backend_only and not (os.environ.get('MASH_ROOT') or os.environ.get('MASH_NIX_ROOT')):
         raise RuntimeError('Enter nix develop path:./extras#debugger or set MASH_ROOT to the paired Mash checkout.')
     work = Path(tempfile.mkdtemp(prefix='shrine-debugger-check-')).resolve()
-    fixture = fixture_repository()
+    fixture = fixture_repository(declarations=True)
     print('Debugger check artifacts: ' + str(work), flush=True)
     code, complete, _ = runner.run_process([sys.executable,str(BAG / 'debug-runtime-tests.py')],
                                           work / 'launcher', '', 30, cwd=runner.ROOT)
@@ -45,9 +47,6 @@ def check(args):
     before = source_digest(fixture)
     source = '\n'.join([
         '(#bind suite (#module foil-grove-debugger-tests))',
-        '(#bind backend-tests (#module foil-grove-backend-tests))',
-        '(#bind backend-fixture (#module foil-grove-fixture))',
-        '(print ("DEBUGGER-COMPILER-PASS" (backend-tests:run (backend-fixture:create 0))))',
         '(print "TEST-RUN-DONE")', '',
     ])
     code, complete, seconds = runner.run_process(
@@ -58,8 +57,8 @@ def check(args):
     if (not runner.verdict(log, code, complete)[0]
             or '"DEBUGGER-APPLICATION-PASS"' not in log
             or '"DEBUGGER-PINNED-BOUNDARY-PASS"' not in log
-            or '("DEBUGGER-HOST-COMPILED" 1)' not in log
-            or '("DEBUGGER-COMPILER-PASS" 1)' not in log):
+            or '"DEBUGGER-MOUNT-PREPARED"' not in log
+            or '"SRS-MOUNT-PASS"' not in log):
         raise RuntimeError('Native declaration check failed: ' + str(log_path))
     if source_digest(fixture) != before:
         raise RuntimeError('Captured fixture sources changed during compilation; rerun the gate.')

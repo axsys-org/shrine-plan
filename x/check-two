@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Two worlds on two machines, talking through their Mesa feet over UDP.
+
+World A runs on one machine and world B on another. Each machine has this checkout and a runtime. The script
+runs where it can reach both by ssh, and it reaches each world only through that world's own door.
+
+Each world's name comes from a key made before it (x/mint). A has a card for B. B has no card for A and does
+not know where A is: A hints B, B asks the address the hint came from for a proof, and B records the stranger
+as a knock. B's card for A is then written from what the knock says, and A's records arrive in B. The other
+direction, a change, and a restart of B follow.
+
+    x/check-two --a ROOT@HOST --a-address 10.0.0.2 --a-shell 'nix develop path:...#eden --command' \\
+                --b ROOT@HOST --b-address 10.0.0.3 --b-shell '...' [--tree /opt/shrine/kdev-v1] [--capture]
+
+--a-shell and --b-shell are the commands that give a shell with python3 and a runtime on each machine. With
+--capture, the script records the UDP packets of A's foot with tcpdump and says how many it saw.
+
+Exit 0 when every row passes.
+"""
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import time
+
+
+class World:
+    def __init__(self, target, tree, shell, address, http, mesa, ssh):
+        self.target, self.tree, self.shell, self.address = target, tree, shell, address
+        self.http, self.mesa, self.ssh = http, mesa, ssh
+        self.home = f'/tmp/shrine-two-{http}'
+        self.count = 0
+        self.node = ''
+
+    def run(self, command, timeout=120, check=True):
+        done = subprocess.run([*self.ssh, self.target, command], capture_output=True, text=True, timeout=timeout)
+        if check and done.returncode:
+            raise RuntimeError(f'{self.target}: {command[:120]}: {(done.stdout + done.stderr)[-600:]}')
+        return done.stdout
+
+    def inside(self, command):
+        return f'cd {shlex.quote(self.tree)} && {self.shell} env _EDEN_NIX_ROOT={shlex.quote(self.tree)} {command}'
+
+    def mint(self):
+        self.run(f'rm -rf {self.home} && mkdir -p {self.home}')
+        self.node = self.run(self.inside(f'python3 x/mint {self.home}/ring'), 600).strip().splitlines()[-1]
+
+    def start(self, timeout):
+        eden = (f'python3 x/eden --node {self.node} --port {self.http} --world {self.home}/world '
+                f'--ring {self.home}/ring --address {self.address}:{self.mesa} --mount mcp --mount mesa '
+                f'--extras-root {self.tree}/extras --startup-timeout {timeout}')
+        # A session of its own, so that stop reaches the launcher and the runtime together.
+        self.run(f'setsid bash -c {shlex.quote(self.inside(eden))} > {self.home}/eden.log 2>&1 < /dev/null & '
+                 f'echo $! > {self.home}/pid')
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.key():
+                return
+            time.sleep(3)
+        raise RuntimeError(f'{self.node} did not start; see {self.target}:{self.home}/eden.log')
+
+    def stop(self):
+        self.run(f'test -f {self.home}/pid || exit 0; p=$(cat {self.home}/pid); kill -TERM -$p 2>/dev/null; '
+                 f'for i in $(seq 60); do kill -0 -$p 2>/dev/null || break; sleep 1; done; '
+                 f'kill -KILL -$p 2>/dev/null; rm -f {self.home}/pid; true', check=False)
+
+    def tool(self, name, **arguments):
+        self.count += 1
+        body = json.dumps(dict(jsonrpc='2.0', id=self.count, method='tools/call',
+                               params={'name': 'mcp/' + name, 'arguments': arguments}))
+        out = self.run(f'curl -s -m 60 -H "Content-Type: application/json" -d {shlex.quote(body)} '
+                       f'http://127.0.0.1:{self.http}/mcp')
+        result = json.loads(out)['result']
+        if result.get('isError'):
+            raise RuntimeError(json.dumps(result)[:400])
+        return result.get('structuredContent', result)
+
+    def write(self, *records):
+        return self.tool('write', records=list(records))
+
+    def read(self, path):
+        try:
+            return self.tool('read', path=path, care='x')
+        except Exception as error:
+            return {'error': str(error)}
+
+    def slot(self, path, slot):
+        properties = self.read(path).get('properties') or {}
+        return properties.get('/' + slot, properties.get(slot))
+
+    def key(self):
+        try:
+            value = self.slot('/' + self.node + '/io/mesa', 'key')
+            return int(str(value)) if value is not None else 0
+        except Exception:
+            return 0
+
+
+def until(condition, seconds=120):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(2)
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for side in 'ab':
+        parser.add_argument(f'--{side}', required=True, metavar='USER@HOST')
+        parser.add_argument(f'--{side}-address', required=True, help='the address the other machine reaches it at')
+        parser.add_argument(f'--{side}-shell', required=True)
+        parser.add_argument(f'--{side}-tree', default='')
+    parser.add_argument('--tree', default='/opt/shrine/kdev-v1')
+    parser.add_argument('--ssh', default='ssh -o BatchMode=yes')
+    parser.add_argument('--http', type=int, default=8961)
+    parser.add_argument('--mesa', type=int, default=39461)
+    parser.add_argument('--timeout', type=int, default=1500)
+    parser.add_argument('--capture', action='store_true')
+    parser.add_argument('--keep', action='store_true')
+    args = parser.parse_args()
+    ssh = shlex.split(args.ssh)
+    a = World(args.a, args.a_tree or args.tree, args.a_shell, args.a_address, args.http, args.mesa, ssh)
+    b = World(args.b, args.b_tree or args.tree, args.b_shell, args.b_address, args.http + 1, args.mesa + 1, ssh)
+    rows = []
+
+    def row(name, passed, detail=''):
+        rows.append(passed)
+        print(('PASS  ' if passed else 'FAIL  ') + name + ('' if passed else '   ' + str(detail)[:500]), flush=True)
+
+    try:
+        for world in (a, b):
+            world.mint()
+        A, B = a.node, b.node
+        row('each world gets its name from a key made on its own machine', len(A) > 18 and len(B) > 18 and A != B,
+            (A, B))
+        if args.capture:
+            a.run(f'(timeout 900 tcpdump -n -i any -w {a.home}/udp.pcap udp port {a.mesa} > /dev/null 2>&1 &) ; true')
+        a.start(args.timeout)
+        b.start(args.timeout)
+        keys = [a.key(), b.key()]
+        row('each foot starts under the name of its key', keys[0] > 0 and keys[1] > 0 and keys[0] != keys[1], keys)
+
+        a.write(dict(path=f'/{A}/io/mesa/{B}', slots={'key': keys[1], 'host': b.address, 'port': b.mesa}))
+        a.write(dict(path=f'/{A}/our/{B}', slots={'title': 'for b'}),
+                dict(path=f'/{A}/our/{B}/doc', slots={'value': 10}),
+                dict(path=f'/{A}/our/public', slots={'title': 'public'}),
+                dict(path=f'/{A}/our/public/note', slots={'value': 40}))
+        knock = f'/{B}/io/mesa/{A}/knock'
+        row('B has no card for A, and records A as a stranger that proved its name',
+            until(lambda: str(b.slot(knock, 'key')) == str(keys[0]), 240), b.read(knock))
+        row('with the address A spoke from: A\'s machine',
+            str(b.slot(knock, 'host')) == a.address and str(b.slot(knock, 'port')) == str(a.mesa), b.read(knock))
+        row('the knock lets nothing in', str(b.slot(f'/{A}/our/{B}/doc', 'value')) != '10')
+        b.write(dict(path=knock, action='cull'),
+                dict(path=f'/{B}/io/mesa/{A}', slots={'key': int(str(b.slot(knock, 'key'))),
+                                                       'host': str(b.slot(knock, 'host')),
+                                                       'port': int(str(b.slot(knock, 'port')))}))
+        row('with the card written from the knock, what A wrote for B arrives on the other machine',
+            until(lambda: str(b.slot(f'/{A}/our/{B}/doc', 'value')) == '10', 240), b.read(f'/{A}/our/{B}/doc'))
+        row('and what is public', until(lambda: str(b.slot(f'/{A}/our/public/note', 'value')) == '40', 120),
+            b.read(f'/{A}/our/public/note'))
+
+        a.write(dict(path=f'/{A}/our/{B}/doc', action='poke', slots={'value': 11}))
+        row('a change arrives', until(lambda: str(b.slot(f'/{A}/our/{B}/doc', 'value')) == '11', 120),
+            b.read(f'/{A}/our/{B}/doc'))
+        b.write(dict(path=f'/{B}/our/{A}', slots={'title': 'for a'}),
+                dict(path=f'/{B}/our/{A}/reply', slots={'value': 77}))
+        row('the other direction works too', until(lambda: str(a.slot(f'/{B}/our/{A}/reply', 'value')) == '77', 180),
+            a.read(f'/{B}/our/{A}/reply'))
+
+        b.stop()
+        a.write(dict(path=f'/{A}/our/{B}/doc', action='poke', slots={'value': 12}))
+        b.start(args.timeout)
+        row('B restarts on its machine and catches up',
+            until(lambda: str(b.slot(f'/{A}/our/{B}/doc', 'value')) == '12', 240), b.read(f'/{A}/our/{B}/doc'))
+        if args.capture:
+            a.run('pkill -INT tcpdump; sleep 1; true', check=False)
+            seen = a.run(f'tcpdump -n -r {a.home}/udp.pcap 2>/dev/null | wc -l', check=False).strip()
+            both = a.run(f'tcpdump -n -r {a.home}/udp.pcap 2>/dev/null | grep -c {shlex.quote(b.address)}',
+                         check=False).strip()
+            row(f'the capture on A\'s machine holds the packets of the run ({seen} datagrams, {both} with B\'s '
+                f'machine)', seen.isdigit() and int(seen) > 0 and both.isdigit() and int(both) > 0, (seen, both))
+    except Exception as error:
+        row('the run completed', False, repr(error))
+    finally:
+        for world in (a, b):
+            if world.node:
+                world.stop()
+                if not args.keep and all(rows):
+                    world.run(f'rm -rf {world.home}', check=False)
+    print(f'{sum(rows)} of {len(rows)} rows passed', flush=True)
+    return 0 if rows and all(rows) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

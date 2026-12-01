@@ -1,11 +1,7 @@
-- http_foot
-- lain_peek
-- lain_poke
-- json
-- mcp_rpc
-- bond
-- weft_std
+- stdlib/runtime
 - namespace
+- stdlib/base
+- mcp_rpc
 
 ' MCP over the native cards and nothing else: a read is one snapshot
 ' (no event), a write is one poke (one event), history is a snapshot
@@ -63,26 +59,29 @@
         with=maybe[care] (? (eq with_text.len 0) .none (./some (mcp_mount/care with_text)))
         forward (maybe/is_some (mcp_rpc/field "after" args))
         who (mcp_rpc/text_at "who" args)
-      | ./snapshot (\ state=namespace (mcp_mount/events call.id self (mcp_rpc/num_at "before" 0 args) forward (mcp_rpc/num_at "after" 0 args) (mcp_rpc/num_at "limit" 40 args) with who state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/events call.id self (mcp_rpc/num_at "before" 0 args) forward (mcp_rpc/num_at "after" 0 args) (mcp_rpc/num_at "limit" 40 args) with who state))
     ? (and (equal name "mcp/read") (maybe/is_some (mcp_rpc/field "reads" args)))
       = many (mcp_mount/specs self (mcp_rpc/field "reads" args) args)
       ? (eq many.len 0) (mcp_mount/refuse call.id "reads: a list of reads, each a path or {path, care, case, formula, settings, limit, next, present}")
-      | ./snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
     ? (and (equal name "mcp/read") (maybe/is_some (mcp_rpc/field "paths" args)))
       = many (mcp_mount/specs self (mcp_rpc/field "paths" args) args)
       ? (eq many.len 0) (mcp_mount/refuse call.id "paths: a list of segmented namespace addresses")
-      | ./snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/read_many call.id many state))
     ? (equal name "mcp/read")
       ? (mcp_mount/read_spec self args args)
        > (./err why) (mcp_mount/refuse call.id why)
        > (./ok spec)
-        ? spec.present (./told (\ state=namespace (mcp_mount/read call.id spec state)) (mcp_mount/shown_line spec))
-        | ./snapshot (\ state=namespace (mcp_mount/read call.id spec state))
+        ? spec.present (./after (http_foot/json_snapshot (\ state=namespace (mcp_mount/read call.id spec state)))
+          (\ answer=http_foot/answer
+           ^ http_foot/action
+           | ./broadcast (mcp_mount/shown_line spec) (http_foot/respond answer)))
+        | http_foot/json_snapshot (\ state=namespace (mcp_mount/read call.id spec state))
     ?> (./some pax) (mcp_mount/target self first)
       | mcp_mount/refuse call.id mcp_mount/path_rule
     ? (equal name "mcp/history")
       = limit (mcp_rpc/num_at "limit" 10 args)
-      | ./snapshot (\ state=namespace (mcp_mount/history call.id pax limit state))
+      | http_foot/json_snapshot (\ state=namespace (mcp_mount/history call.id pax limit state))
     ? (equal name "mcp/write")
       = then (mcp_mount/wanted (mcp_mount/specs self (mcp_rpc/field "then" args) (json/obj [])))
         specs=row[json]
@@ -110,13 +109,23 @@
     ' What a path is, for every refusal that names one.
     ^ str
     | "path: /<node>/... with segments of letters, digits and underscore (c-7 is c_7; keep the original as a slot)"
+  + world
+    ' This function tells if a segment is the number of a world.
+    \ name=iota
+    ^ bool
+    ?> ($x number=nat) name .false
+    .true
   + target
+    ' A path that starts with the number of a world is a name of that world.
+    ' The world itself reads such a name of a different world from the store
+    ' that it keeps for that world, and it does not write it.
     \ self=iota text=str
     ^ maybe[path]
     ? (eq text.len 0) .none
     ?> (./some parsed) (path_parse text) .none
     ? (eq parsed.len 0) (./some [self])
     ? (eq_iota parsed.at(0) self) (./some parsed)
+    ? (mcp_mount/world parsed.at(0)) (./some parsed)
     ? ((is_r parsed) || ((is_h parsed) || ((is_o parsed) || ((is_xv parsed) || ((is_cx parsed) || (eq_iota parsed.at(0) 'sys)))))) (./some parsed)
     | ./some parsed.cons(self)
   + care
@@ -460,7 +469,7 @@
     ' the record's own name) and its value.  Zero events.
     \ spec=mcp_mount/spec state=namespace
     ^ either[str json]
-    = tree (sorge[myth] .z (sovereign_peek spec.pax state))
+    = tree (sorge[myth] .z (sovereign_peek_value spec.pax state))
       text spec.find
       empty=row[json] []
       none=maybe[path] .none
@@ -549,19 +558,25 @@
                    []
               ? ((eq found.len 0) || !(pith_prefix thing found)) h
               = absent=bool
-                  = at (sovereign_peek found state)
+                  = at (sovereign_peek_value found state)
                   | and !(maybe/is_some at.fil) (eq at.kid.size 0)
                 waiting=bool
                   ? absent .true
                   ? !(maybe/is_some record.get(weft_key)) .false
-                  = context (sovereign_peek derived.weld(here) state)
+                  = context (sovereign_peek_value derived.weld(here) state)
                   ?> (./some ctx) context.fil .false
                   | ((maybe/is_some ctx.get(asking_key)) || ((maybe/is_some ctx.get(fault_key)) || (ctx.tap.any((\ [k v] (pith_prefix hole_key k))))))
               | h.snoc((json/obj [(jkv "path" (json/str (mcp_mount/shown here))) (jkv "slot" (json/str (mcp_mount/shown slot))) (jkv "target" (json/str (mcp_mount/shown found)))
                                   (jkv "cell" (json/boo (maybe/is_some record.get(weft_key)))) (jkv "hole" (json/boo waiting))]))
           | [l.dec o.weld(hits) (./some here) 1 v.inc]
       more (eq phase 2)
-      hv (sovereign_hive state).tap
+      hv
+        | (sovereign_watchers state).tap.fold (axal/new[row[dep]] .none)
+          \ out [watched watchers]
+          | watchers.fold out
+            \ out watcher=dep
+            | out.put watcher.p (((out.get(watcher.p)).fall([])).snoc((dep watcher.c watched)))
+      hv hv.tap
       watchers
         % i=nat 0 w=row[json] empty
         ^ row[json]
@@ -672,7 +687,7 @@
       | [200 (mcp_rpc/result id (mcp_rpc/structured (json/obj
           [(jkv "path" (json/str (mcp_mount/shown pax))) (jkv "cases" (json/num .false cases)) (jkv "versions" (json/arr out))])))]
     = pin (safe (sub cases i) .x pax)
-      tree (sovereign_peek pin.spell state)
+      tree (sovereign_peek_value pin.spell state)
       props
         ?> (./some record) tree.fil (json/obj [])
         | mcp_mount/record_json record (json/str (mcp_mount/shown pin.spell))
@@ -766,11 +781,11 @@
     ^ axal[myth]
     ? (and (gt spec.at 0) (mcp_mount/derived spec.pax))
       = got=axal[myth]
-          ? (sovereign_view spec.c spec.at spec.pax state)
+          ? (sovereign_value spec.c spec.at spec.pax state)
            > (./known t) t
           (axal/new[myth] .none)
       | sorge[myth] spec.c got
-    ? (sovereign_view spec.c 0 spec.pax state)
+    ? (sovereign_value spec.c 0 spec.pax state)
      > (./known tree) tree
     | sorge[myth] spec.c (sovereign_history_prefix spec.pax)
   + answer
@@ -854,9 +869,13 @@
     ' asked for.
     \ id=json writes=row[[path writ]] tag=row[[path writ]] who=str then=row[mcp_mount/spec]
     ^ http_foot/action
-    | ./batch_told writes.weld(tag)
-        (\ outcome=maybe[pail] state=namespace (mcp_mount/finished id writes then outcome state))
-        (\ outcome=maybe[pail] state=namespace (mcp_mount/told_line writes who outcome state))
+    | ./commit .none [(task/vines writes.weld(tag))]
+      \ reply=feet/result/committed
+      ^ http_foot/action
+      = [status body] (mcp_mount/finished id writes then reply.err reply.state)
+        line (mcp_mount/told_line writes who reply.err reply.state)
+      | ./broadcast line
+        (./reply (http_response status (str/to_atom body) "application/json; charset=utf-8"))
   + told_line
     ' The line every open stream receives for an admitted write:
     ' {epoch, label, who, touched, with}, with the written records
@@ -877,7 +896,7 @@
           \ acc [pax wit]
           = [out l] acc
           ? (eq l 0) acc
-          = [view nodes last more bytes] (mcp_mount/paged pax (sorge[myth] .x (sovereign_peek pax state)) state none (? (lt l 50) l 50) .true)
+          = [view nodes last more bytes] (mcp_mount/paged pax (sorge[myth] .x (sovereign_peek_value pax state)) state none (? (lt l 50) l 50) .true)
           | [out.snoc((jkv (mcp_mount/shown pax) view)) (sub l nodes)]
     | show (json/obj [(jkv "epoch" (json/num .false state.local.top)) (jkv "label" (json/str label)) (jkv "who" (json/str who))
                       (jkv "touched" touched) (jkv "with" (json/obj kvs))])
@@ -986,7 +1005,7 @@
                 action (mcp_rpc/text_at "action" spec)
               ? (eq from.len 0) acc.snoc((jkv (mcp_rpc/text_at "path" spec) (mcp_mount/sourced (mcp_mount/slots_of spec) action)))
               ?> (./some src) (mcp_mount/target self from) acc.snoc((jkv (mcp_rpc/text_at "path" spec) jnull))
-              ?> (./some record) (sovereign_peek src state).fil acc.snoc((jkv (mcp_rpc/text_at "path" spec) jnull))
+              ?> (./some record) (sovereign_peek_value src state).fil acc.snoc((jkv (mcp_rpc/text_at "path" spec) jnull))
               | acc.snoc((jkv (mcp_rpc/text_at "path" spec) (mcp_mount/sourced (mcp_mount/typed_json record) "")))
         | [200 (show (json/obj sources))]
       next
@@ -1002,7 +1021,12 @@
           ? (mcp_mount/writes self filled)
            > (./ok writes) (mcp_mount/batch id writes tag who then)
            > (./err why) (mcp_mount/refuse id why)
-    | ./after read next
+    | ./after (http_foot/json_snapshot read)
+      \ answer=http_foot/answer
+      ^ http_foot/action
+      > response=http_response answer
+        (./reply (http_driver/response 500 "Expected snapshot response"))
+      | next response.status (http_foot/body_text response)
   + no_json
     ^ row[json]
     []
@@ -1057,7 +1081,7 @@
         % n=nat start walked=nat 0 acc=row[json] none left=nat 0
         ^ [row[json] nat nat]
         ? ((eq n 0) || ((gt n top) || ((eq acc.len bound) || ((eq walked 4096) || (gt left (sub mcp_mount/ceiling mcp_mount/with_ceiling)))))) [acc n left]
-        = entry (sovereign_peek [self 'log ($u n)] state)
+        = entry (sovereign_peek_value [self 'log ($u n)] state)
           step (? forward n.inc n.dec)
         ? !(maybe/is_some entry.fil) (_ step walked.inc acc left)
         = writer (mcp_mount/who_of self entry)
@@ -1188,9 +1212,9 @@
             xp p.cons(x_seg)
             cp xp.cons(c_seg)
             pinned (mcp_mount/at_epoch .x epoch p)
-            [xv xn xl xm b2] (mcp_mount/paged xp (sorge[myth] c (sovereign_peek pinned.cons(x_seg) state)) state none (? (lt l2 50) l2 50) .true)
+            [xv xn xl xm b2] (mcp_mount/paged xp (sorge[myth] c (sovereign_peek_value pinned.cons(x_seg) state)) state none (? (lt l2 50) l2 50) .true)
             l3 (sub l2 xn)
-            [cv cn cl cm b3] (mcp_mount/paged cp (sorge[myth] .x (sovereign_peek pinned.cons(x_seg).cons(c_seg) state)) state none (? (lt l3 50) l3 50) .true)
+            [cv cn cl cm b3] (mcp_mount/paged cp (sorge[myth] .x (sovereign_peek_value pinned.cons(x_seg).cons(c_seg) state)) state none (? (lt l3 50) l3 50) .true)
           | [kept.snoc((jkv (mcp_mount/shown xp) xv)).snoc((jkv (mcp_mount/shown cp) cv)) (sub l3 cn) (add used (add b1 (add b2 b3)))]
     | [(json/obj kvs) used]
   + at_epoch
@@ -1210,7 +1234,8 @@
   + commit
     \ id=json pax=path wit=writ
     ^ http_foot/action
-    | ./commit pax wit (\ err=maybe[pail] (mcp_mount/written id pax err))
+    | ./commit .none [(task/vine pax wit)]
+      (\ reply=feet/result/committed (http_foot/action/reply (mcp_mount/written id pax reply.err)))
   + written
     \ id=json pax=path err=maybe[pail]
     ^ http_response

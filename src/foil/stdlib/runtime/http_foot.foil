@@ -1,0 +1,1043 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/helm
+-* '/stdlib/runtime/reads/assets
+
+ ' --- http_response ---
+
+ + http_response
+   @ status=nat body=nat ctype=nat
+
+ + http_driver
+   + response
+     \ status=nat body=nat
+     ^ http_response
+     | http_response status body "text/plain; charset=utf-8"
+   + failure
+     \ err=iota
+     ^ http_response
+     | http_driver/response 500 (iota_show err)
+   + back
+     \ loc=nat
+     ^ http_response
+     ' Escape the URL before placing it in either HTML attribute.
+     = url | http_driver/escape loc
+       q   34
+       p1  "<!doctype html><html><head><meta http-equiv="
+       p2  "refresh"
+       p3  " content="
+       p4  "0;url="
+       p5  "></head><body>committed; <a href="
+       p6  ">back</a></body></html>"
+     = html | cord/cat_all [p1 q p2 q p3 q p4 url q p5 q url q p6]
+     | http_response 200 html "text/html; charset=utf-8"
+   + escape
+     \ text=nat
+     ^ nat
+     = pieces
+       % i=nat 0
+         out=list[nat] ./nil
+       ? (eq i (wid text)) out.row.rev
+       = c | load8 i text
+       = escaped=nat
+         ? (eq c 38) "&amp;"
+         ? (eq c 34) "&quot;"
+         ? (eq c 60) "&lt;"
+         ? (eq c 62) "&gt;"
+         c
+       | _ i.inc out.cons(escaped)
+     | cord/cat_all pieces
+   + result
+     ' Ordinary HTTP records and compiler/chore records share the wait
+     ' path.
+     \ rec=res[myth]
+     ^ maybe[http_response]
+     > {./known t=_} rec ./none
+     = got  t.get(command_hand/slot)
+       done got.then(command_hand/result/try_from_pail)
+     ? done
+       > {./some res=_}
+         = body | str/to_atom res.body
+           ct   "application/json; charset=utf-8"
+         | ./some (http_response res.status body ct)
+     = status t.nat_at('/res_status 0)
+     ? status
+       = body  t.nat_at('/res_body 0)
+         ctype t.nat_at('/res_ctype "text/plain; charset=utf-8")
+       | ./some (http_response status body ctype)
+     ? (not (eq 1 t.nat_at('/res_done 0))) ./none
+     = err    t.txt_at('/err)
+       report t.txt_at('/report)
+       value  t.txt_at('/value)
+       ty     t.txt_at('/ty)
+       law    t.txt_at('/law)
+     = body=nat
+       ? err err
+       ? report report
+       ? value
+         = ty_s  (? ty (cord/cat_all [10 "type:  " ty]) "")
+           law_s (? law (cord/cat_all [10 10 law]) "")
+         | cord/cat_all ["value: " value ty_s law_s]
+       "chore failed"
+     = code=nat
+       ? err 500
+       ? (or report value) 200
+       500
+     | ./some (http_driver/response code body)
+
+ ' --- http_foot ---
+
+ + http_foot
+   ' Follow one request through dispatch, perform, and encode_answer.
+   ' dispatch chooses the longest matching route and returns its plan
+   ' as an action. perform can ask the helm for a snapshot or a write;
+   ' the HTTP response is encoded from the answer it receives.
+   + request
+     @ method=str target=str body=str
+   + action
+     & http_foot/action/snapshot
+       http_foot/action/invoke
+       http_foot/action/reply
+       http_foot/action/bytes
+       http_foot/action/bat
+       http_foot/action/commit
+       http_foot/action/stream
+       http_foot/action/broadcast
+       http_foot/action/join
+       http_foot/action/after
+       http_foot/action/wait
+     + bat
+       @ status=nat body=any ctype=nat
+     + snapshot
+       ' Read callback evaluated in the connection actor against a
+       ' captured snapshot.
+       @ read={\ namespace ^ http_foot/answer}
+     + invoke
+       ' A published hand receives data and commits its durable result.
+       @ handler=path input=pail
+     + reply
+       @ response=http_response
+     + bytes
+       @ status=nat body=nat ctype=nat
+     + commit
+       ' Commands are data. Finish runs in the connection actor against
+       ' the exact acknowledgement, after persistence and binding
+       ' delivery.
+       @ expected=maybe[feet/revision] commands=row[foot_command]
+         finish={\ feet/result/committed ^ http_foot/action}
+     + stream
+       ' A GET that stays open. The connection sends the event-stream
+       ' head, registers with the fan-out, and then writes each line it
+       ' is given until the socket closes. Commits never wait for it.
+       @
+     + broadcast
+       ' Publish a line, then continue in the connection actor.
+       @ line=str next=http_foot/action
+     + join
+       ' A stream connection registering itself with the foot (its
+       ' handle rides as the capability).
+       @
+     + after
+       ' Compose transport operations locally; no continuation crosses
+       ' the gateway.
+       @ action=http_foot/action
+         next={\ http_foot/answer ^ http_foot/action}
+     + wait
+       @ record=myth
+   + task
+     ' Helm messages and namespace actions from connections.
+     & http_foot/routing_request
+       runtime_reload/foot
+       feet/init
+       feet/fact
+       feet/reply
+       http_foot/capture
+       http_foot/submit
+       http_foot/broadcast
+       http_foot/action/join
+       http_foot/action/wait
+       http_foot/action/invoke
+   + broadcast
+     @ line=str
+   + capture
+     @
+   + submit
+     @ expected=maybe[feet/revision] commands=row[foot_command]
+   + rpc
+     \ foot=nat msg=any
+     ^ any
+     ; (SendCaps foot msg [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     reply.body
+   + snapshot
+     \ foot=nat
+     ^ feet/result/snapshot
+     = ;body | http_foot/rpc foot (http_foot/capture)
+     > res=feet/result/snapshot body
+       | http_foot/snapshot (error (pails/t "Expected snapshot reply"))
+     res
+   + commit
+     \ foot=nat expected=maybe[feet/revision] commands=row[foot_command]
+     ^ feet/result/committed
+     = ;body | http_foot/rpc foot (http_foot/submit expected commands)
+     > res=feet/result/committed body
+       | http_foot/commit (error (pails/t "Expected commit reply"))
+         expected commands
+     res
+   + json_snapshot
+     \ read={\ namespace ^ {* nat str}}
+     ^ http_foot/action
+     | ./snapshot
+     \ state=namespace
+     ^ http_foot/answer
+     = {* status=_ body=_}
+       | (Try read state).fall((* 500 "Snapshot read failed"))
+     = ct "application/json; charset=utf-8"
+     | http_response status (str/to_atom body) ct
+   + bat_snapshot
+     \ read={\ namespace ^ {* nat any nat}}
+     ^ http_foot/action
+     | ./snapshot
+     \ state=namespace
+     ^ http_foot/answer
+     = result={* nat any nat}
+       ? (Try read state)
+         > {./ok answer=_} answer
+         > {./err _}
+           = fail | wire_proto/failure "Snapshot read failed"
+           (* 500 fail "application/x-protobuf")
+     = {* status=_ body=_ mime=_} result
+     | http_foot/action/bat status body mime
+   + answer
+     & http_response http_foot/action/bytes http_foot/action/bat
+   + pending
+     ' /request wires correlate replies; /wait wires follow durable
+     ' records.
+     @ wire=path conn=nat
+   + fault
+     @ reason=str
+   + crlf
+     ^ str
+     | str/from_atom 2573
+   + bar
+     \ text=nat
+     ^ nat
+     | helm/bar text
+   + unbar
+     \ bytes=nat
+     ^ str
+     | str/from_atom (mod bytes (bex (mul 8 (dec (wid bytes)))))
+   + body_text
+     ' The text of a response built by a mount: its body is a plain
+     ' atom, never barred, so no byte is stripped (unbar is for the
+     ' marked request and asset bytes only).
+     \ response=http_response
+     ^ str
+     | str/from_atom response.body
+   + hex
+     \ c=nat
+     ^ maybe[nat]
+     = digit | hex/value c
+     ? (eq digit 16) ./none
+     | ./some digit
+   + decode
+     \ plus=bool text=str
+     ^ str
+     % i=nat 0
+       out=list[nat] ./nil
+     ? (eq i text.len) (str/from_atom (cord/cat_all out.row.rev))
+     = c text.at(i)
+     ? (eq c 37)
+       ? (gt (add i 3) text.len)
+         | error (http_foot/fault "Invalid percent escape")
+       > {./some hi=_} (http_foot/hex text.at(i.inc))
+         | error (http_foot/fault "Invalid percent escape")
+       > {./some lo=_} (http_foot/hex text.at(add(i 2)))
+         | error (http_foot/fault "Invalid percent escape")
+       = byte | add (mul 16 hi) lo
+       ? (eq byte 0) (error (http_foot/fault "NUL is not valid text"))
+       | _ (add i 3) out.cons(byte)
+     = ch (? plus (? (eq c 43) 32 c) c)
+     | _ i.inc (? (eq ch 0) out out.cons(ch))
+   + fields
+     \ body=str
+     ^ row[{* key=str value=str}]
+     | (str/split_byte 38 body).map
+     \ field=_
+     > {./some at=_} (str/find "=" field)
+       (* (http_foot/decode ./true field) "")
+     = rest field.slice(at.inc sub(field.len at.inc))
+       k    | http_foot/decode ./true field.slice(0 at)
+       v    | http_foot/decode ./true rest
+     (* k v)
+   + field
+     \ key=str fields=row[{* key=str value=str}]
+     ^ str
+     = hits
+       | fields.sift
+       \ {* name=_ value=_}
+       ? (equal name key) (./some value)
+       ./none
+     ? hits.len hits.at(0) ""
+   + bad_path
+     \ reason=str
+     ^ path
+     ; (error (http_foot/fault reason))
+     row[iota]/empty
+   + target
+     \ raw=str
+     ^ path
+     = text | http_foot/decode ./false raw
+     = absolute=str
+       ? (eq text.len 0) "/"
+       ? (eq text.at(0) 47) text
+       | str/cat_all ["/" text]
+     > {./some pax=_} (path_parse absolute)
+       | http_foot/bad_path "Invalid namespace path"
+     pax
+   + route_is
+     \ prefix=str target=str
+     ^ bool
+     ? (equal prefix "/") (eq target.at(0) 47)
+     ? (equal prefix target) ./true
+     | equal[str] target.slice(0 prefix.len.inc) prefix.cat("/")
+   + header_end
+     ' The framing delimiter is fixed: compare its bytes without
+     ' slicing the remaining large request atom at every candidate
+     ' offset.
+     \ text=str
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (gt (add i 4) text.len) ./none
+     ? (not (eq text.at(i) 13)) (_ i.inc)
+     ? (not (eq text.at(i.inc) 10)) (_ i.inc)
+     ? (not (eq text.at(add(i 2)) 13)) (_ i.inc)
+     ? (not (eq text.at(add(i 3)) 10)) (_ i.inc)
+     | ./some (add i 4)
+   + content_length
+     \ headers=str
+     ^ nat
+     = lines | str/split_byte 10 headers
+     % i=nat 1
+       length=maybe[nat] ./none
+     ? (ge i lines.len) length.fall(0)
+     = line lines.at(i).trim_ascii
+     ? (eq line.len 0) (_ i.inc length)
+     > {./some colon=_} (str/find ":" line)
+       | error (http_foot/fault "Malformed header")
+     = name  line.slice(0 colon).ascii_lower
+       value line.slice(colon.inc sub(line.len colon.inc)).trim_ascii
+     ? (equal[str] name "transfer-encoding")
+       | error (http_foot/fault "Transfer-Encoding is unsupported")
+     ? (not (equal[str] name "content-length")) (_ i.inc length)
+     ? length.is_some
+       | error (http_foot/fault "Duplicate Content-Length")
+     > {./some n=_} (nat/parse value)
+       | error (http_foot/fault "Invalid Content-Length")
+     ? (gt n 1048576) (error (http_foot/fault "Request body too large"))
+     | _ i.inc (./some n)
+   + bad_request
+     \ reason=str
+     ^ http_foot/request
+     ; (error (http_foot/fault reason))
+     | http_foot/request "" "" ""
+   + request_line_valid
+     ' Validate before splitting/packing a target ending in NUL, which
+     ' would otherwise lose that byte and alias a different request.
+     \ line=str
+     ^ bool
+     % i=nat 0
+     ? (eq i line.len) ./true
+     = byte line.at(i)
+     ? (or (lt byte 32) (eq byte 127))
+       ? (? (eq byte 13) (eq i.inc line.len) ./false) ./true
+       ./false
+     | _ i.inc
+   + request_chunk
+     ' Read returns a length-preserving high sentinel. Removing it into
+     ' a packed str would erase a terminal NUL before line validation.
+     ' Reject that already-unrepresentable input at each socket chunk
+     ' boundary.
+     \ bytes=nat
+     ^ str
+     = length | wid bytes
+     ? (? (gt length 1) (eq (load8 (sub length 2) bytes) 0) ./false)
+       ; (error (http_foot/fault "NUL at request chunk boundary"))
+       ""
+     | http_foot/unbar bytes
+   + parse_request_head
+     \ input=str at=nat length=nat
+     ^ http_foot/request
+     = line (str/split_byte 10 input).at(0)
+     ? (not (http_foot/request_line_valid line))
+       | http_foot/bad_request "Invalid request target bytes"
+     = words | str/split_byte 32 line.trim_ascii
+     ? (not (eq words.len 3))
+       | http_foot/bad_request "Malformed request line"
+     = ver words.at(2)
+       ok1 | equal[str] ver "HTTP/1.0"
+       ok2 | equal[str] ver "HTTP/1.1"
+     ? (not (or ok1 ok2))
+       | http_foot/bad_request "Unsupported HTTP version"
+     | http_foot/request words.at(0) words.at(1) input.slice(at length)
+   + read_request
+     \ fd=nat
+     ^ http_foot/request
+     % input=str ""
+     ^ http_foot/request
+     = end | http_foot/header_end input
+     ? (gt end.fall(input.len) 65536)
+       | http_foot/bad_request "Headers too large"
+     = done=maybe[http_foot/request]
+       > {./some at=_} end ./none
+       = length | http_foot/content_length input.slice(0 at)
+       ? (ge input.len (add at length))
+         | ./some (http_foot/parse_request_head input at length)
+       ./none
+     ? done
+       > {./some req=_} req
+     = ;bytes     | Read fd 16384
+       m_body=str "Incomplete request body"
+       m_hdr=str  "Incomplete request headers"
+     ? (eq bytes 0) (http_foot/bad_request (? end.is_some m_body m_hdr))
+     | _ input.cat(http_foot/request_chunk(bytes))
+   + response_head
+     \ status=nat ctype=nat length=nat
+     ^ str
+     = lines=row[str]
+       *
+         (str/cat_all ["HTTP/1.0 " status.show " Response"])
+         "Content-Type: ".cat(str/from_atom(ctype))
+         "Content-Length: ".cat(length.show)
+         "Connection: close"
+         ""
+         ""
+     | str/join http_foot/crlf lines
+   + encode
+     \ response=http_response
+     ^ nat
+     = len  | wid response.body
+       head | http_foot/response_head response.status response.ctype len
+       body | str/from_atom response.body
+     | http_foot/bar head.cat(body)
+   + encode_bat
+     ' One flatten for header, shared body chunks and the socket bar
+     ' sentinel.
+     \ status=nat body=any ctype=nat
+     ^ nat
+     = header | http_foot/response_head status ctype (bat_size body)
+       head_b | bat_text (str/to_atom header)
+       tail_b | bat_bytes 1 1
+     | bat_flatten (bat_concat [head_b body tail_b])
+   + encode_bytes
+     ' Body is a byte bar: its sentinel preserves trailing zero bytes.
+     \ status=nat body=nat ctype=nat
+     ^ nat
+     = header | http_foot/response_head status ctype (dec (wid body))
+     | add (str/to_atom header) (mul body (bex (mul 8 header.len)))
+   + planned
+     ' What the listener decided for one connection: an encoded reply
+     ' it could finish locally, or an action the foot must answer.
+     & http_foot/planned/done
+       http_foot/planned/ask
+     + done
+       @ encoded=nat
+     + ask
+       @ action=http_foot/action
+   + plan_action
+     \ action=http_foot/action
+     ^ http_foot/planned
+     ? action
+       > {./reply ready=_} (./done (http_foot/encode ready))
+       > {./bat status=_ body=_ ctype=_}
+         | ./done (http_foot/encode_bat status body ctype)
+       > {./bytes status=_ body=_ ctype=_}
+         | ./done (http_foot/encode_bytes status body ctype)
+     | ./ask action
+   + plan
+     ' Read and route one request in the listener, which holds the
+     ' routes. Only the fd and this small result cross to the connection
+     ' actor. (A fresh actor per connection used to receive the whole
+     ' route configuration, every closure with its environment, through
+     ' the message copier on each request: that copy was the
+     ' per-request floor, and it grew with the loaded mounts. A pool of
+     ' workers spawned once was tried and dropped: a worker waiting for
+     ' the foot's answer shares its mailbox with incoming connections.)
+     \ config=http_foot/config fd=nat
+     ^ http_foot/planned
+     ? (Try http_foot/read_request fd)
+       > {./err _}
+         = resp | http_driver/response 400 "Malformed HTTP request"
+         | ./done (http_foot/encode resp)
+       > {./ok parsed=_}
+         = route_fn
+           \ r=http_foot/request
+           | http_foot/dispatch config.routes r (div (Now 0) 1000000000)
+         = ;attempt
+           | Try[http_foot/request http_foot/action] route_fn parsed
+         ? attempt
+           > {./err _}
+             = resp | http_driver/response 400 "Invalid request"
+             | ./done (http_foot/encode resp)
+           > {./ok action=_} (http_foot/plan_action action)
+   + connection_body
+     \ foot=nat planned=http_foot/planned
+     ^ nat
+     ? planned
+       > {./done ready=_} ready
+       > {./ask action=_}
+         ? (Try (http_foot/perform foot) action)
+           > {./ok ready=_} ready
+           > {./err _}
+             = msg=str "Request processing failed"
+             | http_foot/encode (http_driver/response 500 msg)
+   + connection
+     ' Finish one connection: write a local reply, or ask the foot for
+     ' namespace work and write its answer.
+     \ fd=nat planned=http_foot/planned self=nat
+     ^ nat
+     = ;{* root=_ caps=_} | Recv[path] 0
+       foot               caps.at(0)
+     = streaming=bool
+       ? planned
+         > {./ask action=_}
+           ? action
+             > ./stream ./true
+           ./false
+       ./false
+     = joining=http_foot/action ./join
+       write_fd                 (\ wire=nat Write(fd wire))
+     ? streaming
+       ? (Try write_fd (http_foot/bar http_foot/stream_head))
+         > {./err _}
+           ; (CloseFd fd)
+           | CloseHandle foot
+         > {./ok _}
+           ; (SendCaps foot joining [0])
+           ; (CloseHandle foot)
+           | http_foot/streaming fd
+     = encoded | http_foot/connection_body foot planned
+     ; (Try write_fd encoded)
+     ; (CloseFd fd)
+     | CloseHandle foot
+   + stream_msg
+     ' What a stream connection and the fan-out exchange.
+     & http_foot/stream_msg/reload
+       http_foot/stream_msg/join
+       http_foot/stream_msg/line
+       http_foot/stream_msg/streamed
+       http_foot/stream_msg/close
+     + reload
+       @ resume={\ any ^ nat}
+     + join
+       @
+     + line
+       @ text=str
+     + streamed
+       ' A stream acknowledging one written line; the fan-out counts
+       ' lines outstanding per stream and lets go of one that stalls.
+       @
+     + close
+       ' The fan-out letting a stream go: the connection closes its
+       ' socket, so the tab learns the stream ended and opens another.
+       @
+   + stream_head
+     ' The event-stream response head: no length, the body runs until
+     ' the socket closes.
+     ^ str
+     = lines=row[str]
+       *
+         "HTTP/1.0 200 Response"
+         "Content-Type: text/event-stream"
+         "Cache-Control: no-cache"
+         "Connection: close"
+         ""
+         ": open"
+         ""
+         ""
+     | str/join http_foot/crlf lines
+   + frame
+     ' One server-sent event carrying the line.
+     \ text=str
+     ^ nat
+     = crlf http_foot/crlf
+     | http_foot/bar (str/cat_all ["data: " text crlf crlf])
+   + streaming
+     ' A stream connection after its head is written: receive lines
+     ' from the fan-out, write each to the socket, acknowledge it; a
+     ' failed write (the tab went away) ends the connection.
+     \ fd=nat
+     ^ nat
+     = write_fd (\ wire=nat Write(fd wire))
+     % ignored=nat 0
+     = ;{* message=_ caps=_} | Recv[http_foot/stream_msg] 0
+     ? message
+       > {./line text=_}
+         = ;wrote | Try write_fd (http_foot/frame text)
+         ? wrote
+           > {./ok _}
+             = acked=http_foot/stream_msg ./streamed
+             ; (? (gt caps.len 0) (Send caps.at(0) acked) 0)
+             ; (helm/close_caps caps)
+             | _ 0
+           > {./err _}
+             ; (helm/close_caps caps)
+             ; (CloseFd fd)
+             0
+       > ./close
+         ; (helm/close_caps caps)
+         ; (CloseFd fd)
+         0
+     ; (helm/close_caps caps)
+     | _ 0
+   + fanout
+     ' The stream registry: every open stream's handle with the lines
+     ' it has not yet acknowledged. A line is sent to each with Try; a
+     ' stream whose handle refuses, or that falls more than 512 lines
+     ' behind (a burst of commits is normal; a reader that never catches
+     ' up is not), is told to close and dropped, so its socket closes
+     ' and the tab opens another instead of listening to silence.
+     ' Nothing here blocks: a commit hands the line over and goes on.
+     \ self=nat
+     ^ nat
+     | http_foot/fanout_continue row[{* h=nat behind=nat}]/empty self
+   + fanout_broadcast
+     \ streams=row[{* h=nat behind=nat}] text=str
+     ^ row[{* h=nat behind=nat}]
+     = none list/nil[{* h=nat behind=nat}]
+       msg  | http_foot/stream_msg/line text
+     = ;kept
+       | streams.fold none
+       \ ;out=list[{* h=nat behind=nat}] {* h=_ behind=_}
+       ^ list[{* h=nat behind=nat}]
+       ? (gt behind 512)
+         = closing=http_foot/stream_msg ./close
+         ; (Try (\ target=nat Send(target closing)) h)
+         ; (CloseHandle h)
+         out
+       = ;sent | Try (\ target=nat SendCaps(target msg [0])) h
+       ? sent
+         > {./ok _} out.cons((* h behind.inc))
+         > {./err _}
+           ; (Try (\ target=nat CloseHandle(target)) h)
+           out
+     kept.row.rev
+   + fanout_continue
+     \ previous=row[{* h=nat behind=nat}] self=nat
+     ^ nat
+     % streams=row[{* h=nat behind=nat}] previous
+     = ;{* message=_ caps=_} | Recv[http_foot/stream_msg] 0
+     ? message
+       > swapped=http_foot/stream_msg/reload
+         ; (helm/close_caps caps)
+         swapped..resume((* streams self))
+       > ./join
+         ? (eq caps.len 0) (_ streams)
+         ; (helm/close_caps caps.drop(1))
+         | _ streams.snoc((* caps.at(0) 0))
+       > ./streamed
+         ? (eq caps.len 0) (_ streams)
+         = from caps.at(0)
+         = eased
+           | streams.map
+           \ {* h=_ behind=_}
+           = next (? (and (eq h from) (gt behind 0)) behind.dec behind)
+           (* h next)
+         ; (helm/close_caps caps)
+         | _ eased
+       > {./line text=_}
+         ; (helm/close_caps caps)
+         = ;kept | http_foot/fanout_broadcast streams text
+         | _ kept
+     ; (helm/close_caps caps)
+     | _ streams
+   + outcome
+     ' The commit answer a batch step reads: 200 admitted, or 409 with
+     ' the kernel's reason as the body.
+     \ err=maybe[pail]
+     ^ http_response
+     = rej (\ why=pail http_driver/response(409 http_foot/reason(why)))
+     err.run(rej).fall(http_driver/response(200 "admitted"))
+   + reason
+     ' A rejection pail as text: the kernel names its reason as a
+     ' symbol.
+     \ why=pail
+     ^ str
+     ? why
+       > denied=feet/rejection (str/from_atom (iota_show denied.reason))
+       > q=pails/q (iota_show q.q)
+       > t=pails/t t.t
+       > n=pails/n n.n.show
+     "refused"
+   + ask
+     \ foot=nat action=http_foot/action
+     ^ http_foot/answer
+     ; (SendCaps foot action [0])
+     = ;{* answer=_ extra=_} | Recv[http_foot/answer] 0
+     ; (helm/close_caps extra)
+     answer
+   + encode_answer
+     \ answer=http_foot/answer
+     ^ nat
+     ? answer
+       > response=http_response (http_foot/encode response)
+       > {./bat status=_ body=_ ctype=_}
+         | http_foot/encode_bat status body ctype
+       > {./bytes status=_ body=_ ctype=_}
+         | http_foot/encode_bytes status body ctype
+   + perform
+     \ foot=nat action=http_foot/action
+     ^ nat
+     | http_foot/encode_answer (http_foot/resolve foot action)
+   + resolve
+     ' Only this connection actor evaluates continuations. The
+     ' coordinator receives data requests and routes their correlated
+     ' replies.
+     \ foot=nat action=http_foot/action
+     ^ http_foot/answer
+     ? action
+       > {./snapshot read=_}
+         = ;snapshot | http_foot/snapshot foot
+           fail      | http_driver/response 500 "Snapshot read failed"
+         (Try read snapshot.state).fall(fail)
+       > {./commit expected=_ commands=_ finish=_}
+         = ;reply | http_foot/commit foot expected commands
+         | http_foot/resolve foot (finish reply)
+       > {./after first=_ next=_}
+         = ;answer | http_foot/resolve foot first
+         | http_foot/resolve foot (next answer)
+       > {./broadcast line=_ next=_}
+         ; (? line.len (Send foot (http_foot/broadcast line)) 0)
+         | http_foot/resolve foot next
+       > {./reply response=_} response
+       > value=http_foot/action/bat value
+       > value=http_foot/action/bytes value
+     | http_foot/ask foot action
+   + respond
+     \ answer=http_foot/answer
+     ^ http_foot/action
+     ? answer
+       > response=http_response (./reply response)
+       > value=http_foot/action/bat value
+       > value=http_foot/action/bytes value
+   + redirect
+     \ back=str failure=str reply=feet/result/committed
+     ^ http_foot/action
+     ? reply.err.is_some (./reply (http_driver/response 409 failure))
+     | ./reply (http_driver/back back)
+   + write
+     \ target=path command=writ back=str
+     ^ http_foot/action
+     = cmds=row[foot_command] [(task/vine target command)]
+     = done | http_foot/redirect back "Namespace write rejected"
+     | ./commit ./none cmds done
+   + install
+     \ source=path version=nat target=path back=str
+     ^ http_foot/action
+     = cmd     | foot_command/install source version target
+       msg=str "Installation rejected; refresh the template"
+     = cmds=row[foot_command] [cmd]
+     | ./commit ./none cmds (http_foot/redirect back msg)
+   + routing
+     @ plan={\ nat ^ http_foot/planned}
+       connect={\ nat http_foot/planned nat ^ nat}
+       listen={\ nat path nat nat ^ nat}
+   + routing_request
+     @
+   + listener
+     \ fd=nat self=nat
+     ^ nat
+     = ;{* root=_ caps=_} | Recv[path] 0
+       foot               caps.at(0)
+     | http_foot/listener_continue fd root foot self
+   + listener_continue
+     ' Keep the listening fd; adopt current code between connections.
+     \ fd=nat root=path foot=nat self=nat
+     ^ nat
+     = request=http_foot/task ./routing_request
+       ;connection            | Accept fd
+     ; (SendCaps foot request [0])
+     = ;{* held=_ reply_caps=_} | Recv[pin[http_foot/routing]] 0
+       route                    | unpin held
+     ; (helm/close_caps reply_caps)
+     = connect  route.connect
+       ;planned route..plan(connection)
+       ;actor   | Spawn (connect connection planned)
+     ; (SendCaps actor root [foot])
+     ; (CloseHandle actor)
+     route..listen(fd root foot self)
+   + reply
+     \ conn=nat response=http_response
+     ^ nat
+     ; (Send conn response)
+     | CloseHandle conn
+   + wire
+     \ serial=nat
+     ^ path
+     ['request ($u serial)]
+   + wait_wire
+     \ key=iota
+     ^ path
+     ['wait key]
+   + wait_key
+     \ request=nat
+     ^ iota
+     | $ts (str/cat_all ["r" request.show])
+   + finish
+     \ initial=feet/init binding=axal[saga]
+       pending=row[http_foot/pending] serial=nat
+     ^ {* row[http_foot/pending] nat}
+     % i=nat 0
+       left=list[http_foot/pending] ./nil
+       next=nat serial
+     ^ {* row[http_foot/pending] nat}
+     ? (eq i pending.len) (* left.row.rev next)
+     = item pending.at(i)
+     ? (not (pith_prefix '/wait item.wire))
+       | _ i.inc left.cons(item) next
+     = rel    item.wire.drop(1)
+       to_res (\ v=saga http_driver/result(./known(unpin(v.myth))))
+       resp   binding.get(rel).then(to_res)
+     > {./some ready=_} resp (_ i.inc left.cons(item) next)
+     ; (http_foot/reply item.conn ready)
+     = cmd | task/vine initial.home.weld(rel) ./cull
+     = cmds=row[foot_command] [cmd]
+     = w   | http_foot/wire next
+       q   | feet/query/commit ./none cmds
+       req | feet/request w q
+     ; (Send initial.parent req)
+     | _ i.inc left next.inc
+   + run
+     \ initial=feet/init self=nat
+     ^ nat
+     | http_foot/run_with http_foot/empty initial self
+   + run_with
+     \ config=http_foot/config initial=feet/init self=nat
+     ^ nat
+     = rec=myth initial.ax.fil.run(\ v=_ unpin(v.myth)).fall(myth/new)
+       root     rec.path_at('/namespace_root).fall(row[iota]/empty)
+       port     rec.nat_at('/port 0)
+     = ;fd      | Listen port
+       ;pump    | Spawn (http_foot/listener fd)
+       ;streams | Spawn http_foot/fanout
+     ; (SendCaps pump root [0])
+     ; (CloseHandle pump)
+     ; (Trace "HTTP foot listening" 0)
+     = empty row[http_foot/pending]/empty
+     | http_foot/continue config initial streams 0 empty self
+   + forward
+     \ wire=path reply=any pending=row[http_foot/pending]
+     ^ row[http_foot/pending]
+     = ;kept
+       | pending.fold list/nil[http_foot/pending]
+       \ ;out=list[http_foot/pending] item=http_foot/pending
+       ? (not (equal item.wire wire)) out.cons(item)
+       ; (Send item.conn reply)
+       ; (CloseHandle item.conn)
+       out
+     kept.row.rev
+   + continue_committed
+     \ wire=path reply=feet/result/committed
+       pending=row[http_foot/pending]
+     ^ row[http_foot/pending]
+     = ;remaining
+       ? (pith_prefix '/wait wire) pending
+       | http_foot/forward wire (feet/reply wire reply) pending
+     = empty list/nil[http_foot/pending]
+     = ;kept
+       | remaining.fold empty
+       \ ;out=list[http_foot/pending] item=http_foot/pending
+       ? (not (and (equal item.wire wire) reply.err.is_some))
+         out.cons(item)
+       ; (http_foot/reply item.conn (http_foot/outcome reply.err))
+       out
+     kept.row.rev
+   + enqueue_query
+     \ parent=nat w=path q=feet/query caps=row[nat] serial=nat
+       pending=row[http_foot/pending]
+     ^ {* nat row[http_foot/pending]}
+     ? (eq caps.len 0) (* serial pending)
+     ; (helm/close_caps caps.drop(1))
+     ; (Send parent (feet/request w q))
+     * serial.inc pending.snoc(http_foot/pending(w caps.at(0)))
+   + continue_step
+     \ initial=feet/init streams=nat routing=pin[http_foot/routing]
+       wire=path message=any caps=row[nat] serial=nat
+       pending=row[http_foot/pending]
+     ^ {* nat row[http_foot/pending]}
+     ? message
+       > request=http_foot/routing_request
+         ? (eq caps.len 0) (* serial pending)
+         ; (Send caps.at(0) routing)
+         ; (helm/close_caps caps)
+         * serial pending
+       > request=http_foot/capture
+         = w | http_foot/wire serial
+         | http_foot/enqueue_query initial.parent w ./snapshot caps
+           serial pending
+       > {http_foot/submit expected=_ commands=_}
+         = w | http_foot/wire serial
+           q | feet/query/commit expected commands
+         | http_foot/enqueue_query initial.parent w q caps serial
+           pending
+       > {feet/result/snapshot revision=_ state=_}
+         = msg | feet/reply wire (feet/result/snapshot revision state)
+         ; (helm/close_caps caps)
+         = ;left | http_foot/forward wire msg pending
+         (* serial left)
+       > {feet/result/committed err=_ revision=_ state=_}
+         = reply | feet/result/committed err revision state
+         ; (helm/close_caps caps)
+         = ;left | http_foot/continue_committed wire reply pending
+         (* serial left)
+     | http_foot/continue_step_more initial streams message caps serial
+       pending
+   + continue_step_more
+     \ initial=feet/init streams=nat message=any caps=row[nat]
+       serial=nat pending=row[http_foot/pending]
+     ^ {* nat row[http_foot/pending]}
+     ? message
+       > joined=http_foot/action/join
+         ' A stream connection joining: its handle goes to the fan-out.
+         ? (eq caps.len 0) (* serial pending)
+         = msg=http_foot/stream_msg ./join
+         ; (SendCaps streams msg [caps.at(0)])
+         ; (helm/close_caps caps)
+         * serial pending
+       > {http_foot/broadcast line=_}
+         ; (helm/close_caps caps)
+         ; (Send streams (http_foot/stream_msg/line line))
+         * serial pending
+       > {http_foot/action/wait record=_}
+         = key  | http_foot/wait_key serial
+           w    | http_foot/wait_wire key
+           cmd  | task/vine initial.home.snoc(key) (writ/make record)
+         = cmds=row[foot_command] [cmd]
+         = q | feet/query/commit ./none cmds
+         | http_foot/enqueue_query initial.parent w q caps serial
+           pending
+       > {feet/fact revision=_ binding=_}
+         ; (helm/close_caps caps)
+         = ;{* left=_ next=_}
+           | http_foot/finish initial binding pending serial
+         (* next left)
+     ; (helm/close_caps caps)
+     * serial pending
+   + continue
+     \ config=http_foot/config initial=feet/init streams=nat
+       next=nat waiting=row[http_foot/pending] self=nat
+     ^ nat
+     = route
+       | http_foot/routing (http_foot/plan config) http_foot/connection
+         http_foot/listener_continue
+     = routing | pin route
+     % serial=nat next
+       pending=row[http_foot/pending] waiting
+     = ;{* envelope=_ caps=_} | Recv[http_foot/task] 0
+     = wire=path
+       > reply=feet/reply envelope row[iota]/empty
+       reply.wire
+     = message=any
+       ? envelope
+         > reply=feet/reply reply.body
+         > {http_foot/action/invoke handler=_ input=_}
+           = root=path [initial.home.at(0) 'lib]
+             card      | command_hand/card root.weld(handler) input
+           | http_foot/action/wait card
+       envelope
+     ? message
+       > swapped=runtime_reload/foot
+         ; (helm/close_caps caps)
+         swapped..resume((* config initial streams serial pending self))
+     = ;{* next_s=_ next_p=_}
+       | http_foot/continue_step initial streams routing wire message
+         caps serial pending
+     | _ next_s next_p
+
+   + route
+     @ prefix=str plan={\ http_foot/request nat ^ http_foot/action}
+   + config
+     @ routes=row[http_foot/route]
+   + asset
+     @ url=str bytes=nat mime=str
+   + asset_body
+     \ url=str assets=row[http_foot/asset]
+     ^ str
+     = hits assets.keep(\ item=_ equal(url item.url))
+     ? hits.len (http_foot/unbar hits.at(0).bytes)
+     ""
+   + empty
+     ^ http_foot/config
+     | http_foot/config row[http_foot/route]/empty
+   + matches
+     \ prefix=str url=str
+     ^ bool
+     ? (equal prefix "/") ./true
+     | http_foot/route_is prefix url
+   + dispatch
+     \ routes=row[http_foot/route] request=http_foot/request now=nat
+     ^ http_foot/action
+     = url  (str/split_byte 63 request.target).at(0)
+       hits routes.keep(\ r=_ http_foot/matches(r.prefix url))
+     ? (eq hits.len 0)
+       | ./reply (http_driver/response 404 "Not found")
+     = pick
+       \ best=http_foot/route next=http_foot/route
+       ^ http_foot/route
+       ? (gt next.prefix.len best.prefix.len) next
+       best
+     = hit
+       | row/fold[http_foot/route http_foot/route] hits.at(0) pick hits
+     hit..plan(request now)
+   + add_routes
+     \ extra=row[http_foot/route] config=http_foot/config
+     ^ http_foot/config
+     = routes   config.routes.weld(extra)
+       prefixes routes.map(\ r=http_foot/route r.prefix)
+       unique   | row/uniq[str] prefixes
+     ? (lt unique.len prefixes.len)
+       | http_foot/invalid_routes config
+     config.set_routes(routes)
+   + invalid_routes
+     \ config=http_foot/config
+     ^ http_foot/config
+     ; (error (http_foot/fault "Duplicate HTTP route"))
+     config
+
+   + live_plan
+     \ home=path bindings=row[{* str str}]
+       plan={\ http_foot/request nat ^ http_foot/action}
+       request=http_foot/request now=nat
+     ^ http_foot/action
+     = original | plan request now
+     ? (not (equal request.method "GET")) original
+     = mime=maybe[nat]
+       ? original
+         > {./bytes status=_ body=_ mime=_}
+           ? (eq status 200) (./some mime) ./none
+         > {./reply response=_}
+           ? (eq response.status 200) (./some response.ctype) ./none
+       ./none
+     > {./some mime=_} mime original
+     = url  (str/split_byte 63 request.target).at(0)
+       hits bindings.keep(\ {* route=_ _} equal(route url))
+     ? (eq hits.len 0) original
+     = {* _ name=_} hits.at(0)
+     | ./snapshot
+     \ state=namespace
+     ^ http_foot/answer
+     ? (mount_assets/read home name state)
+       > {./some bytes=_} (http_foot/action/bytes 200 bytes mime)
+       > ./none (http_driver/response 404 "Asset not published")
+   + live_assets
+     ' Only manifest-declared asset URLs use the published mount bundle.
+     \ home=path manifest=str config=http_foot/config
+     ^ http_foot/config
+     = bindings | mount_assets/bindings manifest
+     = routes
+       | config.routes.map
+       \ route=http_foot/route
+       | route.set_plan (http_foot/live_plan home bindings route.plan)
+     config.set_routes(routes)

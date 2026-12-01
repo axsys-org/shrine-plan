@@ -154,7 +154,7 @@ reboot. 125 node tests: `node --test extras/mounts/explorer/tests/*.test.cjs`.
 ## 2. Kernel facts the plan depends on (checked against the source; verify again before building on them)
 
 - **Formulas are pure.** A stdlib formula gets the input tree its `/sys/tack` names at that care, its own slots, and
-  any other reference slot hydrated under `['views <slot>]`; it cannot read the store (`sys/view.foil:24-29`,
+  any other reference slot hydrated under `['views <slot>]`; it cannot read the store (`cell` in `sys/shrine.foil`,
   `lain_peek.foil:764-842`, `weft_std.foil:22`). Live secondary inputs are allowed; a live tack has no past case.
   Output may hold virtual children but they are not path-addressable: read the cell root at y or z. `follow` is one
   hop. No budget inside a formula; a tack chain over 64 edges counts as a cycle (`lain_peek.foil:869-885`).
@@ -164,7 +164,7 @@ reboot. 125 node tests: `node --test extras/mounts/explorer/tests/*.test.cjs`.
 - **No reverse-reference index.** `mcp_mount/referenced` (`mcp_mount.foil:487-566`) materialises the subtree, peeks
   every target, runs every cell it meets, and rebuilds the crew index of the whole namespace, per call. The
   precedent for an incremental index is the crew index `hive`/`eyes` (`lain_poke.foil:460-540`), kept across
-  events inside the supervisor (`sovereign_cycle_with`, `helm.foil:172-184`).
+  events inside the helm (`sovereign_cycle_with`, `helm.foil:172-184`).
 - **No peers.** `namespace/permitted` requires ownership (`namespace.foil:192-197`); outbound cards are rejected
   with `'outbound_not_supported` (`helm.foil:62-66, 117`).
 - **Outbound HTTP exists.** The `Fetch` builtin (`src/reaver/foil-builtins.rvr:545`, ABI in
@@ -175,15 +175,16 @@ reboot. 125 node tests: `node --test extras/mounts/explorer/tests/*.test.cjs`.
   (`src/foil/json.foil`). No getenv: a mount's `host.py` `prepare()` returns the start arguments
   (`extras/mounts/codex/host.py`), handed to the mount's `start \ server=nat arguments=row[str]`
   (`src/reaver/eden.rvr:250-253`). No HTML parser in Foil; Firecrawl returns markdown, which is enough.
-- **Feet are the in-kernel loop.** A mount's `start` makes a home record and calls `helm/supervisor/register home
-  <foot>/run` (`extras/mounts/codex/codex_driver.foil:15-41`, `helm.foil:320-343`). The foot receives
-  `feet/task/init`, then `feet/task/fact binding` after any event that changes its home at y (record plus direct
-  children). It reads with `feet/gift/peek` (y only) or `feet/gift/snapshot` (a closure over live state; this
-  checkout only), writes with `feet/gift/poke`/`pass`, and in this checkout `feet/gift/batch` sends one atomic
-  event that can carry the `agent/journal/<who>` tag. No timer: spawn a helper actor that `Sleep`s (seconds) and
-  `Send`s a tick, as `codex_foot/reader` does. **Caveat to verify first:** the resume path re-registers only
-  `io/fs` and `io/http` (`eden.foil:142-145, 184-206`); mount start hooks may run only on a fresh boot. If so, a
-  foot must be re-registered on resume, or eden must learn to re-run mount starts.
+- **Feet are the in-kernel loop.** A mount activation installs its home record before startup; its start hook calls
+  `helm/startup/register home <foot>/run`. The foot receives `feet/init`, then
+  `feet/fact revision binding` when its binding changes. It reads with
+  `feet/query/peek` or `feet/query/snapshot` and writes with `feet/query/commit`
+  carrying original `task/vine`/`task/vines` commands and an optional expected revision.
+  Planners run locally; no callback crosses into the helm. Binding updates precede
+  the correlated commit reply. Only bootstrap holds the raw helm capability.
+  No timer: spawn a helper actor that `Sleep`s (seconds) and `Send`s a tick, as
+  `codex_foot/reader` does. **Caveat to verify first:** check whether mount start hooks
+  rerun on saved-world resume before relying on a custom foot being re-registered.
 - **Kooks are the pure in-kernel reactors**: a record with `/sys/limb` and `/sys/crew` has its form's `hear` run
   inside the event when a watched path changes (`lain_poke.foil:410-450`); 8 reaction rounds max; `overlay_cache`
   is the pattern for "recompute and write when inputs change" (`overlay_cache.foil`). `hand_std.foil` is the
@@ -220,7 +221,7 @@ small and named after what it does.
 
 Goal: "who points at this name" is the world's, incremental, cheap, and a read at a name.
 
-- Where: the supervisor's kept state, beside `hive`/`eyes`. Fold each admitted event's diffs
+- Where: the helm's kept state, beside `hive`/`eyes`. Fold each admitted event's diffs
   (`namespace_event.changes`): for every record written, remove its old `safe` slots from `into`, add the new ones.
   `into: target → {(holder, slot)}`; `out: holder → [(target, slot)]`. Build it once at resume by one walk, the
   way `sovereign_hive` walks (`lain_poke.foil:460-470`), then never again.
@@ -230,9 +231,9 @@ Goal: "who points at this name" is the world's, incremental, cheap, and a read a
   it (the current `referencing` semantics). Pin: `/h/y/<case>/<len>/r/<path>` reads the index as of that case;
   acceptable first version: live only, with `xv_case`-style case reporting.
 - The MCP `read referencing=` becomes a thin call to it. Keep the old answer shape.
-- The index needs access from reads: the snapshot reader only sees `state`, not the supervisor's kept index
+- The index needs access from reads: the snapshot reader only sees `state`, not the helm's kept index
   (`helm.foil:161-168`). Put the index in `state` (the namespace value) so reads see it, or give readers the
-  supervisor's copy. Decide after reading `helm.foil` and `namespace.foil`; the first is simpler.
+  helm's copy. Decide after reading `helm.foil` and `namespace.foil`; the first is simpler.
 - Foil checks: `x/check foil:tests/lain_peek` and a new `src/foil/tests/references.foil`: write a record pointing
   at another, read `/r/<target>`, change the slot, read again, cull the holder, read again (empty). Per the house
   rule, running a Foil check starts a wisp, so the test world must be down first (§6).
@@ -284,7 +285,7 @@ Pattern for every one (copy `extras/mounts/codex/`): a mount with `mount.json` (
 whose `prepare()` reads the keys from the environment and returns them as start arguments, `<hand>_mount.foil`
 whose `start` makes `/<node>/io/<hand>` and registers `<hand>_foot/run`, and the foot: a `Recv` loop reacting to
 `fact` (new request kids under its home) and to a tick from a helper actor, doing `Fetch` in a spawned worker,
-writing back with `feet/gift/batch` carrying the journal tag so history says who. Keep each Python hand running
+writing back with `feet/query/commit` containing a `task/vines` batch. Keep each Python hand running
 until its foot passes the same acceptance, then delete the Python file.
 
 1. **sync** (first: no model, pure I/O). Firecrawl `/scrape` with `formats: ["markdown"]`, split markdown at
@@ -316,7 +317,7 @@ until its foot passes the same acceptance, then delete the Python file.
 
 ### Step 6: peers, through Mesa
 
-- Outbound routing in the supervisor (`helm.foil:65-66` rejects moves today) and a remote reader: a read of
+- Outbound routing in the helm (`helm.foil:65-66` rejects moves today) and a remote reader: a read of
   `/0x12/...` becomes a Mesa read of that name from the peer, signed, bounded, cached by case. libmesa's C ABI
   (`crates/mesa-ffi/include/mesa.h`) is the transport; the wisp runtime would link it. This is runtime work and a
   separate plan; design it after steps 1–3 exist, because they are what a peer reads.
@@ -364,10 +365,10 @@ extras/mounts/explorer/goo-live.*      the page; tests/*.test.cjs
 extras/mounts/codex/                   the pattern for a mount with a foot and a host.py
 src/foil/lain_peek.foil                reads: /x, /c/x, /h, /o; cell_run; cycle rule
 src/foil/lain_poke.foil                writes, reactions, the crew index (hive/eyes)
-src/foil/helm.foil                     the supervisor, feet, register, gifts
+src/foil/helm.foil                     the helm, feet, register, gifts
 src/foil/namespace.foil                ownership, permitted, the log
 src/foil/weft_std.foil                 the stdlib formulas (gather, count, where, follow, ...)
-src/foil/sys/view.foil                 the cell type
+src/foil/sys/shrine.foil                 the cell type
 src/foil/json.foil, fetch.foil         JSON; the (unused) fetch vocabulary; the real call is the Fetch builtin
 src/reaver/http-client.rvr             Fetch ABI
 x/eden, x/check, x/foil-check          boot a world; run Foil suites
@@ -376,7 +377,7 @@ x/eden, x/check, x/foil-check          boot a world; run Foil suites
 ## 8. Open questions to settle before each step
 
 1. Do mount start hooks run on resume? (`eden.rvr:250-253` vs `eden.foil:184-206`.) If not, feet die on resume.
-2. Can a read see supervisor-kept state, or must the reference index live in the namespace value? (`helm.foil:161-168`.)
+2. Can a read see helm-kept state, or must the reference index live in the namespace value? (`helm.foil:161-168`.)
 3. Is there a hash builtin in the runtime (for region names)? A grep of `src/reaver/foil-builtins.rvr` for sha, blake, hash and mug finds none; check the Rust side under `src/reaver` and the FFI list at lines 523-552 before assuming.
 4. Cost of a z read over `/0x11/user` (5,500 records) inside a formula, for the digest queue as a cell.
 5. Streaming replies: drop, or keep a Python relay. Ian decides.
@@ -616,3 +617,6 @@ Found on the way and fixed: `Writer.finish` replaced a recipient's note with the
 rerun wiped HDT's and Snowbird's ECHO, USPTO and "could supply" sentences); it appends now. A thing named twice
 sat in the first folder naming it, so the recipient's own prose placed the line and the judgement showed as
 "also": `relations_one` now puts the records beneath a thing before its bare slots (compiled after the demo).
+
+Solicited requests use `feet/request(wire, query)`; replies echo the same
+caller-relative path in `feet/reply(wire, result)`.

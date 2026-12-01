@@ -1,0 +1,655 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/grove/model
+-* '/stdlib/runtime/grove/syntax
+
+ ' --- grove_emit ---
+
+ ' Foil 1.0 Rex AST constructors shared by Grove codegen passes.
+ + grove_emit
+   + next_header
+     ^ rex
+     | rex/rune "~~" [(rex/word "next")]
+   + rel
+     \ name=str
+     ^ rex
+     | rex/rune "./" [(rex/word name)]
+   + none
+     ^ rex
+     | :/rel "none"
+   + some
+     \ value=rex
+     ^ rex
+     | rex/paren [:/rel("some") value]
+   + bind
+     \ name=str ty=rex
+     ^ rex
+     | rex/rune "=" [(rex/word name) ty]
+   + wild
+     \ name=str
+     ^ rex
+     | :/bind name (rex/word "_")
+   + pat_some
+     \ name=str
+     ^ rex
+     | rex/curly [:/rel("some") :/wild(name)]
+   + tapp
+     \ head=str arg=rex
+     ^ rex
+     | rex/juxtapose [(rex/word head) (rex/brack [arg])]
+   + tuple
+     \ items=row[rex]
+     ^ rex
+     | rex/nest rex/zero_span "paren" "*" items
+   + tuple_ty
+     \ items=row[rex]
+     ^ rex
+     | rex/nest rex/zero_span "curly" "*" items
+   + row_of
+     \ elem_ty=rex items=row[rex]
+     ^ rex
+     ? items.len (rex/brack items)
+     | rex/rune "/" [(:/tapp "row" elem_ty) (rex/word "empty")]
+   + record
+     \ fields=row[rex]
+     ^ rex
+     | rex/rune "@" fields
+   + decl
+     \ name=str value=rex
+     ^ rex
+     | rex/rune "+" [(rex/word name) value]
+   + cast
+     \ ty=rex body=rex
+     ^ rex
+     | rex/group [(rex/rune "^" [ty]) body]
+   + fun
+     \ params=row[rex] ret=rex body=row[rex]
+     ^ rex
+     = hdr=row[rex] [(rex/rune str/bs params) (rex/rune "^" [ret])]
+     | rex/group hdr.weld(body)
+   + prop
+     \ name=str src=rex
+     ^ rex
+     | rex/rune "<" [:/wild(name) src]
+   + let_
+     \ name=str val=rex
+     ^ rex
+     | rex/rune "=" [(rex/word name) val]
+   + guard
+     \ pat=rex src=rex fail=rex
+     ^ rex
+     | rex/rune ">" [pat src fail]
+   + if_
+     \ cond=rex yes=rex no=rex
+     ^ rex
+     | rex/rune "?" [cond yes no]
+   + match
+     \ scrut=rex arms=row[rex]
+     ^ rex
+     | rex/rune "?" arms.cons(scrut)
+   + arm
+     \ pat=rex body=rex
+     ^ rex
+     | rex/rune ">" [pat body]
+   + before
+     \ first=rex second=rex
+     ^ rex
+     | rex/group [(rex/rune ";" [first]) second]
+   + reflect
+     \ ty=rex
+     ^ rex
+     | rex/nest rex/zero_span "paren" "^" [ty]
+   + not_
+     \ expr=rex
+     ^ rex
+     | rex/paren [(rex/word "not") expr]
+   + dot_call
+     \ recv=rex method=str args=row[rex]
+     ^ rex
+     = seg | rex/juxtapose [(rex/word method) (rex/paren args)]
+     | rex/dot seg recv
+   + axal_empty
+     \ ty=rex
+     ^ rex
+     | rex/rune "/" [(rex/word "axal") (:/tapp "empty" ty)]
+   + located
+     \ span=rex/source_span tree=rex
+     ^ rex
+     | tree.walk
+     \ node=_
+     ? (equal node.span rex/zero_span) node.with_span(span)
+     node
+
+ ' --- grove_roles ---
+
+ ' Role analysis and Rex generation. Native compiler state stays opaque.
+ + grove_roles
+   + field
+     @ span=rex/source_span name=str slot=path
+       type=rex codec=rex optional=bool
+   + shape
+     @ fields=list[grove_roles/field] need=list[list[path]]
+   + located
+     \ span=rex/source_span tree=rex
+     ^ rex
+     | grove_emit/located span tree
+   + find_item
+     \ name=str items=list[grove/item]
+     ^ maybe[grove/item]
+     | items.fold (maybe/none[grove/item])
+     \ found=_ item=_
+     ? found.is_some found
+     ? item
+       > {grove/declaration span=_ nam=_ body=_}
+         ? nam
+           > {grove/name/identifier text=_}
+             ? (eq text name) (./some item) ./none
+         ./none
+       > {grove/import_decl span=_ alias=_ target=_}
+         ? (eq alias name) (./some item) ./none
+     ./none
+   + parts
+     \ tree=rex
+     ^ either[grove/error path]
+     ? tree
+       > {./leaf span=_ shape=_ text=_}
+         ? (grove/is_leaf "word" tree)
+           > {./some pax=_} (path_parse (str/cat_all ["/" text]))
+             | grove/fail_span[path] span "Invalid path segment."
+           | ./ok pax
+         ? (grove/is_leaf "cord" tree)
+           = segs | str/split_byte 47 text
+           ? (not (eq segs.at(0) ""))
+             | grove/fail_span[path] span
+               "Expected absolute slot path."
+           > {./some pax=_} (path_parse text)
+             | grove/fail_span[path] span "Invalid absolute slot path."
+           | ./ok pax
+         | grove/fail_span[path] span
+           "Expected slot or type reference."
+       > {./nest span=_ color=_ rune=_ kids=_}
+         ? (not (or (eq rune "/") (eq rune ";/")))
+           | grove/fail_span[path] span
+             "Expected slot or type reference."
+         < parts=_
+           | row/map_ok[grove/error rex path] grove_roles/parts kids
+         | ./ok parts.bind(\ p=_ p)
+     | grove/fail_span[path] tree.span
+       "Expected slot or type reference."
+   + imports
+     \ doc=grove/document
+     ^ list[grove/import_decl]
+     | doc.items.bind
+     \ item=_
+     ? item
+       > imp=grove/import_decl (list/one imp)
+     ./nil
+   + local_slot
+     \ tree=rex
+     ^ bool
+     ? tree
+       > {./nest span=_ color=_ rune=_ kids=_}
+         ? (eq rune ";/") ./true
+         | row/any[rex] grove_roles/local_slot kids
+     ./false
+   + import_location
+     \ target=path lookup={\ path ^ maybe[myth]}
+     ^ path
+     > {./some card=_} (lookup target) target
+     > {./some held=_} card.get(grove_backend/module_slot) target
+     > module=grove_backend/bundle held target
+     module.identity.weld(module.prefix)
+   + slot
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       tree=rex
+     ^ either[grove/error path]
+     = norm | rex/normalize tree
+     < parts=_ (grove_roles/parts norm)
+     ? (not parts.len)
+       | grove/fail_span[path] tree.span "Empty slot path."
+     ? (grove_roles/local_slot norm) (./ok root.weld(parts))
+     ? (grove/is_leaf "cord" tree) (./ok parts)
+     = hit
+       | (grove_roles/imports doc).keep
+       \ imp=_
+       | equal parts.at(0) ($ts imp.alias)
+     ? hit.is_nil (./ok parts)
+     < base=_ (grove_roles/parts (rex/normalize hit.head.target))
+     = canonical | grove_roles/import_location base lookup
+     | ./ok canonical.weld(parts.drop(1))
+   + resolve_ref
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       role=rex
+     ^ either[grove/error path]
+     < parts=_ (grove_roles/parts role)
+     = imps     | grove_roles/imports doc
+       imported imps.any(\ imp=_ equal(parts.at(0) $ts(imp.alias)))
+       segs     parts.map(\ p=_ str/from_atom(quip_val(p)))
+     < resolved=_ (grove_roles/slot root doc lookup (rex/path segs))
+     | ./ok (? imported resolved root.weld(parts))
+   + add_field
+     \ field=grove_roles/field shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     = dup_s shape.fields.any(\ old=_ equal(old.slot field.slot))
+     ? dup_s
+       | grove/fail_span[grove_roles/shape] field.span
+         "Duplicate or inherited role slot."
+     = dup_n shape.fields.any(\ old=_ eq(old.name field.name))
+     ? dup_n
+       | grove/fail_span[grove_roles/shape] field.span
+         "Role field names collide; use distinct slot names."
+     = reserved=row[str]
+       ["extra" "fields" "schema" "spec" "from_myth" "to_myth"
+        "read" "write" "contract"]
+     ? reserved.has(field.name)
+       | grove/fail_span[grove_roles/shape] field.span
+         "Role field name conflicts with a generated member."
+     | ./ok shape.set_fields(shape.fields.snoc(field))
+   + member
+     \ names=row[str] base=rex
+     ^ rex
+     = tail=row[rex] [base]
+       kids          | row/weld[rex] names.map(rex/word) tail
+     | rex/rune "/" kids
+   + inherited
+     \ base=rex schema=grove_role_schema span=rex/source_span
+     ^ grove_roles/shape
+     = fields
+       | schema.fields.stream.map
+       \ field=_
+       = codec | grove_roles/member ["fields" field.name] base
+         type  | grove_roles/member ["value_type"] codec
+       | grove_roles/field span field.name field.slot type codec
+         field.optional
+     | grove_roles/shape fields schema.need.stream.map(row/stream[path])
+   + merge
+     \ next=grove_roles/shape shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     < out=_
+       | next.fields.fold_ok shape
+       \ out=grove_roles/shape field=grove_roles/field
+       ^ either[grove/error grove_roles/shape]
+       | grove_roles/add_field field out
+     | ./ok out.set_need(out.need.weld(next.need))
+   + parent_decl
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       stack=row[str] text=str body=list[grove/statement]
+       tree_span=rex/source_span
+     ^ either[grove/error grove_roles/shape]
+     ? (not (grove/has_tag ./role body))
+       | grove/fail_span[grove_roles/shape] tree_span
+         "#with target is not a role."
+     ? stack.has(text)
+       | grove/fail_span[grove_roles/shape] tree_span
+         "Cyclic role inheritance."
+     < shape=_ (grove_roles/analyze root doc lookup stack text body)
+     = schema | grove_roles/schema shape
+       word   | rex/word text
+     | ./ok (grove_roles/inherited word schema tree_span)
+   + parent_import
+     \ lookup={\ path ^ maybe[myth]} span=rex/source_span alias=str
+       target=rex tree_span=rex/source_span
+     ^ either[grove/error grove_roles/shape]
+     < pax=_ (grove_roles/parts (rex/normalize target))
+     > {./some card=_} (lookup pax)
+       | grove/fail_span[grove_roles/shape] span
+         "Missing role import."
+     > {./some value=_} card.get(system_vocabulary/grove/role)
+       | grove/fail_span[grove_roles/shape] span
+         "Imported declaration has no role schema."
+     > schema=grove_role_schema value
+       | grove/fail_span[grove_roles/shape] span
+         "Invalid role schema."
+     = word | rex/word alias
+     | ./ok (grove_roles/inherited word schema tree_span)
+   + parent
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       stack=row[str] tree=rex
+     ^ either[grove/error grove_roles/shape]
+     < parts=_ (grove_roles/parts (rex/normalize tree))
+     ? (not (eq parts.len 1))
+       | grove/fail_span[grove_roles/shape] tree.span
+         "#with requires a local role or imported role alias."
+     = name | str/from_atom (quip_val parts.at(0))
+     > {./some item=_} (grove_roles/find_item name doc.items)
+       | grove/fail_span[grove_roles/shape] tree.span "Unknown role."
+     ? item
+       > {grove/declaration span=_ nam=_ body=_}
+         | grove_roles/parent_decl root doc lookup stack name body
+           tree.span
+       > {grove/import_decl span=_ alias=_ target=_}
+         | grove_roles/parent_import lookup span alias target tree.span
+     | grove/fail_span[grove_roles/shape] tree.span "Unknown role."
+   + properties
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       optional=bool span=rex/source_span body=list[grove/statement]
+       shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     | body.fold_ok shape
+     \ shape=grove_roles/shape stmt=grove/statement
+     ^ either[grove/error grove_roles/shape]
+     ? stmt
+       > {grove/comment at=_ text=_} (./ok shape)
+       > {grove/property at=_ slot=_ type=_}
+         < pax=_ (grove_roles/slot root doc lookup slot)
+         = seg  pax.at(pax.len.dec)
+           name | str/from_atom (quip_val seg)
+           norm | rex/normalize type
+         < checked=_ (grove_roles/parts norm)
+         = field | grove_roles/field at name pax norm norm optional
+         | grove_roles/add_field field shape
+     | grove/fail_span[grove_roles/shape] span
+       "Role groups contain only properties and comments."
+   + analyze_block
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       span=rex/source_span kind=grove/block_kind
+       kids=list[grove/statement] shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     ? kind.is_meta (./ok shape)
+     ? (not (or kind.is_or kind.is_opt))
+       | grove/fail_span[grove_roles/shape] span
+         "Unsupported role block."
+     < next=_
+       | grove_roles/properties root doc lookup ./true span kids shape
+     = added next.fields.drop(shape.fields.len)
+     ? added.is_nil
+       | grove/fail_span[grove_roles/shape] span "Empty role group."
+     = slots added.map(\ field=_ field.slot)
+       need  (? kind.is_or next.need.snoc(slots) next.need)
+     | ./ok next.set_need(need)
+   + analyze_dir
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       stack=row[str] name=str span=rex/source_span
+       kind=grove/directive_kind target=rex shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     ? (not kind.is_with)
+       | grove/fail_span[grove_roles/shape] span
+         "Only #with is supported on roles."
+     < par=_
+       | grove_roles/parent root doc lookup stack.snoc(name) target
+     | grove_roles/merge par shape
+   + analyze_prop
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       span=rex/source_span stmt=grove/statement shape=grove_roles/shape
+     ^ either[grove/error grove_roles/shape]
+     < next=_
+       | grove_roles/properties root doc lookup ./false span
+         (list/one stmt) shape
+     = field next.fields.at(next.fields.len.dec)
+       need  next.need.snoc(list/one(field.slot))
+     | ./ok next.set_need(need)
+   + analyze
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       stack=row[str] name=str body=list[grove/statement]
+     ^ either[grove/error grove_roles/shape]
+     ? stack.has(name)
+       | grove/fail_span[grove_roles/shape] rex/zero_span
+         "Cyclic role inheritance."
+     | body.fold_ok (grove_roles/shape ./nil ./nil)
+     \ shape=grove_roles/shape stmt=grove/statement
+     ^ either[grove/error grove_roles/shape]
+     ? stmt
+       > {grove/tag span=_ kind=_}
+         ? (or kind.is_role kind.is_slot) (./ok shape)
+         | grove/fail_span[grove_roles/shape] span
+           "Incompatible role tag."
+       > {grove/comment span=_ text=_} (./ok shape)
+       > {grove/property span=_ slot=_ type=_}
+         | grove_roles/analyze_prop root doc lookup span stmt shape
+       > {grove/directive span=_ kind=_ target=_}
+         | grove_roles/analyze_dir root doc lookup stack name span kind
+           target shape
+       > {grove/block span=_ kind=_ kids=_}
+         | grove_roles/analyze_block root doc lookup span kind kids
+           shape
+       > {grove/presentation at=_ ignored=_}
+         | grove/fail_span[grove_roles/shape] at
+           "Goo bodies require @view."
+       > {grove/implementation span=_ code=_}
+         | grove/fail_span[grove_roles/shape] span
+           "Explicit implementations on roles are unsupported."
+   + schema
+     \ shape=grove_roles/shape
+     ^ grove_role_schema
+     = fields
+       | shape.fields.map
+       \ field=_
+       | grove_role_field field.name field.slot field.optional
+     | grove_role_schema fields.row shape.need.map(list/row[path]).row
+   + path_value
+     \ pax=path
+     ^ rex
+     = items
+       | pax.map
+       \ part=_
+       = tag  | rex/word (str/from_atom (aura_tag part))
+         aura | rex/rune "$" [tag]
+         num  | rex/word (quip_val part).show
+       | rex/paren [aura num]
+     | grove_emit/row_of (rex/word "iota") items
+   + need_value
+     \ need=list[list[path]]
+     ^ rex
+     = p_ty | rex/word "path"
+     = rows
+       | need.map
+       \ group=_
+       | grove_emit/row_of p_ty group.map(grove_roles/path_value).row
+     | grove_emit/row_of (grove_emit/tapp "row" p_ty) rows.row
+   + decl
+     \ name=str value=rex
+     ^ rex
+     | grove_emit/decl name value
+   + field_extract
+     \ field=grove_roles/field slot=rex read=rex
+     ^ rex
+     = card  | rex/word "card"
+       get_c | grove_emit/dot_call card "get" [slot]
+       m_ty  | grove_emit/tapp "maybe" field.type
+       p_c   [grove_emit/bind("card" rex/word("myth"))]
+     = body
+       ? field.optional
+         = r_h   | rex/paren [read (rex/word "held")]
+           p_val | grove_emit/prop "value" r_h
+           s_val | grove_emit/some (grove_emit/some (rex/word "value"))
+           inner | rex/group [p_val s_val]
+           s_no  | grove_emit/some grove_emit/none
+           a0    | grove_emit/arm grove_emit/none s_no
+           a1    | grove_emit/arm (grove_emit/pat_some "held") inner
+           m_m   | grove_emit/tapp "maybe" m_ty
+           m_ex  | grove_emit/match get_c [a0 a1]
+         | grove_emit/fun p_c m_m [m_ex]
+       = b0 | grove_emit/prop "held" get_c
+         b1 | rex/paren [read (rex/word "held")]
+       | grove_emit/fun p_c m_ty [b0 b1]
+     | grove_emit/located field.span body
+   + field_put
+     \ field=grove_roles/field slot=rex write=rex
+     ^ rex
+     = card  | rex/word "card"
+       val_w | rex/word "value"
+       m_ty  | grove_emit/tapp "maybe" field.type
+       ty    (? field.optional m_ty field.type)
+     = body
+       ? field.optional
+         = w_v   | rex/paren [write (rex/word "val")]
+           put_v | grove_emit/dot_call card "put" [slot w_v]
+           del_v | grove_emit/dot_call card "del" [slot]
+           a0    | grove_emit/arm grove_emit/none del_v
+           a1    | grove_emit/arm (grove_emit/pat_some "val") put_v
+         | grove_emit/match val_w [a0 a1]
+       = w_v | rex/paren [write val_w]
+       | grove_emit/dot_call card "put" [slot w_v]
+     = p0 | grove_emit/bind "value" ty
+       p1 | grove_emit/bind "card" (rex/word "myth")
+       fn | grove_emit/fun [p0 p1] (rex/word "myth") [body]
+     | grove_emit/located field.span fn
+   + field_code
+     \ field=grove_roles/field
+     ^ rex
+     = type     field.type
+       read     | grove_roles/member ["read"] field.codec
+       write    | grove_roles/member ["write"] field.codec
+       contract | grove_roles/member ["contract"] field.codec
+       slot     | grove_roles/path_value field.slot
+       extract  | grove_roles/field_extract field slot read
+       put      | grove_roles/field_put field slot write
+     = members=row[rex]
+       *
+         (grove_emit/decl "value_type" type)
+         (grove_emit/decl "read" read)
+         (grove_emit/decl "write" write)
+         (grove_emit/decl "contract" contract)
+         (grove_emit/decl "extract" extract)
+         (grove_emit/decl "put" put)
+     | grove_emit/decl field.name (rex/group members)
+   + schema_code
+     \ shape=grove_roles/shape
+     ^ rex
+     = fields
+       | shape.fields.map
+       \ field=_
+       = w             | rex/word "grove_role_field"
+         nm            | rex/cord field.name
+         sl            | grove_roles/path_value field.slot
+         opt           | rex/word (? field.optional "1" "0")
+         kids=row[rex] [w nm sl opt]
+       | rex/rune "|" kids
+     = w             | rex/word "grove_role_schema"
+       f_ty          | rex/word "grove_role_field"
+       f_r           | grove_emit/row_of f_ty fields.row
+       n_r           | grove_roles/need_value shape.need
+       kids=row[rex] [w f_r n_r]
+     | rex/rune "|" kids
+   + read_step
+     \ role=rex next=rex field=grove_roles/field
+     ^ rex
+     = p=row[str] ["fields" field.name "extract"]
+       extract    | grove_roles/member p role
+       value      | rex/paren [extract (rex/word "card")]
+       g0         | grove_emit/prop field.name value
+       guard      g0.with_span(field.span)
+     | rex/group [guard next]
+   + patch_step
+     \ role=rex card=rex field=grove_roles/field
+     ^ rex
+     = p=row[str]    ["fields" field.name "put"]
+       put           | grove_roles/member p role
+       val           | rex/dot (rex/word field.name) (rex/word "value")
+       kids=row[rex] [put val card]
+     | rex/rune "|" kids
+   + code
+     \ span=rex/source_span name=str shape=grove_roles/shape
+     ^ row[rex]
+     | grove_roles/code_at span (rex/path [name]) shape
+   + code_from_to
+     \ span=rex/source_span role=rex shape=grove_roles/shape need=rex
+     ^ {* rex rex}
+     = card   | rex/word "card"
+       val_w  | rex/word "value"
+       myth_w | rex/word "myth"
+       names  shape.fields.map(\ field=_ rex/word(field.name))
+       ctor   | rex/paren names.cons(role).snoc(card).row
+       finish | grove_emit/some ctor
+       step   | grove_roles/read_step role
+       chain  shape.fields.reverse.fold(finish step)
+       pres_p | rex/path ["grove_role_runtime" "present"]
+       miss   | grove_emit/not_ (rex/paren [pres_p need card])
+       p_card | grove_emit/bind "card" myth_w
+       r_from | grove_emit/tapp "maybe" role
+       b_from | grove_emit/if_ miss grove_emit/none chain
+       from   | grove_emit/fun [p_card] r_from [b_from]
+       base   | rex/dot (rex/word "extra") val_w
+       patch  shape.fields.fold(base grove_roles/patch_step(role))
+       p_val  | grove_emit/bind "value" role
+       r_to   | grove_emit/tapp "maybe" myth_w
+       l_card | grove_emit/let_ "card" patch
+       s_card | grove_emit/some card
+       b_to   | grove_emit/if_ miss grove_emit/none s_card
+       to     | grove_emit/fun [p_val] r_to [l_card b_to]
+     (* (grove_emit/located span from) (grove_emit/located span to))
+   + code_codecs
+     \ span=rex/source_span role=rex
+     ^ {* rex rex rex}
+     = raw    | rex/word "raw"
+       val_w  | rex/word "value"
+       pail_w | rex/word "pail"
+       p_raw  | grove_emit/bind "raw" pail_w
+       r_m    | grove_emit/tapp "maybe" role
+       pat    | grove_emit/bind "value" role
+       g_raw  | grove_emit/guard pat raw grove_emit/none
+       s_val  | grove_emit/some val_w
+       read   | grove_emit/fun [p_raw] r_m [g_raw s_val]
+       p_w    | grove_emit/bind "raw" role
+       write  | grove_emit/fun [p_w] pail_w [raw]
+       of_ty  | rex/path ["curb" "of_type"]
+       con    | rex/paren [of_ty (grove_emit/reflect role)]
+     *
+       (grove_emit/located span read)
+       (grove_emit/located span write)
+       (grove_emit/located span con)
+   + code_spec
+     \ shape=grove_roles/shape need=rex
+     ^ rex
+     = contracts
+       | shape.fields.map
+       \ field=_
+       = sl | grove_roles/path_value field.slot
+         ct | grove_roles/member ["contract"] field.codec
+       | grove_emit/tuple [sl ct]
+     = pair_k  [(rex/word "path") (rex/word "curb")]
+       pair_ty | grove_emit/tuple_ty pair_k
+       c_row   | grove_emit/row_of pair_ty contracts.row
+       sp_p    | rex/path ["grove_role_runtime" "spec"]
+     | rex/rune "|" [sp_p c_row need]
+   + code_at
+     \ span=rex/source_span role=rex shape=grove_roles/shape
+     ^ row[rex]
+     = fields
+       | shape.fields.map
+       \ field=_
+       = m_ty | grove_emit/tapp "maybe" field.type
+         type (? field.optional m_ty field.type)
+       | grove_emit/bind field.name type
+     = extra  | grove_emit/bind "extra" (rex/word "myth")
+       record | grove_emit/record fields.snoc(extra).row
+       need   | grove_roles/need_value shape.need
+       spec   | grove_roles/code_spec shape need
+       f_rex  shape.fields.map(grove_roles/field_code).row
+     = {* from=_ to=_} | grove_roles/code_from_to span role shape need
+     = {* read=_ write=_ contract=_} | grove_roles/code_codecs span role
+     *
+       record
+       (grove_emit/decl "fields" (rex/group f_rex))
+       (grove_emit/decl "schema" (grove_roles/schema_code shape))
+       (grove_emit/decl "spec" spec)
+       (grove_emit/decl "from_myth" from)
+       (grove_emit/decl "to_myth" to)
+       (grove_emit/decl "read" read)
+       (grove_emit/decl "write" write)
+       (grove_emit/decl "contract" contract)
+   + prepare_decl
+     \ span=rex/source_span name=grove/name text=str
+       body=list[grove/statement] shape=grove_roles/shape
+     ^ grove/item
+     = word    | rex/word text
+       schema  | grove_roles/member ["schema"] word
+       r_slot  | rex/cord (path_show system_vocabulary/grove/role)
+       rc_path | path_show system_vocabulary/grove/role_contract
+       rc_slot | rex/cord rc_path
+       spec    | grove_roles/member ["spec"] word
+       trees   | grove_roles/code span text shape
+       prop    | grove/property span r_slot schema
+       con     | grove/property span rc_slot spec
+     | grove/wrap_decl span name body (list/one con).cons(prop) trees
+   + prepare
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error grove/document]
+     = pass
+       \ span=rex/source_span name=grove/name text=str
+         body=list[grove/statement]
+       ^ either[grove/error grove/item]
+       < shape=_
+         | grove_roles/analyze root doc lookup row[str]/empty text body
+       | ./ok (grove_roles/prepare_decl span name text body shape)
+     | grove/prepare_tagged ./role "Roles need a name." pass doc

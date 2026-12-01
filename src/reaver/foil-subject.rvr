@@ -3,6 +3,7 @@
 
 (#bind reef (#module reef))
 (#import reef)
+(#bind bst (#module bst))
 (#bind cairn (#module cairn))
 (#import cairn)
 
@@ -10,9 +11,6 @@
 (#import newtype)
 
 (#bind contexts (#module foil-context))
-
-(#bind print (#module print))
-(#import print)
 
 ;;; TC nodes ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;
@@ -76,18 +74,34 @@
 (define tc-const-val TcConst.val)
 (define tc-cparam $TcCparam)
 (define tc-cparam-name TcCparam.name)
+;; Walk only TC expression children (never tc-ty at slot 0, metadata, or patterns)
+;; so const-parameter scans never traverse type trees or allocate index rows.
+(define (tc-any-cparam? pred x)
+  (define (go node)
+    (Ifz (IsApp node)
+      0
+      (let ((tag (Hd node)))
+        (cond
+          ((Eq tag "TC_CPARAM") (pred node))
+          ((Eq tag "TC_APP") (Or (go (TcApp.f node)) (go (TcApp.x node))))
+          ((Eq tag "TC_LAM") (go (TcLam.body node)))
+          ((Eq tag "TC_ROW") (any go (TcRow.items node)))
+          ((Eq tag "TC_LET")
+            (Or (any go (TcLetrec.binds node)) (go (TcLetrec.body node))))
+          ((Eq tag "TC_MATCH")
+            (Or (go (TcMatch.scrut node))
+              (Or (any go (TcMatch.arms node))
+                (let ((f (TcMatch.fall node))) (And f (go f))))))
+          ((Eq tag "TC_ARM") (go (TcArm.val node)))
+          ((Eq tag "TC_DEMAND") (go (TcDemand.val node)))
+          ((Eq tag "TC_BEFORE")
+            (Or (go (TcBefore.val node)) (go (TcBefore.body node))))
+          (else 0)))))
+  (go x))
 (define (tc-has-cparam? x)
-  (If (IsApp x)
-    (If (typed-value? TcCparam x)
-      1
-      (any tc-has-cparam? (gen (Sz x) (lambda (i) (Ix i x)))))
-    0))
+  (tc-any-cparam? (lambda (_) 1) x))
 (define (tc-uses-cparam? name x)
-  (If (IsApp x)
-    (If (typed-value? TcCparam x)
-      (Eq name (TcCparam.name x))
-      (any (tc-uses-cparam? name) (gen (Sz x) (lambda (i) (Ix i x)))))
-    0))
+  (tc-any-cparam? (lambda (node) (Eq name (TcCparam.name node))) x))
 (define tc-ffi $TcFfi)
 (define tc-ffi-val TcFfi.val)
 (define tc-app $TcApp)
@@ -202,6 +216,113 @@
 (define (sut-find key sut)
   (search-layers (lambda (layer) (getax key (sut-ax layer))) sut))
 
+;; Collect unique imported layers (excluding head) in exact DFS search-layers
+;; priority order (newest import first, deduplicating pins).
+;; Dedup with Equal (never a BST): Equal on iced pins is an O(1) hash check,
+;; whereas cmp-total unpins unequal pins and walks both entire Subject tries.
+(define (sut-import-layers sut)
+  (define (walk seen pending acc)
+    (Ifz (Sz pending) (rowify (lrev acc))
+      (let ((pin (_0 pending)) (rest (drop 1 pending)))
+        (If (includes (Equal pin) seen)
+          (walk seen rest acc)
+          (let ((layer (Unpin pin)))
+            (walk (snoc pin seen)
+              (Weld (sut-prevs layer) rest)
+              (lcons layer acc)))))))
+  (walk [] (sut-prevs sut) 0))
+
+;; make-import-finder :: Subject -> (Path -> Maybe (Pin Entry))
+;;
+;; Build a prefix-indexed lookup closure over `sut`'s imported layers once per
+;; compilation.  Each unique import layer's top 1-2 trie edges are indexed into:
+;;   - `by-mod`:  Row [mod-pin  (Row SubTrie)] for "foil-module" roots (O(1) pin Equal)
+;;   - `by-unit`: Row [unit-pin (Row SubTrie)] for "foil-unit"   roots (O(1) pin Equal)
+;;   - `by-p1`:   seg0 (cord) -> Row SubTrie   for all other top-level prefixes (Nat Cmp)
+;;   - `root-val`: Maybe (Pin Entry) for the empty path
+;; Preserves exact DFS priority order while reducing O(layers) failed AX walks
+;; per lookup to O(1) prefix dispatch (zero Slice/Weld/DFS/Pin-Unpin on lookup).
+(define (make-import-finder sut)
+  (define layers (sut-import-layers sut))
+  (define (snoc-sub key sub tbl)
+    (bst:bst-ups key [] (lambda (old) (snoc sub old)) tbl))
+  (define (snoc-pin pin sub rows)
+    (define n (Sz rows))
+    (define (go i)
+      (If (Ge i n)
+        (snoc [pin [sub]] rows)
+        (let ((entry (Ix i rows)))
+          (If (Equal pin (_0 entry))
+            (Up i [pin (snoc sub (_1 entry))] rows)
+            (go (Inc i))))))
+    (go 0))
+  (define (index-layer st layer)
+    (define ax (sut-ax layer))
+    (define rv (If (_3 st) (_3 st) (ax-val ax)))
+    (define kids (bst:bst-ltap (ax-kids ax)))
+    (define (walk-c0 bm bu p1 ls)
+      (Ifz ls [bm bu p1 rv]
+        (let* ((kv (_0 ls))
+               (s0 (_0 kv))
+               (c0 (_1 kv)))
+          (cond
+            ((Eq s0 "foil-module")
+              (let* ((p1a (If (ax-val c0) (snoc-sub s0 c0 p1) p1))
+                     (c1s (bst:bst-ltap (ax-kids c0)))
+                     (bma
+                       (lfoldl
+                         (lambda (acc kv1)
+                           (snoc-pin (_0 kv1) (_1 kv1) acc))
+                         bm c1s)))
+                (walk-c0 bma bu p1a (_1 ls))))
+            ((Eq s0 "foil-unit")
+              (let* ((p1a (If (ax-val c0) (snoc-sub s0 c0 p1) p1))
+                     (c1s (bst:bst-ltap (ax-kids c0)))
+                     (bua
+                       (lfoldl
+                         (lambda (acc kv1)
+                           (snoc-pin (_0 kv1) (_1 kv1) acc))
+                         bu c1s)))
+                (walk-c0 bm bua p1a (_1 ls))))
+            (else
+              (walk-c0 bm bu (snoc-sub s0 c0 p1) (_1 ls)))))))
+    (walk-c0 (_0 st) (_1 st) (_2 st) kids))
+  ;; Pin the index so DeepSeq on NewCompiler stops in O(1) instead of walking
+  ;; every imported layer's unpinned sub-tries on every elaboration pass.
+  (define idx-pin (Pin (foldl index-layer [[] [] bst:E 0] layers)))
+  (define (probe-subs start key subs)
+    (define n (Sz subs))
+    (define (go i)
+      (If (Ge i n) 0
+        (let ((hit (getax-from start key (Ix i subs))))
+          (If hit hit (go (Inc i))))))
+    (go 0))
+  (define (probe-pins p key rows)
+    (define n (Sz rows))
+    (define (go i)
+      (If (Ge i n) 0
+        (let ((entry (Ix i rows)))
+          (If (Equal p (_0 entry))
+            (probe-subs 2 key (_1 entry))
+            (go (Inc i))))))
+    (go 0))
+  (Ifz (Sz layers)
+    (lambda (key) 0)
+    (lambda (key)
+      (define idx (Unpin idx-pin))
+      (define n (If (IsApp key) (Sz key) 0))
+      (Ifz n
+        (_3 idx)
+        (let ((s0 (Ix 0 key)))
+          (cond
+            ((And (Ge n 2) (Eq s0 "foil-module"))
+              (probe-pins (Ix 1 key) key (_0 idx)))
+            ((And (Ge n 2) (Eq s0 "foil-unit"))
+              (probe-pins (Ix 1 key) key (_1 idx)))
+            (else
+              (let ((hit (bst:bst-search s0 (_2 idx))))
+                (If hit (probe-subs 1 key (_0 hit)) 0)))))))))
+
 ;; Every layer subject reachable through the chain (head, then each
 ;; import DAG), for the order-flattening consumers.
 (define (sut-layers sut)
@@ -278,33 +399,69 @@
 ;; to serve a few lookups; this costs the mounts once and a few gets per
 ;; lookup.  A head carrying any other kind of mark must use vis-aliases.
 (define (mount-aliases mounts vis)
-  (define spells
-    (foldl (lambda (out pair)
-      (If (includes (Equal (_1 pair)) out) out (snoc (_1 pair) out))) [] mounts))
-  (define by-root
-    (foldl (lambda (out pair)
-      (define known (fall [] (getax (_0 pair) out)))
-      (If (includes (Equal (_1 pair)) known) out
-        (putax (_0 pair) (snoc (_1 pair) known) out))) empty-ax mounts))
-  (define lengths
-    (foldl (lambda (out pair)
-      (define n (Sz (_0 pair)))
-      (If (includes (Eq n) out) out (snoc n out))) [] mounts))
-  (define (below canonical)
-    (foldl (lambda (out n)
-      (If (Gt n (Sz canonical)) out
-        (foldl (lambda (found spell) (snoc (Weld spell (drop n canonical)) found))
-          out (fall [] (getax (take n canonical) by-root))))) [] lengths))
-  (define (candidates canonical)
-    (foldl (lambda (out spell) (snoc (Weld spell canonical) out))
-      (snoc canonical (below canonical)) spells))
+  ;; Precompute non-empty spells paired with their sub-trie in `vis` so misses
+  ;; exit in 1 BST lookup without allocating (Weld spell canonical).
+  ;; Pin the precomputed tables (which reference sub-tries of `vis`) so
+  ;; DeepSeq on NewCompiler stops in O(1) instead of re-traversing `vis`.
+  (define tables-pin
+    (Pin
+      (let* ((spells-raw
+               (foldl (lambda (out pair)
+                 (define sp (_1 pair))
+                 (If (Or (Ifz (If (IsApp sp) (Sz sp) 0) 1 0) (includes (Equal sp) out))
+                   out (snoc sp out))) [] mounts))
+             (spell-subs
+               (Ifz vis []
+                 (foldl (lambda (out sp)
+                   (define sub (dipax-maybe sp vis))
+                   (If sub (snoc [sp sub] out) out)) [] spells-raw)))
+             (by-root
+               (Ifz vis empty-ax
+                 (foldl (lambda (out pair)
+                   (define root (_0 pair))
+                   (define sp (_1 pair))
+                   (define sub (dipax-maybe sp vis))
+                   (Ifz sub out
+                     (let ((known (fall [] (getax root out))))
+                       (If (includes (lambda (e) (Equal sp (_0 e))) known) out
+                         (putax root (snoc [sp sub] known) out))))) empty-ax mounts)))
+             (lengths
+               (foldl (lambda (out pair)
+                 (define n (Sz (_0 pair)))
+                 (If (includes (Eq n) out) out (snoc n out))) [] mounts)))
+        [by-root lengths spell-subs])))
+  (define vis-pin (Pin vis))
   (Ifz vis
     (lambda (canonical) [])
     (lambda (canonical)
-      (foldl (lambda (row written)
-        (define hit (getax written vis))
-        (If (And hit (Equal canonical (_0 hit))) (insert-written written row) row))
-        [] (candidates canonical)))))
+      (define v (Unpin vis-pin))
+      (define tbl (Unpin tables-pin))
+      (define by-root (_0 tbl))
+      (define lengths (_1 tbl))
+      (define spell-subs (_2 tbl))
+      (define clen (If (IsApp canonical) (Sz canonical) 0))
+      ;; 1. Exact self-spelling `canonical`
+      (define h0 (getax canonical v))
+      (define r0
+        (If (And h0 (Equal canonical (_0 h0))) [canonical] []))
+      ;; 2. Mounted prefixes matching a root prefix of `canonical`
+      (define r1
+        (foldl (lambda (row n)
+          (If (Gt n clen) row
+            (foldl (lambda (acc entry)
+              (define hit (getax-from n canonical (_1 entry)))
+              (If (And hit (Equal canonical (_0 hit)))
+                (insert-written (Weld (_0 entry) (drop n canonical)) acc)
+                acc))
+              row (fall [] (getax (take n canonical) by-root)))))
+          r0 lengths))
+      ;; 3. Non-empty spells over full `canonical` (zero Weld on miss)
+      (foldl (lambda (acc entry)
+        (define hit (getax canonical (_1 entry)))
+        (If (And hit (Equal canonical (_0 hit)))
+          (insert-written (Weld (_0 entry) canonical) acc)
+          acc))
+        r1 spell-subs))))
 
 ;; Construct only the current format.
 (define (make-subject ax) ($Subject ax 0 0 [] 0 0 0 0 0 0 0))
@@ -608,6 +765,14 @@ assert(ty-var-path? ["ty-var" "v"])
 (define (got-entry-tc path sut)
   (entry-tc path (got-entry path sut)))
 
+(define (is-print-char? c)
+  (Or (And (Ge c 32) (And (Le c 126) (Ne c 34)))
+      (Or (Eq c 9) (Eq c 10))))
+
+(define (print-nat x)
+  (If (And (IsNat x) (And (Gt (Bytes x) 1) (str-all is-print-char? x)))
+      x (showNat x)))
+
 (define (print-path x)
   (foldl strWeld "" (map (cork print-nat (strWeld "/")) x)))
 
@@ -646,7 +811,7 @@ assert(ty-var-path? ["ty-var" "v"])
 (define (resolve-source-path path sut)
   (define visible (sut-visible sut))
   (Ifz visible (error "source-resolution-requires-visibility")
-    (let ((hit (getax (Weld (sut-root sut) path) visible)))
+    (let ((hit (getax-prefix (sut-root sut) path visible)))
       (If hit (_0 hit) ["/foil-env/unbound"]))))
 
 (define (canon-path path sut)
@@ -658,7 +823,7 @@ assert(ty-var-path? ["ty-var" "v"])
     (define root (sut-root sut))
     (If (Nil vis)
       0
-      (let ((hit (getax (Weld root p) vis)))
+      (let ((hit (getax-prefix root p vis)))
         (Ifz hit
           ;; The compiler snapshots its trusted substrate into this same
           ;; visibility index before overlaying hidden import storage.  A miss
@@ -802,6 +967,7 @@ assert(ty-var-path? ["ty-var" "v"])
  mount-aliases
  sut-lazy
  sut-find
+ make-import-finder
  require-subject
  make-subject
  subject-order

@@ -5,7 +5,7 @@ Never accepts a bare URL or a user snapshot. Start a fresh runtime with
 debug-grove-runtime.py, then pass its manifest. Timings are observations, not
 cross-machine pass thresholds; namespace mutation and contract drift are errors.
 """
-from tool_context import CORE, EXTRAS, BAG, fixture_repository
+from tool_context import CORE, EXTRAS, BAG
 import argparse
 import concurrent.futures
 from html.parser import HTMLParser

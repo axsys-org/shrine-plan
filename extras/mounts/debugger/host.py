@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import urllib.request
+import urllib.error
 
 
 def prepare(root, work, check, cleanup, context):
@@ -65,7 +66,18 @@ def check(url, node, timeout):
         with urllib.request.urlopen(url + '/' + asset, timeout=timeout) as response:
             assert response.status == 200
             assert hashlib.sha256(response.read()).hexdigest() == _expected_assets[source]
-    for scope in ('workspace', 'outline', 'preview'):
-        with urllib.request.urlopen(url + '/debug/' + node + '?scope=' + scope, timeout=timeout) as response:
+    for path in ('/debug/' + node, '/debug/' + node + '/log?limit=2',
+                 *('/debug/' + node + '?scope=' + scope
+                   for scope in ('workspace', 'outline', 'preview'))):
+        with urllib.request.urlopen(url + path, timeout=timeout) as response:
+            assert response.headers['Content-Type'] == 'text/html; charset=utf-8'
             assert 'data-grove-contract="debugger/v1"' in response.read().decode()
+    for path in ('/debug/' + node + '/log?limit=41',
+                 '/debug-read/value?bad=1', '/debug-read/physical?bad=1'):
+        try:
+            urllib.request.urlopen(url + path, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400, (path, error.code)
+        else:
+            raise AssertionError('Malformed read accepted: ' + path)
     assert checkpoint() == before, 'Inspection must not append journal events or HTTP records'
