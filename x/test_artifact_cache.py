@@ -1,8 +1,10 @@
-"""Content-validated Foil compilation snapshots. Never persist test execution.
+"""Native-persistence Foil build arena powered by foil-incremental.
 
-One locked, atomically published generation per compiler/adapter/system identity.
-Ordinary Foil edits invalidate the changed modules and their recorded dependents
-inside foil-test-cache. All other compilation inputs invalidate the namespace.
+One locked, atomically promoted arena per compiler/adapter/system identity.
+The system itself (foil-incremental:prepare-fresh) validates Rex sources,
+modules.tsv ownership, system/compiler keys, and iced dependency subject pins
+directly inside the persisted arena. Python only keeps a fast content digest
+for no-op cache hits and never computes dependency invalidation.
 """
 import fcntl
 import hashlib
@@ -15,6 +17,8 @@ import time
 
 import test_runner as runner
 
+DIRTY_EVENT = re.compile(r'^\("TEST-DIRTY"\s+' + runner.ATOM + r'\)', re.M)
+
 
 def inputs(source, template, wisp):
     source = Path(source)
@@ -22,7 +26,7 @@ def inputs(source, template, wisp):
     if (template / 'ready').read_text() != runner.compiler_key(wisp, source):
         raise RuntimeError('Frozen compiler inputs differ from staged compiler; rerun tests')
     modules = {}
-    namespace = hashlib.sha256(b'foil-test-snapshot/v1\0')
+    namespace = hashlib.sha256(b'foil-test-snapshot/v2-incremental\0')
     namespace.update((template / 'ready').read_bytes())
     namespace.update(Path(__file__).read_bytes())
     namespace.update(Path(runner.__file__).read_bytes())
@@ -46,18 +50,25 @@ def inputs(source, template, wisp):
     return namespace.hexdigest(), modules
 
 
-def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False, fresh=False):
-    """Copy a validated prepared snapshot to destination; return build evidence.
+def _modules_digest(hashes):
+    h = hashlib.sha256()
+    for name, digest in sorted(hashes.items()):
+        h.update(name.encode() + b'\0' + digest.encode() + b'\0')
+    return h.hexdigest()
 
-    When destination is None, keep the validated generation path in info['snapshot']
+
+def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False, fresh=False):
+    """Sync the persisted incremental Foil arena and optionally clone to destination.
+
+    When destination is None, keep the validated arena path in info['snapshot']
     and its lock in info['lock'] so callers can clone it into multiple workers under
     LOCK_SH without repeating preparation.
     A failed preparation raises without moving current.json. Callers may run
     the ordinary uncached adapter to preserve its per-module error reporting.
-    The lock also protects readers copying the selected immutable generation.
     """
     started = time.perf_counter()
     key, hashes = inputs(source, template, wisp)
+    source_digest = _modules_digest(hashes)
     namespace = runner.ROOT / '.check/test-artifacts' / key
     namespace.mkdir(parents=True, exist_ok=True)
     lock_path = namespace / 'lock'
@@ -65,10 +76,9 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
         fcntl.flock(lock, fcntl.LOCK_EX)
         pointer = namespace / 'current.json'
         previous = json.loads(pointer.read_text()) if pointer.exists() and not fresh else None
-        changed = sorted(name for name in hashes.keys() | (previous['hashes'].keys() if previous else set())
-                         if not previous or hashes.get(name) != previous['hashes'].get(name))
-        hit = bool(previous and not changed and set(targets) <= set(previous['targets']))
-        info = dict(key=key, hit=hit, changed=changed, compiled=0, runtime=[], process_seconds=0)
+        hit = bool(previous and previous.get('source_digest') == source_digest
+                   and set(targets) <= set(previous['targets']))
+        info = dict(key=key, hit=hit, dirty=[], compiled=0, runtime=[], process_seconds=0)
         if hit:
             generation = namespace / previous['generation']
             info['artifacts'] = previous['artifacts']
@@ -85,15 +95,15 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 loads = ['(#bind fixture_std (#module std))', '(#import fixture_std)',
                          '(#bind fixture_builder (#module foil-test-cache))',
                          '(#bind runner (#module foil-test-runner))',
-                         '(define fixture_cache (Pin 0))']
+                         '(define fixture_cache (Pin fixture_builder:empty-images))']
                 if phase_timings:
                     lines.append(timing.mark('begin', 'module.load', 'fixture-adapter'))
                 lines.extend(loads)
                 if phase_timings:
                     lines.append(timing.mark('end', 'module.load', 'fixture-adapter'))
             row = lambda names: '[' + ' '.join(runner.rvr_string(n) for n in names) + ']'
-            lines.append('(define fixture_cache (Pin (fixture_builder:build (Unpin fixture_cache) '
-                         + row(changed if previous else []) + ' ' + row(targets) + ')))')
+            lines.append('(define fixture_cache (Pin (fixture_builder:sync (Unpin fixture_cache) '
+                         + row(targets) + ')))')
             if phase_timings:
                 lines.append(timing.mark('end', 'runtime.group', 'preparation'))
             lines.append('(print "TEST-RUN-DONE")')
@@ -105,18 +115,20 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             if not runner.verdict(log, code, complete)[0] or len(counts) != 1:
                 shutil.rmtree(generation / 'snap')
                 raise RuntimeError(f'Test artifact preparation failed: {generation}/out.log')
+            dirty = [runner.decode_atom(m.group(1)) for m in DIRTY_EVENT.finditer(log)]
             info.update(compiled=int(runner.decode_atom(counts[0][0])),
-                        artifacts=int(runner.decode_atom(counts[0][1])), process_seconds=seconds,
+                        artifacts=int(runner.decode_atom(counts[0][1])),
+                        dirty=dirty, process_seconds=seconds,
                         log=str(generation / 'out.log'))
             if phase_timings:
                 info['runtime'] = timing.parse(runner.report_log(generation / 'out.log'))
-            manifest = dict(generation=generation.name, hashes=hashes, artifacts=info['artifacts'],
-                            targets=sorted(set(targets) | (set(previous['targets']) - set(changed)
-                                                         if previous else set())))
-            # Only roots requested in this preparation are guaranteed present
-            # after reverse-dependency invalidation.
-            if changed:
-                manifest['targets'] = sorted(set(targets))
+            # Only the requested targets are guaranteed synced with current sources
+            # if anything changed; when unchanged (0 dirty), prior targets stay valid.
+            synced_targets = sorted(set(targets) | (set(previous['targets'])
+                                                    if previous and previous.get('source_digest') == source_digest
+                                                    else set()))
+            manifest = dict(generation=generation.name, source_digest=source_digest,
+                            artifacts=info['artifacts'], targets=synced_targets, dirty=dirty)
             pending = generation / 'manifest.json'
             pending.write_text(json.dumps(manifest, indent=2) + '\n')
             pending.replace(pointer)
@@ -129,8 +141,7 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             info['snapshot_copy_seconds'] = time.perf_counter() - copying
         else:
             info['snapshot_copy_seconds'] = 0.0
-        # Successful old arenas are no longer needed. Keep their small logs
-        # for result links, and remove snapshots only while holding the lock.
+        # Keep only the active generation's arena; old logs stay for diagnostics.
         for old in namespace.glob('generation-*/snap'):
             if old.parent != generation:
                 shutil.rmtree(old)

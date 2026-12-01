@@ -109,6 +109,13 @@ class ProtocolTests(unittest.TestCase):
         serial = runner.plan_work_items(native + slow, jobs=1)
         self.assertEqual(len(serial), 2)
 
+    def test_dirty_event_parsing(self):
+        import test_artifact_cache as cache
+        log = '("TEST-DIRTY" "stdlib/json")\n("TEST-DIRTY" "tests/json")\n("TEST-CACHE" "2" "144")\n'
+        dirty = [runner.decode_atom(m.group(1)) for m in cache.DIRTY_EVENT.finditer(log)]
+        self.assertEqual(dirty, ['stdlib/json', 'tests/json'])
+        self.assertTrue(runner.verdict(log + runner.DONE + '\n', 0)[0])
+
     def test_doctests_count_and_locate_the_frozen_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -705,6 +705,8 @@ def main():
     parser.add_argument('--fresh', action='store_true')
     parser.add_argument('--no-incremental', action='store_true',
                         help='Compile Foil fixtures/doctests in every worker, bypassing artifact reuse.')
+    parser.add_argument('--affected', action='store_true',
+                        help='Run only Foil native/doctest suites whose modules were dirty in foil-incremental.')
     parser.add_argument('--phase-timings', action='store_true',
                         help='Time frozen worker phases; command suites have host timings only.')
     parser.add_argument('--jobs', type=int, default=default_jobs())
@@ -712,6 +714,8 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1 or args.timeout is not None and args.timeout <= 0:
         parser.error('jobs and timeout must be positive')
+    if args.affected and args.no_incremental:
+        parser.error('--affected requires incremental artifact preparation')
     suites = inventory()
     if args.list:
         for s in suites:
@@ -727,6 +731,8 @@ def main():
             if not matches:
                 parser.error('unknown suite/group: ' + choice)
             selected.extend(s for s in matches if s not in selected)
+    elif args.affected:
+        selected = [s for s in suites if s['enabled'] and s['kind'] in ('native', 'docs')]
     else:
         selected = [s for s in suites if s['enabled'] and (s['fast'] or not args.fast)]
     wisp = os.environ.get('WISP') or shutil.which('wisp') or str(ROOT / 'wisp')
@@ -785,6 +791,13 @@ def main():
             for f in fixture_futures:
                 fx, tmpl = f.result()
                 staged_fixtures[fx] = tmpl
+    if args.affected and prepared_artifact is not None and 'error' not in prepared_artifact:
+        dirty = set(prepared_artifact.get('dirty', []))
+        filtered = [s for s in selected if s['kind'] not in ('native', 'docs') or s['target'] in dirty]
+        skipped = len(selected) - len(filtered)
+        print(f'Affected: running {len(filtered)} suites ({len(dirty)} dirty modules, {skipped} unchanged skipped)',
+              flush=True)
+        work_items = plan_work_items(filtered, args.jobs)
     phases = {'compiler_seconds': round(time.monotonic() - started, 3), 'jobs': args.jobs}
     if prepared_artifact is not None:
         phases['artifact_prepare_seconds'] = round(prepared_artifact.get('prepare_seconds', 0), 3)
