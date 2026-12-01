@@ -40,7 +40,7 @@ Four layers, one direction of motion, no layer invents a word the one beneath it
   kind of edge a hop is, is what holds it. Nothing drawn is stored.
 
 That is the whole kernel surface this product uses. No second store, no index service, no overlay language, no
-supervisor card, no view cache: each of those was a wrapper around something the kernel already did, and each
+helm card, no view cache: each of those was a wrapper around something the kernel already did, and each
 was cut. Native means fewer spellings, not more.
 
 ## 2. The scheme: the front line

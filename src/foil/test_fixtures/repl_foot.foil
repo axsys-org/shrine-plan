@@ -1,0 +1,109 @@
+~~ next
+-* '/stdlib/runtime
+
+ ' Evaluators for host-driven actor and real-stdio acceptance tests.
+ ' This module is staged only by the REPL test harness, never by Eden.
+
+ + repl_fixture
+   + context
+     @ self=iota handler=nat bindings=row[repl_language/binding]
+
+   + initial
+     \ self=iota handler=nat
+     ^ :/context
+     | :/context self handler row[repl_language/binding]/empty
+
+   + busy
+     \ n=nat
+     ^ nat
+     % remaining=nat n
+     ? (eq remaining 0) 0
+     | _ remaining.dec
+
+   + eval_protocol
+     \ context=:/context
+     ^ {* :/context nat}
+     = h context.handler
+       e repl/fail[{* :/context nat}]
+     = ;id
+       | repl_io/call[nat] h (repl_protocol/request/subscribe)
+     = ;ack
+       | repl_io/call[nat] h (repl_protocol/request/emit "typed chunk")
+     = ;chunk
+       | repl_io/call[maybe[repl_protocol/chunk]] h
+         (repl_protocol/request/next id)
+     = ;latest
+       | repl_io/call[repl_protocol/chunk] h
+         (repl_protocol/request/latest)
+     = ;status
+       | repl_io/call[repl_protocol/status] h
+         (repl_protocol/request/status)
+     = ;closed
+       | repl_io/call[nat] h (repl_protocol/request/unsubscribe id)
+     > {./some received=_} chunk (e "unexpected subscription EOF")
+     ? (not (and (eq ack 0) (eq closed 0)))
+       | e "invalid acknowledgement"
+     ? (not (equal received latest))
+       | e "latest chunk differs"
+     ? (not (equal status.latest latest))
+       | e "status chunk differs"
+     ? (not (equal received.text "typed chunk"))
+       | e "invalid chunk text"
+     (* context 1)
+
+   + eval_external_fail
+     \ context=:/context
+     ^ {* :/context nat}
+     = e        repl/fail[{* :/context nat}]
+       rec      | myth/sing ['value] (pails/n 73)
+       dst=path [context.self 'external]
+       tsk      | task/vine dst (writ/make rec)
+       qry      | feet/query/commit ./none [tsk]
+       req      | feet/request '/repl/external qry
+     = ;reply
+       | repl_io/namespace context.handler req
+     > result=feet/result/committed reply.body
+       | e "expected namespace acknowledgement"
+     ? result.err.is_some (e "namespace write rejected")
+     | e "after external mutation"
+
+   + eval
+     \ context=:/context text=str
+     ^ {* :/context nat}
+     ? (equal text "typed-protocol") (:/eval_protocol context)
+     ? (equal text "external-fail") (:/eval_external_fail context)
+     ? (equal text "slow") (* context (:/busy 1000000000))
+     = {* bindings=_ value=_}
+       | repl_language/eval context.bindings text
+     (* (:/context context.self context.handler bindings) value)
+
+   + show
+     \ result=either[any nat]
+     ^ str
+     ? result
+       > {./ok value=_} value.show
+       > {./err reason=_} | repl/error_text reason
+
+   + install_effects
+     \ server=nat self=iota
+     ^ path
+     | repl_foot/install_with[:/context nat] server self
+       :/eval :/show (:/initial self) 1
+
+   + flood
+     \ context=unit text=str
+     ^ {* unit str}
+     (* context (str/repeat 1048576 "z"))
+
+   + show_text
+     \ result=either[any str]
+     ^ str
+     ? result
+       > {./ok text=_} text
+       > {./err reason=_} | repl/error_text reason
+
+   + install_stdio
+     \ server=nat self=iota
+     ^ path
+     | repl_foot/install_with[unit str] server self
+       :/flood :/show_text (\ ignored=nat ./unit) 1

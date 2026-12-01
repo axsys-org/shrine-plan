@@ -16,12 +16,9 @@
 (#bind core (#module foil-type-core))
 (#import core)
 
-(#bind typed-reaver (#module typed-reaver))
-(#import typed-reaver)
-
 (#bind quip (#module quip))
-(#bind native-http (#module http-client))
 (#bind bat (#module bat))
+(#bind crypto (#module crypto))
 (#bind rex (#module rex))
 (#bind shrine-brand (#module shrine-brand))
 (#bind cairn (#module cairn))
@@ -88,6 +85,10 @@
                  (nt:trow-item "buffer" (row-of (nt:tnat 0)))])]
     (either-of (nt:tnat 0) fetch-response-ty)))
 (define binary-nat-ty (nt:tfun [(nt:tnat 0) (nt:tnat 0)] (nt:tnat 0)))
+(define pin-ty
+  (core:quantify ["a"] (nt:tfun [(nt:type-var "a")] (nt:tpin (nt:type-var "a")))))
+(define unpin-ty
+  (core:quantify ["a"] (nt:tfun [(nt:tpin (nt:type-var "a"))] (nt:type-var "a"))))
 (define ternary-nat-ty
   (nt:tfun [(nt:tnat 0) (nt:tnat 0) (nt:tnat 0)] (nt:tnat 0)))
 (define eq-ty (nt:tfun [nt:tany nt:tany] (nt:tnat 0)))
@@ -129,6 +130,10 @@
   (core:quantify ["a"] (nt:tfun [(row-of (nt:type-var "a")) (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
 (define row-cons-ty
   (core:quantify ["a"] (nt:tfun [(nt:type-var "a") (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
+(define row-map-ty
+  (core:quantify ["a" "b"]
+    (nt:tfun [(nt:tfun [(nt:type-var "a")] (nt:type-var "b")) (row-of (nt:type-var "a"))]
+      (row-of (nt:type-var "b")))))
 (define row-filter-ty
   (core:quantify ["a"]
     (nt:tfun [(nt:tfun [(nt:type-var "a")] (nt:tnat 0)) (row-of (nt:type-var "a"))]
@@ -228,11 +233,7 @@
 (define (fit-unspecialized v)
   (error "fit must be specialized: fit[t]"))
 
-(define/typed typed-add (-> (Nat Nat) Nat) Add)
-(define/typed typed-pin (All (a) (-> (a) (Pin a))) Pin)
-(define/typed typed-unpin (All (a) (-> ((Pin a)) a)) Unpin)
-
-(define/typed (uint-add-m y x) (-> (UInt UInt) UInt) (Add x y))
+(define (uint-add-m y x) (Add x y))
 (define (uint-sub-m y x) (Sub x y))
 (define (uint-mul-m y x) (Mul x y))
 (define (uint-div-m y x) (Div x y))
@@ -277,17 +278,21 @@
     (Add x (Bex (Dec w)))))
 (define (float-lte w a b)
   (Le (float-key w a) (float-key w b)))
-(define (lte-str-r a b)
+;; Keep the original atoms and read bytes in place. Dividing their tails on
+;; every shared byte copied increasingly large bignums during path ordering.
+;; Check lengths before bytes: an exhausted string precedes even a NUL byte.
+(define (lte-str-bytes-r a b na nb i)
   (cond
-    ((Eq a b) 1)
-    ((Eq a 0) 1)
-    ((Eq b 0) 0)
+    ((Eq i na) 1)
+    ((Eq i nb) 0)
     (else
-      (let ((ab (Mod a 256)) (bb (Mod b 256)))
+      (let ((ab (Load8 i a)) (bb (Load8 i b)))
         (cond
           ((Lt ab bb) 1)
           ((Lt bb ab) 0)
-          (else (lte-str-r (Div a 256) (Div b 256))))))))
+          (else (lte-str-bytes-r a b na nb (Inc i))))))))
+(define (lte-str-r a b)
+  (If (Eq a b) 1 (lte-str-bytes-r a b (Bytes a) (Bytes b) 0)))
 (define (iota-lte a b)
   (define ra (aura-rank-r a))
   (define rb (aura-rank-r b))
@@ -327,9 +332,7 @@
 (define (row-snoc x xs) (snoc x xs))
 (define (row-take n xs) (take n xs))
 (define (row-drop n xs) (drop n xs))
-(define/typed (row-map f xs)
-  (All (a b) (-> ((-> (a) b) (Row a)) (Row b)))
-  (map f xs))
+(define (row-map f xs) (map f xs))
 (define (row-filter f xs) (filter f xs))
 (define (row-fold f z xs) (foldl f z xs))
 (define (row-find f def xs)
@@ -385,13 +388,15 @@
 (define (either-ok x) ("ok" x))
 (define (either-is-err x) (And (IsApp x) (Eq "err" (Hd x))))
 (define (either-is-ok x) (And (IsApp x) (Eq "ok" (Hd x))))
-(define (either-err-val x) (_0 x))
-(define (either-ok-val x) (_0 x))
+(define (either-err-val x)
+  (If (either-is-err x) (_0 x) (error ["either-err-val-on-ok" x])))
+(define (either-ok-val x)
+  (If (either-is-ok x) (_0 x) (error ["either-ok-val-on-err" x])))
 
 (define (native-result r)
   (If (Eq 0 (Hd r)) (either-ok (_0 r)) (either-err (_0 r))))
 (define (foil-try f x) (native-result (Try f x)))
-(define (foil-fetch request config) (native-result (native-http:Fetch request config)))
+(define (foil-fetch request config) (native-result (Fetch request config)))
 
 (define (maybe-some x) (maybe-some-brand x))
 (define maybe-none maybe-none-brand)
@@ -482,17 +487,9 @@
 (define (maybe-is-some x) (And (IsApp x) (Eq maybe-some-brand (Hd x))))
 (define (maybe-is-none x) (Eq maybe-none-brand x))
 
-(define typed-foil-api
-  (provide/foil
-    (typed-add (foil add))
-    (typed-pin (foil pin))
-    (typed-unpin (foil unpin))
-    (uint-add-m (foil uint add))
-    (row-map (foil row map))))
-
-
 (define (insert-uint-methods prefix sut)
   (pipe sut
+    (insert-ffi (Weld prefix ["add"]) uint-add-m binary-uint-ty)
     (insert-ffi (Weld prefix ["sub"]) uint-sub-m binary-uint-ty)
     (insert-ffi (Weld prefix ["mul"]) uint-mul-m binary-uint-ty)
     (insert-ffi (Weld prefix ["div"]) uint-div-m binary-uint-ty)
@@ -510,9 +507,17 @@
 ;;; in lazy children cannot escape the result boundary.
 (define rex-ref (nt:type-ref ["rex"]))
 (define rex-parse-ty (nt:tfun [str-ref] (either-of nt:tany rex-ref)))
+(define rex-parse-with-ty
+  (nt:tfun [str-ref str-ref] (either-of nt:tany rex-ref)))
 (define (foil-rex-parse src)
   (foil-try (lambda (text)
     (define tree (rex:ParseRexFile text))
+    (DeepSeq tree tree)) src))
+;; rex/parse_with mode text: "reaver" (the default discipline) or
+;; "haskell" (the reference implementation's poem rules).
+(define (foil-rex-parse-with mode src)
+  (foil-try (lambda (text)
+    (define tree (rex:ParseRexFileWith mode text))
     (DeepSeq tree tree)) src))
 (define (foil-rex-parse-blocks src)
   (foil-try (lambda (text)
@@ -529,12 +534,13 @@
         (And (Eq 1 (Sz shape)) (Nat (_0 shape)))))
     (maybe-some (_0 shape)) maybe-none))
 
-(define ffi-subject
+(define default-subject
   (pipe (set-sut-root boot-root empty-subject)
     ;; pipe applies bottom-up: these aliases run LAST, over the full
     ;; subject below.
     (install-core-subject)
     (insert-ffi ["rex" "parse"] foil-rex-parse rex-parse-ty)
+    (insert-ffi ["rex" "parse_with"] foil-rex-parse-with rex-parse-with-ty)
     (insert-ffi ["rex" "parse_blocks"] foil-rex-parse-blocks
       (nt:tfun [str-ref] (either-of nt:tany (row-of rex-ref))))
     (insert-ffi ["rex" "parse_block"] foil-rex-parse-block rex-parse-ty)
@@ -552,6 +558,7 @@
     ;; Raw native operations: callers sequence them explicitly. Mailbox
     ;; payloads are untyped; capabilities travel in their separate row.
     (insert-ffi ["Save"] Save save-ty)
+    (insert-ffi ["Ice"] Ice save-ty)
     (insert-ffi ["Spawn"] Spawn spawn-ty)
     (insert-ffi ["Send"] Send send-ty)
     (insert-ffi ["SendCaps"] SendCaps send-caps-ty)
@@ -662,6 +669,9 @@
     ;; version deduplication needs extensional equality of whole myths, so
     ;; expose the runtime's forcing structural comparison separately.
     (insert-ffi ["equal"] Equal equal-ty)
+    (insert-ffi ["add"] Add binary-nat-ty)
+    (insert-ffi ["pin"] Pin pin-ty)
+    (insert-ffi ["unpin"] Unpin unpin-ty)
     (insert-ffi ["sub"] Sub binary-nat-ty)
     (insert-ffi ["lt"] Lt binary-nat-ty)
     (insert-ffi ["le"] Le binary-nat-ty)
@@ -706,6 +716,19 @@
     (insert-ffi ["bat_concat"] bat:bat-concat (nt:tfun [(row-of nt:tany)] nt:tany))
     (insert-ffi ["bat_size"] bat:bat-size str-run-ty)
     (insert-ffi ["bat_flatten"] bat-run str-run-ty)
+    ;; Crypto byte strings are sentinel-terminated bars, carried as nats.
+    ;; Verify preserves the runtime's total false-on-malformed behavior.
+    (insert-ffi ["blake3"] crypto:Blake3 unary-nat-ty)
+    (insert-ffi ["sha256"] crypto:Sha256 unary-nat-ty)
+    (insert-ffi ["blake3_keyed"] crypto:Blake3Keyed binary-nat-ty)
+    (insert-ffi ["hmac_sha256"] crypto:HmacSha256 binary-nat-ty)
+    (insert-ffi ["ed25519_public_key"] crypto:Ed25519PublicKey unary-nat-ty)
+    (insert-ffi ["ed25519_sign"] crypto:Ed25519Sign binary-nat-ty)
+    (insert-ffi ["ed25519_verify"] crypto:Ed25519Verify
+      (nt:tfun [(nt:tnat 0) (nt:tnat 0) (nt:tnat 0)] bool-ty))
+    (insert-ffi ["bat_hash"] crypto:BatHash str-run-ty)
+    (insert-ffi ["pin_hash"] crypto:PinHash rep-nat-ty)
+    (insert-ffi ["pin_bytes"] crypto:PinBytes rep-nat-ty)
     (insert-ffi ["iota_lte"] iota-lte iota-cmp-ty)
     (insert-ffi ["iota_lt"] iota-lt iota-cmp-ty)
     (insert-ffi ["iota_eq"] iota-eq iota-cmp-ty)
@@ -721,7 +744,6 @@
     (insert-ffi ["rep_pin"] IsPin rep-nat-ty)
     (insert-ffi ["rep_law"] IsLaw rep-nat-ty)
     (insert-ffi ["rep_unpin"] Unpin rep-unpin-ty)
-    (insert-ffi ["nat" "add"] uint-add-m binary-uint-ty)
     (insert-uint-methods ["nat"])
     (insert-uint-methods ["uint"])
     (insert-ffi ["unit" "unit"] "/unit" unit-ty)
@@ -735,6 +757,7 @@
     (insert-ffi ["row" "append"] row-weld row-weld-ty)
     (insert-ffi ["row" "cons"] row-cons row-cons-ty)
     (insert-ffi ["row" "snoc"] row-snoc row-cons-ty)
+    (insert-ffi ["row" "map"] row-map row-map-ty)
     (insert-ffi ["row" "filter"] row-filter row-filter-ty)
     (insert-ffi ["row" "fold"] row-fold row-fold-ty)
     (insert-ffi ["row" "find"] row-find row-find-ty)
@@ -781,15 +804,6 @@
     (insert-ffi ["iota" "text"] iota-text iota-text-ty)
     (insert-ffi ["path_show"] path-show path-show-ty)
     (insert-ffi ["path_parse"] path-parse path-parse-ty)))
-
-;; Raw install: the provide/foil boundary wrappers shape-check every
-;; argument and result on every call, adding overhead to primitives.
-;; Keep raw bindings for pin/unpin/add, which the shrine
-;; kernel hits on every namespace-tree edge.  define/typed already
-;; checked the definitions statically; the boundary contract is a
-;; debugging aid, re-enable by swapping back to install-foil-provides.
-(define default-subject
-  (install-foil-provides-raw typed-foil-api ffi-subject))
 
 ;; Host primitives share the selected native type definitions. Adapt only
 ;; the option returned by the host boundary: its payload may itself be an

@@ -49,10 +49,10 @@ epoch. Nothing a view draws is written back.
 
 ## 4. Not in this PR, on purpose
 
-No supervisor card (a batch-read `look` existed; nothing called it), no change to `weft_std` (main's library as
+No helm card (a batch-read `look` existed; nothing called it), no change to `weft_std` (main's library as
 it is), no change under `src/reaver` (the saved-world upgrade pipeline lives outside the tree), no in-memory view
-cache (its only reader was that card). The kept-world keep hook (`helm/supervisor/run_keeping`, from the
-persistence work) is the one supervisor change, twelve lines.
+cache (its only reader was that card). The kept-world keep hook (`helm/run_keeping`, from the
+persistence work) is the one helm change, twelve lines.
 
 ## 5. Mounts and the page (`extras/mounts/mcp`, `extras/mounts/explorer`)
 
@@ -70,7 +70,7 @@ from the checkout on every run, the snapshot is the world's.
 ## Tests
 
 Foil suites under `src/foil/tests`: references, reference reactivity, reference walk, queries, query transport,
-composition, view publication, working views, cells, overlay cache, value read, supervisor, graph, graph world,
+composition, view publication, working views, cells, overlay cache, value read, helm, graph, graph world,
 graph workspace, graph union. On main's runtime after the merge, the whole Foil group: 1,521 checks pass, none
 fail; the four suite errors
 (`lain_store`, `lain_fixture`, `grove_publication` need-fail at completion, `fs_sync` compile) are main's own, as

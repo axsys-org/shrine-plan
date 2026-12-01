@@ -20,7 +20,7 @@ dry run). This file is the plan for making that reviewable by Liam; it does not 
    slots with the constants as documented defaults and ceilings (`graph_world/bounds_of`).
 3. **`read_fuel`**: done both ways: 32768 is the ceiling, said so in its comment, and a cell declares a smaller
    budget of its own at `/sys/view/fuel`, applied in `woven_evaluate_select` (a nesting cell's remaining fuel caps it).
-4. **Type placement constraint written next to the types.** Done: the rule is at the head of `sys/view.foil` and
+4. **Type placement constraint written next to the types.** Done: the rule is above the view constructors in `sys/shrine.foil` and
    above the protocol types in `lain_types.foil`.
 5. **`weft_std` (1,400 lines) placement**: self-contained, in the kernel tree because records cannot hold closures.
    Offer the mount alternative in the PR text; don't move it without his word.
@@ -40,7 +40,7 @@ is in the kernel:
 - `view_cache.foil`, `view_ops.foil`, `view_walk.foil`, `weft_graph.foil`, `graph_views.foil`, `graph_world.foil`,
   `graph_union.foil`, `graph_beneath.foil`, `graph_workspace.foil`: the views. Pure, named, registered at
   `/weft/graph`; each file's head says what the view answers and what it never asserts.
-- `helm.foil`, `http_foot.foil`: the supervisor `look` card (several view reads in one call).
+- `helm.foil`, `http_foot.foil`: the helm `look` card (several view reads in one call).
 - `eden.foil`: seeds `weft_graph`.
 - `namespace.foil` (`system_at`), `lain_poke.foil` (`is_r`, `r_parse` in triggers), `sys/slots.foil` and the
   regenerated catalogue: Codex's, kept after review; the PR text names them as such.
@@ -99,7 +99,7 @@ is in the kernel:
 2. Fixes 1-4 above, with their doc comments; commit each as its own.
 3. Move the notes and the hands to `ic-bare-loop-notes` / a second branch; the kernel branch keeps `VISION.md`.
 4. PR text: one section per commit group, in reading order: index and reads; evaluator and cache; views;
-   supervisor look and mounts; page; launcher. Each kernel edit with its reason, each number with its rule.
+   helm look and mounts; page; launcher. Each kernel edit with its reason, each number with its rule.
 5. Open only on Ian's word.
 
 ## The cut (2026-10-26, 08:00), on `ic-bare-loop-main`

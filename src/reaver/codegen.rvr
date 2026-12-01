@@ -68,31 +68,26 @@
 (define (is-ref-let-bound? fun ref)
   (Ix ref (fun-binds fun)))
 
-assert(Eq (VAR 5) (is-ref-let-bound? (FUN 0 0 0 0 [0 (VAR 5)] 0) 1))
+assert(Equal (VAR 5) (is-ref-let-bound? (FUN 0 0 0 0 [0 (VAR 5)] 0) 1))
 assert(Eq 0       (is-ref-let-bound? (FUN 0 0 0 0 [0 (VAR 5)] 0) 0))
 
 (define (bump k st)
   (define count (Inc (Ix k st)))
-  (Seq count (Up k count st)))
-
-(define (is-unseen-ref-to-let ref fun st[seen])
-  (And (Nil (Test ref (Hd st)))
-    (is-ref-let-bound? fun ref)))
+  (Seq count (UpUniq k count st)))
 
 (define (countloop fun st[seen] sx[tag a b])
-   (define tag-is (Eq tag))
    (cond
-     ((tag-is "VAL") st)
-     ;; NB: test and body are separate clause elements — the recursion
-     ;; used to sit *inside* the test, which made refcount return an
-     ;; empty count row for any body containing an application, so
-     ;; every let binding was silently dropped.
-     ((tag-is "APP") (countloop fun (countloop fun st a) b))
-     ((tag-is "VAR") (bump a
-                        (Ifz (is-unseen-ref-to-let a fun st) st
-                             (countloop fun
-                               (Coup (Set a (Hd st)) st)
-                               (Ix a (fun-binds fun))))))))
+     ((Eq tag "APP") (countloop fun (countloop fun st a) b))
+     ((Eq tag "VAR")
+       (let ((st1
+               (Ifz (And (Nil (Test a (Hd st))) (Ix a (fun-binds fun)))
+                 st
+                 (countloop fun
+                   (Coup (Set a (Hd st)) st)
+                   (Ix a (fun-binds fun))))))
+         (bump a st1)))
+     ((Eq tag "VAL") st)
+     (else st)))
 
 (define (refcount fun)
   (countloop fun
@@ -155,16 +150,16 @@ assert(Eq  (is-code? 0 5 5)       1 )
 assert(Eq  (is-code? 0 5 6)       0 )
 
 (define (cgen outer table counts maxref fn s[t a b])
-  (define tag-is (Eq t))
   (cond
-    ((tag-is "VAL")
-      (If (is-code? outer maxref a) (0 a) a))
-    ((tag-is "VAR")
-      (If (is-single-use-let? counts fn a)
+    ((Eq t "APP")
+      (0 (cgen 0 table counts maxref fn a)
+         (cgen 0 table counts maxref fn b)))
+    ((Eq t "VAR")
+      (If (And (Ix a (fun-binds fn)) (Eq 1 (Ix a counts)))
         (cgen outer table counts maxref fn (Ix a (fun-binds fn)))
         (Ix a table)))
-    ((tag-is "APP") (0 (cgen 0 table counts maxref fn a)
-      (cgen 0 table counts maxref fn b)))
+    ((Eq t "VAL")
+      (If (is-code? outer maxref a) (0 a) a))
     (else (error ("bad tag cgen" s)))))
 
 (define (genlet-step table counts maxref fn k rest)
@@ -180,17 +175,21 @@ assert(Eq  (is-code? 0 5 6)       0 )
   (define n-bind (Sz (fun-binds fn)))
   (define f-arg (fun-args fn))
   (define f-self (fun-self fn))
-  (define binds (lfilter (should-keep-bind? counts fn)
-    (ltake n-bind (lrange 0))))
+  (define f-binds (fun-binds fn))
+  (define (keep-binds i acc)
+    (If (Ge i n-bind) (lrev acc)
+      (If (And (Ix i f-binds) (Gt (Ix i counts) 1))
+        (keep-binds (Inc i) (lcons i acc))
+        (keep-binds (Inc i) acc))))
+  (define binds (keep-binds 0 0))
   (define n-keep (llen binds))
   (define n-arg (llen f-arg))
   (define maxref (Add n-arg n-keep))
   (define scope (lcons f-self (lweld f-arg binds)))
-  (define table
-    (lfoldl
-      (lambda (t kv) (Up (_0 kv) (_1 kv) t))
-      (Rep 0 0 n-bind)
-      (lzip scope (ltake (Inc maxref) (lrange 0)))))
+  (define (fill-table t idx ls)
+    (Ifz ls t
+      (fill-table (UpUniq (_0 ls) idx t) (Inc idx) (_1 ls))))
+  (define table (fill-table (Rep 0 0 n-bind) 0 scope))
   ;; The Law primitive's arity field is one less than the firing arity
   ;; (the constructor adds the self slot: Law (a-1) fires on a args).
   (define law
@@ -249,7 +248,7 @@ assert(Equal
 
 ;; Body returns self-reference: reference 0.
 
-assert(Eq (Law 0 "rec" 0)
+assert(Equal (Law 0 "rec" 0)
    (codegen (FUN 0 "rec" 0 ~[1] [0 0] (VAR 0))
      [1 0]))
 
@@ -555,7 +554,6 @@ assert(Equal "end" (ctdn-law 3))
       (lcons (VAR selfkey) (lweld (lmap VAR argkeys) s))
       (f-body lam)
       (Rep 0 0 nex2)))
-  (define nex3 (Sz bin))
   (define two[cns free] (compile (FUN (f-pinned lam) (f-name lam) selfkey
                                       argkeys bin bod)))
 
@@ -563,18 +561,17 @@ assert(Equal "end" (ctdn-law 3))
 
 
 (define (ingest compile scope ir env)
-  (define hed-eq (Eq (_0 ir)))
-  ((cond
-    ((hed-eq "M_") ingest-mark)
-    ((hed-eq "V_") ingest-local)
-    ((hed-eq "G_") ingest-global)
-    ((hed-eq "K_") ingest-constant)
-    ((hed-eq "A_") ingest-apply)
-    ((hed-eq "L_") ingest-let)
-    ((hed-eq "R_") ingest-letrec)
-    ((hed-eq "F_") ingest-lambda)
-    (else (error ["invalid codegen AST (residual annotation or unknown node)" ir])))
-    ingest compile scope env ir))
+  (let ((tag (_0 ir)))
+    (cond
+      ((Eq tag "A_") (ingest-apply ingest compile scope env ir))
+      ((Eq tag "V_") (ingest-local ingest compile scope env ir))
+      ((Eq tag "K_") (ingest-constant ingest compile scope env ir))
+      ((Eq tag "G_") (ingest-global ingest compile scope env ir))
+      ((Eq tag "L_") (ingest-let ingest compile scope env ir))
+      ((Eq tag "F_") (ingest-lambda ingest compile scope env ir))
+      ((Eq tag "R_") (ingest-letrec ingest compile scope env ir))
+      ((Eq tag "M_") (ingest-mark ingest compile scope env ir))
+      (else (error ["invalid codegen AST (residual annotation or unknown node)" ir])))))
 
 
 
@@ -601,8 +598,7 @@ assert(Equal "end" (ctdn-law 3))
     (compile-dummy-function res 0)))
 
 (define (fold-app f xs)
-      (Ifz xs f
-        (fold-app (A f (_0 xs)) (drop 1 xs))))
+  (foldl A f xs))
 
 (#export
  ir-version

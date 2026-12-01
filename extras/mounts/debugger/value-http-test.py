@@ -26,7 +26,6 @@ from concurrent.futures import ThreadPoolExecutor
 from debug_runtime_helpers import startup_failed
 from debug_transport_fixture import compiler_template, startup_source, SlotDocument as Document, RETURNED
 
-ROOT = fixture_repository()
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -40,6 +39,7 @@ def main():
     if not args.wisp or not os.access(args.wisp, os.X_OK):
         parser.error('A working --wisp executable is required.')
     args.template = compiler_template(args.template, args.wisp)
+    ROOT = fixture_repository()
     work = pathlib.Path(tempfile.mkdtemp(prefix='shrine-value-http-'))
     (work / 'snap').mkdir()
     shutil.copyfile(args.template / 'arena.dat', work / 'snap' / 'arena.dat')

@@ -17,6 +17,9 @@
 (#import foil-surface)
 
 (#bind foil-builder (#module foil-builder))
+(#bind foil-sast-next (#module foil-sast-next))
+
+(define parse-foil-rex foil-sast-next:parse-foil-rex)
 
 ;;; Parser helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -28,11 +31,12 @@
       (go (lcons x acc) xs))))
   (go 0 (stream x)))
 
-;; %/name — a current-namespace reference.  Rex delivers %/add as a
-;; "%/"-runed nest holding one word, and %/a/b as a "/"-path nest whose
-;; HEAD is that "%/" nest (the remaining segments are ordinary words).
+;; ;/name and #/name — sibling and child references.  Rex delivers ;/add as a
+;; ";/"-runed nest holding one word, and ;/a/b as a "/"-path nest whose
+;; HEAD is that ";/" nest (the remaining segments are ordinary words).
+(define (anchor-rune? rune) (Or (Eq ";/" rune) (Eq "#/" rune)))
 (define (cref-nest? k)
-  (And (rx-nest? k) (Eq "%/" (rx-nest-rune k))))
+  (And (rx-nest? k) (anchor-rune? (rx-nest-rune k))))
 
 ;; A specialization bracket.  Rex normalization absorbs the rune of a
 ;; bracket wrapping a single rune expression ([uon/kv[v]] arrives as a
@@ -73,11 +77,11 @@
 (define (cref-head-word k)
   (define kids (rx-nest-kids k))
   (unless (And (Eq 1 (Sz kids)) (rx-word? (_0 kids)))
-    (sast-error "bad current-namespace reference (%/)" k)
+    (sast-error "bad anchored reference (;/ or #/)" k)
     (rx-word-str! (_0 kids))))
 
 ;; Path elements admissible to parse-road: ordinary words, optionally
-;; led by a %/ anchor nest.
+;; led by a ;/ anchor nest.
 (define (road-kids? els)
   (And (Gt (Sz els) 0)
     (And (Or (rx-word? (_0 els)) (cref-nest? (_0 els)))
@@ -85,7 +89,7 @@
 
 (define (parse-road els)
   (If (And (Sz els) (cref-nest? (_0 els)))
-    (surf-cref
+    ((If (Eq "#/" (rx-nest-rune (_0 els))) surf-child-ref surf-cref)
       (Weld [(cref-head-word (_0 els))]
         (map rx-word-str! (drop 1 els))))
     (surf-ref (map rx-word-str! els))))
@@ -130,10 +134,16 @@
   ;; A continuation line flattens lexical juxts into its operand row.
   ;; Only reattach adjacent brackets: `name [value]` is two operands,
   ;; while `row[nat]` is one specialized type.
+  ;; Rex's anchored head span can include its specialization bracket.
+  ;; The final word still ends exactly at the adjacent bracket.
+  (define (head-end head)
+    (If (And (cref-nest? head) (Eq 1 (Sz (rx-nest-kids head))))
+      (span-end (rx-span (_0 (rx-nest-kids head))))
+      (span-end (rx-span head))))
   (define (spec-tail? head tail)
     (And (spec-head? head)
       (And (spec-brack? tail)
-        (Eq (span-end (rx-span head)) (span-off (rx-span tail))))))
+        (Eq (head-end head) (span-off (rx-span tail))))))
   (define (go rest acc)
     (Ifz (Sz rest)
       acc
@@ -240,25 +250,25 @@
       ((Eq 2 (Sz kids))
         (surf-face (rx-word-str! (_0 kids)) (parse-type-sast (_1 kids))))
       (else (sast-error "bad face" (_0 kids)))))
-  ;; foo=%/bar / =%/bar — a faced current-namespace reference, arriving
-  ;; as the glued "=%/" rune.  The tail keeps the shapes a bare %/
+  ;; foo=;/bar / =;/bar — a faced current-namespace reference, arriving
+  ;; as the glued "=;/" rune.  The tail keeps the shapes a bare ;/
   ;; produces minus the absorbed anchor: a word, a /-path of words
   ;; (spec-tailed or not), or a word-headed spec juxt.  Re-head the
-  ;; first segment as a synthetic %/ nest and reuse the road machinery.
-  (define (on-cref-face exp kids)
+  ;; first segment as a synthetic ;/ nest and reuse the road machinery.
+  (define (on-cref-face rune exp kids)
     (define named? (Eq 2 (Sz kids)))
     (define tail
       (unless (Or named? (Eq 1 (Sz kids)))
         (sast-error "bad face" exp)
         (If named? (_1 kids) (_0 kids))))
     (define (cref-head w)
-      (rx-nest (rx-span exp) "clear" "%/" [w]))
+      (rx-nest (rx-span exp) "clear" rune [w]))
     (define (tail-first t)
       (cond
         ((rx-word? t) t)
         ((rx-rune? "/" t) (_0 (hr-stem (rx-rune-kids t))))
         ((rx-juxt? t) (_0 (rx-juxt-kids t)))
-        (else (sast-error "bad current-namespace reference (%/)" exp))))
+        (else (sast-error "bad anchored reference (;/ or #/)" exp))))
     (define parsed
       (cond
         ((rx-word? tail) (parse-road [(cref-head tail)]))
@@ -270,11 +280,11 @@
           (let ((jk (rx-juxt-kids tail)))
             (unless (And (Eq 2 (Sz jk))
                       (And (rx-word? (_0 jk)) (spec-brack? (_1 jk))))
-              (sast-error "bad current-namespace reference (%/)" exp)
+              (sast-error "bad anchored reference (;/ or #/)" exp)
               (surf-tapp
                 (Weld [(parse-road [(cref-head (_0 jk))])]
                   (brack-args parse-type-sast (_1 jk)))))))
-        (else (sast-error "bad current-namespace reference (%/)" exp))))
+        (else (sast-error "bad anchored reference (;/ or #/)" exp))))
     (define fname
       (If named?
         (unless (rx-word? (_0 kids))
@@ -292,14 +302,15 @@
           (sast-error "bad type sequence" exp)
           (parse-type-sast (_0 kids))))
       ((Eq "/" rune) (parse-type-path parse-type-sast kids))
-      ;; %/name — a current-namespace type reference; the whole nest is
+      ;; ;/name — a current-namespace type reference; the whole nest is
       ;; the head segment of a one-element road.
-      ((Eq "%/" rune) (parse-road [exp]))
-      ;; foo=%/bar — adjacent rune chars glue, so a faced cref type
-      ;; arrives as one "=%/" rune: the face name (absent for the
-      ;; autonamer =%/bar), then the reference tail in the same shapes
-      ;; a bare %/ produces (word, /-path, or spec juxt).
-      ((Eq "=%/" rune) (on-cref-face exp kids))
+      ((anchor-rune? rune) (parse-road [exp]))
+      ;; foo=;/bar — adjacent rune chars glue, so a faced cref type
+      ;; arrives as one "=;/" rune: the face name (absent for the
+      ;; autonamer =;/bar), then the reference tail in the same shapes
+      ;; a bare ;/ produces (word, /-path, or spec juxt).
+      ((Eq "=;/" rune) (on-cref-face ";/" exp kids))
+      ((Eq "=#/" rune) (on-cref-face "#/" exp kids))
       ((Eq ";" rune)
         (unless (Eq 1 (Sz kids)) (sast-error "strict binder needs one pattern" exp)
           (surf-strict (parse-type-sast (_0 kids)))))
@@ -331,12 +342,12 @@
       ((And (Eq "paren" (rx-nest-color nes))
          (Eq "" (rx-nest-rune nes)))
         (surf-tapp kids))
-      ;; (%/pt) — a parenthesized current-namespace reference: the
-      ;; paren absorbs the %/ rune during rex normalization.  Needed
-      ;; because = and %/ glue into one rune token when adjacent, so a
-      ;; faced cref type is spelled p=(%/pt).
+      ;; (;/pt) — a parenthesized current-namespace reference: the
+      ;; paren absorbs the ;/ rune during rex normalization.  Needed
+      ;; because = and ;/ glue into one rune token when adjacent, so a
+      ;; faced cref type is spelled p=(;/pt).
       ((And (Eq "paren" (rx-nest-color nes))
-         (Eq "%/" (rx-nest-rune nes)))
+         (anchor-rune? (rx-nest-rune nes)))
         (parse-road [nes]))
       ((Eq ";" (rx-nest-rune nes))
         (unless (Eq 1 (Sz (rx-nest-kids nes)))
@@ -381,7 +392,7 @@
         (surf-tapp
           (Weld [(surf-ref [(rx-word-str! (_0 kids))])]
             (brack-args parse-type-sast (_1 kids)))))
-      ;; %/vec[nat] — a specialized current-namespace reference.
+      ;; ;/vec[nat] — a specialized current-namespace reference.
       ((And (Eq 2 (Sz kids))
          (And (cref-nest? (_0 kids))
            (spec-brack? (_1 kids))))
@@ -600,17 +611,49 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
           ((rx-plain? "clear" item) (rx-nest-kids item))
           (else [item]))))
     (hr-stem (foldl flat-one 0 items)))
+  ;; A 3-ary > — a pattern, a source, a failure value — is ALWAYS the
+  ;; refutable bind, never a match arm (an arm is binary: a pattern
+  ;; and a body, which may be a chain of statements at one column).
+  ;; The source tells them apart: it sits on the rune's own line
+  ;; (failure inline or indented below), or hangs deeper than the
+  ;; failure; an arm's statements share a column below the rune.
+  ;; Generated trees carry zero spans, or one span stamped on every
+  ;; node (grove templates mark each node with the spec field's span);
+  ;; there the shape cannot be told, and they keep the arm reading: a
+  ;; source on the rune's line sits strictly right of the pattern.
+  ;; Columns are start columns: a rune's span column is its anchor,
+  ;; the rune's last byte, so a two-byte rune would otherwise sit one
+  ;; column right of its neighbours.
+  (define (start-col k)
+    (define col (span-col (rx-span k)))
+    (If (And (rx-nest? k) (Eq "clear" (rx-nest-color k)))
+      (let ((width (Bytes (rx-nest-rune k))))
+        (If (Gt width 1) (Sub col (Sub width 1)) col))
+      col))
+  (define (guard-shaped? k)
+    (And (rx-rune? ">" k)
+      (let ((ks (rx-rune-kids k)))
+        (And (Ge (Sz ks) 3)
+          (let ((l0 (span-line (rx-span k)))
+                (l1 (span-line (rx-span (_1 ks))))
+                (c0 (start-col (_0 ks)))
+                (c1 (start-col (_1 ks)))
+                (c2 (start-col (_2 ks))))
+            (Or (And (Gt l0 0) (And (Eq l0 l1) (Gt c1 c0)))
+                (Gt c1 c2)))))))
+  (define (arm-rune? k)
+    (And (rx-rune? ">" k) (Nil (guard-shaped? k))))
   ;; A ? with match arms has a >-rune (single arm) or a juxt starting
   ;; with one (several arms) as its second kid; anything else with a
   ;; heir is a truthy-if.
   (define (arm-ish? k)
-    (Or (rx-rune? ">" k)
+    (Or (arm-rune? k)
       (Or (And (rx-juxt? k)
-            (rx-rune? ">" (_0 (rx-juxt-kids k))))
+            (arm-rune? (_0 (rx-juxt-kids k))))
         ;; arms arrive as one vertical group kid
         (And (rx-plain? "clear" k)
           (And (Sz (rx-nest-kids k))
-            (rx-rune? ">" (_0 (rx-nest-kids k))))))))
+            (arm-rune? (_0 (rx-nest-kids k))))))))
   ;; A pipeline stage receives the accumulated value as its FIRST
   ;; argument: |> x / f / g(a b)  =>  (g (f x) a b).  A call-shaped
   ;; stage f(a b) is a juxt (word + arg parens), which no other body
@@ -767,7 +810,11 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
           (cond
             ((Eq 0 (Sz items))
               (sast-error "call rune (|) needs a function to call" val))
-            ((find (lambda (k) (rx-rune? ">" k)) items)
+            ;; only the call's own operands: a \ operand's body chain
+            ;; follows it among the items and may hold > binds
+            ((find (lambda (k) (rx-rune? ">" k))
+               (let ((cut (find-idx (lambda (k) (rx-rune? "\" k)) items)))
+                 (Ifz cut items (take (_0 cut) items))))
               (sast-error "loops are spelled % now: `%  name=type init ...` with no > arms (| is the multi-line call rune)" val))
             (else
               (let ((extra
@@ -813,7 +860,7 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
           ;; chain (a fallthrough written at the arms' column rides
           ;; inside the poem instead of chaining as the heir).
           (let* ((items (hr-stem (rx-juxt-flat (drop 1 kids))))
-                 (na (find-idx (lambda (k) (Nil (rx-rune? ">" k))) items))
+                 (na (find-idx (lambda (k) (Nil (arm-rune? k))) items))
                  (arms (Ifz na items (take (_0 na) items)))
                  (trail (Ifz na [] (drop (_0 na) items))))
             (unless (Or (Ifz (Sz trail) 1 0) (Eq foil-no-heir heir))
@@ -994,9 +1041,9 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
         ;; a zero-arg call of a path — possibly spec-tailed:
         ;; (labeled/tagof['$foo])
         (surf-app (parse-path-val (rx-nest-kids nes)) []))
-      ;; (%/add) — a zero-arg call of a current-namespace reference
-      ;; (the paren absorbs the %/ rune during rex normalization).
-      ((Eq "%/" (rx-nest-rune nes))
+      ;; (;/add) — a zero-arg call of a current-namespace reference
+      ;; (the paren absorbs the ;/ rune during rex normalization).
+      ((anchor-rune? (rx-nest-rune nes))
         (surf-app (parse-road [nes]) []))
       ;; (^ expr) — unary type reflection.  Only the PAREN form
       ;; reflects: a clear-form ^ with no heir is a dangling cast and
@@ -1019,8 +1066,8 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
       ((foil-builder:builder-form? nes)
         (sast-error "builder form requires an enclosing ~ namespace" nes))
       ((Eq "/" rune) (parse-path-val kids))
-      ;; %/name — a current-namespace reference in value position.
-      ((Eq "%/" rune) (parse-road [nes]))
+      ;; ;/name — a current-namespace reference in value position.
+      ((anchor-rune? rune) (parse-road [nes]))
       ((Eq "." rune)
         (If (Eq 1 (Sz kids))
           (parse-rel-variant-val (_0 kids))
@@ -1074,8 +1121,8 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
   (define span (rx-span val))
   ;; Import options use the same faced-row spelling as Foil values/types:
   ;;
-  ;;   - sept [order=10]       root union with explicit precedence
-  ;;   - vec  [at=deps/vec]    prefix mount
+  ;;   - stdlib/base [order=10]       root union with explicit precedence
+  ;;   - test_fixtures/vec [at=deps/vec]    prefix mount
   ;;
   ;; A singleton faced bracket absorbs its `=` rune during Rex
   ;; normalization, while a multi-option bracket contains one clear `=` nest
@@ -1145,9 +1192,7 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
       ((rx-rune? "/" node)
         (let ((kids (rx-rune-kids node)))
           (And (And (Sz kids) (all rx-word? kids))
-            (strcat (map (lambda (pair)
-              (strcat [(If (_0 pair) "/" "") (rx-word-str! (_1 pair))]))
-              (zip (gen (Sz kids) (lambda (i) i)) kids))))))
+            (join-str "/" (map rx-word-str! kids)))))
       (else 0)))
 
   (define (on-import here imp)
@@ -1263,10 +1308,31 @@ assert(Equal (surf-app (surf-ref ["f"]) [(surf-lit 1) (surf-lit 2)])
       (Weld (foldl Weld [] (map (on-import here1) imps))
         (wrap-decl-rows (on-dec-list here1 kids)))))
 
-  (cond
-    ((rx-juxt? val)     (on-dec-list here (rx-juxt-kids val)))
-    ((rx-rune? "+" val) (on-decl val))
-    ((rx-rune? "-" val) (on-import here val))
-    ((And (rx-rune? "" val) (Eq "clear" (rx-nest-color val)))
-      (on-dec-list here (rx-nest-kids val)))
-    (else (sast-error "wack module" val))))
+  ;; Module-wide `~~` compiler directives (checked at module root `here = 0`).
+  ;; Currently the only supported directive is `~~ next`, which opts the module
+  ;; into the Foil 1.0 surface parser (foil-sast-next).
+  (define (module-top-items x)
+    (cond
+      ((rx-juxt? x) (hr-stem (rx-juxt-flat (rx-juxt-kids x))))
+      ((And (rx-rune? "" x) (Eq "clear" (rx-nest-color x)))
+        (hr-stem (rx-juxt-flat (rx-nest-kids x))))
+      (else (hr-stem [x]))))
+
+  (define (has-leading-directive? x)
+    (define items (module-top-items x))
+    (And (Gt (Sz items) 0) (rx-rune? "~~" (_0 items))))
+
+  (If (And (Ifz (Sz here) 1 0) (has-leading-directive? val))
+    (let* ((items (module-top-items val))
+           (first (_0 items))
+           (flags (foil-sast-next:validate-module-directives first)))
+      (If (includes (Eq "next") flags)
+        (foil-sast-next:parse-module-sast here val)
+        (sast-error-at first "unsupported module directive" first)))
+    (cond
+      ((rx-juxt? val)     (on-dec-list here (rx-juxt-kids val)))
+      ((rx-rune? "+" val) (on-decl val))
+      ((rx-rune? "-" val) (on-import here val))
+      ((And (rx-rune? "" val) (Eq "clear" (rx-nest-color val)))
+        (on-dec-list here (rx-nest-kids val)))
+      (else (sast-error "wack module" val)))))

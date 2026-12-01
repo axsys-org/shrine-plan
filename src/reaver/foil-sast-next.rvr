@@ -1,0 +1,1642 @@
+;;;; Copyright (c) 2026 xoCore Technologies, Benjamin Summers
+;;;; SPDX-License-Identifier: MIT
+;;;; See LICENSE for full terms.
+
+;; Foil 1.0 ("~~ next") surface parser -> extant foil-surface SAST.
+;;
+;; Isolated from the legacy parser in foil-sast.rvr so legacy syntax can be
+;; removed cleanly once migration completes.  Lowers 1.0 surface forms for
+;; extant Foil features onto existing SAST nodes without backend changes.
+
+(#bind bst (#module bst))
+(#import bst)
+(#bind std (#module std))
+(#import std)
+
+(#bind reef (#module reef))
+(#import reef)
+(#bind rex (#module rex))
+
+(#bind newtype (#module newtype))
+(#import newtype)
+
+(#bind foil-rex (#module foil-rex))
+(#import foil-rex)
+
+(#bind foil-surface (#module foil-surface))
+(#import foil-surface)
+
+
+;;; Located parse errors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (rex-blurb v)
+  (define sp (And (IsApp v) (rx-span v)))
+  (If (And (IsApp sp)
+        (And (Eq 4 (Sz sp))
+          (And (IsNat (span-line sp)) (IsNat (span-col sp)))))
+    ["line" (span-line sp) "col" (span-col sp)]
+    "unknown-location"))
+
+(define (sast-error-at loc what val)
+  (error ["foil-sast-error" what ["at" (rex-blurb loc)] val]))
+
+(define (sast-error what val)
+  (sast-error-at val what val))
+
+(define surf-meth? (surf-tagged? "s_meth"))
+(define surf-cast? (surf-tagged? "s_cast"))
+
+
+;;; Lexical & identifier validation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (ascii-alpha? c)
+  (Or (And (Ge c "a") (Le c "z"))
+      (And (Ge c "A") (Le c "Z"))))
+
+(define (ascii-digit? c)
+  (And (Ge c "0") (Le c "9")))
+
+(define (ascii-word-char? c)
+  (Or (ascii-alpha? c) (Or (ascii-digit? c) (Eq c "_"))))
+
+(define (all-bytes? pred s)
+  (define n (Bytes s))
+  (define (go i)
+    (Or (Ge i n)
+        (And (pred (Load8 i s)) (go (Inc i)))))
+  (And (Gt n 0) (go 0)))
+
+(define (build-byte-mask pred)
+  (define (go c acc)
+    (If (Ge c 256) acc
+      (go (Inc c) (If (pred c) (Set c acc) acc))))
+  (go 0 0))
+
+(define mask-ascii-digit (build-byte-mask ascii-digit?))
+(define mask-ident-start (build-byte-mask (lambda (c) (Or (ascii-alpha? c) (Eq c "_")))))
+(define mask-ascii-word  (build-byte-mask ascii-word-char?))
+
+(define (canonical-nat-str? s)
+  (define n (Bytes s))
+  (And (Gt n 0)
+    (And (Ge (_0 (scan8 s 0 mask-ascii-digit 1)) n)
+      (Or (Eq 1 n) (Ne "0" (Load8 0 s))))))
+
+(define (valid-ident-str? s)
+  (define n (Bytes s))
+  (And (Gt n 0)
+    (And (Ne "_" s)
+      (And (Test (Load8 0 s) mask-ident-start)
+        (Ge (_0 (scan8 s 1 mask-ascii-word 1)) n)))))
+
+(define (check-ident! node s)
+  (unless (valid-ident-str? s)
+    (sast-error-at node
+      "invalid identifier (must match [A-Za-z_][A-Za-z0-9_]* and not be bare '_')"
+      node)
+    s))
+
+(define (ident-str! node)
+  (unless (rx-word? node)
+    (sast-error "expected identifier" node)
+    (check-ident! node (rx-leaf-str node))))
+
+(define (dup-in? xs)
+  (define n (Sz xs))
+  (define (has-from val j)
+    (If (Ge j n) 0
+      (If (Eq val (Ix j xs)) 1 (has-from val (Inc j)))))
+  (define (go i)
+    (If (Ge i n) 0
+      (If (has-from (Ix i xs) (Inc i)) 1 (go (Inc i)))))
+  (go 0))
+
+
+;;; Directive list parsing (~~ / ~) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Parse a directive's flag list: either a single word (`next`) or a
+;; tightly comma-separated list of words (`a,b,c`) with no spaces around
+;; commas and no empty entries.  Returns the row of flag name strings.
+(define (parse-directive-flags node)
+  (define kids (hr-stem (rx-rune-kids node)))
+  (define (check-tight-commas items)
+    (define n (Sz items))
+    (define (go i)
+      (Or (Ge i n)
+        (let ((prev (Ix (Dec i) items))
+              (curr (Ix i items)))
+          (If (And (Ifz (span-len (rx-span prev)) 1 0) (Ifz (span-len (rx-span curr)) 1 0))
+            (go (Inc i))
+            (unless (Eq (Inc (span-end (rx-span prev))) (span-off (rx-span curr)))
+              (sast-error-at curr
+                "directive comma lists must not have spaces around commas"
+                node)
+              (go (Inc i)))))))
+    (go 1))
+  (cond
+    ((Eq 0 (Sz kids))
+      (sast-error "directive requires at least one flag" node))
+    ((Gt (Sz kids) 1)
+      (sast-error
+        "directive flags must be comma-separated with no whitespace"
+        node))
+    ((rx-word? (_0 kids))
+      [(check-ident! (_0 kids) (rx-leaf-str (_0 kids)))])
+    ((rx-rune? "," (_0 kids))
+      (let ((fk (hr-stem (rx-rune-kids (_0 kids)))))
+        (unless (Gt (Sz fk) 1)
+          (sast-error "empty entry in directive comma list" node)
+          (unless (all rx-word? fk)
+            (sast-error "directive flag must be a word" node)
+            (Seq (check-tight-commas fk)
+              (map (lambda (w) (check-ident! w (rx-leaf-str w))) fk))))))
+    (else (sast-error "invalid directive flag list" node))))
+
+(define (dedup-strs xs)
+  (foldl (lambda (acc x) (If (includes (Eq x) acc) acc (snoc x acc))) [] xs))
+
+;; Validate module-level `~~` directive flags.  Currently only `next` is
+;; supported; repeated `next` is idempotent.
+(define (validate-module-directives node)
+  (define flags (dedup-strs (parse-directive-flags node)))
+  (define bad (filter (lambda (f) (Ne "next" f)) flags))
+  (unless (Ifz (Sz bad) 1 0)
+    (sast-error-at node
+      ["unsupported module directive (only 'next' is currently supported)" bad]
+      node)
+    flags))
+
+
+;;; Source-level Rex mode dispatch ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Normalize CRLF (\r\n) line endings to LF (\n) for Foil 1.0 sources.
+;; Uses native scan8 to skip CR-free files in one C scan and LoadVar for O(len) slicing.
+(define cr-byte-mask (Set 13 0))
+(define (normalize-crlf src)
+  (define n (Bytes src))
+  (define first-cr (_0 (scan8 src 0 cr-byte-mask 0)))
+  (If (Ge first-cr n)
+    src
+    (let ()
+      (define (go start i acc)
+        (If (Ge i n)
+          (strcat (snoc (LoadVar start (Sub n start) src) acc))
+          (let ((nxt (_0 (scan8 src i cr-byte-mask 0))))
+            (If (Ge nxt n)
+              (strcat (snoc (LoadVar start (Sub n start) src) acc))
+              (If (And (Lt (Inc nxt) n) (Eq 10 (Load8 (Inc nxt) src)))
+                (go (Add nxt 2) (Add nxt 2)
+                  (snoc 10 (snoc (LoadVar start (Sub nxt start) src) acc)))
+                (go start (Inc nxt) acc))))))
+      (go 0 first-cr []))))
+
+;; Does the first non-blank, non-comment line start with `~~`?
+(define (has-directive-header? src)
+  (define n (Bytes src))
+  (define (skip-spaces i)
+    (If (And (Lt i n) (Eq " " (Load8 i src)))
+      (skip-spaces (Inc i))
+      i))
+  (define (skip-line i)
+    (If (Ge i n) n
+      (If (Eq 10 (Load8 i src)) (Inc i) (skip-line (Inc i)))))
+  (define (scan i)
+    (define j (skip-spaces i))
+    (cond
+      ((Ge j n) 0)
+      ((Or (Eq 10 (Load8 j src)) (Eq 13 (Load8 j src))) (scan (skip-line j)))
+      ((And (Eq "'" (Load8 j src))
+         (Or (Ge (Inc j) n)
+           (Or (Eq " " (Load8 (Inc j) src))
+             (Or (Eq 10 (Load8 (Inc j) src)) (Eq 13 (Load8 (Inc j) src))))))
+        (scan (skip-line j)))
+      ((And (Lt (Inc j) n)
+         (And (Eq "~" (Load8 j src)) (Eq "~" (Load8 (Inc j) src))))
+        1)
+      (else 0)))
+  (scan 0))
+
+;; Parse a Foil module source text into normalized Rex:
+;; - Modules opening with a `~~` directive use Haskell/reference Rex mode
+;;   (`ParseRexNormFileWith "haskell"`) after CRLF -> LF normalization.
+;; - Legacy modules without `~~` keep `"reaver"` mode (`ParseRexNormFile`).
+(define (parse-foil-rex src)
+  (If (has-directive-header? src)
+    (rex:ParseRexNormFileWith "haskell" (normalize-crlf src))
+    (rex:ParseRexNormFile src)))
+
+
+;;; Structural helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (anchor-rune? rune) (Or (Eq ":/" rune) (Eq ",/" rune)))
+(define (legacy-anchor-rune? rune) (Or (Eq ";/" rune) (Eq "#/" rune)))
+
+(define (cref-nest? k)
+  (And (rx-nest? k) (anchor-rune? (rx-nest-rune k))))
+
+(define (spec-brack? b)
+  (And (rx-nest? b) (Eq "brack" (rx-nest-color b))))
+
+(define (paren-nest? p)
+  (And (rx-nest? p) (Eq "paren" (rx-nest-color p))))
+
+(define (fun-curly? k) (rx-nest-is? "curly" "\" k))
+(define (tuple-curly? k) (rx-nest-is? "curly" "*" k))
+
+(define (brack-args cont b)
+  (If (Eq "" (rx-nest-rune b))
+    (map cont (hr-stem (rx-nest-kids b)))
+    [(cont (rx-nest (rx-span b) "clear" (rx-nest-rune b) (rx-nest-kids b)))]))
+
+(define (sast-strip-span x)
+  (If (And (IsApp x) (Eq "s_span" (_0 x))) (sast-strip-span (_2 x)) x))
+
+;; End byte offset of a Rex node when checking adjacency to a following
+;; bracket or paren.  Prefix runes (:/, ,/, #, ./) can carry the full juxt
+;; span on the outer nest, while their inner leaf ends right before [ or (.
+(define (node-end k)
+  (cond
+    ((And (rx-nest? k)
+       (And (Eq "clear" (rx-nest-color k))
+         (And (Or (anchor-rune? (rx-nest-rune k))
+                (Or (Eq "#" (rx-nest-rune k)) (Eq "./" (rx-nest-rune k))))
+           (Eq 1 (Sz (rx-nest-kids k))))))
+      (node-end (_0 (rx-nest-kids k))))
+    ((And (rx-juxt? k) (Gt (Sz (rx-juxt-kids k)) 0))
+      (node-end (Last (rx-juxt-kids k))))
+    (else (span-end (rx-span k)))))
+
+(define (postfix-elem? k)
+  (Or (spec-brack? k) (paren-nest? k)))
+
+;; Re-attach adjacent [args] and (args) chains on continuation lines, where
+;; Rex delivers every operand on the line in one flat juxt.  Space-separated
+;; brackets/parens stay separate operands.  Indexed scan (O(N), zero drop copies).
+(define (regroup-postfix ks)
+  (define n (Sz ks))
+  (define (attachable-head? k)
+    (Or (rx-word? k)
+      (Or (cref-nest? k)
+        (Or (paren-nest? k)
+          (Or (rx-rune? "#" k)
+            (Or (rx-rune? "./" k)
+              (Or (rx-rune? "/" k)
+                (Or (rx-rune? "." k) (rx-rune? ".." k)))))))))
+  (define (take-chain head i acc)
+    (If (Lt i n)
+      (let ((nxt (Ix i ks)))
+        (If (And (postfix-elem? nxt)
+              (And (Gt (span-len (rx-span nxt)) 0)
+                (Eq (node-end head) (span-off (rx-span nxt)))))
+          (take-chain nxt (Inc i) (lcons nxt acc))
+          [acc i]))
+      [acc i]))
+  (define (go i acc)
+    (If (Ge i n)
+      (rowify (lrev acc))
+      (let ((k (Ix i ks))
+            (i1 (Inc i)))
+        (If (And (Lt i1 n) (attachable-head? k))
+          (let* ((tc (take-chain k i1 [k 0]))
+                 (chain-rev (_0 tc))
+                 (nxt-i (_1 tc)))
+            (If (Gt nxt-i i1)
+              (go nxt-i (lcons (rx-juxt (rx-span k) (rowify (lrev chain-rev))) acc))
+              (go i1 (lcons k acc))))
+          (go i1 (lcons k acc))))))
+  (go 0 0))
+
+(define (flat-items kids)
+  (define (collect xs acc)
+    (define stem (hr-stem xs))
+    (define n (Sz stem))
+    (define (go i a)
+      (If (Ge i n) a
+        (let ((k (Ix i stem)))
+          (cond
+            ((rx-plain? "clear" k) (go (Inc i) (collect (rx-nest-kids k) a)))
+            ((rx-juxt? k)
+              (let ((rg (regroup-postfix (hr-stem (rx-juxt-kids k)))))
+                (go (Inc i) (foldl (lambda (b x) (lcons x b)) a rg))))
+            (else (go (Inc i) (lcons k a)))))))
+    (go 0 acc))
+  (rowify (lrev (collect kids 0))))
+
+
+;;; Reference roads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (cref-head-word k)
+  (define kids (rx-nest-kids k))
+  (unless (And (Eq 1 (Sz kids)) (rx-word? (_0 kids)))
+    (sast-error "bad anchored reference (:/ or ,/)" k)
+    (ident-str! (_0 kids))))
+
+(define (road-kids? els)
+  (And (Gt (Sz els) 0)
+    (And (Or (rx-word? (_0 els)) (cref-nest? (_0 els)))
+      (all rx-word? (drop 1 els)))))
+
+(define (parse-road els)
+  (If (And (Sz els) (cref-nest? (_0 els)))
+    ((If (Eq ",/" (rx-nest-rune (_0 els))) surf-child-ref surf-cref)
+      (Weld [(cref-head-word (_0 els))]
+        (map ident-str! (drop 1 els))))
+    (surf-ref (map ident-str! els))))
+
+
+;;; Types and patterns ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (sym-lit? lef)
+  (And (rx-leaf? lef)
+    (And (Eq "quip" (rx-leaf-shape lef))
+      (Eq "'$" (lstrcat (ltake 2 (ltrip (rx-leaf-str lef))))))))
+(define (sym-lit-nat lef)
+  (lstrcat (ldrop 2 (ltrip (rx-leaf-str lef)))))
+
+(define (autoname-head? k)
+  (And (rx-rune? "=" k)
+    (let ((fk (hr-stem (rx-rune-kids k))))
+      (And (Eq 1 (Sz fk)) (rx-word? (_0 fk))))))
+(define (autoname-word k)
+  (ident-str! (_0 (hr-stem (rx-rune-kids k)))))
+(define (autoname-inner k)
+  (_0 (hr-stem (rx-rune-kids k))))
+
+;; Collect bound variable names from a pattern SAST for duplicate-binder checks.
+(define (pat-bound-names pat)
+  (define node (sast-strip-span pat))
+  (define tag (_0 node))
+  (cond
+    ((Eq "s_strict" tag) (pat-bound-names (_1 node)))
+    ((Eq "s_face" tag) [(surf-face-name node)])
+    ((And (Eq "s_ref" tag) (Eq 1 (Sz (surf-ref-path node))))
+      [(_0 (surf-ref-path node))])
+    ((Eq "s_trow" tag)
+      (foldl (lambda (acc k) (Weld acc (pat-bound-names k))) [] (surf-row-kids node)))
+    ((Eq "s_tapp" tag)
+      (foldl (lambda (acc k) (Weld acc (pat-bound-names k))) [] (drop 1 (surf-tapp-kids node))))
+    (else [])))
+
+(define (check-unique-binders! ctx pats)
+  (define names
+    (foldl (lambda (acc p) (Weld acc (pat-bound-names p))) [] pats))
+  (unless (Nil (dup-in? names))
+    (sast-error-at ctx "duplicate binder name in pattern or parameter list" names)
+    pats))
+
+;; Split a path segment into [head-node spec-args-row] where spec-args-row
+;; is parsed via `cont`.  Allows `seg` or `seg[A B]`.
+(define (split-type-seg cont seg)
+  (cond
+    ((Or (rx-word? seg) (cref-nest? seg)) [seg []])
+    ((rx-juxt? seg)
+      (let ((jk (rx-juxt-kids seg)))
+        (unless (And (Eq 2 (Sz jk))
+                  (And (Or (rx-word? (_0 jk)) (cref-nest? (_0 jk)))
+                    (spec-brack? (_1 jk))))
+          (sast-error "bad specialized path segment" seg)
+          [(_0 jk) (brack-args cont (_1 jk))])))
+    (else (sast-error "bad type path segment" seg))))
+
+(define (parse-type-path cont kids)
+  (cond
+    ;; Reject legacy glued function type returning a path: {\ v}a/b
+    ((And (Gt (Sz kids) 0)
+       (And (rx-juxt? (_0 kids))
+         (fun-curly? (_0 (rx-juxt-kids (_0 kids))))))
+      (sast-error-at (_0 kids)
+        "glued function types '{\\ A}B' are retired in Foil 1.0; write '{\\ A ^ B}'"
+        (_0 kids)))
+    ;; =foo/bar autonamer
+    ((And (Gt (Sz kids) 0) (autoname-head? (_0 kids)))
+      (surf-face (autoname-word (_0 kids))
+        (parse-type-path cont
+          (Weld [(autoname-inner (_0 kids))] (drop 1 kids)))))
+    ((And (Gt (Sz kids) 0)
+       (And (rx-nest? (_0 kids)) (legacy-anchor-rune? (rx-nest-rune (_0 kids)))))
+      (sast-error-at (_0 kids)
+        "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' (sibling) and ',/' (child)"
+        (_0 kids)))
+    (else
+      (let* ((parts (map (split-type-seg cont) kids))
+             (segs (map (Ix 0) parts))
+             (args (foldl Weld [] (map (Ix 1) parts))))
+        (unless (road-kids? segs)
+          (sast-error-at (And (Sz kids) (_0 kids)) "bad type path" kids)
+          (let ((road (parse-road segs)))
+            (Ifz (Sz args)
+              road
+              (surf-tapp (Weld [road] args)))))))))
+
+(define (parse-rel-variant x)
+  (unless (rx-word? x)
+    (sast-error "bad relative constructor (./name)" x)
+    (surf-relvar (ident-str! x))))
+
+(define (parse-anon-variant x)
+  (unless (rx-word? x)
+    (sast-error "bad variant tag ($name)" x)
+    (surf-variant (ident-str! x))))
+
+;; Parse a type (`pat? = 0`) or a pattern/binder (`pat? = 1`).
+;; In pattern/binder position, `x=_` lowers to `(surf-ref ["x"])`, enabling
+;; inferred binders on the extant elaborator.
+(define (parse-tp-sast pat? ty)
+  (define (parse-ty x) (parse-tp-sast 0 x))
+  (define (parse-pat x) (parse-tp-sast 1 x))
+  (define (on-face exp kids)
+    (cond
+      ((And (Sz kids) (rx-rune? ";" (_0 kids)))
+        (unless pat?
+          (sast-error-at exp "strictness (;) is not part of a type; place ';' on binders or values" exp)
+          (surf-strict (on-face exp (Weld (rx-rune-kids (_0 kids)) (drop 1 kids))))))
+      ((And (Eq 1 (Sz kids)) (rx-word? (_0 kids)))
+        (let ((nm (ident-str! (_0 kids))))
+          (surf-face nm (surf-ref [nm]))))
+      ((Eq 2 (Sz kids))
+        (let ((nm (ident-str! (_0 kids)))
+              (rhs (_1 kids)))
+          (If (And pat? (And (rx-word? rhs) (Eq "_" (rx-leaf-str rhs))))
+            (surf-ref [nm])
+            (surf-face nm (parse-ty rhs)))))
+      (else (sast-error "bad face (name=Type)" exp))))
+  (define (on-cref-face rune exp kids)
+    (define named? (Eq 2 (Sz kids)))
+    (define tail
+      (unless (Or named? (Eq 1 (Sz kids)))
+        (sast-error "bad face" exp)
+        (If named? (_1 kids) (_0 kids))))
+    (define (cref-head w)
+      (rx-nest (rx-span exp) "clear" rune [w]))
+    (define (tail-first t)
+      (cond
+        ((rx-word? t) t)
+        ((rx-rune? "/" t) (_0 (hr-stem (rx-rune-kids t))))
+        ((rx-juxt? t) (_0 (rx-juxt-kids t)))
+        (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
+    (define parsed
+      (cond
+        ((rx-word? tail) (parse-road [(cref-head tail)]))
+        ((rx-rune? "/" tail)
+          (let ((ks (hr-stem (rx-rune-kids tail))))
+            (parse-type-path parse-ty
+              (Weld [(cref-head (tail-first tail))] (drop 1 ks)))))
+        ((rx-juxt? tail)
+          (let ((jk (rx-juxt-kids tail)))
+            (unless (And (Eq 2 (Sz jk))
+                      (And (rx-word? (_0 jk)) (spec-brack? (_1 jk))))
+              (sast-error "bad anchored reference (:/ or ,/)" exp)
+              (surf-tapp
+                (Weld [(parse-road [(cref-head (_0 jk))])]
+                  (brack-args parse-ty (_1 jk)))))))
+        (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
+    (define fname
+      (If named?
+        (ident-str! (_0 kids))
+        (ident-str! (tail-first tail))))
+    (surf-face fname parsed))
+  (define (parse-fun-curly nes)
+    (define fk (hr-stem (rx-nest-kids nes)))
+    (unless (Gt (Sz fk) 0)
+      (sast-error "function type requires parameters and '^ Return': {\\ A ^ R}" nes)
+      (let ((last (Last fk))
+            (arg-nodes (Init fk)))
+        (unless (rx-rune? "^" last)
+          (sast-error
+            "function types require '^ Return' inside the braces: {\\ A B ^ R}"
+            nes)
+          (let ((rk (hr-stem (rx-rune-kids last))))
+            (unless (Eq 1 (Sz rk))
+              (sast-error "function type '^' requires exactly one return type" last)
+              (unless (Gt (Sz arg-nodes) 0)
+                (sast-error "function types require at least one parameter: {\\ A ^ R}" nes)
+                (surf-tfun (map parse-ty arg-nodes) (parse-ty (_0 rk))))))))))
+  (define (on-clear exp)
+    (define rune (rx-nest-rune exp))
+    (define kids (rx-nest-kids exp))
+    (cond
+      ((Eq "" rune)
+        (unless (Eq 1 (Sz kids))
+          (sast-error "bad type sequence" exp)
+          (parse-tp-sast pat? (_0 kids))))
+      ((Eq "/" rune) (parse-type-path parse-ty kids))
+      ((anchor-rune? rune) (parse-road [exp]))
+      ((legacy-anchor-rune? rune)
+        (sast-error
+          "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' (sibling) and ',/' (child)"
+          exp))
+      ((Eq "=:/" rune) (on-cref-face ":/" exp kids))
+      ((Eq "=,/" rune) (on-cref-face ",/" exp kids))
+      ((Or (Eq "=;/" rune) (Eq "=#/" rune))
+        (sast-error
+          "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' and ',/'"
+          exp))
+      ((Eq ";" rune)
+        (unless pat?
+          (sast-error "strictness (;) is not part of a type; place ';' on binders or values" exp)
+          (unless (Eq 1 (Sz kids))
+            (sast-error "strict binder (;) takes one pattern" exp)
+            (surf-strict (parse-pat (_0 kids))))))
+      ((Eq "=" rune) (on-face exp kids))
+      ((Eq "$" rune)
+        (unless (Eq 1 (Sz kids))
+          (sast-error "bad variant type ($name)" exp)
+          (parse-anon-variant (_0 kids))))
+      ((Eq "./" rune)
+        (unless (Eq 1 (Sz kids))
+          (sast-error "bad relative constructor (./name)" exp)
+          (parse-rel-variant (_0 kids))))
+      ((Eq "." rune)
+        (sast-error "bare '.name' constructors are retired in Foil 1.0; use './name'" exp))
+      (else (sast-error "bad type/pattern rune" exp))))
+  (define (on-nest nes)
+    (define color (rx-nest-color nes))
+    (define rune (rx-nest-rune nes))
+    (define rkids (rx-nest-kids nes))
+    (cond
+      ((Eq "clear" color) (on-clear nes))
+      ((Eq "brack" color)
+        (sast-error
+          "brackets '[...]' are not tuple types or patterns in Foil 1.0; use '{* ...}' for tuples"
+          nes))
+      ((Eq "curly" color)
+        (cond
+          ((Eq "\" rune) (parse-fun-curly nes))
+          ((Eq "*" rune)
+            (let ((items (map (parse-tp-sast pat?) (hr-stem rkids))))
+              (If pat?
+                (Seq (check-unique-binders! nes items) (surf-trow items))
+                (surf-trow items))))
+          ((Eq "" rune)
+            (unless pat?
+              (sast-error
+                "unexpected '{...}' in type position; tuple types use '{* ...}' and function types use '{\\ ... ^ ...}'"
+                nes)
+              (let ((items (hr-stem rkids)))
+                (unless (Gt (Sz items) 0)
+                  (sast-error "empty constructor pattern '{}'" nes)
+                  (let ((head (parse-pat (_0 items)))
+                        (binders (map parse-pat (drop 1 items))))
+                    (Seq (check-unique-binders! nes binders)
+                      (surf-tapp (Weld [head] binders))))))))
+          ((Or (Eq ";" rune) (Eq "%" rune))
+            (sast-error "function types are spelled {\\ A B ^ R} in Foil 1.0" nes))
+          (else (sast-error "bad curly type/pattern" nes))))
+      ((Eq "paren" color)
+        (cond
+          ((anchor-rune? rune) (parse-road [nes]))
+          ((legacy-anchor-rune? rune)
+            (sast-error
+              "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' and ',/'"
+              nes))
+          ((Eq ";" rune)
+            (unless pat?
+              (sast-error "strictness (;) is not part of a type" nes)
+              (unless (Eq 1 (Sz rkids))
+                (sast-error "strict binder (;) takes one pattern" nes)
+                (surf-strict (parse-pat (_0 rkids))))))
+          ((Eq "" rune)
+            (cond
+              ((And (Eq 1 (Sz rkids)) (sym-lit? (_0 rkids)))
+                (surf-tsym (sym-lit-nat (_0 rkids))))
+              ((And pat? (Gt (Sz rkids) 1))
+                (sast-error
+                  "constructor binding patterns use braces in Foil 1.0: '{./tag x=_}'"
+                  nes))
+              ((Eq 1 (Sz rkids))
+                (parse-tp-sast pat? (_0 rkids)))
+              (else
+                (sast-error
+                  "unexpected parenthesized type/pattern; tuples use '{* ...}' and constructor patterns use '{./tag ...}'"
+                  nes))))
+          ((Eq "./" rune)
+            (If pat?
+              (sast-error "write './tag' without parens, or '{./tag x=_}' for binding patterns" nes)
+              (parse-rel-variant (_0 rkids))))
+          (else (sast-error "bad parenthesized type/pattern" nes))))
+      (else (sast-error "bad type/pattern nest" nes))))
+  (define (on-leaf lef)
+    (cond
+      ((And (rx-word? lef) (Eq "_" (rx-leaf-str lef)))
+        (unless pat?
+          (sast-error "wildcard '_' is not a type" lef)
+          surf-hole))
+      ((rx-word? lef)
+        (let ((s (rx-leaf-str lef)))
+          (If (ascii-digit? (Load8 0 s))
+            (unless (canonical-nat-str? s)
+              (sast-error
+                "invalid numeric type constant (no leading zeros; identifiers cannot start with a digit)"
+                lef)
+              (surf-ref [s]))
+            (surf-ref [(check-ident! lef s)]))))
+      ((sym-lit? lef) (surf-tsym (sym-lit-nat lef)))
+      (else (sast-error "bad leaf type/pattern" lef))))
+  (define (on-juxt jux)
+    (define kids (rx-juxt-kids jux))
+    (cond
+      ((fun-curly? (_0 kids))
+        (sast-error
+          "glued function types '{\\ A}B' are retired in Foil 1.0; write '{\\ A ^ B}'"
+          jux))
+      ((And (Eq 2 (Sz kids))
+         (And (Or (rx-word? (_0 kids)) (cref-nest? (_0 kids)))
+           (spec-brack? (_1 kids))))
+        (surf-tapp
+          (Weld [(parse-ty (_0 kids))]
+            (brack-args parse-ty (_1 kids)))))
+      (else (sast-error "bad type/pattern juxt" jux))))
+  (cond
+    ((rx-nest? ty) (on-nest ty))
+    ((rx-leaf? ty) (on-leaf ty))
+    ((rx-juxt? ty) (on-juxt ty))
+    (else (sast-error "bad type/pattern rex" ty))))
+
+(define (parse-type-sast ty) (parse-tp-sast 0 ty))
+(define (parse-pat-sast pat) (parse-tp-sast 1 pat))
+
+;; Parse generic binder kids (`! a b` / `!! k v cmp={\ k k ^ nat}`).
+;; Bare words declare type params; `name=Type` declares compile-time const params.
+;; Returns [vars consts].
+(define (parse-tvar-kids ctx kids)
+  (define (faced? k) (rx-rune? "=" k))
+  (define (bad? k) (Nil (Or (rx-word? k) (faced? k))))
+  (unless (Gt (Sz kids) 0)
+    (sast-error "generic binder (! / !!) requires at least one parameter" ctx)
+    (unless (Nil (any bad? kids))
+      (sast-error "bad generic parameter declaration" ctx)
+      (let* ((vars (map ident-str! (filter rx-word? kids)))
+             (parse-const
+               (lambda (k)
+                 (let ((fk (hr-stem (rx-rune-kids k))))
+                   (unless (And (Eq 2 (Sz fk)) (rx-word? (_0 fk)))
+                     (sast-error "bad const parameter declaration (name=Type)" k)
+                     [(ident-str! (_0 fk)) (parse-type-sast (_1 fk))]))))
+             (consts (map parse-const (filter faced? kids)))
+             (all-names (Weld vars (map (Ix 0) consts))))
+        (unless (Nil (dup-in? all-names))
+          (sast-error "duplicate generic parameter name" ctx)
+          [vars consts])))))
+
+
+;;; Value parsing ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (uncurry-call call rest)
+  (If (surf-app? call)
+    (SApp.=args (Weld (SApp.args call) [rest]) call)
+    (surf-app call [rest])))
+
+(define (parse-rel-variant-val x)
+  (define tag (ident-str! x))
+  (cond
+    ((Eq "true" tag) (surf-lit 1))
+    ((Eq "false" tag) (surf-lit 0))
+    (else (surf-relvar tag))))
+
+;; Parse a paren argument list for postfix calls `f(a b)` and method calls `x.m(a b)`.
+(define (parse-call-args cont exp)
+  (unless (paren-nest? exp)
+    (sast-error "expected parenthesized argument list" exp)
+    (let ((rune (rx-nest-rune exp)))
+      (cond
+        ((Eq "" rune) (map cont (hr-stem (rx-nest-kids exp))))
+        ((Eq ";" rune) (map cont (hr-stem (rx-nest-kids exp))))
+        (else [(cont exp)])))))
+
+;; Apply a sequence of postfix brackets `[T]` and parens `(a b)` to an
+;; already-parsed head expression.
+(define (apply-postfixes cont head posts)
+  (foldl
+    (lambda (acc post)
+      (cond
+        ((spec-brack? post)
+          (surf-spec acc (brack-args parse-type-sast post)))
+        ((paren-nest? post)
+          (let ((args (parse-call-args cont post)))
+            (If (Equal (surf-var "_") acc)
+              (surf-self args)
+              (surf-app acc args))))
+        (else (sast-error "bad postfix form" post))))
+    head posts))
+
+;; Parse a method receiver: bare word (string), cord (cast to str), literal,
+;; parenthesized expression, or direct-field expression.
+(define (parse-meth-recv cont els r)
+  (cond
+    ((rx-word? r) (ident-str! r))
+    ((rx-shape? "cord" r) (surf-cast (surf-ref ["str"]) (cont r)))
+    ((rx-literal? r) (cont r))
+    ((paren-nest? r) (cont r))
+    ((spec-brack? r) (cont r))
+    ((rx-juxt? r) (cont r))
+    ((rx-rune? ".." r) (cont r))
+    ((rx-rune? "/" r) (cont r))
+    ((rx-rune? "#" r)
+      (sast-error-at r "flip (#) applies to a call head, not a method receiver" els))
+    (else (sast-error-at r "bad method receiver" els))))
+
+;; Parse a dotted method/field chain `a.b.c(x)(y)` starting from an already-parsed
+;; receiver (`recv`, either a string for a bare word or a SAST node).
+(define (parse-meth-with-recv cont recv segs)
+  (define (step acc seg)
+    (cond
+      ((rx-word? seg)
+        (let ((nm (ident-str! seg)))
+          (If (surf-meth? acc)
+            (SMeth.=args (snoc (surf-mseg nm []) (SMeth.args acc)) acc)
+            (surf-meth [acc (surf-mseg nm [])]))))
+      ((rx-juxt? seg)
+        (let ((jk (rx-juxt-kids seg)))
+          (unless (And (Gt (Sz jk) 1)
+                    (And (rx-word? (_0 jk)) (paren-nest? (_1 jk))))
+            (sast-error "bad method segment" seg)
+            (let* ((nm (ident-str! (_0 jk)))
+                   (mseg (surf-mseg nm (parse-call-args cont (_1 jk))))
+                   (base
+                     (If (surf-meth? acc)
+                       (SMeth.=args (snoc mseg (SMeth.args acc)) acc)
+                       (surf-meth [acc mseg]))))
+              (apply-postfixes cont base (drop 2 jk))))))
+      (else (sast-error "bad method segment" seg))))
+  (foldl step recv segs))
+
+(define (parse-meth cont els)
+  (define flat-els (hr-stem (rx-group-flat els)))
+  (unless (Gt (Sz flat-els) 1)
+    (sast-error-at (And (Sz flat-els) (_0 flat-els)) "bad method chain" flat-els)
+    (parse-meth-with-recv cont (parse-meth-recv cont flat-els (_0 flat-els)) (drop 1 flat-els))))
+
+;; Parse direct field access `a..b` or `a..b(x)` from an already-parsed receiver.
+(define (parse-direct-field-with-recv cont recv segs)
+  (define (step acc seg)
+    (cond
+      ((rx-word? seg)
+        (surf-meth [acc (surf-mseg (ident-str! seg) [])]))
+      ((rx-juxt? seg)
+        (let ((jk (rx-juxt-kids seg)))
+          (unless (And (Gt (Sz jk) 1) (rx-word? (_0 jk)))
+            (sast-error "bad direct field access (..)" seg)
+            (apply-postfixes cont
+              (surf-meth [acc (surf-mseg (ident-str! (_0 jk)) [])])
+              (drop 1 jk)))))
+      (else (sast-error "bad direct field access (..)" seg))))
+  (foldl step recv segs))
+
+(define (parse-direct-field cont els)
+  (define flat-els (hr-stem (rx-group-flat els)))
+  (unless (Gt (Sz flat-els) 1)
+    (sast-error-at (And (Sz flat-els) (_0 flat-els)) "bad direct field access (..)" flat-els)
+    (parse-direct-field-with-recv cont (parse-meth-recv cont flat-els (_0 flat-els)) (drop 1 flat-els))))
+
+(define (parse-arm-go cont rex)
+  (define kids (rx-rune-kids rex))
+  (cond
+    ((Eq 2 (Sz kids))
+      (surf-arm (parse-pat-sast (_0 kids)) (cont (_1 kids))))
+    ((Gt (Sz kids) 2)
+      (surf-arm (parse-pat-sast (_0 kids))
+        (cont (rx-nest (rx-span (_1 kids)) "clear" "" (drop 1 kids)))))
+    (else (sast-error "bad match arm" rex))))
+
+(define (parse-arm cont rex)
+  (unless (rx-rune? ">" rex)
+    (sast-error "match arm must be a > form" rex)
+    (parse-arm-go cont rex)))
+
+(define (body-stmt-rune? k)
+  (And (rx-nest? k)
+    (And (Eq "clear" (rx-nest-color k))
+      (includes (Eq (rx-nest-rune k))
+        ["\" "=" "?" ">" "<" "%" "|" "^" "&" "@" ":" "!" "!!" "~" "~~" "|>" "|<" "?>" "?=" "!?="]))))
+
+(define (parse-val-sast val)
+  (define (postfix-juxt? kids)
+    (And (Gt (Sz kids) 1)
+      (And (Nil (body-stmt-rune? (_0 kids)))
+        (all postfix-elem? (drop 1 kids)))))
+
+  ;; Parse a `/`-separated path in value position, supporting:
+  ;;   a/b, :/a/b, ,/a/b, #a/b, a[T]/b, a[T]/b[U], a/b(x y), a[T]/b[U](x)(y)
+  ;; Special-cases `row[T]/empty` -> `(^ row[T] [])` for zero-backend-change
+  ;; typed empty rows.
+  (define (parse-path-val kids)
+    ;; Tight `.` and `..` bind tighter than `/` in Rex, so `row[nat]/empty.len`
+    ;; or `a/b.c(1)` arrives as `/` whose last kid is a `.` or `..` nest.
+    ;; Peel the trailing `.`/`..` segments off, parse the path head, then run
+    ;; the method/direct-field chain over it.
+    (define last-raw (And (Gt (Sz kids) 0) (Last kids)))
+    (cond
+      ((And last-raw
+         (And (Or (rx-rune? "." last-raw) (rx-rune? ".." last-raw))
+           (Gt (Sz (rx-rune-kids last-raw)) 1)))
+        (let* ((dot-kids (hr-stem (rx-group-flat (rx-rune-kids last-raw))))
+               (head-val (parse-path-val (Weld (Init kids) [(_0 dot-kids)]))))
+          (If (rx-rune? ".." last-raw)
+            (parse-direct-field-with-recv parse-val-sast head-val (drop 1 dot-kids))
+            (parse-meth-with-recv parse-val-sast head-val (drop 1 dot-kids)))))
+      (else
+    (define flipped?
+      (cond
+        ((rx-rune? "##" (_0 kids))
+          (sast-error-at (_0 kids) "double flip (##) is retired in Foil 1.0; use a single '#'" (_0 kids)))
+        ((And (rx-rune? "#" (_0 kids)) (Eq 1 (Sz (rx-rune-kids (_0 kids))))) 1)
+        (else 0)))
+    (define raw-segs
+      (If flipped?
+        (Weld (rx-rune-kids (_0 kids)) (drop 1 kids))
+        kids))
+    (define n (Sz raw-segs))
+    (define (split-val-seg i seg)
+      (define last? (Eq (Inc i) n))
+      (cond
+        ((Or (rx-word? seg) (cref-nest? seg)) [seg [] []])
+        ((And (rx-nest? seg) (legacy-anchor-rune? (rx-nest-rune seg)))
+          (sast-error-at seg
+            "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' (sibling) and ',/' (child)"
+            seg))
+        ((rx-juxt? seg)
+          (let* ((jk (rx-juxt-kids seg))
+                 (h (_0 jk))
+                 (rest (drop 1 jk)))
+            (unless (And (Or (rx-word? h) (cref-nest? h)) (Gt (Sz rest) 0))
+              (sast-error "bad path segment" seg)
+              (let* ((sargs (If (spec-brack? (_0 rest)) (brack-args parse-type-sast (_0 rest)) []))
+                     (after (If (spec-brack? (_0 rest)) (drop 1 rest) rest)))
+                (unless (Or (Ifz (Sz after) 1 0) (And last? (all postfix-elem? after)))
+                  (sast-error "call arguments can only follow the final path segment" seg)
+                  [h sargs after])))))
+        (else (sast-error "bad path segment" seg))))
+    (define parts
+      (map (lambda (i) (split-val-seg i (Ix i raw-segs))) (gen n (lambda (i) i))))
+    (define segs (map (Ix 0) parts))
+    (define sargs (foldl Weld [] (map (Ix 1) parts)))
+    (define trailing (If (Gt n 0) (_2 (Last parts)) []))
+    (unless (road-kids? segs)
+      (sast-error-at (And (Sz kids) (_0 kids)) "bad path" kids)
+      ;; Special case: `row[T]/empty`
+      (If (And (Nil flipped?)
+            (And (Eq 2 (Sz segs))
+              (And (rx-word? (_0 segs))
+                (And (Eq "row" (rx-leaf-str (_0 segs)))
+                  (And (rx-word? (_1 segs))
+                    (And (Eq "empty" (rx-leaf-str (_1 segs)))
+                      (And (Eq 1 (Sz (_1 (_0 parts))))
+                        (Ifz (Sz (_1 (_1 parts))) 1 0))))))))
+        (apply-postfixes parse-val-sast
+          (surf-cast
+            (surf-tapp [(surf-ref ["row"]) (_0 (_1 (_0 parts)))])
+            (surf-row []))
+          trailing)
+        (let* ((road (parse-road segs))
+               (specd (Ifz (Sz sargs) road (surf-spec road sargs)))
+               (base (If flipped? (surf-flip specd) specd)))
+          (apply-postfixes parse-val-sast base trailing)))))))
+
+  (define (synth-body items)
+    (If (Eq 1 (Sz items))
+      (_0 items)
+      (rx-nest (rx-span (_0 items)) "clear" "" items)))
+
+  (define (call-operands ks)
+    (cond
+      ((Eq 0 (Sz ks)) [])
+      ((And (rx-rune? "\" (_0 ks)) (Gt (Sz ks) 1))
+        (let ((params (map parse-pat-sast (hr-stem (rx-group-flat (rx-rune-kids (_0 ks)))))))
+          (Seq (check-unique-binders! (_0 ks) params)
+            [(surf-fun params
+               (parse-val-sast (rx-nest (rx-span (_0 ks)) "clear" "" (drop 1 ks))))])))
+      (else (Weld [(parse-val-sast (_0 ks))] (call-operands (drop 1 ks))))))
+
+  (define (parse-pairs arm-msg unpaired-msg kids)
+    (define (pair next rest acc)
+      (If (Gt (Sz rest) 1)
+        (next (drop 2 rest)
+          (snoc
+            (surf-arm (parse-pat-sast (_0 rest))
+              (parse-val-sast (_1 rest)))
+            acc))
+        (sast-error-at (_0 rest) unpaired-msg (_0 rest))))
+    (define (go rest acc)
+      (cond
+        ((Eq 0 (Sz rest)) acc)
+        ((rx-rune? ">" (_0 rest))
+          (sast-error-at (_0 rest) arm-msg (_0 rest)))
+        ((rx-plain? "clear" (_0 rest))
+          (go (Weld (hr-stem (rx-nest-kids (_0 rest))) (drop 1 rest)) acc))
+        ((rx-juxt? (_0 rest))
+          (pair go (Weld (regroup-postfix (hr-stem (rx-juxt-kids (_0 rest)))) (drop 1 rest))
+            acc))
+        (else (pair go rest acc))))
+    (go (hr-stem kids) []))
+
+  (define (parse-letrec kids heir)
+    (surf-letrec
+      (parse-pairs
+        "local binding (=) takes `pattern init` pairs - drop the > (> is match/guard only)"
+        "unpaired local binding (=) - each pattern needs a value"
+        kids)
+      heir))
+
+  (define (meth-fold-args m extra)
+    (define els (SMeth.args m))
+    (define last (Last els))
+    (SMeth.=args
+      (Weld (Init els) [(SMseg.=args (Weld (SMseg.args last) extra) last)])
+      m))
+
+  (define (body-flat items)
+    (define (flat-one acc item)
+      (Weld acc
+        (cond
+          ((rx-juxt? item)
+            (If (postfix-juxt? (rx-juxt-kids item))
+              [item]
+              (regroup-postfix (rx-juxt-kids item))))
+          ((rx-plain? "clear" item) (rx-nest-kids item))
+          (else [item]))))
+    (hr-stem (foldl flat-one 0 items)))
+
+  (define (start-col k)
+    (define col (span-col (rx-span k)))
+    (If (And (rx-nest? k) (Eq "clear" (rx-nest-color k)))
+      (let ((width (Bytes (rx-nest-rune k))))
+        (If (Gt width 1) (Sub col (Sub width 1)) col))
+      col))
+
+  (define (guard-shaped? k)
+    (And (rx-rune? ">" k)
+      (let ((ks (rx-rune-kids k)))
+        (And (Ge (Sz ks) 3)
+          (let ((l0 (span-line (rx-span k)))
+                (l1 (span-line (rx-span (_1 ks))))
+                (c0 (start-col (_0 ks)))
+                (c1 (start-col (_1 ks)))
+                (c2 (start-col (_2 ks))))
+            (Or (And (Gt l0 0) (And (Eq l0 l1) (Gt c1 c0)))
+                (Gt c1 c2)))))))
+
+  (define (arm-rune? k)
+    (And (rx-rune? ">" k) (Nil (guard-shaped? k))))
+
+  (define (arm-ish? k)
+    (Or (arm-rune? k)
+      (Or (And (rx-juxt? k) (arm-rune? (_0 (rx-juxt-kids k))))
+        (And (rx-plain? "clear" k)
+          (And (Sz (rx-nest-kids k)) (arm-rune? (_0 (rx-nest-kids k))))))))
+
+  (define (handle-rune rune kids heir)
+    (cond
+      ;; Record body (@): replaces legacy `:`
+      ((Eq "@" rune)
+        (unless (Eq foil-no-heir heir)
+          (sast-error
+            "record body (@) does not take a trailing body (record invariants are not yet supported by the runtime)"
+            val)
+          (let ((fk (flat-items kids)))
+            (If (And (Eq 1 (Sz fk)) (And (rx-plain? "brack" (_0 fk)) (Eq 0 (Sz (rx-nest-kids (_0 fk))))))
+              (sast-error-at (_0 fk) "empty record is written as lone '@' in Foil 1.0, not '@ []'" (_0 fk))
+              (let* ((fields (map parse-type-sast fk))
+                     (fnames (map surf-face-name (filter (lambda (f) (Eq "s_face" (_0 f))) fields))))
+                (unless (Nil (dup-in? fnames))
+                  (sast-error "duplicate field name in record (@)" val)
+                  (surf-trow fields)))))))
+      ;; Retired legacy forms with clear migration diagnostics
+      ((Eq ":" rune)
+        (sast-error "record bodies use '@' instead of ':' in Foil 1.0" val))
+      ((Eq "@@" rune)
+        (sast-error "legacy (@@) binders are retired in Foil 1.0; use unparenthesized '!!' in declaration headers" val))
+      ((Eq "!" rune)
+        (sast-error "generic binder (!) is only allowed in a declaration header; boolean negation uses 'not'" val))
+      ((Eq "!!" rune)
+        (sast-error "generic binder (!!) is only allowed in a declaration header" val))
+      ((Eq "?>" rune)
+        (sast-error "legacy '?>' is retired in Foil 1.0; use '> PAT value ELSE' followed by BODY" val))
+      ((Or (Eq "?=" rune) (Eq "!?=" rune))
+        (sast-error "executable '?='/'!?=' pattern tests are retired in Foil 1.0; use '?' match or S/is_case" val))
+      ((Eq "||" rune)
+        (sast-error "infix '||' is retired in Foil 1.0; use 'or'" val))
+      ((Eq "&&" rune)
+        (sast-error "infix '&&' is retired in Foil 1.0; use 'and'" val))
+      ((Eq "##" rune)
+        (sast-error "double flip (##) is retired in Foil 1.0; use a single '#'" val))
+      ((Or (Eq "|>" rune) (Eq "|<" rune))
+        (sast-error "cores (|> / |<) are not yet supported by the runtime; expression |> pipelines are retired" val))
+      ((Or (Eq "~" rune) (Eq "~~" rune))
+        (sast-error "builder (~) is excluded from Foil 1.0 and declaration directives are not yet supported" val))
+      ((Eq "$" rune)
+        (unless (Eq 1 (Sz kids))
+          (sast-error "bad dollar form" val)
+          (If (And (rx-word? (_0 kids)) (Eq foil-no-heir heir))
+            (parse-anon-variant (_0 kids))
+            (If (And (rx-nest? (_0 kids)) (Eq "brack" (rx-nest-color (_0 kids))))
+              (sast-error-at (_0 kids) "record declarations use '@' in Foil 1.0" (_0 kids))
+              (parse-type-sast (_0 kids))))))
+      ((Eq "./" rune)
+        (unless (And (Eq 1 (Sz kids)) (Eq foil-no-heir heir))
+          (sast-error "bad relative constructor (./name)" val)
+          (parse-rel-variant-val (_0 kids))))
+      ((Eq "#" rune)
+        (unless (And (Eq 1 (Sz kids)) (Eq foil-no-heir heir))
+          (sast-error "flip (#) prefixes one call head: (#f a b), | #f a b, or #f(a b)" val)
+          (surf-flip (parse-val-sast (_0 kids)))))
+      ((Eq "*" rune)
+        (unless (Eq foil-no-heir heir)
+          (sast-error "tall collection literal (*) does not take a body continuation" val)
+          (surf-row (map parse-val-sast (flat-items kids)))))
+      ((Eq ">" rune)
+        (unless (And (Or (Eq 2 (Sz kids)) (Eq 3 (Sz kids)))
+                  (Ne foil-no-heir heir))
+          (sast-error "bad standalone binding (>) - needs a pattern, a source value, an optional indented failure value, and a following body" val)
+          (If (Eq 2 (Sz kids))
+            (surf-letrec
+              [(surf-arm (parse-pat-sast (_0 kids))
+                 (parse-val-sast (_1 kids)))]
+              heir)
+            (surf-case (parse-val-sast (_1 kids))
+              [(surf-arm (parse-pat-sast (_0 kids)) heir)]
+              (parse-val-sast (_2 kids))))))
+      ((Eq "\" rune)
+        (If (Ne foil-no-heir heir)
+          (let ((params (map parse-pat-sast (hr-stem (rx-group-flat kids)))))
+            (unless (Gt (Sz params) 0)
+              (sast-error "lambda (\\) requires at least one parameter" val)
+              (Seq (check-unique-binders! val params)
+                (surf-fun params heir))))
+          (let ((fk (hr-stem (rx-group-flat kids))))
+            (unless (Gt (Sz fk) 1)
+              (sast-error "inline lambda needs parameters and a body" val)
+              (let ((params (map parse-pat-sast (Init fk))))
+                (Seq (check-unique-binders! val params)
+                  (surf-fun params (parse-val-sast (Last fk)))))))))
+      ((Eq "|" rune)
+        (let ((items (flat-items kids)))
+          (cond
+            ((Eq 0 (Sz items))
+              (sast-error "call rune (|) needs a function to call" val))
+            ((find (lambda (k) (rx-rune? ">" k))
+               (let ((cut (find-idx (lambda (k) (rx-rune? "\" k)) items)))
+                 (Ifz cut items (take (_0 cut) items))))
+              (sast-error "loops are spelled % now: `%  name=type init ...` with no > arms" val))
+            (else
+              (let ((extra
+                      (Weld (call-operands (drop 1 items))
+                        (If (Eq foil-no-heir heir) [] [heir]))))
+                (If (And (rx-rune? "." (_0 items))
+                      (Gt (Sz (rx-rune-kids (_0 items))) 1))
+                  (meth-fold-args
+                    (parse-meth parse-val-sast (rx-rune-kids (_0 items)))
+                    extra)
+                  (let ((head (parse-val-sast (_0 items))))
+                    (If (Equal (surf-var "_") head)
+                      (surf-self extra)
+                      (If (Eq "s_app" (_0 (sast-strip-span head)))
+                        (surf-app head extra)
+                        (foldl uncurry-call head extra))))))))))
+      ((Eq "^" rune)
+        (unless (And (Eq 1 (Sz kids)) (Ne foil-no-heir heir))
+          (sast-error "cast (^) needs a value to cast - for type reflection write (^ expr)" val)
+          (surf-cast (parse-type-sast (_0 kids)) heir)))
+      ((Eq "&" rune)
+        (unless (Eq foil-no-heir heir)
+          (sast-error "sum body (&) does not take a trailing body" val)
+          (let ((opts (hr-stem (rx-group-flat kids))))
+            (unless (Gt (Sz opts) 0)
+              (sast-error "sum body (&) requires at least one member" val)
+              (surf-union (map parse-type-sast opts))))))
+      ((Eq "?" rune)
+        (cond
+          ((And (Eq 3 (Sz kids))
+             (And (Eq foil-no-heir heir) (Nil (arm-ish? (_1 kids)))))
+            (surf-if (parse-val-sast (_0 kids))
+              (parse-val-sast (_1 kids))
+              (parse-val-sast (_2 kids))))
+          ((And (Gt (Sz kids) 1)
+             (And (Ne foil-no-heir heir) (Nil (arm-ish? (_1 kids)))))
+            (surf-if
+              (parse-val-sast (_0 kids))
+              (parse-val-sast (synth-body (hr-stem (drop 1 kids))))
+              heir))
+          (else
+            (let* ((items (hr-stem (rx-juxt-flat (drop 1 kids))))
+                   (na (find-idx (lambda (k) (Nil (arm-rune? k))) items))
+                   (arms (Ifz na items (take (_0 na) items)))
+                   (trail (Ifz na [] (drop (_0 na) items))))
+              (unless (Or (Ifz (Sz trail) 1 0) (Eq foil-no-heir heir))
+                (sast-error "match has both an indented fallthrough and a following body" val)
+                (surf-case
+                  (parse-val-sast (_0 kids))
+                  (map (parse-arm parse-val-sast) arms)
+                  (Ifz (Sz trail) heir (parse-val-sast (synth-body trail)))))))))
+      ((Eq ";" rune)
+        (unless (Eq 1 (Sz kids))
+          (sast-error "strict demand (;) takes one expression" val)
+          (If (Eq foil-no-heir heir)
+            (surf-strict (parse-val-sast (_0 kids)))
+            (surf-before (parse-val-sast (_0 kids)) heir))))
+      ((Eq "=" rune)
+        (parse-letrec kids heir))
+      ((Eq "%" rune)
+        (unless (Ne foil-no-heir heir)
+          (sast-error "loop (%) requires a body" val)
+          (let ((arms
+                  (parse-pairs
+                    "loop (%) takes `name=type init` pairs - drop the >"
+                    "unpaired loop (%) parameter - each name=type needs an init value"
+                    kids)))
+            (cond
+              ((Eq 0 (Sz arms))
+                (sast-error "loop (%) requires at least one parameter (name=type init)" val))
+              ((find (lambda (arm) (Ne "s_face" (_0 (sast-strip-span (surf-arm-pat arm))))) arms)
+                (sast-error "loop (%) parameter must be annotated (name=type init) on the extant runtime" val))
+              (else (surf-loop arms heir))))))
+      ((Eq "<" rune)
+        (unless (And (Or (Eq 2 (Sz kids)) (Eq 3 (Sz kids)))
+                  (Ne foil-no-heir heir))
+          (sast-error "bad bind-or-propagate (<) - needs a pattern, a source value, an optional indented error mapper, and a following body" val)
+          (surf-prop (parse-pat-sast (_0 kids)) (parse-val-sast (_1 kids))
+            (If (Eq 3 (Sz kids)) (parse-val-sast (_2 kids)) 0)
+            heir)))
+      (else (sast-error "unknown or unsupported rune in Foil 1.0" val))))
+
+  (define (parse-body-go kids tail)
+    (cond
+      ((Eq 0 (Sz kids)) tail)
+      ((And (Eq foil-no-heir tail) (postfix-juxt? kids))
+        (apply-postfixes parse-val-sast (parse-val-sast (_0 kids)) (drop 1 kids)))
+      ((And (Eq foil-no-heir tail) (Eq 1 (Sz kids)))
+        (parse-val-sast (_0 kids)))
+      (else
+        (let ((body (_0 kids))
+              (hair (parse-body-go (drop 1 kids) tail)))
+          (cond
+            ((rx-rune? "$" body) (handle-rune "$" (rx-rune-kids body) hair))
+            ((rx-rune? "\" body) (handle-rune "\" (rx-rune-kids body) hair))
+            ((rx-rune? "%" body) (handle-rune "%" (rx-rune-kids body) hair))
+            ((rx-rune? "^" body)
+              (let ((bk (rx-rune-kids body)))
+                (If (Gt (Sz bk) 1)
+                  (handle-rune "^" [(_0 bk)]
+                    (parse-body-go (body-flat (drop 1 bk)) hair))
+                  (handle-rune "^" bk hair))))
+            ((rx-rune? "&" body) (handle-rune "&" (rx-rune-kids body) hair))
+            ((rx-rune? "@" body) (handle-rune "@" (rx-rune-kids body) hair))
+            ((rx-rune? ":" body) (handle-rune ":" (rx-rune-kids body) hair))
+            ((rx-rune? "?" body) (handle-rune "?" (rx-rune-kids body) hair))
+            ((rx-rune? "?>" body) (handle-rune "?>" (rx-rune-kids body) hair))
+            ((rx-rune? ">" body) (handle-rune ">" (rx-rune-kids body) hair))
+            ((rx-rune? "<" body) (handle-rune "<" (rx-rune-kids body) hair))
+            ((rx-rune? ";" body) (handle-rune ";" (rx-rune-kids body) hair))
+            ((rx-rune? "=" body) (handle-rune "=" (rx-rune-kids body) hair))
+            ((rx-rune? "|" body) (handle-rune "|" (rx-rune-kids body) hair))
+            ((rx-rune? "*" body) (handle-rune "*" (rx-rune-kids body) hair))
+            ((rx-rune? "!" body) (handle-rune "!" (rx-rune-kids body) hair))
+            ((rx-rune? "!!" body) (handle-rune "!!" (rx-rune-kids body) hair))
+            ((rx-rune? "~" body) (handle-rune "~" (rx-rune-kids body) hair))
+            ((rx-rune? "~~" body) (handle-rune "~~" (rx-rune-kids body) hair))
+            ((Or (rx-nest-is? "paren" "@" body) (rx-nest-is? "paren" "@@" body))
+              (sast-error-at body
+                "legacy (@ ...)/(@@ ...) generic binders are retired in Foil 1.0; use unparenthesized '!' and '!!' in declaration headers"
+                body))
+            ((And (rx-nest-is? "paren" "=" body) (Ne foil-no-heir hair))
+              (parse-letrec (rx-nest-kids body) hair))
+            (else (sast-error "unrecognized body form" body)))))))
+
+  (define (parse-body items)
+    (parse-body-go (body-flat items) foil-no-heir))
+
+  (define (on-word lef wor)
+    (cond
+      ((Eq "_" wor) (surf-var "_"))
+      ((ascii-digit? (Load8 0 wor))
+        (unless (canonical-nat-str? wor)
+          (sast-error-at lef
+            "invalid numeric literal or identifier (no leading zeros; identifiers cannot start with a digit)"
+            lef)
+          (surf-lit (parse-nat wor))))
+      (else (surf-var (check-ident! lef wor)))))
+
+  (define (on-literal lef)
+    (define shape (rx-leaf-shape lef))
+    (define text (rx-leaf-str lef))
+    (surf-literal shape (If (Eq shape "quip") (Rsh text 8) text)))
+
+  (define (on-leaf lef)
+    (cond
+      ((rx-word? lef) (on-word lef (rx-leaf-str lef)))
+      ((rx-literal? lef) (on-literal lef))
+      (else (sast-error "bad leaf value" lef))))
+
+  (define (on-paren nes)
+    (define rune (rx-nest-rune nes))
+    (define rkids (rx-nest-kids nes))
+    (cond
+      ((Eq "" rune)
+        (let ((raw (hr-stem rkids)))
+          (unless (Gt (Sz raw) 0)
+            (sast-error "bad empty parentheses '()'; empty tuple is '(*)'" nes)
+            ;; Equivalent dotted call: `(foo.bar baz)` == `foo.bar(baz)` == `| foo.bar baz`
+            (If (And (Gt (Sz raw) 1)
+                  (And (rx-rune? "." (_0 raw))
+                    (Gt (Sz (rx-rune-kids (_0 raw))) 1)))
+              (meth-fold-args
+                (parse-meth parse-val-sast (rx-rune-kids (_0 raw)))
+                (map parse-val-sast (drop 1 raw)))
+              (let ((kids (map parse-val-sast raw)))
+                (If (Equal (surf-var "_") (_0 kids))
+                  (surf-self (drop 1 kids))
+                  (surf-app (_0 kids) (drop 1 kids))))))))
+      ;; Tuple value: `(*)`, `(* a)`, `(* a b)`
+      ((Eq "*" rune)
+        (surf-row (map parse-val-sast (hr-stem rkids))))
+      ((Eq "/" rune)
+        (let ((res (parse-path-val rkids)))
+          (If (Or (surf-app? res) (surf-cast? res))
+            res
+            (surf-app res []))))
+      ((anchor-rune? rune)
+        (surf-app (parse-road [nes]) []))
+      ((legacy-anchor-rune? rune)
+        (sast-error
+          "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' (sibling) and ',/' (child)"
+          nes))
+      ((Eq "^" rune)
+        (let ((kids (map parse-val-sast (hr-stem rkids))))
+          (unless (Eq 1 (Sz kids))
+            (sast-error "type reflection (^ expr) takes exactly one expression" nes)
+            (surf-reflect (_0 kids)))))
+      ((Eq "." rune)
+        (If (Eq 1 (Sz rkids))
+          (sast-error "bare '.name' constructors are retired in Foil 1.0; use './name'" nes)
+          (parse-meth parse-val-sast rkids)))
+      ((Eq ".." rune)
+        (parse-direct-field parse-val-sast rkids))
+      ((Or (Eq "@" rune) (Eq "@@" rune))
+        (sast-error
+          "legacy (@ ...)/(@@ ...) generic binders are retired in Foil 1.0; use unparenthesized '!' and '!!' in declaration headers"
+          nes))
+      (else (handle-rune rune rkids foil-no-heir))))
+
+  (define (on-clear nes)
+    (define rune (rx-nest-rune nes))
+    (define kids (rx-nest-kids nes))
+    (cond
+      ((Eq "" rune) (parse-body kids))
+      ((Eq "/" rune) (parse-path-val kids))
+      ((anchor-rune? rune) (parse-road [nes]))
+      ((legacy-anchor-rune? rune)
+        (sast-error
+          "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' (sibling) and ',/' (child)"
+          nes))
+      ((Eq "." rune)
+        (If (Eq 1 (Sz kids))
+          (sast-error "bare '.name' constructors are retired in Foil 1.0; use './name'" nes)
+          (parse-meth parse-val-sast kids)))
+      ((Eq ".." rune)
+        (parse-direct-field parse-val-sast kids))
+      ((Eq "^" rune)
+        (If (Gt (Sz kids) 1)
+          (handle-rune "^" [(_0 kids)] (parse-body (drop 1 kids)))
+          (handle-rune "^" kids foil-no-heir)))
+      ((Eq "?" rune) (handle-rune "?" kids foil-no-heir))
+      ((Eq ".#" rune)
+        (sast-error "retired UFCS put (.#) - use .set_<field>(val)" nes))
+      ((Eq ".%" rune)
+        (sast-error "retired UFCS update (.%) - use .over_<field>(fun)" nes))
+      (else (handle-rune rune kids foil-no-heir))))
+
+  (define (on-nest nes)
+    (define color (rx-nest-color nes))
+    (cond
+      ((Eq "clear" color) (on-clear nes))
+      ((Eq "paren" color) (on-paren nes))
+      ((Eq "brack" color)
+        (If (Eq "" (rx-nest-rune nes))
+          (let ((items (hr-stem (rx-nest-kids nes))))
+            (unless (Gt (Sz items) 0)
+              (sast-error "empty row literal '[]' is removed in Foil 1.0; use 'row[T]/empty'" nes)
+              (surf-row (map parse-val-sast items))))
+          (surf-row
+            [(parse-val-sast
+               (rx-nest (rx-span nes) "clear" (rx-nest-rune nes) (rx-nest-kids nes)))])))
+      ;; Type forms in alias declaration bodies: {\ ... ^ ...} and {* ...}
+      ((Or (fun-curly? nes) (tuple-curly? nes))
+        (parse-type-sast nes))
+      (else (sast-error "bad value nest" val))))
+
+  (cond
+    ((rx-nest? val) (on-nest val))
+    ((rx-leaf? val) (on-leaf val))
+    ((rx-juxt? val)
+      (let ((kids (rx-juxt-kids val)))
+        (If (postfix-juxt? kids)
+          (apply-postfixes parse-val-sast (parse-val-sast (_0 kids)) (drop 1 kids))
+          (parse-body kids))))
+    (else (sast-error "weird node" val))))
+
+
+;;; Module declaration parsing (~~ next) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (parse-module-sast here val)
+  (define (import-options? x)
+    (And (rx-nest? x) (Eq "brack" (rx-nest-color x))))
+
+  (define (parse-import-at ctx x)
+    (cond
+      ((rx-word? x) [(ident-str! x)])
+      ((And (rx-nest? x)
+         (And (Eq "brack" (rx-nest-color x))
+           (And (Eq "" (rx-nest-rune x)) (Ifz (Sz (rx-nest-kids x)) 1 0))))
+        [])
+      ((rx-rune? "/" x)
+        (let ((kids (hr-stem (rx-rune-kids x))))
+          (unless (And (Sz kids) (all rx-word? kids))
+            (sast-error-at x "bad import at path" ctx)
+            (map ident-str! kids))))
+      (else (sast-error-at x "bad import at path" ctx))))
+
+  (define (import-option-items opts)
+    (cond
+      ((Eq "" (rx-nest-rune opts)) (hr-stem (rx-nest-kids opts)))
+      ((Eq "=" (rx-nest-rune opts))
+        [(rx-nest (rx-span opts) "clear" "=" (rx-nest-kids opts))])
+      (else (sast-error-at opts "bad import options" opts))))
+
+  (define (parse-import-options inherited imp opts)
+    (define (step st item)
+      (unless (rx-rune? "=" item)
+        (sast-error-at item "bad import option" item)
+        (let ((kids (hr-stem (rx-rune-kids item))))
+          (unless (And (Eq 2 (Sz kids)) (rx-word? (_0 kids)))
+            (sast-error-at item "bad import option" item)
+            (let ((key (ident-str! (_0 kids)))
+                  (arg (_1 kids)))
+              (cond
+                ((Eq "at" key)
+                  (unless (Nil (_0 st))
+                    (sast-error-at item "duplicate import option" key)
+                    [1 (parse-import-at imp arg) (_2 st) (_3 st)]))
+                ((Eq "order" key)
+                  (unless (Nil (_2 st))
+                    (sast-error-at item "duplicate import option" key)
+                    (unless (And (rx-word? arg) (canonical-nat-str? (rx-leaf-str arg)))
+                      (sast-error-at arg "bad import order (expected nat)" arg)
+                      [(_0 st) (_1 st) 1 (parse-nat (rx-leaf-str arg))])))
+                (else (sast-error-at item "unknown import option" key))))))))
+    (define parsed (foldl step [0 inherited 0 0] (import-option-items opts)))
+    (define at (_1 parsed))
+    (define order (Ifz (_2 parsed) 0 [(_3 parsed)]))
+    (unless (Nil (And order (Sz at)))
+      (sast-error-at opts "import order is only valid for a root union" opts)
+      [at order]))
+
+  ;; Parse a `'/foo/bar` quip leaf into `"foo/bar"`, validating non-empty
+  ;; identifier segments.
+  (define (parse-import-path-quip node)
+    (unless (And (rx-leaf? node) (Eq "quip" (rx-leaf-shape node)))
+      (sast-error-at node "floating import (-*) expects an absolute path literal like '/stdlib/base" node)
+      (let* ((raw (rx-leaf-str node))
+             (n (Bytes raw)))
+        (unless (And (Gt n 2) (Eq "'/" (Trunc 16 raw)))
+          (sast-error-at node "floating import (-*) path must start with '/ followed by module segments" node)
+          (let ((mod (Rsh raw 16)))
+            (define (check-seg start i)
+              (define end? (Ge i (Bytes mod)))
+              (define slash? (And (Nil end?) (Eq "/" (Load8 i mod))))
+              (cond
+                ((Or end? slash?)
+                  (let ((len (Sub i start)))
+                    (unless (Gt len 0)
+                      (sast-error-at node "empty path segment in import" node)
+                      (let ((seg (Trunc (Mul 8 len) (Rsh mod (Mul 8 start)))))
+                        (Seq (check-ident! node seg)
+                          (If end? mod (check-seg (Inc i) (Inc i))))))))
+                (else (check-seg start (Inc i)))))
+            (check-seg 0 0))))))
+
+  (define (on-import imp)
+    (define items (hr-stem (rx-rune-kids imp)))
+    (define opts (filter import-options? items))
+    (cond
+      ((Ifz (Sz items) 1 0)
+        (sast-error-at imp "floating import (-*) requires a path literal like '/stdlib/base" imp))
+      ((Ifz (Sz opts) 1 0)
+        (unless (Eq 1 (Sz items))
+          (sast-error-at imp "floating import (-*) takes one path literal per line" imp)
+          [(surf-import [] (rx-span imp) (parse-import-path-quip (_0 items)))]))
+      (else
+        (unless (And (Eq 1 (Sz opts))
+                  (And (Eq 2 (Sz items)) (import-options? (_1 items))))
+          (sast-error-at imp "bad import options on -*" imp)
+          (let ((mod (parse-import-path-quip (_0 items)))
+                (parsed (parse-import-options [] imp (_1 items))))
+            [(surf-import-at-order (_0 parsed) (rx-span imp) mod (_1 parsed))])))))
+
+  (define (cap limit row)
+    (If (And limit (surf-decl? row))
+      (let ((sp (SDecl.span row)))
+        (If (Gt (span-end sp) limit)
+          (SDecl.=span (set-span-end limit sp) row)
+          row))
+      row))
+
+  (define (wrap-span-generics vars consts spannode)
+    (If (And (Ifz (Sz vars) 1 0) (Ifz (Sz consts) 1 0))
+      spannode
+      (surf-span (SSpan.span spannode)
+        (surf-tvars vars
+          (Ifz (Sz consts)
+            (SSpan.val spannode)
+            (surf-cvars consts (SSpan.val spannode)))))))
+
+  (define (wrap-decl-rows vars consts rows)
+    (If (And (Ifz (Sz vars) 1 0) (Ifz (Sz consts) 1 0))
+      rows
+      (map (lambda (row)
+             (If (surf-decl? row)
+               (SDecl.=clause (wrap-span-generics vars consts (SDecl.clause row)) row)
+               row))
+        rows)))
+
+  ;; Declaration header order:
+  ;;   stage 0: directives (~ / ~~) — rejected in phase 1
+  ;;   stage 1: docs (')
+  ;;   stage 2: !! (declaration-tree generic scope)
+  ;;   stage 3: !  (body-local generic scope)
+  ;;   stage 4: body / child + declarations
+  (define (on-decl outer-gvars cur-here dec)
+    (define span (rx-span dec))
+    (define raw-kids (rx-juxt-flat (rx-rune-kids dec)))
+    (define non-slug (hr-stem raw-kids))
+    (define name-idx (find-idx rx-word? non-slug))
+    (unless name-idx
+      (sast-error "declaration (+) requires a name" dec)
+      (let* ((name-node (Ix (_0 name-idx) non-slug))
+             (name (ident-str! name-node))
+             (after-idx (find-idx (lambda (k) (Equal k name-node)) raw-kids))
+             (rest-items (If after-idx (drop (Inc (_0 after-idx)) raw-kids) [])))
+        ;; State: [stage scoped-vars scoped-consts local-vars local-consts self kids]
+        (define (step st item)
+          (define stage (_0 st))
+          (define sv (_1 st))
+          (define sc (_2 st))
+          (define lv (_3 st))
+          (define lc (_4 st))
+          (define self (_5 st))
+          (define kids (_6 st))
+          (cond
+            ((rx-slug? item)
+              ;; Docs are allowed in header (stage <= 1) and between child decls (stage 4),
+              ;; but not before a later directive (advancing stage 0 -> 1).
+              [(If (Lt stage 1) 1 stage) sv sc lv lc self kids])
+            ((Or (rx-rune? "~" item) (rx-rune? "~~" item))
+              (sast-error-at item
+                (If (Gt stage 0)
+                  "declaration directives (~ / ~~) must appear before documentation, binders, and body"
+                  "declaration directives (~ / ~~) are not yet supported by the runtime")
+                item))
+            ((Or (rx-rune? "-" item)
+               (Or (rx-rune? "-*" item)
+                 (Or (rx-rune? "-@" item) (rx-rune? "-~" item))))
+              (sast-error-at item "imports are only allowed at module top level in Foil 1.0" item))
+            ((Or (rx-nest-is? "paren" "@" item) (rx-nest-is? "paren" "@@" item))
+              (sast-error-at item
+                "legacy (@ ...)/(@@ ...) generic binders are retired in Foil 1.0; use unparenthesized '!' and '!!'"
+                item))
+            ((rx-rune? "!!" item)
+              (cond
+                ((Gt stage 2)
+                  (sast-error-at item
+                    "declaration-tree binder (!!) must precede '!' and the declaration body"
+                    item))
+                (else
+                  (let ((vc (parse-tvar-kids item (hr-stem (rx-rune-kids item)))))
+                    [2 (Weld sv (_0 vc)) (Weld sc (_1 vc)) lv lc self kids]))))
+            ((rx-rune? "!" item)
+              (cond
+                ((Gt stage 3)
+                  (sast-error-at item
+                    "generic binder (!) must precede the declaration body"
+                    item))
+                (else
+                  (let ((vc (parse-tvar-kids item (hr-stem (rx-rune-kids item)))))
+                    [3 sv sc (Weld lv (_0 vc)) (Weld lc (_1 vc)) self kids]))))
+            ((Or (rx-rune? "|>" item) (rx-rune? "|<" item))
+              (sast-error-at item "cores (|> / |<) are not yet supported by the runtime" item))
+            ((rx-rune? "+" item)
+              [4 sv sc lv lc self (snoc item kids)])
+            (else
+              [4 sv sc lv lc (snoc item self) kids])))
+        (define sorted (foldl step [0 [] [] [] [] [] []] rest-items))
+        (define sv (_1 sorted))
+        (define sc (_2 sorted))
+        (define lv (_3 sorted))
+        (define lc (_4 sorted))
+        (define self (_5 sorted))
+        (define kids (_6 sorted))
+        (define scoped-names (Weld sv (map (Ix 0) sc)))
+        (define local-names (Weld lv (map (Ix 0) lc)))
+        (define own-names (Weld scoped-names local-names))
+        (define checked
+          (cond
+            ((dup-in? own-names)
+              (sast-error "duplicate generic parameter in declaration header" dec))
+            ((any (lambda (n) (includes (Eq n) outer-gvars)) own-names)
+              (sast-error "generic parameter shadows an enclosing '!!' parameter" dec))
+            ((And (Ifz (Sz self) 1 0) (Gt (Sz local-names) 0))
+              (sast-error "body-local generic binder (!) requires a declaration body; use '!!' for declaration-tree scope" dec))
+            (else 1)))
+        (define here1 (snoc name cur-here))
+        (define conspan (Ifz (Sz self) span (span-join-row self)))
+        (define decrow
+          (Seq checked
+            (Ifz (Sz self)
+              []
+              (let ((clause (parse-val-sast (rx-nest conspan "clear" "" self))))
+                [(surf-decl here1 span
+                   (wrap-span-generics lv lc (surf-span conspan clause)))]))))
+        (define child-gvars (Weld outer-gvars scoped-names))
+        (define nkids (Sz kids))
+        (define (pop-child i)
+          (define cdec (Ix i kids))
+          (define limit (If (Lt (Inc i) nkids) (Ix 2 (rx-span (Ix (Inc i) kids))) 0))
+          (define r
+            (Try (lambda (z)
+                   (let ((rows (on-decl child-gvars here1 cdec)))
+                     (DeepSeq rows rows)))
+              0))
+          (If (Eq 1 (Hd r))
+            [(surf-bad here1 (rx-span cdec) (_0 r))]
+            (map (cap limit) (_0 r))))
+        (define child-rows
+          (foldl (lambda (acc i) (Weld acc (pop-child i))) [] (gen nkids (lambda (i) i))))
+        (Weld (wrap-decl-rows sv sc decrow)
+          (wrap-decl-rows sv sc child-rows)))))
+
+  ;; Top-level module items: leading `~~` directives, then imports and `+` decls.
+  (define top-items
+    (cond
+      ((rx-juxt? val) (rx-juxt-flat (rx-juxt-kids val)))
+      ((And (rx-rune? "" val) (Eq "clear" (rx-nest-color val)))
+        (rx-juxt-flat (rx-nest-kids val)))
+      (else [val])))
+
+  (define (parse-top-item i items seen-body?)
+    (If (Ge i (Sz items))
+      []
+      (let* ((item (Ix i items))
+             (limit (If (Lt (Inc i) (Sz items)) (Ix 2 (rx-span (Ix (Inc i) items))) 0))
+             (rest-fn (lambda (now-body?) (parse-top-item (Inc i) items now-body?))))
+        (cond
+          ((rx-slug? item) (rest-fn seen-body?))
+          ((rx-rune? "~~" item)
+            (If seen-body?
+              (Weld [(surf-bad here (rx-span item)
+                       ["foil-sast-error"
+                        "file directives (~~) must appear at the top of the module before imports and declarations"
+                        ["at" (rex-blurb item)] item])]
+                (rest-fn 1))
+              (let ((r (Try (lambda (z) (DeepSeq (validate-module-directives item) 1)) 0)))
+                (If (Eq 1 (Hd r))
+                  (Weld [(surf-bad here (rx-span item) (_0 r))] (rest-fn 0))
+                  (rest-fn 0)))))
+          ((rx-rune? "~" item)
+            (Weld [(surf-bad here (rx-span item)
+                     ["foil-sast-error"
+                      "local directive (~) is not allowed at module top level; use '~~'"
+                      ["at" (rex-blurb item)] item])]
+              (rest-fn 1)))
+          ((rx-rune? "-*" item)
+            (let ((r (Try (lambda (z) (let ((rows (on-import item))) (DeepSeq rows rows))) 0)))
+              (Weld
+                (If (Eq 1 (Hd r))
+                  [(surf-bad here (rx-span item) (_0 r))]
+                  (_0 r))
+                (rest-fn 1))))
+          ((rx-rune? "-" item)
+            (Weld [(surf-bad here (rx-span item)
+                     ["foil-sast-error"
+                      "plain '-' imports are retired in Foil 1.0; use '-* '/module/path'"
+                      ["at" (rex-blurb item)] item])]
+              (rest-fn 1)))
+          ((Or (rx-rune? "-@" item) (rx-rune? "-~" item))
+            (Weld [(surf-bad here (rx-span item)
+                     ["foil-sast-error"
+                      "pinned (-@) and relative (-~) imports are not yet supported by the runtime; use '-* '/module/path'"
+                      ["at" (rex-blurb item)] item])]
+              (rest-fn 1)))
+          ((rx-rune? "+" item)
+            (let ((r (Try (lambda (z)
+                            (let ((rows (on-decl [] here item)))
+                              (DeepSeq rows rows))) 0)))
+              (Weld
+                (If (Eq 1 (Hd r))
+                  [(surf-bad here (rx-span item) (_0 r))]
+                  (map (cap limit) (_0 r)))
+                (rest-fn 1))))
+          (else
+            (Weld [(surf-bad here (rx-span item)
+                     ["foil-sast-error" "unexpected top-level form in Foil 1.0 module"
+                      ["at" (rex-blurb item)] item])]
+              (rest-fn 1)))))))
+
+  (parse-top-item 0 top-items 0))

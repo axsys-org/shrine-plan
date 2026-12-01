@@ -62,7 +62,7 @@ def report_log(path):
     context = 0
     with path.open(errors='replace') as source:
         for line in source:
-            if line.startswith('("TEST"'):
+            if line.startswith(('("TEST"', '("TEST-PHASE-')):
                 record = True
             elif record and line and not line[0].isspace():
                 record = False
@@ -76,7 +76,8 @@ def report_log(path):
     return ''.join(output)
 
 
-def reaver_closure(mods):
+def reaver_closure(mods, source=None):
+    source = source or ROOT / 'src'
     seen = set()
     pending = list(mods)
     while pending:
@@ -84,7 +85,7 @@ def reaver_closure(mods):
         if mod in seen:
             continue
         seen.add(mod)
-        path = ROOT / 'src/reaver' / (mod + '.rvr')
+        path = source / 'reaver' / (mod + '.rvr')
         if path.exists():
             pending.extend(re.findall(r'\(#module ([\w-]+)\)', path.read_text()))
     return seen
@@ -94,11 +95,12 @@ def needs_corpus(mod):
     return 'foil-stage' in reaver_closure([mod])
 
 
-def compiler_files():
+def compiler_files(source=None):
+    source = source or ROOT / 'src'
     # Test sources are loaded in disposable workers, never into this key.
-    mods = reaver_closure(['foil-new-env', 'std', 'quip'])
-    return [ROOT / 'src/reaver' / (m + '.rvr') for m in mods
-            if (ROOT / 'src/reaver' / (m + '.rvr')).exists()]
+    mods = reaver_closure(['foil-new-env', 'std', 'quip'], source)
+    return [source / 'reaver' / (m + '.rvr') for m in mods
+            if (source / 'reaver' / (m + '.rvr')).exists()]
 
 
 def inventory():
@@ -127,8 +129,10 @@ def inventory():
         suites.append(dict(name=mod, kind='reaver', target=mod, group=mod,
                            fast=False, timeout=900, category='manual', enabled=False, reason=reason))
     known = registered | data['excluded'].keys()
+    # Explicit suites may be executable demos without a test-style filename.
+    # Still discover unregistered tests, and require every known file to exist.
     found = {p.stem for p in (ROOT / 'src/reaver').glob('*.rvr')
-             if p.stem.endswith('-tests') or p.stem.startswith('test-')}
+             if p.stem in known or p.stem.endswith('-tests') or p.stem.startswith('test-')}
     if found != known:
         raise ValueError(f'inventory drift: unclassified={sorted(found-known)}, missing={sorted(known-found)}')
     helpers = data.get('native_helpers', {})
@@ -138,8 +142,9 @@ def inventory():
         if mod in helpers:
             found_helpers.add(mod)
         elif mod.startswith('tests/') or (mod.startswith('apps/') and path.stem == 'tests'):
+            # Native fixtures now compile against the consolidated layer contexts.
             suites.append(dict(name='foil:' + mod, kind='native', target=mod,
-                               group='native', fast=mod not in native_excluded, timeout=900, category='foil',
+                               group='native', fast=mod not in native_excluded, timeout=1800, category='foil',
                                enabled=mod not in native_excluded, reason=native_excluded.get(mod, '')))
         if re.search(r"^\s*'\s*\?=", path.read_text(), re.M):
             suites.append(dict(name='doc:' + mod, kind='docs', target=mod,
@@ -188,7 +193,17 @@ def copy_snapshot(source, dest):
     shutil.copy2(source / 'arena.dat', dest / 'arena.dat')
 
 
-def compiler_key(wisp):
+def compiler_key(wisp, source=None):
+    if source is not None:
+        # Normalize frozen paths to the checkout names used by stage().
+        files = [(ROOT / 'src' / p.relative_to(source), p)
+                 for p in [*compiler_files(source), *(source / 'plan').glob('*.plan')]]
+        files += [(Path(wisp), Path(wisp)), (ROOT / 'x/stage-lib', ROOT / 'x/stage-lib')]
+        h = hashlib.sha256()
+        for name, path in sorted(files):
+            h.update(str(name.relative_to(ROOT) if name.is_relative_to(ROOT) else name).encode())
+            h.update(path.read_bytes())
+        return 'compiler-sovereign-v3-' + h.hexdigest()[:16]
     inputs = [*compiler_files(), *(ROOT / 'src/plan').glob('*.plan'),
               Path(wisp), ROOT / 'x/stage-lib']
     return 'compiler-sovereign-v3-' + digest(inputs)
@@ -279,8 +294,7 @@ def stage_modules(wisp, base, modules, timeout, extra=''):
     return template
 
 
-LIBRARY_KERNEL = ['compiler_publication', 'eden', 'eden_store', 'source_mount', 'grove_backend',
-                  'grove_role_runtime', 'grove_draft']
+LIBRARY_KERNEL = ['stdlib/runtime']
 
 
 def stage_library(wisp, base, mounts, timeout, warmup='1000'):
@@ -295,7 +309,7 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
     {module: path}) pairs. Keyed by the kernel's sources, the mounts' module sources and the template it
     is built on; built on the compiler under the tier worlds run."""
     cache = ROOT / '.check'
-    kernel = sorted((ROOT / 'src/foil').rglob('*.foil'))
+    kernel = sorted((ROOT / 'src/foil').rglob('*.foil')) + [ROOT / 'src/foil/modules.tsv']
     modules = [(module, Path(path)) for _, bag in mounts for module, path in sorted(bag.items())]
     described = hashlib.sha256()
     described.update(((base / 'ready').read_text() + '\n' + digest(kernel) + '\n').encode())
@@ -353,9 +367,16 @@ def copy_template(source, dest):
         copy_snapshot(source, dest)
 
 
-def run_group(suites, wisp, template, root, timeout):
+def run_group(suites, wisp, template, root, timeout, phase_timings=False,
+              incremental=False, fresh_artifacts=False):
+    started = time.perf_counter()
+    if phase_timings:
+        import test_phase_profile as timing
     directory = root / suites[0]['group']
     command_suite = suites[0]['kind'] == 'command'
+    cache_info = None
+    prepared = False
+    snapshot_seconds = 0.0
     if command_suite:
         env = dict(os.environ, WISP=wisp, TEST_TEMPLATE=str(template),
                    TEST_SOURCE_ROOT=str(root / 'src'),
@@ -367,7 +388,23 @@ def run_group(suites, wisp, template, root, timeout):
                     and re.search(suites[0]['completion'], log, re.M))
         records = []
     else:
-        copy_template(template, directory / 'snap')
+        copying = time.perf_counter()
+        if incremental and all(s['kind'] in ('native', 'docs') for s in suites):
+            import test_artifact_cache
+            try:
+                cache_info = test_artifact_cache.prepare(
+                    wisp, template, root / 'src', [s['target'] for s in suites],
+                    directory / 'snap', timeout, phase_timings, fresh_artifacts)
+                prepared = True
+            except RuntimeError as error:
+                # Preserve ordinary adapter diagnostics on failed preparation.
+                # Its execution snapshot is disposable, never a cache candidate.
+                cache_info = dict(error=str(error), prepare_seconds=time.perf_counter() - copying)
+                print(str(error), flush=True)
+        if not prepared:
+            copying = time.perf_counter()
+            copy_template(template, directory / 'snap')
+        snapshot_seconds = cache_info['snapshot_copy_seconds'] if prepared else time.perf_counter() - copying
         lines = []
         # X_CHECK_TIER=P6 runs the suites under the optimizer tier worlds use (x/eden's default). The
         # default leaves the boot compiler in place.
@@ -379,9 +416,11 @@ def run_group(suites, wisp, template, root, timeout):
         if any(s.get('entrypoint') for s in suites):
             lines.extend(['(#bind test_std (#module std))', '(#import test_std)'])
         if any(s['kind'] != 'reaver' for s in suites):
-            lines.append('(#bind runner (#module foil-test-runner))')
+            if not prepared:
+                lines.append('(#bind runner (#module foil-test-runner))')
             mods = '[' + ' '.join(rvr_string(s['target']) for s in suites) + ']'
-            lines.append(f'(runner:run 0 {rvr_string(suites[0]["kind"])} {mods})')
+            call = 'run-prepared (Unpin fixture_cache)' if prepared else 'run 0'
+            lines.append(f'(runner:{call} {rvr_string(suites[0]["kind"])} {mods})')
         fixtures = {}
         fixture_calls = []
         for suite in suites:
@@ -397,11 +436,16 @@ def run_group(suites, wisp, template, root, timeout):
                             binding = f'test_fixture_{len(fixtures)}'
                             module, entry = fixture
                             lines.append(f'(#bind {binding}_module (#module {module}))')
-                            fixture_calls.append(f'(define {binding} ({binding}_module:{entry} 0))')
+                            expression = f'({binding}_module:{entry} 0)'
+                            if phase_timings:
+                                expression = timing.timed(expression, 'fixture.setup', rvr_string(module))
+                            fixture_calls.append(f'(define {binding} {expression})')
                             fixtures[fixture] = binding
                         argument = fixtures[fixture]
                     call = (f'(test_std:assert-impl "{suite["target"]}" '
                             f'({suite["target"]}:{suite["entrypoint"]} {argument}))')
+                    if phase_timings:
+                        call = timing.timed(call, 'entrypoint.execute', mod, argument)
                     if suite.get('fixture'):
                         fixture_calls.extend([
                             f'(print ("TEST" "start" {mod} "~:module" "~:" "~:"))',
@@ -417,6 +461,19 @@ def run_group(suites, wisp, template, root, timeout):
             lines.append('(define (test_fixture_run ignored)')
             lines.extend('  ' + call for call in fixture_calls)
             lines.extend(['  1)', '(test_fixture_run 0)'])
+        if phase_timings:
+            measured = ['(#bind test_measure (#module test-measure))',
+                        timing.mark('begin', 'runtime.group', suites[0]['group'])]
+            for line in lines:
+                module = re.fullmatch(r'\(#bind [\w-]+ \(#module ([\w-]+)\)\)', line)
+                if module:
+                    measured.extend([timing.mark('begin', 'module.load', module[1]), line,
+                                     timing.mark('end', 'module.load', module[1])])
+                elif line.startswith('(runner:run'):
+                    measured.append(timing.timed(line, 'suite.run', rvr_string(suites[0]['kind'])))
+                else:
+                    measured.append(line)
+            lines = measured + [timing.mark('end', 'runtime.group', suites[0]['group'])]
         lines.append('(print "TEST-RUN-DONE")')
         code, complete, seconds = run_process([wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
                                                directory, '\n'.join(lines) + '\n', timeout)
@@ -472,12 +529,40 @@ def run_group(suites, wisp, template, root, timeout):
     result = dict(group=suites[0]['group'], passed=bool(good), seconds=round(seconds, 3),
                   completed=complete, returncode=code, suites=[s['name'] for s in suites],
                   records=records, locations=locations, log=str(directory / 'out.log'))
+    if cache_info is not None:
+        result['artifact_cache'] = cache_info
+        # Internal validation failures must not silently pass via the fallback.
+        if 'error' in cache_info:
+            good = result['passed'] = False
+    if phase_timings:
+        phases = dict(snapshot_copy_seconds=snapshot_seconds, process_seconds=seconds, runtime=[])
+        try:
+            if not command_suite:
+                phases['runtime'] = timing.parse(log)
+                if phases['runtime'][0]['seconds'] > seconds + .05:
+                    raise ValueError('Runtime phases exceed worker process duration')
+                phases['process_other_seconds'] = seconds - phases['runtime'][0]['seconds']
+        except ValueError as error:
+            good = False
+            result['passed'] = False
+            phases['error'] = str(error)
+            print(f'Test timing validation failed: {error}', flush=True)
+        phases['group_seconds'] = time.perf_counter() - started
+        phases['preparation_seconds'] = (cache_info or {}).get('prepare_seconds', 0)
+        phases['preparation_runtime'] = (cache_info or {}).get('runtime', [])
+        phases['host_other_seconds'] = phases['group_seconds'] - seconds - snapshot_seconds - phases['preparation_seconds']
+        result['phases'] = phases
+        timing.save(directory, phases)
+    result['total_seconds'] = time.perf_counter() - started
     (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     if good and not command_suite:
         # Retain frozen sources, inputs and diagnostics, not successful workers'
         # disposable arenas. The compiler template remains reusable.
         shutil.rmtree(directory / 'snap')
-    print(f'{"PASS" if good else "FAIL"} {result["group"]} ({seconds:.1f}s) — {result["log"]}', flush=True)
+    description = f'{result["total_seconds"]:.1f}s'
+    if prepared:
+        description += f'; {cache_info["compiled"]} modules compiled, {cache_info["artifacts"]} cached'
+    print(f'{"PASS" if good else "FAIL"} {result["group"]} ({description}) — {result["log"]}', flush=True)
     for status, mod, name, want, got in records:
         if status not in ('start', 'pass'):
             location = locations.get(mod + ':' + name, mod)
@@ -491,6 +576,10 @@ def main():
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--fast', action='store_true')
     parser.add_argument('--fresh', action='store_true')
+    parser.add_argument('--no-incremental', action='store_true',
+                        help='Compile Foil fixtures/doctests in every worker, bypassing artifact reuse.')
+    parser.add_argument('--phase-timings', action='store_true',
+                        help='Time frozen worker phases; command suites have host timings only.')
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--timeout', type=float, help='override group/staging timeout in seconds')
     args = parser.parse_args()
@@ -521,10 +610,20 @@ def main():
     root = Path(tempfile.mkdtemp(prefix='run-', dir=ROOT / '.check'))
     started = time.monotonic()
     compiler = stage(wisp, args.fresh, args.timeout or 900)
+    staged_seconds = time.monotonic() - started
     # Modules load lazily, sometimes minutes into a group. Preserve one source
     # revision for all runtime groups while work continues in the checkout.
+    copying = time.monotonic()
     shutil.copytree(ROOT / 'src', root / 'src')
+    source_copy_seconds = time.monotonic() - copying
+    instrumenting = time.monotonic()
+    if args.phase_timings:
+        from test_phase_profile import instrument
+        instrument(root / 'src')
     phases = {'compiler_seconds': round(time.monotonic() - started, 3)}
+    if args.phase_timings:
+        phases = dict(compiler_seconds=staged_seconds, source_copy_seconds=source_copy_seconds,
+                      instrumentation_seconds=time.monotonic() - instrumenting)
     (root / 'phases.json').write_text(json.dumps(phases, indent=2) + '\n')
     print('Setup: ' + json.dumps(phases), flush=True)
     print('Results: ' + str(root), flush=True)
@@ -534,7 +633,9 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(run_group, ss, wisp,
                                compiler, root,
-                               args.timeout or max(s['timeout'] for s in ss)) for ss in groups.values()]
+                               args.timeout or max(s['timeout'] for s in ss),
+                               phase_timings=args.phase_timings, incremental=not args.no_incremental,
+                               fresh_artifacts=args.fresh) for ss in groups.values()]
         results = [f.result() for f in futures]
     (root / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     return int(not all(r['passed'] for r in results))

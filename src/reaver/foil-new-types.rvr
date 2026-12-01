@@ -129,17 +129,6 @@
 (define (type-error what detail)
   (error ["foil-new-types" what detail]))
 
-;; Thread a state value through a per-item step which returns [state item].
-;; This is the calling convention used throughout this kernel and the
-;; surface elaborator; thread-map replaces the hand-written fold plumbing
-;; that convention otherwise forces at every call site.
-(define (thread-map f state xs)
-  (foldl
-    (lambda (acc x)
-      (let ((r (f (_0 acc) x)))
-        [(_0 r) (snoc (_1 r) (_1 acc))]))
-    [state []] xs))
-
 ;; Unit-qualified storage keys carry a content pin as a segment, so path
 ;; segments are naturals or pins.
 (define (path-segment? seg) (Or (IsNat seg) (IsPin seg)))
@@ -206,10 +195,14 @@
 (define pin-item TyPin.item)
 
 (define (monotype? typ)
-  (any (lambda (pred) (pred typ))
-    [bottom-type? any-type? pail-type? nat-type? const-type?
-     row-item-type? row-type? sum-type? fun-type? array-type?
-     pin-type? type-ref? type-var? const-var? type-app?]))
+  (define tag (type-node-tag typ))
+  (Ifz tag 0
+    (switch tag
+      ([tpath-pax tnat-pax tfun-pax trow-pax tsum-pax tarr-pax
+        "/foil/new-types/tyvar" "/foil/new-types/tyapp"
+        tconst-pax tany-pax trow-item-pax tpail-pax
+        tpin-pax tbot-pax "/foil/new-types/constvar"] 1)
+      (else 0))))
 
 (define (type-value? typ) (Or (scheme? typ) (monotype? typ)))
 
@@ -243,15 +236,16 @@
     (Inc (TypeWorld.namespace-revision world)) world))
 
 (define (world-find-direct world path)
-  (define over (cairn:getax path (TypeWorld.overlays world)))
-  (If over over
+  ;; Only materialized /ty-ap entries ever reside in TypeWorld.overlays.
+  (If (ty-ap-path? path)
+    (let ((over (cairn:getax path (TypeWorld.overlays world))))
+      (If over over (cairn:getax path (TypeWorld.namespace world))))
     (cairn:getax path (TypeWorld.namespace world))))
 
 (define (make-type-entry path scm runtime-brand runtime-arity source)
   (need-path "bad type-entry path" path)
-  (unless (scheme? scm)
-    (type-error "bad type-entry scheme" scm)
-    1)
+  (guard (scheme? scm)
+    (type-error "bad type-entry scheme" scm))
   ($TypeEntry path path [] scm
     (Ifz (Sz (Scheme.parameters scm)) (Scheme.body scm) 0)
     runtime-brand runtime-arity source))
@@ -259,9 +253,8 @@
 (define (insert-type-entry world entry)
   (define path (TypeEntry.path entry))
   (need-path "bad inserted path" path)
-  (unless (Nil (world-find-direct world path))
-    (type-error "duplicate type entry" path)
-    1)
+  (guard (Nil (world-find-direct world path))
+    (type-error "duplicate type entry" path))
   (pipe world
     (TypeWorld.=namespace (cairn:putax path entry (TypeWorld.namespace world)))
     world-bump-revision
@@ -276,9 +269,8 @@
 ;; by a fixed-point prototype pass) without changing its path identity.
 (define (replace-type world path scm runtime-brand runtime-arity source)
   (need-path "bad replacement type path" path)
-  (unless (world-find-direct world path)
-    (type-error "cannot replace missing type entry" path)
-    1)
+  (guard (world-find-direct world path)
+    (type-error "cannot replace missing type entry" path))
   (define entry
     (make-type-entry path scm runtime-brand runtime-arity source))
   ;; Materialized applications are specializations of namespace entries, so
@@ -474,13 +466,29 @@
     (type-error "invalid type value" [context typ]) typ))
 
 (define (resolved-type? typ)
-  (Nil (type-any?
-    (lambda (node)
-      (Or (type-var? node)
-        (Or (const-var? node)
-          (Or (type-app? node)
-            (type-is-tag? tzero-rec-pax node)))))
-    typ)))
+  (define tag (type-node-tag typ))
+  (cond
+    ((Or (Eq tag tpath-pax)
+       (Or (Eq tag tnat-pax)
+         (Or (Eq tag tconst-pax)
+           (Or (Eq tag tany-pax)
+             (Or (Eq tag tpail-pax)
+               (Eq tag tbot-pax))))))
+      1)
+    ((Or (Eq tag "/foil/new-types/tyvar")
+       (Or (Eq tag "/foil/new-types/constvar")
+         (Or (Eq tag "/foil/new-types/tyapp")
+           (Eq tag tzero-rec-pax))))
+      0)
+    (else
+      (Nil (type-any?
+        (lambda (node)
+          (let ((ntag (type-node-tag node)))
+            (Or (Eq ntag "/foil/new-types/tyvar")
+              (Or (Eq ntag "/foil/new-types/constvar")
+                (Or (Eq ntag "/foil/new-types/tyapp")
+                  (Eq ntag tzero-rec-pax))))))
+        typ)))))
 
 
 ;;; Relocation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -496,9 +504,8 @@
   (cond
     ((ty-ap-path? path)
       (let ((parts (ty-ap-decode path)))
-        (unless parts
-          (type-error "malformed /ty-ap path" path)
-          1)
+        (guard parts
+          (type-error "malformed /ty-ap path" path))
         (ty-ap-encode (map (relocate-path rewrite) parts))))
     ((ty-val-path? path) path)
     ((ty-var-path? path) path)
@@ -517,9 +524,8 @@
     typ))
 
 (define (relocate-scheme rewrite scm)
-  (unless (scheme? scm)
-    (type-error "relocate-scheme expected a Scheme" scm)
-    1)
+  (guard (scheme? scm)
+    (type-error "relocate-scheme expected a Scheme" scm))
   (scheme
     (map (lambda (param)
       (? SchemeParameter param
@@ -561,10 +567,9 @@
     (ConstParam [name] (const-arg (const-var name)))))
 
 (define (bind-parameters params arguments)
-  (unless (arguments-match-parameters? params arguments)
+  (guard (arguments-match-parameters? params arguments)
     (type-error "generic argument mismatch"
-      ["parameters" params "arguments" arguments])
-    1)
+      ["parameters" params "arguments" arguments]))
   (map (lambda (pair)
     ($TypeBinding (parameter-name (_0 pair)) (_1 pair)))
     (zip params arguments)))
@@ -656,9 +661,8 @@
   (define (deref w t)
     (If (type-ref? t)
       (let ((lr (resolve w (Path.p t))))
-        (unless (TypeEntry.body (_1 lr))
-          (type-error "const parameter type is an unspecialized generic" t)
-          1)
+        (guard (TypeEntry.body (_1 lr))
+          (type-error "const parameter type is an unspecialized generic" t))
         (deref (_0 lr) (TypeEntry.body (_1 lr))))
       [w t]))
   ;; Parameters are ordered.  A const parameter's declared type may mention
@@ -686,21 +690,19 @@
                      (wr (deref (_0 r) (_1 r)))
                      (want (_1 wr))
                      (value (ConstArg.value arg)))
-                (unless (shallow-type-fits? want value)
+                (guard (shallow-type-fits? want value)
                   (type-error "const generic argument type mismatch"
                     ["parameter" (ConstParam.name param)
-                     "expected" want "actual" value])
-                  1)
+                     "expected" want "actual" value]))
                 (walk (_0 wr) (snoc param done-params) (snoc arg done-args)
                   (drop 1 rest-params) (drop 1 rest-args)))))))))
   (walk world [] [] params arguments))
 
 (define (specialize-scheme-at-resolving resolve world scm arguments self-path)
   (define params (Scheme.parameters scm))
-  (unless (arguments-match-parameters? params arguments)
+  (guard (arguments-match-parameters? params arguments)
     (type-error "scheme specialization mismatch"
-      ["parameters" params "arguments" arguments])
-    1)
+      ["parameters" params "arguments" arguments]))
   (let ((checked-world
           (specialize-const-parameter-types resolve world params arguments)))
     (specialize-template-resolving resolve checked-world
@@ -709,10 +711,9 @@
 (define (decode-application-arguments resolve world params parts)
   ;; This is the other /ty-ap decoding boundary.  Nothing downstream sees
   ;; path syntax; it receives ordinary GenericArgument values.
-  (unless (Eq (Sz params) (Sz parts))
+  (guard (Eq (Sz params) (Sz parts))
     (type-error "type application arity mismatch"
-      ["expected" (Sz params) "actual" (Sz parts)])
-    1)
+      ["expected" (Sz params) "actual" (Sz parts)]))
   (thread-map
     (lambda (w pair)
       (define param (_0 pair))
@@ -720,9 +721,8 @@
       (? SchemeParameter param
         (TyParam
           (let ((bad-const-path (ty-val-path? part)))
-            (unless (Nil bad-const-path)
-              (type-error "const path supplied for type parameter" part)
-              1)
+            (guard (Nil bad-const-path)
+              (type-error "const path supplied for type parameter" part))
             ;; Resolve nested applications now.  Plain paths are validated by
             ;; ordinary lookup as well, making bad arguments fail at the seam.
             (let ((lr (resolve w part)))
@@ -736,9 +736,8 @@
     world (zip params parts)))
 
 (define (materialize-type-application-resolving resolve world path)
-  (unless (ground-application-path? path)
-    (type-error "application path must be canonical and ground" path)
-    1)
+  (guard (ground-application-path? path)
+    (type-error "application path must be canonical and ground" path))
   (let* ((parts (ty-ap-decode path))
          (base (_0 parts))
          (base-result (resolve world base))
@@ -769,9 +768,8 @@
            (specialize-scheme-at-resolving resolve world-tied
              (TypeEntry.scheme generic) args path))
          (body (_1 body-result)))
-    (unless (resolved-type? body)
-      (type-error "materialized application is not ground" [path body])
-      1)
+    (guard (resolved-type? body)
+      (type-error "materialized application is not ground" [path body]))
     (let* ((entry
              ($TypeEntry path base args (mono body) body
                (TypeEntry.runtime-brand generic)
@@ -784,13 +782,13 @@
       [world2 entry])))
 
 (define (lookup-type-entry world path)
-  (need-path "bad lookup path" path)
   (let ((direct (world-find-direct world path)))
-    (cond
-      (direct [world (_0 direct)])
-      ((ty-ap-path? path)
-        (materialize-type-application-resolving lookup-type-entry world path))
-      (else (type-error "unbound type" path)))))
+    (If direct
+      [world (_0 direct)]
+      (Seq (need-path "bad lookup path" path)
+        (If (ty-ap-path? path)
+          (materialize-type-application-resolving lookup-type-entry world path)
+          (type-error "unbound type" path))))))
 
 (define (intern-type-application world base arguments)
   (define path (application-path base arguments))
@@ -804,36 +802,45 @@
 ;;; Weak-head views and validation ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (unfold-type world ref)
-  (unless (type-ref? ref)
-    (type-error "unfold-type expected Path" ref)
-    1)
+  (guard (type-ref? ref)
+    (type-error "unfold-type expected Path" ref))
   (let* ((path (Path.p ref))
-         (cached (cairn:getax path (TypeWorld.unfold-cache world))))
-    (If cached
-      [world (_0 cached)]
-      (let* ((looked (lookup-type-entry world path))
-             (world1 (_0 looked))
-             (entry (_1 looked))
-             (direct (TypeEntry.body entry))
-             (br
-               (If direct
-                 [world1 direct]
-                 ;; A bare reference to a parameterized entry views as
-                 ;; the symbolic application of the entry to its own
-                 ;; parameters (auto-eta).
-                 (specialize-scheme-at-resolving lookup-type-entry world1
-                   (TypeEntry.scheme entry)
-                   (map parameter-template-argument
-                     (Scheme.parameters (TypeEntry.scheme entry)))
-                   0)))
-             (body (_1 br)))
-        [(world-with-unfold-cache (_0 br)
-           (cairn:putax path body (TypeWorld.unfold-cache (_0 br))))
-         body]))))
+         (direct-hit (world-find-direct world path)))
+    ;; Monomorphic entries (and materialized /ty-ap overlays) already carry
+    ;; their unfolded body on TypeEntry.body: return it straight from the
+    ;; namespace/overlay lookup without touching unfold-cache.
+    (If (And direct-hit (TypeEntry.body (_0 direct-hit)))
+      [world (TypeEntry.body (_0 direct-hit))]
+      (let ((cached (cairn:getax path (TypeWorld.unfold-cache world))))
+        (If cached
+          [world (_0 cached)]
+          (let* ((looked
+                   (If direct-hit
+                     [world (_0 direct-hit)]
+                     (lookup-type-entry world path)))
+                 (world1 (_0 looked))
+                 (entry (_1 looked))
+                 (direct (TypeEntry.body entry))
+                 (br
+                   (If direct
+                     [world1 direct]
+                     ;; A bare reference to a parameterized entry views as
+                     ;; the symbolic application of the entry to its own
+                     ;; parameters (auto-eta).
+                     (specialize-scheme-at-resolving lookup-type-entry world1
+                       (TypeEntry.scheme entry)
+                       (map parameter-template-argument
+                         (Scheme.parameters (TypeEntry.scheme entry)))
+                       0)))
+                 (body (_1 br)))
+            [(world-with-unfold-cache (_0 br)
+               (cairn:putax path body (TypeWorld.unfold-cache (_0 br))))
+             body]))))))
 
 (define (view world typ)
+  (define tag (type-node-tag typ))
   (cond
-    ((type-ref? typ) (unfold-type world typ))
+    ((Eq tag tpath-pax) (unfold-type world typ))
     ;; A template application views through its base scheme by symbolic
     ;; substitution: bst[@v] becomes bst's body with @v in place of the
     ;; parameter, nested applications staying symbolic while any of
@@ -841,7 +848,7 @@
     ;; over the base entry, so the result is memoizable on the application
     ;; value alone; recursive generics (map[k lt]) re-view the same app at
     ;; every subtype/match step and blow up without this.
-    ((type-app? typ)
+    ((Eq tag "/foil/new-types/tyapp")
       (let* ((key ["#app-view" typ])
              (cached (cairn:getax key (TypeWorld.unfold-cache world))))
         (If cached
@@ -884,16 +891,16 @@
     (else [world 0])))
 
 (define (check-sum-runtime-keys world options)
-  (define (walk w seen rest)
-    (Ifz (Sz rest)
+  (define n (Sz options))
+  (define (walk w seen i)
+    (If (Ge i n)
       w
-      (let ((kr (runtime-key w (_0 rest))))
-        (define key (_1 kr))
-        (unless (Nil (And key (includes (Equal key) seen)))
-          (type-error "sum alternatives collide at runtime" key)
-          1)
-        (walk (_0 kr) (If key (snoc key seen) seen) (drop 1 rest)))))
-  (walk world [] options))
+      (let* ((kr (runtime-key w (Ix i options)))
+             (key (_1 kr)))
+        (guard (Nil (And key (cairn:getax key seen)))
+          (type-error "sum alternatives collide at runtime" key))
+        (walk (_0 kr) (If key (cairn:putax key 1 seen) seen) (Inc i)))))
+  (walk world cairn:empty-ax 0))
 
 (define (check-type-wf world typ)
   (define (walk w t)
@@ -965,8 +972,46 @@
 ;;; Static subtyping and gradual consistency ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (seen-pair? actual expected seen)
-  (includes (lambda (pair)
-    (And (Equal actual (_0 pair)) (Equal expected (_1 pair)))) seen))
+  (define n (Sz seen))
+  (define (go i)
+    (If (Ge i n) 0
+      (let ((pair (Ix i seen)))
+        (If (And (Equal actual (_0 pair)) (Equal expected (_1 pair)))
+          1
+          (go (Inc i))))))
+  (And n (go 0)))
+
+(define (subtype-all-args go any-ok? world seen1 a-args e-args i n)
+  (If (Ge i n)
+    [world 1]
+    (let ((r (go any-ok? world seen1 (Ix i e-args) (Ix i a-args))))
+      (Ifz (_1 r) r (subtype-all-args go any-ok? (_0 r) seen1 a-args e-args (Inc i) n)))))
+
+(define (subtype-all-row-items go any-ok? world seen1 a-items e-items i n)
+  (If (Ge i n)
+    [world 1]
+    (let ((r (go any-ok? world seen1
+               (RowItem.value (Ix i a-items))
+               (RowItem.value (Ix i e-items)))))
+      (Ifz (_1 r) r (subtype-all-row-items go any-ok? (_0 r) seen1 a-items e-items (Inc i) n)))))
+
+(define (subtype-row-items-to-arr go any-ok? world seen1 items target i n)
+  (If (Ge i n)
+    [world 1]
+    (let ((r (go any-ok? world seen1 (RowItem.value (Ix i items)) target)))
+      (Ifz (_1 r) r (subtype-row-items-to-arr go any-ok? (_0 r) seen1 items target (Inc i) n)))))
+
+(define (subtype-all-options go any-ok? world seen1 options target i n)
+  (If (Ge i n)
+    [world 1]
+    (let ((r (go any-ok? world seen1 (Ix i options) target)))
+      (Ifz (_1 r) r (subtype-all-options go any-ok? (_0 r) seen1 options target (Inc i) n)))))
+
+(define (subtype-any-options go any-ok? world seen1 options actual i n)
+  (If (Ge i n)
+    [world 0]
+    (let ((r (go any-ok? world seen1 actual (Ix i options))))
+      (If (_1 r) r (subtype-any-options go any-ok? (_0 r) seen1 options actual (Inc i) n)))))
 
 ;; One walk serves both the strict and the gradual boundary relation:
 ;; any-ok? is the single point where they differ.  Consistent subtyping
@@ -974,140 +1019,129 @@
 ;; constants, contravariant function arguments, nominal identity — and
 ;; only lets Any stand for any type, at any depth.
 (define (subtype-go any-ok? world seen actual expected)
-  (If (seen-pair? actual expected seen)
-    [world 1]
-    (let ((seen1 (snoc [actual expected] seen)))
-      (define (recur w a b) (subtype-go any-ok? w seen1 a b))
-      (define (all-pairs w pairs contra?)
-        (foldl
-          (lambda (state pair)
-            (Ifz (_1 state)
-              state
-              (let ((r
-                      (If contra?
-                        (recur (_0 state) (_1 pair) (_0 pair))
-                        (recur (_0 state) (_0 pair) (_1 pair)))))
-                [(_0 r) (_1 r)])))
-          [w 1] pairs))
-      (define (all-options w options target options-actual?)
-        (foldl
-          (lambda (state option)
-            (Ifz (_1 state)
-              state
-              (let ((r
-                      (If options-actual?
-                        (recur (_0 state) option target)
-                        (recur (_0 state) target option))))
-                [(_0 r) (_1 r)])))
-          [w 1] options))
-      (define (any-options w options target options-expected?)
-        (foldl
-          (lambda (state option)
-            (If (_1 state)
-              state
-              (let ((r
-                      (If options-expected?
-                        (recur (_0 state) target option)
-                        (recur (_0 state) option target))))
-                [(_0 r) (_1 r)])))
-          [w 0] options))
-      (cond
-        ((Equal actual expected) [world 1])
-        ;; Under strict subtyping Any is not top or bottom; a dynamic
-        ;; boundary opts in via consistent-subtype.
-        ((Or (type-is-tag? tany-pax actual)
-             (type-is-tag? tany-pax expected))
-          [world any-ok?])
-        ((type-is-tag? tbot-pax actual) [world 1])
-        ((type-is-tag? tbot-pax expected) [world 0])
-        ;; Preserve nominal identity when equal; otherwise inspect one weak
-        ;; head layer and let the coinductive pair memo tie recursive knots.
-        ;; Template applications view symbolically the same way.
-        ((Or (type-ref? actual) (type-ref? expected))
-          (let* ((ar (view world actual))
-                 (er (view (_0 ar) expected)))
-            (recur (_0 er) (_1 ar) (_1 er))))
-        ((Or (type-app? actual) (type-app? expected))
-          (let* ((ar (view world actual))
-                 (er (view (_0 ar) expected)))
-            (recur (_0 er) (_1 ar) (_1 er))))
-        ;; The pail universe admits exactly the branded nominal rows:
-        ;; anonymous (cstr-0) rows and sums stay outside it.  After the
-        ;; view clauses (both sides are weak-head structural here) and
-        ;; before the sum clauses, so a sum never slips in option-wise.
-        ((type-is-tag? tpail-pax expected)
-          (If (type-is-tag? trow-pax actual)
-            [world (Ifz (Row.cstr actual) 0 1)]
-            [world (type-is-tag? tpail-pax actual)]))
-        ((type-is-tag? tpail-pax actual) [world 0])
-        ((type-is-tag? tsum-pax actual)
-          (all-options world (Sum.options actual) expected 1))
-        ((type-is-tag? tsum-pax expected)
-          (any-options world (Sum.options expected) actual 1))
-        ;; Consts flow into plain nat only: an aura'd nat is a
-        ;; refinement the const cannot claim (its aura is unknowable
-        ;; from the bare value); aura'd goals are reached through the
-        ;; goal-directed literal rules, or claimed by an explicit
-        ;; ^ cast (elab-value-go's s_cast: the one place a nat is
-        ;; re-aura'd).
-        ((And (type-is-tag? tconst-pax actual)
-              (type-is-tag? tnat-pax expected))
-          [world (And (IsNat (Const.value actual))
-                   (Ifz (Nat.aura expected) 1 0))])
-        ((And (type-is-tag? tnat-pax actual)
-              (type-is-tag? tnat-pax expected))
-          [world
-           (Or (Eq (Nat.aura actual) (Nat.aura expected))
-             (Eq 0 (Nat.aura expected)))])
-        ((And (type-is-tag? tconst-pax actual)
-              (type-is-tag? tconst-pax expected))
-          [world (Equal (Const.value actual) (Const.value expected))])
-        ((And (type-is-tag? tarr-pax actual)
-              (type-is-tag? tarr-pax expected))
-          (recur world (Arr.item actual) (Arr.item expected)))
-        ((And (type-is-tag? tpin-pax actual)
-              (type-is-tag? tpin-pax expected))
-          (recur world (TyPin.item actual) (TyPin.item expected)))
-        ((And (type-is-tag? tfun-pax actual)
-              (type-is-tag? tfun-pax expected))
-          (Ifz (Eq (Sz (Fun.args actual)) (Sz (Fun.args expected)))
-            [world 0]
-            (let ((args-result
-                    (all-pairs world
-                      (zip (Fun.args actual) (Fun.args expected)) 1)))
-              (Ifz (_1 args-result)
-                args-result
-                (recur (_0 args-result)
-                  (Fun.return actual) (Fun.return expected))))))
-        ;; A cstr-0 structural row is a PLAN row at runtime, so it nests
-        ;; as an array whenever every item fits the element type.
-        ((And (type-is-tag? trow-pax actual)
-              (And (Ifz (Row.cstr actual) 1 0)
-                (type-is-tag? tarr-pax expected)))
-          (all-options world
-            (map RowItem.value (Row.items actual))
-            (Arr.item expected) 1))
-        ((And (type-is-tag? trow-pax actual)
-              (type-is-tag? trow-pax expected))
-          (Ifz (And (Eq (Row.cstr actual) (Row.cstr expected))
-                  (Eq (Sz (Row.items actual)) (Sz (Row.items expected))))
-            [world 0]
-            (all-pairs world
-              (zip (map RowItem.value (Row.items actual))
-                   (map RowItem.value (Row.items expected)))
-              0)))
-        (else [world 0])))))
+  (cond
+    ((Equal actual expected) [world 1])
+    ((seen-pair? actual expected seen) [world 1])
+    (else
+      (let* ((seen1 (snoc [actual expected] seen))
+             (ta (type-node-tag actual))
+             (te (type-node-tag expected)))
+        (cond
+          ;; Under strict subtyping Any is not top or bottom; a dynamic
+          ;; boundary opts in via consistent-subtype.
+          ((Or (Eq ta tany-pax) (Eq te tany-pax))
+            [world any-ok?])
+          ((Eq ta tbot-pax) [world 1])
+          ((Eq te tbot-pax) [world 0])
+          ;; Preserve nominal identity when equal; otherwise inspect one weak
+          ;; head layer and let the coinductive pair memo tie recursive knots.
+          ;; Template applications view symbolically the same way.
+          ((Or (Eq ta tpath-pax) (Eq te tpath-pax))
+            (let* ((ar (If (Or (Eq ta tpath-pax) (Eq ta "/foil/new-types/tyapp"))
+                         (view world actual) [world actual]))
+                   (er (If (Or (Eq te tpath-pax) (Eq te "/foil/new-types/tyapp"))
+                         (view (_0 ar) expected) [(_0 ar) expected])))
+              (subtype-go any-ok? (_0 er) seen1 (_1 ar) (_1 er))))
+          ((Or (Eq ta "/foil/new-types/tyapp") (Eq te "/foil/new-types/tyapp"))
+            (let* ((ar (If (Eq ta "/foil/new-types/tyapp")
+                         (view world actual) [world actual]))
+                   (er (If (Eq te "/foil/new-types/tyapp")
+                         (view (_0 ar) expected) [(_0 ar) expected])))
+              (subtype-go any-ok? (_0 er) seen1 (_1 ar) (_1 er))))
+          ;; The pail universe admits exactly the branded nominal rows:
+          ;; anonymous (cstr-0) rows and sums stay outside it.  After the
+          ;; view clauses (both sides are weak-head structural here) and
+          ;; before the sum clauses, so a sum never slips in option-wise.
+          ((Eq te tpail-pax)
+            (If (Eq ta trow-pax)
+              [world (Ifz (Row.cstr actual) 0 1)]
+              [world (Eq ta tpail-pax)]))
+          ((Eq ta tpail-pax) [world 0])
+          ((Eq ta tsum-pax)
+            (let ((opts (Sum.options actual)))
+              (subtype-all-options subtype-go any-ok? world seen1 opts expected 0 (Sz opts))))
+          ((Eq te tsum-pax)
+            (let ((opts (Sum.options expected)))
+              (subtype-any-options subtype-go any-ok? world seen1 opts actual 0 (Sz opts))))
+          ;; Consts flow into plain nat only: an aura'd nat is a
+          ;; refinement the const cannot claim (its aura is unknowable
+          ;; from the bare value); aura'd goals are reached through the
+          ;; goal-directed literal rules, or claimed by an explicit
+          ;; ^ cast (elab-value-go's s_cast: the one place a nat is
+          ;; re-aura'd).
+          ((And (Eq ta tconst-pax) (Eq te tnat-pax))
+            [world (And (IsNat (Const.value actual))
+                     (Ifz (Nat.aura expected) 1 0))])
+          ((And (Eq ta tnat-pax) (Eq te tnat-pax))
+            [world
+             (Or (Eq (Nat.aura actual) (Nat.aura expected))
+               (Eq 0 (Nat.aura expected)))])
+          ((And (Eq ta tconst-pax) (Eq te tconst-pax))
+            [world (Equal (Const.value actual) (Const.value expected))])
+          ((And (Eq ta tarr-pax) (Eq te tarr-pax))
+            (subtype-go any-ok? world seen1 (Arr.item actual) (Arr.item expected)))
+          ((And (Eq ta tpin-pax) (Eq te tpin-pax))
+            (subtype-go any-ok? world seen1 (TyPin.item actual) (TyPin.item expected)))
+          ((And (Eq ta tfun-pax) (Eq te tfun-pax))
+            (let ((aa (Fun.args actual))
+                  (ea (Fun.args expected)))
+              (Ifz (Eq (Sz aa) (Sz ea))
+                [world 0]
+                (let ((args-result
+                        (subtype-all-args subtype-go any-ok? world seen1 aa ea 0 (Sz aa))))
+                  (Ifz (_1 args-result)
+                    args-result
+                    (subtype-go any-ok? (_0 args-result) seen1
+                      (Fun.return actual) (Fun.return expected)))))))
+          ;; A cstr-0 structural row is a PLAN row at runtime, so it nests
+          ;; as an array whenever every item fits the element type.
+          ((And (Eq ta trow-pax)
+                (And (Ifz (Row.cstr actual) 1 0) (Eq te tarr-pax)))
+            (let ((items (Row.items actual)))
+              (subtype-row-items-to-arr subtype-go any-ok? world seen1
+                items (Arr.item expected) 0 (Sz items))))
+          ((And (Eq ta trow-pax) (Eq te trow-pax))
+            (let ((ai (Row.items actual))
+                  (ei (Row.items expected)))
+              (Ifz (And (Eq (Row.cstr actual) (Row.cstr expected))
+                      (Eq (Sz ai) (Sz ei)))
+                [world 0]
+                (subtype-all-row-items subtype-go any-ok? world seen1 ai ei 0 (Sz ai)))))
+          (else [world 0]))))))
 
 (define (subtype-with-cache any-ok? world actual expected)
-  (define key
-    (If any-ok? ["cs" actual expected] [actual expected]))
-  (define cached (cairn:getax key (TypeWorld.subtype-cache world)))
-  (If cached
-    [world (_0 cached)]
-    (let ((r (subtype-go any-ok? world [] actual expected)))
-      [(world-with-subtype-cache (_0 r)
-         (cairn:putax key (_1 r) (TypeWorld.subtype-cache (_0 r))))
-       (_1 r)])))
+  (If (Equal actual expected)
+    [world 1]
+    (let ((atag (type-node-tag actual))
+          (etag (type-node-tag expected)))
+      (cond
+        ((Or (Eq atag tany-pax) (Eq etag tany-pax))
+          [world any-ok?])
+        ((Eq atag tbot-pax) [world 1])
+        ((Eq etag tbot-pax) [world 0])
+        ((And (Eq atag tconst-pax) (Eq etag tnat-pax))
+          [world (And (IsNat (Const.value actual))
+                   (Ifz (Nat.aura expected) 1 0))])
+        ((And (Eq atag tnat-pax) (Eq etag tnat-pax))
+          [world (Or (Eq (Nat.aura actual) (Nat.aura expected))
+                   (Eq 0 (Nat.aura expected)))])
+        ((And (Eq atag tconst-pax) (Eq etag tconst-pax))
+          [world (Equal (Const.value actual) (Const.value expected))])
+        ((And (Eq atag trow-pax) (Eq etag tpail-pax))
+          [world (Ifz (Row.cstr actual) 0 1)])
+        ((And (Eq atag trow-pax)
+              (And (Eq etag trow-pax)
+                (Ne (Row.cstr actual) (Row.cstr expected))))
+          [world 0])
+        (else
+          (let* ((key (If any-ok? ["cs" actual expected] [actual expected]))
+                 (cached (cairn:getax key (TypeWorld.subtype-cache world))))
+            (If cached
+              [world (_0 cached)]
+              (let ((r (subtype-go any-ok? world [] actual expected)))
+                [(world-with-subtype-cache (_0 r)
+                   (cairn:putax key (_1 r) (TypeWorld.subtype-cache (_0 r))))
+                 (_1 r)]))))))))
 
 (define (subtype world actual expected)
   (subtype-with-cache 0 world actual expected))
@@ -1194,10 +1228,11 @@
     ;; sibling generic from a generic body) must still walk the
     ;; structure so each template variable binds (symbolically) to the
     ;; caller's variable of the same name.
-    ((And (Equal template actual) (resolved-type? template))
-      [world bindings])
     ((resolved-type? template)
-      (If (consistent-subtype? world actual template) [world bindings] 0))
+      (If (Or (Equal template actual)
+            (consistent-subtype? world actual template))
+        [world bindings]
+        0))
     ((type-app? template)
       (cond
         ((And (type-app? actual)
@@ -1260,20 +1295,20 @@
   (If (type-is-tag? tsum-pax typ) (Sum.options typ) [typ]))
 
 (define (check-join-runtime-keys world options)
-  (define (walk w seen rest)
-    (Ifz (Sz rest)
+  (define n (Sz options))
+  (define (walk w seen i)
+    (If (Ge i n)
       w
-      (let ((kr (runtime-key w (_0 rest))))
-        (define key (_1 kr))
-        (unless key
+      (let* ((opt (Ix i options))
+             (kr (runtime-key w opt))
+             (key (_1 kr)))
+        (guard key
           (type-error "join requires an annotation (no runtime dispatch key)"
-            (_0 rest))
-          1)
-        (unless (Nil (includes (Equal key) seen))
-          (type-error "join requires an annotation (runtime key collision)" key)
-          1)
-        (walk (_0 kr) (snoc key seen) (drop 1 rest)))))
-  (walk world [] options))
+            opt))
+        (guard (Nil (cairn:getax key seen))
+          (type-error "join requires an annotation (runtime key collision)" key))
+        (walk (_0 kr) (cairn:putax key 1 seen) (Inc i)))))
+  (walk world cairn:empty-ax 0))
 
 (define (join world a b)
   (cond

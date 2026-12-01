@@ -285,9 +285,17 @@
           try {metrics.dispatches++;response=await fetch('/goo/act',{method:'POST',body:new URLSearchParams(held.body)});break;}
           catch(error){if(attempt)throw error;}
         }
-        const result=await response.json();
         if(!response.ok&&response.status>=500)throw new Error('Uncertain server outcome');
-        if(!response.ok){recordOutcome(handle.operationId,'rejected',result);held.context.releaseCapture?.(handle.operationId);held.rejection=Object.assign(new Error(result.error||'Action failed.'),{rejected:true});throw held.rejection;}
+        if(!response.ok){
+          let result;
+          try {
+            const type=response.headers?.get('content-type');
+            result=type&&!type.includes('json')?{error:await response.text()}:await response.json();
+          } catch {result={error:`Action rejected (${response.status}).`};}
+          recordOutcome(handle.operationId,'rejected',result);held.context.releaseCapture?.(handle.operationId);
+          held.rejection=Object.assign(new Error(result?.error||'Action failed.'),{rejected:true});throw held.rejection;
+        }
+        const result=await response.json();
         held.result={result,savedInputs:held.savedInputs};recordOutcome(handle.operationId,'accepted',result);held.context.releaseCapture?.(handle.operationId);return held.result;
       } catch(error) {
         if(!error.rejected){recordOutcome(handle.operationId,'unknown',null);throw Object.assign(new Error('Outcome unknown; reconcile before retrying.'),{code:'outcome-unknown'});}

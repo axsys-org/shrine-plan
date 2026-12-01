@@ -1,0 +1,155 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/grove/backend
+-* '/stdlib/runtime/grove/install
+-* '/stdlib/runtime/grove/syntax
+-* '/stdlib/runtime/grove/workbench
+-* '/stdlib/runtime/helm
+
+ ' --- grove_draft ---
+
+ ' Namespace source adapter. Registered hosts own destinations and
+ ' compiler context. Draft records contain descriptions, never compiler
+ ' capabilities.
+ + grove_draft
+   + job
+     @ source=str revision=nat attempted=nat ready=nat request=nat
+       published=nat message=str line=nat
+
+   + parse
+     \ source=str
+     ^ either[grove_backend/diagnostic grove/document]
+     | (grove/parse source).map_err
+       (grove_backend/diag_of "Invalid generated Grove source")
+
+   + validate_views
+     ' Normal publications may retain diagnostic views for inspection.
+     ' A runnable draft preview requires every published recipe to have
+     ' lowered successfully.
+     \ records=row[{* path myth}]
+     ^ either[grove_backend/diagnostic row[{* path myth}]]
+     < _
+       | records.fold_ok unit/unit
+       \ _ entry={* path myth}
+       ^ either[grove_backend/diagnostic unit]
+       = {* name=_ card=_} entry
+       > {./some held=_} card.get(system_vocabulary/grove/view)
+         | ./ok (*)
+       = bad=str "Invalid draft view publication"
+       > published=goo/published held
+         | ./err (grove_backend/diagnostic rex/zero_span bad ./none)
+       ? published.result
+         > {./ok view=_} (./ok (*))
+         > {./err why=_}
+           | grove_backend/from_error[unit] "Invalid draft view" why
+     | ./ok records
+
+   + slot
+     ^ path
+     system_vocabulary/grove/draft
+
+   + registry
+     \ self=iota
+     ^ path
+     [self 'weft 'grove_drafts]
+
+   + write
+     \ target=path card=myth state=namespace
+     ^ namespace
+     = tree    | sovereign_peek_value target state
+       command (? tree.fil.is_some (writ/poke card) (writ/make card))
+     ? (grove_install/change target command state)
+       > {./ok next=_} next
+       > {./err why=_}
+         | Seq[namespace] (error (pails/q why)) state
+
+   + install
+     \ source=path target=path state=namespace
+     ^ either[grove_backend/diagnostic namespace]
+     = ver    state.case(./x source).fall(0)
+       expect state.case(./z target)
+     | (grove_install/replace source ver target expect state).map_err
+     \ why=_
+     = msg=str "Draft installation failed"
+     | grove_backend/diagnostic rex/zero_span msg (./some why)
+
+   + reconcile_one
+     \ ports=change_workbench/ports
+       registration=grove_draft/registration state=namespace
+     ^ namespace
+     = reg  registration
+       peek | sovereign_peek_value reg.draft state
+       card peek.fil.fall(myth/new)
+     > {./some held=_} card.get(reg.job_slot) state
+     > job=grove_draft/job held state
+     = rev        job.revision
+       req        job.request
+       req_ok     | and (eq req rev) (eq job.ready rev)
+       publishing | and req_ok (gt req job.published)
+       building   | gt rev job.attempted
+     ? (not (or building publishing)) state
+     = source (? building reg.preview_source reg.public_source)
+       target (? building reg.preview_target reg.public_target)
+     = result=either[grove_backend/diagnostic namespace]
+       < compiled=_ (ports..build source job.source reg.prelude state)
+       | grove_draft/install source target compiled.state
+     ? result
+       > {./err why=_}
+         = f0     job.set_attempted(rev).set_request(0)
+           failed f0.set_message(why.message).set_line(why.span.line)
+           card   | myth/sing reg.job_slot failed
+         | grove_draft/write reg.draft card state
+       > {./ok next=_}
+         = done
+           ? building
+             = d0 job.set_attempted(rev).set_ready(rev)
+             d0.set_message("Preview ready").set_line(0)
+           = d1 job.set_published(rev).set_message("Published")
+           d1.set_line(0)
+         = card | myth/sing reg.job_slot done
+         | grove_draft/write reg.draft card next
+
+   + reconcile
+     \ ports=change_workbench/ports state=namespace
+     ^ namespace
+     = reg  | grove_draft/registry state.self
+       tree | sovereign_care_value ./y reg state
+       regs tree.kid_tap
+     = next
+       | regs.fold state
+       \ state=_ {* key=_ node=_}
+       = card node.fil.fall(myth/new)
+       > {./some held=_} card.get(grove_draft/slot) state
+       > registration=grove_draft/registration held state
+       | grove_draft/reconcile_one ports registration state
+     | change_workbench/reconcile ports next
+
+   + dependencies
+     ' Installed compiler hands track registered input paths, including
+     ' new draft/workbench registrations introduced by a mount
+     ' publication.
+     \ homes=row[path] state=namespace
+     ^ row[dep]
+     = draft_reg       | grove_draft/registry state.self
+       wb_reg          | change_workbench/registry state.self
+       extra=row[path] [draft_reg wb_reg]
+       roots           homes.weld(extra)
+       tree            | sovereign_care_value ./y draft_reg state
+       kids            tree.kid_tap
+     = draft_roots=row[path]
+       | kids.sift
+       \ {* name=_ tree=_}
+       ^ maybe[path]
+       < card=_ tree.fil
+       < held=_ card.get(grove_draft/slot)
+       > reg=grove_draft/registration held ./none
+       | ./some reg.draft
+     = wb_regs | change_workbench/registrations state
+     = wb_roots
+       | wb_regs.bind
+       \ {* name=_ reg=_}
+       = srcs reg.units.map(\ unit=_ unit.source)
+       srcs.cons(reg.control)
+     = all_roots roots.weld(draft_roots).weld(wb_roots)
+     all_roots.map(\ root=_ dep(./z root))

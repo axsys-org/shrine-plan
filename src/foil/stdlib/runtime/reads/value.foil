@@ -1,0 +1,259 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/presentation/show
+
+ ' --- value_read ---
+
+ ' Exact, read-only physical slot bytes. No derived or subtree read.
+ + value_read
+   + request
+     @ pax=path slot=path epoch=nat offset=nat limit=nat
+   + chunk
+     @ pax=path slot=path epoch=nat record_epoch=nat kind=str total=nat
+       offset=nat next=maybe[nat] hex=str
+   + page_slice
+     ! a k
+     ' Split a limit+1 lookahead row into its page and exclusive cursor.
+     \ limit=nat key_of={\ a ^ k} selected=row[a]
+     ^ {* items=row[a] next=maybe[k]}
+     ? (and (gt selected.len limit) (gt limit 0))
+       = items selected.take(limit)
+         last  | key_of items.at(limit.dec)
+       (* items (./some last))
+     (* selected ./none)
+   + physical
+     \ pax=path
+     ^ bool
+     = d | or (or (is_h pax) (is_o pax)) (or (is_xv pax) (is_cx pax))
+     | not d
+   + bytes
+     \ held=pail
+     ^ maybe[{* kind=str bytes=nat}]
+     ? held
+       > t=pails/t (./some (* "text" (str/to_atom t.t)))
+       > n=pails/n (./some (* "natural" n.n))
+     ./none
+   + representation
+     \ kind=str
+     ^ str
+     ? (equal[str] kind "text") "utf8-bytes"
+     "natural-le-bytes"
+   + hex_slice
+     ' Visit only the requested window. Balanced byte-range recursion
+     ' avoids a 65K-element row; each leaf packs at most 32 byte pairs.
+     \ bytes=nat offset=nat count=nat
+     ^ str
+     ? (le count 32) (value_read/hex_block bytes offset count)
+     = half  | div count 2
+       left  | _ bytes offset half
+       right | _ bytes (add offset half) (sub count half)
+     left.cat(right)
+   + hex_block
+     \ bytes=nat offset=nat count=nat
+     ^ str
+     % i=nat 0 packed=nat 0
+     ? (eq i count) (str/from_atom packed)
+     = byte | load8 (add offset i) bytes
+       hi   | hex/digit (div byte 16)
+       lo   | mul 256 (hex/digit (mod byte 16))
+       pair | add hi lo
+     | _ i.inc (add packed (lsh pair (mul 16 i)))
+   + read
+     \ req=value_read/request state=sov
+     ^ either[iota value_read/chunk]
+     ? (not (value_read/physical req.pax)) (./err 'derived_path)
+     ? (or (eq req.limit 0) (gt req.limit 65536)) (./err 'invalid_limit)
+     ? (gt req.epoch state.top) (./err 'future_epoch)
+     = history=uon[ass]   (sov/hist req.pax state)
+       resolved=res[myth] (ass/res req.epoch history)
+     ? resolved
+       > ./unknown (./err 'record_missing)
+       > ./null (./err 'record_deleted)
+       > {./known record=myth}
+         > {./some held=_} record.get(req.slot) (./err 'slot_missing)
+         > {./some pair=_} (value_read/bytes held)
+           | ./err 'unsupported_type
+         = {* kind=_ bytes=_} pair
+         = rec_ep | value_read/record_epoch req.epoch history
+         | value_read/make req rec_ep kind bytes
+   + namespace_safe_read
+     ' Epochs belong to the addressed authority, not the local node.
+     \ req=value_read/request state=namespace
+     ^ either[iota value_read/chunk]
+     ? (not (value_read/physical req.pax)) (./err 'derived_path)
+     > {./some history=_} state.history(req.pax)
+       | ./err 'unknown_authority
+     | value_read/safe_read req history
+   + record_epoch
+     \ epoch=nat history=uon[ass]
+     ^ nat
+     = hit (uon/floor[ass] ($u epoch) history)
+     hit.then(\ {* key=_ _} dig_of(key)).fall(0)
+   + safe_read
+     ' Force the selected bounded byte window inside the error boundary
+     ' so a malformed stored payload becomes a read error first.
+     \ req=value_read/request state=sov
+     ^ either[iota value_read/chunk]
+     = fail=either[iota value_read/chunk] (./err 'read_failed)
+     (Try value_read/force_read (* req state)).fall(fail)
+   + force_read
+     \ input={* value_read/request sov}
+     ^ either[iota value_read/chunk]
+     = {* query=_ source=_} input
+     < chunk=_ (value_read/read query source)
+     ; chunk.hex.len
+     | ./ok chunk
+   + make
+     \ req=value_read/request record_epoch=nat kind=str bytes=nat
+     ^ either[iota value_read/chunk]
+     = total | wid bytes
+     ? (gt req.offset total) (./err 'offset_out_of_range)
+     = rem             | sub total req.offset
+       count           | if (lt rem req.limit) rem req.limit
+       end             | add req.offset count
+       next=maybe[nat] (? (lt end total) (./some end) ./none)
+       hex             | value_read/hex_slice bytes req.offset count
+     = out
+       | value_read/chunk req.pax req.slot req.epoch record_epoch kind
+         total req.offset next hex
+     | ./ok out
+   + json
+     ' The payload comes only from hex_slice: lowercase ASCII hex has
+     ' no JSON delimiters. Escape external metadata normally, then copy
+     ' those encoded bytes once rather than rescanning 128K chars.
+     \ chunk=value_read/chunk
+     ^ str
+     = rep  | value_read/representation chunk.kind
+       done chunk.next.is_none
+       nxt  chunk.next.run(\ n=nat json/str(n.show)).fall(json/nul(0))
+     = kvs=row[jkv]
+       *
+         (jkv "version" (json/num ./false 1))
+         (jkv "path" (json/str (path_show chunk.pax)))
+         (jkv "slot" (json/str (path_show chunk.slot)))
+         (jkv "epoch" (json/str chunk.epoch.show))
+         (jkv "recordEpoch" (json/str chunk.record_epoch.show))
+         (jkv "type" (json/str chunk.kind))
+         (jkv "representation" (json/str rep))
+         (jkv "encoding" (json/str "hex"))
+         (jkv "total" (json/str chunk.total.show))
+         (jkv "offset" (json/str chunk.offset.show))
+         (jkv "next" nxt)
+         (jkv "complete" (json/boo done))
+     = env   | show (json/obj kvs)
+       head  env.slice(0 env.len.dec)
+       hkey  | show_str "hex"
+     | str/cat_all [head "," hkey ":" str/quote chunk.hex str/quote "}"]
+   + error_json
+     \ reason=iota
+     ^ str
+     = v | jkv "version" (json/num ./false 1)
+       e | jkv "error" (json/str (iota_show reason))
+     | show (json/obj [v e])
+   + status
+     \ reason=iota
+     ^ nat
+     ? (eq_iota reason 'future_epoch) 409
+     ? (eq_iota reason 'unknown_authority) 404
+     ? (eq_iota reason 'record_deleted) 410
+     ? (eq_iota reason 'record_missing) 404
+     ? (eq_iota reason 'slot_missing) 404
+     ? (eq_iota reason 'derived_path) 422
+     ? (eq_iota reason 'unsupported_type) 422
+     ? (eq_iota reason 'offset_out_of_range) 416
+     ? (eq_iota reason 'invalid_query) 400
+     ? (eq_iota reason 'invalid_limit) 400
+     500
+   + is_unreserved
+     \ byte=nat
+     ^ bool
+     = up  | value_read/between byte 65 90
+       lo  | value_read/between byte 97 122
+       dig | value_read/between byte 48 57
+       s1  | or (eq byte 45) (eq byte 46)
+       s2  | or (eq byte 95) (eq byte 126)
+     | or (or (or up lo) dig) (or s1 s2)
+   + percent
+     \ text=str
+     ^ str
+     = parts
+       % i=nat 0 out=list[str] ./nil
+       ^ list[str]
+       ? (eq i text.len) out
+       = byte text.at(i)
+         safe | value_read/is_unreserved byte
+         esc  | str/cat_all ["%" (hex/byte byte)]
+         part (? safe (str/snoc_byte byte "") esc)
+       | _ i.inc (list/cons[str] part out)
+     | str/cat_all parts.row.rev
+   + identifier
+     \ text=str
+     ^ bool
+     ? (not (value_read/text_bytes (str/to_atom text))) ./false
+     % i=nat 0
+     ? (eq i text.len) ./true
+     = byte text.at(i)
+     ? (or (lt byte 32) (eq byte 127)) ./false
+     | _ i.inc
+   + url
+     \ pax=path slot=path epoch=nat
+     ^ str
+     = p | value_read/percent (path_show pax)
+       s | value_read/percent (path_show slot)
+       e epoch.show
+     | str/cat_all
+     *
+       "/debug-read/value?path="
+       p
+       "&slot="
+       s
+       "&epoch="
+       e
+       "&offset=0&limit=65536"
+   + continuation
+     \ byte=nat
+     ^ bool
+     | value_read/between byte 128 191
+   + between
+     \ n=nat lower=nat upper=nat
+     ^ bool
+     ? (lt n lower) ./false
+     | le n upper
+   + text_bytes
+     ' HTML normalizes CR and cannot preserve NUL/invalid UTF-8. Do not
+     ' advertise those renderings as complete; hex read remains exact.
+     \ bytes=nat
+     ^ bool
+     = length | wid bytes
+     % i=nat 0
+     ? (eq i length) ./true
+     = b | load8 i bytes
+     ? (lt b 128)
+       ? (not (or (eq b 9) (or (eq b 10) (ge b 32)))) ./false
+       | _ i.inc
+     = count
+       ? (value_read/between b 194 223) 2
+       ? (value_read/between b 224 239) 3
+       ? (value_read/between b 240 244) 4
+       0
+     ? (or (eq count 0) (gt (add i count) length)) ./false
+     = second | load8 i.inc bytes
+     ? (not (value_read/continuation second)) ./false
+     ? (and (eq b 224) (lt second 160)) ./false
+     ? (and (eq b 237) (gt second 159)) ./false
+     ? (and (eq b 240) (lt second 144)) ./false
+     ? (and (eq b 244) (gt second 143)) ./false
+     = c3 | value_read/continuation (load8 (add i 2) bytes)
+       c4 | value_read/continuation (load8 (add i 3) bytes)
+     ? (and (ge count 3) (not c3)) ./false
+     ? (and (eq count 4) (not c4)) ./false
+     | _ (add i count)
+   + preview_count
+     ' A bounded text preview ends before an incomplete UTF-8 sequence.
+     \ limit=nat bytes=nat
+     ^ nat
+     ? (le (wid bytes) limit) (wid bytes)
+     % end=nat limit
+     ? (eq end 0) 0
+     ? (not (value_read/continuation (load8 end bytes))) end
+     | _ end.dec

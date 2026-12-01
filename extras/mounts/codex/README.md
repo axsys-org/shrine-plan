@@ -28,22 +28,20 @@ the foot. `--codex /path/to/codex` selects the executable. The bridge starts
 `codex app-server --listen stdio://` only after the foot authenticates.
 Keep it running for the connection; Ctrl-C closes the child process.
 
-After compiling the desk, use an existing trusted namespace supervisor:
+Bootstrap calls `codex_driver/install state` before starting the helm. It
+installs the control form and the initial `/<node>/io/codex` record, plus the
+console face at `/<node>/io/codex/kook/face`. Then the trusted start hook calls:
 
 ```foil
-| codex_driver/install server [self 'io 'codex] port token
+| codex_driver/start server [self 'io 'codex] port token
 ```
 
-The runtime home is supplied explicitly and may be elsewhere under the
-same node. It is independent of the mounted source location. `install`
-creates the runtime record and explicitly registers `codex_foot/run`;
-it is for a fresh, unregistered home. It does not start another sovereign.
-
-All host helpers take `server home`: `submit` also takes a fresh command
-key and record; `reply` takes an effect key, JSON payload and error flag;
-`snapshot` returns the home's current care-y view. Build command records
-with `codex/start`, `codex/steer` and `codex/interrupt`. Start takes a JSON
-input array, an options object, and an optional existing thread ID.
+This registers `codex_foot/run_with port token`. Credentials stay in the actor's
+initial closure. The running foot receives a data-only gateway. Build command
+records with `codex/start`, `codex/steer`, and `codex/interrupt`, and submit them
+using `feet/query/commit`; use the shared read requests for snapshots. There
+are no privileged driver write helpers. Start takes a JSON input array, an
+options object, and an optional existing thread ID.
 
 Slot paths are exported by `codex_slots`; do not use bare global keys
 such as `/kind` or `/payload`. They are publisher-owned and preserve their
@@ -71,7 +69,7 @@ The driver retains its original limits: one connection, no reconnect or
 automatic replay, explicit replies to server requests, 4 MiB frames and
 a bounded write queue. Pre-existing commands are marked unresolved at
 registration rather than replayed. Multiple Codex threads can share the
-connection. Separate mounted driver instances use separate bridges.
+connection.
 
 ### Shrine console
 
@@ -87,10 +85,13 @@ automatically. Drafts survive polling and failed submissions.
 
 The UI hand converts form submissions into ordinary command children,
 and replies into writes on pending request records. `codex_ui.foil`
-contains the hand and HTTP face; `codex_driver/install` registers both
-beneath the driver. The console does not expose bridge credentials.
+contains the hand and HTTP face; `codex_driver/install` installs them during
+bootstrap. The console does not expose bridge credentials.
 `x/eden --check --mount codex` uses a fake server to exercise prompting,
 streaming, answering a request, and interrupting through HTTP.
 
 Run `node extras/mounts/codex/codex_ui_browser_tests.cjs` to check the
 browser submit handler, including form fields that shadow DOM properties.
+
+Solicited requests use `feet/request(wire, query)`; replies echo the same
+caller-relative path in `feet/reply(wire, result)`.

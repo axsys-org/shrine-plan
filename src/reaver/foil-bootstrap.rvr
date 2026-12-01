@@ -8,13 +8,16 @@
 (#bind publication (#module foil-publication))
 (#bind context (#module foil-context))
 (#bind subject (#module foil-subject))
+(#bind inventory (#module foil-modules))
+(#bind module-graph (#module foil-module-graph))
+(#bind abi (#module foil-abi))
 
 (define tag "foil/system-build/v1")
 (define system-roots
   (Weld [["sys/slots" [["ts" "sys"]]]]
     (map (lambda (name)
       [(strWeld "sys/" name) [["ts" "sys"] ["ts" name]]])
-      ["types" "shrine" "schema" "hand" "view"])))
+      ["types" "shrine"])))
 
 ;; resolve supplies publisher-owned module roots. The artifact slot is also
 ;; explicitly publisher-owned. Compilation and publication are pure; the
@@ -31,7 +34,7 @@
     (If found (_1 (_0 found)) (resolve name)))
   (define policy-plan
     (source:prepare-publication selection compiler module-root images
-      (lambda (path) 0) ["compiler_publication"]))
+      (lambda (path) 0) ["stdlib/runtime"]))
   ;; The publisher's compiled publication and its policy artifact travel
   ;; in the system record as pins, iced here once: a closure that captures
   ;; the record holds their hashes, and a snapshot saved later references
@@ -41,7 +44,7 @@
       (Seq (Ice pinned) pinned)))
   (define policy
     (_1 (need (find (lambda (pair)
-      (Equal "compiler_publication" (_0 pair))) (_2 (Unpin policy-code))))))
+      (Equal "stdlib/runtime" (_0 pair))) (_2 (Unpin policy-code))))))
   (define result (publication:publish-system (Unpin policy) slot compiled 0 0))
   (If (Equal "err" (Hd result))
     (error ["system-publication-failed" (_0 result)])
@@ -57,38 +60,23 @@
 (define library-tag "foil/library-build/v1")
 (define library-slot [("ts" "sys") ("ts" "compiler") ("ts" "artifact")])
 (define named-module "runtime_context")
-(define (library-root name) [["ts" "sys"] ["ts" "lib"] ["ts" name]])
-
-;; -> [[name imports] ...] for the modules reachable from mods.
-(define (import-graph mods)
-  (define (go seen pending)
-    (Ifz (Sz pending) seen
-      (let ((name (_0 pending)) (rest (drop 1 pending)))
-        (If (find (lambda (pair) (Equal name (_0 pair))) seen) (go seen rest)
-          (let ((imports (source:module-imports name)))
-            (go (snoc [name imports] seen) (Weld rest imports)))))))
-  (go [] mods))
-;; The modules of a graph that reach the named module, itself included.
-(define (reaching graph target)
-  (define (grow held)
-    (define next
-      (foldl (lambda (out pair)
-        (If (includes (Equal (_0 pair)) out) out
-          (If (any (lambda (name) (includes (Equal name) out)) (_1 pair))
-            (snoc (_0 pair) out) out))) held graph))
-    (If (Eq (Sz next) (Sz held)) held (grow next)))
-  (grow [target]))
+(define (library-root name)
+  (Weld [["ts" "sys"] ["ts" "lib"]] (source:module-segments name)))
 
 (define (build-library compiler modules)
-  (define graph (import-graph (Weld (map _0 system-roots) modules)))
-  (define named (reaching graph named-module))
+  (define owners (force (inventory:read 0)))
+  (define imports (module-graph:discover source:module-imports
+    (Weld (map _0 system-roots) modules)))
+  ;; World identity and every importer stay local. Their other dependencies
+  ;; remain eligible for /sys; reachability alone does not make them local.
+  (define named (module-graph:affected imports [named-module]))
   (define roots
     (Weld system-roots
-      (map (lambda (pair) [(_0 pair) (library-root (_0 pair))])
+      (map (lambda (pair) [(_0 pair) (library-root (inventory:owner owners (_0 pair)))])
         (filter (lambda (pair)
           (Nil (Or (includes (Equal (_0 pair)) named)
                    (Truth (find (lambda (root) (Equal (_0 pair) (_0 root))) system-roots)))))
-          graph))))
+          imports))))
   (Seq (print ["Library" "modules" (Sz roots) "left to each world" (Sz named)]) 0)
   (define prepared (publication:prepare-system compiler source:read-module roots))
   (DeepSeq prepared 0)
@@ -97,9 +85,9 @@
   (define images (_2 compiled))
   (DeepSeq images 0)
   (Seq (print ["Library" "compiled"]) 0)
-  (define found (find (lambda (pair) (Equal "compiler_publication" (_0 pair))) images))
+  (define found (find (lambda (pair) (Equal "stdlib/runtime" (_0 pair))) images))
   (define policy
-    (Ifz found (error "library-without-publication-policy: compiler_publication depends on the world's name")
+    (Ifz found (error "library-without-publication-policy: stdlib/runtime depends on the world's name")
       (_1 (_0 found))))
   (define result (publication:publish-system (Unpin policy) library-slot compiled 0 0))
   (DeepSeq result 0)
@@ -162,13 +150,28 @@
   (define (accepted result)
     (If (Equal "ok" (Hd result)) (_0 result)
       (error ["local-publication-failed" (_0 result)])))
+  ;; Create the node root and library root before publishing modules beneath
+  ;; /<self>/lib, so subsequent bootstrap seeds update them without reparenting.
+  (define empty-notes
+    ((driver:get-perc ["axal" "new"] store-policy)
+      (abi:option store-policy "none")))
+  (define put-note (driver:get-perc ["axal" "put"] store-policy))
+  (define make-empty
+    ((abi:constructor store-policy ["note" "make"])
+      (driver:get-perc ["myth" "new"] store-policy)))
+  (define rooted
+    (_0 (accepted ((driver:get-perc ["namespace" "step"] store-policy)
+      (put-note [self ("ts" "lib")] make-empty
+        (put-note [self] make-empty empty-notes))
+      (driver:get-perc ["soul" "empty"] store-policy)
+      (accepted initial)))))
   ;; A library's policy is already published, by the system. What a world
   ;; compiles beside a library is published as its own; beside a whole
   ;; library that is nothing.
   (define policy-state
-    (If (library? build) (accepted initial)
+    (If (library? build) rooted
       (_0 (accepted (publication:publish-local store-policy slot policy-code
-        0 0 (accepted initial))))))
+        0 0 rooted)))))
   (define state
     (Ifz (Sz (_2 (Unpin code))) policy-state
       (_0 (accepted (publication:publish-local store-policy slot (Unpin code)

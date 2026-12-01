@@ -1,5 +1,6 @@
 """Failure-path tests for the gate; run with python3 x/test_runner_tests.py."""
 import os
+import json
 import shutil
 import tempfile
 import unittest
@@ -97,20 +98,27 @@ class ProtocolTests(unittest.TestCase):
         suites = runner.inventory()
         self.assertFalse(retired & {s['target'] for s in suites})
         # Old tags are allowed only as deliberately invalid test inputs.
-        rejection_tests = {'typed-reaver-tests', 'foil-relocate-tests',
-                           'compiler-inspect-tests'}
+        rejection_tests = {'compiler-inspect-tests'}
         for path in sources:
             if path.stem not in rejection_tests:
                 self.assertNotIn('/foil/types/', path.read_text(), str(path))
 
     def test_type_core_has_no_compiler_or_ffi_dependency(self):
         closure = runner.reaver_closure(['foil-type-core'])
-        self.assertFalse({'foil-builtins', 'typed-reaver',
-                          'foil-new-elab', 'foil-new-env'} & closure)
+        self.assertFalse({'foil-types', 'foil-core-types', 'foil-builtins',
+                          'typed-reaver', 'foil-new-elab', 'foil-new-env'} & closure)
 
     def test_ffi_producers_do_not_depend_on_elaborator(self):
-        closure = runner.reaver_closure(['foil-builtins', 'typed-reaver'])
-        self.assertFalse({'foil-new-elab', 'foil-new-env'} & closure)
+        closure = runner.reaver_closure(['foil-builtins'])
+        self.assertFalse({'foil-types', 'foil-core-types',
+                          'foil-new-elab', 'foil-new-env'} & closure)
+
+    def test_compiler_consumers_do_not_import_retired_types(self):
+        closure = runner.reaver_closure([
+            'foil-new-env', 'foil-lower', 'foil-render',
+            'foil-entry', 'compiler-inspect', 'compiler-build',
+        ])
+        self.assertFalse({'foil-types', 'foil-core-types'} & closure)
 
     def test_wrapped_fields_and_escaping(self):
         log = '("TEST" "fail" "tests/json"\n "quoted ""case"""\n "a\\\\b" "actual")\n'
@@ -186,6 +194,39 @@ class ProtocolTests(unittest.TestCase):
         suites = runner.inventory()
         names = [s['name'] for s in suites]
         self.assertEqual(len(names), len(set(names)))
+        self.assertIn('foil:tests/json', names)
+        self.assertNotIn('foil:apps/chat/tests', names)
+        self.assertNotIn('foil:apps/loom/tests', names)
+        self.assertNotIn('foil:apps/nenex/tests', names)
+        self.assertIn('doc:stdlib/base', names)
+        self.assertIn('foil:tests/helm', names)
+        self.assertIn('foil:tests/http_foot', names)
+        self.assertFalse(any(name.startswith('helm-') for name in names))
+
+    def test_explicit_demo_preserves_inventory_drift_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = root / 'src/reaver'
+            sources.mkdir(parents=True)
+            (root / 'test-inventory.json').write_text(json.dumps({
+                'groups': [dict(name='demo', modules=['walkthrough-demo'],
+                                fast=True, timeout=30, category='reaver')],
+                'excluded': {}, 'commands': [],
+            }))
+            demo = sources / 'walkthrough-demo.rvr'
+            demo.touch()
+            with patch.object(runner, 'ROOT', root):
+                suite, = runner.inventory()
+                self.assertEqual(suite['name'], 'walkthrough-demo')
+                self.assertTrue(suite['enabled'] and suite['fast'])
+                stray = sources / 'forgotten-tests.rvr'
+                stray.touch()
+                with self.assertRaisesRegex(ValueError, "unclassified=\\['forgotten-tests'\\]"):
+                    runner.inventory()
+                stray.unlink()
+                demo.unlink()
+                with self.assertRaisesRegex(ValueError, "missing=\\['walkthrough-demo'\\]"):
+                    runner.inventory()
 
     def test_generated_helpers_are_covered_without_running_as_suites(self):
         suites = {s['name']: s for s in runner.inventory()}
@@ -378,7 +419,7 @@ assert(check 0)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             shutil.copytree(runner.ROOT / 'src', root / 'src')
-            (root / 'src/foil/test_probe.foil').write_text(r'''-  testing
+            (root / 'src/foil/test_probe.foil').write_text(r'''-  stdlib/base
 +  identity
   '  ?=  ((identity 1) 1)
   '  ?=  ((identity 1) 2)

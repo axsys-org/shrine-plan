@@ -2,7 +2,7 @@
 
 Use this file as operational context when reading, writing, or editing Foil in
 this repository. It describes the currently implemented language and favors
-the modern style exercised end-to-end by `src/foil/shrine.foil`.
+the modern style exercised end-to-end by `src/foil/namespace.foil`.
 
 Foil is an alpha, statically typed, expression-oriented language that compiles
 to PLAN. Its surface syntax is Rex: indentation, alignment, parentheses, and
@@ -12,8 +12,8 @@ Rust, Scheme, or conventional brace-and-semicolon syntax.
 When repository examples disagree, prefer, in order:
 
 1. compiling code and tests;
-2. `src/foil/shrine.foil` for the modern dot dialect;
-3. `src/foil/demo.foil`, `bst.foil`, and `sept.foil` for established idioms;
+2. `src/foil/namespace.foil` for the modern dot dialect;
+3. `src/foil/test_fixtures/demo.foil`, `bst.foil`, and `sept.foil` for established idioms;
 4. `doc/getting-started.md`, `doc/foil-semantics.md`, and
    `doc/PAPERCUTS.md` for broader explanations.
 
@@ -98,8 +98,8 @@ the sole compiler. File callers use `foil-source`, which normalizes the
 shared sources’ historical order annotations before invoking the driver.
 
 ```foil
--  sept
--  shrine_types
+-  stdlib/base
+-  stdlib/base
 ```
 
 `- module` imports the named `.foil` module and merges its compiled entries.
@@ -109,7 +109,7 @@ An import nested beneath a declaration is also mounted at that namespace:
 
 ```foil
 +  app
-  -  vec
+  -  test_fixtures/vec
 ```
 
 The canonical `vec` entries are then navigable through `app/vec` as well.
@@ -196,14 +196,19 @@ means `: lock=lock epochs=uon[nat]`.
 `and : {\ bool bool}bool` is the named conjunction operation. Like `&&`,
 it does not evaluate its right operand when the left operand is false.
 
-### Sibling references
+### Sibling and child references
 
-`%/name` resolves relative to the parent of the current declaration.
-Inside `fs_foot/on_fact`, `%/on_bind` names `fs_foot/on_bind`.
-At module top level, `%/name` names a module-level declaration.
-Nested namespaces establish their own sibling scope; resolution does not
-search ancestors if that exact sibling is missing. The syntax also works
-in type annotations and with suffixes such as `%/helpers/read`.
+`;/name` resolves relative to the parent of the current declaration.
+Inside `fs_foot/on_fact`, `;/on_bind` names `fs_foot/on_bind`.
+At module top level, `;/name` names a module-level declaration.
+
+`#/name` resolves relative to the current declaration itself. Inside
+`grove/tag_kind`, `#/slot` names `grove/tag_kind/slot`. This includes
+references in a declaration's type or function body; nested declarations
+establish their own anchors. Neither form searches ancestors when the exact
+path is missing. Both work in types, values, patterns, and specializations,
+including `p=#/box[nat]` and `#/helpers/read`. Live expressions outside a
+declaration anchor both forms at the module root.
 
 ### Named rows
 
@@ -324,6 +329,34 @@ The modern `shrine.foil` style defines a sum from named member rows:
   +  unknown
     :
 ```
+
+A sum whose cases are all nullary constructors gets a generated
+`T/read_str : {\ str}maybe[T]` helper:
+
+```foil
++ color
+  & #/red #/blue
+  + red
+    :
+  + blue
+    :
+
++ parse_color
+  \ text=str
+  ^ maybe[color]
+  | color/read_str text
+```
+
+The reader matches exact, case-sensitive member names (`"red"`, `"blue"`),
+not qualified paths or runtime brands. Unknown names return `.none`.
+Explicit one-case enums also get a reader. Payload-bearing sums do not.
+The generated name `read_str` is reserved on enums; cases must have distinct
+member names.
+Imported and aliased readers return the defining enum's values.
+
+With `stdlib/base`, `option.ok_or(error)` converts `maybe[v]` to
+`either[e v]`: `.some value` becomes `.ok value`, while `.none` becomes
+`.err error`. Pass the error payload, not an already-wrapped `either`.
 
 The older ad-hoc payload style (`& ($some v) $none`) still parses, but the
 tree has migrated off it entirely. Do not write new code with it; declare
@@ -925,26 +958,42 @@ IR caches; clear and rebuild them. `x/strict-let-check` verifies exact
 traces against a memoizing interpreter and through the Foil compiler.
 
 
-### Foil supervisor and feet
+### Foil Helm and feet
 
-`helm.foil` owns the supervisor and the `feet/task` / `feet/gift`
-protocol. `supervisor/handle` executes pure namespace transitions;
-`supervisor/run` sequences registration, binding updates, and replies.
-Bootstrap code sends `helm/card` or `supervisor/register` with a reply
-capability. Each foot receives a dedicated endpoint that resolves relative
-paths and delivers replies to that foot. It is not a write-permission policy.
-Changed `%y` bindings arrive before the write acknowledgment.
+`src/foil/stdlib/runtime/helm.foil` defines the `helm` implementation and the
+shared `feet/request` / `feet/reply` protocol. `helm/handle` computes namespace
+transitions; `helm/continue` sequences registration, persistence, binding
+updates, and replies. Bootstrap registers services with `helm/startup/register`
+or `helm/startup/register_scan`. Each foot receives a fixed gateway and reply
+capability. Ordinary requests use namespace paths and protected-tree validation;
+the foot's home selects its binding subscription. Changed `%y` bindings arrive
+before the correlated write acknowledgement. Requests and replies both carry a
+caller-relative `wire=path` and a query/result body. Facts use `feet/fact`.
+Wires select pending work, never authority or a reply actor. Simple callers
+submit commands directly; sequential application operations use data-only
+invocation records naming published `command_hand/grant` values under `/lib`.
+Their effects and durable results are guarded ordinary namespace work.
+The former callback planner and its journal command copies have been removed.
 
-`src/reaver/eden.rvr` compiles Eden and invokes it. `eden/main` boots the
-namespace and registers `http_foot/run`. There are no Reaver Helm adapters,
-`driver_in` / `driver_out` records, or duties. Registration is explicit and
-in memory. Persistence, actor discovery/restarts, crew subscriptions, and
-outbound move routing are not implemented. Incomplete cascades and kernel
-outbound moves reject atomically.
+`src/reaver/eden.rvr` compiles Eden and invokes it. In
+`src/foil/stdlib/runtime/eden.foil`, `eden/boot` builds the namespace and
+`eden/serve_keeping` starts Helm and registers filesystem and HTTP feet.
+`eden/serve_saved` supplies a keeper that saves a resumable world before
+acknowledging a changed state. Registration is explicit and in memory.
+Incomplete cascades and unsupported outbound moves reject atomically.
 
-Run `x/check foil:tests/supervisor foil:tests/http_foot` and
-`x/eden --check` for the actual HTTP path. See `doc/helm-foil.md` and
-`doc/foil-feet.md`.
+The filesystem foot submits scan data through `fs_scan`. Fresh bootstrap
+registers source mounts, installs the compiler hand, then submits initial scans
+through that same path. Every mount must publish successfully before application
+installation or services start. Persistent worlds remain `initializing` until
+the runtime saves the prepared root and writes a matching checkpoint receipt;
+the launcher then marks them `ready`. Incomplete initialization retries from
+scratch; checkpointed worlds resume. Editor rescans use `source_control`.
+Privileged runtime replacement uses the separate `runtime_reload` capability.
+
+Run `x/check foil:tests/helm foil:tests/http_foot` and
+`x/eden --check` for the actual HTTP path. See the runtime component map in
+`src/foil/README.md`.
 
 ### Shared builtin type core
 
@@ -1015,7 +1064,7 @@ to the compiler when possible. See `doc/foil-rex.md` and the executable
 
 ## Grove v2 syntax AST
 
-`src/foil/grove.foil` parses Grove v2 with `grove/parse` or
+`src/foil/stdlib/runtime/grove/syntax.foil` parses Grove v2 with `grove/parse` or
 `grove/from_blocks`, returning `either[grove/error grove/document]`.
 It uses reference-style Rex blocks and preserves expressions, types,
 and embedded Foil as surface Rex. It performs no resolution or lowering.
@@ -1070,7 +1119,7 @@ is installed in the live namespace or `/sys/op`. Stored bundles support
 source-free action imports. SRS now compiles through `finish` (six decls);
 full compilation includes the tree declarations. Run
 `x/check foil-grove-action-tests`. Tight annotations such as
-`value=%/grade` are rewritten structurally by the backend.
+`value=;/grade` are rewritten structurally by the backend.
 
 ### Grove norms
 
