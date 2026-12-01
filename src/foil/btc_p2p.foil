@@ -1,0 +1,492 @@
+-  sept
+-  btc_bytes
+-  btc_crypto
+-  btc_types
+-  btc_tx
+-  btc_block
+
+'  Bitcoin P2P wire framing (24-byte header + double-SHA256 checksum) and
+'  message payload codecs for SPV + BIP-157/158 light-client sessions.
+
++  btc_p2p
+  +  protocol_version
+    ^ nat
+    70016
+
+  +  max_payload_bytes
+    '  4 MiB protocol message limit (Bitcoin MAX_PROTOCOL_MESSAGE_LENGTH).
+    ^ nat
+    4194304
+
+  +  max_headers_per_msg
+    ^ nat
+    2000
+
+  +  max_inv_items
+    ^ nat
+    50000
+
+  +  max_locators
+    ^ nat
+    101
+
+  +  max_cfheaders
+    ^ nat
+    2000
+
+  '  --- Inventory type constants ---
+
+  +  inv_tx
+    ^ nat
+    1
+
+  +  inv_block
+    ^ nat
+    2
+
+  +  inv_witness_tx
+    ^ nat
+    1073741825
+
+  +  inv_witness_block
+    ^ nat
+    1073741826
+
+  '  --- Service bit flags ---
+
+  +  svc_network
+    ^ nat
+    1
+
+  +  svc_witness
+    ^ nat
+    8
+
+  +  svc_compact_filters
+    ^ nat
+    64
+
+  +  svc_network_limited
+    ^ nat
+    1024
+
+  '  --- P2P envelope framing ---
+
+  +  deframe
+    &  btc_p2p/deframe/need_more
+       btc_p2p/deframe/frame
+       btc_p2p/deframe/bad
+    +  need_more
+      :
+    +  frame
+      : command=str payload=nat rest=nat
+    +  bad
+      : reason=str
+
+  +  command_bar
+    '  Encode an ASCII command name (<= 12 bytes) as a 12-byte NUL-padded bar.
+    \ cmd=str
+    ^ nat
+    = n cmd.len
+      pad (sub 12 n)
+    | btc_bytes/cat (btc_bytes/from_str cmd) (btc_bytes/zeros pad)
+
+  +  parse_command
+    '  Decode a 12-byte NUL-padded command field, rejecting non-zero bytes after NUL.
+    \ b12=nat
+    ^ either[str str]
+    ? !(eq (btc_bytes/len b12) 12) (./err "command must be 12 bytes")
+    = end_idx
+        % i=nat 0
+        ^ nat
+        ? (eq i 12) 12
+        ? (eq (load8 i b12) 0) i
+        | _ i.inc
+      clean_tail
+        % j=nat end_idx
+        ^ bool
+        ? (eq j 12) .true
+        ? !(eq (load8 j b12) 0) .false
+        | _ j.inc
+    ? !clean_tail (./err "non-zero byte after command NUL")
+    ? (eq end_idx 0) (./err "empty command")
+    | ./ok (str/from_atom (loadvar 0 end_idx b12))
+
+  +  checksum
+    '  First 4 bytes of hash256(payload) as a 4-byte bar.
+    \ payload=nat
+    ^ nat
+    | btc_bytes/slice 0 4 (btc_crypto/hash256 payload)
+
+  +  encode_frame
+    '  Wrap command + payload bar in a 24-byte Bitcoin P2P message envelope.
+    \ magic=nat cmd=str payload=nat
+    ^ nat
+    = plen (btc_bytes/len payload)
+    | btc_bytes/cat_all
+      [(btc_bytes/u32_le magic)
+       (%/command_bar cmd)
+       (btc_bytes/u32_le plen)
+       (%/checksum payload)
+       payload]
+
+  +  deframe_one
+    '  Incrementally extract one P2P frame from an accumulated TCP byte bar.
+    \ magic=nat buf=nat max_len=nat
+    ^ btc_p2p/deframe
+    = blen (btc_bytes/len buf)
+    ? (lt blen 24) .need_more
+    = got_magic (loadvar 0 4 buf)
+    ? !(eq got_magic magic) (./bad "p2p magic mismatch")
+    = cmd12 (btc_bytes/slice 4 12 buf)
+    ?> (./ok cmd) (%/parse_command cmd12) (./bad "invalid p2p command")
+    = plen (loadvar 16 4 buf)
+    ? (gt plen max_len) (./bad "p2p payload exceeds limit")
+    = total (add 24 plen)
+    ? (lt blen total) .need_more
+    = got_chk (btc_bytes/slice 20 4 buf)
+      payload (btc_bytes/slice 24 plen buf)
+      want_chk (%/checksum payload)
+    ? !(btc_bytes/eq_bar got_chk want_chk) (./bad "p2p checksum mismatch")
+    = rest (btc_bytes/slice total (sub blen total) buf)
+    | ./frame cmd payload rest
+
+  '  --- Sub-record codecs ---
+
+  +  ipv4_mapped
+    '  Encode IPv4 [a b c d] as 16-byte IPv4-mapped IPv6 bar (::ffff:a.b.c.d).
+    \ a=nat b=nat c=nat d=nat
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/zeros 10)
+       (btc_bytes/u8 255) (btc_bytes/u8 255)
+       (btc_bytes/u8 a) (btc_bytes/u8 b) (btc_bytes/u8 c) (btc_bytes/u8 d)]
+
+  +  encode_net_addr
+    \ addr=btc_types/net_addr
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/u64_le addr.services)
+       addr.ip
+       (btc_bytes/u16_be addr.port)]
+
+  +  parse_net_addr
+    \ c=btc_bytes/cur
+    ^ either[str [val=btc_types/net_addr next=btc_bytes/cur]]
+    ?> (./ok p1) (btc_bytes/read_u64_le c) (./err "net_addr services eof")
+    = [svc c1] p1
+    ?> (./ok p2) (btc_bytes/read_bytes 16 c1) (./err "net_addr ip eof")
+    = [ip c2] p2
+    ?> (./ok p3) (btc_bytes/read_u16_be c2) (./err "net_addr port eof")
+    = [port c3] p3
+    | ./ok [(btc_types/net_addr svc ip port) c3]
+
+  +  encode_inv_items
+    \ items=row[btc_types/inv_item]
+    ^ nat
+    = parts
+        % i=nat 0 acc=list[nat] (list/one[nat] (btc_bytes/encode_varint items.len))
+        ^ list[nat]
+        ? (eq i items.len) acc
+        = it items.at(i)
+          a1 (list/cons[nat] (btc_bytes/u32_le it.kind) acc)
+          a2 (list/cons[nat] it.hash a1)
+        | _ i.inc a2
+    | btc_bytes/cat_all parts.row.rev
+
+  +  parse_inv_items
+    \ payload=nat
+    ^ either[str row[btc_types/inv_item]]
+    = c0 (btc_bytes/cur_of payload)
+    ? (btc_bytes/read_varint c0)
+     > (./err why) (./err why)
+     > (./ok p1)
+      = [count c1] p1
+      ? (gt count %/max_inv_items) (./err "too many inv items")
+      % i=nat 0 cur=btc_bytes/cur c1 acc=list[btc_types/inv_item] .nil
+      ^ either[str row[btc_types/inv_item]]
+      ? (eq i count)
+        ? !(btc_bytes/at_end cur) (./err "trailing bytes in inv")
+        | ./ok acc.row.rev
+      ?> (./ok p2) (btc_bytes/read_u32_le cur) (./err "inv kind eof")
+      = [kind c2] p2
+      ?> (./ok p3) (btc_bytes/read_bytes 32 c2) (./err "inv hash eof")
+      = [h c3] p3
+      | _ i.inc c3 (list/cons[btc_types/inv_item] (btc_types/inv_item kind h) acc)
+
+  '  --- Individual message encoders ---
+
+  +  encode_version
+    \ v=btc_types/version_msg
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/u32_le v.version)
+       (btc_bytes/u64_le v.services)
+       (btc_bytes/u64_le v.timestamp)
+       (%/encode_net_addr v.addr_recv)
+       (%/encode_net_addr v.addr_from)
+       (btc_bytes/u64_le v.nonce)
+       (btc_bytes/encode_varint (btc_bytes/len v.user_agent))
+       v.user_agent
+       (btc_bytes/u32_le v.start_height)
+       (btc_bytes/u8 (? v.relay 1 0))]
+
+  +  parse_version
+    \ payload=nat
+    ^ either[str btc_types/version_msg]
+    = c0 (btc_bytes/cur_of payload)
+    ?> (./ok p1) (btc_bytes/read_u32_le c0) (./err "version field eof")
+    = [ver c1] p1
+    ?> (./ok p2) (btc_bytes/read_u64_le c1) (./err "version services eof")
+    = [svc c2] p2
+    ?> (./ok p3) (btc_bytes/read_u64_le c2) (./err "version timestamp eof")
+    = [ts c3] p3
+    ?> (./ok p4) (%/parse_net_addr c3) (./err "version addr_recv error")
+    = [recv c4] p4
+    ?> (./ok p5) (%/parse_net_addr c4) (./err "version addr_from error")
+    = [from c5] p5
+    ?> (./ok p6) (btc_bytes/read_u64_le c5) (./err "version nonce eof")
+    = [nonce c6] p6
+    ?> (./ok p7) (btc_bytes/read_varbytes 256 c6) (./err "version user_agent error")
+    = [ua c7] p7
+    ?> (./ok p8) (btc_bytes/read_u32_le c7) (./err "version start_height eof")
+    = [height c8] p8
+    ? (btc_bytes/at_end c8)
+      | ./ok (btc_types/version_msg ver svc ts recv from nonce ua height .true)
+    ?> (./ok p9) (btc_bytes/read_u8 c8) (./err "version relay eof")
+    = [rb c9] p9
+    ? !(btc_bytes/at_end c9) (./err "trailing bytes in version")
+    | ./ok (btc_types/version_msg ver svc ts recv from nonce ua height (gt rb 0))
+
+  +  encode_getheaders
+    \ g=btc_types/getheaders_msg
+    ^ nat
+    = head [(btc_bytes/u32_le g.version) (btc_bytes/encode_varint g.locators.len)]
+      all (head.weld(g.locators)).snoc(g.stop_hash)
+    | btc_bytes/cat_all all
+
+  +  parse_getheaders
+    \ payload=nat
+    ^ either[str btc_types/getheaders_msg]
+    = c0 (btc_bytes/cur_of payload)
+    ?> (./ok p1) (btc_bytes/read_u32_le c0) (./err "getheaders version eof")
+    = [ver c1] p1
+    ?> (./ok p2) (btc_bytes/read_varint c1) (./err "getheaders count error")
+    = [count c2] p2
+    ? (gt count %/max_locators) (./err "too many block locators")
+    % i=nat 0 cur=btc_bytes/cur c2 acc=list[nat] .nil
+    ^ either[str btc_types/getheaders_msg]
+    ? (eq i count)
+      ?> (./ok p3) (btc_bytes/read_bytes 32 cur) (./err "getheaders stop_hash eof")
+      = [stop c3] p3
+      ? !(btc_bytes/at_end c3) (./err "trailing bytes in getheaders")
+      | ./ok (btc_types/getheaders_msg ver acc.row.rev stop)
+    ?> (./ok p4) (btc_bytes/read_bytes 32 cur) (./err "getheaders locator eof")
+    = [h next] p4
+    | _ i.inc next (list/cons[nat] h acc)
+
+  +  encode_headers
+    '  P2P headers payload: varint count + each 80-byte header followed by 0x00 tx count.
+    \ items=row[btc_types/header]
+    ^ nat
+    = parts
+        % i=nat 0 acc=list[nat] (list/one[nat] (btc_bytes/encode_varint items.len))
+        ^ list[nat]
+        ? (eq i items.len) acc
+        = a1 (list/cons[nat] (btc_block/encode_header items.at(i)) acc)
+          a2 (list/cons[nat] (btc_bytes/u8 0) a1)
+        | _ i.inc a2
+    | btc_bytes/cat_all parts.row.rev
+
+  +  parse_headers
+    \ payload=nat
+    ^ either[str row[btc_types/header]]
+    = c0 (btc_bytes/cur_of payload)
+    ? (btc_bytes/read_varint c0)
+     > (./err why) (./err why)
+     > (./ok p1)
+      = [count c1] p1
+      ? (gt count %/max_headers_per_msg) (./err "too many headers")
+      % i=nat 0 cur=btc_bytes/cur c1 acc=list[btc_types/header] .nil
+      ^ either[str row[btc_types/header]]
+      ? (eq i count)
+        ? !(btc_bytes/at_end cur) (./err "trailing bytes in headers")
+        | ./ok acc.row.rev
+      ? (btc_block/parse_header cur)
+       > (./err why) (./err why)
+       > (./ok p2)
+        = [hdr c2] p2
+        ?> (./ok p3) (btc_bytes/read_varint c2) (./err "header tx_count eof")
+        = [txc c3] p3
+        ? !(eq txc 0) (./err "headers msg tx_count must be zero")
+        | _ i.inc c3 (list/cons[btc_types/header] hdr acc)
+
+  +  encode_getcf
+    \ g=btc_types/getcf_msg
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/u8 g.filter_type)
+       (btc_bytes/u32_le g.start_height)
+       g.stop_hash]
+
+  +  parse_getcf
+    \ payload=nat
+    ^ either[str btc_types/getcf_msg]
+    = c0 (btc_bytes/cur_of payload)
+    ?> (./ok p1) (btc_bytes/read_u8 c0) (./err "getcf filter_type eof")
+    = [ft c1] p1
+    ?> (./ok p2) (btc_bytes/read_u32_le c1) (./err "getcf start_height eof")
+    = [sh c2] p2
+    ?> (./ok p3) (btc_bytes/read_bytes 32 c2) (./err "getcf stop_hash eof")
+    = [stop c3] p3
+    ? !(btc_bytes/at_end c3) (./err "trailing bytes in getcf")
+    | ./ok (btc_types/getcf_msg ft sh stop)
+
+  +  encode_cfheaders
+    \ m=btc_types/cfheaders_msg
+    ^ nat
+    = head
+        [(btc_bytes/u8 m.filter_type)
+         m.stop_hash
+         m.prev_filter_header
+         (btc_bytes/encode_varint m.filter_hashes.len)]
+    | btc_bytes/cat_all head.weld(m.filter_hashes)
+
+  +  parse_cfheaders
+    \ payload=nat
+    ^ either[str btc_types/cfheaders_msg]
+    = c0 (btc_bytes/cur_of payload)
+    ?> (./ok p1) (btc_bytes/read_u8 c0) (./err "cfheaders filter_type eof")
+    = [ft c1] p1
+    ?> (./ok p2) (btc_bytes/read_bytes 32 c1) (./err "cfheaders stop_hash eof")
+    = [stop c2] p2
+    ?> (./ok p3) (btc_bytes/read_bytes 32 c2) (./err "cfheaders prev_header eof")
+    = [prev c3] p3
+    ?> (./ok p4) (btc_bytes/read_varint c3) (./err "cfheaders count error")
+    = [count c4] p4
+    ? (gt count %/max_cfheaders) (./err "too many cfheaders")
+    % i=nat 0 cur=btc_bytes/cur c4 acc=list[nat] .nil
+    ^ either[str btc_types/cfheaders_msg]
+    ? (eq i count)
+      ? !(btc_bytes/at_end cur) (./err "trailing bytes in cfheaders")
+      | ./ok (btc_types/cfheaders_msg ft stop prev acc.row.rev)
+    ?> (./ok p5) (btc_bytes/read_bytes 32 cur) (./err "cfheaders hash eof")
+    = [fh next] p5
+    | _ i.inc next (list/cons[nat] fh acc)
+
+  +  encode_cfilter
+    \ m=btc_types/cfilter_msg
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/u8 m.filter_type)
+       m.block_hash
+       (btc_bytes/encode_varint (btc_bytes/len m.filter))
+       m.filter]
+
+  +  parse_cfilter
+    \ payload=nat
+    ^ either[str btc_types/cfilter_msg]
+    = c0 (btc_bytes/cur_of payload)
+    ?> (./ok p1) (btc_bytes/read_u8 c0) (./err "cfilter filter_type eof")
+    = [ft c1] p1
+    ?> (./ok p2) (btc_bytes/read_bytes 32 c1) (./err "cfilter block_hash eof")
+    = [bh c2] p2
+    ?> (./ok p3) (btc_bytes/read_varbytes %/max_payload_bytes c2) (./err "cfilter bytes error")
+    = [filt c3] p3
+    ? !(btc_bytes/at_end c3) (./err "trailing bytes in cfilter")
+    | ./ok (btc_types/cfilter_msg ft bh filt)
+
+  '  --- Top-level message encode / decode ---
+
+  +  encode_msg
+    '  Encode a typed P2P message into a complete framed wire bar.
+    \ magic=nat msg=btc_types/p2p_msg
+    ^ nat
+    ? msg
+     > (./version v) (%/encode_frame magic "version" (%/encode_version v))
+     > .verack (%/encode_frame magic "verack" btc_bytes/empty)
+     > .wtxidrelay (%/encode_frame magic "wtxidrelay" btc_bytes/empty)
+     > .sendheaders (%/encode_frame magic "sendheaders" btc_bytes/empty)
+     > (./ping n) (%/encode_frame magic "ping" (btc_bytes/u64_le n))
+     > (./pong n) (%/encode_frame magic "pong" (btc_bytes/u64_le n))
+     > (./getheaders g) (%/encode_frame magic "getheaders" (%/encode_getheaders g))
+     > (./headers hs) (%/encode_frame magic "headers" (%/encode_headers hs))
+     > (./getcfheaders g) (%/encode_frame magic "getcfheaders" (%/encode_getcf g))
+     > (./cfheaders m) (%/encode_frame magic "cfheaders" (%/encode_cfheaders m))
+     > (./getcfilters g) (%/encode_frame magic "getcfilters" (%/encode_getcf g))
+     > (./cfilter m) (%/encode_frame magic "cfilter" (%/encode_cfilter m))
+     > (./getdata items) (%/encode_frame magic "getdata" (%/encode_inv_items items))
+     > (./inv items) (%/encode_frame magic "inv" (%/encode_inv_items items))
+     > (./notfound items) (%/encode_frame magic "notfound" (%/encode_inv_items items))
+     > (./block blk) (%/encode_frame magic "block" (btc_block/encode_block blk))
+     > (./tx t) (%/encode_frame magic "tx" (btc_tx/encode_tx t))
+     > (./unknown cmd body) (%/encode_frame magic cmd body)
+
+  +  decode_payload
+    '  Decode a verified (command, payload) pair into a typed P2P message.
+    \ cmd=str payload=nat
+    ^ either[str btc_types/p2p_msg]
+    ? (equal[str] cmd "version")
+      ? (%/parse_version payload)
+       > (./err why) (./err why)
+       > (./ok v) (./ok (btc_types/p2p_msg/version v))
+    ? (equal[str] cmd "verack")
+      ? !(eq (btc_bytes/len payload) 0) (./err "verack must be empty")
+      | ./ok .verack
+    ? (equal[str] cmd "wtxidrelay")
+      ? !(eq (btc_bytes/len payload) 0) (./err "wtxidrelay must be empty")
+      | ./ok .wtxidrelay
+    ? (equal[str] cmd "sendheaders")
+      ? !(eq (btc_bytes/len payload) 0) (./err "sendheaders must be empty")
+      | ./ok .sendheaders
+    ? (equal[str] cmd "ping")
+      ? !(eq (btc_bytes/len payload) 8) (./err "ping must be 8 bytes")
+      | ./ok (btc_types/p2p_msg/ping (loadvar 0 8 payload))
+    ? (equal[str] cmd "pong")
+      ? !(eq (btc_bytes/len payload) 8) (./err "pong must be 8 bytes")
+      | ./ok (btc_types/p2p_msg/pong (loadvar 0 8 payload))
+    ? (equal[str] cmd "getheaders")
+      ? (%/parse_getheaders payload)
+       > (./err why) (./err why)
+       > (./ok g) (./ok (btc_types/p2p_msg/getheaders g))
+    ? (equal[str] cmd "headers")
+      ? (%/parse_headers payload)
+       > (./err why) (./err why)
+       > (./ok hs) (./ok (btc_types/p2p_msg/headers hs))
+    ? (equal[str] cmd "getcfheaders")
+      ? (%/parse_getcf payload)
+       > (./err why) (./err why)
+       > (./ok g) (./ok (btc_types/p2p_msg/getcfheaders g))
+    ? (equal[str] cmd "cfheaders")
+      ? (%/parse_cfheaders payload)
+       > (./err why) (./err why)
+       > (./ok m) (./ok (btc_types/p2p_msg/cfheaders m))
+    ? (equal[str] cmd "getcfilters")
+      ? (%/parse_getcf payload)
+       > (./err why) (./err why)
+       > (./ok g) (./ok (btc_types/p2p_msg/getcfilters g))
+    ? (equal[str] cmd "cfilter")
+      ? (%/parse_cfilter payload)
+       > (./err why) (./err why)
+       > (./ok m) (./ok (btc_types/p2p_msg/cfilter m))
+    ? (equal[str] cmd "getdata")
+      ? (%/parse_inv_items payload)
+       > (./err why) (./err why)
+       > (./ok items) (./ok (btc_types/p2p_msg/getdata items))
+    ? (equal[str] cmd "inv")
+      ? (%/parse_inv_items payload)
+       > (./err why) (./err why)
+       > (./ok items) (./ok (btc_types/p2p_msg/inv items))
+    ? (equal[str] cmd "notfound")
+      ? (%/parse_inv_items payload)
+       > (./err why) (./err why)
+       > (./ok items) (./ok (btc_types/p2p_msg/notfound items))
+    ? (equal[str] cmd "block")
+      ? (btc_block/decode_block payload)
+       > (./err why) (./err why)
+       > (./ok blk) (./ok (btc_types/p2p_msg/block blk))
+    ? (equal[str] cmd "tx")
+      ? (btc_tx/decode_tx payload)
+       > (./err why) (./err why)
+       > (./ok t) (./ok (btc_types/p2p_msg/tx t))
+    | ./ok (btc_types/p2p_msg/unknown cmd payload)
