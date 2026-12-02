@@ -1,0 +1,459 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_types
+-* '/btc_tx
+-* '/gw_pass
+
+'  Pure Groundwire kelvin-8 custody-log verification engine.
+'
+'  Faithful port of gwbtc/groundwire lib/self-attestation.hoon to kelvin-8
+'  canonical binary passes: zero I/O, deterministic, closed-union classification
+'  (valid / fraud / stale / unknown with Fraud > Unknown > Stale precedence).
+
++  gw_verify
+  +  check
+    @ name=str ok=bool
+
+  +  check_class
+    &  gw_verify/check_class/fraud
+       gw_verify/check_class/stale
+       gw_verify/check_class/unknown
+    +  fraud
+      @
+    +  stale
+      @
+    +  unknown
+      @
+
+  +  point
+    '  Verified Groundwire authority point.
+    @ who=nat
+      pass=gw_pass/pass
+      chain=row[gw_pass/custody_entry]
+      snapshot=gw_pass/snapshot
+      tip=gw_pass/sont
+      tip_spk=nat
+      tip_value=nat
+      tip_height=nat
+      seen_block=maybe[nat]
+
+  +  anchor
+    '  Tracked state retained per accepted peer for prefix/lag/fork reconciliation.
+    @ point=gw_verify/point tip=gw_pass/sont
+
+  +  outcome
+    &  gw_verify/outcome/valid
+       gw_verify/outcome/fraud
+       gw_verify/outcome/stale
+       gw_verify/outcome/unknown
+    +  valid
+      @ point=gw_verify/point
+    +  fraud
+      @ checks=row[gw_verify/check]
+    +  stale
+      @ checks=row[gw_verify/check]
+    +  unknown
+      @ checks=row[gw_verify/check]
+
+  +  result
+    @ who=nat
+      ok=bool
+      outcome=gw_verify/outcome
+      checks=row[gw_verify/check]
+      point=maybe[gw_verify/point]
+
+  +  log_relation
+    &  gw_verify/log_relation/same
+       gw_verify/log_relation/extends
+       gw_verify/log_relation/behind
+       gw_verify/log_relation/fork
+    +  same
+      @
+    +  extends
+      @ by=nat
+    +  behind
+      @ by=nat
+    +  fork
+      @ at=nat
+
+  '  --- Classification (closed-union, Fraud > Unknown > Stale) ---
+
+  +  is_stale_check
+    \ name=str
+    ^ bool
+    | or (equal[str] name "tip-unspent")
+      (or (equal[str] name "tracked-tip")
+       (or (equal[str] name "life-monotonic")
+           (equal[str] name "tracked-lag")))
+
+  +  is_unknown_check
+    \ name=str
+    ^ bool
+    | or (equal[str] name "sponsor-known")
+      (or (equal[str] name "tip-scanned")
+          (equal[str] name "tip-vout-range"))
+
+  +  check_class_of
+    \ name=str
+    ^ gw_verify/check_class
+    ? (gw_verify/is_unknown_check name) ./unknown
+    ? (gw_verify/is_stale_check name) ./stale
+    ./fraud
+
+  +  classify_checks
+    '  Classify a failed check list: Fraud beats Unknown, Unknown beats Stale.
+    \ checks=row[gw_verify/check]
+    ^ gw_verify/check_class
+    % i=nat 0 has_unknown=bool ./false has_stale=bool ./false
+    ^ gw_verify/check_class
+    ? (eq i checks.len)
+      ? has_unknown ./unknown
+      ? has_stale ./stale
+      ./unknown
+    = c checks.at(i)
+    ? c.ok (_ i.inc has_unknown has_stale)
+    ? (gw_verify/check_class_of c.name)
+     > ./fraud ./fraud
+     > ./unknown (_ i.inc ./true has_stale)
+     > ./stale (_ i.inc has_unknown ./true)
+
+  +  fail_result
+    \ who=nat checks=row[gw_verify/check]
+    ^ gw_verify/result
+    = out=gw_verify/outcome
+        ? (gw_verify/classify_checks checks)
+         > ./fraud (gw_verify/outcome/fraud checks)
+         > ./stale (gw_verify/outcome/stale checks)
+         > ./unknown (gw_verify/outcome/unknown checks)
+    | gw_verify/result who ./false out checks ./none
+
+  +  abort_result
+    '  Single-check classified abort (matches gw-btc abort-class).
+    \ who=nat name=str
+    ^ gw_verify/result
+    | gw_verify/fail_result who [(gw_verify/check name ./false)]
+
+  '  --- Pure ordinal & custody-log helpers ---
+
+  +  nom
+    \ idx=nat suffix=str
+    ^ str
+    | str/cat_all ["entry-" (nat/show idx) "-" suffix]
+
+  +  index_to_sont
+    '  Map a satoshi index across transaction outputs to (vout, relative_offset).
+    '  Returns ./none if the satoshi lands in miner fees (index >= sum(outputs)).
+    \ off=nat outputs=row[btc_types/tx_out]
+    ^ maybe[{* vout=nat off=nat}]
+    % i=nat 0 rem=nat off
+    ^ maybe[{* vout=nat off=nat}]
+    ? (ge i outputs.len) ./none
+    = val outputs.at(i).value
+    ? (lt rem val) (./some (* i rem))
+    | _ i.inc (sub rem val)
+
+  +  spawn_of
+    '  Extract entry 0's spawn_opening, if present.
+    \ chain=row[gw_pass/custody_entry]
+    ^ maybe[gw_pass/spawn_opening]
+    ? (eq chain.len 0) ./none
+    ? chain.at(0).opening
+     > ./none ./none
+     > {./some op=_} op.spawn_opening
+
+  +  routable
+    '  True iff snapshot has either a sponsor or a non-empty fief.
+    \ snap=gw_pass/snapshot
+    ^ bool
+    ? (maybe/is_some snap.sponsor) ./true
+    ? snap.fief
+     > ./none ./false
+     > {./ipv4 _ _} ./true
+     > {./ipv6 _ _} ./true
+     > {./turf _ _} ./true
+
+  +  eq_hop_id
+    '  Compare two custody entries by txid and opening, ignoring block heights.
+    \ a=gw_pass/custody_entry b=gw_pass/custody_entry
+    ^ bool
+    | and (btc_bytes/eq_bar a.txid b.txid)
+          (gw_pass/eq_opening_id a.opening b.opening)
+
+  +  eq_entry_full
+    \ a=gw_pass/custody_entry b=gw_pass/custody_entry
+    ^ bool
+    | and (eq a.height b.height) (gw_verify/eq_hop_id a b)
+
+  +  extend_log
+    '  Idempotently append one custody entry (for own-identity %anew ingestion).
+    \ base=row[gw_pass/custody_entry] ent=gw_pass/custody_entry
+    ^ row[gw_pass/custody_entry]
+    ? (and (gt base.len 0) (gw_verify/eq_entry_full base.at((dec base.len)) ent)) base
+    | base.snoc(ent)
+
+  +  compare_log
+    '  Compare an incoming custody log against an already-verified anchor log.
+    \ old=row[gw_pass/custody_entry] new=row[gw_pass/custody_entry]
+    ^ gw_verify/log_relation
+    % i=nat 0
+    ^ gw_verify/log_relation
+    ? (eq i old.len)
+      ? (eq i new.len) ./same
+      | ./extends (sub new.len i)
+    ? (eq i new.len) (./behind (sub old.len i))
+    ? (not (gw_verify/eq_hop_id old.at(i) new.at(i))) (./fork i)
+    | _ i.inc
+
+  +  anchor_ok
+    '  Forgive %behind lag at any depth (downgraded to stale via tracked-tip / tracked-lag),
+    '  reject %fork as fraud, and require boundary satpoint match for %same / %extends.
+    \ rel=gw_verify/log_relation boundary=maybe[gw_pass/sont] tracked_tip=gw_pass/sont
+    ^ bool
+    ? rel
+     > {./fork _} ./false
+     > {./behind _} ./true
+     > ./same
+      ? boundary
+       > ./none ./false
+       > {./some b=_} (gw_pass/eq_sont b tracked_tip)
+     > {./extends _}
+      ? boundary
+       > ./none ./false
+       > {./some b=_} (gw_pass/eq_sont b tracked_tip)
+
+  +  tracked_ok
+    \ tracked_tip=gw_pass/sont tip=gw_pass/sont entering=row[gw_pass/sont]
+    ^ bool
+    ? (gw_pass/eq_sont tracked_tip tip) ./true
+    | entering.any((\ s=gw_pass/sont (gw_pass/eq_sont s tracked_tip)))
+
+  +  derive_tip
+    '  Walk input-0 continuity and ordinal output offsets from spawn through txl.
+    \ spawn=gw_pass/sont start_tx=btc_types/tx txl=row[btc_types/tx]
+    ^ maybe[gw_pass/sont]
+    = start_id (btc_tx/txid start_tx)
+    ? (not (btc_bytes/eq_bar start_id spawn.txid)) ./none
+    % i=nat 0 prev=btc_types/tx start_tx prev_id=nat start_id current=gw_pass/sont spawn
+    ^ maybe[gw_pass/sont]
+    ? (eq i txl.len) (./some current)
+    ? (not (btc_bytes/eq_bar prev_id current.txid)) ./none
+    ? (ge current.vout prev.outputs.len) ./none
+    = spent prev.outputs.at(current.vout)
+    ? (ge current.off spent.value) ./none
+    = this_tx txl.at(i)
+    ? (eq this_tx.inputs.len 0) ./none
+    = inp0 this_tx.inputs.at(0)
+    ? (not (and (btc_bytes/eq_bar inp0.prevout.txid current.txid)
+                (eq inp0.prevout.vout current.vout))) ./none
+    > {./some landed=_} (gw_verify/index_to_sont current.off this_tx.outputs) ./none
+    = {* lvout=_ loff=_} landed
+      this_id (btc_tx/txid this_tx)
+    | _ i.inc this_tx this_id (gw_pass/sont this_id lvout loff)
+
+  +  has_peer
+    \ peers=row[nat] target=nat
+    ^ bool
+    | peers.any((\ p=nat (btc_bytes/eq_bar p target)))
+
+  +  all_ok
+    \ checks=row[gw_verify/check]
+    ^ bool
+    | checks.all((\ c=gw_verify/check c.ok))
+
+  '  --- Pure verification boundary ---
+
+  +  run_checks
+    '  Verify a kelvin-8 custody log against confirmed transactions, BIP-158 liveness,
+    '  optional tracked anchor, and known public sponsors.
+    \ who=nat
+      pass=gw_pass/pass
+      chain=row[gw_pass/custody_entry]
+      start_tx=btc_types/tx
+      txl=row[btc_types/tx]
+      tip_unspent=maybe[bool]
+      tracked=maybe[gw_verify/anchor]
+      known_public=row[nat]
+      tip_block_hash=maybe[nat]
+    ^ gw_verify/result
+    = spawn_opt (gw_verify/spawn_of chain)
+      c0
+        *
+          (gw_verify/check "chain-nonempty" (gt chain.len 0))
+          (gw_verify/check "chain-bounded" (le chain.len gw_pass/max_log_entries))
+          (gw_verify/check "fetch-count" (eq chain.len txl.len))
+          (gw_verify/check "spawn-opening" (maybe/is_some spawn_opt))
+    ? (not (gw_verify/all_ok c0)) (gw_verify/fail_result who c0)
+    > {./some so=_} spawn_opt (gw_verify/fail_result who c0)
+    = spawn so.spawn
+      start_id (btc_tx/txid start_tx)
+      c1
+        | c0.weld
+          *
+            (gw_verify/check "spawn-matches" (gw_pass/eq_sont spawn pass.spawn))
+            (gw_verify/check "start-txid" (btc_bytes/eq_bar start_id spawn.txid))
+    ? (not (gw_verify/all_ok c1)) (gw_verify/fail_result who c1)
+    ? (ge spawn.vout start_tx.outputs.len)
+      | gw_verify/fail_result who c1.snoc((gw_verify/check "start-vout-range" ./false))
+    = start_out start_tx.outputs.at(spawn.vout)
+    ? (ge spawn.off start_out.value)
+      | gw_verify/fail_result who
+          (c1.snoc((gw_verify/check "start-vout-range" ./true))).snoc((gw_verify/check "start-off-range" ./false))
+    = c2
+        | c1.weld
+          *
+            (gw_verify/check "start-vout-range" ./true)
+            (gw_verify/check "start-off-range" ./true)
+    % idx=nat 0
+      prev=btc_types/tx start_tx
+      prev_id=nat start_id
+      current=gw_pass/sont spawn
+      last_height=nat 0
+      entering=list[gw_pass/sont] ./nil
+      latest=maybe[gw_pass/snapshot] ./none
+      checks=row[gw_verify/check] c2
+    ^ gw_verify/result
+    ? (eq idx chain.len)
+      '  End of custody walk: final tip, liveness, pass key, sponsor, and anchor checks.
+      = tip_out prev.outputs.at(current.vout)
+        tip_spk tip_out.script_pubkey
+        tip_scanned (maybe/is_some tip_unspent)
+        tip_unspent_ok
+          ? tip_unspent
+           > ./none ./true
+           > {./some u=_} u
+        tip_p2tr (maybe/is_some (btc_tx/p2tr_xonly tip_spk))
+        pass_key_ok
+          ? latest
+           > ./none ./false
+           > {./some snap=_} (btc_bytes/eq_bar pass.live_pub snap.live_key)
+        sponsor_ok
+          ? latest
+           > ./none ./false
+           > {./some snap=_}
+            ? snap.sponsor
+             > ./none ./true
+             > {./some sp=_} (gw_verify/has_peer known_public sp)
+        ch_a
+          | checks.weld
+            *
+              (gw_verify/check "state-resolve" (maybe/is_some latest))
+              (gw_verify/check "tip-scanned" tip_scanned)
+              (gw_verify/check "tip-unspent" tip_unspent_ok)
+              (gw_verify/check "tip-p2tr" tip_p2tr)
+              (gw_verify/check "pass-key" pass_key_ok)
+              (gw_verify/check "sponsor-known" sponsor_ok)
+        ch_final
+          ? tracked
+           > ./none ch_a
+           > {./some anc=_}
+            = ent_row entering.row.rev
+              id_ok (gw_pass/same_identity_key anc.point.pass pass)
+              ttip_ok (gw_verify/tracked_ok anc.tip current ent_row)
+              old_chain anc.point.chain
+              same_spawn (gw_pass/eq_spawn_opening_id (gw_verify/spawn_of old_chain) spawn_opt)
+              rel_opt=maybe[gw_verify/log_relation]
+                ? (not same_spawn) ./none
+                | ./some (gw_verify/compare_log old_chain chain)
+              prefix_ok
+                ? rel_opt
+                 > ./none ./false
+                 > {./some rel=_}
+                  = boundary (gw_verify/derive_tip spawn start_tx (txl.take(old_chain.len)))
+                  | gw_verify/anchor_ok rel boundary anc.tip
+              is_behind
+                ? rel_opt
+                 > ./none ./false
+                 > {./some rel=_}
+                  ? rel
+                   > {./behind _} ./true
+                   > ./same ./false
+                   > {./extends _} ./false
+                   > {./fork _} ./false
+              life_ok
+                ? latest
+                 > ./none ./false
+                 > {./some snap=_} (ge snap.life anc.point.snapshot.life)
+              ch_b
+                | ch_a.weld
+                  *
+                    (gw_verify/check "tracked-identity" id_ok)
+                    (gw_verify/check "tracked-tip" ttip_ok)
+                    (gw_verify/check "tracked-prefix" prefix_ok)
+              ch_c (? is_behind ch_b.snoc((gw_verify/check "tracked-lag" ./false)) ch_b)
+            | ch_c.snoc((gw_verify/check "life-monotonic" life_ok))
+      ? (not (gw_verify/all_ok ch_final)) (gw_verify/fail_result who ch_final)
+      > {./some snap=_} latest (gw_verify/fail_result who ch_final)
+      = tip_height chain.at((dec chain.len)).height
+        pt (gw_verify/point who pass chain snap current tip_spk tip_out.value tip_height tip_block_hash)
+      | gw_verify/result who ./true (gw_verify/outcome/valid pt) ch_final (./some pt)
+    '  Step idx of custody walk
+    = ent chain.at(idx)
+      this_tx txl.at(idx)
+      this_id (btc_tx/txid this_tx)
+      txid_ok (btc_bytes/eq_bar ent.txid this_id)
+      height_ok (or (eq idx 0) (ge ent.height last_height))
+      ch1
+        | checks.weld
+          *
+            (gw_verify/check (gw_verify/nom idx "txid") txid_ok)
+            (gw_verify/check (gw_verify/nom idx "height-order") height_ok)
+    ? (eq this_tx.inputs.len 0)
+      | gw_verify/fail_result who ch1.snoc((gw_verify/check (gw_verify/nom idx "input-zero") ./false))
+    = inp0 this_tx.inputs.at(0)
+      cont_ok (and (btc_bytes/eq_bar inp0.prevout.txid current.txid)
+                   (eq inp0.prevout.vout current.vout))
+      ch2
+        | ch1.weld
+          *
+            (gw_verify/check (gw_verify/nom idx "input-zero") ./true)
+            (gw_verify/check (gw_verify/nom idx "continuity") cont_ok)
+    ? (not (and (btc_bytes/eq_bar prev_id current.txid) (lt current.vout prev.outputs.len)))
+      | gw_verify/fail_result who ch2.snoc((gw_verify/check (gw_verify/nom idx "prevout-range") ./false))
+    = spent prev.outputs.at(current.vout)
+      keypath_ok
+        ? (eq idx 0) ./true
+        | and (btc_tx/is_p2tr spent.script_pubkey) (btc_tx/is_keypath_witness inp0.witness)
+      off_ok (lt current.off spent.value)
+      landed_opt (gw_verify/index_to_sont current.off this_tx.outputs)
+      ch3
+        | ch2.weld
+          *
+            (gw_verify/check (gw_verify/nom idx "key-path") keypath_ok)
+            (gw_verify/check (gw_verify/nom idx "off-range") off_ok)
+            (gw_verify/check (gw_verify/nom idx "sat-landed") (maybe/is_some landed_opt))
+    ? (not (and txid_ok (and cont_ok (and keypath_ok (and off_ok (maybe/is_some landed_opt))))))
+      | gw_verify/fail_result who ch3
+    > {./some landed=_} landed_opt (gw_verify/fail_result who ch3)
+    = {* lvout=_ loff=_} landed
+      next_sont (gw_pass/sont this_id lvout loff)
+      next_entering (list/cons[gw_pass/sont] current entering)
+    ? ent.opening
+     > ./none
+      | _ idx.inc this_tx this_id next_sont ent.height next_entering latest ch3
+     > {./some op=_}
+      = landed_out this_tx.outputs.at(lvout)
+        onchain_key (btc_tx/p2tr_xonly landed_out.script_pubkey)
+        commit_ok
+          ? onchain_key
+           > ./none ./false
+           > {./some ock=_}
+            ? (gw_pass/state_key op.internal_key op.snapshot)
+             > {./err _} ./false
+             > {./ok want=_} (btc_bytes/eq_bar want ock)
+        spawn_zero_ok (or (eq idx 0) (maybe/is_none op.spawn_opening))
+        life_pos_ok (ge op.snapshot.life 1)
+        life_order_ok
+          ? latest
+           > ./none ./true
+           > {./some prev_snap=_}
+            | and (ge op.snapshot.life prev_snap.life)
+                  (ge op.snapshot.rift prev_snap.rift)
+        ch4
+          | ch3.weld
+            *
+              (gw_verify/check (gw_verify/nom idx "commitment") commit_ok)
+              (gw_verify/check (gw_verify/nom idx "spawn-opening-zero") spawn_zero_ok)
+              (gw_verify/check (gw_verify/nom idx "life-positive") life_pos_ok)
+              (gw_verify/check (gw_verify/nom idx "life-order") life_order_ok)
+      | _ idx.inc this_tx this_id next_sont ent.height next_entering (./some op.snapshot) ch4
