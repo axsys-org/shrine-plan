@@ -1,0 +1,1501 @@
+~~ next
+-* '/stdlib/runtime/helm
+-* '/stdlib/runtime/net
+-* '/stdlib/runtime/mesa_foot
+
+ ' The packet pump of the foot at /io/mesa: the actor that waits on the
+ ' socket, and the loop that runs the foot's rules. The pump:
+ ' - takes packets off the socket and gives them to the rules
+ ' - sends the packets the rules make (hints); the engine sends its own
+ '   packets through the socket
+ ' - tells the rules the time when the engine needs it, and at least
+ '   once a second
+ ' - asks the world to make each change the rules ask for, one at a
+ '   time (mesa_wire/wish)
+ ' - writes the mark before it announces a new epoch; if the mark is
+ '   not written, it announces nothing
+ ' - tells Mesa the key each card names for a peer; Mesa decides
+ '   whether to accept it and keeps what it accepted
+ '
+ ' Nothing here decides anything about a page: the rules are in
+ ' mesa_foot and net. Nothing here holds a private key: Mesa holds the
+ ' world's key and the key it accepted for each peer.
+ '
+ ' The foot's record, /<self>/io/mesa, holds:
+ ' - `port`: where the foot listens
+ ' - `ring`: the file of the world's key (32 bytes that only Mesa
+ '   reads)
+ ' - `mark`: the file of the mark (the rift, the highest epoch
+ '   announced, and the lowest key manifest revision the world accepts)
+ ' - `life`: the number of the world's key; a higher number makes the
+ '   foot change to a new key
+ '
+ ' These files are in the world's folder, in io/mesa/, and not in its
+ ' store:
+ ' - the mark
+ ' - the key file, and one more for each later key (`ring.2`, ...)
+ ' - `ring.manifest`: which key Mesa signs with for the world
+ ' - `ring.authority`: what Mesa accepted for each peer, and each block
+ '
+ ' A restore of the store does not roll them back. So a restore is
+ ' noticed (the mark), an old key of the world is not used again (the
+ ' manifest), and a peer key that Mesa replaced or blocked is not
+ ' accepted again (the authority).
+ '
+ ' The card of a peer, /<self>/io/mesa/<peer>, holds the `key` this
+ ' world wants Mesa to accept for that peer, its `life` and `rift` (1
+ ' and 0 when absent), and the `host` and `port` where the peer is
+ ' reached. A card is a request. If Mesa refuses it, the foot writes
+ ' the reason beside the card (`stand`) and the peer is not a peer of
+ ' the foot.
+ '
+ ' Packets travel as UDP datagrams on one socket. The socket tells
+ ' which peer a packet is from by its source address, and drops a
+ ' packet from an address no card names. The address is not trusted:
+ ' Mesa checks every page against the key it accepted.
+ '
+ ' The foot stops when its record is removed or holds `stop`. It stops
+ ' the waiting actor, closes the socket and the engine, and ends.
+ + mesa_wire
+   + tick
+     ' What the waiting actor tells the foot. `serial` is the number of
+     ' the socket it waits on. `ready` is 1 when the socket holds a
+     ' packet, 0 when the time ran out, and 2 when the socket is closed.
+     @ now=nat serial=nat ready=nat
+
+   + again
+     ' The foot asks itself for a new engine (mesa_foot/effect/renew).
+     @ era=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       mesa_wire/tick
+       mesa_wire/wish
+       mesa_wire/again
+
+   + wish
+     ' A change that part of the foot asks the world to make
+     ' (mesa_foot/change). The foot sends it to its own mailbox, so any
+     ' part can ask and the loop makes one change at a time.
+     '
+     ' A write to this world is one commit. A landing is planned on the
+     ' world as it is when its turn comes (mesa_wire/ask,
+     ' mesa_wire/plan) and is then one land command. The foot asks for
+     ' nothing else until the answer comes, so each answer belongs to
+     ' the first wish in the queue.
+     @ request=nat change=mesa_foot/change
+
+   + whole
+     ' The read that gives the world as it is now. A committed world is
+     ' in the store, so handing it over copies no data.
+     \ state=namespace
+     ^ {* nat any nat}
+     (* 200 state 0)
+
+   + world
+     ' Gives the answer of mesa_wire/whole its type.
+     \ body=any
+     ^ namespace
+     body
+
+   + look
+     ' Asks the supervisor for the world as it is now.
+     \ parent=nat
+     ^ nat
+     | Send parent (feet/request '/mesa/look ./snapshot)
+
+   + ask
+     ' Starts the first wish in the queue, if there is one. A write is
+     ' sent as one commit. For a landing it first asks for the world as
+     ' it is now, on wire /mesa/plan: the landing is planned on that
+     ' world (mesa_wire/plan).
+     \ parent=nat queue=row[mesa_wire/wish]
+     ^ nat
+     ? (eq queue.len 0) 0
+     ? queue.at(0).change
+       > {./write target=_ change=_}
+         = cmds=row[foot_command] [(task/vine target change)]
+           query                  | feet/query/commit ./none cmds
+         | Send parent (feet/request '/mesa/write query)
+       > {./land root=_ card=_ epic=_}
+         | Send parent (feet/request '/mesa/plan ./snapshot)
+
+   + plan
+     ' Runs when the world arrives for the landing at the front of the
+     ' queue. It plans the landing on that world (net/land) and sends
+     ' the plan as one land command. If the rules refuse the epic there
+     ' is no command, and the reason is the answer to the wish.
+     \ parent=nat queue=row[mesa_wire/wish] state=namespace
+     ^ maybe[iota]
+     ? (eq queue.len 0) ./none
+     > {./land root=_ card=_ epic=_} queue.at(0).change ./none
+     ? (net/land root card epic state)
+       > {./err why=_} (./some why)
+       > {./ok made=_}
+         = peer root.at(0)
+         = cmd
+           | foot_command/land peer made.base made.diffs made.writes
+         = cmds=row[foot_command] [cmd]
+           query                  | feet/query/commit ./none cmds
+         ; (Send parent (feet/request '/mesa/land query))
+         ./none
+
+   + note
+     ' The wish that pokes a record on the foot's node.
+     \ home=path word=myth
+     ^ mesa_wire/wish
+     = ch | mesa_foot/change/write home (writ/poke word)
+     | mesa_wire/wish 0 ch
+
+   + waiter
+     ' Waits on the foot's socket. It tells the foot when the socket
+     ' holds a packet or when the time the foot gave it has passed.
+     ' Then it waits for the foot's answer: how many milliseconds to
+     ' wait next, or 0 to stop. A socket is a number, so this actor can
+     ' wait on a socket the foot owns.
+     \ fd=nat serial=nat self=nat
+     ^ nat
+     = ;{* hello=_ caps=_} | Recv[nat] 0
+       foot                caps.at(0)
+     % wait=nat 1
+     = ;ready | MesaWait fd wait
+     ; (? (eq 2 ready) (Sleep 1) 0)
+     = now | div (Now 0) 1000000
+       msg | mesa_wire/tick now serial ready
+     ; (SendCaps foot msg [0])
+     = ;{* go=_ more=_} | Recv[nat] 0
+     ; (helm/close_caps more)
+     ? (eq go 0) 0
+     | _ go
+
+   + watch
+     ' Starts the waiter of a socket.
+     \ fd=nat serial=nat
+     ^ nat
+     = ;helper | Spawn (mesa_wire/waiter fd serial)
+     ; (SendCaps helper 0 [0])
+     0
+
+   + route
+     ' A peer as its card gives it: the key this world wants Mesa to
+     ' accept for the peer, its life and rift, and the address where
+     ' the peer is reached.
+     @ world=iota id=nat key=nat life=nat rift=nat host=str port=nat
+
+   + routes
+     ' The peers a binding names: each child that holds a key and an
+     ' address. A world is no peer of itself: a card under its own name
+     ' is ignored. So no card can change or block what Mesa holds of
+     ' the world itself.
+     \ self=iota binding=axal[saga]
+     ^ row[mesa_wire/route]
+     = me | mesa_foot/id self
+     | binding.kid_tap.fold row[mesa_wire/route]/empty
+     \ out=row[mesa_wire/route] {* key=_ tree=_}
+     ^ row[mesa_wire/route]
+     ? (eq me (quip_val key)) out
+     > {./some version=_} tree.fil out
+     = card | unpin version.myth
+       held card.nat_at('/key 0)
+       port card.nat_at('/port 0)
+     ? (or (eq 0 held) (eq 0 port)) out
+     = life card.nat_at('/life 1)
+       rift card.nat_at('/rift 0)
+       host card.txt_at('/host)
+       id   | quip_val key
+     = item | mesa_wire/route key id held life rift host port
+     out.snoc(item)
+
+   + own
+     \ binding=axal[saga]
+     ^ myth
+     > {./some version=_} binding.fil myth/new
+     | unpin version.myth
+
+   + link
+     ' What the foot holds of a peer:
+     ' - the card Mesa accepted (key 0: Mesa accepted none, or the card
+     '   is gone)
+     ' - the peer's numeric address (0: none)
+     ' - the generation of its route, which is also the number the
+     '   engine knows the route by
+     '
+     ' The generation only goes up, so the foot keeps the link of a
+     ' peer whose card is gone.
+     @ world=iota id=nat key=nat life=nat rift=nat host=str port=nat
+       address=nat gen=nat
+
+   + peers
+     ' The peers of the foot: the links Mesa accepted a key for.
+     \ links=row[mesa_wire/link]
+     ^ row[mesa_foot/peer]
+     | links.fold row[mesa_foot/peer]/empty
+     \ out=row[mesa_foot/peer] item=mesa_wire/link
+     ^ row[mesa_foot/peer]
+     ? (eq 0 item.key) out
+     = peer | mesa_foot/peer item.world item.id item.life
+     out.snoc(peer)
+
+   + why
+     ' The reason the kernel gave for refusing a poke, or none if it
+     ' accepted.
+     \ err=maybe[pail]
+     ^ maybe[iota]
+     = unknown=iota 'net_refused
+     > {./some refusal=_} err ./none
+     > said=feet/rejection refusal (./some unknown)
+     | ./some said.reason
+
+   + act
+     ' Does what the rules ask. It tells each hint to its peer through
+     ' the engine, and puts each change and each request for a new
+     ' engine in the foot's mailbox.
+     \ engine=nat endpoint=nat links=row[mesa_wire/link]
+       does=row[mesa_foot/effect]
+     ^ nat
+     | does.fold 0
+     \ ;done=nat effect=mesa_foot/effect
+     ^ nat
+     ? effect
+       > {./send to=_ said=_}
+         = hit   (\ i=mesa_wire/link and(eq(i.id to) gt(i.address 0)))
+           found links.keep(hit)
+         ? (eq found.len 0) done
+         = life found.at(0).life
+         ; (MesaPoke engine endpoint to life mesa_foot/carrier said)
+         done.inc
+       > {./admit request=_ change=_}
+         ; (Send 0 (mesa_wire/wish request change))
+         done.inc
+       > {./renew era=_}
+         ; (Send 0 (mesa_wire/again era))
+         done.inc
+
+   + mark
+     ' The rift of a world, the highest epoch it announced, and the
+     ' lowest key manifest revision it accepts.
+     @ rift=nat top=nat floor=nat
+
+   + marked
+     ' The mark of a world. Zeros for a world that never started: there
+     ' is no mark and Mesa has no manifest for it. None in every other
+     ' case without a whole mark: the file is there but is not a mark,
+     ' or cannot be read, or is gone although the world started before.
+     ' Zeros there would let the world reuse a version it already
+     ' published.
+     \ file=str ring=str
+     ^ maybe[mesa_wire/mark]
+     = mfile  | str/cat_all [ring ".manifest"]
+       ;bytes | mesa_wire/took file
+       ;there (? (eq 0 bytes) (Stamp file) 0)
+       ;begun (? (eq 0 bytes) (Stamp mfile) 0)
+       fresh  | and (eq 0 bytes) (and (eq 0 there) (eq 0 begun))
+     ? fresh (./some (mesa_wire/mark 0 0 0))
+     ? (not (eq (wid bytes) 25)) ./none
+     = rift  | loadvar 0 8 bytes
+       top   | loadvar 8 8 bytes
+       floor | loadvar 16 8 bytes
+     | ./some (mesa_wire/mark rift top floor)
+
+   + resumed
+     ' The mark of a world that is starting, from its saved mark and
+     ' the epoch the world is at. A world that is behind what it
+     ' announced was restored to an older copy. Its rift goes up, so
+     ' every version it publishes from now on is later than every
+     ' version it published before (net/stamp).
+     \ was=mesa_wire/mark top=nat
+     ^ mesa_wire/mark
+     = rift (? (lt top was.top) was.rift.inc was.rift)
+       high | nmax was.top top
+     | mesa_wire/mark rift high was.floor
+
+   + remark
+     ' Writes a mark. 1 when the mark is whole on disk (the runtime
+     ' writes a new file and then renames it), 0 when it is not.
+     \ file=str rift=nat top=nat floor=nat
+     ^ nat
+     = w64   | bex 64
+       lo    | mod rift w64
+       mid   | lsh (mod top w64) 64
+       hi    | lsh (mod floor w64) 128
+       body  | add (add lo mid) hi
+       bytes | add body (bex 192)
+     | MesaPersist (mesa_wire/spelled file) bytes
+
+   + halt
+     ' Says why the foot does not run, and stops it.
+     \ why=str file=str
+     ^ nat
+     ; (Trace (* why file) 0)
+     0
+
+   + named
+     ' The path of a file as the foot's record gives it, or the default
+     ' path when the record gives none.
+     \ said=str kept=str
+     ^ str
+     ? (eq 0 said.len) kept
+     said
+
+   + took
+     ' The bytes a file holds, or no bytes.
+     \ file=str
+     ^ nat
+     = ;held | Try ReadFile file
+     ? held
+       > {./err _} 0
+       > {./ok bytes=_} bytes
+
+   + address
+     ' The address where a world is reached. Whoever started the world
+     ' left it for the foot in a file, as the one line `host port`. The
+     ' port is 0 when the file has no such line. A world gets its
+     ' address at every start, so a world started somewhere else says
+     ' where it is by itself.
+     \ handed=nat
+     ^ {* host=str port=nat}
+     = none={* host=str port=nat} (* "" 0)
+     ? (lt (wid handed) 2) none
+     = bits  | mul 8 (dec (wid handed))
+       text  | str/from_atom (mod handed (bex bits))
+       parts | str/split_byte 32 text
+     ? (not (eq 2 parts.len)) none
+     > {./some port=_} (nat/parse parts.at(1)) none
+     (* parts.at(0) port)
+
+   + kept
+     ' The bytes of a file Mesa keeps for the world, or 0 when there is
+     ' no file. `whole` is false when the file is there but cannot be
+     ' read: the foot must then stop, and not start as if there were no
+     ' file.
+     \ file=str
+     ^ {* whole=bool bytes=nat}
+     = ;bytes | mesa_wire/took file
+       ;there (? (eq 0 bytes) (Stamp file) 0)
+     (* (eq 0 there) bytes)
+
+   + told
+     ' The text of a reason Mesa gave.
+     \ why=nat
+     ^ str
+     = bits | mul 8 (dec (wid why))
+     | str/from_atom (mod why (bex bits))
+
+   + spelled
+     ' A text as bytes, for the Mesa bridge.
+     \ text=str
+     ^ nat
+     | mesa_foot/tag (str/to_atom text)
+
+   + beside
+     ' A file Mesa keeps beside the world's key file, as bytes for the
+     ' bridge: the key manifest, or the authority checkpoint.
+     \ ring=str what=str
+     ^ nat
+     | mesa_wire/spelled (str/cat_all [ring "." what])
+
+   + ring_of
+     ' The file of the world's key at a life. The first key is in the
+     ' ring file. Each later key has a file of its own.
+     \ ring=str life=nat
+     ^ str
+     ? (le life 1) ring
+     | str/cat_all [ring "." (nat/show life)]
+
+   + revision
+     ' The key manifest revision an activation made, or 0 when the keys
+     ' were not activated.
+     \ acts=row[row[nat]]
+     ^ nat
+     | acts.fold 0
+     \ out=nat act=row[nat]
+     ^ nat
+     ? (eq 6 act.at(0)) act.at(1)
+     out
+
+   + admit
+     ' Asks Mesa to accept what a card names for a peer. 0 when Mesa
+     ' holds that key, otherwise the reason it refused. Mesa refuses a
+     ' lower life or rift, and a different key at the same life. A peer
+     ' whose card was removed is blocked, and only a card with a higher
+     ' life lifts the block. The block is lifted and the new key
+     ' accepted as one change (MesaReadmit): if Mesa refuses the key,
+     ' the peer stays blocked.
+     '
+     ' A world's number comes from its first key. So a card at life 1
+     ' whose key does not give the peer's number is refused before Mesa
+     ' sees it. A later key cannot be checked this way: whoever writes
+     ' the card says it is the peer's. A card whose key is not 32 bytes
+     ' is refused at any life (BadKey), and so is anything else the
+     ' bridge cannot read.
+     \ authority=nat file=nat want=mesa_wire/route
+     ^ nat
+     = now     | div (Now 0) 1000000
+       ;stood  | MesaStanding authority want.id
+       blocked | eq 1 stood.at(5)
+     ? (not (mesa_foot/hashlike want.key)) (mesa_foot/tag "BadKey")
+     ? (and blocked (le want.life stood.at(2)))
+       | mesa_foot/tag "Blocked"
+     = wrong | not (eq want.id (mesa_foot/named want.key))
+     ? (and (eq 1 want.life) wrong) (mesa_foot/tag "NotItsName")
+     ? blocked
+       | MesaReadmit authority file now want.id mesa_foot/domain
+         want.life want.rift want.key
+     | MesaVouch authority file now want.id mesa_foot/domain want.life
+       want.rift want.key
+
+   + denied
+     ' The write that records a card Mesa refused: the key the card
+     ' names, and the reason. It goes beside the card, where this world
+     ' keeps where the peer's root stands. No write when the record
+     ' already says so.
+     \ self=iota want=mesa_wire/route why=nat state=namespace
+     ^ row[mesa_foot/effect]
+     = card=path [self 'io 'mesa want.world 'stand]
+       none      row[mesa_foot/effect]/empty
+       text      | mesa_wire/told why
+       was       sovereign_care_value(./x card state).fil.fall(myth/new)
+       same_key  | eq want.key was.nat_at('/barred 0)
+       same_msg  | equal[str] text was.txt_at('/cause)
+     ? (and same_key same_msg) none
+     = base   | myth/sing '/barred (pails/n want.key)
+       said   base.put('/cause pails/t(text))
+       live   | net/live card state
+       change (? live (writ/poke said) (writ/make said))
+       wr     | mesa_foot/change/write card change
+       eff    | mesa_foot/effect/admit 0 wr
+     none.snoc(eff)
+
+   + pass
+     ' The pass of this world: its first key, the key it signs with
+     ' now, and its domain. A world's record keeps its first key. At
+     ' life 1 the key it signs with is the first. 0 when the first key
+     ' is not known.
+     \ first=nat life=nat public=nat
+     ^ nat
+     ? (gt first 0) (MesaPassOf first public mesa_foot/domain)
+     ? (eq 1 life) (MesaPassOf public public mesa_foot/domain)
+     0
+
+   + listen
+     ' Makes a socket hear strangers. A world with no card here that
+     ' hints this world is asked for a proof of its name. A proof that
+     ' holds comes with the packets, as a knock (mesa_wire/knocked).
+     ' The socket gets the time at once: before it has the time, it
+     ' drops a stranger's packet.
+     \ endpoint=nat self=iota life=nat
+     ^ nat
+     = ;fresh | Entropy 16
+       inc    | add 1 (mod fresh (bex 120))
+       me     | mesa_foot/id self
+     = ;made
+       | MesaContact endpoint me life mesa_foot/domain inc
+         mesa_foot/knock_wait
+     ; (MesaTend endpoint (div (Now 0) 1000000))
+     made
+
+   + knocks
+     ' How many knocks the world holds: the names under its foot's
+     ' record that hold a knock.
+     \ state=namespace
+     ^ nat
+     = home=path [state.self 'io 'mesa]
+       leaf=path '/knock
+     | sovereign_peek_value(home state).kid_tap.fold 0
+     \ count=nat {* key=_ tree=_}
+     ^ nat
+     ? tree.dip(leaf).fil.is_none count
+     count.inc
+
+   + knocked
+     ' The writes that record each stranger that proved its name: its
+     ' key, the life of that key, and the address it spoke from. The
+     ' record goes where this world would keep the stranger's card, as
+     ' `knock`. The proof shows that the key gives the name. It makes
+     ' nobody a peer: someone accepts the stranger by writing its card.
+     ' No write when the record already says so.
+     '
+     ' Anyone can make a key and knock. So a world keeps at most `most`
+     ' knocks (mesa_foot/most_knocks): when it holds that many, a new
+     ' stranger is not recorded until someone removes a knock. A
+     ' stranger it already holds a knock of is still recorded again.
+     \ most=nat state=namespace knocks=row[row[nat]]
+     ^ row[mesa_foot/effect]
+     = none row[mesa_foot/effect]/empty
+     ? (eq knocks.len 0) none
+     = held | mesa_wire/knocks state
+     | knocks.fold none
+     \ out=row[mesa_foot/effect] knock=row[nat]
+     ^ row[mesa_foot/effect]
+     = at=path [state.self 'io 'mesa ($x knock.at(0)) 'knock]
+       host    | mesa_wire/told knock.at(4)
+       there   sovereign_care_value(./x at state).fil
+       was     there.fall(myth/new)
+     ? (and there.is_none (ge (add held out.len) most)) out
+     = same_k | eq knock.at(2) was.nat_at('/key 0)
+       same_l | eq knock.at(1) was.nat_at('/life 0)
+       same_p | eq knock.at(5) was.nat_at('/port 0)
+       same_h | equal[str] host was.txt_at('/host)
+     ? (and same_k (and same_l (and same_p same_h))) out
+     = s0     | myth/sing '/key (pails/n knock.at(2))
+       s1     s0.put('/life pails/n(knock.at(1)))
+       s2     s1.put('/host pails/t(host))
+       said   s2.put('/port pails/n(knock.at(5)))
+       live   | net/live at state
+       change (? live (writ/poke said) (writ/make said))
+       wr     | mesa_foot/change/write at change
+       eff    | mesa_foot/effect/admit 0 wr
+     out.snoc(eff)
+
+   + known
+     ' Gives the engine what Mesa holds of some peers, and the prefix
+     ' of each peer's names. The answer is what the engine reported.
+     \ authority=nat engine=nat endpoint=nat ids=row[nat]
+     ^ row[row[nat]]
+     = ;synced | MesaSync authority engine endpoint ids
+     = ;named
+       | ids.fold 0
+       \ ;done=nat id=nat
+       ^ nat
+       ; (MesaPrefix engine endpoint id (mesa_foot/prefix id))
+       done.inc
+     synced
+
+   + locked
+     ' What this world shares with a peer, or none when Mesa does not
+     ' serve that peer.
+     \ authority=nat id=nat
+     ^ row[mesa_foot/lock]
+     = none   row[mesa_foot/lock]/empty
+       ;stood | MesaStanding authority id
+     ? (not (eq 1 stood.at(4))) none
+     none.snoc(mesa_foot/lock(id))
+
+   + fed
+     ' What the foot holds after it told Mesa the cards: the links,
+     ' what the world shares with each peer, what the engine reported
+     ' (reads that stopped), and the writes that record what Mesa
+     ' refused.
+     @ links=row[mesa_wire/link] locks=row[mesa_foot/lock]
+       acts=row[row[nat]] notes=row[mesa_foot/effect]
+
+   + feed_route
+     ' Resolves and routes one accepted peer card.
+     \ old=mesa_wire/link want=mesa_wire/route foot=mesa_foot/foot
+     ^ mesa_wire/link
+     = same_h | equal[str] old.host want.host
+       same_p | eq old.port want.port
+       placed | and same_h same_p
+     = ;address
+       ? placed old.address
+       | MesaResolve (mesa_wire/spelled want.host) want.port
+     = skip | or placed (eq 0 address)
+     = ;routed
+       ? skip 0
+       | MesaRoute foot.engine foot.endpoint want.id old.gen
+         old.gen.inc address
+     = host (? routed want.host old.host)
+       port (? routed want.port old.port)
+       addr (? routed address old.address)
+       gen  (? routed old.gen.inc old.gen)
+     | mesa_wire/link want.world want.id want.key want.life want.rift
+       host port addr gen
+
+   + feed_one
+     ' Brings Mesa, the engine, and the socket in line with one wanted
+     ' peer card.
+     \ links=row[mesa_wire/link] authority=nat file=nat state=namespace
+       foot=mesa_foot/foot out=mesa_wire/fed want=mesa_wire/route
+     ^ mesa_wire/fed
+     = no_acts row[row[nat]]/empty
+       had     links.keep(\ item=mesa_wire/link eq(item.id want.id))
+       blank   | mesa_wire/link want.world want.id 0 0 0 "" 0 0 0
+       old     (? (gt had.len 0) had.at(0) blank)
+       same_k  | eq old.key want.key
+       same_lr | and (eq old.life want.life) (eq old.rift want.rift)
+       same    | and same_k same_lr
+       ;why    (? same 0 (mesa_wire/admit authority file want))
+     ? (not (eq 0 why))
+       = notes | mesa_wire/denied state.self want why state
+         ls    out.links.snoc(old.set_key(0))
+       | out.set_links(ls).set_notes(out.notes.weld(notes))
+     = one=row[nat] [want.id]
+       eng          foot.engine
+       ep           foot.endpoint
+     = ;synced
+       ? same no_acts
+       | mesa_wire/known authority eng ep one
+     = ;next  | mesa_wire/feed_route old want foot
+       before foot.locks.keep(\ i=mesa_foot/lock eq(i.id want.id))
+     = ;shared
+       ? (and same (gt before.len 0)) before
+       | mesa_wire/locked authority want.id
+     = ls out.links.snoc(next)
+       lk out.locks.weld(shared)
+       ac out.acts.weld(synced)
+     | out.set_links(ls).set_locks(lk).set_acts(ac)
+
+   + feed_drop
+     ' Blocks and unroutes a link whose card is gone.
+     \ wanted=row[mesa_wire/route] authority=nat file=nat now=nat
+       foot=mesa_foot/foot out=mesa_wire/fed item=mesa_wire/link
+     ^ mesa_wire/fed
+     = no_acts row[row[nat]]/empty
+     ? wanted.any(\ want=mesa_wire/route eq(want.id item.id)) out
+     ? (and (eq 0 item.key) (eq 0 item.address))
+       | out.set_links out.links.snoc(item)
+     = one=row[nat] [item.id]
+       eng          foot.engine
+       ep           foot.endpoint
+     = ;barred
+       ? (eq 0 item.key) 0
+       | MesaBlock authority file now item.id 1
+     = ;synced
+       ? (eq 0 item.key) no_acts
+       | mesa_wire/known authority eng ep one
+     = ;unrouted
+       ? (eq 0 item.address) 0
+       | MesaRoute eng ep item.id item.gen item.gen.inc 0
+     = cleared
+       | mesa_wire/link item.world item.id 0 item.life item.rift "" 0 0
+         item.gen.inc
+     = gone (? unrouted cleared item.set_key(0))
+       ls   out.links.snoc(gone)
+       ac   out.acts.weld(synced)
+     | out.set_links(ls).set_acts(ac)
+
+   + feed
+     ' Brings Mesa in line with the cards, then gives the engine and
+     ' the socket what Mesa holds.
+     ' - new or changed card: ask Mesa to accept its key
+     '   (mesa_wire/admit) and give the engine the answer
+     ' - new address: set the peer's route
+     ' - card gone: block the peer and remove its route, so its address
+     '   is an address like any other again
+     ' - unchanged card: nothing
+     \ wanted=row[mesa_wire/route] links=row[mesa_wire/link] keys=nat
+       authority=nat file=nat state=namespace foot=mesa_foot/foot
+     ^ mesa_wire/fed
+     = nl row[mesa_wire/link]/empty
+       nk row[mesa_foot/lock]/empty
+       na row[row[nat]]/empty
+       ne row[mesa_foot/effect]/empty
+       f0 | mesa_wire/fed nl nk na ne
+     = ;kept
+       | wanted.fold f0
+       \ ;out=mesa_wire/fed want=mesa_wire/route
+       ^ mesa_wire/fed
+       | mesa_wire/feed_one links authority file state foot out want
+     = now | div (Now 0) 1000000
+     | links.fold kept
+     \ ;out=mesa_wire/fed item=mesa_wire/link
+     ^ mesa_wire/fed
+     | mesa_wire/feed_drop wanted authority file now foot out item
+
+   + socket
+     ' A socket, and the number a waiter waits on it by.
+     @ endpoint=nat fd=nat
+
+   + bind
+     ' Makes the foot's socket on a port (0: the operating system picks
+     ' one) and gives it the routes of the links, at the generations
+     ' the engine knows.
+     \ port=nat links=row[mesa_wire/link]
+     ^ mesa_wire/socket
+     = limits    mesa_foot/limits
+       text      | str/cat_all ["0.0.0.0:" (nat/show port)]
+       addr      | mesa_wire/spelled text
+       ;endpoint | MesaEndpoint addr limits.at(0)
+       ;fd       | MesaSocket endpoint
+     = ;tracked
+       | links.fold 0
+       \ ;done=nat item=mesa_wire/link
+       ^ nat
+       ? (eq 0 item.address) done
+       ; (MesaTrack endpoint item.id 0 item.gen item.address)
+       done.inc
+     | mesa_wire/socket endpoint fd
+
+   + drive
+     ' An engine, what it reported while starting, and the key manifest
+     ' revision (0: Mesa did not activate the key, and the engine is
+     ' closed).
+     @ engine=nat acts=row[row[nat]] floor=nat
+
+   + engine
+     ' Makes the foot's engine. It starts closed, with no key. Mesa
+     ' then activates the world's key for it: the manifest is on disk
+     ' before the engine signs anything. The engine gets what Mesa
+     ' holds of each peer and the routes the socket has.
+     \ self=iota life=nat links=row[mesa_wire/link] endpoint=nat
+       keys=nat authority=nat manifest=nat bounds=row[nat]
+     ^ mesa_wire/drive
+     = me     | mesa_foot/id self
+       prefix | mesa_foot/prefix me
+     = ;engine
+       | MesaEngine me mesa_foot/domain mesa_foot/limits bounds prefix
+     = ;acts
+       | MesaActivate keys authority engine endpoint manifest life
+     = ids     links.map(\ item=mesa_wire/link item.id)
+       ;synced | mesa_wire/known authority engine endpoint ids
+     = ;attached
+       | links.fold 0
+       \ ;done=nat item=mesa_wire/link
+       ^ nat
+       ? (eq 0 item.address) done
+       ; (MesaAttach engine endpoint item.id item.gen)
+       done.inc
+     = rev | mesa_wire/revision acts
+     | mesa_wire/drive engine acts.weld(synced) rev
+
+   + sweep
+     ' Retires every key of the world before the current one and
+     ' removes its file. Normally there is none. A world that stopped
+     ' between activating a new key and retiring the old one has one,
+     ' and this finishes that key change. It gives the manifest
+     ' revision after the last retirement, or 0 when it retired
+     ' nothing. Mesa closes the engine for a retirement, so the caller
+     ' activates the key again when the answer is not 0.
+     \ ring=str life=nat keys=nat authority=nat manifest=nat
+     ^ nat
+     % version=nat 1
+       last=nat 0
+     ^ nat
+     ? (ge version life) last
+     = path_b | mesa_wire/spelled (mesa_wire/ring_of ring version)
+       ;done  | MesaRetire keys authority manifest version path_b
+     | _ version.inc (nmax last done)
+
+   + renew
+     ' Gives the foot a new engine on the same socket and closes the
+     ' old one. The foot asks for this when its engine has no room left
+     ' for a page. The new engine holds no page. A name always has the
+     ' same content, so the new engine binds the same bytes when a
+     ' reader asks again. The answer is the turn of the new foot and
+     ' the key manifest revision. The revision is 0 when Mesa did not
+     ' activate the key for the new engine: the foot then keeps its old
+     ' engine.
+     \ life=nat links=row[mesa_wire/link] keys=nat authority=nat
+       manifest=nat bounds=row[nat] state=namespace foot=mesa_foot/foot
+     ^ {* turn=mesa_foot/turn floor=nat}
+     = ;made
+       | mesa_wire/engine state.self life links foot.endpoint keys
+         authority manifest bounds
+     = bad   | eq 0 made.floor
+       ;shut | MesaClose (? bad made.engine foot.engine)
+     ? bad (* (mesa_foot/quiet foot) 0)
+     = raised | mesa_foot/raised made.engine foot
+       ;turn  | mesa_foot/acted made.acts state raised
+     (* turn made.floor)
+
+   + turned
+     ' The answer to a change of the world's key: whether Mesa changed
+     ' it, the new public key, what the engine reported, and the key
+     ' manifest revision.
+     @ ok=nat public=nat acts=row[row[nat]] floor=nat
+
+   + rotate
+     ' Changes the world's key to the key of a higher life. Mesa makes
+     ' the new key in a file of its own, accepts it for this world, and
+     ' signs with it from then on. Then Mesa retires the old key and
+     ' its file is removed. Mesa closes the engine at every manifest
+     ' change, so the new key is activated a second time after the
+     ' retirement.
+     \ self=iota ring=str old=nat new=nat endpoint=nat engine=nat
+       keys=nat authority=nat
+     ^ mesa_wire/turned
+     = me       | mesa_foot/id self
+       none     row[row[nat]]/empty
+       failed   | mesa_wire/turned 0 0 none 0
+       manifest | mesa_wire/beside ring "manifest"
+       auth_f   | mesa_wire/beside ring "authority"
+       new_f    | mesa_wire/spelled (mesa_wire/ring_of ring new)
+       old_f    | mesa_wire/spelled (mesa_wire/ring_of ring old)
+       ;got     | MesaKeyImport keys new_f new new 0 1
+     ? (not (eq 2 got.len)) failed
+     = now | div (Now 0) 1000000
+     = ;why
+       | MesaVouch authority auth_f now me mesa_foot/domain new 0
+         got.at(0)
+     ? (not (eq 0 why)) failed
+     = ;first | MesaActivate keys authority engine endpoint manifest new
+     ? (eq 0 (mesa_wire/revision first)) (mesa_wire/turned 0 0 first 0)
+     = ;retired | MesaRetire keys authority manifest old old_f
+     = ;second
+       | MesaActivate keys authority engine endpoint manifest new
+     = floor    | mesa_wire/revision second
+       all_acts first.weld(second)
+     ? (eq 0 floor) (mesa_wire/turned 0 0 all_acts 0)
+     | mesa_wire/turned 1 got.at(0) all_acts floor
+
+   + up
+     ' A foot that started: the foot, its links, the handles on the
+     ' keys and the authority Mesa keeps for the world, the number of
+     ' its socket, its key manifest revision, the life and public key
+     ' of the key Mesa signs with, and what the rules ask for at the
+     ' start. `why` is empty for a foot that started. Otherwise it is
+     ' the reason the foot did not start.
+     @ why=str foot=mesa_foot/foot links=row[mesa_wire/link] keys=nat
+       authority=nat fd=nat floor=nat life=nat public=nat
+       does=row[mesa_foot/effect]
+
+   + down
+     ' The answer of a foot that did not start, with the reason.
+     \ why=str rift=nat life=nat world=namespace
+     ^ mesa_wire/up
+     = foot | mesa_foot/start world.self rift 0 0
+       nl   row[mesa_wire/link]/empty
+       nd   row[mesa_foot/effect]/empty
+     | mesa_wire/up why foot nl 0 0 0 0 life 0 nd
+
+   + raise_close_pair
+     \ keys=nat authority=nat why=str rift=nat life=nat world=namespace
+     ^ mesa_wire/up
+     ; (MesaClose keys)
+     ; (MesaClose authority)
+     | mesa_wire/down why rift life world
+
+   + raise_close_all
+     \ engine=nat endpoint=nat keys=nat authority=nat why=str rift=nat
+       life=nat world=namespace
+     ^ mesa_wire/up
+     ; (MesaClose engine)
+     ; (MesaClose endpoint)
+     ; (MesaClose keys)
+     ; (MesaClose authority)
+     | mesa_wire/down why rift life world
+
+   + raise_finish
+     \ rift=nat life=nat public=nat keys=nat authority=nat held=nat
+       fd=nat level=nat engine=nat ep=nat acts=row[row[nat]]
+       routes=row[mesa_wire/route] began=nat world=namespace
+     ^ mesa_wire/up
+     = nl    row[mesa_wire/link]/empty
+       begun | mesa_foot/start world.self rift engine ep
+     = ;fed
+       | mesa_wire/feed routes nl keys authority held world begun
+     = ps    | mesa_wire/peers fed.links
+       met   | mesa_foot/meet ps fed.locks begun
+       ;done | mesa_foot/acted acts.weld(fed.acts) world met
+     = ;opening
+       | mesa_foot/after done
+       \ ready=mesa_foot/foot
+       ^ mesa_foot/turn
+       | mesa_foot/tick began world ready
+     = does fed.notes.weld(opening.does)
+     | mesa_wire/up "" opening.foot fed.links keys authority fd level
+       life public does
+
+   + raise_boot
+     \ ring=str port=nat rift=nat life=nat public=nat keys=nat
+       authority=nat held=nat kept_at=nat routes=row[mesa_wire/route]
+       began=nat bounds=row[nat] world=namespace
+     ^ mesa_wire/up
+     = nl      row[mesa_wire/link]/empty
+       no_acts row[row[nat]]/empty
+       ;sock   | mesa_wire/bind port nl
+     = ;made
+       | mesa_wire/engine world.self life nl sock.endpoint keys
+         authority kept_at bounds
+     ? (eq 0 made.floor)
+       = msg=str "Mesa did not activate the key of this world"
+       | mesa_wire/raise_close_all made.engine sock.endpoint keys
+         authority msg rift life world
+     = ;hearing | mesa_wire/listen sock.endpoint world.self life
+       ;swept   | mesa_wire/sweep ring life keys authority kept_at
+     = ;again
+       ? (eq 0 swept) no_acts
+       | MesaActivate keys authority made.engine sock.endpoint kept_at
+         life
+     = level (? (eq 0 swept) made.floor (mesa_wire/revision again))
+     ? (eq 0 level)
+       = p1=str "Mesa did not activate the key of this world "
+         p2=str "after it retired an old key"
+         msg    | str/cat_all [p1 p2]
+       | mesa_wire/raise_close_all made.engine sock.endpoint keys
+         authority msg rift life world
+     = acts made.acts.weld(again)
+     | mesa_wire/raise_finish rift life public keys authority held
+       sock.fd level made.engine sock.endpoint acts routes began world
+
+   + raise_open
+     \ ring=str port=nat rift=nat floor=nat wanted=nat stated=bool
+       routes=row[mesa_wire/route] began=nat bounds=row[nat]
+       world=namespace inc=nat ckpt=nat man=nat
+     ^ mesa_wire/up
+     = me      | mesa_foot/id world.self
+       held    | mesa_wire/beside ring "authority"
+       kept_at | mesa_wire/beside ring "manifest"
+     = ;authority
+       | MesaAuthority inc ckpt held mesa_foot/domain began
+     = ;keys
+       | MesaKeys me mesa_foot/domain inc.inc 1 man floor
+     = ;stood   | MesaStanding authority me
+       life     | nmax wanted stood.at(2)
+       ring_f   | mesa_wire/spelled (mesa_wire/ring_of ring life)
+       make_new (? stated 0 1)
+       ;got     | MesaKeyImport keys ring_f life life 0 make_new
+     ? (not (eq 2 got.len))
+       = p1=str "the file of the key is not there or is not a key, "
+         p2=str "and the record states a key"
+         msg    | str/cat_all [p1 p2]
+       | mesa_wire/raise_close_pair keys authority msg rift life world
+     = bad_name | not (eq me (mesa_foot/named got.at(0)))
+     ? (and (eq 1 life) bad_name)
+       = msg=str "the name of this world is not the name its key gives"
+       | mesa_wire/raise_close_pair keys authority msg rift life world
+     = ;why
+       | MesaVouch authority held began me mesa_foot/domain life 0
+         got.at(0)
+     ? (not (eq 0 why))
+       = pre=str "Mesa does not accept the key of this world: "
+         msg     | str/cat_all [pre (mesa_wire/told why)]
+       | mesa_wire/raise_close_pair keys authority msg rift life world
+     | mesa_wire/raise_boot ring port rift life got.at(0) keys
+       authority held kept_at routes began bounds world
+
+   + raise
+     ' Starts a foot. It opens what Mesa keeps for the world beside the
+     ' ring file (the authority and the keys), makes the world's key
+     ' the first time (if the record states none), asks Mesa to accept
+     ' that key for the world, makes the socket and the engine, and
+     ' then tells Mesa the cards.
+     '
+     ' A world's number comes from its first key. A world whose number
+     ' its key does not give does not start a foot.
+     '
+     ' The foot does not start when a file Mesa keeps is damaged,
+     ' cannot be read, or is older than the mark allows. It gives the
+     ' reason. It never starts as if the file were missing: that would
+     ' give the world a new identity or let an old key back in.
+     '
+     ' The life of the key is the higher of the life the caller wants
+     ' and the life Mesa holds for the world. So a world restored to an
+     ' old record does not go back to an old key.
+     \ ring=str port=nat rift=nat floor=nat wanted=nat stated=bool
+       routes=row[mesa_wire/route] began=nat bounds=row[nat]
+       world=namespace
+     ^ mesa_wire/up
+     = me                    | mesa_foot/id world.self
+       ;fresh                | Entropy 16
+       inc                   | add 1 (mod fresh (bex 120))
+       a_file                | str/cat_all [ring ".authority"]
+       m_file                | str/cat_all [ring ".manifest"]
+       ;{* trusted=_ ckpt=_} | mesa_wire/kept a_file
+       ;{* listed=_ man=_}   | mesa_wire/kept m_file
+     ? (not trusted)
+       = msg=str "the file of the authority cannot be read"
+       | mesa_wire/down msg rift wanted world
+     ? (not listed)
+       = msg=str "the manifest of the keys cannot be read"
+       | mesa_wire/down msg rift wanted world
+     = ;unfit | MesaAuthorityFit inc ckpt
+     ? (not (eq 0 unfit))
+       = pre=str "Mesa does not take the file of the authority: "
+         msg     | str/cat_all [pre (mesa_wire/told unfit)]
+       | mesa_wire/down msg rift wanted world
+     = ;unkept | MesaKeysFit me mesa_foot/domain inc.inc 1 man floor
+     ? (not (eq 0 unkept))
+       = pre=str "Mesa does not take the manifest of the keys: "
+         msg     | str/cat_all [pre (mesa_wire/told unkept)]
+       | mesa_wire/down msg rift wanted world
+     | mesa_wire/raise_open ring port rift floor wanted stated routes
+       began bounds world inc ckpt man
+
+   + cfg
+     @ parent=nat ring=str file=str held=nat kept_at=nat keys=nat
+       authority=nat
+
+   + state
+     @ foot=mesa_foot/foot view=namespace links=row[mesa_wire/link]
+       top=nat floor=nat last=nat own_life=nat at=nat serial=nat
+       stopping=nat queue=row[mesa_wire/wish]
+
+   + advance_view
+     \ cfg=mesa_wire/cfg held=namespace foot=mesa_foot/foot
+       rest=row[mesa_wire/wish] st=mesa_wire/state
+     ^ mesa_wire/state
+     = base st.set_foot(foot).set_view(held).set_queue(rest)
+     ? (le held.local.top st.view.local.top) base
+     = ;turn  | mesa_foot/turned held foot
+       higher | nmax st.top held.local.top
+     = ;kept
+       ? (gt higher st.top)
+         | mesa_wire/remark cfg.file foot.rift higher st.floor
+       1
+     ? (eq kept 0)
+       = p1=str "mesa foot: the mark was not written, "
+         p2=str "and the foot announces nothing"
+         msg    | str/cat_all [p1 p2]
+       ; (Trace (* msg cfg.file) 0)
+       base
+     ; (mesa_wire/act foot.engine foot.endpoint st.links turn.does)
+     base.set_foot(turn.foot).set_top(higher)
+
+   + on_wish
+     \ cfg=mesa_wire/cfg wanted=mesa_wire/wish st=mesa_wire/state
+     ^ mesa_wire/state
+     ; (? (eq st.queue.len 0) (mesa_wire/ask cfg.parent [wanted]) 0)
+     st.set_queue(st.queue.snoc(wanted))
+
+   + on_snapshot
+     \ cfg=mesa_wire/cfg wire=path snap=feet/result/snapshot
+       st=mesa_wire/state
+     ^ mesa_wire/state
+     = held           snap.state
+       planning       | equal[path] wire '/mesa/plan
+       no=maybe[iota] ./none
+     = ;refusal
+       ? planning (mesa_wire/plan cfg.parent st.queue held)
+       no
+     = refused refusal.is_some
+       rest    (? refused st.queue.drop(1) st.queue)
+     = ;ans
+       ? refused
+         = req st.queue.at(0).request
+         | mesa_foot/landed req refusal held st.foot
+       | mesa_foot/quiet st.foot
+     ; (? refused (mesa_wire/ask cfg.parent rest) 0)
+     ; (mesa_wire/act st.foot.engine st.foot.endpoint st.links ans.does)
+     | mesa_wire/advance_view cfg held ans.foot rest st
+
+   + on_committed
+     \ cfg=mesa_wire/cfg done=feet/result/committed st=mesa_wire/state
+     ^ mesa_wire/state
+     ? (eq st.queue.len 0) st
+     = req   st.queue.at(0).request
+       why   | mesa_wire/why done.err
+       ;turn | mesa_foot/landed req why done.state st.foot
+       rest  st.queue.drop(1)
+       eng   st.foot.engine
+       ep    st.foot.endpoint
+     ; (mesa_wire/act eng ep st.links turn.does)
+     ; (mesa_wire/ask cfg.parent rest)
+     | mesa_wire/advance_view cfg done.state turn.foot rest st
+
+   + on_reply
+     \ cfg=mesa_wire/cfg reply=feet/reply st=mesa_wire/state
+     ^ mesa_wire/state
+     ? reply.body
+       > snap=feet/result/snapshot
+         | mesa_wire/on_snapshot cfg reply.wire snap st
+       > done=feet/result/committed
+         | mesa_wire/on_committed cfg done st
+     st
+
+   + fact_rebind
+     \ card=myth st=mesa_wire/state
+     ^ {* opens=bool foot=mesa_foot/foot at=nat serial=nat}
+     = wish  card.nat_at('/port 0)
+       opens | and (eq 0 st.at) (gt wish 0)
+     ? (not opens) (* ./false st.foot st.at st.serial)
+     = ;sock      | mesa_wire/bind wish st.links
+       ;shut      | MesaClose st.foot.endpoint
+       serial_now st.serial.inc
+     ; (mesa_wire/watch sock.fd serial_now)
+     ; (Trace (* "mesa foot listening" wish) 0)
+     = placed st.foot.set_endpoint(sock.endpoint)
+     * ./true placed wish serial_now
+
+   + fact_rotate
+     \ cfg=mesa_wire/cfg card=myth placed=mesa_foot/foot
+       st=mesa_wire/state
+     ^ {* turned=mesa_wire/turned life=nat floor=nat}
+     = no_acts   row[row[nat]]/empty
+       next_life card.nat_at('/life 1)
+     ? (not (gt next_life st.own_life))
+       (* (mesa_wire/turned 0 0 no_acts 0) st.own_life st.floor)
+     = ;turned
+       | mesa_wire/rotate st.view.self cfg.ring st.own_life next_life
+         placed.endpoint placed.engine cfg.keys cfg.authority
+     ? (eq 0 turned.ok)
+       = msg=str "mesa foot: the key of this world was not changed"
+       ; (Trace (* msg next_life) 0)
+       * turned st.own_life st.floor
+     = ;marked
+       | mesa_wire/remark cfg.file placed.rift st.top turned.floor
+     = msg=str "mesa foot: mark not written after key change"
+     ; (? (eq 0 marked) (Trace (* msg cfg.file) 0) 0)
+     = home=path [st.view.self 'io 'mesa]
+       word      | myth/sing '/key (pails/n turned.public)
+     ; (Send 0 (mesa_wire/note home word))
+     * turned next_life turned.floor
+
+   + on_fact
+     \ cfg=mesa_wire/cfg binding=axal[saga] st=mesa_wire/state
+     ^ mesa_wire/state
+     ; (mesa_wire/look cfg.parent)
+     ? (mesa_wire/stopped binding) st.set_stopping(1)
+     = card | mesa_wire/own binding
+     = ;{* opens=_ placed=_ port_now=_ serial_now=_}
+       | mesa_wire/fact_rebind card st
+     = ;{* turned=_ life_now=_ floor_now=_}
+       | mesa_wire/fact_rotate cfg card placed st
+     = heard | or opens (gt turned.ok 0)
+       ep    placed.endpoint
+     ; (? heard (mesa_wire/listen ep st.view.self life_now) 0)
+     = first    card.nat_at('/first 0)
+       new_pass | mesa_wire/pass first life_now turned.public
+       nl       row[mesa_foot/lock]/empty
+       rot0     placed.set_locks(nl).set_life(life_now)
+       rotated  rot0.set_pass(new_pass)
+       base     (? turned.ok rotated placed)
+       routes   | mesa_wire/routes st.view.self binding
+     = ;fed
+       | mesa_wire/feed routes st.links cfg.keys cfg.authority cfg.held
+         st.view base
+     = met   | mesa_foot/meet (mesa_wire/peers fed.links) fed.locks base
+       acts  turned.acts.weld(fed.acts)
+       ;turn | mesa_foot/acted acts st.view met
+     ; (mesa_wire/act met.engine met.endpoint fed.links fed.notes)
+     ; (mesa_wire/act met.engine met.endpoint fed.links turn.does)
+     = s1 st.set_foot(turn.foot).set_links(fed.links)
+       s2 s1.set_floor(floor_now).set_own_life(life_now)
+     s2.set_at(port_now).set_serial(serial_now)
+
+   + hear_packets
+     \ packets=row[row[nat]] view=namespace foot=mesa_foot/foot
+     ^ mesa_foot/turn
+     = start | mesa_foot/quiet foot
+     | packets.fold start
+     \ ;acc=mesa_foot/turn packet=row[nat]
+     ^ mesa_foot/turn
+     | mesa_foot/after acc
+     \ ready=mesa_foot/foot
+     ^ mesa_foot/turn
+     | mesa_foot/heard packet.at(0) packet.at(1) packet.at(2) view ready
+
+   + tick_wait
+     \ engine=nat endpoint=nat now=nat came_len=nat
+     ^ nat
+     = ;next | MesaDeadline engine endpoint
+       ahead (? (le next now) 1 (sub next now))
+     ? (ge came_len 64) 1
+     ? (eq 0 next) 1000
+     ? (gt ahead 1000) 1000
+     ahead
+
+   + on_tick
+     \ cfg=mesa_wire/cfg time=mesa_wire/tick caps=row[nat]
+       st=mesa_wire/state
+     ^ maybe[mesa_wire/state]
+     ? (not (eq time.serial st.serial))
+       ; (Send caps.at(0) 0)
+       ; (helm/close_caps caps)
+       | ./some st
+     ? (gt st.stopping 0)
+       ; (Send caps.at(0) 0)
+       ; (helm/close_caps caps)
+       ; (MesaClose st.foot.endpoint)
+       ; (MesaClose st.foot.engine)
+       ; (MesaClose cfg.keys)
+       ; (MesaClose cfg.authority)
+       ./none
+     ; (MesaTend st.foot.endpoint time.now)
+     ; (mesa_wire/look cfg.parent)
+     = ;came   | MesaHear st.foot.endpoint
+       packets came.keep(\ item=row[nat] eq(3 item.len))
+       knocks  came.keep(\ item=row[nat] eq(6 item.len))
+       ;heard  | mesa_wire/hear_packets packets st.view st.foot
+       k_does  | mesa_wire/knocked mesa_foot/most_knocks st.view knocks
+       eng     st.foot.engine
+       ep      st.foot.endpoint
+     ; (mesa_wire/act eng ep st.links heard.does)
+     ; (mesa_wire/act eng ep st.links k_does)
+     = due | ge time.now (add st.last mesa_foot/every)
+     = ;moved
+       ? due (mesa_foot/tick time.now st.view heard.foot)
+       | mesa_foot/clock time.now st.view heard.foot
+     ; (mesa_wire/act eng ep st.links moved.does)
+     = ;wait | mesa_wire/tick_wait eng ep time.now came.len
+     ; (Send caps.at(0) wait)
+     ; (helm/close_caps caps)
+     = last (? due time.now st.last)
+     | ./some st.set_foot(moved.foot).set_last(last)
+
+   + on_again
+     \ cfg=mesa_wire/cfg asked=mesa_wire/again st=mesa_wire/state
+     ^ mesa_wire/state
+     ? (not (eq asked.era st.foot.era)) st
+     = ;{* turn=_ level=_}
+       | mesa_wire/renew st.own_life st.links cfg.keys cfg.authority
+         cfg.kept_at mesa_foot/bounds st.view st.foot
+     ? (eq 0 level)
+       = msg "mesa foot: a new engine was not made"
+       ; (Trace (* msg st.own_life) 0)
+       st
+     = ;kept | mesa_wire/remark cfg.file st.foot.rift st.top level
+       msg   "mesa foot: mark not written after new engine"
+     ; (? (eq kept 0) (Trace (* msg cfg.file) 0) 0)
+     = eng turn.foot.engine
+       ep  turn.foot.endpoint
+     ; (mesa_wire/act eng ep st.links turn.does)
+     st.set_foot(turn.foot).set_floor(level)
+
+   + step
+     \ cfg=mesa_wire/cfg message=mesa_wire/task caps=row[nat]
+       st=mesa_wire/state
+     ^ maybe[mesa_wire/state]
+     ? message
+       > wanted=mesa_wire/wish
+         | ./some (mesa_wire/on_wish cfg wanted st)
+       > reply=feet/reply
+         | ./some (mesa_wire/on_reply cfg reply st)
+       > {feet/fact revision=_ binding=_}
+         | ./some (mesa_wire/on_fact cfg binding st)
+       > time=mesa_wire/tick
+         | mesa_wire/on_tick cfg time caps st
+       > asked=mesa_wire/again
+         | ./some (mesa_wire/on_again cfg asked st)
+     | ./some st
+
+   + loop
+     \ cfg=mesa_wire/cfg initial=mesa_wire/state
+     ^ nat
+     % st=mesa_wire/state initial
+     = ;{* message=_ caps=_} | Recv[mesa_wire/task] 0
+     = ticked
+       ? message
+         > time=mesa_wire/tick ./true
+       ./false
+     ; (? ticked 0 (helm/close_caps caps))
+     ? (mesa_wire/step cfg message caps st)
+       > ./none 0
+       > {./some next=_} (_ next)
+
+   + announce_start
+     \ self=iota record=myth up=mesa_wire/up host=str given=nat port=nat
+     ^ nat
+     = home=path [self 'io 'mesa]
+       same_k    | eq record.nat_at('/key 0) up.public
+       same_l    | eq record.nat_at('/life 1) up.life
+       same_kl   | and same_k same_l
+       k_only    | myth/sing '/key (pails/n up.public)
+       kl_word   k_only.put('/life pails/n(up.life))
+     ; (? same_kl 0 (Send 0 (mesa_wire/note home kl_word)))
+     = skip_f  | or (gt record.nat_at('/first 0) 0) (gt up.life 1)
+       f_word  | myth/sing '/first (pails/n up.public)
+     ; (? skip_f 0 (Send 0 (mesa_wire/note home f_word)))
+     = same_p  | eq given record.nat_at('/port 0)
+       same_h  | equal[str] host record.txt_at('/host)
+       skip_hp | or (eq 0 given) (and same_p same_h)
+       p_only  | myth/sing '/port (pails/n given)
+       hp_word p_only.put('/host pails/t(host))
+     ; (? skip_hp 0 (Send 0 (mesa_wire/note home hp_word)))
+     ; (Trace (* "mesa foot listening" port) 0)
+     | mesa_wire/act up.foot.engine up.foot.endpoint up.links up.does
+
+   + run_live
+     \ init=feet/init record=myth host=str given=nat port=nat ring=str
+       file=str world=namespace rift=nat seen=nat floor=nat
+     ^ nat
+     = began   | div (Now 0) 1000000
+       held    | mesa_wire/beside ring "authority"
+       kept_at | mesa_wire/beside ring "manifest"
+       life    record.nat_at('/life 1)
+       stated  | gt record.nat_at('/key 0) 0
+       routes  | mesa_wire/routes world.self init.ax
+     = ;up
+       | mesa_wire/raise ring port rift floor life stated routes began
+         mesa_foot/bounds world
+     ? (gt up.why.len 0)
+       | mesa_wire/halt (str/cat_all ["mesa foot: " up.why]) ring
+     = ;kept | mesa_wire/remark file rift seen up.floor
+     ? (eq kept 0)
+       | mesa_wire/halt "mesa foot: mark was not written" file
+     ; (mesa_wire/watch up.fd 1)
+     ; (mesa_wire/announce_start world.self record up host given port)
+     = first record.nat_at('/first 0)
+       pass  | mesa_wire/pass first up.life up.public
+       foot  up.foot.set_life(up.life).set_pass(pass)
+     = cfg
+       | mesa_wire/cfg init.parent ring file held kept_at up.keys
+         up.authority
+     = st
+       | mesa_wire/state foot world up.links seen up.floor began
+         up.life port 1 0 row[mesa_wire/wish]/empty
+     | mesa_wire/loop cfg st
+
+   + run
+     ' The foot. It waits for the world as it is now and reads its
+     ' mark. It raises its rift when the world is behind what it
+     ' announced before. Then it starts (mesa_wire/raise) and runs the
+     ' rules on everything that arrives.
+     '
+     ' The foot listens at the address it is given at start
+     ' (io/mesa/address) and writes that address on its record. Given
+     ' none, it listens where its record says. When a port appears on a
+     ' record that had none, the foot makes a socket on that port then.
+     ' A foot keeps its port until it stops.
+     '
+     ' When Mesa holds a later key for the world than the record
+     ' states, the foot writes the life and key Mesa holds on the
+     ' record.
+     \ init=feet/init self=nat
+     ^ nat
+     = record             | mesa_wire/own init.ax
+       ;handed            | mesa_wire/took "io/mesa/address"
+       {* host=_ given=_} | mesa_wire/address handed
+       rec_port           record.nat_at('/port 0)
+       port               (? (eq 0 given) rec_port given)
+       rec_ring           record.txt_at('/ring)
+       ring               | mesa_wire/named rec_ring "io/mesa/ring"
+       rec_mark           record.txt_at('/mark)
+       file               | mesa_wire/named rec_mark "io/mesa/mark"
+       ;folder            | Folder "io/mesa"
+       ;snap              | feet/capture init.parent '/mesa/look
+       world              snap.state
+       ;found             | mesa_wire/marked file ring
+     > {./some was=_} found
+       | mesa_wire/halt "mesa foot: mark not whole or gone" file
+     = resumed | mesa_wire/resumed was world.local.top
+       rift    resumed.rift
+       seen    resumed.top
+       ;noted  | mesa_wire/remark file rift seen was.floor
+     ? (eq noted 0)
+       | mesa_wire/halt "mesa foot: mark was not written" file
+     | mesa_wire/run_live init record host given port ring file world
+       rift seen was.floor
+
+   + stopped
+     ' True if the foot's record says the foot must stop: the record is
+     ' gone or holds `stop`.
+     \ binding=axal[saga]
+     ^ bool
+     > {./some version=_} binding.fil ./true
+     | gt (unpin version.myth).nat_at('/stop 0) 0
+
+   + accepted
+     ' True if the supervisor accepted a write or a registration.
+     \ reply=any
+     ^ bool
+     ? reply
+       > {feet/reply wire=_ body=_}
+         > {feet/result/committed err=_ rev=_ st=_} body ./false
+         | not err.is_some
+       > ack=helm/startup/ack (not ack.err.is_some)
+     ./false
+
+   + submit
+     ' Sends one write and says whether the world accepted it.
+     \ server=nat target=path change=writ
+     ^ bool
+     = cmds=row[foot_command] [(task/vine target change)]
+       query                  | feet/query/commit ./none cmds
+       req                    | feet/request '/mesa/submit query
+     ; (SendCaps server req [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     | mesa_wire/accepted reply
+
+   + present
+     ' Makes an empty record for the foot if the world has none. It
+     ' leaves an existing record alone: the port, the key and
+     ' everything else on it stay. An empty poke changes nothing, and
+     ' the world refuses one only when there is no record. A make would
+     ' replace the record.
+     \ server=nat target=path
+     ^ bool
+     ? (mesa_wire/submit server target (writ/poke myth/new)) ./true
+     | mesa_wire/submit server target (writ/make myth/new)
+
+   + unseated
+     ' The writes that give /<self>/our its hand, for a world that
+     ' lacks it. The hand tells the foot of news (net/herald,
+     ' net/watch). That name must hold a record: the kernel counts
+     ' changes only below a name that holds one.
+     '
+     ' No write for what is already there, so a world that starts again
+     ' makes no event.
+     \ self=iota state=namespace
+     ^ row[{* p=path w=writ}]
+     = none      row[{* p=path w=writ}]/empty
+       ours=path [self 'our]
+       horn      | net/horn self
+       held      (\ name=path sovereign_care_value(./x name state).fil)
+     = handed
+       \ name=path
+       ^ bool
+       > {./some record=_} (held name) ./false
+       record.get(limb_slot).is_some
+     = lore   | lore/line "Tells the Mesa foot of news"
+       card   | form/card net/herald lore
+       h_item (* horn (writ/make card))
+       one    (? (held horn).is_some none none.snoc(h_item))
+     ? (handed ours) one
+     = watch | net/watch self
+       w_wr  (? (held ours).is_some (writ/poke watch) (writ/make watch))
+     one.snoc((* ours w_wr))
+
+   + unrooted
+     ' The writes that make the roots a world publishes, for a world
+     ' that lacks them: the public root, and the root for each peer it
+     ' has a card for.
+     '
+     ' A root is made when the world starts, before anything is written
+     ' below it. The kernel counts the changes below a name only while
+     ' the name holds a record. A root made after its names would be
+     ' behind them, and a reader refuses an epic that holds a version
+     ' above its head (net/fits).
+     '
+     ' No write for a root that is there, so a world that starts again
+     ' makes no event.
+     \ self=iota state=namespace
+     ^ row[{* p=path w=writ}]
+     = none      row[{* p=path w=writ}]/empty
+       open=path [self 'our 'public]
+       home=path [self 'io 'mesa]
+       me        | mesa_foot/id self
+       p_wr      (* open (writ/make myth/new))
+       first     (? (net/live open state) none none.snoc(p_wr))
+     | sovereign_peek_value(home state).kid_tap.fold first
+     \ out=row[{* p=path w=writ}] {* key=_ tree=_}
+     ^ row[{* p=path w=writ}]
+     ? (eq me (quip_val key)) out
+     > {./some record=_} tree.fil out
+     ? (eq 0 record.nat_at('/key 0)) out
+     = root=path [self 'our key]
+     ? (net/live root state) out
+     out.snoc((* root (writ/make myth/new)))
+
+   + seat
+     ' Gives /<self>/our its hand if it lacks it (mesa_wire/unseated),
+     ' and makes the roots the world publishes (mesa_wire/unrooted).
+     \ server=nat self=iota
+     ^ bool
+     = req | feet/request '/mesa/seat ./snapshot
+     ; (SendCaps server req [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > snap=feet/result/snapshot reply.body ./false
+     = held snap.state
+       a    | mesa_wire/unseated self held
+       b    | mesa_wire/unrooted self held
+     = writes=row[{* p=path w=writ}] a.weld(b)
+     | writes.all
+     \ {* name=path change=writ}
+     | mesa_wire/submit server name change
+
+   + start
+     ' Starts the foot of a world: makes sure the record /<self>/io/mesa
+     ' is there, /<self>/our has its hand and the world's roots are
+     ' made, and registers the foot at that path.
+     ' A world calls this once, when it starts. The mesa mount is the
+     ' switch that makes a world call it.
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home=path [self 'io 'mesa]
+     ? (not (mesa_wire/present server home))
+       | error (pails/t "Mesa foot record refused")
+     ? (not (mesa_wire/seat server self))
+       | error (pails/t "Mesa herald refused")
+     = reg | helm/startup/register home mesa_wire/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? (not (mesa_wire/accepted reply))
+       | error (pails/t "Mesa foot registration failed")
+     0

@@ -6,7 +6,7 @@
 `stop` checks the recorded PID/cwd/port ownership before stopping this controller.
 All artifacts are retained. No HTTP requests are made by this controller.
 """
-from tool_context import CORE, EXTRAS, BAG, fixture_repository
+from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
 from eden_mounts import select, prepare, runtime_specs, ScanBridge, runtime_literal
@@ -51,13 +51,14 @@ def startup_source(entry, port, node_number, specs=(), scan_port=0, scan_token="
         raise ValueError('A nonzero node identity is required')
     return f'''(#bind eden (#module eden))
 (#bind bootstrap (#module foil-bootstrap))
+(#bind source (#module foil-source))
 (#bind std (#module std))
 (#import std)
 (define (launch ignored)
-  (define (resolve name) [["x" {node_number}] ["ts" "lib"] ["ts" name]])
+  (define (resolve name) (Weld [["x" {node_number}] ["ts" "lib"]] (source:module-segments name)))
   (define slot [("x" {node_number}) ("ts" "compiler") ("ts" "artifact")])
   (define system (bootstrap:build-system (Pin eden:start) resolve slot))
-  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)}))
+  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} (lambda (ignored) 0)))
 (print ("GROVE-LAUNCH-RETURNED" (Try launch 0)))
 '''
 
@@ -184,7 +185,7 @@ def launch_with(args, cleanup):
                     raise RuntimeError(f'Owned Wisp exited {process.returncode}: {log[-6000:]}')
                 # Module self-tests intentionally print caught lowercase
                 # errors. Reject uncaught errors or a failed entry result;
-                # a successful entry returns the spawned supervisor actor ID.
+                # a successful entry returns the spawned helm actor ID.
                 if startup_failed(log, 'GROVE-LAUNCH-RETURNED'):
                     raise RuntimeError(log[-6000:])
                 if re.search(r'^"?HTTP foot listening"?$', log, re.MULTILINE):

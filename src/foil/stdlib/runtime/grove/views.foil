@@ -1,0 +1,1186 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/goo/vocabulary
+-* '/stdlib/runtime/grove/roles
+-* '/stdlib/runtime/grove/syntax
+
+ ' --- grove_views ---
+
+ ' A frontend target, independent of HTML rendering and namespace
+ ' installation. Imported role field types and native constructors are
+ ' explicit inputs; no reflection fallback or competing-view precedence
+ ' is chosen here.
+ + grove_views
+   + context
+     @ root=path document=grove/document lookup={\ path ^ maybe[myth]}
+       roles=list[goo/role] renderers=list[goo/renderer]
+       views=list[goo/view]
+   + is_goo
+     \ body=list[grove/statement]
+     ^ bool
+     | or (grove/has_tag ./view body) (grove/has_tag ./pane body)
+   + reference
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       tree=rex
+     ^ either[grove/error path]
+     ? tree
+       > {./leaf span=_ shape=_ text=_}
+         ? (grove/is_leaf "quip" tree)
+           ? (not (eq (str/slice 0 2 text) "'/"))
+             | goo/fail[path] span "Expected an absolute path."
+           = raw | str/slice 1 text.len.dec text
+           > {./some value=_} (path_parse raw)
+             | goo/fail[path] span "Invalid absolute path."
+           | ./ok value
+         | grove_roles/slot root doc lookup tree
+     | grove_roles/slot root doc lookup tree
+   + finish
+     \ root=path span=rex/source_span name=str role=maybe[path]
+       slot=maybe[path] code=maybe[goo/body]
+     ^ either[grove/error goo/view]
+     > {./some role=_} role
+       | goo/fail[goo/view] span "View requires one #on role."
+     > {./some slot=_} slot
+       | goo/fail[goo/view] span "View requires one #for slot."
+     > {./some code=_} code
+       | goo/fail[goo/view] span "View requires a Goo body."
+     = view
+       | goo/view span root.snoc($ts(name)) role slot code.binding
+         code.children ./false ./nil
+     | ./ok view
+   + is_presentation
+     \ stmt=grove/statement
+     ^ bool
+     ? stmt
+       > {grove/presentation at=_ trees=_} ./true
+     ./false
+   + decl_dir
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       body=list[grove/statement] at=rex/source_span
+       kind=grove/directive_kind target=rex role=maybe[path]
+       slot=maybe[path] ports=list[path]
+     ^ either[grove/error {* maybe[path] maybe[path] list[path]}]
+     < pax=_ (grove_views/reference root doc lookup target)
+     ? kind.is_port
+       ? (not (grove/has_tag ./pane body))
+         | goo/fail[{* maybe[path] maybe[path] list[path]}] at
+           "Selection ports require @pane."
+       ? ports.has(pax)
+         | goo/fail[{* maybe[path] maybe[path] list[path]}] at
+           "Duplicate selection port."
+       | ./ok (* role slot ports.cons(pax))
+     ? kind.is_on
+       ? role.is_some
+         | goo/fail[{* maybe[path] maybe[path] list[path]}] at
+           "Duplicate #on on view."
+       | ./ok (* (./some pax) slot ports)
+     ? kind.is_for
+       ? slot.is_some
+         | goo/fail[{* maybe[path] maybe[path] list[path]}] at
+           "Duplicate #for on view."
+       | ./ok (* role (./some pax) ports)
+     | goo/fail[{* maybe[path] maybe[path] list[path]}] at
+       "Views support #on and #for only."
+   + decl_block_ok
+     \ body=list[grove/statement] kind=grove/block_kind
+     ^ bool
+     ? kind.is_meta ./true
+     | and kind.is_route (grove/has_tag ./pane body)
+   + declaration
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       span=rex/source_span name=str body=list[grove/statement]
+     ^ either[grove/error goo/view]
+     ? (and (grove/has_tag ./view body) (grove/has_tag ./pane body))
+       | goo/fail[goo/view] span
+         "A declaration cannot be both @view and @pane."
+     = init={* maybe[path] maybe[path] maybe[goo/body] list[path]}
+       (* ./none ./none ./none ./nil)
+     < res=_
+       | body.fold_ok init
+       \ acc=_ stmt=_
+       = {* role=_ slot=_ code=_ ports=_} acc
+       ? stmt
+         > {grove/comment at=_ text=_} (./ok acc)
+         > {grove/tag at=_ kind=_}
+           ? (or kind.is_view kind.is_pane) (./ok acc)
+           | ./err (grove/error/syntax at "Incompatible view tag.")
+         > {grove/block at=_ kind=_ kids=_}
+           ? (grove_views/decl_block_ok body kind) (./ok acc)
+           = m0=str "Only panes can declare #route. Views accept #meta."
+           | ./err (grove/error/syntax at m0)
+         > {grove/directive at=_ kind=_ target=_}
+           < next=_
+             | grove_views/decl_dir root doc lookup body at kind target
+               role slot ports
+           = {* n_role=_ n_slot=_ n_ports=_} next
+           | ./ok (* n_role n_slot code n_ports)
+         > {grove/presentation at=_ trees=_}
+           ? code.is_some
+             | ./err (grove/error/syntax at "Duplicate Goo body.")
+           < parsed=_ (goo/parse trees)
+           | ./ok (* role slot (./some parsed) ports)
+       = m0=str "Expected a Goo view declaration."
+       | ./err (grove/error/syntax span m0)
+     = {* role=_ slot=_ code=_ ports=_} res
+     < view=_ (grove_views/finish root span name role slot code)
+     = pane | grove/has_tag ./pane body
+     | ./ok view.set_is_pane(pane).set_ports(ports.reverse)
+   + index
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error list[goo/view]]
+     < out=_
+       | doc.items.fold_ok (list/nil[goo/view])
+       \ out=list[goo/view] item=grove/item
+       ^ either[grove/error list[goo/view]]
+       > {grove/declaration span=_ name=_ body=_} item (./ok out)
+       ? (not (grove_views/is_goo body))
+         ? body.any(grove_views/is_presentation)
+           | goo/fail[list[goo/view]] span
+             "Goo bodies require @view or @pane."
+         | ./ok out
+       > {grove/name/identifier name=_} name
+         | goo/fail[list[goo/view]] span
+           "Views require declaration names."
+       < view=_ (grove_views/declaration root doc lookup span name body)
+       ? out.any(\ old=_ equal(old.name view.name))
+         | goo/fail[list[goo/view]] span "Duplicate view name."
+       | ./ok out.cons(view)
+     | ./ok out.reverse
+   + role_fields
+     \ context=grove_views/context stack=list[path] role=path
+       span=rex/source_span
+     ^ either[grove/error list[goo/field]]
+     ? stack.has(role)
+       | goo/fail[list[goo/field]] span "Cyclic role inheritance."
+     = external context.roles.keep(\ schema=_ equal(schema.name role))
+     ? (gt external.len 1)
+       | goo/fail[list[goo/field]] span
+         "Competing imported role schemas."
+     ? (not external.is_nil) (./ok external.head.fields)
+     = matches=list[{* rex/source_span list[grove/statement]}]
+       | context.document.items.sift
+       \ item=_
+       > {grove/declaration at=_ name=_ body=_} item ./none
+       > {grove/name/identifier name=_} name ./none
+       ? (not (equal context.root.snoc($ts(name)) role)) ./none
+       | ./some (* at body)
+     ? matches.is_nil
+       = m0=str "Unknown role; imported roles require field type "
+       | goo/fail[list[goo/field]] span m0.cat("information.")
+     = {* at=_ body=_} matches.head
+     ? (not (grove/has_tag ./role body))
+       | goo/fail[list[goo/field]] at "View receiver is not a role."
+     < fields=_
+       | grove_views/fields context stack.cons(role) ./false body
+     = empty={* list[str] list[path]} (* ./nil ./nil)
+     < _
+       | fields.fold_ok empty
+       \ acc=_ field=_
+       = {* names=_ slots=_} acc
+       ? (or names.has(field.name) slots.has(field.slot))
+         = m0=str "Duplicate or inherited role field."
+         | ./err (grove/error/syntax at m0)
+       | ./ok (* names.cons(field.name) slots.cons(field.slot))
+     | ./ok fields
+   + fields
+     \ context=grove_views/context stack=list[path] optional=bool
+       body=list[grove/statement]
+     ^ either[grove/error list[goo/field]]
+     < groups=_
+       | body.map_ok
+       \ stmt=grove/statement
+       ^ either[grove/error list[goo/field]]
+       ? stmt
+         > {grove/property span=_ slot=_ type=_}
+           < s_p=_
+             | grove_views/reference context.root context.document
+               context.lookup slot
+           < t_p=_
+             | grove_views/reference context.root context.document
+               context.lookup type
+           ? (not s_p.len)
+             | goo/fail[list[goo/field]] span "Empty role field path."
+           = seg  s_p.at(s_p.len.dec)
+             name | str/from_atom (quip_val seg)
+           | ./ok (list/one (goo/field name s_p t_p optional))
+         > {grove/block span=_ kind=_ kids=_}
+           ? kind.is_meta (./ok ./nil)
+           ? (not (or kind.is_or kind.is_opt))
+             | goo/fail[list[goo/field]] span "Unsupported role block."
+           | grove_views/fields context stack ./true kids
+         > {grove/directive span=_ kind=_ target=_}
+           ? (not kind.is_with)
+             | goo/fail[list[goo/field]] span
+               "Unsupported role directive."
+           = loc | grove_views/local_role context.document target
+           < role=_
+             | grove_views/reference context.root context.document
+               context.lookup loc
+           | grove_views/role_fields context stack role span
+         > {grove/tag span=_ kind=_} (./ok ./nil)
+         > {grove/comment span=_ text=_} (./ok ./nil)
+       | goo/fail[list[goo/field]] rex/zero_span "Invalid role body."
+     | ./ok groups.bind(\ xs=_ xs)
+   + local_role
+     ' #with historically permits bare local names as well as ;/name.
+     \ doc=grove/document tree=rex
+     ^ rex
+     > {./leaf span=_ shape=_ text=_} tree tree
+     ? (not (grove/is_leaf "word" tree)) tree
+     = imps | grove_roles/imports doc
+     ? imps.any(\ imp=_ eq(imp.alias text)) tree
+     | rex/rune ";/" [tree]
+   + expression_type
+     \ context=grove_views/context view=goo/view expression=rex
+     ^ either[grove/error path]
+     ? (grove/is_leaf "word" expression)
+       > {./leaf span=_ shape=_ text=_} expression
+         | goo/fail[path] expression.span "Unbound Goo value."
+       ? (eq text view.binding) (./ok view.role)
+       | goo/fail[path] expression.span "Unbound Goo value."
+     = bad=str "Cannot determine Goo expression type."
+     > {./nest span=_ color=_ rune=_ kids=_} expression
+       | goo/fail[path] expression.span bad
+     ? (not (and (eq rune ".") (eq kids.len 2)))
+       | goo/fail[path] expression.span bad
+     < role=_ (grove_views/expression_type context view kids.at(0))
+     < name=_ (grove/word kids.at(1))
+     < fields=_ (grove_views/role_fields context ./nil role span)
+     = matching fields.keep(\ field=_ eq(field.name name))
+     ? (not (eq matching.len 1))
+       | goo/fail[path] span "Unknown or ambiguous role field."
+     | ./ok matching.head.type
+   + renderer
+     \ context=grove_views/context view=goo/view expression=rex
+     ^ either[grove/error str]
+     ? (grove/is_leaf "cord" expression) (./ok "text")
+     ? (grove/is_leaf "quip" expression)
+       < pax=_
+         | grove_views/reference context.root context.document
+           context.lookup expression
+       | ./ok "link"
+     < type=_ (grove_views/expression_type context view expression)
+     = matches context.renderers.keep(\ r=_ equal(r.type type))
+     ? matches.is_nil
+       | goo/fail[str] expression.span
+         "No native UI constructor for this type."
+     ? (not (eq matches.len 1))
+       | goo/fail[str] expression.span
+         "Competing native UI constructors for this type."
+     = ctor         matches.head.constructor
+       bad=row[str] ["show" "present" ""]
+     ? bad.has(ctor)
+       | goo/fail[str] expression.span
+         "Expected a native UI constructor."
+     | ./ok ctor
+   + select
+     \ context=grove_views/context role=path slot=path
+       span=rex/source_span
+     ^ either[grove/error goo/view]
+     = matches
+       | context.views.keep
+       \ view=_
+       = same_r | equal view.role role
+         same_s | equal view.slot slot
+       | and (not view.is_pane) (and same_r same_s)
+     ? matches.is_nil
+       = m0=str "Missing view for role and slot; reflection fallback "
+       | goo/fail[goo/view] span m0.cat("is not implemented.")
+     ? (not (eq matches.len 1))
+       = m0=str "Competing views for role and slot; precedence is not "
+       | goo/fail[goo/view] span m0.cat("defined.")
+     | ./ok matches.head
+   + interaction_reference
+     \ context=grove_views/context expression=rex
+     ^ rex
+     ' Resolve whole paths before their children: ;/grade/again
+     ' contains a nested ;/grade, which must not be replaced before
+     ' resolving the case.
+     = fn      | grove_views/interaction_reference context
+       descend expression.map_children(fn)
+     > {./nest _ _ rune=_ _} expression descend
+     ? (not (or (eq rune ";/") (eq rune "/"))) descend
+     = res
+       | grove_views/reference context.root context.document
+         context.lookup expression
+     res.run(grove_views/path_literal).fall(descend)
+   + local_named
+     \ name=str node=goo/node
+     ^ maybe[rex]
+     | goo_vocabulary/named name node
+   + local_key
+     \ value=rex
+     ^ bool
+     | or (grove/is_leaf "quip" value) (grove/is_leaf "cord" value)
+   + has_renderer
+     \ context=grove_views/context type=path ctor=str
+     ^ bool
+     | context.renderers.any
+     \ r=_ (and (equal r.type type) (eq r.constructor ctor))
+   + source_validate
+     \ context=grove_views/context view=goo/view value=rex
+     ^ either[grove/error unit]
+     ? (grove_views/local_key value) (./ok (*))
+     < type=_ (grove_views/expression_type context view value)
+     ? (not (grove_views/has_renderer context type "link"))
+       | goo/fail[unit] value.span "Pane source must have path type."
+     | ./ok (*)
+   + topos
+     \ kind=str
+     ^ bool
+     = is_l | eq kind "list"
+       is_d | eq kind "diagram_tree"
+     | or is_l (or is_d (eq kind "list_tree"))
+   + local_validate_commentary
+     \ view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     ? (not (and (eq node.arguments.len 1) (eq node.children.len 1)))
+       = m0=str "commentary requires one bound library address and one "
+       | goo/fail[unit] node.span (str/cat_all [m0 "composed body."])
+     = bad=str "commentary requires receiver.address."
+     > {./nest _ _ rune=_ kids=_} node.arguments.head
+       | goo/fail[unit] node.span bad
+     ? (not (and (eq rune ".") (eq kids.len 2)))
+       | goo/fail[unit] node.span bad
+     < binding=_ (grove/word kids.at(0))
+     < field=_ (grove/word kids.at(1))
+     ? (not (and (eq binding view.binding) (eq field "address")))
+       | goo/fail[unit] node.span
+         "commentary must use the bound library address."
+     | ./ok (*)
+   + local_validate_source
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     > {./some value=_} (grove_views/local_named "source" node)
+       | goo/fail[unit] node.span
+         "selection/list require source = namespace path."
+     < valid=_ (grove_views/source_validate context view value)
+     ? (eq node.constructor "selection")
+       = raw           | grove_views/local_named "axis" node
+         axis          raw.fall(rex/cord("z"))
+         ax            axis.print
+         axes=row[str] ["x" "y" "z"]
+       ? (not axes.any(\ s=_ eq(ax rex/cord(s).print)))
+         | goo/fail[unit] node.span "Selection axis must be x, y, or z."
+       > {./some top=_} (grove_views/local_named "topology" node)
+         | ./ok (*)
+       = tp             top.print
+         topos=row[str] ["tree" "children"]
+       ? (not topos.any(\ s=_ eq(tp rex/cord(s).print)))
+         | goo/fail[unit] node.span
+           "Selection topology must be tree or children."
+       | ./ok (*)
+     > {./some port=_} (grove_views/local_named "selection" node)
+       | goo/fail[unit] node.span "list requires a selection port."
+     ? (not (grove_views/local_key port))
+       | goo/fail[unit] node.span
+         "Selection port must name a local key."
+     | ./ok (*)
+   + local_keyed_kinds
+     ^ row[str]
+     *
+       "patch"
+       "patch_node"
+       "patch_port"
+       "patch_connection"
+       "patch_label"
+       "patch_handle"
+       "patch_operation"
+       "pane"
+       "selection"
+       "list"
+       "diagram_tree"
+       "list_tree"
+       "follow"
+       "deck"
+       "navigate"
+       "operation"
+       "operation_status"
+   + local_validate_patch
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     ? (eq node.constructor "patch")
+       > {./some scene=_} (grove_views/local_named "scene" node)
+         | goo/fail[unit] node.span
+           "patch requires a server-resolved scene field."
+       < type=_ (grove_views/expression_type context view scene)
+       ? (not (grove_views/has_renderer context type "text"))
+         | goo/fail[unit] node.span
+           "patch scene must contain JSON text."
+       | ./ok (*)
+     > {./some slot=_} (grove_views/local_named "slot" node)
+       | goo/fail[unit] node.span
+         "patch_operation requires its declared input slot."
+     < resolved=_
+       | grove_views/reference context.root context.document
+         context.lookup slot
+     | ./ok (*)
+   + local_validate_kind
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     = is_pt | eq node.constructor "patch"
+       is_po | eq node.constructor "patch_operation"
+     ? (or is_pt is_po)
+       | grove_views/local_validate_patch context view node
+     ? (eq node.constructor "navigate")
+       > {./some value=_} (grove_views/local_named "source" node)
+         | goo/fail[unit] node.span "navigate requires a path source."
+       | grove_views/source_validate context view value
+     = is_op | eq node.constructor "operation"
+       is_st | eq node.constructor "operation_status"
+     ? (or is_op is_st)
+       > {./some value=_} (grove_views/local_named "operation" node)
+         | goo/fail[unit] node.span
+           "Host controls require an operation key."
+       ? (not (grove_views/local_key value))
+         | goo/fail[unit] node.span "Operation keys must be literals."
+       | ./ok (*)
+     = is_sl | eq node.constructor "selection"
+       is_tp | grove_views/topos node.constructor
+     ? (or is_sl is_tp)
+       | grove_views/local_validate_source context view node
+     ? (eq node.constructor "follow")
+       > {./some port=_} (grove_views/local_named "selection" node)
+         | goo/fail[unit] node.span
+           "follow requires a selection observation."
+       ? (not (grove_views/local_key port))
+         | goo/fail[unit] node.span
+           "Selection observation must name a local key."
+       | ./ok (*)
+     | ./ok (*)
+   + local_validate
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     ? (eq node.constructor "commentary")
+       | grove_views/local_validate_commentary view node
+     = keyed grove_views/local_keyed_kinds
+     = leaf=row[str]
+       *
+         "list"
+         "diagram_tree"
+         "list_tree"
+         "follow"
+         "navigate"
+         "operation"
+         "operation_status"
+     ? (not keyed.has(node.constructor)) (./ok (*))
+     ? (eq node.arguments.len 0)
+       | goo/fail[unit] node.span
+         "Local declarations require a stable literal key."
+     ? (not (grove_views/local_key node.arguments.head))
+       | goo/fail[unit] node.span
+         "Local keys must be path or text literals."
+     ? (and leaf.has(node.constructor) (gt node.children.len 0))
+       = m0=str "list/follow use a slot-selected presentation; "
+         m1=str "explicit bodies are not supported."
+       | goo/fail[unit] node.span (str/cat_all [m0 m1])
+     | grove_views/local_validate_kind context view node
+   + make_validate
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     ? (not (eq node.constructor "group")) (./ok (*))
+     = allocation  | grove_views/local_named "allocation" node
+       destination | grove_views/local_named "make" node
+     ? (and allocation.is_some destination.is_none)
+       | goo/fail[unit] node.span "allocation requires make."
+     > {./some target=_} destination (./ok (*))
+     = mode allocation.fall(rex/cord("child"))
+     ? (not (eq mode.print (rex/cord "child").print))
+       | goo/fail[unit] node.span "allocation must be child."
+     = has_on  (grove_views/local_named "on" node).is_some
+       has_act (grove_views/local_named "action" node).is_some
+     ? (or has_on has_act)
+       | goo/fail[unit] node.span
+         "make cannot be combined with on or action."
+     = destination_check=either[grove/error unit]
+       ? (eq target.print view.binding) (./ok (*))
+       | grove_views/source_validate context view target
+     < valid=_ destination_check
+     > {./some role=_} (grove_views/local_named "role" node)
+       | goo/fail[unit] node.span "make requires a role."
+     < pax=_
+       | grove_views/reference context.root context.document
+         context.lookup role
+     | ./ok (*)
+   + capture_head
+     \ expression=rex
+     ^ bool
+     ? expression
+       > {./leaf _ _ text=_}
+         | and (eq text "capture") (grove/is_leaf "word" expression)
+       > {./juxt _ kids=_}
+         ? (not kids.len) ./false
+         | grove_views/capture_head kids.at(0)
+     ./false
+   + captures
+     \ expression=rex
+     ^ bool
+     = own=bool
+       > {./nest _ _ rune=_ kids=_} expression ./false
+       ? (not (and (eq rune ".") (eq kids.len 1))) ./false
+       | grove_views/capture_head kids.at(0)
+     ? own ./true
+     expression.children.any(grove_views/captures)
+   + scope_exclusive
+     ^ row[str]
+     goo_vocabulary/workspace_kinds
+   + scope_validate
+     \ view=goo/view node=goo/node
+     ^ either[grove/error unit]
+     ? view.is_pane (./ok (*))
+     ? grove_views/scope_exclusive.has(node.constructor)
+       = m0=str "Ownership requires @pane or an explicit attachment "
+         m1=str "with declared ports. Declaration "
+         nm     | path_show view.name
+         m2=str "; nearest pane: none (declare @pane at this boundary)."
+       | goo/fail[unit] node.span (str/cat_all [m0 m1 nm m2])
+     ? node.arguments.any(grove_views/captures)
+       | goo/fail[unit] node.span "Selection capture requires @pane."
+     | ./ok (*)
+   + lower_nodes
+     \ context=grove_views/context stack=list[path] view=goo/view
+       nodes=list[goo/node]
+     ^ either[grove/error list[goo/node]]
+     | list/map_ok[grove/error goo/node goo/node]
+       (grove_views/lower_node context stack view) nodes
+   + lower_path
+     \ context=grove_views/context view=goo/view node=goo/node
+     ^ either[grove/error goo/node]
+     = bad_n | or node.arguments.is_nil (gt node.arguments.len 2)
+     ? (or bad_n (not node.children.is_nil))
+       = m0=str "path requires a receiver or path value, an optional "
+       | goo/fail[goo/node] node.span m0.cat("slot, and no children.")
+     = ir   | grove_views/interaction_reference context
+       args node.arguments.map(ir)
+       val  args.head
+     = receiver=bool
+       > {./leaf _ _ name=_} val ./false
+       | and (grove/is_leaf "word" val) (eq name view.binding)
+     = check_val=either[grove/error unit]
+       ? receiver (./ok (*))
+       < rend=_ (grove_views/renderer context view val)
+       ? (not (eq rend "link"))
+         | goo/fail[unit] val.span
+           "path requires a receiver or path-typed value."
+       | ./ok (*)
+     < _ check_val
+     ? (eq args.len 2)
+       < slot=_
+         | grove_views/reference context.root context.document
+           context.lookup args.at(1)
+       | ./ok node.set_arguments(args)
+     | ./ok node.set_arguments(args)
+   + lower_show
+     \ context=grove_views/context stack=list[path] view=goo/view
+       node=goo/node
+     ^ either[grove/error goo/node]
+     ? (not (and (eq node.arguments.len 2) node.children.is_nil))
+       = m0=str "show/present require a value and slot, with no "
+       | goo/fail[goo/node] node.span m0.cat("explicit children.")
+     = value node.arguments.head
+     < slot=_
+       | grove_views/reference context.root context.document
+         context.lookup node.arguments.at(1)
+     ? (eq node.constructor "show")
+       < ctor=_ (grove_views/renderer context view value)
+       | ./ok node.set_constructor(ctor)
+     < role=_ (grove_views/expression_type context view value)
+     < target=_ (grove_views/select context role slot node.span)
+     ? stack.has(target.name)
+       = m0=str "Cyclic view presentation; use chain(…, depth = n)"
+       | goo/fail[goo/node] node.span m0.cat(" to follow data")
+     < children=_
+       | grove_views/lower_nodes context stack.cons(target.name) target
+         target.children
+     = bind | goo/bind_node target.binding value
+     | ./ok node.set_children(children.map(bind))
+   + lower_constructors
+     ^ row[str]
+     = base=row[str]
+       *
+         "group"
+         "or"
+         "action"
+         "input"
+         "text"
+         "link"
+         "number"
+         "time"
+         "duration"
+         "boolean"
+         "image"
+         "icon"
+         "divider"
+         "row"
+         "col"
+         "flow"
+         "stack"
+         "opt"
+         "button"
+         "code"
+         "avatar"
+         "presence"
+         "media"
+         "bar"
+         "resource"
+         "repeat"
+         "chain"
+         "columns"
+         "lines"
+         "progress"
+         "status"
+         "menu"
+         "dialog"
+         "tooltip"
+     base.weld(grove_views/scope_exclusive)
+   + lower_node
+     \ context=grove_views/context stack=list[path] view=goo/view
+       node=goo/node
+     ^ either[grove/error goo/node]
+     < vocabulary=_ (goo_vocabulary/check node)
+     < scope=_ (grove_views/scope_validate view node)
+     ? (eq node.constructor "_pane_instance")
+       | ./ok node.set_constructor("pane")
+     ? (eq node.constructor "pane")
+       = m0=str "Use pane(declaration); inline pane bodies are not "
+       | goo/fail[goo/node] node.span (str/cat_all [m0 "supported."])
+     ? (eq node.constructor "path")
+       | grove_views/lower_path context view node
+     ? (or (eq node.constructor "show") (eq node.constructor "present"))
+       | grove_views/lower_show context stack view node
+     = ctors grove_views/lower_constructors
+     ? (not ctors.has(node.constructor))
+       | goo/fail[goo/node] node.span "Unknown Goo constructor."
+     < creation=_ (grove_views/make_validate context view node)
+     < valid=_ (grove_views/local_validate context view node)
+     < children=_
+       | grove_views/lower_nodes context stack view node.children
+     = ir       | grove_views/interaction_reference context
+       args     node.arguments.map(ir)
+       resolved node.set_children(children).set_arguments(args)
+     < checked=_ (goo_vocabulary/check resolved)
+     | ./ok resolved
+   + compile
+     ' Compile one entry view and its reachable presentations. Other
+     ' views may be indexed without requiring their missing
+     ' reflection-generated views.
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       imported_roles=list[goo/role] renderers=list[goo/renderer]
+       name=str
+     ^ either[grove/error goo/view]
+     < views=_ (grove_views/index root doc lookup)
+     = context
+       | grove_views/context root doc lookup imported_roles renderers
+         views
+     = target   root.snoc($ts(name))
+       matching views.keep(\ view=_ equal(view.name target))
+     ? (not (eq matching.len 1))
+       | goo/fail[goo/view] rex/zero_span "Unknown entry view."
+     = view matching.at(0)
+     < fields=_
+       | grove_views/role_fields context ./nil view.role view.span
+     | grove_views/lower_view context view
+   + path_literal
+     \ path=path
+     ^ rex
+     | rex/quip (str/cat_all ["'" (path_show path)])
+   + port_lookup
+     \ env=list[{* path path}] key=path span=rex/source_span
+     ^ either[grove/error path]
+     ? env.is_nil
+       = m0=str "Unbound selection; declare #port and connect it "
+       | goo/fail[path] span (str/cat_all [m0 "explicitly."])
+     = {* local=_ actual=_} env.head
+     ? (equal local key) (./ok actual)
+     | grove_views/port_lookup env.tail key span
+   + local_path
+     \ value=rex
+     ^ either[grove/error path]
+     = bad=str "Expected a local path key."
+     > {./leaf _ _ text=_} value (goo/fail[path] value.span bad)
+     ? (grove/is_leaf "quip" value)
+       = raw | str/slice 1 text.len.dec text
+       > {./some pax=_} (path_parse raw)
+         | goo/fail[path] value.span bad
+       | ./ok pax
+     ? (grove/is_leaf "cord" value) (./ok [($ts text)])
+     | goo/fail[path] value.span bad
+   + rewrite_children
+     \ expression=rex children=list[rex]
+     ^ rex
+     ' map_children retains shape; pair each child with its rewritten
+     ' counterpart.
+     | expression.map_children
+     \ old=rex
+     ^ rex
+     = kids expression.children
+     % i=nat 0 after=list[rex] children
+     ^ rex
+     ? (eq i kids.len) old
+     ? (equal old kids.at(i)) after.head
+     | _ i.inc after.tail
+   + capture_ports
+     \ env=list[{* path path}] expression=rex
+     ^ either[grove/error rex]
+     = operand=bool
+       ? expression
+         > {./juxt _ kids=_}
+           ? (not kids.len) ./false
+           | grove_views/captures kids.at(0)
+       > {./nest _ _ rune=_ kids=_} expression ./false
+       ? (not (and (eq rune ".") (eq kids.len 1))) ./false
+       | grove_views/capture_head kids.at(0)
+     ? operand (grove_views/capture_operand env expression)
+     < children=_
+       | grove_views/port_expressions env expression.children.stream
+     | ./ok (grove_views/rewrite_children expression children)
+   + capture_operand
+     \ env=list[{* path path}] expression=rex
+     ^ either[grove/error rex]
+     ? (grove_views/local_key expression)
+       < key=_ (grove_views/local_path expression)
+       < actual=_ (grove_views/port_lookup env key expression.span)
+       | ./ok (grove_views/path_literal actual)
+     < children=_
+       | grove_views/capture_operands env expression.children.stream
+     | ./ok (grove_views/rewrite_children expression children)
+   + capture_operands
+     \ env=list[{* path path}] expressions=list[rex]
+     ^ either[grove/error list[rex]]
+     | expressions.map_ok (grove_views/capture_operand env)
+   + port_expressions
+     \ env=list[{* path path}] expressions=list[rex]
+     ^ either[grove/error list[rex]]
+     | expressions.map_ok (grove_views/capture_ports env)
+   + port_bindings
+     \ context=grove_views/context target=goo/view
+       env=list[{* path path}] node=goo/node
+     ^ either[grove/error list[{* path path}]]
+     = supplied | grove_views/local_named "ports" node
+     = fields=list[rex]
+       > {./some value=_} supplied ./nil
+       > {./nest _ color=_ rune=_ kids=_} value (list/one value)
+       ? (not (eq color "curly")) (list/one value)
+       ? (eq rune "=") (list/one (rex/rune "=" kids))
+       kids.stream
+     = bad=str "Expected ports = { local = selection }."
+     < out=_
+       | fields.fold_ok (list/nil[{* path path}])
+       \ out=list[{* path path}] field=rex
+       ^ either[grove/error list[{* path path}]]
+       > {./nest _ _ rune=_ kids=_} field
+         | goo/fail[list[{* path path}]] node.span bad
+       ? (not (and (eq rune "=") (eq kids.len 2)))
+         | goo/fail[list[{* path path}]] node.span bad
+       < local=_ (grove_views/local_path kids.at(0))
+       ? (not target.ports.has(local))
+         | goo/fail[list[{* path path}]] node.span
+           "Unknown pane selection port."
+       ? out.any(\ {* key=_ value=_} equal(key local))
+         | goo/fail[list[{* path path}]] node.span
+           "Duplicate pane selection port binding."
+       < key=_ (grove_views/local_path kids.at(1))
+       < actual=_ (grove_views/port_lookup env key node.span)
+       | ./ok out.cons((* local actual))
+     ? (not (eq out.len target.ports.len))
+       | goo/fail[list[{* path path}]] node.span
+         "Pane requires all declared selection ports."
+     | ./ok out
+   + pane_arguments
+     \ node=goo/node
+     ^ either[grove/error unit]
+     = bad=str "Expected named pane arguments: key, ports, on."
+     < _
+       | node.arguments.tail.fold_ok (list/nil[str])
+       \ seen=list[str] arg=rex
+       ^ either[grove/error list[str]]
+       > {./nest _ _ rune=_ kids=_} arg
+         | goo/fail[list[str]] node.span bad
+       ? (not (and (eq rune "=") (eq kids.len 2)))
+         | goo/fail[list[str]] node.span bad
+       = name           kids.at(0).print
+         valid=row[str] ["key" "ports" "on"]
+       ? (not valid.has(name))
+         | goo/fail[list[str]] node.span "Unknown pane argument."
+       ? seen.has(name)
+         | goo/fail[list[str]] node.span "Duplicate pane argument."
+       | ./ok seen.cons(name)
+     | ./ok (*)
+   + pane_children_keys
+     \ nodes=list[goo/node]
+     ^ list[rex]
+     | nodes.bind
+     \ node=_
+     ? (eq node.constructor "pane") (list/one node.arguments.head)
+     | grove_views/pane_children_keys node.children
+   + pane_instance
+     \ context=grove_views/context stack=list[path] view=goo/view
+       env=list[{* path path}] key=path prefix=path
+     ^ either[grove/error goo/node]
+     < composed=_
+       | grove_views/compose_nodes context stack view env prefix
+         view.children
+     < children=_ (grove_views/lower_nodes context stack view composed)
+     = keys | grove_views/pane_children_keys children
+     = dup
+       | keys.any
+       \ k=_
+       | gt keys.keep(\ other=_ equal(k other)).len 1
+     ? dup
+       | goo/fail[goo/node] view.span
+         "Repeated pane declaration requires distinct instance keys."
+     = arg | list/one (grove_views/path_literal key)
+     | ./ok (goo/node view.span "_pane_instance" arg children)
+   + compose_nodes
+     \ context=grove_views/context stack=list[path] view=goo/view
+       env=list[{* path path}] prefix=path nodes=list[goo/node]
+     ^ either[grove/error list[goo/node]]
+     | list/map_ok[grove/error goo/node goo/node]
+       (grove_views/compose_node context stack view env prefix) nodes
+   + compose_pane_key
+     \ name=path node=goo/node
+     ^ either[grove/error path]
+     > {./some value=_} (grove_views/local_named "key" node) (./ok name)
+     < local=_ (grove_views/local_path value)
+     | ./ok name.snoc('instance).weld(local)
+   + compose_pane
+     \ context=grove_views/context stack=list[path] view=goo/view
+       env=list[{* path path}] prefix=path node=goo/node
+     ^ either[grove/error goo/node]
+     ? (or (eq node.arguments.len 0) (gt node.children.len 0))
+       = m0=str "Use pane(declaration); inline pane bodies are not "
+       | goo/fail[goo/node] node.span (str/cat_all [m0 "supported."])
+     < _ (grove_views/pane_arguments node)
+     < name=_
+       | grove_views/reference context.root context.document
+         context.lookup node.arguments.head
+     = matches
+       | context.views.keep
+       \ pane=_
+       | and pane.is_pane (equal pane.name name)
+     ? (not (eq matches.len 1))
+       | goo/fail[goo/node] node.span
+         "pane requires an @pane declaration."
+     = target matches.head
+     ? stack.has(name)
+       | goo/fail[goo/node] node.span "Cyclic pane composition."
+     = recv_w | rex/word view.binding
+       recv   (grove_views/local_named "on" node).fall(recv_w)
+     ? (not (eq recv.print view.binding))
+       = m0=str "Pane composition currently requires the current "
+       | goo/fail[goo/node] node.span (str/cat_all [m0 "receiver."])
+     ? (not (equal target.role view.role))
+       | goo/fail[goo/node] node.span
+         "Pane receiver role must match its declaration."
+     < bindings=_ (grove_views/port_bindings context target env node)
+     < key=_ (grove_views/compose_pane_key name node)
+     = next_p prefix.snoc($x(key.len)).weld(key)
+     < pane=_
+       | grove_views/pane_instance context stack.cons(name) target
+         bindings key next_p
+     | ./ok (goo/bind_node target.binding recv pane)
+   + compose_args
+     \ env=list[{* path path}] nested=list[{* path path}]
+       node=goo/node arguments=list[rex]
+     ^ either[grove/error list[rex]]
+     ? (eq node.constructor "selection")
+       < local=_ (grove_views/local_path node.arguments.head)
+       < actual=_ (grove_views/port_lookup nested local node.span)
+       | ./ok arguments.tail.cons(grove_views/path_literal(actual))
+     = is_tp | grove_views/topos node.constructor
+     ? (or is_tp (eq node.constructor "follow"))
+       > {./some port=_} (grove_views/local_named "selection" node)
+         | goo/fail[list[rex]] node.span
+           "list/follow require a selection port."
+       < local=_ (grove_views/local_path port)
+       < actual=_ (grove_views/port_lookup env local node.span)
+       = rewrite
+         \ argument=rex
+         ^ rex
+         = one node.set_arguments(list/one(argument))
+         ? (grove_views/local_named "selection" one).is_some
+           = sel_w         | rex/word "selection"
+             lit           | grove_views/path_literal actual
+             pair=row[rex] [sel_w lit]
+           | rex/rune "=" pair
+         argument
+       | ./ok arguments.map(rewrite)
+     | ./ok arguments
+   + compose_node
+     \ context=grove_views/context stack=list[path] view=goo/view
+       env=list[{* path path}] prefix=path node=goo/node
+     ^ either[grove/error goo/node]
+     ? (eq node.constructor "_pane_instance")
+       | goo/fail[goo/node] node.span "Reserved pane constructor."
+     ? (eq node.constructor "pane")
+       | grove_views/compose_pane context stack view env prefix node
+     = nested_r=either[grove/error list[{* path path}]]
+       ? (not (eq node.constructor "selection")) (./ok env)
+       ? node.arguments.is_nil
+         | goo/fail[list[{* path path}]] node.span
+           "Selection requires a local key."
+       < local=_ (grove_views/local_path node.arguments.head)
+       = full prefix.snoc('selection).weld(local)
+       | ./ok env.cons((* local full))
+     < nested=_ nested_r
+     < arguments=_ (grove_views/port_expressions nested node.arguments)
+     < arguments=_
+       | grove_views/compose_args env nested node arguments
+     < children=_
+       | grove_views/compose_nodes context stack view nested prefix
+         node.children
+     | ./ok node.set_arguments(arguments).set_children(children)
+   + lower_view
+     \ context=grove_views/context view=goo/view
+     ^ either[grove/error goo/view]
+     < labels=_ (goo_vocabulary/tree view.children 0 "")
+     = v_name | path_show view.name
+     < emphasis=_ (goo_vocabulary/region view.children v_name view.span)
+     ? (not view.is_pane)
+       < children=_
+         | grove_views/lower_nodes context (list/one view.name) view
+           view.children
+       < emphasis=_ (goo_vocabulary/region children v_name view.span)
+       | ./ok view.set_children(children)
+     = ports view.ports.map(\ port=_ (* port port))
+     < pane=_
+       | grove_views/pane_instance context (list/one view.name) view
+         ports view.name view.name
+     | ./ok view.set_children(list/one(pane.set_constructor("pane")))
+
+ ' --- grove_view_publication ---
+
+ + grove_view_publication
+   + route_name
+     \ name=str
+     ^ bool
+     = rng | row/range 0 name.len
+     = ok_chars
+       | rng.all
+       \ i=_
+       = b  name.at(i)
+         lo | and (ge b 97) (le b 122)
+         dg | and (ge b 48) (le b 57)
+       | or (or lo dg) (or (eq b 95) (eq b 45))
+     | and name.len ok_chars
+   + route_blocks
+     \ context=grove_views/context view=goo/view
+     ^ list[grove/statement]
+     | context.document.items.bind
+     \ item=_
+     ^ list[grove/statement]
+     > {grove/declaration _ id=_ body=_} item ./nil
+     > {grove/name/identifier name=_} id ./nil
+     ? (not (equal view.name context.root.snoc($ts(name)))) ./nil
+     | body.keep
+     \ stmt=_
+     > {grove/block _ kind=_ _} stmt ./false
+     kind.is_route
+   + route_check_end
+     \ at=rex/source_span fields=list[goo/field] record=myth
+       spec=goo/route
+     ^ either[grove/error myth]
+     ? (not (and spec.name.len spec.arguments.len))
+       | goo/fail[myth] at
+         "Route requires a name and a path binding."
+     = missing
+       | fields.any
+       \ field=_
+       = bound spec.arguments.any(\ {* k=_ s=_} equal(s field.slot))
+       | and (not field.optional) (not bound)
+     ? missing
+       | goo/fail[myth] at
+         "Route leaves a required receiver slot unbound."
+     | ./ok record.put(goo/route/slot spec)
+   + route_arg
+     \ context=grove_views/context fields=list[goo/field]
+       span=rex/source_span key=str slot=path spec=goo/route
+     ^ either[grove/error goo/route]
+     = reserved=row[str] ["at" "format" "route" "path"]
+       ok_p              | grove_view_publication/route_name key
+     ? (not (and ok_p (not reserved.has(key))))
+       | goo/fail[goo/route] span "Invalid route parameter name."
+     = dup
+       | spec.arguments.any
+       \ {* nm=_ dst=_}
+       | or (eq key nm) (equal slot dst)
+     ? dup
+       | goo/fail[goo/route] span
+         "Duplicate route argument or receiver slot."
+     = has_slot
+       | fields.any
+       \ field=_
+       = is_l | grove_views/has_renderer context field.type "link"
+       | and (equal field.slot slot) is_l
+     ? (not has_slot)
+       = m0=str "Route argument requires a path slot on the pane "
+       | goo/fail[goo/route] span (str/cat_all [m0 "receiver."])
+     | ./ok spec.set_arguments(spec.arguments.snoc((* key slot)))
+   + route
+     \ context=grove_views/context view=goo/view
+       fields=list[goo/field] record=myth
+     ^ either[grove/error myth]
+     = blocks | grove_view_publication/route_blocks context view
+     ? blocks.is_nil (./ok record)
+     ? (not (eq blocks.len 1))
+       | goo/fail[myth] view.span "Duplicate #route."
+     > {grove/block at=_ _ properties=_} blocks.head
+       | goo/fail[myth] view.span "Invalid route."
+     = init | goo/route "" row[{* str path}]/empty row[iota]/empty
+     < spec=_
+       | properties.fold_ok init
+       \ spec=goo/route stmt=grove/statement
+       ^ either[grove/error goo/route]
+       > {grove/property span=_ key=_ value=_} stmt
+         | goo/fail[goo/route] at "Expected a route property."
+       < key=_ (grove/word key)
+       ? (eq key "name")
+         > {./leaf _ _ name=_} value
+           | goo/fail[goo/route] span "Expected a route name."
+         = ok_n | grove_view_publication/route_name name
+         ? (not (and ok_n (not spec.name.len)))
+           | goo/fail[goo/route] span "Invalid or duplicate route name."
+         | ./ok spec.set_name(name)
+       < slot=_
+         | grove_views/reference context.root context.document
+           context.lookup value
+       ? (eq key "reveal")
+         ? spec.reveal.len
+           | goo/fail[goo/route] span "Duplicate route reveal slot."
+         | ./ok spec.set_reveal(slot)
+       | grove_view_publication/route_arg context fields span key slot
+         spec
+     | grove_view_publication/route_check_end at fields record spec
+   + constants_slot
+     ^ path
+     system_vocabulary/goo/constants
+   + constant_value
+     ' A case reference names a type in Foil. Construct through the
+     ' owner's codec, where the relative case has its actual nominal
+     ' expected type.
+     \ expression=rex
+     ^ rex
+     > {./ok parts=_} (grove_roles/parts expression) expression
+     ? (lt parts.len 2) expression
+     = names         parts.map(\ part=_ str/from_atom(quip_val(part)))
+       sep=str       (? (grove_roles/local_slot expression) ";/" "/")
+       owner_w       names.take(names.len.dec).map(rex/word)
+       owner         | rex/rune sep owner_w
+       w_k=row[str]  ["write"]
+       codec         | grove_roles/member w_k owner
+       variant       | grove_emit/rel names.at(names.len.dec)
+       kids=row[rex] [codec variant]
+     | rex/rune "|" kids
+   + constants
+     ' Compile nominal button arguments in their original Foil scope.
+     ' The browser never reconstructs branded values or supplies
+     ' executable code.
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       nodes=list[goo/node]
+     ^ list[{* path rex}]
+     | nodes.bind
+     \ node=_
+     = own=list[{* path rex}]
+       ? (not (eq node.constructor "action")) ./nil
+       | node.arguments.bind
+       \ argument=_
+       ^ list[{* path rex}]
+       > {./nest _ _ rune=_ kids=_} argument ./nil
+       ? (not (and (eq rune "=") (eq kids.len 2))) ./nil
+       ? (eq kids.at(0).print "become") ./nil
+       = value kids.at(1)
+       > {./nest _ _ rune=_ _} value ./nil
+       ? (not (or (eq rune ";/") (eq rune "/"))) ./nil
+       > {./ok path=_} (grove_views/reference root doc lookup value)
+         ./nil
+       | list/one (* path value)
+     = sub
+       | grove_view_publication/constants root doc lookup node.children
+     own.weld(sub)
+   + stubs_value
+     \ consts=list[{* path rex}]
+     ^ rex
+     = m_new=row[str]  ["myth" "new"]
+       m_meld=row[str] ["myth" "meld"]
+       m_sing=row[str] ["myth" "sing"]
+     | consts.fold (rex/path m_new)
+     \ out=_ {* path=_ val=_}
+     = p_v          | grove_roles/path_value path
+       c_v          | grove_view_publication/constant_value val
+       s_k=row[rex] [(rex/path m_sing) p_v c_v]
+       sing         | rex/rune "|" s_k
+       m_k=row[rex] [(rex/path m_meld) sing out]
+     | rex/rune "|" m_k
+   + stubs
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error grove/document]
+     < views=_ (grove_views/index root doc lookup)
+     = all_nodes views.bind(\ view=_ view.children)
+     = consts
+       | grove_view_publication/constants root doc lookup all_nodes
+     = value | grove_view_publication/stubs_value consts
+     = rewrite
+       \ item=grove/item
+       ^ grove/item
+       > {grove/declaration span=_ name=_ body=_} item item
+       ? (not (grove_views/is_goo body)) item
+       = c_w=row[rex] [(rex/word "grove_view_constants") value]
+         c_r          | rex/rune "|" c_w
+         k_c          | rex/cord "/sys/goo/constants"
+         prop         | grove/property span k_c c_r
+       = metadata
+         | body.keep
+         \ stmt=_
+         ? stmt
+           > {grove/block at=_ kind=_ kids=_} kind.is_meta
+         ./false
+       = gen=grove/statement
+         | grove/block span ./meta (list/one prop)
+       = z_r=row[rex]         [(rex/word "0")]
+         code=grove/statement | grove/implementation span z_r
+       | grove/declaration span name metadata.snoc(gen).snoc(code)
+     | ./ok doc.set_items(doc.items.map(rewrite))
+   + ordinary
+     \ item=grove/item
+     ^ bool
+     ? item
+       > {grove/declaration span=_ name=_ body=_}
+         | not (grove_views/is_goo body)
+     ./true
+   + renderers
+     \ lookup={\ path ^ maybe[myth]}
+     ^ list[goo/renderer]
+     = types_root=path '/lib/grove/types
+       base            | goo/html_types types_root
+     | base.map
+     \ renderer=_
+     = loc | grove_roles/import_location renderer.type lookup
+     renderer.set_type(loc)
+   + records
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+     ^ either[grove/error row[{* path myth}]]
+     < views=_ (grove_views/index root doc lookup)
+     = rends | grove_view_publication/renderers lookup
+       ctx   | grove_views/context root doc lookup ./nil rends views
+     < out=_
+       | views.map_ok
+       \ view=goo/view
+       ^ either[grove/error {* path myth}]
+       < fields=_
+         | grove_views/role_fields ctx ./nil view.role view.span
+       > {./some role=_} (lookup view.role)
+         | goo/fail[{* path myth}] view.span
+           "View role is not published."
+       > {./some held=_} role.get(system_vocabulary/grove/role_contract)
+         | goo/fail[{* path myth}] view.span
+           "View role has no contract."
+       > contract=lash held
+         | goo/fail[{* path myth}] view.span "Invalid role contract."
+       = result=either[grove/error goo/view]
+         | grove_views/lower_view ctx view
+       = pub      | goo/published view fields contract result
+         rec=myth | myth/sing system_vocabulary/grove/view pub
+       < routed=_ (grove_view_publication/route ctx view fields rec)
+       | ./ok (* view.name routed)
+     | ./ok out.row

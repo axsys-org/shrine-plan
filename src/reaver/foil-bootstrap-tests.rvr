@@ -3,23 +3,58 @@
 (#bind reef (#module reef))
 (#import reef)
 (#bind bootstrap (#module foil-bootstrap))
+(#bind source (#module foil-source))
+(#bind publication (#module foil-publication))
 (#bind driver (#module foil-new-env))
 (#bind abi (#module foil-abi))
+(#bind module-graph (#module foil-module-graph))
+
+;; The world-dependent branch includes indirect importers, but neither the
+;; shared leaves it uses nor an independent branch. Repeated roots and the
+;; diamond must not duplicate modules or change source discovery order.
+(define branches
+  [["app" ["left" "right"]]
+   ["independent" ["shared"]]
+   ["left" ["runtime_context" "shared"]]
+   ["right" ["left"]]
+   ["shared" []]
+   ["runtime_context" ["shared"]]])
+(define (imports name)
+  (_1 (need (find (lambda (pair) (Equal name (_0 pair))) branches))))
+(define discovered (module-graph:discover imports ["app" "independent" "app"]))
+assert(Equal ["app" "independent" "left" "right" "shared" "runtime_context"]
+  (map _0 discovered))
+(define local (module-graph:affected discovered ["runtime_context"]))
+assert(Equal ["runtime_context" "left" "right" "app"] local)
+assert(Equal ["independent" "shared"]
+  (filter (lambda (name) (Nil (includes (Equal name) local))) (map _0 discovered)))
+assert(Equal [] (module-graph:discover imports []))
+assert(Equal [] (module-graph:affected discovered []))
+;; Cycles terminate in discovery; invalidation still reaches their importers.
+(define (cycle name) (If (Equal name "a") ["b"] ["a"]))
+(define cyclic (module-graph:discover cycle ["a"]))
+assert(Equal [["a" ["b"]] ["b" ["a"]]] cyclic)
+assert(Equal ["a" "b"] (module-graph:affected cyclic ["a"]))
+;; Local artifacts can invalidate importers without appearing as graph rows.
+assert(Equal ["external" "importer"]
+  (module-graph:affected [["importer" ["external"]]] ["external"]))
 
 (define (run ignored)
+  assert(Equal [["ts" "stdlib"] ["ts" "runtime"]]
+    (source:module-segments "stdlib/runtime"))
   (define compiler (Pin "bootstrap-test-compiler"))
   (define slot [("x" 17) ("ts" "compiler") ("ts" "artifact")])
-  (define (resolve name) [["x" 17] ["ts" "lib"] ["ts" name]])
+  (define (resolve name) (Weld [["x" 17] ["ts" "lib"]] (source:module-segments name)))
   (define build (bootstrap:build-system compiler resolve slot))
   (define system (bootstrap:trusted build))
-  (define local (bootstrap:build-local ("x" 17) build resolve slot ["eden" "test_fixtures/published_documentation"]))
+  (define local (bootstrap:build-local ("x" 17) build resolve slot ["stdlib/runtime" "test_fixtures/published_documentation"]))
   (define state (_0 local))
-  (define code (_1 local))
+  (define code (Unpin (_1 local)))
   (define eden
-    (Unpin (_1 (need (find (lambda (pair) (Equal "eden" (_0 pair))) (_2 code))))))
+    (publication:compiled-module code "stdlib/runtime"))
   (define ready
     ((driver:get-perc ["eden" "boot"] eden)
-      ("x" 17) system (_1 state) 18131))
+      ("x" 17) system (_1 state) 18131 []))
   (If (Equal "err" (Hd ready)) (error ["grounded-eden-boot-failed" (_0 ready)]) 0)
   assert(Equal "ok" (Hd ready))
   assert(Equal system (_2 (_0 ready)))
@@ -27,7 +62,7 @@
   (define x (abi:constructor eden ["care" "x"]))
   (define some (abi:option eden "some"))
   (define definition
-    [("x" 17) ("ts" "lib") ("ts" "eden")
+    [("x" 17) ("ts" "lib") ("ts" "stdlib") ("ts" "runtime")
      ("ts" "eden") ("ts" "boot")])
   assert(Equal (some 1) (version x definition state))
   assert(Equal (some 1) (version x definition (_0 ready)))
@@ -49,3 +84,34 @@
     ((driver:get-perc ["publication_documentation_checks"] docs) (_0 ready))) 0)
   0)
 assert(Equal 0 (run 0))
+
+;; Component files retain their publication owner in a shared library, while
+;; runtime_context is compiled afresh under each world's node identity.
+(define (run-library ignored)
+  (define build (bootstrap:build-library (Pin "library-bootstrap-test")
+    ["stdlib/runtime" "runtime_context"]))
+  assert(bootstrap:library? build)
+  assert(Nil (includes (Equal "runtime_context") (bootstrap:library-names build)))
+  (define policy (bootstrap:policy build))
+  (define version (driver:get-perc ["namespace" "case"] policy))
+  (define x (abi:constructor policy ["care" "x"]))
+  (define some (abi:option policy "some"))
+  (define (world number)
+    (define self ("x" number))
+    (define (resolve name)
+      (Weld [["x" number] ["ts" "lib"]] (source:module-segments name)))
+    (define slot [self ("ts" "compiler") ("ts" "artifact")])
+    (define local (bootstrap:build-local self build resolve slot
+      ["stdlib/runtime" "runtime_context"]))
+    (define code (Unpin (_1 local)))
+    assert(Equal ["runtime_context"] (map _0 (_2 code)))
+    (define named (publication:compiled-module code "runtime_context"))
+    assert(Equal self (driver:get-perc ["runtime_context" "who"] named))
+    assert(Equal (some 1) (version x
+      [("ts" "sys") ("ts" "lib") ("ts" "stdlib") ("ts" "runtime")
+       ("ts" "eden") ("ts" "boot")] (_0 local)))
+    assert(Equal "ok" (Hd ((driver:get-perc ["eden" "boot"] policy)
+      self (bootstrap:trusted build) (_1 (_0 local)) 18131 [])))
+    0)
+  (DeepSeq (map world [17 18]) 0))
+assert(Equal 0 (run-library 0))

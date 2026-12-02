@@ -55,7 +55,6 @@
 (define (lower-tc-go-named label resolve-global sut depth val)
   (define (at d x) (lower-tc-go-named label resolve-global sut d x))
   (define recur (at depth))
-  (define (tag-is x) (Eq (Hd val) x))
   (define (lower-lam lam)
     ;; The TC frame is self followed by the arguments.  Same-unit global
     ;; slots live outside that whole frame, so their de-Bruijn index advances
@@ -149,22 +148,21 @@
         (cgen:V (_0 slot))
         (lower-local-path slot))
       (cgen:V slot)))
-  (cond
-    ((tag-is "TC_LOCAL")  (lower-local (tc-local-slot val)))
-    ((tag-is "TC_GLOBAL")
-      (resolve-global depth (tc-global-path val)))
-    ((tag-is "TC_LIT")    (cgen:K (tc-lit-val val)))
-    ((tag-is "TC_FFI")    (cgen:K (tc-ffi-val val)))
-    ((tag-is "TC_APP") (lower-call (recur (tc-app-f val)) (tc-app-x val)))
-    ((tag-is "TC_DEMAND") (cgen:L 1 (recur (tc-demand-val val)) (cgen:V 0)))
-    ((tag-is "TC_BEFORE") (cgen:before (recur (tc-before-val val))
-                             (recur (tc-before-body val))))
-    ((tag-is "TC_LAM")    (lower-lam val))
-    ((tag-is "TC_ROW")    (lower-row val))
-    ((tag-is "TC_TYP")    (cgen:K val))
-    ((tag-is "TC_MATCH")  (lower-match val))
-    ((tag-is "TC_LET")    (lower-let val))
-    ((tag-is "TC_MEAN")   (cgen:A (cgen:K error) (cgen:K (tc-ty val))))
+  (switch (Hd val)
+    ("TC_LOCAL"  (lower-local (tc-local-slot val)))
+    ("TC_GLOBAL" (resolve-global depth (tc-global-path val)))
+    ("TC_LIT"    (cgen:K (tc-lit-val val)))
+    ("TC_FFI"    (cgen:K (tc-ffi-val val)))
+    ("TC_APP"    (lower-call (recur (tc-app-f val)) (tc-app-x val)))
+    ("TC_DEMAND" (cgen:L 1 (recur (tc-demand-val val)) (cgen:V 0)))
+    ("TC_BEFORE" (cgen:before (recur (tc-before-val val))
+                              (recur (tc-before-body val))))
+    ("TC_LAM"    (lower-lam val))
+    ("TC_ROW"    (lower-row val))
+    ("TC_TYP"    (cgen:K val))
+    ("TC_MATCH"  (lower-match val))
+    ("TC_LET"    (lower-let val))
+    ("TC_MEAN"   (cgen:A (cgen:K error) (cgen:K (tc-ty val))))
     (else (error ("lowering" val)))))
 
 ;; lower-tc : Subject -> TC -> IR
@@ -187,38 +185,51 @@
 ;; reference const generic parameters cannot lower at the base — their
 ;; instantiations materialize (materialize-consts) and lower instead.
 (define (type-const-param-count typ)
-  (new-ty:require-type-value "lowering" typ)
   (cond
     ((new-ty:scheme? typ) (new-ty:scheme-const-parameter-count typ))
     ((new-ty:monotype? typ) 0)
-    (else (error ["invalid lowering type" typ]))))
+    (else (new-ty:require-type-value "lowering" typ)
+      (error ["invalid lowering type" typ]))))
 
 (define (const-param-base-tc? tc)
-  (Or (tc-has-cparam? tc) (Lt 0 (type-const-param-count (tc-ty tc)))))
+  (Or (Lt 0 (type-const-param-count (tc-ty tc))) (tc-has-cparam? tc)))
 
 (define (lowerable-entry? ent)
-  (define tc (tc-entry-contents ent))
-  (And (Eq (Hd ent) "TC")
-    (Nil (Or (Eq (Hd tc) "TC_FFI")
-           (Or (Eq (Hd tc) "TC_TYP")
-             (Or (tc-has-cparam? tc)
-               (And (Nil (ty-ap-path? (_0 ent)))
-                 (Lt 0 (type-const-param-count (tc-ty tc))))))))))
+  (and (Eq (Hd ent) "TC")
+    (let* ((tc (tc-entry-contents ent))
+           (tag (Hd tc)))
+      (and (Ne tag "TC_FFI")
+           (Ne tag "TC_TYP")
+           (Nil (or (and (Nil (ty-ap-path? (_0 ent)))
+                         (Lt 0 (type-const-param-count (tc-ty tc))))
+                    (tc-has-cparam? tc)))))))
 
 ;;; Sealed-unit lowering ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Fast constant lookup over a subject using a prebuilt import-finder.
+(define (fast-get-const head-ax finder path)
+  (define (find-one k)
+    (let ((h (cairn:getax k head-ax)))
+      (If h h (finder k))))
+  (If (ty-ap-path? path)
+    (let ((direct (find-one path)))
+      (Ifz direct (find-one (ty-ap-base path)) direct))
+    (find-one path)))
 
 ;; unit-own-lowerable-keys : Subject -> [Path] -> [Path]
 ;; Normalize caller-supplied keys to the final subject's root, discard type/FFI
 ;; entries, deduplicate, and sort by content rather than declaration order.
 (define (unit-own-lowerable-keys final own-keys)
-  (define (canon key)
-    (If (get-const key final) key (root-path final key)))
-  (define keys (uniq (sort cmp-total (map canon own-keys))))
-  (filter
-    (lambda (key)
-      (let ((ent (get-const key final)))
-        (And ent (lowerable-entry? (got-entry key final)))))
-    keys))
+  (define final-ax (sut-ax final))
+  (define final-finder (make-import-finder final))
+  (define (keep-key acc key)
+    (let* ((hit0 (fast-get-const final-ax final-finder key))
+           (k (If hit0 key (root-path final key)))
+           (hit (If hit0 hit0 (fast-get-const final-ax final-finder k))))
+      (If (And hit (lowerable-entry? (unpin-soft (_0 hit))))
+        (snoc k acc)
+        acc)))
+  (uniq (sort cmp-total (foldl keep-key [] own-keys))))
 
 ;; lower-tc-unit-go : Subject -> Subject -> [Path] -> Bool -> Subject
 ;; Compile all lowerable entries owned by one sealed unit as one constant
@@ -229,7 +240,7 @@
 ;; members never form a cyclic runtime value.  (The previous shape, a
 ;; recursive dispatcher law whose call rebuilt the whole row of member
 ;; closures, cost one row construction per same-unit reference: `UNIT/1` at
-;; 58% of supervisor law time in the 2026-10-15 profile.  A letrec (cgen:R)
+;; 58% of helm law time in the 2026-10-15 profile.  A letrec (cgen:R)
 ;; variant was prototyped 2026-07-27 and reverted: it knots genuinely cyclic
 ;; heap values, which the content-addressed store cannot pin — the
 ;; acyclicity here is a load-bearing invariant.)
@@ -249,29 +260,37 @@
   ;; logically belongs to the phases after it.  Read it as "keys plus
   ;; whatever forcing the subject costs", not as sorting alone.
   (define paths (lspan "l-keys" (unit-own-lowerable-keys final own-keys)))
+  (define path-slots
+    (ifoldl (lambda (ax i p) (cairn:putax p i ax)) cairn:empty-ax paths))
   (define (slot-of path)
     ;; Runtime erases ordinary type arguments.  Prefer an exact materialized
     ;; const-generic entry, then let a virtual /ty-ap reference share the slot
     ;; of its generic base (the same transparency rule as subject lookup).
-    (define direct (find-idx (Equal path) paths))
+    (define direct (cairn:getax path path-slots))
     (If direct
       direct
       (If (ty-ap-path? path)
-        (find-idx (Equal (ty-ap-base path)) paths)
+        (cairn:getax (ty-ap-base path) path-slots)
         0)))
+  (define base-ax (sut-ax base))
+  (define base-finder (make-import-finder base))
+  (define final-ax (sut-ax final))
+  (define final-finder (make-import-finder final))
   (define (resolve-global depth path)
     (define hit (slot-of path))
     (Ifz hit
-      (let ((external? (get-const path base)))
-        (Ifz external?
+      (let ((external (fast-get-const base-ax base-finder path)))
+        (Ifz external
           (error ["foil-lower-unit-unsealed-global" ["path" path]])
-          (cgen:G (got-const path base))))
+          (cgen:G (_0 external))))
       ;; The member row is the enclosing member law's argument: slot 1 of
       ;; the outermost frame (slot 0 is that law's self).
       (let ((row (cgen:V (Add depth 1))))
         (cgen:A (cgen:A (cgen:A (cgen:K Ix) (cgen:K (_0 hit))) row) row))))
+  (define (got-final-entry key)
+    (unpin-soft (need (fast-get-const final-ax final-finder key))))
   (define (lower-one key)
-    (define ent (got-entry key final))
+    (define ent (got-final-entry key))
     (cgen:F yes yes yes "ROW" 1
       (lower-tc-go-named (law-label key) resolve-global final 0 (tc-entry-contents ent))))
   (define (lower-all z)
@@ -295,24 +314,34 @@
                (profile-zone:force-zone "foil.lower.unit.codegen"
                  (cgen:compile-expr row-ir))
                (lspan "l-codegen" (cgen:compile-expr row-ir))))
-           (values-pin (lspan "l-pin" (Pin values)))
-           (insert-one
-             (lambda (out pair[i key])
-               (let* ((old (got-entry key final))
-                      (tc (tc-entry-contents old))
-                      ;; The retained IR is debug metadata with no
-                      ;; production consumer, and measured ~20x the
-                      ;; size of the compiled code itself: persisting
-                      ;; it dominated snapshot mass.  Tooling that
-                      ;; wants IR re-lowers the entry's TC on demand.
-                      (ent (make-ir-entry key (tc-entry-span old)
-                             ["#group" values-pin i] tc 0)))
-                 (insert-entry-sut key ent out)))))
+           (values-pin (lspan "l-pin" (Pin values))))
       ;; The row is compiled once; every entry stores its index into it and
       ;; a projection IR suitable for downstream caches/debugging.
+      ;; Build an AX set of existing subject-order keys once so replacing all
+      ;; unit entries is O(N log N) instead of O(N^2) linear `includes` scans.
       (lspan "l-insert"
-        (foldl insert-one final
-          (zip (gen (Sz paths) (lambda (i) i)) paths))))))
+        (let* ((n (Sz paths))
+               (order0 (subject-order final))
+               (order-set
+                 (foldl (lambda (s k) (cairn:putax k 1 s)) cairn:empty-ax order0)))
+          (define (ins-go i ax ord oset)
+            (If (Ge i n)
+              (set-subject-order ord (snap 0 (lambda (_) ax) final))
+              (let* ((key (Ix i paths))
+                     (old (got-final-entry key))
+                     (tc (tc-entry-contents old))
+                     ;; The retained IR is debug metadata with no
+                     ;; production consumer, and measured ~20x the
+                     ;; size of the compiled code itself: persisting
+                     ;; it dominated snapshot mass.  Tooling that
+                     ;; wants IR re-lowers the entry's TC on demand.
+                     (ent (make-ir-entry key (tc-entry-span old)
+                            ["#group" values-pin i] tc 0))
+                     (ax1 (cairn:putax key (Pin ent) ax)))
+                (If (cairn:getax key oset)
+                  (ins-go (Inc i) ax1 ord oset)
+                  (ins-go (Inc i) ax1 (snoc key ord) (cairn:putax key 1 oset))))))
+          (ins-go 0 final-ax order0 order-set))))))
 
 ;; lower-tc-unit : Subject -> Subject -> [Path] -> Subject
 ;; `base` contains mounted/imported lowered entries; `final` is the sealed,
@@ -351,75 +380,86 @@
 
 ;; Substitute concrete const arguments into a member's TC.
 (define (subst-tc mapping sut tc)
-  (define (tag-is x) (And (IsApp tc) (Eq (Hd tc) x)))
   (define recur (subst-tc mapping sut))
-  (cond
-    ((tag-is "TC_CPARAM")
-      (let ((hit (find (lambda (m) (Eq (tc-cparam-name tc) (_0 m))) mapping)))
-        (Ifz hit
-          (error ["unsubstituted const parameter" (tc-cparam-name tc)])
-          (let ((arg (_1 (_0 hit))))
-            (If (ty-val-path? arg)
-              ;; Const values retain their singleton type after substitution.
-              (let ((v (Ix 1 arg)))
-                (tc-lit
-                  (new-ty:tconst v)
-                  v))
-              (let ((referee (got-entry-tc arg sut)))
-                (If (Eq "TC_LAM" (Hd referee))
-                  (tc-global (tc-ty referee) arg)
-                  referee)))))))
-    ((tag-is "TC_GLOBAL")
-      (tc-global (tc-ty tc) (subst-path-args mapping (tc-global-path tc))))
-    ((tag-is "TC_DEMAND")
-      (tc-demand (tc-ty tc) (recur (tc-demand-val tc))))
-    ((tag-is "TC_BEFORE")
-      (tc-before (tc-ty tc) (recur (tc-before-val tc)) (recur (tc-before-body tc))))
-    ((tag-is "TC_APP")
-      (tc-app (tc-ty tc) (recur (tc-app-f tc)) (recur (tc-app-x tc))))
-    ((tag-is "TC_LAM")
-      (tc-lam (tc-ty tc) (Ix 1 tc) (tc-lam-args tc) (recur (tc-lam-body tc))))
-    ((tag-is "TC_ROW")
-      (tc-row (tc-ty tc) (tc-row-hd tc) (map recur (tc-row-items tc))))
-    ((tag-is "TC_MATCH")
-      (tc-match (tc-ty tc) (recur (tc-match-scrut tc))
-        (map recur (tc-match-arms tc))
-        (let ((f (tc-match-fall tc))) (Ifz f 0 (recur f)))))
-    ((tag-is "TC_ARM")
-      (tc-arm (tc-ty tc) (tc-arm-pat tc) (recur (tc-arm-val tc))
-        (tc-arm-key tc)))
-    ((tag-is "TC_LET")
-      (tc-letrec (tc-ty tc) (map recur (tc-letrec-binds tc))
-        (recur (tc-letrec-body tc))))
-    (else tc)))
+  (Ifz (IsApp tc) tc
+    (switch (Hd tc)
+      ("TC_CPARAM"
+        (let ((hit (find (lambda (m) (Eq (tc-cparam-name tc) (_0 m))) mapping)))
+          (Ifz hit
+            (error ["unsubstituted const parameter" (tc-cparam-name tc)])
+            (let ((arg (_1 (_0 hit))))
+              (If (ty-val-path? arg)
+                ;; Const values retain their singleton type after substitution.
+                (let ((v (Ix 1 arg)))
+                  (tc-lit
+                    (new-ty:tconst v)
+                    v))
+                (let ((referee (got-entry-tc arg sut)))
+                  (If (Eq "TC_LAM" (Hd referee))
+                    (tc-global (tc-ty referee) arg)
+                    referee)))))))
+      ("TC_GLOBAL"
+        (tc-global (tc-ty tc) (subst-path-args mapping (tc-global-path tc))))
+      ("TC_DEMAND"
+        (tc-demand (tc-ty tc) (recur (tc-demand-val tc))))
+      ("TC_BEFORE"
+        (tc-before (tc-ty tc) (recur (tc-before-val tc)) (recur (tc-before-body tc))))
+      ("TC_APP"
+        (tc-app (tc-ty tc) (recur (tc-app-f tc)) (recur (tc-app-x tc))))
+      ("TC_LAM"
+        (tc-lam (tc-ty tc) (Ix 1 tc) (tc-lam-args tc) (recur (tc-lam-body tc))))
+      ("TC_ROW"
+        (tc-row (tc-ty tc) (tc-row-hd tc) (map recur (tc-row-items tc))))
+      ("TC_MATCH"
+        (tc-match (tc-ty tc) (recur (tc-match-scrut tc))
+          (map recur (tc-match-arms tc))
+          (let ((f (tc-match-fall tc))) (Ifz f 0 (recur f)))))
+      ("TC_ARM"
+        (tc-arm (tc-ty tc) (tc-arm-pat tc) (recur (tc-arm-val tc))
+          (tc-arm-key tc)))
+      ("TC_LET"
+        (tc-letrec (tc-ty tc) (map recur (tc-letrec-binds tc))
+          (recur (tc-letrec-body tc))))
+      (else tc))))
 
 ;; The ground const-bearing /ty-ap paths a TC references.
+;; Walk only TC expression children (never tc-ty at slot 0, patterns, or type/FFI
+;; leaves) and thread the dedup AX accumulator directly with zero gen/Weld churn.
 (define (const-deps sut x)
   (define (dep? p)
-    (And (ty-ap-path? p)
-      (And (path-ground? p)
-        (Ifz (get-const (ty-ap-base p) sut)
-          0
-          (const-param-base-tc? (got-entry-tc (ty-ap-base p) sut))))))
-  (define (go x)
-    (If (IsApp x)
-      (If (And (Eq "TC_GLOBAL" (Hd x)) (dep? (tc-global-path x)))
-        [(tc-global-path x)]
-        (foldl (lambda (acc i) (Weld acc (go (Ix i x))))
-          [] (gen (Sz x) (lambda (i) i))))
-      []))
-  ;; dedup via an AX index — the row alone is O(deps^2) deep Equal
-  (_1
-    (foldl
-      (lambda (st d)
-        (Ifz (cairn:getax d (_0 st))
-          [(cairn:putax d 1 (_0 st)) (snoc d (_1 st))]
-          st))
-      [cairn:empty-ax []] (go x))))
+    (and (ty-ap-path? p)
+         (path-ground? p)
+         (if-some ent (get-const (ty-ap-base p) sut)
+           (const-param-base-tc? (entry-tc (ty-ap-base p) (unpin-soft ent)))
+           0)))
+  (define (go st node)
+    (Ifz (IsApp node)
+      st
+      (switch (Hd node)
+        ("TC_GLOBAL"
+          (let ((p (tc-global-path node)))
+            (If (And (Nil (cairn:getax p (_0 st))) (dep? p))
+              [(cairn:putax p 1 (_0 st)) (snoc p (_1 st))]
+              st)))
+        ("TC_APP"    (go (go st (tc-app-f node)) (tc-app-x node)))
+        ("TC_LAM"    (go st (tc-lam-body node)))
+        ("TC_ROW"    (foldl go st (tc-row-items node)))
+        ("TC_LET"    (go (foldl go st (tc-letrec-binds node)) (tc-letrec-body node)))
+        ("TC_MATCH"
+          (let* ((s1 (go st (tc-match-scrut node)))
+                 (s2 (foldl go s1 (tc-match-arms node)))
+                 (f (tc-match-fall node)))
+            (Ifz f s2 (go s2 f))))
+        ("TC_ARM"    (go st (tc-arm-val node)))
+        ("TC_DEMAND" (go st (tc-demand-val node)))
+        ("TC_BEFORE" (go (go st (tc-before-val node)) (tc-before-body node)))
+        (else st))))
+  (_1 (go [cairn:empty-ax []] x)))
 
 ;; Materialize every referenced ground instantiation: walk the order;
 ;; before each referrer, DFS-insert its (transitive) materializations.
 (define (materialize-consts-go sut profiled?)
+  (define sut-finder (make-import-finder sut))
   ;; materialize-entry :: Cord -> Path -> Ax -> Entry
   ;; Keep cache/linking projection bugs inside the compiler's structured
   ;; diagnostic vocabulary instead of leaking an unlocated `need-fail`.
@@ -428,7 +468,7 @@
     ;; then the subject's lazy mounts — an imported generic base or
     ;; instantiation is no longer materialized into the trie
     (define hit0 (cairn:getax key ax))
-    (define hit (If hit0 hit0 (foil-subject:sut-find key sut)))
+    (define hit (If hit0 hit0 (sut-finder key)))
     (Ifz hit
       (error ["foil-materialize-missing-entry" ["phase" phase] ["path" key]])
       (unpin-soft (_0 hit))))
@@ -455,7 +495,7 @@
       ((Ifz (cairn:getax key ax) 0 1)
         [ax (cairn:putax key 1 done) order (Ix 3 st)])
       ;; an import already materialized it — behind the mount stack now
-      ((Ifz (foil-subject:sut-find key sut) 0 1)
+      ((Ifz (sut-finder key) 0 1)
         [ax (cairn:putax key 1 done) order (Ix 3 st)])
       (else
         (let* ((base (ty-ap-base key))
@@ -480,7 +520,11 @@
     (define ent (materialize-entry "subject-order" key (_0 st)))
     (define st1
       (If (Eq (Hd ent) "TC")
-        (foldl materialize st (const-deps sut (tc-entry-contents ent)))
+        (let* ((tc (tc-entry-contents ent))
+               (tag (Hd tc)))
+          (If (Or (Eq tag "TC_FFI") (Eq tag "TC_TYP"))
+            st
+            (foldl materialize st (const-deps sut tc))))
         st))
     [(_0 st1) (_1 st1) (snoc key (_2 st1)) (Ix 3 st1)])
   ;; done is a pure membership set (never read as a list) — an AX

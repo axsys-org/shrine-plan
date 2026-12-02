@@ -1,0 +1,226 @@
+;;;; Editor protocol over the current compiler. This session owns an isolated
+;;;; publication: it never commits editor evaluations into an Eden store.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind sast (#module foil-sast))
+(#bind bst (#module bst))
+(#bind source (#module foil-source))
+(#bind publication (#module foil-publication))
+(#bind context (#module foil-context))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind subject (#module foil-subject))
+(#bind inspect (#module compiler-inspect))
+(#bind entry (#module foil-entry))
+(#bind lore (#module foil-lore))
+(#bind render (#module foil-render))
+(#bind doctest (#module doctest))
+(#bind json (#module wire-json))
+(#bind rex (#module rex))
+
+(define (ok fields) (json:jobj (Weld [["ok" "true"]] fields)))
+(define compiler (Pin driver:compile-with))
+
+;; Module-keyed memo cache for editor recompilation.  Each module key pins
+;; its compilation scope, normalized Rex tree, and dependency artifact pins.
+(define (wire-doc tree)
+  (define normalized (source:new-imports tree))
+  [(Pin normalized)
+   (map driver:import-module
+     (filter driver:mod-import? (sast:parse-module-sast 0 normalized)))])
+(define (wire-forest pairs)
+  (foldl (lambda (out pair)
+    (If (bst:bst-idx (_0 pair) out) (error ["duplicate compiler source" (_0 pair)])
+      (bst:bst-insert (_0 pair) (wire-doc (_1 pair)) out))) 0 pairs))
+(define (wire-compile-one template key name tree dependencies)
+  (define ctx (Up 2 key template))
+  (define (import cache imported)
+    (define pin (bst:bst-idx imported dependencies))
+    (If pin [cache (Unpin pin)] (error ["unresolved incremental import" imported])))
+  (define result (Try (lambda (z)
+    (define built (driver:compile-inner ctx import driver:empty-foil-cache name tree))
+    (DeepSeq built (_1 built))) 0))
+  (If (Eq 1 (Hd result)) (error ["foil-in-module" name (_0 result)]) (_0 result)))
+(define (wire-scope ctx)
+  (Pin [wire-compile-one driver:compile-context (Up 2 (Pin 0) ctx)]))
+(define (wire-walk ctx forest kernel identity stack state name)
+  (define done (bst:bst-idx name (_0 state)))
+  (cond
+    (done state)
+    ((includes (Equal name) stack) (error ["foil-import-cycle" (snoc name stack)]))
+    ((context:artifact ctx name)
+      (define result (driver:compile-context ctx
+        (lambda (n) (error ["unexpected artifact source read" n]))
+        driver:empty-foil-cache name))
+      [(bst:bst-insert name (Pin (_1 result)) (_0 state)) (_1 state)
+       (Up 2 (Inc (_2 (_2 state))) (_2 state))])
+    (else
+      (define doc (bst:bst-idx name forest))
+      (guard doc (error ["missing compiler source" name]))
+      (define ready (foldl (wire-walk ctx forest kernel identity (snoc name stack)) state (_1 doc)))
+      (define dependencies (map (lambda (n) [n (bst:bst-idx n (_0 ready))]) (_1 doc)))
+      (define key (Pin [identity name (_0 doc) dependencies]))
+      (define hit (bst:bst-idx key (_1 ready)))
+      (define artifact (If hit hit
+        (Pin (kernel key name (Unpin (_0 doc))
+          (bst:bst-from-pairs-row dependencies)))))
+      [(bst:bst-insert name artifact (_0 ready))
+       (If hit (_1 ready) (bst:bst-insert key artifact (_1 ready)))
+       (Up (If hit 1 0) (Inc (Ix (If hit 1 0) (_2 ready))) (_2 ready))])))
+;; Cache = [artifacts history scope stats].
+(define (wire-refresh ctx root limit old forest)
+  (define ctx1 (context:require-context ctx))
+  (define identity (wire-scope ctx1))
+  (define history (If (and old (Equal identity (_2 old)) (Le (bst:bst-sz (_1 old)) limit))
+    (_1 old) 0))
+  (define kernel (wire-compile-one ctx1))
+  (define result (wire-walk ctx1 forest kernel identity [] [0 history [0 0 0]] root))
+  (DeepSeq result [(_0 result) (_1 result) identity (_2 result)]))
+(define (wire-artifact code name)
+  (define pin (bst:bst-idx name (_0 code)))
+  (If pin (Unpin pin) (error ["module not compiled" name])))
+
+;; State = [prepared-system-pin compiled-system root->retained active-percs].
+;; Invalidation hides all old query results but keeps bounded compilation
+;; histories for repair/undo. A failed request never installs a partial graph.
+(define (invalidate state) (If state (Up 3 0 state) 0))
+(define (active state) (If state (_3 state) 0))
+(define (compile state name)
+  (define system-plan (publication:prepare-system compiler source:read-module bootstrap:system-roots))
+  (define system-key (Pin system-plan))
+  (define system (If (And state (Equal system-key (_0 state))) (_1 state)
+    (publication:compile system-plan driver:empty-foil-cache)))
+  (define images (_2 system))
+  (define (root mod)
+    (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
+    (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+      (Weld [["x" 17] ["ts" "editor"]] (source:module-segments mod))))
+  (define plan (source:prepare-publication
+    (context:publication-key (publication:compilation-context system-plan))
+    compiler root images (lambda (path) 0) [name]))
+  (define histories (If state (_2 state) 0))
+  (define code (wire-refresh (publication:compilation-context plan) name 1024
+    (bst:bst-idx name histories) (wire-forest (_1 plan))))
+  (define percs (foldl (lambda (out pair)
+    (driver:put-foil-cache (_0 pair) (Unpin (_1 pair)) out))
+    (active state) (Weld images (rowify (bst:bst-ltap (_0 code))))))
+  ;; Bound the number of retained roots as well as each root's history.
+  (define kept (If (And (Ge (bst:bst-sz histories) 32)
+    (Nil (bst:bst-idx name histories))) 0 histories))
+  [[system-key system (bst:bst-insert name code kept) percs] (wire-artifact code name)])
+(define (compile-stats state name)
+  (define counts (_3 (bst:bst-idx name (_2 state))))
+  (json:jobj [["compiled" (showNat (_0 counts))]
+    ["reused" (showNat (_1 counts))] ["external" (showNat (_2 counts))]]))
+
+(define (error-module fallback problem)
+  (define tag (render:diag-tag problem))
+  (cond
+    ((Equal tag "foil-in-module") (error-module (Ix 1 problem) (Ix 2 problem)))
+    ((Equal tag "foil-publication-inputs") (error-module fallback (Ix 2 problem)))
+    (else fallback)))
+(define (error-inner problem)
+  (If (Equal "foil-publication-inputs" (render:diag-tag problem))
+    (error-inner (Ix 2 problem)) problem))
+(define (failure mod problem)
+  (json:jobj [["ok" "false"] ["error" (json:jq (render:diag-text (error-inner problem)))]
+    ["diags" (json:jarr (map (lambda (row)
+      (json:jobj [["module" (json:jq (error-module mod problem))]
+        ["line" (showNat (_0 row))] ["col" (showNat (_1 row))]
+        ["msg" (json:jq (_2 row))]])) (render:diag-rows (error-inner problem))))]]))
+
+(define (owner cache key)
+  (find (lambda (perc) (includes (Equal key) (driver:perc-own-keys perc)))
+    (driver:cache-results cache)))
+(define (node perc key)
+  (strcat ["/boot/" (driver:perc-name perc) "/"
+    (showNat (Sz (inspect:local-path perc key))) "/"
+    (join-str "/" (inspect:local-path perc key))]))
+(define (node-for cache key)
+  (define hit (find (lambda (perc) (includes (Equal key) (driver:perc-own-keys perc)))
+    (driver:cache-results cache)))
+  (If hit [(node (_0 hit) key)] []))
+(define (refs perc key)
+  (map (lambda (ref) (subject:resolve-path (_1 ref)))
+    (entry:collect-refs (subject:got-entry-tc key (driver:perc-subject perc)))))
+(define (describe cache perc name)
+  (define sut (driver:perc-subject perc))
+  (define key (subject:resolve-source-path
+    (render:split-ch 47 (join-str "/" (render:split-ch 46 name))) sut))
+  (define found (owner cache key))
+  (define owning (If found (_0 found) perc))
+  (define part (entry:entry-parts sut key))
+  (define span (driver:perc-entry-span key owning))
+  (define doc (If found (lore:lore-for (driver:perc-lore owning) (inspect:local-path owning key)) 0))
+  (define calls (foldl (lambda (out ref) (Weld out (node-for cache ref))) [] (refs owning key)))
+  (define callers (foldl (lambda (out candidate)
+    (Weld out (foldl (lambda (acc from)
+      (If (includes (Equal key) (refs candidate from))
+        (snoc (node candidate from) acc) acc)) [] (inspect:documented-keys candidate))))
+    [] (driver:cache-results cache)))
+  (ok [["module" (json:jq (driver:perc-name owning))]
+    ["path" (If found (json:jq (node owning key)) "null")]
+    ["kind" (json:jq (entry:entry-kind sut key (entry:ent-tc part)))]
+    ["type" (json:jq (render:ty-text (subject:tc-ty (entry:ent-tc part))))]
+    ["line" (showNat (_0 span))]
+    ["src" (If found (json:jq (inspect:entry-source (inspect:source-info source:read-source owning) owning span)) "null")]
+    ["lede" (If doc (json:jq (lore:lore-head (_0 doc))) "null")]
+    ["calls" (json:jarr-str calls)] ["called_by" (json:jarr-str callers)]]))
+
+(define (dispatch state perc op text name prefix)
+  (define cache (active state))
+  (define subj (doctest:bundle-with (driver:perc-world perc) (driver:perc-subject perc)))
+  (cond
+    ((Equal op "compile") (ok [["report" (json:jq (strcat ["Compiled " (driver:perc-name perc)]))]
+      ["incremental" (compile-stats state (driver:perc-name perc))]]))
+    ((Equal op "complete")
+      (ok [["names" (json:jarr-str (filter (lambda (name)
+        (Equal prefix (lore:str-slice 0 (Bytes prefix) name)))
+        (map (join-str "/") (filter Sz (inspect:visible-names perc)))))]]))
+    ((Equal op "describe") (describe cache perc name))
+    ((Equal op "eval")
+      (let ((result (doctest:eval-text subj text)))
+        (If (Eq 1 (Hd result)) (failure (driver:perc-name perc) (_0 result))
+          (let ((value (_0 (_0 result))) (ty (_1 (_0 result))))
+            (ok [["value" (json:jq (render:dt-val value))]
+              ["type" (json:jq (render:ty-text ty))]
+              ["law" (If (render:law-like? value) (json:jq (render:render-law value)) "null")]])))))
+    ((Equal op "doctest")
+      (let* ((results (foldl (lambda (out pair)
+                       (Weld out (doctest:run-lore subj pair))) [] (driver:perc-lore perc)))
+             (passed (Sz (filter (lambda (row) (_1 row)) results))))
+        (ok [["passed" (showNat passed)] ["failed" (showNat (Sub (Sz results) passed))]])))
+    (else (error ["unknown-wire-operation" op]))))
+
+;; Lint the saved surface even when the target cannot typecheck. The checker
+;; keeps its canonical base-layer owner while compiling only its own closure.
+(define (lint state mod)
+  (define cache (active state))
+  (define cached (find (lambda (perc) (Equal "stdlib/lint" (driver:perc-name perc)))
+    (driver:cache-results cache)))
+  (define compiled (If cached [state (_0 cached)] (compile state "stdlib/lint")))
+  (define check (driver:source-entry-val ["lint" "check"]
+    (driver:perc-subject (_1 compiled))))
+  (define text (source:read-source mod))
+  (define report (If (Eq 0 (Bytes text)) [[] []] (check (rex:ParseRexFile text))))
+  [(_0 compiled) (ok [["diags" (json:jarr (map (lambda (diag)
+    (json:jobj [["module" (json:jq mod)] ["source" (json:jq "foil-lint")]
+      ["line" (showNat (_0 (_0 diag)))] ["col" (showNat (_1 (_0 diag)))]
+      ["rule" (json:jq (_1 diag))] ["level" (json:jq (_2 diag))]
+      ["msg" (json:jq (_3 diag))]])) (Weld (_0 report) (_1 report))))]])])
+
+(define (handle-compiled state op mod text name prefix)
+  (define cache (active state))
+  (define cached (find (lambda (perc) (Equal mod (driver:perc-name perc))) (driver:cache-results cache)))
+  (define compiled (If (And cached (Nil (Equal op "compile"))) [state (_0 cached)] (compile state mod)))
+  [(_0 compiled) (dispatch (_0 compiled) (_1 compiled) op text name prefix)])
+
+;; Failed compiles retain the caller's cache; no partial revision is installed.
+(define (handle cache op mod text name prefix)
+  (define result (Try (lambda (ignored)
+    (force (If (Equal op "lint") (lint cache mod)
+      (handle-compiled cache op mod text name prefix)))) 0))
+  (If (Eq 1 (Hd result)) [cache (failure mod (_0 result))] (_0 result)))
+(#export handle invalidate)

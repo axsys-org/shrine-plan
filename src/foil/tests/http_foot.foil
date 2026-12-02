@@ -1,78 +1,443 @@
-- http_foot
-- testing
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/test_fixtures/namespace_fixture [at=fixture]
 
-+ transport_tests
-  + route
-    \ status=nat request=http_foot/request now=nat
-    ^ http_foot/action
-    | ./reply (http_driver/response status "fixture")
-  + status
-    \ routes=row[http_foot/route] target=str
-    ^ nat
-    = request (http_foot/request "GET" target "")
-    ? (http_foot/dispatch routes request 0)
-     > (./reply response) response.status
-    0
-  + asset_checks
-    \ ignored=unit
-    ^ row[testing/check]
-    = home=path [($x 1) 'io 'fs 'demo]
-    = bindings=row[[str str]] [["/a" "main.css"]]
-    = get (http_foot/request "GET" "/a?cache=1" "")
-    = plan (http_foot/live_plan home bindings (transport_tests/route 200))
-    [(testing/nat "declared GET reads current mount" 1
-        (equal (plan get 0) (http_foot/action/asset home "main.css" "text/plain; charset=utf-8")))
-     (testing/nat "undeclared URL retains handler" 1
-        (equal (plan get.set_target("/other") 0) (transport_tests/route 200 get 0)))
-     (testing/nat "POST retains handler" 1
-        (equal (plan get.set_method("POST") 0) (transport_tests/route 200 get 0)))
-     (testing/nat "errors retain handler" 1
-        (equal (http_foot/live_plan home bindings (transport_tests/route 405) get 0)
-          (transport_tests/route 405 get 0)))
-     (testing/nat "binary bar retains trailing zero" 1
-        (eq (load8 (sub (wid (http_foot/encode_bytes 200 65537 "image/png")) 2)
-          (http_foot/encode_bytes 200 65537 "image/png")) 0))]
-  + body_checks
-    ' The byte-strip regression: a mount's response body reaches the
-    ' next step of an after action intact, whether or not its first
-    ' byte happens to equal the bar marker; only marked bytes unbar.
-    \ ignored=unit
-    ^ row[testing/check]
-    = plain "plain"
-      marked=nat (add 1 (mul 256 (str/to_atom "abc")))
-      marked_text (str/from_atom marked)
-    [(testing/nat "an unmarked body arrives intact" 1
-        (equal (http_foot/body_text (http_driver/response 200 plain)) plain))
-     (testing/nat "a body whose first byte equals the marker arrives intact" 1
-        (equal (http_foot/body_text (http_driver/response 200 marked_text)) marked_text))
-     (testing/nat "a marked body unbars to itself" 1
-        (equal (http_foot/unbar (http_foot/bar marked)) marked_text))
-     (testing/nat "unbar on an unmarked body would lose a byte" 1
-        (lt (http_foot/unbar marked).len marked_text.len))]
-  + checks
-    \ ignored=unit
-    ^ row[testing/check]
-    = routes=row[http_foot/route]
-        [(http_foot/route "/a" (transport_tests/route 201))
-         (http_foot/route "/a/b" (transport_tests/route 202))]
-    = duplicate
-        | Try (http_foot/add_routes routes)
-          (http_foot/add_routes routes http_foot/empty)
-    [(testing/nat "empty registry is bare" 404
-        (transport_tests/status [] "/ns"))
-     (testing/nat "root prefix is a fallback" 203
-        (transport_tests/status [(http_foot/route "/" (transport_tests/route 203))] "/other"))
-     (testing/nat "longest prefix wins" 202
-        (transport_tests/status routes "/a/b/c?x=1"))
-     (testing/nat "segment boundary matters" 404
-        (transport_tests/status routes "/abc"))
-     (testing/nat "query is not a route suffix" 201
-        (transport_tests/status routes "/a?x=1"))
-     (testing/nat "duplicate registration rejected" 1
-        (either/is_err duplicate))]
+ + transport_tests
+   + route
+     \ status=nat request=http_foot/request now=nat
+     ^ http_foot/action
+     | ./reply (http_driver/response status "fixture")
 
-+ tests
-  ^ row[testing/case]
-  [(testing/case "HTTP registration" transport_tests/checks)
-   (testing/case "live mount assets" transport_tests/asset_checks)
-   (testing/case "response bodies" transport_tests/body_checks)]
+   + status
+     \ routes=row[http_foot/route] target=str
+     ^ nat
+     = request | http_foot/request "GET" target ""
+     ? (http_foot/dispatch routes request 0)
+       > {./reply response=_} response.status
+     0
+
+   + asset_bundle
+     \ bytes=nat
+     ^ myth
+     = files=row[{* str nat}] [(* "main.css" bytes)]
+       bundle                 | mount_assets/bundle files
+     | myth/sing mount_assets/slot bundle
+
+   + asset_snapshot_checks
+     \ plan={\ http_foot/request nat ^ http_foot/action}
+       get=http_foot/request initial=namespace first=namespace
+       later=namespace
+     ^ row[testing/check]
+     = captured=bool
+       > {./snapshot read=_} (plan get 0) ./false
+       > {./bytes status=_ bytes=_ mime=_} (read first) ./false
+       = ctype "text/plain; charset=utf-8"
+         ok_b  | and (eq bytes 65537) (eq mime ctype)
+       | and (eq status 200) ok_b
+     = fresh=bool
+       > {./snapshot read=_} (plan get 0) ./false
+       > {./bytes status=_ bytes=_ mime=_} (read later) ./false
+       | eq bytes 65538
+     = missing=bool
+       > {./snapshot read=_} (plan get 0) ./false
+       > response=http_response (read initial) ./false
+       | eq response.status 404
+     *
+       | testing/true
+         "declared GET preserves captured asset bytes and MIME"
+         captured
+       | testing/true
+         "later snapshots see newly published asset bytes" fresh
+       | testing/true "missing published asset returns 404" missing
+
+   + asset_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = home=path                 [($x 1) 'io 'fs 'demo]
+       bindings=row[{* str str}] [(* "/a" "main.css")]
+     = get     | http_foot/request "GET" "/a?cache=1" ""
+       base    | transport_tests/route 200
+       plan    | http_foot/live_plan home bindings base
+       initial fixture/namespace_tests/initial
+       w1      | writ/make (transport_tests/asset_bundle 65537)
+       w2      | writ/poke (transport_tests/asset_bundle 65538)
+       first   | either/ok_val (grove_install/change home w1 initial)
+       later   | either/ok_val (grove_install/change home w2 first)
+       r405    | transport_tests/route 405
+       plan405 | http_foot/live_plan home bindings r405
+       enc     | http_foot/encode_bytes 200 65537 "image/png"
+       trail   | eq (load8 (sub (wid enc) 2) enc) 0
+     = snaps
+       | transport_tests/asset_snapshot_checks plan get initial first
+         later
+     = rest
+       *
+         | testing/true "undeclared URL retains handler"
+           (equal (plan get.set_target("/other") 0) (base get 0))
+         | testing/true "POST retains handler"
+           (equal (plan get.set_method("POST") 0) (base get 0))
+         | testing/true "errors retain handler"
+           (equal (plan405 get 0) (r405 get 0))
+         | testing/true "binary bar retains trailing zero" trail
+     snaps.weld(rest)
+
+   + body_checks
+     ' The byte-strip regression: a mount's response body reaches the
+     ' next step of an after action intact, whether or not its first
+     ' byte happens to equal the bar marker; only marked bytes unbar.
+     \ ignored=unit
+     ^ row[testing/check]
+     = plain       "plain"
+       marked=nat  (add 1 (mul 256 (str/to_atom "abc")))
+       marked_text | str/from_atom marked
+       resp_p      | http_driver/response 200 plain
+       resp_m      | http_driver/response 200 marked_text
+       r_plain     | http_foot/body_text resp_p
+       r_marked    | http_foot/body_text resp_m
+       unbarred    | http_foot/unbar (http_foot/bar marked)
+       stripped    | http_foot/unbar marked
+     *
+       | testing/true "an unmarked body arrives intact"
+         (equal r_plain plain)
+       | testing/true
+         "a body whose first byte equals the marker arrives intact"
+         (equal r_marked marked_text)
+       | testing/true "a marked body unbars to itself"
+         (equal unbarred marked_text)
+       | testing/true "unbar on an unmarked body would lose a byte"
+         (lt stripped.len marked_text.len)
+
+   + checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = r1 | http_foot/route "/a" (transport_tests/route 201)
+       r2 | http_foot/route "/a/b" (transport_tests/route 202)
+       r3 | http_foot/route "/" (transport_tests/route 203)
+     = routes=row[http_foot/route] [r1 r2]
+       fb=row[http_foot/route]     [r3]
+     = empty     row[http_foot/route]/empty
+       once      | http_foot/add_routes routes http_foot/empty
+       duplicate | Try (http_foot/add_routes routes) once
+     *
+       | testing/nat "empty registry is bare" 404
+         (transport_tests/status empty "/ns")
+       | testing/nat "root prefix is a fallback" 203
+         (transport_tests/status fb "/other")
+       | testing/nat "longest prefix wins" 202
+         (transport_tests/status routes "/a/b/c?x=1")
+       | testing/nat "segment boundary matters" 404
+         (transport_tests/status routes "/abc")
+       | testing/nat "query is not a route suffix" 201
+         (transport_tests/status routes "/a?x=1")
+       | testing/true "duplicate registration rejected"
+         duplicate.is_err
+
+   + coordinator
+     \ self=nat
+     ^ nat
+     = ;{* ignored=_ caps=_} (Recv[nat] 0)
+     = home=path [($x 17) 'io 'http]
+       ax        axal/empty[saga]
+       initial   | feet/init ax caps.at(0) home
+       empty     row[http_foot/pending]/empty
+     | http_foot/continue http_foot/empty initial 0 0 empty self
+
+   + correlated
+     \ ignored=unit
+     ^ row[testing/check]
+     = state        fixture/namespace_tests/initial
+       revision     | feet/revision_of state
+       ;coordinator | Spawn transport_tests/coordinator
+     ; (SendCaps coordinator 0 [0])
+     ; (SendCaps coordinator (http_foot/capture) [0])
+     ; (SendCaps coordinator (http_foot/capture) [0])
+     = ;{* one=_ caps=_} (Recv[feet/request] 0)
+       ;{* two=_ caps=_} (Recv[feet/request] 0)
+       snap              | feet/result/snapshot revision state
+       m1                | feet/reply ['request ($u 1)] snap
+       m0                | feet/reply ['request ($u 0)] snap
+     ; (Send coordinator m1)
+     ; (Send coordinator m0)
+     = ;{* second=_ caps=_} (Recv[feet/reply] 0)
+       ;{* first=_ caps=_}  (Recv[feet/reply] 0)
+     ; (CloseHandle coordinator)
+     *
+       | testing/nat "Replies route by wire when delivered out of order"
+         1 (equal second.wire two.wire)
+       | testing/true
+         "Earlier request remains pending for its own reply"
+         (equal first.wire one.wire)
+
+   + waiting
+     \ ignored=unit
+     ^ row[testing/check]
+     = state        fixture/namespace_tests/initial
+       revision     | feet/revision_of state
+       ;coordinator | Spawn transport_tests/coordinator
+     ; (SendCaps coordinator 0 [0])
+     ; (SendCaps coordinator (http_foot/action/wait myth/new) [0])
+     = ;{* write=_ caps=_} (Recv[feet/request] 0)
+     ; (helm/close_caps caps)
+     = ack_body | feet/result/committed ./none revision state
+       ack      | feet/reply write.wire ack_body
+     ; (Send coordinator ack)
+     ' A later request must arrive before any response to the
+     ' unfinished wait.
+     ; (SendCaps coordinator (http_foot/capture) [0])
+     = ;{* next=_ caps=_} (Recv[any] 0)
+     ; (helm/close_caps caps)
+     = pending=bool
+       > query=feet/request next ./false
+       | equal[path] query.wire ['request ($u 1)]
+     = hand    | command_hand/result 200 "ready"
+       record  | myth/sing command_hand/slot hand
+       tree    axal/empty[myth].put(['r0] record)
+       binding | saga/computed 1 tree
+     ; (Send coordinator (feet/fact revision binding))
+     = ;{* response=_ caps=_} (Recv[any] 0)
+     ; (helm/close_caps caps)
+     = ;{* cleanup=_ caps=_} (Recv[feet/request] 0)
+     ; (helm/close_caps caps)
+     ; (CloseHandle coordinator)
+     = ready=bool
+       > reply=http_response response ./false
+       | and (eq reply.status 200) (eq reply.body "ready")
+     *
+       | testing/true
+         "successful ack leaves an unfinished wait pending" pending
+       | testing/true "binding fact delivers the durable hand result"
+         ready
+
+   + connection
+     \ action=http_foot/action self=nat
+     ^ nat
+     = ;{* ignored=_ caps=_} (Recv[nat] 0)
+       parent                caps.at(0)
+       ;answer               | http_foot/resolve parent action
+     ; (Send parent answer)
+     | CloseHandle parent
+
+   + commit_finish
+     \ target=path current=namespace reply=feet/result/committed
+     ^ http_foot/action
+     ? reply.err.is_some
+       = ok  | and (feet/conflict reply) (equal reply.state current)
+         msg (? ok "conflict" "wrong rejection")
+       | ./reply (http_driver/response 409 msg)
+     = ax       | sovereign_care_value ./x target reply.state
+       rec=myth ax.fil.fall(myth/new)
+       value    rec.nat_at(['value] 0)
+       body     | nat/show value
+     | ./broadcast body (./reply (http_driver/response 200 body))
+
+   + commit_commands
+     \ target=path
+     ^ row[foot_command]
+     = val=myth                 | myth/sing ['value] (pails/n 42)
+       pairs=row[{* path writ}] [(* target (writ/make val))]
+     [(task/vines pairs)]
+
+   + commit_check_reply
+     \ reject=bool answer=any
+     ^ bool
+     > response=http_response answer ./false
+     = st      (? reject 409 200)
+       txt=str (? reject "conflict" "42")
+     | and (eq response.status st)
+       (equal[str] (http_foot/body_text response) txt)
+
+   + commit_checks
+     \ reject=bool expected=maybe[feet/revision]
+       commands=row[foot_command] submitted=http_foot/submit
+       broadcast=bool correct=bool
+     ^ row[testing/check]
+     = same_exp | equal submitted.expected expected
+       same_cmd | equal submitted.commands commands
+       lit      | feet/literal submitted.commands 128 1048576
+     *
+       | testing/true
+         "revision guard and grouped commands cross unchanged"
+         (and same_exp same_cmd)
+       | testing/nat
+         "submitted commands contain no executable continuation" 1 lit
+       | testing/nat
+         "only accepted commit broadcasts after acknowledgement"
+         (not reject) broadcast
+       | testing/nat
+         "response uses exact acknowledgement without recapturing" 1
+         correct
+
+   + commit_case
+     \ reject=bool
+     ^ row[testing/check]
+     = state       fixture/namespace_tests/initial
+       target=path [state.self 'http_commit]
+       fix=path    ['fixture]
+       commands    | transport_tests/commit_commands target
+       revision    | feet/revision_of state
+     = expected=maybe[feet/revision] (./some revision)
+     = {* written=_ ignored=_} | helm/commit fix ./none commands state
+     = current (? reject written state)
+       finish  | transport_tests/commit_finish target current
+       act     | http_foot/action/commit expected commands finish
+       ;worker | Spawn (transport_tests/connection act)
+     ; (SendCaps worker 0 [0])
+     = ;{* message=_ caps=_} (Recv[any] 0)
+     > submitted=http_foot/submit message
+       [(testing/nat "first message is a data submission" 1 0)]
+     = {* next=_ ack=_}
+       | helm/commit fix submitted.expected submitted.commands current
+     ; (Send caps.at(0) ack)
+     ; (helm/close_caps caps)
+     = ;{* message=_ caps=_} (Recv[any] 0)
+     ; (helm/close_caps caps)
+     = broadcast=bool
+       > line=http_foot/broadcast message ./false
+       | equal[str] line.line "42"
+     = ;answer=any
+       ? reject message
+       = ;{* ans=_ caps=_} (Recv[any] 0)
+       ; (helm/close_caps caps)
+       ans
+     ; (CloseHandle worker)
+     = correct | transport_tests/commit_check_reply reject answer
+     | transport_tests/commit_checks reject expected commands submitted
+       broadcast correct
+
+   + committing
+     \ ignored=unit
+     ^ row[testing/check]
+     | transport_tests/commit_case ./false
+
+   + rejecting
+     \ ignored=unit
+     ^ row[testing/check]
+     | transport_tests/commit_case ./true
+
+   + composing
+     \ ignored=unit
+     ^ row[testing/check]
+     = fail | wire_proto/failure "fixture"
+     = bytes=http_foot/action (./bytes 201 65537 "image/png")
+       bat=http_foot/action   (./bat 202 fail "application/x-protobuf")
+     = compose
+       \ action=http_foot/action
+       ^ nat
+       | http_foot/perform 0
+         (http_foot/action/after action http_foot/respond)
+     *
+       | testing/true
+         "after preserves binary bytes including trailing zero"
+         (eq (compose bytes) (http_foot/perform 0 bytes))
+       | testing/true
+         "after preserves protobuf bars and response status"
+         (eq (compose bat) (http_foot/perform 0 bat))
+
+   + slow_render
+     \ parent=nat state=namespace
+     ^ http_foot/answer
+     ; (Send parent 1)
+     = ;{* release=_ extra=_} (Recv[nat] 0)
+     ; (helm/close_caps extra)
+     = body | str/to_atom (nat/show state.local.top)
+     | http_response 200 body "text/html; charset=utf-8"
+
+   + slow_connection
+     \ self=nat
+     ^ nat
+     = ;{* ignored=_ caps=_} (Recv[nat] 0)
+     = coordinator caps.at(0)
+       parent      caps.at(1)
+       render      | transport_tests/slow_render parent
+     = action=http_foot/action (./snapshot render)
+     = ;answer | http_foot/resolve coordinator action
+     ; (Send parent answer)
+     | helm/close_caps caps
+
+   + coordinated_connection
+     \ action=http_foot/action self=nat
+     ^ nat
+     = ;{* ignored=_ caps=_} (Recv[nat] 0)
+       ;answer               | http_foot/resolve caps.at(0) action
+     ; (Send caps.at(1) answer)
+     | helm/close_caps caps
+
+   + write_reply
+     \ reply=feet/result/committed
+     ^ http_foot/action
+     = code (? reply.err.is_some 409 201)
+     | ./reply (http_driver/response code "written")
+
+   + isolated_write_action
+     \ state=namespace
+     ^ http_foot/action
+     = target=path            [state.self 'during_read]
+       cmds=row[foot_command] [(task/vine target (writ/make myth/new))]
+     | ./commit ./none cmds transport_tests/write_reply
+
+   + isolated_checks
+     \ state=namespace next=namespace written=http_response
+       rendered=http_response
+     ^ row[testing/check]
+     *
+       | testing/nat
+         "a blocked renderer does not block another commit" 201
+         written.status
+       | testing/true "the write advanced the live namespace"
+         (gt next.local.top state.local.top)
+       | testing/text "the delayed renderer retains its captured epoch"
+         (nat/show state.local.top) (http_foot/body_text rendered)
+       | testing/true "snapshot answers preserve HTML content type"
+         (eq rendered.ctype "text/html; charset=utf-8")
+
+   + isolated_read
+     \ ignored=unit
+     ^ row[testing/check]
+     = state        fixture/namespace_tests/initial
+       ;coordinator | Spawn transport_tests/coordinator
+     ; (SendCaps coordinator 0 [0])
+     = ;reader | Spawn transport_tests/slow_connection
+     ; (SendCaps reader 0 [coordinator 0])
+     = ;{* capture=_ caps=_} (Recv[feet/request] 0)
+     ; (helm/close_caps caps)
+     = rev  | feet/revision_of state
+       snap | feet/result/snapshot rev state
+     ; (Send coordinator (feet/reply capture.wire snap))
+     = ;{* started=_ caps=_} (Recv[nat] 0)
+     ; (helm/close_caps caps)
+     = action  | transport_tests/isolated_write_action state
+       conn    | transport_tests/coordinated_connection action
+       ;writer | Spawn conn
+     ; (SendCaps writer 0 [coordinator 0])
+     = ;{* write=_ caps=_} (Recv[feet/request] 0)
+     ; (helm/close_caps caps)
+     = {* next=_ ack=_} | helm/handle write state
+     ; (Send coordinator ack)
+     = ;{* written=_ caps=_} (Recv[http_response] 0)
+     ; (helm/close_caps caps)
+     ; (Send reader 0)
+     = ;{* rendered=_ caps=_} (Recv[http_response] 0)
+     ; (helm/close_caps caps)
+     ; (CloseHandle writer)
+     ; (CloseHandle reader)
+     ; (CloseHandle coordinator)
+     | transport_tests/isolated_checks state next written rendered
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "waits survive successful acknowledgements"
+       transport_tests/waiting
+     | testing/case "snapshot rendering stays in the connection"
+       transport_tests/isolated_read
+     | testing/case "commit continuations" transport_tests/committing
+     | testing/case "rejected commit continuations"
+       transport_tests/rejecting
+     | testing/case "local response composition"
+       transport_tests/composing
+     | testing/case "correlated protocol replies"
+       transport_tests/correlated
+     | testing/case "HTTP registration" transport_tests/checks
+     | testing/case "live mount assets" transport_tests/asset_checks
+     | testing/case "response bodies" transport_tests/body_checks

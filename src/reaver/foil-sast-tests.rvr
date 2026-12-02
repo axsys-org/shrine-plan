@@ -10,6 +10,9 @@
 
 (#bind rex (#module rex))
 
+(#bind foil-rex (#module foil-rex))
+(#import foil-rex)
+
 (#bind foil-sast (#module foil-sast))
 (#import foil-sast)
 
@@ -310,11 +313,134 @@ assert(Equal "s_bad" (_0 (_0 bad-body-rows)))
 assert(Equal "foil-sast-error" (Ix 0 (_3 (_0 bad-body-rows))))
 assert(Equal ["fine"] (_1 (_1 bad-body-rows)))
 
+;;; > is one rune: a 3-ary > (pattern, inline source, indented failure)
+;;; is the refutable bind wherever it stands, and only a binary > under
+;;; a ? is a match arm.
+
+(define (sast-has-tag? tag x)
+  (If (IsApp x)
+    (Or (And (Gt (Sz x) 0) (Eq tag (Ix 0 x)))
+        (any (lambda (i) (sast-has-tag? tag (Ix i x))) (gen (Sz x) (lambda (i) i))))
+    0))
+
+;; A truthy ? whose then-block opens with a guard is still an if.
+(define guard-under-if
+  (parse-module-sast 0 (rex:ParseRexNorm "
++  f
+  \  c=nat m=maybe[nat]
+  ?  (eq c 1)
+    > (./some x) m
+        0
+    x
+  2
+")))
+assert(Equal 1 (Sz guard-under-if))
+assert(Nil (Eq "s_bad" (_0 (_0 guard-under-if))))
+assert(sast-has-tag? "s_if" (_3 (_0 guard-under-if)))
+assert(sast-has-tag? "s_case" (_3 (_0 guard-under-if)))
+
+;; A guard at the arms' column ends the arms: it is the fallthrough.
+(define guard-after-arms
+  (parse-module-sast 0 (rex:ParseRexNorm "
++  g
+  \  m=maybe[nat] n=maybe[nat]
+  ?  m
+   > (./some a) a
+   > (./some b) n
+       0
+   b
+")))
+assert(Equal 1 (Sz guard-after-arms))
+assert(Nil (Eq "s_bad" (_0 (_0 guard-after-arms))))
+
+;; A binary > under a ? is still an arm.
+(define plain-arms
+  (parse-module-sast 0 (rex:ParseRexNorm "
++  h
+  \  m=maybe[nat]
+  ?  m
+   > (./some a) a
+   > .none 0
+")))
+assert(Nil (Eq "s_bad" (_0 (_0 plain-arms))))
+assert(sast-has-tag? "s_case" (_3 (_0 plain-arms)))
+
+;; A guard inside a lambda operand of a | call is not a loop arm.
+(define guard-in-call
+  (parse-module-sast 0 (rex:ParseRexNorm "
++  k
+  \  xs=row[maybe[nat]]
+  |  xs.fold 0
+     \ acc x
+     > (./some y) x
+         acc
+     (add acc y)
+")))
+assert(Nil (Eq "s_bad" (_0 (_0 guard-in-call))))
+
+;; A > among a call's own operands is still the retired loop spelling.
+;; The diagnostic lives inside the lazily built body, so force it.
+(define arm-in-call
+  (Try (lambda (z)
+         (DeepSeq (parse-module-sast 0 (rex:ParseRexNorm "
++  bad
+  |  f
+     > x
+")) 1)) 0))
+assert(Eq 1 (Hd arm-in-call))
+assert(Equal "foil-sast-error" (Ix 0 (_0 arm-in-call)))
+
+;; Generated code carries one span on every node: grove's template
+;; parses its text and marks each node with the spec field's span, so
+;; every kid of a 3-kid arm shares the rune's line.  It stays an arm.
+(define (stamp sp x)
+  (cond
+    ((rx-nest? x)
+      (rx-nest sp (rx-nest-color x) (rx-nest-rune x)
+        (map (stamp sp) (rx-nest-kids x))))
+    ((rx-juxt? x) (rx-juxt sp (map (stamp sp) (rx-juxt-kids x))))
+    ((rx-leaf? x) (rx-leaf sp (rx-leaf-shape x) (rx-leaf-str x)))
+    (else x)))
+(define stamped-source (rex:ParseRexNorm "
++  t
+  \  card=maybe[nat]
+  ?  card
+   > .none (./some .none)
+   > (./some held)
+    < value (./some held)
+    | ./some (./some value)
+"))
+(define stamped-arms
+  (parse-module-sast 0 (stamp (rx-span stamped-source) stamped-source)))
+assert(Equal 1 (Sz stamped-arms))
+assert(Nil (Eq "s_bad" (_0 (_0 stamped-arms))))
+assert(sast-has-tag? "s_case" (_3 (_0 stamped-arms)))
+
+;; A rune's span column is its anchor, the rune's last byte.  An arm
+;; whose first statement opens with a two-byte rune therefore has that
+;; kid one column right of the one-byte-rune statements under it; start
+;; columns, not anchors, say whether a source hangs.
+(define wide-rune-arm
+  (parse-module-sast 0 (rex:ParseRexNorm "
++  m
+  \  r=either[nat maybe[nat]]
+  ?  r
+   > (./err why) why
+   > (./ok m)
+     ?> (./some n) m 0
+     ? (gt n 1) n
+     | add n 1
+")))
+assert(Nil (Eq "s_bad" (_0 (_0 wide-rune-arm))))
+assert(sast-has-tag? "s_case" (_3 (_0 wide-rune-arm)))
+
+(print "foil-sast > guard tests passed")
+
 ;; Imports: `-` at top level mounts at [], inside a + at that decl's
 ;; path; several names on one rune are several imports.
 (define parsed-imports
   (parse-module-sast 0 (rex:ParseRexNorm "
--  vec
+-  test_fixtures/vec
 +  app
   -  util
   1
@@ -322,7 +448,7 @@ assert(Equal ["fine"] (_1 (_1 bad-body-rows)))
 assert(Equal 3 (Sz parsed-imports))
 assert(Equal "s_import" (_0 (_0 parsed-imports)))
 assert(Equal [] (_1 (_0 parsed-imports)))
-assert(Equal "vec" (_3 (_0 parsed-imports)))
+assert(Equal "test_fixtures/vec" (_3 (_0 parsed-imports)))
 assert(Equal "s_decl" (_0 (_1 parsed-imports)))
 assert(Equal ["app"] (_1 (_1 parsed-imports)))
 assert(Equal "s_import" (_0 (_2 parsed-imports)))
@@ -355,7 +481,7 @@ assert(Equal "beta" (_3 (_1 parsed-multi-import)))
 (define parsed-mount-only
   (parse-module-sast 0 (rex:ParseRexNorm "
 +  dep
-  -  vec
+  -  test_fixtures/vec
 ")))
 assert(Equal 1 (Sz parsed-mount-only))
 assert(Equal "s_import" (_0 (_0 parsed-mount-only)))
@@ -365,20 +491,20 @@ assert(Equal ["dep"] (_1 (_0 parsed-mount-only)))
 ;; retaining the old field positions and nested-mount spelling.
 (define parsed-ordered-import
   (parse-module-sast 0 (rex:ParseRexNorm "
--  sept [order=10]
+-  stdlib/base [order=10]
 ")))
 (define ordered-import (_0 parsed-ordered-import))
 assert(Equal [] (surf-import-at ordered-import))
-assert(Equal "sept" (surf-import-modname ordered-import))
+assert(Equal "stdlib/base" (surf-import-modname ordered-import))
 assert(Equal [10] (surf-import-order ordered-import))
 
 (define parsed-prefix-import
   (parse-module-sast 0 (rex:ParseRexNorm "
--  vec [at=deps/vec]
+-  test_fixtures/vec [at=deps/vec]
 ")))
 (define prefix-import (_0 parsed-prefix-import))
 assert(Equal ["deps" "vec"] (surf-import-at prefix-import))
-assert(Equal "vec" (surf-import-modname prefix-import))
+assert(Equal "test_fixtures/vec" (surf-import-modname prefix-import))
 assert(Equal 0 (surf-import-order prefix-import))
 
 ;; An explicit empty mount is a root union, and the maybe-row preserves an
@@ -753,47 +879,94 @@ a"))
 assert(Eq 1 (Hd prop-nobody-err))
 
 
-;;; Current-namespace references (%/) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;; Current-namespace references (;/) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-assert(Equal (surf-cref ["add"]) (parse-type "%/add"))
-assert(Equal (surf-cref ["a" "b"]) (parse-type "%/a/b"))
+;; The old spelling is no longer an alias.
+assert(Eq 1 (Hd (Try (lambda (_) (parse-type "%/add")) 0)))
+assert(Eq 1 (Hd (Try (lambda (_) (parse-val "%/add")) 0)))
+
+assert(Equal (surf-cref ["add"]) (parse-type ";/add"))
+assert(Equal (surf-cref ["a" "b"]) (parse-type ";/a/b"))
 assert(Equal
   (surf-tapp [(surf-cref ["vec"]) (surf-ref ["nat"])])
-  (parse-type "%/vec[nat]"))
+  (parse-type ";/vec[nat]"))
 assert(Equal
   (surf-tapp [(surf-cref ["uon" "kv"]) (surf-ref ["v"])])
-  (parse-type "%/uon/kv[v]"))
-;; = and %/ glue into one rune token when adjacent ("=%/"); the parser
+  (parse-type ";/uon/kv[v]"))
+;; = and ;/ glue into one rune token when adjacent ("=;/"); the parser
 ;; reassembles the face.  The parenthesized spelling works too.
 assert(Equal (surf-face "p" (surf-cref ["pt"]))
-  (parse-type "p=%/pt"))
+  (parse-type "p=;/pt"))
 assert(Equal (surf-face "p" (surf-cref ["a" "b"]))
-  (parse-type "p=%/a/b"))
+  (parse-type "p=;/a/b"))
 assert(Equal
   (surf-face "p" (surf-tapp [(surf-cref ["vec"]) (surf-ref ["nat"])]))
-  (parse-type "p=%/vec[nat]"))
+  (parse-type "p=;/vec[nat]"))
 ;; the autonamer takes the first cref segment
 assert(Equal (surf-face "pt" (surf-cref ["pt"]))
-  (parse-type "=%/pt"))
+  (parse-type "=;/pt"))
 assert(Equal (surf-face "p" (surf-cref ["pt"]))
-  (parse-type "p=(%/pt)"))
-;; a faced cref inside an anonymous row (the bracket absorbs "=%/")
+  (parse-type "p=(;/pt)"))
+;; a faced cref inside an anonymous row (the bracket absorbs "=;/")
 assert(Equal
   (surf-trow [(surf-face "x" (surf-cref ["t"]))])
-  (parse-type "[x=%/t]"))
+  (parse-type "[x=;/t]"))
 
-assert(Equal (surf-cref ["add"]) (parse-val "%/add"))
-assert(Equal (surf-cref ["a" "b"]) (parse-val "%/a/b"))
+assert(Equal (surf-cref ["add"]) (parse-val ";/add"))
+assert(Equal (surf-cref ["a" "b"]) (parse-val ";/a/b"))
 assert(Equal
   (surf-app (surf-cref ["add"]) [(surf-lit 3)])
-  (parse-val "(%/add 3)"))
+  (parse-val "(;/add 3)"))
 assert(Equal
   (surf-spec (surf-cref ["vec"]) [(surf-ref ["nat"])])
-  (parse-val "%/vec[nat]"))
-;; a paren absorbing the %/ rune is a zero-arg call
+  (parse-val ";/vec[nat]"))
+;; a paren absorbing the ;/ rune is a zero-arg call
 assert(Equal
   (surf-app (surf-cref ["add"]) [])
-  (parse-val "(%/add)"))
+  (parse-val "(;/add)"))
+
+
+;;; Child-declaration references (#/) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+assert(Equal (surf-child-ref ["add"]) (parse-type "#/add"))
+assert(Equal (surf-child-ref ["a" "b"]) (parse-type "#/a/b"))
+assert(Equal
+  (surf-tapp [(surf-child-ref ["vec"]) (surf-ref ["nat"])])
+  (parse-type "#/vec[nat]"))
+assert(Equal
+  (surf-tapp [(surf-child-ref ["uon" "kv"]) (surf-ref ["v"])])
+  (parse-type "#/uon/kv[v]"))
+;; = and #/ glue into one rune token when adjacent ("=#/"); the parser
+;; reassembles the face.  The parenthesized spelling works too.
+assert(Equal (surf-face "p" (surf-child-ref ["pt"]))
+  (parse-type "p=#/pt"))
+assert(Equal (surf-face "p" (surf-child-ref ["a" "b"]))
+  (parse-type "p=#/a/b"))
+assert(Equal
+  (surf-face "p" (surf-tapp [(surf-child-ref ["vec"]) (surf-ref ["nat"])]))
+  (parse-type "p=#/vec[nat]"))
+;; the autonamer takes the first cref segment
+assert(Equal (surf-face "pt" (surf-child-ref ["pt"]))
+  (parse-type "=#/pt"))
+assert(Equal (surf-face "p" (surf-child-ref ["pt"]))
+  (parse-type "p=(#/pt)"))
+;; a faced cref inside an anonymous row (the bracket absorbs "=#/")
+assert(Equal
+  (surf-trow [(surf-face "x" (surf-child-ref ["t"]))])
+  (parse-type "[x=#/t]"))
+
+assert(Equal (surf-child-ref ["add"]) (parse-val "#/add"))
+assert(Equal (surf-child-ref ["a" "b"]) (parse-val "#/a/b"))
+assert(Equal
+  (surf-app (surf-child-ref ["add"]) [(surf-lit 3)])
+  (parse-val "(#/add 3)"))
+assert(Equal
+  (surf-spec (surf-child-ref ["vec"]) [(surf-ref ["nat"])])
+  (parse-val "#/vec[nat]"))
+;; a paren absorbing the #/ rune is a zero-arg call
+assert(Equal
+  (surf-app (surf-child-ref ["add"]) [])
+  (parse-val "(#/add)"))
 
 
 ;;; Standalone > introduction ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -976,3 +1149,19 @@ assert(Eq 1 (Hd call-old-loop-err))
 
 
 (print "foil-sast tests passed")
+
+
+assert(Equal
+  (surf-app (surf-spec (surf-child-ref ["id"]) [(surf-ref ["nat"])]) [(surf-lit 3)])
+  (parse-val "| #/id[nat] 3"))
+assert(Equal
+  (surf-app (surf-spec (surf-cref ["id"]) [(surf-ref ["nat"])]) [(surf-lit 3)])
+  (parse-val "| ;/id[nat] 3"))
+
+assert(Equal
+  (surf-app (surf-child-ref ["id"]) [(surf-row [(surf-lit 3)])])
+  (parse-val "| #/id [3]"))
+
+assert(Equal
+  (surf-app (surf-spec (surf-child-ref ["id"]) [(surf-ref ["nat"])]) [(surf-lit 3)])
+  (parse-val "(#/id[nat] 3)"))

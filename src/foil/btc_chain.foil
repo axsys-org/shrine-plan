@@ -1,0 +1,440 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_crypto
+-* '/btc_types
+-* '/btc_block
+-* '/btc_b158
+
+'  Pure Bitcoin SPV header-chain and BIP-157 filter-header state machine.
+'
+'  Validates proof-of-work, median-time-past (BIP-113), mainnet 2016-block
+'  difficulty retargeting, cumulative chainwork fork choice, explicit reorg
+'  rollbacks (with automatic filter-header rewind), block locators, and
+'  BIP-157/158 filter header / cfilter verification. Zero I/O.
+
++  btc_map
+  '  Size-balanced binary search tree over nat keys returning standard maybe[v].
+  !! v
+  &  btc_map/empty
+     btc_map/node[v]
+
+  +  empty
+    @
+
+  +  node
+    @ sz=nat key=nat val=v l=btc_map[v] r=btc_map[v]
+
+  +  size
+    \ t=btc_map[v]
+    ^ nat
+    ? t
+     > ./empty 0
+     > n=btc_map/node[v] n.sz
+
+  +  mk
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    (btc_map/node[v] (add (inc (btc_map/size[v] l)) (btc_map/size[v] r)) key val l r)
+
+  +  sing
+    \ key=nat val=v
+    ^ btc_map[v]
+    (btc_map/mk[v] key val (btc_map/empty) (btc_map/empty))
+
+  +  rot_l
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    ? r
+     > ./empty (btc_map/mk[v] key val l r)
+     > n=btc_map/node[v] (btc_map/mk[v] n.key n.val (btc_map/mk[v] key val l n.l) n.r)
+
+  +  rot_r
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    ? l
+     > ./empty (btc_map/mk[v] key val l r)
+     > n=btc_map/node[v] (btc_map/mk[v] n.key n.val n.l (btc_map/mk[v] key val n.r r))
+
+  +  rot_ll
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    ? r
+     > ./empty (btc_map/mk[v] key val l r)
+     > n=btc_map/node[v]
+      ? n.l
+       > ./empty (btc_map/rot_l[v] key val l r)
+       > m=btc_map/node[v]
+        (btc_map/mk[v] m.key m.val (btc_map/mk[v] key val l m.l) (btc_map/mk[v] n.key n.val m.r n.r))
+
+  +  rot_rr
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    ? l
+     > ./empty (btc_map/mk[v] key val l r)
+     > n=btc_map/node[v]
+      ? n.r
+       > ./empty (btc_map/rot_r[v] key val l r)
+       > m=btc_map/node[v]
+        (btc_map/mk[v] m.key m.val (btc_map/mk[v] n.key n.val n.l m.l) (btc_map/mk[v] key val m.r r))
+
+  +  balance
+    \ key=nat val=v l=btc_map[v] r=btc_map[v]
+    ^ btc_map[v]
+    = ls (btc_map/size[v] l)
+      rs (btc_map/size[v] r)
+    ? (le (add ls rs) 1) (btc_map/mk[v] key val l r)
+    ? (ge rs (mul 4 ls))
+      ? r
+       > ./empty (btc_map/mk[v] key val l r)
+       > n=btc_map/node[v]
+        ? (lt (btc_map/size[v] n.l) (mul 2 (btc_map/size[v] n.r))) (btc_map/rot_l[v] key val l r)
+        (btc_map/rot_ll[v] key val l r)
+    ? (ge ls (mul 4 rs))
+      ? l
+       > ./empty (btc_map/mk[v] key val l r)
+       > n=btc_map/node[v]
+        ? (lt (btc_map/size[v] n.r) (mul 2 (btc_map/size[v] n.l))) (btc_map/rot_r[v] key val l r)
+        (btc_map/rot_rr[v] key val l r)
+    (btc_map/mk[v] key val l r)
+
+  +  put
+    \ key=nat val=v t=btc_map[v]
+    ^ btc_map[v]
+    ? t
+     > ./empty (btc_map/sing[v] key val)
+     > n=btc_map/node[v]
+      ? (lt key n.key) (btc_map/balance[v] n.key n.val (_ key val n.l) n.r)
+      ? (lt n.key key) (btc_map/balance[v] n.key n.val n.l (_ key val n.r))
+      (btc_map/mk[v] key val n.l n.r)
+
+  +  get
+    \ key=nat t=btc_map[v]
+    ^ maybe[v]
+    ? t
+     > ./empty ./none
+     > n=btc_map/node[v]
+      ? (lt key n.key) (_ key n.l)
+      ? (lt n.key key) (_ key n.r)
+      | ./some n.val
+
+  +  has
+    \ key=nat t=btc_map[v]
+    ^ bool
+    | maybe/is_some (btc_map/get[v] key t)
+
++  btc_chain
+  +  retarget_interval
+    ^ nat
+    2016
+
+  +  target_timespan
+    ^ nat
+    1209600
+
+  +  min_timespan
+    ^ nat
+    302400
+
+  +  max_timespan
+    ^ nat
+    4838400
+
+  +  entry
+    @ hash=nat height=nat header=btc_types/header chainwork=nat
+
+  +  block_ref
+    @ height=nat hash=nat
+
+  +  best_event
+    &  btc_chain/best_event/new
+       btc_chain/best_event/reorg_rollback
+    +  new
+      @ height=nat hash=nat
+    +  reorg_rollback
+      @ last_common_height=nat last_common_hash=nat
+        stale=row[btc_chain/block_ref]
+        new_height=nat new_hash=nat
+
+  +  state
+    @ net=btc_types/network
+      pow_limit=nat
+      headers=btc_map[btc_chain/entry]
+      active=btc_map[nat]
+      best_height=nat
+      best_hash=nat
+      best_work=nat
+      filter_headers=btc_map[nat]
+      best_filter_height=nat
+      has_filter_genesis=bool
+
+  +  init
+    '  Initialize header chain with the selected network genesis block at height 0.
+    \ net=btc_types/network
+    ^ btc_chain/state
+    = hdr (btc_block/genesis_header net)
+      h (btc_block/header_hash hdr)
+      work (btc_block/header_work hdr.bits)
+      ent (btc_chain/entry h 0 hdr work)
+      hdrs (btc_map/put[btc_chain/entry] h ent (btc_map/empty))
+      act (btc_map/put[nat] 0 h (btc_map/empty))
+      limit (btc_block/pow_limit_target net)
+    | btc_chain/state net limit hdrs act 0 h work (btc_map/empty) 0 ./false
+
+  +  header_by_hash
+    \ h=nat st=btc_chain/state
+    ^ maybe[btc_chain/entry]
+    | btc_map/get[btc_chain/entry] h st.headers
+
+  +  hash_by_height
+    '  Canonical active-chain block hash at height, or .none if above tip.
+    \ height=nat st=btc_chain/state
+    ^ maybe[nat]
+    ? (gt height st.best_height) ./none
+    | btc_map/get[nat] height st.active
+
+  +  header_by_height
+    '  Canonical active-chain header entry at height, or .none if above tip.
+    \ height=nat st=btc_chain/state
+    ^ maybe[btc_chain/entry]
+    > {./some h=_} (btc_chain/hash_by_height height st) ./none
+    | btc_chain/header_by_hash h st
+
+  +  filter_header_by_height
+    '  Verified BIP-157 filter header at height on the active chain, or .none.
+    \ height=nat st=btc_chain/state
+    ^ maybe[nat]
+    ? (not (st.has_filter_genesis)) ./none
+    ? (gt height st.best_filter_height) ./none
+    | btc_map/get[nat] height st.filter_headers
+
+  +  next_filter_sync_height
+    '  Height from which BIP-157 filter headers still need to be synced.
+    \ st=btc_chain/state
+    ^ nat
+    ? (not (st.has_filter_genesis)) 0
+    | st.best_filter_height.inc
+
+  +  filters_caught_up
+    \ st=btc_chain/state
+    ^ bool
+    ? (not (st.has_filter_genesis)) ./false
+    | ge st.best_filter_height st.best_height
+
+  +  is_synced
+    '  True iff both header chain and BIP-157 filter headers have reached peer_height.
+    \ peer_height=nat st=btc_chain/state
+    ^ bool
+    ? (lt st.best_height peer_height) ./false
+    | btc_chain/filters_caught_up st
+
+  '  --- Ancestor walk, MTP (BIP-113), and difficulty retargeting ---
+
+  +  ancestor_steps
+    '  Walk back steps parents from hash in st.headers.
+    \ h=nat steps=nat st=btc_chain/state
+    ^ maybe[btc_chain/entry]
+    % cur=nat h rem=nat steps
+    ^ maybe[btc_chain/entry]
+    > {./some ent=_} (btc_chain/header_by_hash cur st) ./none
+    ? (eq rem 0) (./some ent)
+    | _ ent.header.prev_block rem.dec
+
+  +  median_time_past
+    '  Median timestamp of up to 11 ancestors starting at h (BIP-113).
+    \ h=nat st=btc_chain/state
+    ^ nat
+    = times
+        % cur=nat h count=nat 0 acc=list[nat] ./nil
+        ^ row[nat]
+        ? (eq count 11) acc.row
+        > {./some ent=_} (btc_chain/header_by_hash cur st) acc.row
+        = next_acc (list/cons[nat] ent.header.timestamp acc)
+        ? (eq ent.height 0) next_acc.row
+        | _ ent.header.prev_block count.inc next_acc
+      sorted (btc_b158/sort_nats times)
+    ? (eq sorted.len 0) 0
+    | sorted.at((div sorted.len 2))
+
+  +  compute_retarget_bits
+    '  Bitcoin mainnet 2016-block retarget calculation (with 1/4x..4x clamping).
+    \ prev_bits=nat prev_ts=nat first_ts=nat pow_limit=nat
+    ^ either[str nat]
+    > {./ok old_target=_} (btc_block/bits_to_target prev_bits) (./err "invalid prev bits")
+    = raw_span (? (gt prev_ts first_ts) (sub prev_ts first_ts) 0)
+      clamped_lo (? (lt raw_span btc_chain/min_timespan) btc_chain/min_timespan raw_span)
+      clamped (? (gt clamped_lo btc_chain/max_timespan) btc_chain/max_timespan clamped_lo)
+      scaled (div (mul old_target clamped) btc_chain/target_timespan)
+      capped (? (gt scaled pow_limit) pow_limit scaled)
+    | ./ok (btc_block/target_to_bits capped)
+
+  +  check_difficulty
+    \ parent=btc_chain/entry hdr=btc_types/header st=btc_chain/state
+    ^ either[str bool]
+    ? st.net
+     > ./regtest (./ok ./true)
+     > ./mainnet
+      = h parent.height.inc
+      ? (not (eq (mod h btc_chain/retarget_interval) 0))
+        ? (eq hdr.bits parent.header.bits) (./ok ./true)
+        | ./err "unexpected mainnet difficulty bits"
+      > {./some first=_} (btc_chain/ancestor_steps parent.hash (dec btc_chain/retarget_interval) st)
+        (./err "missing retarget window ancestor")
+      ? (btc_chain/compute_retarget_bits parent.header.bits parent.header.timestamp first.header.timestamp st.pow_limit)
+       > {./err why=_} (./err why)
+       > {./ok want_bits=_}
+        ? (eq hdr.bits want_bits) (./ok ./true)
+        | ./err "mainnet retarget bits mismatch"
+
+  '  --- Reorg reconciliation ---
+
+  +  reconcile_reorg
+    '  Walk back from old best and new tip to find last common ancestor, update
+    '  active_hashes, rewind filter headers above fork point, and emit reorg_rollback.
+    \ new_ent=btc_chain/entry hdrs=btc_map[btc_chain/entry] st=btc_chain/state
+    ^ {* state=btc_chain/state event=btc_chain/best_event}
+    = find_lca
+        % oh=nat st.best_height oc=nat st.best_hash
+          nh=nat new_ent.height nc=nat new_ent.hash
+          stale=list[btc_chain/block_ref] ./nil
+          added=list[btc_chain/block_ref] ./nil
+        ^ {* lca_h=nat lca_hash=nat stale=row[btc_chain/block_ref] added=row[btc_chain/block_ref]}
+        ? (and (eq oh nh) (btc_bytes/eq_bar oc nc))
+          [oh oc stale.row.rev added.row]
+        ? (gt oh nh)
+          > {./some oent=_} (btc_map/get[btc_chain/entry] oc hdrs) [oh oc stale.row.rev added.row]
+          | _ oh.dec oent.header.prev_block nh nc (list/cons[btc_chain/block_ref] (btc_chain/block_ref oh oc) stale) added
+        ? (gt nh oh)
+          > {./some nent=_} (btc_map/get[btc_chain/entry] nc hdrs) [oh oc stale.row.rev added.row]
+          | _ oh oc nh.dec nent.header.prev_block stale (list/cons[btc_chain/block_ref] (btc_chain/block_ref nh nc) added)
+        > {./some oent=_} (btc_map/get[btc_chain/entry] oc hdrs) [oh oc stale.row.rev added.row]
+        > {./some nent=_} (btc_map/get[btc_chain/entry] nc hdrs) [oh oc stale.row.rev added.row]
+        | _ oh.dec oent.header.prev_block nh.dec nent.header.prev_block
+            (list/cons[btc_chain/block_ref] (btc_chain/block_ref oh oc) stale)
+            (list/cons[btc_chain/block_ref] (btc_chain/block_ref nh nc) added)
+      {* lca_h=_ lca_hash=_ stale=_ added=_} find_lca
+      next_active
+        % i=nat 0 act=btc_map[nat] st.active
+        ^ btc_map[nat]
+        ? (eq i added.len) act
+        = b added.at(i)
+        | _ i.inc (btc_map/put[nat] b.height b.hash act)
+      next_fh (? (gt st.best_filter_height lca_h) lca_h st.best_filter_height)
+      next_st
+        | btc_chain/state st.net st.pow_limit hdrs next_active
+            new_ent.height new_ent.hash new_ent.chainwork
+            st.filter_headers next_fh st.has_filter_genesis
+      ev (btc_chain/best_event/reorg_rollback lca_h lca_hash stale new_ent.height new_ent.hash)
+    [next_st ev]
+
+  +  add_header
+    '  Validate and insert one block header; update active tip & emit event on new best work.
+    \ hdr=btc_types/header st=btc_chain/state
+    ^ either[str {* state=btc_chain/state event=maybe[btc_chain/best_event]}]
+    = h (btc_block/header_hash hdr)
+    ? (btc_map/has[btc_chain/entry] h st.headers) (./ok (* st ./none))
+    > {./some parent=_} (btc_chain/header_by_hash hdr.prev_block st) (./err "unknown parent header")
+    ? (not (btc_block/check_pow hdr st.pow_limit)) (./err "header fails proof of work")
+    = mtp (btc_chain/median_time_past parent.hash st)
+    ? (le hdr.timestamp mtp) (./err "header timestamp <= median time past")
+    ? (btc_chain/check_difficulty parent hdr st)
+     > {./err why=_} (./err why)
+     > {./ok _}
+      = work (btc_block/header_work hdr.bits)
+      ? (eq work 0) (./err "zero block work")
+      = height parent.height.inc
+        total_work (add parent.chainwork work)
+        ent (btc_chain/entry h height hdr total_work)
+        hdrs (btc_map/put[btc_chain/entry] h ent st.headers)
+      ? (le total_work st.best_work)
+        | ./ok (* st.set_headers(hdrs) ./none)
+      ? (btc_bytes/eq_bar hdr.prev_block st.best_hash)
+        = act (btc_map/put[nat] height h st.active)
+          next_st
+            | btc_chain/state st.net st.pow_limit hdrs act height h total_work
+                st.filter_headers st.best_filter_height st.has_filter_genesis
+        | ./ok (* next_st (./some (btc_chain/best_event/new height h)))
+      = {* reorg_st=_ reorg_ev=_} (btc_chain/reconcile_reorg ent hdrs st)
+      | ./ok (* reorg_st (./some reorg_ev))
+
+  +  add_headers
+    '  Ingest a batch of headers in order, collecting emitted best-chain events.
+    \ hdrs=row[btc_types/header] st=btc_chain/state
+    ^ either[str {* state=btc_chain/state events=row[btc_chain/best_event]}]
+    % i=nat 0 cur=btc_chain/state st evs=list[btc_chain/best_event] ./nil
+    ^ either[str {* state=btc_chain/state events=row[btc_chain/best_event]}]
+    ? (eq i hdrs.len) (./ok (* cur evs.row.rev))
+    ? (btc_chain/add_header hdrs.at(i) cur)
+     > {./err why=_} (./err why)
+     > {./ok pair=_}
+      = {* next=_ mev=_} pair
+        next_evs
+          ? mev
+           > ./none evs
+           > {./some e=_} (list/cons[btc_chain/best_event] e evs)
+      | _ i.inc next next_evs
+
+  +  block_locator
+    '  Build a standard Bitcoin P2P block locator (10 tips, then exponential backoff to genesis).
+    \ st=btc_chain/state
+    ^ row[nat]
+    % h=nat st.best_height step=nat 1 count=nat 0 acc=list[nat] ./nil
+    ^ row[nat]
+    = entry_h
+        > {./some bh=_} (btc_chain/hash_by_height h st) st.best_hash
+        bh
+      next_acc (list/cons[nat] entry_h acc)
+    ? (eq h 0) next_acc.row.rev
+    = next_step (? (ge count 9) (mul step 2) 1)
+      next_h (? (gt h next_step) (sub h next_step) 0)
+    | _ next_h next_step count.inc next_acc
+
+  '  --- BIP-157 filter-header chain & cfilter verification ---
+
+  +  apply_cfheaders
+    '  Validate and append a BIP-157 cfheaders batch starting at start_height on the active chain.
+    \ start_height=nat msg=btc_types/cfheaders_msg st=btc_chain/state
+    ^ either[str btc_chain/state]
+    ? (not (eq msg.filter_type 0)) (./err "unsupported filter type")
+    = count msg.filter_hashes.len
+    ? (eq count 0) (./err "empty cfheaders batch")
+    = stop_height (sub (add start_height count) 1)
+    > {./some want_stop=_} (btc_chain/hash_by_height stop_height st) (./err "cfheaders stop height above active tip")
+    ? (not (btc_bytes/eq_bar msg.stop_hash want_stop)) (./err "cfheaders stop_hash mismatch")
+    = expected_prev=either[str nat]
+        ? (eq start_height 0) (./ok (btc_bytes/zeros 32))
+        > {./some pf=_} (btc_chain/filter_header_by_height start_height.dec st) (./err "missing previous filter header")
+        | ./ok pf
+    ? expected_prev
+     > {./err why=_} (./err why)
+     > {./ok want_prev=_}
+      ? (not (btc_bytes/eq_bar msg.prev_filter_header want_prev)) (./err "cfheaders prev_filter_header mismatch")
+      = {* next_fhs=_ _}
+          % i=nat 0 prev=nat want_prev fhs=btc_map[nat] st.filter_headers
+          ^ {* fhs=btc_map[nat] last=nat}
+          ? (eq i count) (* fhs prev)
+          = fhash msg.filter_hashes.at(i)
+            fh (btc_crypto/hash256 (btc_bytes/cat fhash prev))
+            h (add start_height i)
+          | _ i.inc fh (btc_map/put[nat] h fh fhs)
+        next_best (? (gt stop_height st.best_filter_height) stop_height st.best_filter_height)
+        next_has (or st.has_filter_genesis (eq start_height 0))
+      | ./ok (btc_chain/state st.net st.pow_limit st.headers st.active
+                st.best_height st.best_hash st.best_work
+                next_fhs next_best next_has)
+
+  +  verify_cfilter
+    '  Verify a BIP-157 cfilter against the active chain hash and authenticated filter header.
+    \ height=nat msg=btc_types/cfilter_msg st=btc_chain/state
+    ^ either[str nat]
+    ? (not (eq msg.filter_type 0)) (./err "unsupported filter type")
+    > {./some want_bh=_} (btc_chain/hash_by_height height st) (./err "cfilter height above active tip")
+    ? (not (btc_bytes/eq_bar msg.block_hash want_bh)) (./err "cfilter block_hash mismatch")
+    > {./some want_fh=_} (btc_chain/filter_header_by_height height st) (./err "filter header not synced for height")
+    = prev_fh
+        ? (eq height 0) (btc_bytes/zeros 32)
+        > {./some pf=_} (btc_chain/filter_header_by_height height.dec st) (btc_bytes/zeros 32)
+        pf
+      got_fh (btc_b158/filter_header msg.filter prev_fh)
+    ? (not (btc_bytes/eq_bar got_fh want_fh)) (./err "cfilter fails filter-header commitment")
+    | ./ok msg.filter
