@@ -463,11 +463,13 @@
    ' --- Live actor machinery ---
 
    + poll_tick
-     @
+     @ seq=nat
    + prov_msg
      @ ev=gw_provider/event
+   + conn_res
+     @ ok=bool
    + bridge_stop
-     @
+     @ seq=nat
 
    + task
      & feet/reply
@@ -476,6 +478,7 @@
        runtime_reload/foot
        gw_mesa/poll_tick
        gw_mesa/prov_msg
+       gw_mesa/conn_res
 
    + write_job
      @ target=path
@@ -498,6 +501,7 @@
      @ core=gw_mesa/core
        queue=row[gw_mesa/write_job]
        connected=bool
+       connecting=bool
        stopping=bool
 
    + try_prov_ev_a
@@ -552,18 +556,18 @@
            > ./none (_ 0)
 
    + poller_actor
-     \ interval_ms=nat self=nat
+     \ interval_s=nat self=nat
      ^ nat
      = ;{* _ caps=_} | Recv[nat] 0
        target        caps.at(0)
-       tick          gw_mesa/poll_tick
-     % ignored=nat 0
+     % seq=nat 1
      ^ nat
-     ; (Sleep interval_ms)
-     = ;ok | Try (\ x=nat (Send target tick)) 0
+     ; (Sleep interval_s)
+     = msg | gw_mesa/poll_tick seq
+       ;ok | Try (\ x=nat (Send target msg)) 0
      ? ok
        > {./err _} (CloseHandle target)
-       > {./ok _} (_ 0)
+       > {./ok _} (_ seq.inc)
 
    + job_writ
      \ job=:/write_job
@@ -607,7 +611,7 @@
      \ cfg=:/rt_cfg
      ^ nat
      = home=path [cfg.self 'io 'mesa]
-       qry       | feet/query/peek ./y ./none home
+       qry       | feet/query/peek ./z ./none home
      | Send cfg.parent (feet/request '/gw/mesa qry)
 
    + on_committed
@@ -648,23 +652,37 @@
      ; (:/request_mesa_peek cfg)
      | :/enqueue_acts cfg out.acts st.set_core(out.core)
 
-   + try_connect
+   + connect_actor
+     \ host=str port=nat self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       target        caps.at(0)
+       btc           caps.at(1)
+       msg           | btc_foot/msg/connect host port
+     ; (SendCaps btc msg [0])
+     = ;{* ans=_ r_caps=_} | Recv[either[str nat]] 0
+     ; (btc_foot/close_caps r_caps)
+     = ;ok
+       ? ans
+         > {./ok _} ./true
+         > {./err why=_}
+           ; (Trace (* "gw_mesa: btc connect failed" why) 0)
+           ./false
+     ; (Try (\ x=nat (Send target (:/conn_res ok))) 0)
+     ; (CloseHandle btc)
+     | CloseHandle target
+
+   + start_connect
      \ cfg=:/rt_cfg
-     ^ bool
-     = msg | btc_foot/msg/connect cfg.btc_host cfg.btc_port
-     ; (SendCaps cfg.btc msg [0])
-     = ;{* ans=_ caps=_} | Recv[either[str nat]] 0
-     ; (btc_foot/close_caps caps)
-     ? ans
-       > {./ok _} ./true
-       > {./err why=_}
-         ; (Trace (* "gw_mesa: btc connect failed" why) 0)
-         ./false
+     ^ nat
+     = ;worker | Spawn (:/connect_actor cfg.btc_host cfg.btc_port)
+     ; (SendCaps worker 0 [0 cfg.btc])
+     | CloseHandle worker
 
    + shutdown
      \ cfg=:/rt_cfg
      ^ nat
-     = stop_b gw_mesa/bridge_stop
+     = stop_b | gw_mesa/bridge_stop 1
      ; (Try (\ x=nat (Send cfg.prov gw_provider/cmd_stop)) 0)
      ; (Try (\ x=nat (Send cfg.btc btc_foot/cmd_stop)) 0)
      ; (Try (\ x=nat (Send cfg.ev_bridge stop_b)) 0)
@@ -677,19 +695,25 @@
      \ cfg=:/rt_cfg msg=:/task st=:/rt_state
      ^ maybe[gw_mesa/rt_state]
      ? msg
-       > reply=feet/reply (./some (:/on_reply cfg reply st))
+       > reply=feet/reply
+         = ;next | :/on_reply cfg reply st
+         | ./some next
        > {feet/fact _ binding=_}
-         = next | :/on_gw_fact cfg binding st
+         = ;next | :/on_gw_fact cfg binding st
          ? next.stopping ./none
          | ./some next
        > {gw_mesa/prov_msg ev=_}
-         = out | :/on_event cfg.self ev st.core
-         | ./some (:/enqueue_acts cfg out.acts st.set_core(out.core))
+         = out   | :/on_event cfg.self ev st.core
+           ;next | :/enqueue_acts cfg out.acts st.set_core(out.core)
+         | ./some next
+       > {gw_mesa/conn_res ok=_}
+         | ./some st.set_connected(ok).set_connecting(./false)
        > tick=gw_mesa/poll_tick
          ? st.stopping ./none
-         = ;conn (? st.connected ./true (:/try_connect cfg))
+         = need | and (not st.connected) (not st.connecting)
+         ; (? need (:/start_connect cfg) 0)
          ; (:/request_mesa_peek cfg)
-         | ./some st.set_connected(conn)
+         | ./some (? need st.set_connecting(./true) st)
      | ./some st
 
    + init_mesa_slot
@@ -720,16 +744,16 @@
        ;evb      | Spawn :/ev_bridge_loop
      ; (SendCaps evb 0 [0])
      = ;prov    | gw_provider/start btc evb
-       ;poller  | Spawn (:/poller_actor 250)
+       ;poller  | Spawn (:/poller_actor 1)
      ; (SendCaps poller 0 [0])
      = cfg | :/rt_cfg world init.parent btc prov evb poller host port
-     = ;conn    | :/try_connect cfg
-       c0       | :/core_init dom
+     ; (:/start_connect cfg)
+     = c0       | :/core_init dom
        ctrl_out | :/intake_control world init.ax c0
        acts0    [(:/init_mesa_slot world dom)].weld(ctrl_out.acts)
        no_q     row[gw_mesa/write_job]/empty
-       st0      | :/rt_state ctrl_out.core no_q conn ./false
-       st1      | :/enqueue_acts cfg acts0 st0
+       st0      | :/rt_state ctrl_out.core no_q ./false ./true ./false
+       ;st1     | :/enqueue_acts cfg acts0 st0
      ; (:/request_mesa_peek cfg)
      % st=:/rt_state st1
      ^ nat
