@@ -122,10 +122,12 @@ class RuntimeTests(unittest.TestCase):
                 os.utime(dep, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                 changed = run()
                 self.assertEqual(changed['artifact_cache']['compiled'], 2)
+                self.assertEqual(sorted(changed['artifact_cache']['dirty']), ['profile_dep', 'profile_suite'])
                 values(changed, 42)
                 fixtures(root, 41, 2, 'native')
                 changed = run()
                 self.assertEqual(changed['artifact_cache']['compiled'], 1)
+                self.assertEqual(changed['artifact_cache']['dirty'], ['profile_suite'])
                 values(changed, 43)
                 # A source deletion fails atomically, preserving the old pointer.
                 committed = current()

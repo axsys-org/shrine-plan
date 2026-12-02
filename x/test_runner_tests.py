@@ -109,6 +109,27 @@ class ProtocolTests(unittest.TestCase):
         serial = runner.plan_work_items(native + slow, jobs=1)
         self.assertEqual(len(serial), 2)
 
+    def test_dirty_event_parsing(self):
+        import test_artifact_cache as cache
+        log = '("TEST-DIRTY" "stdlib/json")\n("TEST-DIRTY" "tests/json")\n("TEST-CACHE" "2" "144")\n'
+        dirty = [runner.decode_atom(m.group(1)) for m in cache.DIRTY_EVENT.finditer(log)]
+        self.assertEqual(dirty, ['stdlib/json', 'tests/json'])
+        self.assertTrue(runner.verdict(log + runner.DONE + '\n', 0)[0])
+
+    def test_lpt_balancing_separates_heavy_native_suites_and_orders_heavy_first(self):
+        native = [dict(name=f'foil:tests/{n}', kind='native', target=f'tests/{n}', group='native',
+                       fast=True, timeout=1800, category='foil')
+                  for n in ('mesa_foot', 'mesa_run', 'a', 'b', 'c', 'd', 'e', 'f')]
+        heavy = dict(name='foil-schemagen-tests', kind='reaver', target='foil-schemagen-tests',
+                     group='foil-schemagen-tests', fast=True, timeout=900, category='reaver')
+        tiny = dict(name='actor-smoke-tests', kind='reaver', target='actor-smoke-tests',
+                    group='actor-smoke-tests', fast=True, timeout=900, category='reaver')
+        planned = runner.plan_work_items([tiny] + native + [heavy], jobs=4)
+        self.assertEqual(planned[0][0]['name'], 'foil-schemagen-tests')
+        self.assertEqual(planned[-1][0]['name'], 'actor-smoke-tests')
+        shards = [set(s['target'] for s in ss) for ss in planned if ss[0]['kind'] == 'native']
+        self.assertFalse(any({'tests/mesa_foot', 'tests/mesa_run'} <= s for s in shards))
+
     def test_doctests_count_and_locate_the_frozen_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -236,6 +257,27 @@ class ProtocolTests(unittest.TestCase):
                 [sys.executable, '-c', 'raise SystemExit(9)'], path, '', 5)
             self.assertTrue(completed)
             self.assertEqual(code, 9)
+
+    def test_run_process_retries_native_window_aslr_collision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            marker = path / 'attempts'
+            script = (
+                'from pathlib import Path; import sys\n'
+                f'm = Path({str(marker)!r})\n'
+                'n = int(m.read_text()) if m.exists() else 0\n'
+                'm.write_text(str(n + 1))\n'
+                'if n < 2:\n'
+                '    sys.stderr.write("wisp: cannot open native store ./snap: '
+                'native address window 0x7a0000000000 is unavailable; close conflicting mappings or use a fresh process\\n")\n'
+                '    raise SystemExit(1)\n'
+                'print("RECOVERED")\n'
+            )
+            code, completed, _ = runner.run_process([sys.executable, '-c', script], path, '', 5)
+            self.assertTrue(completed)
+            self.assertEqual(code, 0)
+            self.assertEqual(int(marker.read_text()), 3)
+            self.assertIn('RECOVERED', (path / 'out.log').read_text())
 
     def test_inventory_has_unique_names(self):
         suites = runner.inventory()

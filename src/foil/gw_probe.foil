@@ -1,0 +1,362 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_types
+-* '/btc_tx
+-* '/btc_block
+-* '/btc_b158
+-* '/btc_chain
+-* '/btc_foot
+-* '/gw_pass
+-* '/gw_verify
+-* '/gw_provider
+
+' Live TCP control harness driving gw_provider over btc_foot against a
+' local bitcoind -regtest node for x/check-gw-regtest.
+
++ gw_probe
+  + ev_cmd
+    & gw_probe/ev_cmd/drain
+      gw_probe/ev_cmd/stop
+    + drain
+      @
+    + stop
+      @
+
+  + cmd_drain
+    ^ gw_probe/ev_cmd
+    ./drain
+
+  + cmd_stop_ev
+    ^ gw_probe/ev_cmd
+    ./stop
+
+  + bool_word
+    \ b=bool
+    ^ str
+    ? b "true"
+    "false"
+
+  + bool_digit
+    \ b=bool
+    ^ str
+    ? b "1"
+    "0"
+
+  + fmt_accept
+    \ ticket=nat
+      who=nat
+      life=nat
+      rift=nat
+      key=nat
+      tip=gw_pass/sont
+      th=nat
+      seen=nat
+    ^ str
+    = t_s   | nat/show ticket
+      w_s   | btc_bytes/to_hex who
+      l_s   | nat/show life
+      r_s   | nat/show rift
+      k_s   | btc_bytes/to_hex key
+      tx_s  | btc_bytes/hash_to_display_hex tip.txid
+      v_s   | nat/show tip.vout
+      o_s   | nat/show tip.off
+      h_s   | nat/show th
+      sn_s  | btc_bytes/hash_to_display_hex seen
+      p1    | str/cat_all ["ACCEPT ticket=" t_s " who=" w_s]
+      p2    | str/cat_all [" life=" l_s " rift=" r_s " key=" k_s]
+      p3    | str/cat_all [" tip=" tx_s ":" v_s ":" o_s]
+      p4    | str/cat_all [" height=" h_s " seen=" sn_s]
+    | str/cat_all [p1 p2 p3 p4]
+
+  + format_event
+    \ ev=gw_provider/event
+    ^ str
+    ? ev
+      > {./ready ok=_ h=_ bh=_}
+        = w  | gw_probe/bool_word ok
+          hs | nat/show h
+          bs | btc_bytes/hash_to_display_hex bh
+        | str/cat_all ["READY " w " height=" hs " hash=" bs]
+      > {./accept tk=_ who=_ l=_ r=_ k=_ _ _ tip=_ th=_ sn=_ _}
+        | gw_probe/fmt_accept tk who l r k tip th sn
+      > {./reject tk=_ who=_ reason=_}
+        = ts | nat/show tk
+          ws | btc_bytes/to_hex who
+        | str/cat_all ["REJECT ticket=" ts " who=" ws " reason=" reason]
+      > {./unavailable tk=_ who=_ reason=_}
+        = ts | nat/show tk
+          ws | btc_bytes/to_hex who
+          hd | str/cat_all ["UNAVAILABLE ticket=" ts " who=" ws]
+        | str/cat_all [hd " reason=" reason]
+      > {./withdraw who=_ reason=_}
+        = ws | btc_bytes/to_hex who
+        | str/cat_all ["WITHDRAW who=" ws " reason=" reason]
+      > {./refresh_evidence who=_ pb=_ l=_ r=_ k=_}
+        = ws | btc_bytes/to_hex who
+          ls | nat/show l
+          rs | nat/show r
+          ks | btc_bytes/to_hex k
+          ps | nat/show (btc_bytes/len pb)
+          p1 | str/cat_all ["REFRESH who=" ws " life=" ls " rift=" rs]
+        | str/cat_all [p1 " key=" ks " pass_len=" ps]
+
+  + try_event_a
+    \ msg=any
+    ^ maybe[str]
+    ? (gw_provider/event/ready/try_from_pail msg)
+      > {./some e=_} (./some (gw_probe/format_event e))
+      > ./none
+        ? (gw_provider/event/accept/try_from_pail msg)
+          > {./some e=_} (./some (gw_probe/format_event e))
+          > ./none
+            ? (gw_provider/event/reject/try_from_pail msg)
+              > {./some e=_} (./some (gw_probe/format_event e))
+              > ./none ./none
+
+  + try_event_b
+    \ msg=any
+    ^ maybe[str]
+    ? (gw_provider/event/unavailable/try_from_pail msg)
+      > {./some e=_} (./some (gw_probe/format_event e))
+      > ./none
+        ? (gw_provider/event/withdraw/try_from_pail msg)
+          > {./some e=_} (./some (gw_probe/format_event e))
+          > ./none
+            ? (gw_provider/event/refresh_evidence/try_from_pail msg)
+              > {./some e=_} (./some (gw_probe/format_event e))
+              > ./none ./none
+
+  + try_event
+    \ msg=any
+    ^ maybe[str]
+    ? (gw_probe/try_event_a msg)
+      > {./some s=_} (./some s)
+      > ./none (gw_probe/try_event_b msg)
+
+  + reply_str_if
+    \ caps=row[nat] out=str
+    ^ nat
+    ? (eq caps.len 0) 0
+    | btc_foot/reply_once[str] caps.at(0) out
+
+  + ev_collector
+    \ self=nat
+    ^ nat
+    % lines=list[str] ./nil
+    ^ nat
+    = ;{* msg=_ caps=_} | Recv[any] 0
+    ? (gw_probe/try_event msg)
+      > {./some line=_}
+        ; (btc_foot/close_caps caps)
+        | _ (list/cons[str] line lines)
+      > ./none
+        ? (gw_probe/ev_cmd/drain/try_from_pail msg)
+          > {./some _}
+            = out | str/join ";" lines.row.rev
+            ; (gw_probe/reply_str_if caps out)
+            | _ ./nil
+          > ./none
+            ; (btc_foot/close_caps caps)
+            0
+
+  + read_line
+    \ fd=nat buf=str
+    ^ {* line=maybe[str] rest=str}
+    % cur=str buf
+    ^ {* line=maybe[str] rest=str}
+    ? (str/find (str/from_atom 10) cur)
+      > {./some idx=_}
+        = raw   cur.slice(0 idx)
+          clean | str/trim_ascii raw
+          rem   cur.slice(idx.inc sub(cur.len idx.inc))
+        (* (./some clean) rem)
+      > ./none
+        = ;got | Try (\ ignored=nat (Read fd 16384)) 0
+        ? got
+          > {./err _} (* ./none cur)
+          > {./ok chunk=_}
+            ? (eq chunk 0) (* ./none cur)
+            = text | btc_bytes/to_str chunk
+            | _ cur.cat(text)
+
+  + write_line
+    \ fd=nat text=str
+    ^ nat
+    = nl  | str/from_atom 10
+      bar | btc_bytes/from_str (str/cat_all [text nl])
+    ; (Try (\ b=nat (Write fd b)) bar)
+    0
+
+  + cmd_status
+    \ prov=nat
+    ^ {* reply=str quit=bool}
+    ; (SendCaps prov gw_provider/cmd_get_status [0])
+    = ;{* st=_ caps=_} | Recv[gw_provider/status] 0
+    ; (btc_foot/close_caps caps)
+    = sy  | gw_probe/bool_digit st.synced
+      bh  | nat/show st.best_height
+      hsh | btc_bytes/hash_to_display_hex st.best_hash
+      tr  | nat/show st.tracked_count
+      inf | nat/show st.inflight_count
+      p1  | str/cat_all ["OK synced=" sy " best_height=" bh]
+      p2  | str/cat_all [" best_hash=" hsh " tracked=" tr]
+      txt | str/cat_all [p1 p2 " inflight=" inf]
+    (* txt ./false)
+
+  + cmd_events
+    \ evc=nat
+    ^ {* reply=str quit=bool}
+    ; (SendCaps evc gw_probe/cmd_drain [0])
+    = ;{* evtxt=_ caps=_} | Recv[str] 0
+    ; (btc_foot/close_caps caps)
+    = out | str/cat_all ["OK " evtxt]
+    (* out ./false)
+
+  + cmd_verify
+    \ prov=nat parts=row[str]
+    ^ {* reply=str quit=bool}
+    ? (lt parts.len 4)
+      (* "ERR usage: VERIFY ticket who_hex pass_hex" ./false)
+    > {./some tk=_} (nat/parse parts.at(1)) (* "ERR bad ticket" ./false)
+    > {./ok who=_} (btc_bytes/from_hex parts.at(2))
+      (* "ERR bad who hex" ./false)
+    > {./ok pb=_} (btc_bytes/from_hex parts.at(3))
+      (* "ERR bad pass hex" ./false)
+    = req | gw_provider/msg/verify tk who pb ./none ./none ./none
+    ; (Send prov req)
+    = ok=str "OK"
+    (* ok ./false)
+
+  + cmd_verify_claimed
+    \ prov=nat parts=row[str]
+    ^ {* reply=str quit=bool}
+    ? (lt parts.len 7)
+      (* "ERR usage: VERIFY_CLAIMED tk who life rift key pass" ./false)
+    > {./some tk=_} (nat/parse parts.at(1)) (* "ERR bad ticket" ./false)
+    > {./ok who=_} (btc_bytes/from_hex parts.at(2))
+      (* "ERR bad who hex" ./false)
+    > {./some l=_} (nat/parse parts.at(3)) (* "ERR bad life" ./false)
+    > {./some r=_} (nat/parse parts.at(4)) (* "ERR bad rift" ./false)
+    > {./ok k=_} (btc_bytes/from_hex parts.at(5))
+      (* "ERR bad key hex" ./false)
+    > {./ok pb=_} (btc_bytes/from_hex parts.at(6))
+      (* "ERR bad pass hex" ./false)
+    = req
+      | gw_provider/msg/verify tk who pb (./some l) (./some r)
+        (./some k)
+    ; (Send prov req)
+    = ok=str "OK"
+    (* ok ./false)
+
+  + cmd_cancel
+    \ prov=nat parts=row[str]
+    ^ {* reply=str quit=bool}
+    ? (lt parts.len 2) (* "ERR missing ticket" ./false)
+    > {./some tk=_} (nat/parse parts.at(1)) (* "ERR bad ticket" ./false)
+    ; (Send prov (gw_provider/msg/cancel tk))
+    = ok=str "OK"
+    (* ok ./false)
+
+  + cmd_add_public
+    \ prov=nat parts=row[str]
+    ^ {* reply=str quit=bool}
+    ? (lt parts.len 2) (* "ERR missing who_hex" ./false)
+    > {./ok who=_} (btc_bytes/from_hex parts.at(1))
+      (* "ERR bad who hex" ./false)
+    ; (Send prov (gw_provider/msg/add_known_public who))
+    = ok=str "OK"
+    (* ok ./false)
+
+  + cmd_ingest_own
+    \ prov=nat parts=row[str]
+    ^ {* reply=str quit=bool}
+    ? (lt parts.len 4)
+      = msg=str "ERR usage: INGEST_OWN who_hex base_pass_hex entry_hex"
+      (* msg ./false)
+    > {./ok who=_} (btc_bytes/from_hex parts.at(1))
+      (* "ERR bad who hex" ./false)
+    > {./ok pb=_} (btc_bytes/from_hex parts.at(2))
+      (* "ERR bad pass hex" ./false)
+    > {./ok eb=_} (btc_bytes/from_hex parts.at(3))
+      (* "ERR bad entry hex" ./false)
+    ? (gw_pass/parse_entry (btc_bytes/cur_of eb))
+      > {./err why=_} (* (str/cat_all ["ERR " why]) ./false)
+      > {./ok pair=_}
+        = {* ent=_ c1=_} pair
+        ? (not (btc_bytes/at_end c1))
+          (* "ERR trailing bytes in entry" ./false)
+        ; (Send prov (gw_provider/msg/ingest_own who pb ent))
+        = ok=str "OK"
+        (* ok ./false)
+
+  + handle_cmd
+    \ foot=nat prov=nat evc=nat line=str
+    ^ {* reply=str quit=bool}
+    = parts | str/split_nonempty 32 line
+    ? (eq parts.len 0) (* "OK" ./false)
+    = op parts.at(0)
+    ? (equal[str] op "QUIT") (* "OK" ./true)
+    ? (equal[str] op "SYNC")
+      ; (Send foot btc_foot/cmd_sync_now)
+      = ok=str "OK"
+      (* ok ./false)
+    ? (equal[str] op "STATUS") (gw_probe/cmd_status prov)
+    ? (equal[str] op "EVENTS") (gw_probe/cmd_events evc)
+    ? (equal[str] op "VERIFY") (gw_probe/cmd_verify prov parts)
+    ? (equal[str] op "VERIFY_CLAIMED")
+      | gw_probe/cmd_verify_claimed prov parts
+    ? (equal[str] op "CANCEL") (gw_probe/cmd_cancel prov parts)
+    ? (equal[str] op "ADD_PUBLIC") (gw_probe/cmd_add_public prov parts)
+    ? (equal[str] op "INGEST_OWN") (gw_probe/cmd_ingest_own prov parts)
+    (* (str/cat_all ["ERR unknown command " op]) ./false)
+
+  + serve_loop
+    \ conn=nat foot=nat prov=nat evc=nat
+    ^ nat
+    % buf=str ""
+    ^ nat
+    = {* mline=_ rest=_} | gw_probe/read_line conn buf
+    ? mline
+      > ./none 0
+      > {./some line=_}
+        = {* reply=_ quit=_} | gw_probe/handle_cmd foot prov evc line
+        ; (gw_probe/write_line conn reply)
+        ? quit 0
+        | _ rest
+
+  + shutdown
+    \ prov=nat foot=nat evc=nat
+    ^ nat
+    ; (Send prov gw_provider/cmd_stop)
+    ; (Send foot btc_foot/cmd_stop)
+    ; (Send evc gw_probe/cmd_stop_ev)
+    ; (CloseHandle prov)
+    ; (CloseHandle foot)
+    ; (CloseHandle evc)
+    0
+
+  + run
+    \ btc_port=nat ctrl_port=nat
+    ^ nat
+    = ;foot | btc_foot/start ./regtest
+      ;evc  | Spawn gw_probe/ev_collector
+      ;prov | gw_provider/start foot evc
+    ; (SendCaps foot (btc_foot/msg/connect "127.0.0.1" btc_port) [0])
+    = ;{* conn_res=_ conn_caps=_} | Recv[either[str nat]] 0
+    ; (btc_foot/close_caps conn_caps)
+    ? conn_res
+      > {./err why=_}
+        ; (Print (str/cat_all ["GW-PROBE-CONNECT-ERR " why]))
+        ; (gw_probe/shutdown prov foot evc)
+        1
+      > {./ok _}
+        = ;listener | Listen ctrl_port
+        ; (Print "GW-PROBE-READY")
+        = ;conn | Accept listener
+          ;done | gw_probe/serve_loop conn foot prov evc
+        ; (CloseFd conn)
+        ; (CloseFd listener)
+        ; (gw_probe/shutdown prov foot evc)
+        ; (Print "GW-PROBE-DONE")
+        done
