@@ -25,6 +25,8 @@
 
 (#bind nt (#module foil-new-types))
 (#bind core (#module foil-type-core))
+(#bind sc (#module shrine-contract))
+(#bind fc (#module foil-contract))
 (#bind quip (#module quip))
 (#bind cairn (#module cairn))
 ;; NOTE on profiling: do NOT wrap the lazily-threaded pass state in
@@ -58,7 +60,10 @@
   [system-root tany]
   ;; Prefix-indexed lookup over immutable imported layers (row-wrapped for
   ;; laziness); head writes still check (sut-ax subject) first.
-  [import-finder tany])
+  [import-finder tany]
+  ;; Memoized content-addressed v5.1 contract info: [typ] -> [spec contract arms].
+  ;; Cleared whenever seed/refine updates TypeWorld declarations.
+  [brand-cache tany])
 
 (declare-cstr LocalBinding FOIL_NEW_ELAB_ROOT
   [name (tnat 0)]
@@ -301,7 +306,8 @@
   ($NewCompiler subject (world-from-subject subject) empty-resolutions
     [(foil-subject:vis-aliases subject)]
     [(resolve-system-root subject)]
-    [(foil-subject:make-import-finder subject)]))
+    [(foil-subject:make-import-finder subject)]
+    cairn:empty-ax))
 
 ;; compiler-for-mounts :: Row [LayerRoot Spell] -> Subject -> NewCompiler
 ;;
@@ -312,7 +318,8 @@
   ($NewCompiler subject (world-from-subject subject) empty-resolutions
     [(foil-subject:mount-aliases mounts (foil-subject:sut-visible subject))]
     [(resolve-system-root subject)]
-    [(foil-subject:make-import-finder subject)]))
+    [(foil-subject:make-import-finder subject)]
+    cairn:empty-ax))
 
 ;; compiler-for-with :: TypeWorld -> Subject -> NewCompiler
 ;;
@@ -324,7 +331,8 @@
   ($NewCompiler subject world empty-resolutions
     [(foil-subject:vis-aliases subject)]
     [(resolve-system-root subject)]
-    [(foil-subject:make-import-finder subject)]))
+    [(foil-subject:make-import-finder subject)]
+    cairn:empty-ax))
 
 
 (define (normalize-tc compiler tc)
@@ -1038,12 +1046,112 @@
           ((_2 c) v)
           (go (Inc i))))))
   (go 0))
-;; pail/as[t]: some when the pail value carries t's global brand at t's arity,
-;; retagging the head back to t's canonical typed head on unboxing.
-(define (pail-as-key some none pail-brand typed-hd arity p)
-  (If (sum-is-case pail-brand arity p)
-    (some (If (Eq pail-brand typed-hd) p (retag-val typed-hd arity p)))
+;; Content-addressed v5.1 contract info & uniform (brand inner_val) pail helpers.
+;; Every concrete pail is a 1-arg PLAN App `(B(T) inner_val)`:
+;;   pail/box[T](x) = (B(T) x)
+;;   pail/as[T](p)  = brand-check(p, B(T)) -> (some (Ix 0 p))
+(define (compiler-contract-info compiler typ)
+  (define cache (NewCompiler.brand-cache compiler))
+  (define hit (cairn:getax [typ] cache))
+  (If hit
+    [compiler (_0 hit)]
+    (let* ((r (fc:compile-runtime-type (compiler-world compiler) sc:default-resolver typ))
+           (info [(_2 r) (_3 r) (Ix 4 r)])
+           (c1 (NewCompiler.=brand-cache (cairn:putax [typ] info cache)
+                 (compiler-with-world (_0 r) compiler))))
+      [c1 info])))
+
+(define (compiler-pail-brand compiler typ)
+  (define r (compiler-contract-info compiler typ))
+  (define c (_1 (_1 r)))
+  (Ifz c
+    (error ["type-has-no-single-pail-brand" typ])
+    [(_0 r) (sc:canonical-brand c)]))
+
+(define (compiler-pail-brands compiler typ)
+  (define r (compiler-contract-info compiler typ))
+  (define info (_1 r))
+  (define c (_1 info))
+  (define arms (_2 info))
+  (cond
+    (c [(_0 r) [(sc:canonical-brand c)]])
+    (arms [(_0 r) (map sc:canonical-brand arms)])
+    (else (error ["type-has-no-pail-brands" typ]))))
+
+(define (pail-box-id x) x)
+(define (pail-box-wrap brand x) (brand x))
+(define (pail-box-retag brand arity x) (brand (retag-val 0 arity x)))
+
+(define (pail-as-id some p) (some p))
+(define (pail-as-wrap some none brand p)
+  (If (And (IsApp p) (And (IsNat (Hd p)) (And (Eq brand (Hd p)) (Eq 1 (Sz p)))))
+    (some (Ix 0 p))
     none))
+(define (pail-as-retag some none brand typed-hd arity p)
+  (If (And (IsApp p) (And (IsNat (Hd p)) (And (Eq brand (Hd p)) (Eq 1 (Sz p)))))
+    (some (retag-val typed-hd arity (Ix 0 p)))
+    none))
+(define (pail-unwrap-retag typed-hd arity p)
+  (retag-val typed-hd arity (Ix 0 p)))
+
+;; Uniform boxing/unboxing for closed sums (canonical 0..k-1 and structural tagged sums).
+;; entries : [[typed-hd brand nullary?] ...]
+(define (pail-box-sum-entries entries v)
+  (define hd
+    (cond
+      ((IsNat v) v)
+      ((And (IsApp v) (IsNat (Hd v))) (Hd v))
+      (else (error ["pail-box-sum-invalid-value" v]))))
+  (define hit (find (lambda (e) (Eq hd (_0 e))) entries))
+  (Ifz hit
+    (error ["pail-box-sum-unknown-arm" hd])
+    (let* ((e (_0 hit))
+           (b (_1 e))
+           (nullary? (_2 e)))
+      (If nullary?
+        (b 0)
+        (b (Ifz hd v (Coup 0 v)))))))
+
+(define (pail-as-sum-entries some none entries p)
+  (If (Nil (And (IsApp p) (And (IsNat (Hd p)) (Eq 1 (Sz p)))))
+    none
+    (let* ((b (Hd p))
+           (hit (find (lambda (e) (Eq b (_1 e))) entries)))
+      (Ifz hit
+        none
+        (let* ((e (_0 hit))
+               (hd (_0 e))
+               (nullary? (_2 e))
+               (inner (Ix 0 p)))
+          (some (If nullary? hd (Ifz hd inner (Coup hd inner)))))))))
+
+;; Special boxing/unboxing for Foil's current cord-tagged `iota` (aura payload) <-> (B(aura) payload).
+(define (pail-box-iota v)
+  (define b (sc:aura-to-system-brand (Hd v)))
+  (If b (b (Ix 0 v)) (error ["pail-box-invalid-iota" v])))
+(define (pail-as-iota some none p)
+  (If (Nil (And (IsApp p) (And (IsNat (Hd p)) (Eq 1 (Sz p)))))
+    none
+    (let ((aura (sc:system-brand-to-aura (Hd p))))
+      (If aura (some (aura (Ix 0 p))) none))))
+
+;; Sentinel for generic T/try_from_pail so specializing T/try_from_pail[args]
+;; synthesizes the exact content-addressed brand check for T[args].
+(define (try-from-pail-generic target-path p)
+  (error ["try_from_pail must be specialized" target-path]))
+
+(define (sum-arm-entries spec arms)
+  (If (Eq "sum-tagged" (_0 spec))
+    (imap (lambda (i pair)
+      (let* ((hd (_0 pair))
+             (c (Ix i arms))
+             (shape (sc:rep-shape (sc:contract-rep c))))
+        [hd (sc:canonical-brand c) (Eq "wrapper-nullary" shape)]))
+      (_1 spec))
+    (imap (lambda (i c)
+      (let ((shape (sc:rep-shape (sc:contract-rep c))))
+        [i (sc:canonical-brand c) (Eq "wrapper-nullary" shape)]))
+      arms)))
 
 (define (system-path compiler name)
   (Weld (_0 (NewCompiler.system-root compiler)) name))
@@ -1059,30 +1167,96 @@
         [(_0 (_1 sr)) (_0 (_1 nr))])
       [maybe-some-brand maybe-none-brand])))
 
-;; pail/as[t] is the one specialization whose runtime value depends on
-;; its type argument: t must be a declared record (the pail universe is
-;; branded rows only - sums, anonymous rows and nat have no key), and
-;; the value is a tc-ffi at the specialized type over pail-as-key.
-(define (elab-pail-as compiler env spec-ty gargs)
+;; Resolve a concrete type's typed-head & arity (0,0 for non-records).
+(define (record-typed-head-arity compiler t)
+  (define vr (view-deep compiler t))
+  (define body (_1 vr))
+  (If (And (nt:row-type? body) (Ifz (nt:row-cstr body) 0 1))
+    (let ((tkr (nt:typed-key (compiler-world (_0 vr)) t)))
+      [(compiler-with-world (_0 tkr) (_0 vr))
+       (If (_1 tkr) (_0 (_1 tkr)) 0)
+       (If (_1 tkr) (_1 (_1 tkr)) (Sz (nt:row-items body)))])
+    [(_0 vr) 0 0]))
+
+;; pail/box[t] : {\ t}pail — uniform wrapper (B(t) x) for any ground data type t.
+(define (elab-pail-box compiler env spec-ty gargs)
   (define t (nt:argument-value (_0 gargs)))
-  ;; nat/uint/bool carry substrate brands too, so the test is on the
-  ;; VIEWED shape: only a branded row inhabits pail.
-  (define vr
-    (view-type compiler env t
-      "pail/as needs a declared record as its type argument"))
-  (define row (_1 vr))
-  (need env (And (nt:row-type? row) (Ifz (nt:row-cstr row) 0 1))
-    "pail/as needs a declared record as its type argument - sums, anonymous rows and nat do not inhabit pail"
-    t)
-  (define pkr (nt:pail-key (compiler-world (_0 vr)) t))
-  (define tkr (nt:typed-key (_0 pkr) t))
-  (define pkey (_1 pkr))
-  (define tkey (_1 tkr))
+  (need env (Nil (nt:scheme? t))
+    "pail/box needs a ground type argument" t)
+  (define ir (compiler-contract-info compiler t))
+  (define c1 (_0 ir))
+  (define info (_1 ir))
+  (define spec (_0 info))
+  (define contract (_1 info))
+  (define arms (_2 info))
+  (cond
+    ((And (Eq "prim" (_0 spec)) (Eq "pail" (_1 spec)))
+      [c1 (tc-ffi spec-ty pail-box-id)])
+    ((Eq "iota-any" (_0 spec))
+      [c1 (tc-ffi spec-ty pail-box-iota)])
+    (contract
+      (let* ((b (sc:canonical-brand contract))
+             (tr (record-typed-head-arity c1 t))
+             (c2 (_0 tr))
+             (th (_1 tr))
+             (arity (_2 tr)))
+        [c2 (tc-ffi spec-ty
+              (Ifz th (pail-box-wrap b) (pail-box-retag b arity)))]))
+    (arms
+      [c1 (tc-ffi spec-ty (pail-box-sum-entries (sum-arm-entries spec arms)))])
+    (else (new-elab-error env "pail/box does not support this type" t))))
+
+;; pail/as[t] : {\ pail}maybe[t] — checks Hd(p) == B(t) && Sz(p) == 1, then (Ix 0 p).
+(define (elab-pail-as-for compiler env spec-ty t)
+  (need env (Nil (nt:scheme? t))
+    "pail/as needs a ground type argument" t)
   (define options (option-brands compiler))
-  [(compiler-with-world (_0 tkr) (_0 vr))
-   (tc-ffi spec-ty
-     (pail-as-key (_0 options) (_1 options)
-       (_0 pkey) (_0 tkey) (_1 pkey)))])
+  (define some (_0 options))
+  (define none (_1 options))
+  (define ir (compiler-contract-info compiler t))
+  (define c1 (_0 ir))
+  (define info (_1 ir))
+  (define spec (_0 info))
+  (define contract (_1 info))
+  (define arms (_2 info))
+  (cond
+    ((And (Eq "prim" (_0 spec)) (Eq "pail" (_1 spec)))
+      [c1 (tc-ffi spec-ty (pail-as-id some))])
+    ((Eq "iota-any" (_0 spec))
+      [c1 (tc-ffi spec-ty (pail-as-iota some none))])
+    (contract
+      (let* ((b (sc:canonical-brand contract))
+             (tr (record-typed-head-arity c1 t))
+             (c2 (_0 tr))
+             (th (_1 tr))
+             (arity (_2 tr)))
+        [c2 (tc-ffi spec-ty
+              (Ifz th
+                (pail-as-wrap some none b)
+                (pail-as-retag some none b th arity)))]))
+    (arms
+      [c1 (tc-ffi spec-ty
+            (pail-as-sum-entries some none (sum-arm-entries spec arms)))])
+    (else (new-elab-error env "pail/as does not support this type" t))))
+
+(define (elab-pail-as compiler env spec-ty gargs)
+  (elab-pail-as-for compiler env spec-ty (nt:argument-value (_0 gargs))))
+
+;; pail/brand[t] : nat — compile-time content-addressed brand of t.
+(define (elab-pail-brand compiler env spec-ty gargs)
+  (define t (nt:argument-value (_0 gargs)))
+  (need env (Nil (nt:scheme? t))
+    "pail/brand needs a ground type argument" t)
+  (define br (compiler-pail-brand compiler t))
+  [(_0 br) (tc-lit spec-ty (_1 br))])
+
+;; pail/brands[t] : row[nat] — all content-addressed brands inhabited by t (1 for record, k for sum).
+(define (elab-pail-brands compiler env spec-ty gargs)
+  (define t (nt:argument-value (_0 gargs)))
+  (need env (Nil (nt:scheme? t))
+    "pail/brands needs a ground type argument" t)
+  (define br (compiler-pail-brands compiler t))
+  [(_0 br) (tc-row spec-ty 0 (map (tc-lit (nt:tnat 0)) (_1 br)))])
 
 ;; fit is an ordinary builtin function with one type argument. Foil code
 ;; writes fit[t] and then the value, as it writes pail/as[t]. There is no
@@ -1179,9 +1353,7 @@
                   (And (Eq brand (Hd val))
                     (And (Eq (Sz ds) (Sz val)) (fields ds 0 (Sz ds)))))))))
         ((Eq 7 tag) (some (_1 desc) 0 (Sz (_1 desc))))
-        ((Eq 8 tag)
-          (Or (fit-brand? val)
-            (And (IsApp val) (And (IsNat (Hd val)) (fit-brand? (Hd val))))))
+        ((Eq 8 tag) (Truth (sc:pail-brand-of val)))
         ((Eq 9 tag) (fit-run table (Ix (_1 desc) table) val))
         (else 0)))))
 (define (fit-key some none table desc v)
@@ -1240,14 +1412,27 @@
     (nt:tfun [nt:tpail]
       (nt:type-app (system-path compiler ["maybe"])
         [(nt:type-arg self-ty)])))
-  (define options (option-brands compiler))
-  (define tkr (nt:typed-key (compiler-world compiler) (nt:type-ref path)))
-  (define typed-hd (_0 (_1 tkr)))
-  [(compiler-with-world (_0 tkr) compiler)
-   [[key wack-span
-     (tc-ffi (Ifz (Sz params) typ (nt:scheme params typ))
-       (pail-as-key (_0 options) (_1 options)
-         (nt:row-cstr row) typed-hd (Sz (nt:row-items row))))]]])
+  (If (Sz params)
+    ;; Generic record: synthesize brand-checked (Ix 0 p) per specialization!
+    [compiler
+     [[key wack-span
+       (tc-ffi (nt:scheme params typ) (try-from-pail-generic path))]]]
+    (let* ((options (option-brands compiler))
+           (some (_0 options))
+           (none (_1 options))
+           (tkr (nt:typed-key (compiler-world compiler) (nt:type-ref path)))
+           (c1 (compiler-with-world (_0 tkr) compiler))
+           (typed-hd (_0 (_1 tkr)))
+           (arity (Sz (nt:row-items row)))
+           (br (compiler-pail-brand c1 (nt:type-ref path)))
+           (c2 (_0 br))
+           (b (_1 br)))
+      [c2
+       [[key wack-span
+         (tc-ffi typ
+           (Ifz typed-hd
+             (pail-as-wrap some none b)
+             (pail-as-retag some none b typed-hd arity)))]]])))
 
 ;; A closed enum's source member names decode to its exact typed heads.
 ;; Unknown text is an ordinary missing value, not an exception.
@@ -1388,13 +1573,14 @@
             [c2 0])
           ((And (nt:pail-type? ev)
              (And (nt:row-type? av) (Ifz (nt:row-cstr av) 0 1)))
-            (let* ((tkr (nt:typed-key (compiler-world c2) actual))
-                   (pkr (nt:pail-key (_0 tkr) actual))
-                   (c3 (compiler-with-world (_0 pkr) c2))
-                   (th (_0 (_1 tkr)))
-                   (pb (_0 (_1 pkr)))
-                   (arity (_1 (_1 pkr))))
-              [c3 (If (Eq th pb) 0 (retag-val pb arity))]))
+            (let* ((br (compiler-pail-brand c2 actual))
+                   (c3 (_0 br))
+                   (pb (_1 br))
+                   (tr (record-typed-head-arity c3 actual))
+                   (c4 (_0 tr))
+                   (th (_1 tr))
+                   (arity (_2 tr)))
+              [c4 (Ifz th (pail-box-wrap pb) (pail-box-retag pb arity))]))
           ((And (nt:array-type? av) (nt:array-type? ev))
             (let ((r (coercer-for c2 env seen1 (nt:array-item av) (nt:array-item ev))))
               [(_0 r) (If (_1 r) (map (_1 r)) 0)]))
@@ -1474,16 +1660,22 @@
            (Or (nt:any-type? ev)
              (Or (nt:bottom-type? av) (nt:bottom-type? ev))))
           [c2 (set-tc-ty expected tc)])
-        ;; Direct nominal record -> pail: fuse into TC_ROW or retag.
+        ;; Direct nominal record -> pail: uniform wrapper (B(T) inner_val).
         ((And (nt:pail-type? ev)
            (And (nt:row-type? av) (Ifz (nt:row-cstr av) 0 1)))
-          (let* ((tkr (nt:typed-key (compiler-world c2) actual))
-                 (pkr (nt:pail-key (_0 tkr) actual))
-                 (c3 (compiler-with-world (_0 pkr) c2))
-                 (th (_0 (_1 tkr)))
-                 (pb (_0 (_1 pkr)))
-                 (arity (_1 (_1 pkr))))
-            [c3 (retag-tc expected actual pb th arity tc)]))
+          (let* ((br (compiler-pail-brand c2 actual))
+                 (c3 (_0 br))
+                 (pb (_1 br))
+                 (tr (record-typed-head-arity c3 actual))
+                 (c4 (_0 tr))
+                 (th (_1 tr))
+                 (arity (_2 tr)))
+            (Ifz th
+              [c4 (tc-row expected pb [tc])]
+              [c4
+               (fold-tc-app
+                 (tc-ffi (nt:tfun [actual] expected) (pail-box-retag pb arity))
+                 [tc] expected)])))
         (else
           (let ((cr (coercer-for c2 env [] actual expected)))
             (Ifz (_1 cr)
@@ -1841,9 +2033,23 @@
              (lift-world compiler
                (nt:specialize-scheme (compiler-world compiler)
                  scm gargs))))
+          (If (Equal (system-path compiler ["pail" "box"])
+                     (specialization-base-path compiler val))
+            (elab-pail-box compiler env spec gargs)
           (If (Equal (system-path compiler ["pail" "as"])
                      (specialization-base-path compiler val))
             (elab-pail-as compiler env spec gargs)
+          (If (Equal (system-path compiler ["pail" "brand"])
+                     (specialization-base-path compiler val))
+            (elab-pail-brand compiler env spec gargs)
+          (If (Equal (system-path compiler ["pail" "brands"])
+                     (specialization-base-path compiler val))
+            (elab-pail-brands compiler env spec gargs)
+          (If (And (Eq "TC_FFI" (Hd base))
+                (And (IsApp (tc-ffi-val base))
+                  (Equal try-from-pail-generic (Hd (tc-ffi-val base)))))
+            (elab-pail-as-for compiler env spec
+              (nt:type-app (_0 (tc-ffi-val base)) gargs))
           (If (Equal (system-path compiler ["fit"])
                      (specialization-base-path compiler val))
             (elab-fit compiler env spec gargs)
@@ -1865,11 +2071,13 @@
                (tc-global spec
                  (ty-ap-encode
                    (Weld [(tc-global-path base)]
-                     (map specialization-argument-part gargs))))]))))))))
+                     (map specialization-argument-part gargs))))]))))))))))))
   ;; One match arm -> [compiler [arm-tc key]].  env already carries the
   ;; scrutinee local (slot 0), matching lower-match's one-let framing; a
   ;; binder pattern adds TC_LET projections over that slot.
-  (define (elab-case-arm compiler env scrut-ty opt-keys arm)
+  ;; open-mode: 0 = closed union, 1 = any (unboxed typed-key when th!=0,
+  ;;            boxed pail when th==0), 2 = pail (always boxed (B inner)).
+  (define (elab-case-arm compiler env scrut-ty opt-keys open-mode arm)
     (define pat (surf-strip-spans (surf-arm-pat arm)))
     (define body-surf (surf-arm-val arm))
     (define goal (env-goal env))
@@ -1937,6 +2145,27 @@
       (finish-arm
         (bind-positional (_0 mr) (narrow-scrutinee env narrowed) items binders)
         narrowed key))
+    ;; Helper to unwrap a uniform pail `(B inner_val)` in open-match arms:
+    ;; `(Ix 0 scrut)` (retagging `0 -> typed-hd` only for non-zero sum arms).
+    (define (open-unwrap-tc typ th arity)
+      (fold-tc-app
+        (tc-ffi (nt:tfun [scrut-ty] typ)
+          (Ifz th (Ix 0) (pail-unwrap-retag th arity)))
+        [(tc-local scrut-ty 0 0)]
+        typ))
+    ;; Decide whether an open-match arm on `typ` expects a boxed uniform pail
+    ;; `(B inner)` vs an unboxed typed value (on `any` channels like SendCaps/Recv
+    ;; carrying cross-module sum records whose typed-head is already non-zero).
+    (define (open-arm-boxed? compiler typ)
+      (cond
+        ((Eq 2 open-mode) [compiler 1 0 0])
+        ((Eq 1 open-mode)
+          (let* ((thr (record-typed-head-arity compiler typ))
+                 (c1 (_0 thr))
+                 (th (_1 thr))
+                 (arity (_2 thr)))
+            (Ifz th [c1 1 0 arity] [c1 0 th arity])))
+        (else [compiler 0 0 0])))
     ;; A named-row binder arm (> pt[x y], > wrap[v], > res/hit[h]): the
     ;; head names a ground row type and the kids bind its items
     ;; positionally, exactly like a member arm.  A generic head has no
@@ -1953,20 +2182,46 @@
           (need env (nt:row-type? row)
             "binder pattern is not a row (constructor) type" typ)
           (let* ((items (nt:row-items row))
-                 (open? (Ifz opt-keys 1 0))
-                 (kr (If open?
-                       (nt:pail-key (compiler-world (_0 vr)) typ)
-                       (nt:typed-key (compiler-world (_0 vr)) typ)))
-                 (key (flat-arm-key (_1 kr)))
-                 (c1 (compiler-with-world (_0 kr) (_0 vr))))
-            (need env (Or open? (includes (Equal key) opt-keys))
-              "match arm is not a member of the scrutinee union" typ)
+                 (open? (Ifz opt-keys 1 0)))
             (need env (Eq (Sz binders) (Sz items))
               "binder arity mismatch in pattern"
               ["want" (Sz items) "got" (Sz binders)])
-            (finish-arm
-              (bind-positional c1 (narrow-scrutinee env typ) items binders)
-              typ key)))))
+            (If open?
+              (let* ((bm (open-arm-boxed? (_0 vr) typ))
+                     (c0 (_0 bm)))
+                (If (_1 bm)
+                  (let* ((br (compiler-pail-brand c0 typ))
+                         (b (_1 br))
+                         (key (flat-arm-key [b 1]))
+                         (thr (record-typed-head-arity (_0 br) typ))
+                         (c1 (_0 thr))
+                         (th (_1 thr))
+                         (arity (_2 thr))
+                         ;; Shadow match-scrutinee-name at slot 0 with unwrapped inner value!
+                         (e-inner (push-local match-scrutinee-name typ env))
+                         (bound (bind-positional c1 e-inner items binders))
+                         (br-body (arm-body (_0 bound) (_1 bound)))
+                         (inner-tc
+                           (Ifz (Sz (_2 bound))
+                             (_1 br-body)
+                             (tc-letrec (tc-ty (_1 br-body)) (_2 bound) (_1 br-body))))
+                         (body-tc
+                           (tc-letrec (tc-ty inner-tc)
+                             [(open-unwrap-tc typ th arity)]
+                             inner-tc)))
+                    [(_0 br-body) [(tc-arm (tc-ty body-tc) typ body-tc key) key]])
+                  (let ((key (flat-arm-key [(_2 bm) (_3 bm)])))
+                    (finish-arm
+                      (bind-positional c0 (narrow-scrutinee env typ) items binders)
+                      typ key))))
+              (let* ((kr (nt:typed-key (compiler-world (_0 vr)) typ))
+                     (key (flat-arm-key (_1 kr)))
+                     (c1 (compiler-with-world (_0 kr) (_0 vr))))
+                (need env (includes (Equal key) opt-keys)
+                  "match arm is not a member of the scrutinee union" typ)
+                (finish-arm
+                  (bind-positional c1 (narrow-scrutinee env typ) items binders)
+                  typ key)))))))
     ;; A named-type arm: narrow the scrutinee to the pattern type.  With a
     ;; binder name (the classic (name : Type) arm) the whole member binds
     ;; as one local, via a let over the re-typed scrutinee slot.
@@ -1978,35 +2233,60 @@
              (row (_1 vr)))
         (need env (nt:row-type? row)
           "match arm pattern is not a row (constructor) type" typ)
-        (let* ((open? (Ifz opt-keys 1 0))
-               (kr (If open?
-                     (nt:pail-key (compiler-world (_0 vr)) typ)
-                     (nt:typed-key (compiler-world (_0 vr)) typ)))
-               (key (flat-arm-key (_1 kr)))
-               (tkr (If (And open? binder-name)
-                      (nt:typed-key (_0 kr) typ)
-                      kr))
-               (c1 (compiler-with-world (_0 tkr) (_0 vr))))
-          ;; Open mode (opt-keys 0): every branded row arm is admissible.
-          (need env (Or open? (includes (Equal key) opt-keys))
-            "match arm is not a member of the scrutinee union" typ)
-          (let* ((e0 (narrow-scrutinee env typ))
-                 (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
-                 (br (arm-body c1 e1))
-                 (bound-tc
-                   (Ifz binder-name
-                     0
-                     (If open?
-                       (retag-tc typ scrut-ty
-                         (_0 (_1 tkr)) (_0 (_1 kr)) (_1 (_1 kr))
-                         (tc-local scrut-ty 0 binder-name))
-                       (tc-local typ 0 binder-name))))
-                 (body-tc
-                   (Ifz binder-name
-                     (_1 br)
-                     (tc-letrec (tc-ty (_1 br)) [bound-tc] (_1 br)))))
-            [(_0 br)
-             [(tc-arm (tc-ty (_1 br)) typ body-tc key) key]]))))
+        (let ((open? (Ifz opt-keys 1 0)))
+          (If open?
+            (let* ((bm (open-arm-boxed? (_0 vr) typ))
+                   (c0 (_0 bm)))
+              (If (_1 bm)
+                (let* ((br (compiler-pail-brand c0 typ))
+                       (b (_1 br))
+                       (key (flat-arm-key [b 1]))
+                       (thr (record-typed-head-arity (_0 br) typ))
+                       (c1 (_0 thr))
+                       (th (_1 thr))
+                       (arity (_2 thr))
+                       (unwrap-tc (open-unwrap-tc typ th arity))
+                       ;; Push unwrapped inner as slot 0 (named binder-name if given,
+                       ;; or match-scrutinee-name so bare spread faces read from inner).
+                       (e0 (push-local match-scrutinee-name typ env))
+                       (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
+                       (br-body (arm-body c1 e1))
+                       (inner-tc
+                         (Ifz binder-name
+                           (_1 br-body)
+                           (tc-letrec (tc-ty (_1 br-body))
+                             [(tc-local typ 0 binder-name)]
+                             (_1 br-body))))
+                       (body-tc (tc-letrec (tc-ty inner-tc) [unwrap-tc] inner-tc)))
+                  [(_0 br-body) [(tc-arm (tc-ty body-tc) typ body-tc key) key]])
+                (let* ((key (flat-arm-key [(_2 bm) (_3 bm)]))
+                       (e0 (narrow-scrutinee env typ))
+                       (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
+                       (br-body (arm-body c0 e1))
+                       (body-tc
+                         (Ifz binder-name
+                           (_1 br-body)
+                           (tc-letrec (tc-ty (_1 br-body))
+                             [(tc-local typ 0 binder-name)]
+                             (_1 br-body)))))
+                  [(_0 br-body)
+                   [(tc-arm (tc-ty body-tc) typ body-tc key) key]])))
+            (let* ((kr (nt:typed-key (compiler-world (_0 vr)) typ))
+                   (key (flat-arm-key (_1 kr)))
+                   (c1 (compiler-with-world (_0 kr) (_0 vr))))
+              (need env (includes (Equal key) opt-keys)
+                "match arm is not a member of the scrutinee union" typ)
+              (let* ((e0 (narrow-scrutinee env typ))
+                     (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
+                     (br-body (arm-body c1 e1))
+                     (body-tc
+                       (Ifz binder-name
+                         (_1 br-body)
+                         (tc-letrec (tc-ty (_1 br-body))
+                           [(tc-local typ 0 binder-name)]
+                           (_1 br-body)))))
+                [(_0 br-body)
+                 [(tc-arm (tc-ty body-tc) typ body-tc key) key]]))))))
     ;; Relative variants and absolute variants share the member-by-tag
     ;; route: a structural variant's constructor IS its tag.
     (define (pattern-member-tag node)
@@ -2051,8 +2331,12 @@
     (define svr
       (view-type compiler env scrut-ty
         "match scrutinee is not a union or row type"))
-    (define open?
-      (Or (nt:any-type? (_1 svr)) (nt:pail-type? (_1 svr))))
+    (define open-mode
+      (cond
+        ((nt:pail-type? (_1 svr)) 2)
+        ((nt:any-type? (_1 svr)) 1)
+        (else 0)))
+    (define open? (Truth open-mode))
     (define or0
       (If open?
         [(_0 svr) []]
@@ -2067,7 +2351,7 @@
     (define ar
       (foldl
         (lambda (state arm)
-          (let ((r (elab-case-arm (_0 state) env1 scrut-ty opt-keys arm)))
+          (let ((r (elab-case-arm (_0 state) env1 scrut-ty opt-keys open-mode arm)))
             [(_0 r) (snoc (_1 r) (_1 state))]))
         [(_0 okr) []] arms))
     (define infos (_1 ar))
@@ -3040,7 +3324,8 @@
         ($NewCompiler subject1 world1 (NewCompiler.resolutions compiler)
           (compiler-member-inverse compiler)
           (NewCompiler.system-root compiler)
-          (NewCompiler.import-finder compiler))))))
+          (NewCompiler.import-finder compiler)
+          cairn:empty-ax)))))
 
 (define (refine-type-declaration compiler row)
   (define path (root-path (compiler-subject compiler) (_1 row)))
@@ -3071,7 +3356,8 @@
         ($NewCompiler subject2 world1 (NewCompiler.resolutions compiler)
           (compiler-member-inverse compiler)
           (NewCompiler.system-root compiler)
-          (NewCompiler.import-finder compiler))))))
+          (NewCompiler.import-finder compiler)
+          cairn:empty-ax)))))
 
 ;; Between refine and seed-value: records get T/try_from_pail and
 ;; unions get S/is_c, S/try_c, and nullary enums S/read_str. This must follow
