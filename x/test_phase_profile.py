@@ -71,8 +71,8 @@ def instrument(source):
     text = path.read_text()
     for expression, name, scope, deps in [
         ('(refresh cache changed)', 'cache.invalidate', '"cache"', '[cache changed]'),
-        ('(deps:prepare cache [mod])', 'prepare', 'mod', 'cache'),
-        ('(publication:compile plan cache)', 'compile', 'mod', 'plan'),
+        ('(deps:prepare compacted missing)', 'prepare', '"batch"', '[compacted missing]'),
+        ('(publication:compile plan compacted)', 'compile', '"batch"', '[plan compacted]'),
     ]:
         # refresh also occurs in its definition and the legacy prepare helper.
         if name == 'cache.invalidate':

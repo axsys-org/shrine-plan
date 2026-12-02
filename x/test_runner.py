@@ -186,11 +186,28 @@ def digest(paths):
     return h.hexdigest()[:16]
 
 
+_CLONEFILE = None
+if sys.platform == 'darwin':
+    try:
+        import ctypes
+        _libc = ctypes.CDLL(None)
+        _clone = _libc.clonefile
+        _clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        _clone.restype = ctypes.c_int
+        _CLONEFILE = _clone
+    except (OSError, AttributeError):
+        _CLONEFILE = None
+
+
 def copy_snapshot(source, dest):
     # PR #53 stores the committed snapshot in one native arena. Lock files
     # belong to the runtime opening the copy; cache metadata stays at source.
     dest.mkdir(parents=True)
-    shutil.copy2(source / 'arena.dat', dest / 'arena.dat')
+    src = source / 'arena.dat'
+    dst = dest / 'arena.dat'
+    if _CLONEFILE is not None and _CLONEFILE(os.fsencode(src), os.fsencode(dst), 0) == 0:
+        return
+    shutil.copy2(src, dst)
 
 
 def compiler_key(wisp, source=None):
@@ -367,8 +384,104 @@ def copy_template(source, dest):
         copy_snapshot(source, dest)
 
 
+def stage_fixture(wisp, base, source, fixture, timeout, fresh=False):
+    """Build a shared Reaver test fixture once into a reusable snapshot template."""
+    module, entry = fixture
+    source = Path(source)
+    cache = ROOT / '.check'
+    closure = reaver_closure([module], source)
+    h = hashlib.sha256(b'fixture-template/v1\0')
+    h.update(((base / 'ready').read_text() + '\n' + module + ':' + entry + '\n').encode())
+    for path in sorted(source.rglob('*')):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(source)
+        if relative.parts[0] in ('hs', 'plan') or path.suffix == '.md':
+            continue
+        if relative.parts[0] == 'reaver' and path.stem not in closure:
+            continue
+        h.update(relative.as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    key = h.hexdigest()[:16]
+    tag = f'{module}:{entry}'
+    template = cache / ('template-fixture-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file() and not fresh:
+            return template, True
+        directory = Path(tempfile.mkdtemp(prefix='stage-fixture-', dir=cache))
+        print(f'Staging fixture {tag} ({key}): {directory}', flush=True)
+        copy_snapshot(base, directory / 'snap')
+        source_code = (
+            f'(#bind test_staged_fixture_mod (#module {module}))\n'
+            f'(define test_staged_fixture_val (Pin (test_staged_fixture_mod:{entry} 0)))\n'
+            '(print "TEST-RUN-DONE")\n'
+        )
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(source), 'snap', 'root', '_'],
+            directory, source_code, timeout)
+        log = (directory / 'out.log').read_text(errors='replace')
+        if not verdict(log, code, complete)[0]:
+            raise RuntimeError(f'staging fixture {tag} failed: {directory}/out.log')
+        print(f'Fixture {tag} staged in {seconds:.1f}s', flush=True)
+        prepared = directory / 'snap'
+        (prepared / 'ready').write_text(key)
+        (prepared / 'fixture').write_text(tag)
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+        shutil.rmtree(directory, ignore_errors=True)
+        for old in cache.glob('template-fixture-*'):
+            if old != template and (old / 'fixture').is_file() and (old / 'fixture').read_text() == tag:
+                shutil.rmtree(old, ignore_errors=True)
+    return template, False
+
+
+def default_jobs():
+    return min(8, max(2, (os.cpu_count() or 2) // 2))
+
+
+def plan_work_items(selected, jobs):
+    """Group selected suites and shard heavy independent groups across workers."""
+    groups = {}
+    for s in selected:
+        groups.setdefault(s['group'], []).append(s)
+    items = []
+    for name, ss in groups.items():
+        if name == 'native' and jobs > 1 and len(ss) > 1:
+            shards = min(jobs, len(ss))
+            buckets = [[] for _ in range(shards)]
+            for idx, suite in enumerate(ss):
+                shard_name = f'native-{idx % shards + 1}'
+                buckets[idx % shards].append(dict(suite, group=shard_name))
+            items.extend(buckets)
+        elif (jobs > 1 and len(ss) > 1 and all(s['kind'] == 'reaver' and not s.get('fixture') for s in ss)
+              and not all(s.get('fast') for s in ss)):
+            for suite in ss:
+                items.append([dict(suite, group=f'{name}-{suite["target"]}')])
+        else:
+            items.append(ss)
+
+    def priority(ss):
+        first = ss[0]
+        if first['kind'] == 'command':
+            return (0, -first.get('timeout', 0), first['group'])
+        if first['category'] == 'grove':
+            return (1, -len(ss), first['group'])
+        if first['kind'] == 'native':
+            return (2, -len(ss), first['group'])
+        if not first.get('fast'):
+            return (3, -len(ss), first['group'])
+        if first['kind'] == 'docs':
+            return (5, first['group'])
+        return (4, -len(ss), first['group'])
+
+    items.sort(key=priority)
+    return items
+
+
 def run_group(suites, wisp, template, root, timeout, phase_timings=False,
-              incremental=False, fresh_artifacts=False):
+              incremental=False, fresh_artifacts=False,
+              prepared_artifact=None, staged_fixture=None):
     started = time.perf_counter()
     if phase_timings:
         import test_phase_profile as timing
@@ -376,6 +489,7 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
     command_suite = suites[0]['kind'] == 'command'
     cache_info = None
     prepared = False
+    pre_prepared = False
     snapshot_seconds = 0.0
     if command_suite:
         env = dict(os.environ, WISP=wisp, TEST_TEMPLATE=str(template),
@@ -389,7 +503,16 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
         records = []
     else:
         copying = time.perf_counter()
-        if incremental and all(s['kind'] in ('native', 'docs') for s in suites):
+        if prepared_artifact is not None and all(s['kind'] in ('native', 'docs') for s in suites):
+            pre_prepared = True
+            if 'error' in prepared_artifact:
+                cache_info = dict(prepared_artifact)
+            else:
+                import test_artifact_cache
+                copy_s = test_artifact_cache.clone_prepared(prepared_artifact, directory / 'snap')
+                cache_info = dict(prepared_artifact, snapshot_copy_seconds=copy_s)
+                prepared = True
+        elif incremental and all(s['kind'] in ('native', 'docs') for s in suites):
             import test_artifact_cache
             try:
                 cache_info = test_artifact_cache.prepare(
@@ -403,7 +526,8 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                 print(str(error), flush=True)
         if not prepared:
             copying = time.perf_counter()
-            copy_template(template, directory / 'snap')
+            base_template = staged_fixture[1] if staged_fixture is not None else template
+            copy_template(base_template, directory / 'snap')
         snapshot_seconds = cache_info['snapshot_copy_seconds'] if prepared else time.perf_counter() - copying
         lines = []
         # X_CHECK_TIER=P6 runs the suites under the optimizer tier worlds use (x/eden's default). The
@@ -434,12 +558,15 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                         fixture = tuple(suite['fixture'])
                         if fixture not in fixtures:
                             binding = f'test_fixture_{len(fixtures)}'
-                            module, entry = fixture
-                            lines.append(f'(#bind {binding}_module (#module {module}))')
-                            expression = f'({binding}_module:{entry} 0)'
-                            if phase_timings:
-                                expression = timing.timed(expression, 'fixture.setup', rvr_string(module))
-                            fixture_calls.append(f'(define {binding} {expression})')
+                            if staged_fixture is not None and fixture == staged_fixture[0]:
+                                fixture_calls.append(f'(define {binding} (Unpin test_staged_fixture_val))')
+                            else:
+                                module, entry = fixture
+                                lines.append(f'(#bind {binding}_module (#module {module}))')
+                                expression = f'({binding}_module:{entry} 0)'
+                                if phase_timings:
+                                    expression = timing.timed(expression, 'fixture.setup', rvr_string(module))
+                                fixture_calls.append(f'(define {binding} {expression})')
                             fixtures[fixture] = binding
                         argument = fixtures[fixture]
                     call = (f'(test_std:assert-impl "{suite["target"]}" '
@@ -548,8 +675,8 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
             phases['error'] = str(error)
             print(f'Test timing validation failed: {error}', flush=True)
         phases['group_seconds'] = time.perf_counter() - started
-        phases['preparation_seconds'] = (cache_info or {}).get('prepare_seconds', 0)
-        phases['preparation_runtime'] = (cache_info or {}).get('runtime', [])
+        phases['preparation_seconds'] = 0 if pre_prepared else (cache_info or {}).get('prepare_seconds', 0)
+        phases['preparation_runtime'] = [] if pre_prepared else (cache_info or {}).get('runtime', [])
         phases['host_other_seconds'] = phases['group_seconds'] - seconds - snapshot_seconds - phases['preparation_seconds']
         result['phases'] = phases
         timing.save(directory, phases)
@@ -560,7 +687,7 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
         # disposable arenas. The compiler template remains reusable.
         shutil.rmtree(directory / 'snap')
     description = f'{result["total_seconds"]:.1f}s'
-    if prepared:
+    if prepared and not pre_prepared:
         description += f'; {cache_info["compiled"]} modules compiled, {cache_info["artifacts"]} cached'
     print(f'{"PASS" if good else "FAIL"} {result["group"]} ({description}) — {result["log"]}', flush=True)
     for status, mod, name, want, got in records:
@@ -580,7 +707,7 @@ def main():
                         help='Compile Foil fixtures/doctests in every worker, bypassing artifact reuse.')
     parser.add_argument('--phase-timings', action='store_true',
                         help='Time frozen worker phases; command suites have host timings only.')
-    parser.add_argument('--jobs', type=int, default=2)
+    parser.add_argument('--jobs', type=int, default=default_jobs())
     parser.add_argument('--timeout', type=float, help='override group/staging timeout in seconds')
     args = parser.parse_args()
     if args.jobs < 1 or args.timeout is not None and args.timeout <= 0:
@@ -620,22 +747,72 @@ def main():
     if args.phase_timings:
         from test_phase_profile import instrument
         instrument(root / 'src')
-    phases = {'compiler_seconds': round(time.monotonic() - started, 3)}
+    instrumentation_seconds = time.monotonic() - instrumenting
+    work_items = plan_work_items(selected, args.jobs)
+    prepared_artifact = None
+    foil_targets = sorted({s['target'] for s in selected if s['kind'] in ('native', 'docs')})
+    fixture_names = ([] if args.no_incremental or args.phase_timings else
+                     sorted({tuple(s['fixture']) for ss in work_items for s in ss if s.get('fixture')}))
+    staged_fixtures = {}
+    if (not args.no_incremental and foil_targets) or fixture_names:
+        def prep_foil():
+            import test_artifact_cache
+            prep_start = time.perf_counter()
+            try:
+                info = test_artifact_cache.prepare(
+                    wisp, compiler, root / 'src', foil_targets, None,
+                    args.timeout or 1800, args.phase_timings, args.fresh)
+                hit_label = 'cache hit' if info['hit'] else f'{info["compiled"]} compiled'
+                print(f'Artifacts: {info["prepare_seconds"]:.1f}s '
+                      f'({hit_label}, {info["artifacts"]} cached)', flush=True)
+                return info
+            except RuntimeError as error:
+                print(str(error), flush=True)
+                return dict(error=str(error), prepare_seconds=time.perf_counter() - prep_start)
+
+        def prep_fixture(fixture):
+            fixture_template, hit = stage_fixture(
+                wisp, compiler, root / 'src', fixture, args.timeout or 900, args.fresh)
+            if hit:
+                print(f'Fixture {fixture[0]}:{fixture[1]}: cache hit', flush=True)
+            return fixture, fixture_template
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.jobs, 1 + len(fixture_names)))) as prep_pool:
+            foil_future = prep_pool.submit(prep_foil) if (not args.no_incremental and foil_targets) else None
+            fixture_futures = [prep_pool.submit(prep_fixture, fx) for fx in fixture_names]
+            if foil_future is not None:
+                prepared_artifact = foil_future.result()
+            for f in fixture_futures:
+                fx, tmpl = f.result()
+                staged_fixtures[fx] = tmpl
+    phases = {'compiler_seconds': round(time.monotonic() - started, 3), 'jobs': args.jobs}
+    if prepared_artifact is not None:
+        phases['artifact_prepare_seconds'] = round(prepared_artifact.get('prepare_seconds', 0), 3)
     if args.phase_timings:
         phases = dict(compiler_seconds=staged_seconds, source_copy_seconds=source_copy_seconds,
-                      instrumentation_seconds=time.monotonic() - instrumenting)
+                      instrumentation_seconds=instrumentation_seconds, jobs=args.jobs)
+        if prepared_artifact is not None:
+            phases['artifact_prepare_seconds'] = prepared_artifact.get('prepare_seconds', 0)
+            phases['artifact_runtime'] = prepared_artifact.get('runtime', [])
     (root / 'phases.json').write_text(json.dumps(phases, indent=2) + '\n')
-    print('Setup: ' + json.dumps(phases), flush=True)
+    print('Setup: ' + json.dumps({k: v for k, v in phases.items() if k != 'artifact_runtime'}), flush=True)
     print('Results: ' + str(root), flush=True)
-    groups = {}
-    for s in selected:
-        groups.setdefault(s['group'], []).append(s)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(run_group, ss, wisp,
-                               compiler, root,
-                               args.timeout or max(s['timeout'] for s in ss),
-                               phase_timings=args.phase_timings, incremental=not args.no_incremental,
-                               fresh_artifacts=args.fresh) for ss in groups.values()]
+        def submit_item(ss):
+            fixture_arg = None
+            if len({tuple(s['fixture']) for s in ss if s.get('fixture')}) == 1:
+                fx = next(tuple(s['fixture']) for s in ss if s.get('fixture'))
+                if fx in staged_fixtures:
+                    fixture_arg = (fx, staged_fixtures[fx])
+            return pool.submit(
+                run_group, ss, wisp, compiler, root,
+                args.timeout or max(s['timeout'] for s in ss),
+                phase_timings=args.phase_timings,
+                incremental=not args.no_incremental,
+                fresh_artifacts=args.fresh,
+                prepared_artifact=prepared_artifact if all(s['kind'] in ('native', 'docs') for s in ss) else None,
+                staged_fixture=fixture_arg)
+        futures = [submit_item(ss) for ss in work_items]
         results = [f.result() for f in futures]
     (root / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     return int(not all(r['passed'] for r in results))

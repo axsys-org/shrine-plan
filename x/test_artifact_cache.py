@@ -31,6 +31,10 @@ def inputs(source, template, wisp):
         if not path.is_file():
             continue
         relative = path.relative_to(source)
+        # Haskell evaluator and markdown docs never affect Wisp/Foil compilation;
+        # src/plan/*.plan is already covered by template/ready.
+        if relative.parts[0] in ('hs', 'plan') or path.suffix == '.md':
+            continue
         if relative.parts[0] == 'reaver' and path.stem not in closure:
             continue
         content = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -45,6 +49,9 @@ def inputs(source, template, wisp):
 def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False, fresh=False):
     """Copy a validated prepared snapshot to destination; return build evidence.
 
+    When destination is None, keep the validated generation path in info['snapshot']
+    and its lock in info['lock'] so callers can clone it into multiple workers under
+    LOCK_SH without repeating preparation.
     A failed preparation raises without moving current.json. Callers may run
     the ordinary uncached adapter to preserve its per-module error reporting.
     The lock also protects readers copying the selected immutable generation.
@@ -53,7 +60,8 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
     key, hashes = inputs(source, template, wisp)
     namespace = runner.ROOT / '.check/test-artifacts' / key
     namespace.mkdir(parents=True, exist_ok=True)
-    with (namespace / 'lock').open('a') as lock:
+    lock_path = namespace / 'lock'
+    with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pointer = namespace / 'current.json'
         previous = json.loads(pointer.read_text()) if pointer.exists() and not fresh else None
@@ -113,12 +121,26 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             pending.write_text(json.dumps(manifest, indent=2) + '\n')
             pending.replace(pointer)
         info['prepare_seconds'] = time.perf_counter() - started
-        copying = time.perf_counter()
-        runner.copy_snapshot(generation / 'snap', destination)
-        info['snapshot_copy_seconds'] = time.perf_counter() - copying
+        info['snapshot'] = str(generation / 'snap')
+        info['lock'] = str(lock_path)
+        if destination is not None:
+            copying = time.perf_counter()
+            runner.copy_snapshot(generation / 'snap', destination)
+            info['snapshot_copy_seconds'] = time.perf_counter() - copying
+        else:
+            info['snapshot_copy_seconds'] = 0.0
         # Successful old arenas are no longer needed. Keep their small logs
         # for result links, and remove snapshots only while holding the lock.
         for old in namespace.glob('generation-*/snap'):
             if old.parent != generation:
                 shutil.rmtree(old)
         return info
+
+
+def clone_prepared(info, destination):
+    """Clone a previously prepared snapshot into destination under a shared lock."""
+    copying = time.perf_counter()
+    with Path(info['lock']).open('r') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        runner.copy_snapshot(Path(info['snapshot']), destination)
+    return time.perf_counter() - copying

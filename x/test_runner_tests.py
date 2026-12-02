@@ -62,6 +62,53 @@ class ProtocolTests(unittest.TestCase):
             self.assertLess(source.index('(#bind first'),
                             source.index('(define test_fixture_0'))
 
+    def test_staged_fixture_reuses_pinned_value_without_calling_create(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staged = root / 'staged-fixture'
+            staged.mkdir()
+            (staged / 'arena.dat').write_bytes(b'staged fixture')
+            suite = dict(name='first', kind='reaver', target='first', group='exec',
+                         entrypoint='check', fixture=['fixture', 'create'])
+            copied_from = []
+            captured = []
+            def copy(source, target):
+                copied_from.append(source)
+                target.mkdir(parents=True)
+            def execute(_command, directory, source, _timeout):
+                captured.append(source)
+                (directory / 'out.log').write_text(
+                    '("TEST" "pass" "first" "~:module" "~:" "~:")\n' + runner.DONE + '\n')
+                return 0, True, 0.0
+            with patch.object(runner, 'copy_template', copy), \
+                 patch.object(runner, 'run_process', execute):
+                result = runner.run_group([suite], 'wisp', root, root, 1,
+                                          staged_fixture=(('fixture', 'create'), staged))
+            self.assertTrue(result['passed'])
+            self.assertEqual(copied_from, [staged])
+            self.assertNotIn(':create 0', captured[0])
+            self.assertIn('(define test_fixture_0 (Unpin test_staged_fixture_val))', captured[0])
+
+    def test_plan_work_items_shards_native_and_slow_reaver_groups(self):
+        native = [dict(name=f'foil:t{i}', kind='native', target=f't{i}', group='native',
+                       fast=True, timeout=1800, category='foil') for i in range(10)]
+        slow = [dict(name=f'pub{i}', kind='reaver', target=f'pub{i}', group='namespace-publication-tests',
+                     fast=False, timeout=1800, category='reaver') for i in range(4)]
+        fast = [dict(name=f'fast{i}', kind='reaver', target=f'fast{i}', group='test-basic',
+                     fast=True, timeout=900, category='reaver') for i in range(3)]
+        planned = runner.plan_work_items(native + slow + fast, jobs=4)
+        native_shards = [ss for ss in planned if ss[0]['kind'] == 'native']
+        self.assertEqual(len(native_shards), 4)
+        self.assertEqual(sorted(s['target'] for ss in native_shards for s in ss), [f't{i}' for i in range(10)])
+        pub_shards = [ss for ss in planned if ss[0]['group'].startswith('namespace-publication-tests-')]
+        self.assertEqual(len(pub_shards), 4)
+        basic_groups = [ss for ss in planned if ss[0]['group'] == 'test-basic']
+        self.assertEqual(len(basic_groups), 1)
+        self.assertEqual(len(basic_groups[0]), 3)
+        # jobs=1 preserves unsharded groups
+        serial = runner.plan_work_items(native + slow, jobs=1)
+        self.assertEqual(len(serial), 2)
+
     def test_doctests_count_and_locate_the_frozen_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
