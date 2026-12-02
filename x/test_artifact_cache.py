@@ -29,7 +29,6 @@ def inputs(source, template, wisp):
     namespace = hashlib.sha256(b'foil-test-snapshot/v2-incremental\0')
     namespace.update((template / 'ready').read_bytes())
     namespace.update(Path(__file__).read_bytes())
-    namespace.update(Path(runner.__file__).read_bytes())
     closure = runner.reaver_closure(['foil-test-cache', 'foil-test-runner'], source)
     for path in sorted(source.rglob('*')):
         if not path.is_file():
