@@ -52,34 +52,39 @@ def main():
   0 "test_fixtures/crypto"))
 '''
 
-    def check(job):
-        language, index = job
-        primop, function, arguments = cases[index]
-        directory = work / f'{language}-{index}'
+    def check(language):
+        directory = work / language
         copy_template(template, directory / 'snap')
-        if language == 'reaver':
-            setup, call = reaver, f'crypto:{primop}'
-        else:
-            setup = foil + ('(define invoke (driver:get-perc '
-                            f'["crypto_fixture" "{function}"] (_1 loaded)))\n')
-            call = 'invoke'
-        program = setup + ('(print "CRYPTO-ERROR-READY")\n'
-                           '(define outcome (Try (lambda (ignored) '
-                           f'({call} {arguments})) 0))\n'
-                           f'assert(Equal (1 "{errors[primop]}") outcome)\n'
-                           '(print "TEST-RUN-DONE")\n')
+        setup = reaver if language == 'reaver' else foil
+        checks = []
+        for index, (primop, function, arguments) in enumerate(cases):
+            if language == 'reaver':
+                call = f'crypto:{primop}'
+            else:
+                checks.append(
+                    f'(define invoke_{index} (driver:get-perc '
+                    f'["crypto_fixture" "{function}"] (_1 loaded)))')
+                call = f'invoke_{index}'
+            checks.append(
+                f'(define outcome_{index} (Try (lambda (ignored) '
+                f'({call} {arguments})) 0))')
+            checks.append(
+                f'assert(Equal (1 "{errors[primop]}") outcome_{index})')
+        program = (setup
+                   + '(print "CRYPTO-ERROR-READY")\n'
+                   + '\n'.join(checks) + '\n'
+                   + '(print "TEST-RUN-DONE")\n')
         code, finished, _ = run_process(
             [wisp, '--file-root', str(ROOT / 'src'), 'snap', 'root', '_'],
             directory, program, 120)
         log = (directory / 'out.log').read_text()
-        assert finished and code == 0, (language, primop, arguments, directory)
+        assert finished and code == 0, (language, directory)
         assert '"CRYPTO-ERROR-READY"' in log, directory
         assert '("ERROR"' not in log, directory
         assert '"TEST-RUN-DONE"' in log, directory
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(check, [(language, index) for language in ('reaver', 'foil')
-                              for index in range(len(cases))]))
+        list(pool.map(check, ('reaver', 'foil')))
     print('CRYPTO-ERRORS-PASS', flush=True)
 
 

@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Python unit & catalog checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Layer & slot catalog checks
+        run: |
+          python3 x/foil_layers.py
+          python3 x/foil_layers_test.py
+          python3 x/slot_catalog.py --check
+          python3 x/slot-catalog-test.py
+      - name: Test runner & cache unit tests
+        run: |
+          python3 -m unittest discover -s x -p '*_tests.py' -v
+          python3 x/eden-mounts-test.py
+
+  cache-probe:
+    name: Real-runtime incremental Foil cache probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Cache built Wisp runtime closure
+        id: wisp-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wisp-closure
+          key: wisp-closure-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+      - name: Restore or build Wisp runtime
+        run: |
+          CLOSURE="$HOME/.cache/wisp-closure"
+          if [ "${{ steps.wisp-cache.outputs.cache-hit }}" = "true" ] && [ -f "$CLOSURE/out-path" ]; then
+            OUT="$(cat "$CLOSURE/out-path")"
+            nix copy --no-check-sigs --from "file://$CLOSURE" "$OUT" || sudo "$(command -v nix)" copy --no-check-sigs --from "file://$CLOSURE" "$OUT"
+          else
+            OUT="$(nix build .#runtime --no-link --print-out-paths)"
+            rm -rf "$CLOSURE"
+            mkdir -p "$CLOSURE"
+            nix copy --to "file://$CLOSURE?compression=none" "$OUT"
+            printf '%s\n' "$OUT" > "$CLOSURE/out-path"
+          fi
+          echo "WISP=$OUT/bin/wisp" >> "$GITHUB_ENV"
+      - name: Verify real-runtime incremental Foil cache
+        run: python3 x/test_artifact_cache_tests.py -v
+
+  check-fast:
+    name: Fast Reaver, native Foil & doctests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Cache built Wisp runtime closure
+        id: wisp-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wisp-closure
+          key: wisp-closure-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+      - name: Cache staged templates & incremental Foil arena
+        uses: actions/cache@v4
+        with:
+          path: |
+            .check/boot-*
+            .check/template-*
+            .check/test-artifacts
+          key: check-fast-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/sys/**', 'x/test_artifact_cache.py') }}-${{ github.run_id }}
+          restore-keys: |
+            check-fast-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/sys/**', 'x/test_artifact_cache.py') }}-
+            check-fast-v2-${{ runner.os }}-
+      - name: Restore or build Wisp runtime
+        run: |
+          CLOSURE="$HOME/.cache/wisp-closure"
+          if [ "${{ steps.wisp-cache.outputs.cache-hit }}" = "true" ] && [ -f "$CLOSURE/out-path" ]; then
+            OUT="$(cat "$CLOSURE/out-path")"
+            nix copy --no-check-sigs --from "file://$CLOSURE" "$OUT" || sudo "$(command -v nix)" copy --no-check-sigs --from "file://$CLOSURE" "$OUT"
+          else
+            OUT="$(nix build .#runtime --no-link --print-out-paths)"
+            rm -rf "$CLOSURE"
+            mkdir -p "$CLOSURE"
+            nix copy --to "file://$CLOSURE?compression=none" "$OUT"
+            printf '%s\n' "$OUT" > "$CLOSURE/out-path"
+          fi
+          echo "WISP=$OUT/bin/wisp" >> "$GITHUB_ENV"
+      - name: Run fast gate (Reaver, 75 native Foil suites, doctests)
+        run: ./x/check --fast --jobs 3
+      - name: Prune stale cache generations
+        if: success()
+        run: |
+          ls -dt .check/test-artifacts/* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/template-compiler-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/template-fixture-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/boot-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-fast-logs
+          include-hidden-files: true
+          path: |
+            .check/run-*/results.json
+            .check/run-*/*/out.log
+            .check/run-*/*/result.json
+
+  grove:
+    name: Grove & Eden suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Cache built Wisp runtime closure
+        id: wisp-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wisp-closure
+          key: wisp-closure-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+      - name: Cache staged compiler & Grove fixture templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            .check/boot-*
+            .check/template-*
+          key: check-grove-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/**') }}
+          restore-keys: |
+            check-grove-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/foil-new-*.rvr') }}-
+            check-grove-v2-${{ runner.os }}-
+      - name: Restore or build Wisp runtime
+        run: |
+          CLOSURE="$HOME/.cache/wisp-closure"
+          if [ "${{ steps.wisp-cache.outputs.cache-hit }}" = "true" ] && [ -f "$CLOSURE/out-path" ]; then
+            OUT="$(cat "$CLOSURE/out-path")"
+            nix copy --no-check-sigs --from "file://$CLOSURE" "$OUT" || sudo "$(command -v nix)" copy --no-check-sigs --from "file://$CLOSURE" "$OUT"
+          else
+            OUT="$(nix build .#runtime --no-link --print-out-paths)"
+            rm -rf "$CLOSURE"
+            mkdir -p "$CLOSURE"
+            nix copy --to "file://$CLOSURE?compression=none" "$OUT"
+            printf '%s\n' "$OUT" > "$CLOSURE/out-path"
+          fi
+          echo "WISP=$OUT/bin/wisp" >> "$GITHUB_ENV"
+      - name: Run Grove & Eden suites
+        run: |
+          ./x/check --jobs 3 \
+            foil-grove-backend-tests \
+            foil-grove-action-tests \
+            foil-grove-norm-tests \
+            foil-grove-role-tests \
+            foil-grove-sewn-tests \
+            foil-grove-tree-tests \
+            foil-grove-boot-tests \
+            foil-grove-boot-port-tests \
+            foil-grove-stencil-tests \
+            foil-eden-tests
+      - name: Prune stale cache generations
+        if: success()
+        run: |
+          ls -dt .check/template-compiler-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/template-fixture-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/boot-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grove-logs
+          include-hidden-files: true
+          path: |
+            .check/run-*/results.json
+            .check/run-*/*/out.log
+            .check/run-*/*/result.json
+
+  publication:
+    name: Namespace publication suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Cache built Wisp runtime closure
+        id: wisp-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/wisp-closure
+          key: wisp-closure-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+      - name: Cache staged compiler & publication fixture templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            .check/boot-*
+            .check/template-*
+          key: check-pub-v3-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/**') }}
+          restore-keys: |
+            check-pub-v3-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/foil-new-*.rvr') }}-
+            check-pub-v3-${{ runner.os }}-
+      - name: Restore or build Wisp runtime
+        run: |
+          CLOSURE="$HOME/.cache/wisp-closure"
+          if [ "${{ steps.wisp-cache.outputs.cache-hit }}" = "true" ] && [ -f "$CLOSURE/out-path" ]; then
+            OUT="$(cat "$CLOSURE/out-path")"
+            nix copy --no-check-sigs --from "file://$CLOSURE" "$OUT" || sudo "$(command -v nix)" copy --no-check-sigs --from "file://$CLOSURE" "$OUT"
+          else
+            OUT="$(nix build .#runtime --no-link --print-out-paths)"
+            rm -rf "$CLOSURE"
+            mkdir -p "$CLOSURE"
+            nix copy --to "file://$CLOSURE?compression=none" "$OUT"
+            printf '%s\n' "$OUT" > "$CLOSURE/out-path"
+          fi
+          echo "WISP=$OUT/bin/wisp" >> "$GITHUB_ENV"
+      - name: Run namespace publication suites
+        run: ./x/check --jobs 3 namespace-publication-tests
+      - name: Prune stale cache generations
+        if: success()
+        run: |
+          ls -dt .check/template-compiler-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/boot-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publication-logs
+          include-hidden-files: true
+          path: |
+            .check/run-*/results.json
+            .check/run-*/*/out.log
+            .check/run-*/*/result.json

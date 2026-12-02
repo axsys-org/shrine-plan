@@ -16,6 +16,7 @@
   (publication:prepare-system compiler source:read-module bootstrap:system-roots)) (DeepSeq system-plan 0))
 (Seq (define system-code (publication:compile system-plan driver:empty-foil-cache)) (DeepSeq system-code 0))
 (define system (context:publication-key (publication:compilation-context system-plan)))
+(define system-images (_2 system-code))
 (define (root name) (Weld [["x" 17] ["ts" "fixtures"]] (source:module-segments name)))
 
 ;; A cache can retain the same publication through several importing contexts.
@@ -29,40 +30,67 @@
      [name (context:storage-root (context:module selected name))])
      (driver:perc-dependencies perc))])
 
+(define images-tag "foil/test-images/v1")
+(define (images-store? cache)
+  (And (IsApp cache) (Eq images-tag (Hd cache))))
+(define (driver-cache cache)
+  (If (images-store? cache) driver:empty-foil-cache cache))
+(define (extend base cache)
+  (If (images-store? base)
+    (images-tag
+      (foldl (lambda (out perc)
+        (define name (driver:perc-name perc))
+        (snoc [name (Pin perc)]
+          (filter (lambda (pair) (Nil (Equal name (_0 pair)))) out)))
+        (_0 base) (driver:cache-results cache)))
+    cache))
+
 ;; Cached dependencies are pinned imports, not an alternate identity resolver.
 ;; A fixture that needs two revisions supplies an explicit context itself.
-(define (prepare read cache names)
-  (define prior (filter (lambda (perc)
-    (Nil (includes (Equal (driver:perc-name perc)) names)))
-    (driver:cache-results cache)))
-  (define images (foldl (lambda (out perc)
-    (define name (driver:perc-name perc))
-    (define found (find (lambda (pair) (Equal name (_0 pair))) out))
-    (If found
-      (If (Equal (publication-signature (Unpin (_1 (_0 found))))
-                 (publication-signature perc)) out
-        (error ["ambiguous-fixture-import" name]))
-      (snoc [name (Pin perc)] out))) (_2 system-code) prior))
+(define (prepare-with exclude-names? read cache names)
+  (define images
+    (If (images-store? cache)
+      (let ((prior (If exclude-names?
+                     (filter (lambda (pair) (Nil (includes (Equal (_0 pair)) names))) (_0 cache))
+                     (_0 cache))))
+        (Weld (_2 system-code)
+          (filter (lambda (pair)
+            (Nil (find (lambda (s) (Equal (_0 pair) (_0 s))) (_2 system-code)))) prior)))
+      (let ((prior (filter (lambda (perc)
+                     (Nil (includes (Equal (driver:perc-name perc)) names)))
+                     (driver:cache-results cache))))
+        (foldl (lambda (out perc)
+          (define name (driver:perc-name perc))
+          (define found (find (lambda (pair) (Equal name (_0 pair))) out))
+          (If found
+            (If (Equal (publication-signature (Unpin (_1 (_0 found))))
+                       (publication-signature perc)) out
+              (error ["ambiguous-fixture-import" name]))
+            (snoc [name (Pin perc)] out))) (_2 system-code) prior))))
   (define (resolve name)
     (define found (find (lambda (pair) (Equal name (_0 pair))) images))
     (If found
       (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
       (root name)))
+  (define requested
+    (If (images-store? cache) names (Weld names (map _0 images))))
   (source:prepare-publication-with read system compiler resolve images
-    (lambda (path) 0) (Weld names (map _0 images))))
+    (lambda (path) 0) requested))
+(define (prepare read cache names)
+  (prepare-with 1 read cache names))
 (define (files cache names)
-  (publication:compilation-context (prepare source:read-module cache names)))
+  (publication:compilation-context (prepare-with 0 source:read-module cache names)))
 (define (tree cache name rex)
   (publication:compilation-context
-    (prepare (lambda (mod) (If (Equal mod name) (source:new-imports rex)
+    (prepare-with 1 (lambda (mod) (If (Equal mod name) (source:new-imports rex)
       (source:read-module mod))) cache [name])))
 (define (trees cache sources)
   (define (read name)
     (define hit (find (lambda (pair) (Equal name (_0 pair))) sources))
     (If hit (_1 (_0 hit)) (source:read-module name)))
-  (publication:compilation-context (prepare read cache (map _0 sources))))
+  (publication:compilation-context (prepare-with 1 read cache (map _0 sources))))
 (define (graph read cache names)
-  (publication:compilation-context (prepare read cache names)))
+  (publication:compilation-context (prepare-with 1 read (driver-cache cache) names)))
 (define (cached-context cache name)
   (define matches (foldl (lambda (out perc)
     (If (includes (Equal perc) out) out (snoc perc out))) []
@@ -71,4 +99,4 @@
   (If (Eq 1 (Sz matches))
     (context:module-context (subject:sut-context (driver:perc-subject (_0 matches))))
     (error ["ambiguous-fixture-cache-context" name])))
-(#export compiler system root prepare files tree trees graph cached-context)
+(#export compiler system system-images root driver-cache extend prepare files tree trees graph cached-context)

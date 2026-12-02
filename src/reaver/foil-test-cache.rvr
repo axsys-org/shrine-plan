@@ -9,6 +9,12 @@
 (#bind publication (#module foil-publication))
 (#bind context (#module foil-context))
 (#bind subject (#module foil-subject))
+(#bind incremental (#module foil-incremental))
+(#bind fixture (#module foil-test-context))
+(#bind modules (#module foil-modules))
+
+(define images-tag "foil/test-images/v1")
+(define empty-images (images-tag []))
 
 ;; Read the graph that actually produced the cached code, including
 ;; generated modules and the defining modules behind test aliases.
@@ -51,24 +57,46 @@
     foil:empty-foil-cache entries))
 
 (define (module cache name)
-  (define found (find (lambda (perc) (Equal name (foil:perc-name perc))) (foil:cache-results cache)))
-  (If found (foil:require-perc (_0 found)) (error ["unprepared-test-artifact" name])))
+  (If (And (IsApp cache) (Eq images-tag (Hd cache)))
+    (let ((found (find (lambda (pair) (Equal name (_0 pair))) (_0 cache))))
+      (If found (foil:require-perc (Unpin (_1 (_0 found))))
+        (error ["unprepared-test-artifact" name])))
+    (let ((found (find (lambda (perc) (Equal name (foil:perc-name perc))) (foil:cache-results cache))))
+      (If found (foil:require-perc (_0 found)) (error ["unprepared-test-artifact" name])))))
 
 (define (unique names)
   (foldl (lambda (out name)
     (If (includes (Equal name) out) out (snoc name out))) [] names))
 
+(define (merge-images base updates)
+  (define kept (filter (lambda (pair)
+    (Nil (find (lambda (u) (Equal (_0 pair) (_0 u))) updates))) base))
+  (Weld kept updates))
+
+;; Incrementally sync the persisted image-pin graph using foil-incremental.
+;; The system itself checks Rex source trees, modules.tsv ownership, system/compiler
+;; keys, and iced dependency subject pins — no host-side diffing required.
+(define (sync store mods)
+  (define installed
+    (If (And (IsApp store) (Eq images-tag (Hd store))) (_0 store) []))
+  (define targets (unique mods))
+  (define inventory (force (modules:read 0)))
+  (define plan
+    (incremental:prepare-fresh source:read-module inventory
+      fixture:system fixture:compiler ("x" 17) fixture:root
+      fixture:system-images installed targets))
+  (define dirty (map _0 (publication:definition-names plan)))
+  (define newly-built
+    (Ifz (Sz dirty) []
+      (let ((built (publication:compile plan foil:empty-foil-cache)))
+        (map (lambda (pair) [(_0 pair) (iced (_1 pair))]) (_2 built)))))
+  (define next (force (merge-images (merge-images installed fixture:system-images) newly-built)))
+  (Seq
+    (DeepSeq (map (lambda (name) (print ("TEST-DIRTY" name))) dirty) 0)
+    (Seq (print ("TEST-CACHE" (showNat (Sz dirty)) (showNat (Sz next))))
+      (images-tag next))))
+
 (define (build cache changed mods)
-  (define seed (refresh cache changed))
-  (define compacted (compact seed))
-  (define (present? mod)
-    (find (lambda (perc) (Equal mod (foil:perc-name perc))) (foil:cache-results compacted)))
-  (define missing (unique (filter (lambda (mod) (Nil (present? mod))) mods)))
-  (define result
-    (Ifz (Sz missing) [compacted 0]
-      (let* ((plan (deps:prepare compacted missing))
-             (built (publication:compile plan compacted)))
-        [(compact (_1 built)) (Sz (publication:definition-names plan))])))
-  (define forced (force result))
-  (Seq (print ("TEST-CACHE" (showNat (_1 forced)) (showNat (Sz (foil:cache-results (_0 forced))))))
-    (_0 forced)))
+  (sync cache mods))
+
+(#export closure refresh prepare compact module sync build empty-images)

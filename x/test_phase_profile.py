@@ -70,16 +70,12 @@ def instrument(source):
     path = source / 'foil-test-cache.rvr'
     text = path.read_text()
     for expression, name, scope, deps in [
-        ('(refresh cache changed)', 'cache.invalidate', '"cache"', '[cache changed]'),
-        ('(deps:prepare compacted missing)', 'prepare', '"batch"', '[compacted missing]'),
-        ('(publication:compile plan compacted)', 'compile', '"batch"', '[plan compacted]'),
+        ('''(incremental:prepare-fresh source:read-module inventory
+      fixture:system fixture:compiler ("x" 17) fixture:root
+      fixture:system-images installed targets)''', 'prepare', '"incremental"', '[installed targets]'),
+        ('(publication:compile plan foil:empty-foil-cache)', 'compile', '"incremental"', '[plan]'),
     ]:
-        # refresh also occurs in its definition and the legacy prepare helper.
-        if name == 'cache.invalidate':
-            before = '(define seed ' + expression + ')'
-            after = '(define seed ' + timed(expression, name, scope, deps) + ')'
-        else:
-            before, after = expression, timed(expression, name, scope, deps)
+        before, after = expression, timed(expression, name, scope, deps)
         if text.count(before) != 1:
             raise ValueError(f'Test cache phase probe needs updating: {before}')
         text = text.replace(before, after, 1)
