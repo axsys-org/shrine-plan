@@ -1,0 +1,730 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_crypto
+-* '/btc_types
+
+'  Groundwire kelvin-8 canonical binary pass, attestation packet (xtr),
+'  snapshot, Taproot state-commitment, and optional OP_RETURN publication codec.
+'
+'  See doc/groundwire-kelvin-8.md for the wire specification.
+'  Uses Bitcoin CompactSize (csize) strictly for variable-length fields;
+'  fixed-width integers, keys, hashes, satpoints, and 5-char domain tags use
+'  fixed-width encoding. Kelvin (8) sits only as the 1-byte head tag of xtr
+'  (and optional OP_RETURN publications), never inside the immutable key tweak dat.
+
++  gw_pass
+  +  domain_tag
+    ^ str
+    "gwbtc"
+
+  +  kelvin
+    ^ nat
+    8
+
+  +  max_log_entries
+    ^ nat
+    1024
+
+  +  max_publication
+    ^ nat
+    1024
+
+  +  max_dat_bytes
+    ^ nat
+    4096
+
+  +  max_xtr_bytes
+    ^ nat
+    65536
+
+  +  max_turfs
+    ^ nat
+    8
+
+  +  max_labels
+    ^ nat
+    16
+
+  +  max_label_len
+    ^ nat
+    63
+
+  '  --- Core types ---
+
+  +  sont
+    '  Bitcoin satpoint: 32-byte wire-order txid, u32 vout, u64 sat offset.
+    @ txid=nat vout=nat off=nat
+
+  +  fief
+    '  Optional network routing hint carried in a snapshot.
+    &  gw_pass/fief/none
+       gw_pass/fief/ipv4
+       gw_pass/fief/ipv6
+       gw_pass/fief/turf
+    +  none
+      @
+    +  ipv4
+      @ addr=nat port=nat
+    +  ipv6
+      @ addr=nat port=nat
+    +  turf
+      @ turfs=row[row[str]] port=nat
+
+  +  snapshot
+    '  Complete per-identity state committed on-chain via Taproot leaf.
+    @ life=nat rift=nat live_key=nat sponsor=maybe[nat] fief=gw_pass/fief
+
+  +  spawn_opening
+    '  Entry-0 binding of the identity satpoint and its funding-tx block height hint.
+    @ spawn=gw_pass/sont start_height=nat
+
+  +  opening
+    '  Reveal of the Taproot state committed at one custody hop.
+    @ internal_key=nat snapshot=gw_pass/snapshot spawn_opening=maybe[gw_pass/spawn_opening]
+
+  +  custody_entry
+    '  One hop in a custody log: txid spending current sat at input 0, height hint, optional opening.
+    @ txid=nat height=nat opening=maybe[gw_pass/opening]
+
+  +  pass
+    '  Parsed Suite-C Groundwire pass.
+    @ genesis_pub=nat live_pub=nat domain=str spawn=gw_pass/sont dat=nat xtr=nat
+
+  +  xtr_kind
+    '  Classification of a pass's mutable attestation packet (xtr).
+    &  gw_pass/xtr_kind/onboarding
+       gw_pass/xtr_kind/foreign_kelvin
+       gw_pass/xtr_kind/log
+       gw_pass/xtr_kind/log_too_long
+       gw_pass/xtr_kind/malformed
+    +  onboarding
+      @
+    +  foreign_kelvin
+      @ kelvin=nat
+    +  log
+      @ entries=row[gw_pass/custody_entry]
+    +  log_too_long
+      @ count=nat
+    +  malformed
+      @ why=str
+
+  +  publication
+    '  Optional on-chain OP_RETURN publication: [pass, terminal opening].
+    @ pass=gw_pass/pass opening=gw_pass/opening
+
+  +  pub_parse
+    &  gw_pass/pub_parse/not_gw
+       gw_pass/pub_parse/foreign_kelvin
+       gw_pass/pub_parse/ok
+       gw_pass/pub_parse/malformed
+    +  not_gw
+      @
+    +  foreign_kelvin
+      @ kelvin=nat
+    +  ok
+      @ pub=gw_pass/publication
+    +  malformed
+      @ why=str
+
+  '  --- Domain & equality helpers ---
+
+  +  is_alnum_ascii
+    \ ch=nat
+    ^ bool
+    | or (and (ge ch 48) (le ch 57))
+         (or (and (ge ch 65) (le ch 90))
+             (and (ge ch 97) (le ch 122)))
+
+  +  is_valid_domain_bar
+    '  Domain tags are fixed to exactly 5 ASCII alphanumeric characters.
+    \ b=nat
+    ^ bool
+    ? (not (eq (btc_bytes/len b) 5)) ./false
+    % i=nat 0
+    ^ bool
+    ? (eq i 5) ./true
+    ? (not (gw_pass/is_alnum_ascii (load8 i b))) ./false
+    | _ i.inc
+
+  +  is_valid_compressed_key
+    \ k=nat
+    ^ bool
+    ? (not (eq (btc_bytes/len k) 33)) ./false
+    = pfx (load8 0 k)
+    | or (eq pfx 2) (eq pfx 3)
+
+  +  eq_sont
+    \ a=gw_pass/sont b=gw_pass/sont
+    ^ bool
+    | and (btc_bytes/eq_bar a.txid b.txid)
+          (and (eq a.vout b.vout) (eq a.off b.off))
+
+  +  eq_str_row
+    \ a=row[str] b=row[str]
+    ^ bool
+    ? (not (eq a.len b.len)) ./false
+    % i=nat 0
+    ^ bool
+    ? (eq i a.len) ./true
+    ? (not (equal[str] a.at(i) b.at(i))) ./false
+    | _ i.inc
+
+  +  eq_turfs
+    \ a=row[row[str]] b=row[row[str]]
+    ^ bool
+    ? (not (eq a.len b.len)) ./false
+    % i=nat 0
+    ^ bool
+    ? (eq i a.len) ./true
+    ? (not (gw_pass/eq_str_row a.at(i) b.at(i))) ./false
+    | _ i.inc
+
+  +  eq_fief
+    \ a=gw_pass/fief b=gw_pass/fief
+    ^ bool
+    ? a
+     > ./none
+      ? b
+       > ./none ./true
+       > {./ipv4 _ _} ./false
+       > {./ipv6 _ _} ./false
+       > {./turf _ _} ./false
+     > {./ipv4 aa=_ ap=_}
+      ? b
+       > {./ipv4 ba=_ bp=_} (and (btc_bytes/eq_bar aa ba) (eq ap bp))
+       > ./none ./false
+       > {./ipv6 _ _} ./false
+       > {./turf _ _} ./false
+     > {./ipv6 aa=_ ap=_}
+      ? b
+       > {./ipv6 ba=_ bp=_} (and (btc_bytes/eq_bar aa ba) (eq ap bp))
+       > ./none ./false
+       > {./ipv4 _ _} ./false
+       > {./turf _ _} ./false
+     > {./turf at=_ ap=_}
+      ? b
+       > {./turf bt=_ bp=_} (and (gw_pass/eq_turfs at bt) (eq ap bp))
+       > ./none ./false
+       > {./ipv4 _ _} ./false
+       > {./ipv6 _ _} ./false
+
+  +  eq_maybe_bar
+    \ a=maybe[nat] b=maybe[nat]
+    ^ bool
+    ? a
+     > ./none
+      ? b
+       > ./none ./true
+       > {./some _} ./false
+     > {./some av=_}
+      ? b
+       > ./none ./false
+       > {./some bv=_} (btc_bytes/eq_bar av bv)
+
+  +  eq_snapshot
+    \ a=gw_pass/snapshot b=gw_pass/snapshot
+    ^ bool
+    | and (eq a.life b.life)
+      (and (eq a.rift b.rift)
+       (and (btc_bytes/eq_bar a.live_key b.live_key)
+        (and (gw_pass/eq_maybe_bar a.sponsor b.sponsor)
+             (gw_pass/eq_fief a.fief b.fief))))
+
+  +  eq_spawn_opening_id
+    '  Compare spawn openings by satpoint only (start_height is transport metadata).
+    \ a=maybe[gw_pass/spawn_opening] b=maybe[gw_pass/spawn_opening]
+    ^ bool
+    ? a
+     > ./none
+      ? b
+       > ./none ./true
+       > {./some _} ./false
+     > {./some av=_}
+      ? b
+       > ./none ./false
+       > {./some bv=_} (gw_pass/eq_sont av.spawn bv.spawn)
+
+  +  eq_opening_id
+    '  Compare openings for hop identity (internal_key, snapshot, spawn satpoint ignoring start_height).
+    \ a=maybe[gw_pass/opening] b=maybe[gw_pass/opening]
+    ^ bool
+    ? a
+     > ./none
+      ? b
+       > ./none ./true
+       > {./some _} ./false
+     > {./some av=_}
+      ? b
+       > ./none ./false
+       > {./some bv=_}
+        | and (btc_bytes/eq_bar av.internal_key bv.internal_key)
+          (and (gw_pass/eq_snapshot av.snapshot bv.snapshot)
+               (gw_pass/eq_spawn_opening_id av.spawn_opening bv.spawn_opening))
+
+  '  --- Satpoint codec (fixed 44 bytes) ---
+
+  +  encode_sont
+    \ s=gw_pass/sont
+    ^ nat
+    | btc_bytes/cat_all [s.txid (btc_bytes/u32_le s.vout) (btc_bytes/u64_le s.off)]
+
+  +  parse_sont
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/sont next=btc_bytes/cur}]
+    > {./ok p1=_} (btc_bytes/read_bytes 32 c) (./err "sont txid eof")
+    = {* txid=_ c1=_} p1
+    > {./ok p2=_} (btc_bytes/read_u32_le c1) (./err "sont vout eof")
+    = {* vout=_ c2=_} p2
+    > {./ok p3=_} (btc_bytes/read_u64_le c2) (./err "sont offset eof")
+    = {* off=_ c3=_} p3
+    | ./ok (* (gw_pass/sont txid vout off) c3)
+
+  '  --- Fief codec ---
+
+  +  encode_label
+    \ lbl=str
+    ^ nat
+    = b (btc_bytes/from_str lbl)
+    | btc_bytes/cat (btc_bytes/encode_varint (btc_bytes/len b)) b
+
+  +  encode_turf
+    \ labels=row[str]
+    ^ nat
+    = head [(btc_bytes/encode_varint labels.len)]
+      parts (labels.map(gw_pass/encode_label))
+    | btc_bytes/cat_all head.weld(parts)
+
+  +  encode_fief
+    \ f=gw_pass/fief
+    ^ nat
+    ? f
+     > ./none (btc_bytes/u8 0)
+     > {./ipv4 addr=_ port=_}
+      | btc_bytes/cat_all [(btc_bytes/u8 1) addr (btc_bytes/u16_le port)]
+     > {./ipv6 addr=_ port=_}
+      | btc_bytes/cat_all [(btc_bytes/u8 2) addr (btc_bytes/u16_le port)]
+     > {./turf turfs=_ port=_}
+      = head [(btc_bytes/u8 3) (btc_bytes/encode_varint turfs.len)]
+        parts (turfs.map(gw_pass/encode_turf))
+        all (head.weld(parts)).snoc((btc_bytes/u16_le port))
+      | btc_bytes/cat_all all
+
+  +  parse_turf
+    \ c=btc_bytes/cur
+    ^ either[str {* val=row[str] next=btc_bytes/cur}]
+    > {./ok p0=_} (btc_bytes/read_varint c) (./err "turf label count error")
+    = {* n=_ c0=_} p0
+    ? (or (eq n 0) (gt n gw_pass/max_labels)) (./err "turf label count out of range")
+    % i=nat 0 cur=btc_bytes/cur c0 acc=list[str] ./nil
+    ^ either[str {* val=row[str] next=btc_bytes/cur}]
+    ? (eq i n) (./ok (* acc.row.rev cur))
+    ? (btc_bytes/read_varbytes gw_pass/max_label_len cur)
+     > {./err why=_} (./err why)
+     > {./ok pl=_}
+      = {* lb=_ next=_} pl
+      ? (eq (btc_bytes/len lb) 0) (./err "empty turf label")
+      | _ i.inc next (list/cons[str] (btc_bytes/to_str lb) acc)
+
+  +  parse_turfs
+    \ c=btc_bytes/cur
+    ^ either[str {* val=row[row[str]] next=btc_bytes/cur}]
+    > {./ok p0=_} (btc_bytes/read_varint c) (./err "turf count error")
+    = {* n=_ c0=_} p0
+    ? (or (eq n 0) (gt n gw_pass/max_turfs)) (./err "turf count out of range")
+    % i=nat 0 cur=btc_bytes/cur c0 acc=list[row[str]] ./nil
+    ^ either[str {* val=row[row[str]] next=btc_bytes/cur}]
+    ? (eq i n) (./ok (* acc.row.rev cur))
+    ? (gw_pass/parse_turf cur)
+     > {./err why=_} (./err why)
+     > {./ok pt=_}
+      = {* t=_ next=_} pt
+      | _ i.inc next (list/cons[row[str]] t acc)
+
+  +  parse_fief
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/fief next=btc_bytes/cur}]
+    > {./ok pt=_} (btc_bytes/read_u8 c) (./err "fief tag eof")
+    = {* tag=_ c1=_} pt
+    ? (eq tag 0) (./ok (* ./none c1))
+    ? (eq tag 1)
+      > {./ok pa=_} (btc_bytes/read_bytes 4 c1) (./err "fief ipv4 addr eof")
+      = {* addr=_ c2=_} pa
+      > {./ok pp=_} (btc_bytes/read_u16_le c2) (./err "fief ipv4 port eof")
+      = {* port=_ c3=_} pp
+      | ./ok (* (gw_pass/fief/ipv4 addr port) c3)
+    ? (eq tag 2)
+      > {./ok pa=_} (btc_bytes/read_bytes 16 c1) (./err "fief ipv6 addr eof")
+      = {* addr=_ c2=_} pa
+      > {./ok pp=_} (btc_bytes/read_u16_le c2) (./err "fief ipv6 port eof")
+      = {* port=_ c3=_} pp
+      | ./ok (* (gw_pass/fief/ipv6 addr port) c3)
+    ? (eq tag 3)
+      ? (gw_pass/parse_turfs c1)
+       > {./err why=_} (./err why)
+       > {./ok pts=_}
+        = {* turfs=_ c2=_} pts
+        > {./ok pp=_} (btc_bytes/read_u16_le c2) (./err "fief turf port eof")
+        = {* port=_ c3=_} pp
+        | ./ok (* (gw_pass/fief/turf turfs port) c3)
+    | ./err "unknown fief tag"
+
+  '  --- Snapshot, opening, custody entry, and xtr codecs ---
+
+  +  encode_snapshot
+    \ snap=gw_pass/snapshot
+    ^ nat
+    = sp_bar
+        ? snap.sponsor
+         > ./none (btc_bytes/u8 0)
+         > {./some sp=_} (btc_bytes/cat (btc_bytes/u8 1) sp)
+    | btc_bytes/cat_all
+        [(btc_bytes/u32_le snap.life)
+         (btc_bytes/u32_le snap.rift)
+         snap.live_key
+         sp_bar
+         (gw_pass/encode_fief snap.fief)]
+
+  +  parse_snapshot
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/snapshot next=btc_bytes/cur}]
+    > {./ok p1=_} (btc_bytes/read_u32_le c) (./err "snapshot life eof")
+    = {* life=_ c1=_} p1
+    > {./ok p2=_} (btc_bytes/read_u32_le c1) (./err "snapshot rift eof")
+    = {* rift=_ c2=_} p2
+    > {./ok p3=_} (btc_bytes/read_bytes 32 c2) (./err "snapshot live_key eof")
+    = {* live_key=_ c3=_} p3
+    > {./ok p4=_} (btc_bytes/read_u8 c3) (./err "snapshot sponsor tag eof")
+    = {* sp_tag=_ c4=_} p4
+    ? (not (or (eq sp_tag 0) (eq sp_tag 1))) (./err "invalid snapshot sponsor tag")
+    = sp_res=either[str {* val=maybe[nat] next=btc_bytes/cur}]
+        ? (eq sp_tag 0) (./ok (* ./none c4))
+        > {./ok ps=_} (btc_bytes/read_bytes 16 c4) (./err "snapshot sponsor peer_id eof")
+        = {* pid=_ c5=_} ps
+        | ./ok (* (./some pid) c5)
+    ? sp_res
+     > {./err why=_} (./err why)
+     > {./ok psp=_}
+      = {* sponsor=_ c5=_} psp
+      ? (gw_pass/parse_fief c5)
+       > {./err why=_} (./err why)
+       > {./ok pf=_}
+        = {* fief=_ c6=_} pf
+        | ./ok (* (gw_pass/snapshot life rift live_key sponsor fief) c6)
+
+  +  encode_spawn_opening
+    \ so=gw_pass/spawn_opening
+    ^ nat
+    | btc_bytes/cat (gw_pass/encode_sont so.spawn) (btc_bytes/u32_le so.start_height)
+
+  +  parse_spawn_opening
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/spawn_opening next=btc_bytes/cur}]
+    ? (gw_pass/parse_sont c)
+     > {./err why=_} (./err why)
+     > {./ok p1=_}
+      = {* sp=_ c1=_} p1
+      > {./ok p2=_} (btc_bytes/read_u32_le c1) (./err "spawn_opening start_height eof")
+      = {* sh=_ c2=_} p2
+      | ./ok (* (gw_pass/spawn_opening sp sh) c2)
+
+  +  encode_opening
+    \ op=gw_pass/opening
+    ^ nat
+    = so_bar
+        ? op.spawn_opening
+         > ./none (btc_bytes/u8 0)
+         > {./some so=_} (btc_bytes/cat (btc_bytes/u8 1) (gw_pass/encode_spawn_opening so))
+    | btc_bytes/cat_all [op.internal_key (gw_pass/encode_snapshot op.snapshot) so_bar]
+
+  +  parse_opening
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/opening next=btc_bytes/cur}]
+    > {./ok p1=_} (btc_bytes/read_bytes 33 c) (./err "opening internal_key eof")
+    = {* ik=_ c1=_} p1
+    ? (not (gw_pass/is_valid_compressed_key ik)) (./err "opening internal_key invalid prefix")
+    ? (gw_pass/parse_snapshot c1)
+     > {./err why=_} (./err why)
+     > {./ok p2=_}
+      = {* snap=_ c2=_} p2
+      > {./ok p3=_} (btc_bytes/read_u8 c2) (./err "opening has_spawn eof")
+      = {* hs=_ c3=_} p3
+      ? (eq hs 0) (./ok (* (gw_pass/opening ik snap ./none) c3))
+      ? (not (eq hs 1)) (./err "opening invalid has_spawn tag")
+      ? (gw_pass/parse_spawn_opening c3)
+       > {./err why=_} (./err why)
+       > {./ok p4=_}
+        = {* so=_ c4=_} p4
+        | ./ok (* (gw_pass/opening ik snap (./some so)) c4)
+
+  +  encode_entry
+    \ ent=gw_pass/custody_entry
+    ^ nat
+    = op_bar
+        ? ent.opening
+         > ./none (btc_bytes/u8 0)
+         > {./some op=_} (btc_bytes/cat (btc_bytes/u8 1) (gw_pass/encode_opening op))
+    | btc_bytes/cat_all [ent.txid (btc_bytes/u32_le ent.height) op_bar]
+
+  +  parse_entry
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/custody_entry next=btc_bytes/cur}]
+    > {./ok p1=_} (btc_bytes/read_bytes 32 c) (./err "entry txid eof")
+    = {* txid=_ c1=_} p1
+    > {./ok p2=_} (btc_bytes/read_u32_le c1) (./err "entry height eof")
+    = {* height=_ c2=_} p2
+    > {./ok p3=_} (btc_bytes/read_u8 c2) (./err "entry has_opening eof")
+    = {* ho=_ c3=_} p3
+    ? (eq ho 0) (./ok (* (gw_pass/custody_entry txid height ./none) c3))
+    ? (not (eq ho 1)) (./err "entry invalid has_opening tag")
+    ? (gw_pass/parse_opening c3)
+     > {./err why=_} (./err why)
+     > {./ok p4=_}
+      = {* op=_ c4=_} p4
+      | ./ok (* (gw_pass/custody_entry txid height (./some op)) c4)
+
+  +  encode_log
+    \ entries=row[gw_pass/custody_entry]
+    ^ nat
+    = head [(btc_bytes/encode_varint entries.len)]
+      parts (entries.map(gw_pass/encode_entry))
+    | btc_bytes/cat_all head.weld(parts)
+
+  +  encode_xtr
+    '  Encode kelvin-8 attestation packet: kelvin(u8=8) || custody_log.
+    \ entries=row[gw_pass/custody_entry]
+    ^ nat
+    | btc_bytes/cat (btc_bytes/u8 gw_pass/kelvin) (gw_pass/encode_log entries)
+
+  +  parse_xtr
+    '  Classify and decode the mutable xtr payload of a pass.
+    \ xtr=nat
+    ^ gw_pass/xtr_kind
+    = xlen (btc_bytes/len xtr)
+    ? (eq xlen 0) ./onboarding
+    = c0 (btc_bytes/cur_of xtr)
+    > {./ok pk=_} (btc_bytes/read_u8 c0) (./malformed "xtr kelvin eof")
+    = {* kel=_ c1=_} pk
+    ? (not (eq kel gw_pass/kelvin)) (./foreign_kelvin kel)
+    ? (btc_bytes/read_varint c1)
+     > {./err why=_} (./malformed why)
+     > {./ok pn=_}
+      = {* count=_ c2=_} pn
+      ? (gt count gw_pass/max_log_entries) (./log_too_long count)
+      % i=nat 0 cur=btc_bytes/cur c2 acc=list[gw_pass/custody_entry] ./nil
+      ^ gw_pass/xtr_kind
+      ? (eq i count)
+        ? (not (btc_bytes/at_end cur)) (./malformed "trailing bytes in xtr")
+        | ./log acc.row.rev
+      ? (gw_pass/parse_entry cur)
+       > {./err why=_} (./malformed why)
+       > {./ok pe=_}
+        = {* ent=_ next=_} pe
+        | _ i.inc next (list/cons[gw_pass/custody_entry] ent acc)
+
+  '  --- Immutable dat & Suite-C pass codec ---
+
+  +  encode_dat
+    '  Immutable tweak data for domain "gwbtc": fixed 49 bytes (domain[5] || spawn_sont[44]).
+    \ spawn=gw_pass/sont
+    ^ nat
+    | btc_bytes/cat (btc_bytes/from_str gw_pass/domain_tag) (gw_pass/encode_sont spawn)
+
+  +  parse_dat
+    '  Parse immutable dat: 5-char alphanumeric domain + 44-byte spawn satpoint (no trailing bytes).
+    \ dat=nat
+    ^ either[str {* domain=str spawn=gw_pass/sont}]
+    = c0 (btc_bytes/cur_of dat)
+    > {./ok pd=_} (btc_bytes/read_bytes 5 c0) (./err "dat shorter than 5-byte domain")
+    = {* dom_bar=_ c1=_} pd
+    ? (not (gw_pass/is_valid_domain_bar dom_bar)) (./err "invalid 5-char alphanumeric domain")
+    = dom (btc_bytes/to_str dom_bar)
+    ? (not (equal[str] dom gw_pass/domain_tag)) (./err "unexpected domain tag")
+    ? (gw_pass/parse_sont c1)
+     > {./err why=_} (./err why)
+     > {./ok ps=_}
+      = {* sp=_ c2=_} ps
+      ? (not (btc_bytes/at_end c2)) (./err "trailing bytes in dat")
+      | ./ok (* dom sp)
+
+  +  make_pass
+    \ genesis_pub=nat live_pub=nat spawn=gw_pass/sont xtr=nat
+    ^ gw_pass/pass
+    = dat (gw_pass/encode_dat spawn)
+    | gw_pass/pass genesis_pub live_pub gw_pass/domain_tag spawn dat xtr
+
+  +  encode_pass
+    \ p=gw_pass/pass
+    ^ nat
+    | btc_bytes/cat_all
+        [(btc_bytes/u8 99)
+         p.genesis_pub
+         p.live_pub
+         (btc_bytes/encode_varint (btc_bytes/len p.dat))
+         p.dat
+         (btc_bytes/encode_varint (btc_bytes/len p.xtr))
+         p.xtr]
+
+  +  parse_pass_cur
+    \ c=btc_bytes/cur
+    ^ either[str {* val=gw_pass/pass next=btc_bytes/cur}]
+    > {./ok ps=_} (btc_bytes/read_u8 c) (./err "pass suite tag eof")
+    = {* suite=_ c1=_} ps
+    ? (not (eq suite 99)) (./err "not a suite-c pass")
+    > {./ok pg=_} (btc_bytes/read_bytes 32 c1) (./err "pass genesis_pub eof")
+    = {* gen=_ c2=_} pg
+    > {./ok pl=_} (btc_bytes/read_bytes 32 c2) (./err "pass live_pub eof")
+    = {* live=_ c3=_} pl
+    ? (btc_bytes/read_varbytes gw_pass/max_dat_bytes c3)
+     > {./err why=_} (./err why)
+     > {./ok pdat=_}
+      = {* dat=_ c4=_} pdat
+      ? (gw_pass/parse_dat dat)
+       > {./err why=_} (./err why)
+       > {./ok dinfo=_}
+        = {* dom=_ spawn=_} dinfo
+        ? (btc_bytes/read_varbytes gw_pass/max_xtr_bytes c4)
+         > {./err why=_} (./err why)
+         > {./ok pxtr=_}
+          = {* xtr=_ c5=_} pxtr
+          | ./ok (* (gw_pass/pass gen live dom spawn dat xtr) c5)
+
+  +  parse_pass
+    \ raw=nat
+    ^ either[str gw_pass/pass]
+    ? (gw_pass/parse_pass_cur (btc_bytes/cur_of raw))
+     > {./err why=_} (./err why)
+     > {./ok pair=_}
+      = {* p=_ c1=_} pair
+      ? (not (btc_bytes/at_end c1)) (./err "trailing bytes after pass")
+      | ./ok p
+
+  +  with_xtr
+    '  Re-encode the same suite-C pass carrying a new xtr tail (immutable identity preserved).
+    \ p=gw_pass/pass new_xtr=nat
+    ^ gw_pass/pass
+    | p.set_xtr(new_xtr)
+
+  +  same_identity_key
+    '  Equality of immutable identity material (genesis_pub and dat), ignoring live_pub and xtr.
+    \ a=gw_pass/pass b=gw_pass/pass
+    ^ bool
+    | and (btc_bytes/eq_bar a.genesis_pub b.genesis_pub)
+          (btc_bytes/eq_bar a.dat b.dat)
+
+  +  peer_id_from_pass
+    '  Standalone Shrine-to-Shrine 16-byte peer ID helper over (genesis_pub || dat).
+    '  When wired into Mesa, Mesa supplies and verifies the Suite-C Ed25519-tweaked PeerId.
+    \ p=gw_pass/pass
+    ^ nat
+    = h (btc_crypto/tagged_hash "gw/shrine-peer-id" (btc_bytes/cat p.genesis_pub p.dat))
+    | btc_bytes/slice 0 16 h
+
+  '  --- On-chain Taproot state commitment ---
+
+  +  state_commit
+    '  c = tagged_hash("gw/state-commit", encode_snapshot(snap)).
+    \ snap=gw_pass/snapshot
+    ^ nat
+    | btc_crypto/tagged_hash "gw/state-commit" (gw_pass/encode_snapshot snap)
+
+  +  state_leaf_script
+    '  Canonical unspendable 37-byte tapleaf: OP_RETURN PUSH2 "gw" PUSH32 <c>.
+    \ commit=nat
+    ^ nat
+    = prefix (btc_bytes/cat_all [(btc_bytes/u8 106) (btc_bytes/u8 2) (btc_bytes/from_str "gw") (btc_bytes/u8 32)])
+    | btc_bytes/cat prefix commit
+
+  +  state_leaf_hash
+    \ commit=nat
+    ^ nat
+    | btc_crypto/tapleaf_hash 192 (gw_pass/state_leaf_script commit)
+
+  +  state_key
+    '  Compute the 32-byte x-only Taproot output key committing snap under compressed internal_key.
+    \ internal_key=nat snap=gw_pass/snapshot
+    ^ either[str nat]
+    = c (gw_pass/state_commit snap)
+      lh (gw_pass/state_leaf_hash c)
+    ? (btc_crypto/taproot_output_key_compressed internal_key (./some lh))
+     > {./err why=_} (./err why)
+     > {./ok out=_}
+      = {* pk=_ _} out
+      | ./ok pk
+
+  '  --- Optional OP_RETURN publication codec ---
+
+  +  push_data_prefix
+    \ n=nat
+    ^ either[str nat]
+    ? (le n 75) (./ok (btc_bytes/u8 n))
+    ? (le n 255) (./ok (btc_bytes/cat (btc_bytes/u8 76) (btc_bytes/u8 n)))
+    ? (le n 65535) (./ok (btc_bytes/cat (btc_bytes/u8 77) (btc_bytes/u16_le n)))
+    | ./err "push data too large"
+
+  +  encode_publication_script
+    '  OP_RETURN PUSH2 "gw" PUSH1 0x08 <minimal_push(encode_pass || encode_opening)>.
+    \ pub=gw_pass/publication
+    ^ either[str nat]
+    = payload (btc_bytes/cat (gw_pass/encode_pass pub.pass) (gw_pass/encode_opening pub.opening))
+      plen (btc_bytes/len payload)
+    ? (gt plen gw_pass/max_publication) (./err "publication payload exceeds 1024-byte cap")
+    ? (gw_pass/push_data_prefix plen)
+     > {./err why=_} (./err why)
+     > {./ok psh=_}
+      = hdr (btc_bytes/cat_all [(btc_bytes/u8 106) (btc_bytes/u8 2) (btc_bytes/from_str "gw") (btc_bytes/u8 1) (btc_bytes/u8 gw_pass/kelvin)])
+      | ./ok (btc_bytes/cat_all [hdr psh payload])
+
+  +  is_publication_envelope
+    '  Fast O(1) filter: script starts with OP_RETURN PUSH2 "gw" PUSH1.
+    \ script=nat
+    ^ bool
+    ? (lt (btc_bytes/len script) 6) ./false
+    | and (eq (load8 0 script) 106)
+      (and (eq (load8 1 script) 2)
+       (and (eq (load8 2 script) 103)
+        (and (eq (load8 3 script) 119)
+             (eq (load8 4 script) 1))))
+
+  +  parse_publication_script
+    \ script=nat
+    ^ gw_pass/pub_parse
+    ? (not (gw_pass/is_publication_envelope script)) ./not_gw
+    = c0 (btc_bytes/cur_of script)
+      c1 c0.set_pos(5)
+    > {./ok pk=_} (btc_bytes/read_u8 c1) (./malformed "publication kelvin eof")
+    = {* kel=_ c2=_} pk
+    ? (not (eq kel gw_pass/kelvin)) (./foreign_kelvin kel)
+    > {./ok po=_} (btc_bytes/read_u8 c2) (./malformed "publication push opcode eof")
+    = {* opc=_ c3=_} po
+    = len_res=either[str {* val=nat next=btc_bytes/cur}]
+        ? (le opc 75) (./ok (* opc c3))
+        ? (eq opc 76)
+          > {./ok p1=_} (btc_bytes/read_u8 c3) (./err "pushdata1 length eof")
+          = {* n=_ c4=_} p1
+          ? (le n 75) (./err "non-minimal pushdata1")
+          | ./ok (* n c4)
+        ? (eq opc 77)
+          > {./ok p2=_} (btc_bytes/read_u16_le c3) (./err "pushdata2 length eof")
+          = {* n=_ c4=_} p2
+          ? (le n 255) (./err "non-minimal pushdata2")
+          | ./ok (* n c4)
+        | ./err "invalid publication push opcode"
+    ? len_res
+     > {./err why=_} (./malformed why)
+     > {./ok pl=_}
+      = {* plen=_ c4=_} pl
+      ? (gt plen gw_pass/max_publication) (./malformed "publication payload exceeds cap")
+      ? (not (eq (btc_bytes/remaining c4) plen)) (./malformed "publication payload length mismatch")
+      > {./ok pp=_} (btc_bytes/read_bytes plen c4) (./malformed "publication payload eof")
+      = {* payload=_ _} pp
+      ? (gw_pass/parse_pass_cur (btc_bytes/cur_of payload))
+       > {./err why=_} (./malformed why)
+       > {./ok ppass=_}
+        = {* p=_ cp=_} ppass
+        ? (gw_pass/parse_opening cp)
+         > {./err why=_} (./malformed why)
+         > {./ok pop=_}
+          = {* op=_ endc=_} pop
+          ? (not (btc_bytes/at_end endc)) (./malformed "trailing bytes in publication payload")
+          | ./ok (gw_pass/publication p op)
