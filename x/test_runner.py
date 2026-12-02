@@ -418,13 +418,13 @@ def stage_fixture(wisp, base, source, fixture, timeout, fresh=False):
     key = h.hexdigest()[:16]
     tag = f'{module}:{entry}'
     template = cache / ('template-fixture-' + key)
-    with (cache / 'stage.lock').open('w') as lock:
+    with (cache / f'stage-fixture-{key}.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (template / 'ready').exists() and (template / 'arena.dat').is_file() and not fresh:
             return template, True
         directory = Path(tempfile.mkdtemp(prefix='stage-fixture-', dir=cache))
         print(f'Staging fixture {tag} ({key}): {directory}', flush=True)
-        copy_snapshot(base, directory / 'snap')
+        copy_template(base, directory / 'snap')
         source_code = (
             f'(#bind test_staged_fixture_mod (#module {module}))\n'
             f'(define test_staged_fixture_val (Pin (test_staged_fixture_mod:{entry} 0)))\n'
@@ -440,13 +440,15 @@ def stage_fixture(wisp, base, source, fixture, timeout, fresh=False):
         prepared = directory / 'snap'
         (prepared / 'ready').write_text(key)
         (prepared / 'fixture').write_text(tag)
-        if template.exists():
-            shutil.rmtree(template)
-        prepared.rename(template)
+        with (cache / 'stage.lock').open('w') as publish_lock:
+            fcntl.flock(publish_lock, fcntl.LOCK_EX)
+            if template.exists():
+                shutil.rmtree(template)
+            prepared.rename(template)
+            for old in cache.glob('template-fixture-*'):
+                if old != template and (old / 'fixture').is_file() and (old / 'fixture').read_text() == tag:
+                    shutil.rmtree(old, ignore_errors=True)
         shutil.rmtree(directory, ignore_errors=True)
-        for old in cache.glob('template-fixture-*'):
-            if old != template and (old / 'fixture').is_file() and (old / 'fixture').read_text() == tag:
-                shutil.rmtree(old, ignore_errors=True)
     return template, False
 
 
@@ -462,37 +464,37 @@ SHARED_FOIL_ROOTS = [
 # Baseline empirical weights (seconds on 4-vCPU CI) for LPT scheduling before
 # local .check/timings.json history exists.
 DEFAULT_WEIGHTS = {
-    'foil-publication-tests': 190.0,
-    'foil-grove-context-tests': 155.0,
-    'foil-bootstrap-tests': 140.0,
-    'foil-bootstrap-library-tests': 140.0,
-    'foil-grove-boot-tests': 135.0,
-    'foil-vocabulary-tests': 115.0,
-    'foil-grove-backend-tests': 86.0,
-    'foil-grove-boot-port-tests': 85.0,
-    'foil-schemagen-tests': 85.0,
-    'foil-grove-action-tests': 58.0,
-    'foil-exec-tests': 52.0,
-    'foil-grove-norm-tests': 46.0,
-    'foil-grove-role-tests': 42.0,
-    'foil-grove-sewn-tests': 40.0,
-    'foil-grove-tree-tests': 40.0,
-    'foil-grove-stencil-tests': 30.0,
-    'foil-builder-tests': 29.0,
-    'foil-new-env-visibility-tests': 26.0,
-    'foil-env-integration-tests': 12.0,
-    'foil-lain-tests': 12.0,
+    'foil-grove-boot-tests': 115.0,
+    'foil-grove-boot-port-tests': 115.0,
+    'foil-grove-backend-tests': 80.0,
+    'foil-schemagen-tests': 75.0,
+    'foil-grove-action-tests': 40.0,
+    'foil-exec-tests': 40.0,
+    'foil-builder-tests': 31.0,
+    'foil-grove-norm-tests': 30.0,
+    'foil-grove-role-tests': 30.0,
+    'foil-grove-tree-tests': 26.0,
+    'foil-new-env-visibility-tests': 24.0,
+    'foil-grove-context-tests': 22.0,
+    'foil-grove-sewn-tests': 20.0,
+    'foil-publication-tests': 18.0,
+    'foil-grove-stencil-tests': 16.0,
+    'foil-bootstrap-tests': 15.0,
+    'foil-bootstrap-library-tests': 15.0,
+    'foil-env-integration-tests': 15.0,
+    'foil-lain-tests': 10.0,
     'crypto-errors': 10.0,
+    'foil-vocabulary-tests': 8.0,
     'foil-eden-tests': 7.0,
-    'foil-json-tests': 10.0,
-    'foil-lain-core-tests': 8.0,
-    'shrine': 5.0,
-    'foil-shrine-tests': 5.0,
-    'foil-weft-layout-tests': 5.0,
-    'foil-tyshow-tests': 3.5,
-    'foil-rex-tests': 4.0,
-    'foil-sept-layout-tests': 3.5,
-    'foil-semidoc-layout-tests': 3.5,
+    'foil-json-tests': 6.0,
+    'foil-lain-core-tests': 5.0,
+    'shrine': 3.5,
+    'foil-shrine-tests': 3.5,
+    'foil-weft-layout-tests': 2.5,
+    'foil-tyshow-tests': 3.0,
+    'foil-rex-tests': 2.5,
+    'foil-sept-layout-tests': 3.0,
+    'foil-semidoc-layout-tests': 2.0,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,
@@ -570,7 +572,7 @@ def plan_work_items(selected, jobs, timings=None):
                 buckets[idx].append(dict(suite, group=f'native-{idx + 1}'))
                 loads[idx] += _suite_weight(suite, timings)
             items.extend(b for b in buckets if b)
-        elif (jobs > 1 and len(ss) > 1 and all(s['kind'] == 'reaver' and not s.get('fixture') for s in ss)
+        elif (jobs > 1 and len(ss) > 1 and all(s['kind'] == 'reaver' for s in ss)
               and not all(s.get('fast') for s in ss)):
             for suite in ss:
                 items.append([dict(suite, group=f'{name}-{suite["target"]}')])
