@@ -3,306 +3,361 @@
 -* '/btc_bytes
 -* '/btc_crypto
 -* '/btc_types
+-* '/btc_parse
 
-'  Bitcoin legacy and SegWit (BIP-141/144) transaction codecs, txid/wtxid,
-'  Merkle root computation (with CVE-2012-2459 mutation detection), and
-'  Taproot/OP_RETURN script helpers.
+ ' Bitcoin legacy and SegWit (BIP-141/144) transaction codecs,
+ ' txid/wtxid, Merkle root computation (with CVE-2012-2459 mutation
+ ' detection), and Taproot/OP_RETURN script helpers.
 
-+  btc_tx
-  +  max_inputs
-    ^ nat
-    100000
+ + btc_types
+   + tx_in
+     + encode
+       \ inp=btc_types/tx_in
+       ^ nat
+       = slen (btc_bytes/encode_varint (btc_bytes/len inp.script_sig))
+         vout (btc_bytes/u32_le inp.prevout.vout)
+         seq  (btc_bytes/u32_le inp.sequence)
+       | btc_bytes/cat_all
+         [inp.prevout.txid vout slen inp.script_sig seq]
 
-  +  max_outputs
-    ^ nat
-    100000
+     + encode_witness
+       \ inp=btc_types/tx_in
+       ^ nat
+       | btc_tx/encode_witness_stack inp.witness
 
-  +  max_script_bytes
-    ^ nat
-    100000
+   + tx_out
+     + encode
+       \ outp=btc_types/tx_out
+       ^ nat
+       = val  (btc_bytes/u64_le outp.value)
+         spk  outp.script_pubkey
+         slen (btc_bytes/encode_varint (btc_bytes/len spk))
+       | btc_bytes/cat_all [val slen spk]
 
-  +  max_witness_items
-    ^ nat
-    100000
+   + tx
+     + encode_legacy
+       ' Pre-SegWit serialization (used for txid calculation).
+       \ t=btc_types/tx
+       ^ nat
+       = ver  (btc_bytes/u32_le t.version)
+         inc  (btc_bytes/encode_varint t.inputs.len)
+         outc (btc_bytes/encode_varint t.outputs.len)
+         ins  t.inputs.map(btc_types/tx_in/encode)
+         outs t.outputs.map(btc_types/tx_out/encode)
+         p1   [ver inc].weld(ins)
+         p2   p1.snoc(outc).weld(outs)
+         all  p2.snoc(btc_bytes/u32_le(t.locktime))
+       | btc_bytes/cat_all all
 
-  +  max_witness_item_bytes
-    ^ nat
-    4000000
+     + encode
+       ' Full serialization (SegWit if has_witness, otherwise legacy).
+       \ t=btc_types/tx
+       ^ nat
+       ? (not t.has_witness) t.encode_legacy
+       = ver  (btc_bytes/u32_le t.version)
+         inc  (btc_bytes/encode_varint t.inputs.len)
+         outc (btc_bytes/encode_varint t.outputs.len)
+         head [ver (btc_bytes/u8 0) (btc_bytes/u8 1) inc]
+         ins  t.inputs.map(btc_types/tx_in/encode)
+         outs t.outputs.map(btc_types/tx_out/encode)
+         wits t.inputs.map(btc_types/tx_in/encode_witness)
+         p1   head.weld(ins).snoc(outc)
+         p2   p1.weld(outs).weld(wits)
+         all  p2.snoc(btc_bytes/u32_le(t.locktime))
+       | btc_bytes/cat_all all
 
-  +  parse_input
-    \ c=btc_bytes/cur
-    ^ either[str {* val=btc_types/tx_in next=btc_bytes/cur}]
-    > {./ok p1=_} (btc_bytes/read_bytes 32 c) (./err "input txid eof")
-    = {* txid=_ c1=_} p1
-    > {./ok p2=_} (btc_bytes/read_u32_le c1) (./err "input vout eof")
-    = {* vout=_ c2=_} p2
-    > {./ok p3=_} (btc_bytes/read_varbytes btc_tx/max_script_bytes c2) (./err "input script error")
-    = {* script=_ c3=_} p3
-    > {./ok p4=_} (btc_bytes/read_u32_le c3) (./err "input sequence eof")
-    = {* seq=_ c4=_} p4
-    | ./ok (* (btc_types/tx_in (btc_types/outpoint txid vout) script seq row[nat]/empty) c4)
+     + txid
+       ' 32-byte wire-order txid (hash256 of legacy serialization).
+       \ t=btc_types/tx
+       ^ nat
+       | btc_crypto/hash256 t.encode_legacy
 
-  +  parse_inputs
-    \ count=nat c=btc_bytes/cur
-    ^ either[str {* val=row[btc_types/tx_in] next=btc_bytes/cur}]
-    ? (gt count btc_tx/max_inputs) (./err "too many tx inputs")
-    % i=nat 0 cur=btc_bytes/cur c acc=list[btc_types/tx_in] ./nil
-    ^ either[str {* val=row[btc_types/tx_in] next=btc_bytes/cur}]
-    ? (eq i count) (./ok (* acc.row.rev cur))
-    ? (btc_tx/parse_input cur)
-     > {./err why=_} (./err why)
-     > {./ok pair=_}
-      = {* inp=_ next=_} pair
-      | _ i.inc next (list/cons[btc_types/tx_in] inp acc)
+     + wtxid
+       ' 32-byte wire-order wtxid (hash256 of full serialization).
+       \ t=btc_types/tx
+       ^ nat
+       | btc_crypto/hash256 t.encode
 
-  +  parse_output
-    \ c=btc_bytes/cur
-    ^ either[str {* val=btc_types/tx_out next=btc_bytes/cur}]
-    > {./ok p1=_} (btc_bytes/read_u64_le c) (./err "output value eof")
-    = {* val=_ c1=_} p1
-    > {./ok p2=_} (btc_bytes/read_varbytes btc_tx/max_script_bytes c1) (./err "output script error")
-    = {* spk=_ c2=_} p2
-    | ./ok (* (btc_types/tx_out val spk) c2)
+ + btc_tx
+   + max_inputs
+     ^ nat
+     100000
 
-  +  parse_outputs
-    \ count=nat c=btc_bytes/cur
-    ^ either[str {* val=row[btc_types/tx_out] next=btc_bytes/cur}]
-    ? (gt count btc_tx/max_outputs) (./err "too many tx outputs")
-    % i=nat 0 cur=btc_bytes/cur c acc=list[btc_types/tx_out] ./nil
-    ^ either[str {* val=row[btc_types/tx_out] next=btc_bytes/cur}]
-    ? (eq i count) (./ok (* acc.row.rev cur))
-    ? (btc_tx/parse_output cur)
-     > {./err why=_} (./err why)
-     > {./ok pair=_}
-      = {* outp=_ next=_} pair
-      | _ i.inc next (list/cons[btc_types/tx_out] outp acc)
+   + max_outputs
+     ^ nat
+     100000
 
-  +  parse_witness_stack
-    \ c=btc_bytes/cur
-    ^ either[str {* val=row[nat] next=btc_bytes/cur}]
-    > {./ok p1=_} (btc_bytes/read_varint c) (./err "witness count error")
-    = {* count=_ c1=_} p1
-    ? (gt count btc_tx/max_witness_items) (./err "too many witness items")
-    % i=nat 0 cur=btc_bytes/cur c1 acc=list[nat] ./nil
-    ^ either[str {* val=row[nat] next=btc_bytes/cur}]
-    ? (eq i count) (./ok (* acc.row.rev cur))
-    ? (btc_bytes/read_varbytes btc_tx/max_witness_item_bytes cur)
-     > {./err why=_} (./err why)
-     > {./ok pair=_}
-      = {* item=_ next=_} pair
-      | _ i.inc next (list/cons[nat] item acc)
+   + max_script_bytes
+     ^ nat
+     100000
 
-  +  attach_witnesses
-    \ inputs=row[btc_types/tx_in] c=btc_bytes/cur
-    ^ either[str {* val=row[btc_types/tx_in] non_empty=bool next=btc_bytes/cur}]
-    % i=nat 0 cur=btc_bytes/cur c any_wit=bool ./false acc=list[btc_types/tx_in] ./nil
-    ^ either[str {* val=row[btc_types/tx_in] non_empty=bool next=btc_bytes/cur}]
-    ? (eq i inputs.len) (./ok (* acc.row.rev any_wit cur))
-    ? (btc_tx/parse_witness_stack cur)
-     > {./err why=_} (./err why)
-     > {./ok pair=_}
-      = {* stack=_ next=_} pair
-        inp inputs.at(i)
-        updated inp.set_witness(stack)
-        has_any (or any_wit (gt stack.len 0))
-      | _ i.inc next has_any (list/cons[btc_types/tx_in] updated acc)
+   + max_witness_items
+     ^ nat
+     100000
 
-  +  parse_tx_segwit
-    \ ver=nat c2=btc_bytes/cur
-    ^ either[str {* val=btc_types/tx next=btc_bytes/cur}]
-    > {./ok p3=_} (btc_bytes/read_u8 c2) (./err "segwit flag eof")
-    = {* flag=_ c3=_} p3
-    ? (not (eq flag 1)) (./err "unsupported segwit flag")
-    > {./ok p4=_} (btc_bytes/read_varint c3) (./err "segwit input count error")
-    = {* in_count=_ c4=_} p4
-    ? (eq in_count 0) (./err "tx has zero inputs")
-    ? (btc_tx/parse_inputs in_count c4)
-     > {./err why=_} (./err why)
-     > {./ok p5=_}
-      = {* inputs=_ c5=_} p5
-      > {./ok p6=_} (btc_bytes/read_varint c5) (./err "tx output count error")
-      = {* out_count=_ c6=_} p6
-      ? (eq out_count 0) (./err "tx has zero outputs")
-      ? (btc_tx/parse_outputs out_count c6)
-       > {./err why=_} (./err why)
-       > {./ok p7=_}
-        = {* outputs=_ c7=_} p7
-        ? (btc_tx/attach_witnesses inputs c7)
-         > {./err why=_} (./err why)
-         > {./ok p8=_}
-          = {* winputs=_ any_wit=_ c8=_} p8
-          ? (not any_wit) (./err "segwit marker without witness data")
-          > {./ok p9=_} (btc_bytes/read_u32_le c8) (./err "tx locktime eof")
-          = {* locktime=_ c9=_} p9
-          | ./ok (* (btc_types/tx ver winputs outputs locktime ./true) c9)
+   + max_witness_item_bytes
+     ^ nat
+     4000000
 
-  +  parse_tx_legacy
-    \ ver=nat in_count=nat c2=btc_bytes/cur
-    ^ either[str {* val=btc_types/tx next=btc_bytes/cur}]
-    ? (btc_tx/parse_inputs in_count c2)
-     > {./err why=_} (./err why)
-     > {./ok p3=_}
-      = {* inputs=_ c3=_} p3
-      > {./ok p4=_} (btc_bytes/read_varint c3) (./err "tx output count error")
-      = {* out_count=_ c4=_} p4
-      ? (eq out_count 0) (./err "tx has zero outputs")
-      ? (btc_tx/parse_outputs out_count c4)
-       > {./err why=_} (./err why)
-       > {./ok p5=_}
-        = {* outputs=_ c5=_} p5
-        > {./ok p6=_} (btc_bytes/read_u32_le c5) (./err "tx locktime eof")
-        = {* locktime=_ c6=_} p6
-        | ./ok (* (btc_types/tx ver inputs outputs locktime ./false) c6)
+   + witness_acc
+     @ inputs=list[btc_types/tx_in] non_empty=bool
+     + push
+       \ w=row[nat] inp=btc_types/tx_in acc=btc_tx/witness_acc
+       ^ btc_tx/witness_acc
+       = next_in acc.inputs.cons(inp.set_witness(w))
+         has_any (or acc.non_empty (gt w.len 0))
+       | btc_tx/witness_acc next_in has_any
 
-  +  parse_tx
-    '  Parse one Bitcoin transaction (legacy or BIP-141 SegWit) from a cursor.
-    \ c=btc_bytes/cur
-    ^ either[str {* val=btc_types/tx next=btc_bytes/cur}]
-    > {./ok p1=_} (btc_bytes/read_u32_le c) (./err "tx version eof")
-    = {* ver=_ c1=_} p1
-    > {./ok p2=_} (btc_bytes/read_varint c1) (./err "tx input count error")
-    = {* first_count=_ c2=_} p2
-    ? (eq first_count 0) (btc_tx/parse_tx_segwit ver c2)
-    | btc_tx/parse_tx_legacy ver first_count c2
+   + witness_data
+     @ inputs=row[btc_types/tx_in] non_empty=bool
 
-  +  decode_tx
-    '  Decode a complete transaction bar, rejecting trailing bytes.
-    \ b=nat
-    ^ either[str btc_types/tx]
-    ? (btc_tx/parse_tx (btc_bytes/cur_of b))
-     > {./err why=_} (./err why)
-     > {./ok pair=_}
-      = {* t=_ rest=_} pair
-      ? (not (btc_bytes/at_end rest)) (./err "trailing bytes after tx")
-      | ./ok t
+   ' --- Composable transaction parsers ---
 
-  +  encode_input
-    \ inp=btc_types/tx_in
-    ^ nat
-    | btc_bytes/cat_all
-      [inp.prevout.txid
-       (btc_bytes/u32_le inp.prevout.vout)
-       (btc_bytes/encode_varint (btc_bytes/len inp.script_sig))
-       inp.script_sig
-       (btc_bytes/u32_le inp.sequence)]
+   + mk_input
+     \ txid=nat vout=nat scr=nat seq=nat
+     ^ btc_types/tx_in
+     = outp (btc_types/outpoint txid vout)
+     | btc_types/tx_in outp scr seq row[nat]/empty
 
-  +  encode_output
-    \ outp=btc_types/tx_out
-    ^ nat
-    | btc_bytes/cat_all
-      [(btc_bytes/u64_le outp.value)
-       (btc_bytes/encode_varint (btc_bytes/len outp.script_pubkey))
-       outp.script_pubkey]
+   + input_p
+     ^ parser[btc_bytes/cur str btc_types/tx_in]
+     = tid  bin/bytes(32).label("input txid eof")
+       vout bin/u32_le.label("input vout eof")
+       scr  bin/varbytes(:/max_script_bytes).label("input script error")
+       seq  bin/u32_le.label("input sequence eof")
+     | parse_comb/map4 :/mk_input tid vout scr seq
 
-  +  encode_witness_stack
-    \ stack=row[nat]
-    ^ nat
-    = parts
-        % i=nat 0 acc=list[nat] (list/one[nat] (btc_bytes/encode_varint stack.len))
-        ^ list[nat]
-        ? (eq i stack.len) acc
-        = item stack.at(i)
-          a1 (list/cons[nat] (btc_bytes/encode_varint (btc_bytes/len item)) acc)
-          a2 (list/cons[nat] item a1)
-        | _ i.inc a2
-    | btc_bytes/cat_all parts.row.rev
+   + inputs_p
+     \ count=nat
+     ^ parser[btc_bytes/cur str row[btc_types/tx_in]]
+     = ok  (bin/guard (le count :/max_inputs) "too many tx inputs")
+       inp :/input_p
+     | ok.keep_right inp.count(count)
 
-  +  encode_tx_legacy
-    '  Pre-SegWit serialization (used for txid calculation).
-    \ t=btc_types/tx
-    ^ nat
-    = head [(btc_bytes/u32_le t.version) (btc_bytes/encode_varint t.inputs.len)]
-      in_parts t.inputs.map(btc_tx/encode_input)
-      out_head [(btc_bytes/encode_varint t.outputs.len)]
-      out_parts t.outputs.map(btc_tx/encode_output)
-      p1 head.weld(in_parts)
-      p2 p1.weld(out_head)
-      p3 p2.weld(out_parts)
-      all p3.snoc((btc_bytes/u32_le t.locktime))
-    | btc_bytes/cat_all all
+   + output_p
+     ^ parser[btc_bytes/cur str btc_types/tx_out]
+     = val bin/u64_le.label("output value eof")
+       spk bin/varbytes(:/max_script_bytes).label("output script error")
+     | parse_comb/map2 (\ v=_ s=_ (btc_types/tx_out v s)) val spk
 
-  +  encode_tx
-    '  Full serialization (SegWit if has_witness is true, otherwise legacy).
-    \ t=btc_types/tx
-    ^ nat
-    ? (not (t.has_witness)) (btc_tx/encode_tx_legacy t)
-    = head [(btc_bytes/u32_le t.version) (btc_bytes/u8 0) (btc_bytes/u8 1) (btc_bytes/encode_varint t.inputs.len)]
-      in_parts t.inputs.map(btc_tx/encode_input)
-      out_parts t.outputs.map(btc_tx/encode_output)
-      wit_parts t.inputs.map((\ inp=btc_types/tx_in (btc_tx/encode_witness_stack inp.witness)))
-      p1 head.weld(in_parts)
-      p2 p1.snoc((btc_bytes/encode_varint t.outputs.len))
-      p3 p2.weld(out_parts)
-      p4 p3.weld(wit_parts)
-      all p4.snoc((btc_bytes/u32_le t.locktime))
-    | btc_bytes/cat_all all
+   + outputs_p
+     \ count=nat
+     ^ parser[btc_bytes/cur str row[btc_types/tx_out]]
+     = ok   (bin/guard (le count :/max_outputs) "too many tx outputs")
+       outp :/output_p
+     | ok.keep_right outp.count(count)
 
-  +  txid
-    '  32-byte wire-order txid (hash256 of legacy serialization).
-    \ t=btc_types/tx
-    ^ nat
-    | btc_crypto/hash256 (btc_tx/encode_tx_legacy t)
+   + witness_stack_p
+     ^ parser[btc_bytes/cur str row[nat]]
+     = ok  (\ n=nat (le n :/max_witness_items))
+       v0  bin/varint.label("witness count error")
+       cnt v0.check(ok "too many witness items")
+       itm (bin/varbytes :/max_witness_item_bytes)
+     | cnt.then (\ n=nat itm.count(n))
 
-  +  wtxid
-    '  32-byte wire-order wtxid (hash256 of full serialization).
-    \ t=btc_types/tx
-    ^ nat
-    | btc_crypto/hash256 (btc_tx/encode_tx t)
+   + attach_step
+     \ acc=:/witness_acc inp=btc_types/tx_in
+     ^ parser[btc_bytes/cur str :/witness_acc]
+     = ws :/witness_stack_p
+     | ws.map (\ w=row[nat] (acc.push w inp))
 
-  '  --- Merkle root (with CVE-2012-2459 adjacent-duplicate detection) ---
+   + attach_witnesses_p
+     \ inputs=row[btc_types/tx_in]
+     ^ parser[btc_bytes/cur str :/witness_data]
+     = empty=list[btc_types/tx_in] ./nil
+       init                        (:/witness_acc empty ./false)
+     = p
+       | parse_comb/fold_with init :/attach_step inputs
+     = to_wd
+       \ a=:/witness_acc
+       | :/witness_data a.inputs.row.rev a.non_empty
+     | p.map to_wd
 
-  +  merkle_step
-    \ level=row[nat]
-    ^ {* next=row[nat] mutated=bool}
-    % i=nat 0 mut=bool ./false acc=list[nat] ./nil
-    ^ {* next=row[nat] mutated=bool}
-    ? (ge i level.len) (* acc.row.rev mut)
-    = left level.at(i)
-      has_right (lt i.inc level.len)
-      right (? has_right level.at(i.inc) left)
-      dup (and has_right (btc_bytes/eq_bar left right))
-      parent (btc_crypto/hash256 (btc_bytes/cat left right))
-    | _ (add i 2) (or mut dup) (list/cons[nat] parent acc)
+   + tx_outputs_p
+     ^ parser[btc_bytes/cur str row[btc_types/tx_out]]
+     = nz  (\ n=nat (ne n 0))
+       v0  bin/varint.label("tx output count error")
+       cnt v0.check(nz "tx has zero outputs")
+     | cnt.then :/outputs_p
 
-  +  merkle_root
-    '  Compute Bitcoin Merkle root of a non-empty row of 32-byte wire hashes.
-    \ hashes=row[nat]
-    ^ either[str {* root=nat mutated=bool}]
-    ? (eq hashes.len 0) (./err "empty merkle tree")
-    % level=row[nat] hashes mut=bool ./false
-    ^ either[str {* root=nat mutated=bool}]
-    ? (eq level.len 1) (./ok (* level.at(0) mut))
-    = {* next=_ step_mut=_} (btc_tx/merkle_step level)
-    | _ next (or mut step_mut)
+   + tx_segwit_p
+     \ ver=nat
+     ^ parser[btc_bytes/cur str btc_types/tx]
+     = f0   bin/u8.label("segwit flag eof")
+       flag f0.expect(1 "unsupported segwit flag")
+       nz   (\ n=nat (ne n 0))
+       i0   bin/varint.label("segwit input count error")
+       inc  i0.check(nz "tx has zero inputs")
+       ins  (flag.keep_right (inc.then :/inputs_p))
+       outp :/tx_outputs_p
+       lock bin/u32_le.label("tx locktime eof")
+     | ins.then
+     \ inputs=row[btc_types/tx_in]
+     | outp.then
+     \ outputs=row[btc_types/tx_out]
+     = ne_w (\ wd=:/witness_data wd.non_empty)
+       w0   (:/attach_witnesses_p inputs)
+       wit  w0.check(ne_w "segwit marker without witness data")
+     = mk
+       \ wd=:/witness_data lt=nat
+       | btc_types/tx ver wd.inputs outputs lt ./true
+     | parse_comb/map2 mk wit lock
 
-  '  --- Script helpers ---
+   + tx_legacy_p
+     \ ver=nat in_count=nat
+     ^ parser[btc_bytes/cur str btc_types/tx]
+     = ins  (:/inputs_p in_count)
+       outs :/tx_outputs_p
+       lock bin/u32_le.label("tx locktime eof")
+     = mk
+       \ i=row[btc_types/tx_in] o=row[btc_types/tx_out] lt=nat
+       | btc_types/tx ver i o lt ./false
+     | parse_comb/map3 mk ins outs lock
 
-  +  is_p2tr
-    '  True iff scriptPubKey is OP_1 (0x51) PUSH32 (0x20) <32-byte x-only key>.
-    \ spk=nat
-    ^ bool
-    ? (not (eq (btc_bytes/len spk) 34)) ./false
-    ? (not (eq (load8 0 spk) 81)) ./false
-    | eq (load8 1 spk) 32
+   + tx_p
+     ' Composable parser for one Bitcoin transaction (legacy/SegWit).
+     ^ parser[btc_bytes/cur str btc_types/tx]
+     = ver bin/u32_le.label("tx version eof")
+       cnt bin/varint.label("tx input count error")
+     | ver.then
+     \ v=nat
+     | cnt.then
+     \ first=nat
+     ? (eq first 0) (:/tx_segwit_p v)
+     | :/tx_legacy_p v first
 
-  +  p2tr_xonly
-    '  Extract the 32-byte x-only output key bar from a P2TR scriptPubKey.
-    \ spk=nat
-    ^ maybe[nat]
-    ? (not (btc_tx/is_p2tr spk)) ./none
-    | ./some (btc_bytes/slice 2 32 spk)
+   + parse_tx
+     ' Parse one Bitcoin transaction from a cursor.
+     \ c=btc_bytes/cur
+     ^ either[str parse_reply[btc_bytes/cur btc_types/tx]]
+     = p :/tx_p
+     | p.parse c
 
-  +  is_op_return
-    '  True iff scriptPubKey begins with OP_RETURN (0x6a = 106).
-    \ spk=nat
-    ^ bool
-    ? (eq (btc_bytes/len spk) 0) ./false
-    | eq (load8 0 spk) 106
+   + decode_tx
+     ' Decode a complete transaction bar, rejecting trailing bytes.
+     \ b=nat
+     ^ either[str btc_types/tx]
+     = p :/tx_p
+     | p.decode_on bin/stream "trailing bytes after tx" b
 
-  +  is_keypath_witness
-    '  True iff witness stack is a 1-item Taproot key-path spend (64- or 65-byte sig).
-    \ witness=row[nat]
-    ^ bool
-    ? (not (eq witness.len 1)) ./false
-    = n (btc_bytes/len witness.at(0))
-    | (or (eq n 64) (eq n 65))
+   + encode_input
+     \ inp=btc_types/tx_in
+     ^ nat
+     inp.encode
+
+   + encode_output
+     \ outp=btc_types/tx_out
+     ^ nat
+     outp.encode
+
+   + encode_witness_item
+     \ item=nat
+     ^ row[nat]
+     [(btc_bytes/encode_varint (btc_bytes/len item)) item]
+
+   + encode_witness_stack
+     \ stack=row[nat]
+     ^ nat
+     = head [(btc_bytes/encode_varint stack.len)]
+       body stack.bind(:/encode_witness_item)
+     | btc_bytes/cat_all head.weld(body)
+
+   + encode_tx_legacy
+     ' Pre-SegWit serialization (used for txid calculation).
+     \ t=btc_types/tx
+     ^ nat
+     t.encode_legacy
+
+   + encode_tx
+     ' Full serialization (SegWit if has_witness, otherwise legacy).
+     \ t=btc_types/tx
+     ^ nat
+     t.encode
+
+   + txid
+     ' 32-byte wire-order txid (hash256 of legacy serialization).
+     \ t=btc_types/tx
+     ^ nat
+     t.txid
+
+   + wtxid
+     ' 32-byte wire-order wtxid (hash256 of full serialization).
+     \ t=btc_types/tx
+     ^ nat
+     t.wtxid
+
+   ' --- Merkle root (with CVE-2012-2459 duplicate detection) ---
+
+   + merkle_acc
+     @ acc=list[nat] mutated=bool
+     + step_at
+       \ level=row[nat] st=btc_tx/merkle_acc k=nat
+       ^ btc_tx/merkle_acc
+       = i         (mul k 2)
+         left      level.at(i)
+         has_right (lt i.inc level.len)
+         right     (? has_right level.at(i.inc) left)
+         dup       (and has_right (btc_bytes/eq_bar left right))
+         parent    (btc_crypto/hash256 (btc_bytes/cat left right))
+       | btc_tx/merkle_acc st.acc.cons(parent) (or st.mutated dup)
+
+   + merkle_step
+     \ level=row[nat]
+     ^ {* next=row[nat] mutated=bool}
+     = pairs           (div level.len.inc 2)
+       empty=list[nat] ./nil
+       init            (:/merkle_acc empty ./false)
+       step            (:/merkle_acc/step_at level)
+       done            (row/range(0 pairs)).fold(init step)
+     (* done.acc.row.rev done.mutated)
+
+   + merkle_state
+     @ level=row[nat] mutated=bool
+     + round
+       \ st=btc_tx/merkle_state ignored=nat
+       ^ btc_tx/merkle_state
+       ? (le st.level.len 1) st
+       = {* next=_ step_mut=_} (btc_tx/merkle_step st.level)
+       | btc_tx/merkle_state next (or st.mutated step_mut)
+
+   + merkle_root
+     ' Compute Bitcoin Merkle root of a non-empty row of 32B hashes.
+     \ hashes=row[nat]
+     ^ either[str {* root=nat mutated=bool}]
+     ? (eq hashes.len 0) (./err "empty merkle tree")
+     = rounds (mul 8 (wid hashes.len))
+       init   (:/merkle_state hashes ./false)
+       done   (row/range(0 rounds)).fold(init :/merkle_state/round)
+     | ./ok (* done.level.at(0) done.mutated)
+
+   ' --- Script helpers ---
+
+   + is_p2tr
+     ' True iff scriptPubKey is OP_1 (0x51) PUSH32 (0x20) <32B key>.
+     \ spk=nat
+     ^ bool
+     ? (ne (btc_bytes/len spk) 34) ./false
+     ? (ne (load8 0 spk) 81) ./false
+     | eq (load8 1 spk) 32
+
+   + p2tr_xonly
+     ' Extract 32-byte x-only output key bar from P2TR scriptPubKey.
+     \ spk=nat
+     ^ maybe[nat]
+     ? (not (:/is_p2tr spk)) ./none
+     | ./some (btc_bytes/slice 2 32 spk)
+
+   + is_op_return
+     ' True iff scriptPubKey begins with OP_RETURN (0x6a = 106).
+     \ spk=nat
+     ^ bool
+     ? (eq (btc_bytes/len spk) 0) ./false
+     | eq (load8 0 spk) 106
+
+   + is_keypath_witness
+     ' True iff witness is a 1-item Taproot key-path spend (64/65B).
+     \ witness=row[nat]
+     ^ bool
+     ? (ne witness.len 1) ./false
+     = n (btc_bytes/len witness.at(0))
+     | or (eq n 64) (eq n 65)
