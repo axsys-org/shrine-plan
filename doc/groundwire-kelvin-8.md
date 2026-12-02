@@ -18,7 +18,7 @@ This specification covers Shrine-to-Shrine attestation packets, on-chain Taproot
 | `hash32` | 32 B | Raw Bitcoin wire byte order (txid / block hash, no display reversal) |
 | `ed25519_pub` | 32 B | Raw Ed25519 public key bytes |
 | `secp_pub33` | 33 B | Compressed secp256k1 public key (`0x02` or `0x03` followed by 32-byte big-endian X coordinate) |
-| `domain` | 5 B | Fixed 5 ASCII alphanumeric bytes (`[0-9A-Za-z]{5}`); Groundwire Bitcoin is `"gwbtc"` (`67 77 62 74 63`) |
+| `domain` | 5 B | Fixed 5 ASCII alphanumeric bytes (`[0-9A-Za-z]{5}`); Groundwire Bitcoin is `"urbtc"` (`75 72 62 74 63`) |
 | `csize` | 1, 3, 5, or 9 B | Canonical Bitcoin CompactSize unsigned integer |
 
 ### Canonical CompactSize (`csize`)
@@ -50,10 +50,10 @@ sont := txid:hash32 || vout:u32_le || offset:u64_le
 
 ## 3. Immutable Tweak Data (`dat`) & Suite-C Pass
 
-In kelvin 8, the **kelvin version leaves `dat`** so future protocol kelvin bumps do not alter an identity's key tweak or derived peer ID. For domain `"gwbtc"`, `dat` is a fixed **49 bytes**:
+In kelvin 8, the **kelvin version leaves `dat`** so future protocol kelvin bumps do not alter an identity's key tweak or derived peer ID. For domain `"urbtc"`, `dat` is a fixed **49 bytes**:
 
 ```text
-dat := domain[5] ("gwbtc") || spawn_sont[44]
+dat := domain[5] ("urbtc") || spawn_sont[44]
 ```
 
 The self-delimiting Suite-C pass envelope is:
@@ -62,13 +62,17 @@ The self-delimiting Suite-C pass envelope is:
 pass := 0x63 ('c')
      || genesis_pub:ed25519_pub          (32 B, immutable untweaked genesis key)
      || live_pub:ed25519_pub             (32 B, current messaging/signing key)
-     || csize(len(dat)) || dat           (variable across domains; 49 B for "gwbtc")
+     || csize(len(dat)) || dat           (variable across domains; 49 B for "urbtc")
      || csize(len(xtr)) || xtr           (mutable attestation payload; excluded from key tweak)
 ```
 
 - `genesis_pub` and `dat` fix the peer identity; `xtr` is excluded from the key tweak and grows as custody moves occur without changing the peer's name.
 - `live_pub` MUST equal `snapshot.live_key` of the latest verified on-chain opening.
-- When embedded in Mesa, Mesa's `suite_c` layer derives/verifies the 128-bit `PeerId` from `genesis_pub` and `dat` and supplies `(peer_id, pass)` to the Groundwire verifier.
+- The 128-bit Suite-C `PeerId` is derived identically in `libmesa` (`BoundPass::new`) and Shrine (`gw_pass/derive_peer_id` via `Ed25519AddScalarPub`):
+  - `scalar := SHA256(atom_bytes(genesis_pub[32] || atom_bytes(dat)))` (stripping trailing `0x00` bytes).
+  - `name_key := Ed25519AddScalarPub(genesis_pub, scalar)` (clear bit 255 of `scalar`, reduce mod `L`, compute `genesis_pub + (n mod L) * B`).
+  - `salted := SHA256(atom_bytes(name_key))` with bytes `0..4` XORed with `"cfig"` (`63 66 69 67`).
+  - `h := SHA256(salted)` (32 B); `peer_id[i] := h[i] ^ h[i + 16]` for `i in 0..16` (16 B LE / `u128`).
 
 ---
 
