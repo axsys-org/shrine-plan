@@ -116,6 +116,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(dirty, ['stdlib/json', 'tests/json'])
         self.assertTrue(runner.verdict(log + runner.DONE + '\n', 0)[0])
 
+    def test_lpt_balancing_separates_heavy_native_suites_and_orders_heavy_first(self):
+        native = [dict(name=f'foil:tests/{n}', kind='native', target=f'tests/{n}', group='native',
+                       fast=True, timeout=1800, category='foil')
+                  for n in ('mesa_foot', 'mesa_run', 'a', 'b', 'c', 'd', 'e', 'f')]
+        heavy = dict(name='foil-schemagen-tests', kind='reaver', target='foil-schemagen-tests',
+                     group='foil-schemagen-tests', fast=True, timeout=900, category='reaver')
+        tiny = dict(name='actor-smoke-tests', kind='reaver', target='actor-smoke-tests',
+                    group='actor-smoke-tests', fast=True, timeout=900, category='reaver')
+        planned = runner.plan_work_items([tiny] + native + [heavy], jobs=4)
+        self.assertEqual(planned[0][0]['name'], 'foil-schemagen-tests')
+        self.assertEqual(planned[-1][0]['name'], 'actor-smoke-tests')
+        shards = [set(s['target'] for s in ss) for ss in planned if ss[0]['kind'] == 'native']
+        self.assertFalse(any({'tests/mesa_foot', 'tests/mesa_run'} <= s for s in shards))
+
     def test_doctests_count_and_locate_the_frozen_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

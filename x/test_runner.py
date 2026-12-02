@@ -436,12 +436,107 @@ def stage_fixture(wisp, base, source, fixture, timeout, fresh=False):
     return template, False
 
 
+SHARED_FOIL_FIXTURE = ('foil-test-cache', 'images')
+SHARED_FOIL_ROOTS = [
+    'stdlib/runtime',
+    'tests/lain_fixture',
+    'tests/lain_store',
+    'test_fixtures/rex_example',
+    'test_fixtures/weft_builder_tests',
+]
+
+# Baseline empirical weights (seconds on 4-vCPU CI) for LPT scheduling before
+# local .check/timings.json history exists.
+DEFAULT_WEIGHTS = {
+    'foil-grove-tree-tests': 300.0,
+    'foil-grove-boot-tests': 300.0,
+    'foil-bootstrap-tests': 490.0,
+    'foil-publication-tests': 380.0,
+    'foil-schemagen-tests': 285.0,
+    'foil-grove-context-tests': 260.0,
+    'foil-eden-tests': 230.0,
+    'foil-vocabulary-tests': 210.0,
+    'foil-lain-tests': 155.0,
+    'foil-grove-backend-tests': 145.0,
+    'foil-lain-core-tests': 140.0,
+    'foil-semidoc-layout-tests': 133.0,
+    'foil-grove-action-tests': 80.0,
+    'foil-grove-norm-tests': 65.0,
+    'foil-grove-role-tests': 60.0,
+    'foil-exec-tests': 56.0,
+    'foil-grove-sewn-tests': 53.0,
+    'shrine': 44.0,
+    'foil-shrine-tests': 44.0,
+    'foil-json-tests': 42.0,
+    'foil-rex-tests': 40.0,
+    'foil-tyshow-tests': 38.0,
+    'foil-weft-layout-tests': 37.0,
+    'foil-sept-layout-tests': 36.0,
+    'foil-builder-tests': 36.0,
+    'foil-grove-stencil-tests': 36.0,
+    'foil-new-env-visibility-tests': 31.0,
+    'foil:tests/mesa_foot': 45.0,
+    'foil:tests/mesa_run': 38.0,
+    'foil:tests/http_foot': 8.0,
+    'foil:tests/queries': 7.0,
+    'foil:tests/weft': 6.0,
+    'foil:tests/goo_runtime': 6.0,
+    'foil:tests/grove_template': 6.0,
+    'foil:tests/namespace': 5.0,
+    'foil:tests/namespace_views': 5.0,
+}
+
+
+def load_timings():
+    path = ROOT / '.check/timings.json'
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_timings(results):
+    path = ROOT / '.check/timings.json'
+    try:
+        data = load_timings()
+        for r in results:
+            if not r.get('passed'):
+                continue
+            secs = r.get('total_seconds', r.get('seconds', 0.0))
+            if len(r.get('suites', [])) == 1:
+                data[r['suites'][0]] = round(float(secs), 2)
+            data[r['group']] = round(float(secs), 2)
+        tmp = path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def default_jobs():
     return min(8, max(2, (os.cpu_count() or 2) // 2))
 
 
-def plan_work_items(selected, jobs):
-    """Group selected suites and shard heavy independent groups across workers."""
+def _suite_weight(suite, timings):
+    for key in (suite['name'], suite['target'], suite['group']):
+        if key in timings:
+            return float(timings[key])
+    for key in (suite['name'], suite['target'], suite['group']):
+        if key in DEFAULT_WEIGHTS:
+            return DEFAULT_WEIGHTS[key]
+    if suite['kind'] == 'command':
+        return 60.0
+    if suite['kind'] == 'native':
+        return 1.5
+    if suite['kind'] == 'docs':
+        return 0.5
+    return 10.0 if not suite.get('fast') else 2.0
+
+
+def plan_work_items(selected, jobs, timings=None):
+    """Group selected suites, weight-balance native shards, and sort LPT."""
+    timings = timings or {}
     groups = {}
     for s in selected:
         groups.setdefault(s['group'], []).append(s)
@@ -450,10 +545,13 @@ def plan_work_items(selected, jobs):
         if name == 'native' and jobs > 1 and len(ss) > 1:
             shards = min(jobs, len(ss))
             buckets = [[] for _ in range(shards)]
-            for idx, suite in enumerate(ss):
-                shard_name = f'native-{idx % shards + 1}'
-                buckets[idx % shards].append(dict(suite, group=shard_name))
-            items.extend(buckets)
+            loads = [0.0] * shards
+            ordered = sorted(ss, key=lambda s: (-_suite_weight(s, timings), s['name']))
+            for suite in ordered:
+                idx = min(range(shards), key=lambda i: (loads[i], len(buckets[i]), i))
+                buckets[idx].append(dict(suite, group=f'native-{idx + 1}'))
+                loads[idx] += _suite_weight(suite, timings)
+            items.extend(b for b in buckets if b)
         elif (jobs > 1 and len(ss) > 1 and all(s['kind'] == 'reaver' and not s.get('fixture') for s in ss)
               and not all(s.get('fast') for s in ss)):
             for suite in ss:
@@ -461,21 +559,13 @@ def plan_work_items(selected, jobs):
         else:
             items.append(ss)
 
-    def priority(ss):
-        first = ss[0]
-        if first['kind'] == 'command':
-            return (0, -first.get('timeout', 0), first['group'])
-        if first['category'] == 'grove':
-            return (1, -len(ss), first['group'])
-        if first['kind'] == 'native':
-            return (2, -len(ss), first['group'])
-        if not first.get('fast'):
-            return (3, -len(ss), first['group'])
-        if first['kind'] == 'docs':
-            return (5, first['group'])
-        return (4, -len(ss), first['group'])
+    def item_weight(ss):
+        grp = ss[0]['group']
+        if len(ss) == 1 and grp in timings:
+            return float(timings[grp])
+        return sum(_suite_weight(s, timings) for s in ss)
 
-    items.sort(key=priority)
+    items.sort(key=lambda ss: (-item_weight(ss), ss[0]['group']))
     return items
 
 
@@ -503,7 +593,8 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
         records = []
     else:
         copying = time.perf_counter()
-        if prepared_artifact is not None and all(s['kind'] in ('native', 'docs') for s in suites):
+        uses_shared_foil = any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in suites)
+        if prepared_artifact is not None and (all(s['kind'] in ('native', 'docs') for s in suites) or uses_shared_foil):
             pre_prepared = True
             if 'error' in prepared_artifact:
                 cache_info = dict(prepared_artifact)
@@ -558,7 +649,10 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                         fixture = tuple(suite['fixture'])
                         if fixture not in fixtures:
                             binding = f'test_fixture_{len(fixtures)}'
-                            if staged_fixture is not None and fixture == staged_fixture[0]:
+                            if fixture == SHARED_FOIL_FIXTURE:
+                                expr = '(Unpin fixture_cache)' if prepared else '0'
+                                fixture_calls.append(f'(define {binding} {expr})')
+                            elif staged_fixture is not None and fixture == staged_fixture[0]:
                                 fixture_calls.append(f'(define {binding} (Unpin test_staged_fixture_val))')
                             else:
                                 module, entry = fixture
@@ -754,11 +848,15 @@ def main():
         from test_phase_profile import instrument
         instrument(root / 'src')
     instrumentation_seconds = time.monotonic() - instrumenting
-    work_items = plan_work_items(selected, args.jobs)
+    timings = load_timings()
+    work_items = plan_work_items(selected, args.jobs, timings)
     prepared_artifact = None
-    foil_targets = sorted({s['target'] for s in selected if s['kind'] in ('native', 'docs')})
+    uses_shared_foil = any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in selected)
+    foil_targets = sorted({s['target'] for s in selected if s['kind'] in ('native', 'docs')}
+                          | (set(SHARED_FOIL_ROOTS) if uses_shared_foil else set()))
     fixture_names = ([] if args.no_incremental or args.phase_timings else
-                     sorted({tuple(s['fixture']) for ss in work_items for s in ss if s.get('fixture')}))
+                     sorted({tuple(s['fixture']) for ss in work_items for s in ss
+                             if s.get('fixture') and tuple(s['fixture']) != SHARED_FOIL_FIXTURE}))
     staged_fixtures = {}
     if (not args.no_incremental and foil_targets) or fixture_names:
         def prep_foil():
@@ -797,7 +895,7 @@ def main():
         skipped = len(selected) - len(filtered)
         print(f'Affected: running {len(filtered)} suites ({len(dirty)} dirty modules, {skipped} unchanged skipped)',
               flush=True)
-        work_items = plan_work_items(filtered, args.jobs)
+        work_items = plan_work_items(filtered, args.jobs, timings)
     phases = {'compiler_seconds': round(time.monotonic() - started, 3), 'jobs': args.jobs}
     if prepared_artifact is not None:
         phases['artifact_prepare_seconds'] = round(prepared_artifact.get('prepare_seconds', 0), 3)
@@ -817,16 +915,19 @@ def main():
                 fx = next(tuple(s['fixture']) for s in ss if s.get('fixture'))
                 if fx in staged_fixtures:
                     fixture_arg = (fx, staged_fixtures[fx])
+            needs_foil_arena = (all(s['kind'] in ('native', 'docs') for s in ss)
+                                or any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in ss))
             return pool.submit(
                 run_group, ss, wisp, compiler, root,
                 args.timeout or max(s['timeout'] for s in ss),
                 phase_timings=args.phase_timings,
                 incremental=not args.no_incremental,
                 fresh_artifacts=args.fresh,
-                prepared_artifact=prepared_artifact if all(s['kind'] in ('native', 'docs') for s in ss) else None,
+                prepared_artifact=prepared_artifact if needs_foil_arena else None,
                 staged_fixture=fixture_arg)
         futures = [submit_item(ss) for ss in work_items]
         results = [f.result() for f in futures]
+    save_timings(results)
     (root / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     return int(not all(r['passed'] for r in results))
 
