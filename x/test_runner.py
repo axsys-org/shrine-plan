@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ATOM = r'("(?:[^"\\]|\\.|"")*"|[0-9]+)'
 EVENT = re.compile(r'^\("TEST"\s+' + r'\s+'.join([ATOM] * 5) + r'\s*\)', re.M)
 ERROR = re.compile(r'^\("ERROR"|Assertion .* failed|arena exhausted|deadlock', re.M)
+NATIVE_WINDOW_COLLISION = re.compile(r'native address window 0x[0-9a-fA-F]+ is unavailable')
 DONE = '"TEST-RUN-DONE"'
 
 
@@ -158,23 +159,36 @@ def inventory():
     return suites
 
 
-def run_process(command, directory, source, timeout, env=None, cwd=None):
-    """Own the whole process group so timeouts also stop actor/child processes."""
+def run_process(command, directory, source, timeout, env=None, cwd=None,
+                max_attempts=5, clean_snap_on_retry=False):
+    """Own the whole process group so timeouts also stop actor/child processes.
+
+    Retries cleanly when Linux ASLR collides with Wisp's fixed native arena
+    address window before the snapshot is opened.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'input').write_text(source)
     started = time.monotonic()
-    with (directory / 'out.log').open('w') as out:
-        with subprocess.Popen(command, cwd=cwd or directory, stdin=subprocess.PIPE,
-                              stdout=out, stderr=out, text=True, start_new_session=True,
-                              env=env) as proc:
-            completed = True
-            try:
-                proc.communicate(source, timeout=timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                completed = False
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
-            code = proc.returncode
+    for attempt in range(max_attempts):
+        with (directory / 'out.log').open('w') as out:
+            with subprocess.Popen(command, cwd=cwd or directory, stdin=subprocess.PIPE,
+                                  stdout=out, stderr=out, text=True, start_new_session=True,
+                                  env=env) as proc:
+                completed = True
+                try:
+                    proc.communicate(source, timeout=timeout)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                    completed = False
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                code = proc.returncode
+        if code == 0 or not completed or attempt + 1 == max_attempts:
+            break
+        log = (directory / 'out.log').read_text(errors='replace')
+        if not NATIVE_WINDOW_COLLISION.search(log):
+            break
+        if clean_snap_on_retry:
+            shutil.rmtree(directory / 'snap', ignore_errors=True)
     return code, completed, time.monotonic() - started
 
 
@@ -249,7 +263,7 @@ def stage(wisp, fresh, timeout):
             env = dict(os.environ, WISP=wisp, TEST_ROOT=str(ROOT))
             code, complete, _ = run_process(
                 ['sh', '-ec', '. "$TEST_ROOT/x/stage-lib"; stage_repl "$WISP" "$TEST_ROOT"'],
-                directory, '', timeout, env)
+                directory, '', timeout, env, clean_snap_on_retry=True)
             log = (directory / 'out.log').read_text(errors='replace')
             if code or not complete or ERROR.search(log):
                 raise RuntimeError(f'boot failed (exit={code}, completed={complete}): {directory}/out.log')
@@ -448,33 +462,35 @@ SHARED_FOIL_ROOTS = [
 # Baseline empirical weights (seconds on 4-vCPU CI) for LPT scheduling before
 # local .check/timings.json history exists.
 DEFAULT_WEIGHTS = {
-    'foil-grove-tree-tests': 300.0,
-    'foil-grove-boot-tests': 300.0,
     'foil-bootstrap-tests': 490.0,
     'foil-publication-tests': 380.0,
-    'foil-schemagen-tests': 285.0,
+    'foil-grove-boot-tests': 300.0,
     'foil-grove-context-tests': 260.0,
-    'foil-eden-tests': 230.0,
     'foil-vocabulary-tests': 210.0,
-    'foil-lain-tests': 155.0,
     'foil-grove-backend-tests': 145.0,
-    'foil-lain-core-tests': 140.0,
-    'foil-semidoc-layout-tests': 133.0,
+    'foil-schemagen-tests': 90.0,
     'foil-grove-action-tests': 80.0,
     'foil-grove-norm-tests': 65.0,
     'foil-grove-role-tests': 60.0,
-    'foil-exec-tests': 56.0,
+    'crypto-errors': 56.0,
     'foil-grove-sewn-tests': 53.0,
-    'shrine': 44.0,
-    'foil-shrine-tests': 44.0,
-    'foil-json-tests': 42.0,
-    'foil-rex-tests': 40.0,
-    'foil-tyshow-tests': 38.0,
-    'foil-weft-layout-tests': 37.0,
-    'foil-sept-layout-tests': 36.0,
-    'foil-builder-tests': 36.0,
+    'foil-grove-tree-tests': 50.0,
+    'foil-exec-tests': 36.0,
     'foil-grove-stencil-tests': 36.0,
-    'foil-new-env-visibility-tests': 31.0,
+    'foil-builder-tests': 25.0,
+    'foil-new-env-visibility-tests': 19.0,
+    'foil-env-integration-tests': 12.0,
+    'foil-lain-tests': 12.0,
+    'foil-eden-tests': 7.0,
+    'foil-json-tests': 6.0,
+    'foil-lain-core-tests': 6.0,
+    'shrine': 2.5,
+    'foil-shrine-tests': 2.5,
+    'foil-weft-layout-tests': 2.5,
+    'foil-tyshow-tests': 2.0,
+    'foil-rex-tests': 2.0,
+    'foil-sept-layout-tests': 1.5,
+    'foil-semidoc-layout-tests': 1.5,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,

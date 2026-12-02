@@ -258,6 +258,27 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(completed)
             self.assertEqual(code, 9)
 
+    def test_run_process_retries_native_window_aslr_collision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            marker = path / 'attempts'
+            script = (
+                'from pathlib import Path; import sys\n'
+                f'm = Path({str(marker)!r})\n'
+                'n = int(m.read_text()) if m.exists() else 0\n'
+                'm.write_text(str(n + 1))\n'
+                'if n < 2:\n'
+                '    sys.stderr.write("wisp: cannot open native store ./snap: '
+                'native address window 0x7a0000000000 is unavailable; close conflicting mappings or use a fresh process\\n")\n'
+                '    raise SystemExit(1)\n'
+                'print("RECOVERED")\n'
+            )
+            code, completed, _ = runner.run_process([sys.executable, '-c', script], path, '', 5)
+            self.assertTrue(completed)
+            self.assertEqual(code, 0)
+            self.assertEqual(int(marker.read_text()), 3)
+            self.assertIn('RECOVERED', (path / 'out.log').read_text())
+
     def test_inventory_has_unique_names(self):
         suites = runner.inventory()
         names = [s['name'] for s in suites]
