@@ -7,347 +7,582 @@
 -* '/gw_pass
 -* '/gw_verify
 
-'  Deterministic unit tests for Groundwire kelvin-8 binary codecs, Taproot state
-'  commitments, OP_RETURN publications, and pure custody-log verification.
+' Deterministic unit tests for Groundwire kelvin-8 binary codecs,
+' Taproot state commitments, OP_RETURN publications, and pure
+' custody-log verification.
 
-+  gw_verifier_tests
-  +  p2tr_spk
++ gw_verifier_tests
+  + p2tr_spk
     \ xonly=nat
     ^ nat
     | btc_bytes/cat_all [(btc_bytes/u8 81) (btc_bytes/u8 32) xonly]
 
-  +  keypath_wit
+  + keypath_wit
     \ seed=nat
     ^ row[nat]
-    = sig (btc_bytes/cat (btc_crypto/sha256 seed) (btc_crypto/sha256 (btc_bytes/cat seed (btc_bytes/u8 1))))
+    = h1  | btc_crypto/sha256 seed
+      h2  | btc_crypto/sha256 (btc_bytes/cat seed (btc_bytes/u8 1))
+      sig | btc_bytes/cat h1 h2
     [sig]
 
-  +  sample_ik
-    '  Deterministic valid compressed secp256k1 internal key (0x02 || BIP340 pubkey).
+  + sample_ik
+    ' Deterministic valid compressed secp256k1 internal key.
     \ tag=str
     ^ nat
-    = sk (btc_crypto/sha256 (btc_bytes/from_str tag))
-    > {./ok pk=_} (btc_crypto/pubkey_from_seckey sk) (btc_bytes/zeros 33)
+    = sk | btc_crypto/sha256 (btc_bytes/from_str tag)
+    > {./ok pk=_} (btc_crypto/pubkey_from_seckey sk)
+      | btc_bytes/zeros 33
     | btc_bytes/cat (btc_bytes/u8 2) pk
 
-  +  make_tx
-    \ prev_txid=nat prev_vout=nat wit=row[nat] outputs=row[btc_types/tx_out]
+  + make_tx
+    \ prev_txid=nat
+      prev_vout=nat
+      wit=row[nat]
+      outputs=row[btc_types/tx_out]
     ^ btc_types/tx
-    = inp (btc_types/tx_in (btc_types/outpoint prev_txid prev_vout) btc_bytes/empty 4294967295 wit)
+    = op  | btc_types/outpoint prev_txid prev_vout
+      inp | btc_types/tx_in op btc_bytes/empty 4294967295 wit
     | btc_types/tx 2 [inp] outputs 0 (gt wit.len 0)
 
-  +  outcome_tag
+  + outcome_tag
     \ out=gw_verify/outcome
     ^ str
     ? out
-     > {./valid _} "valid"
-     > {./fraud _} "fraud"
-     > {./stale _} "stale"
-     > {./unknown _} "unknown"
+      > {./valid _} "valid"
+      > {./fraud _} "fraud"
+      > {./stale _} "stale"
+      > {./unknown _} "unknown"
 
-  +  kelvin8_pass_codec
-    \ ignored=unit
+  + chk_tag
+    \ label=str want=str res=gw_verify/result
+    ^ testing/check
+    = got | gw_verifier_tests/outcome_tag res.outcome
+    | testing/text label want got
+
+  + h256
+    \ label=str
+    ^ nat
+    | btc_crypto/sha256 (btc_bytes/from_str label)
+
+  + dom_ok
+    \ s=str
+    ^ bool
+    | gw_pass/is_valid_domain_bar (btc_bytes/from_str s)
+
+  + rt_fief
+    \ f=gw_pass/fief
+    ^ bool
+    = enc | gw_pass/encode_fief f
+    ? (gw_pass/parse_fief (btc_bytes/cur_of enc))
+      > {./err _} ./false
+      > {./ok pair=_}
+        = {* v=_ c1=_} pair
+        | and (btc_bytes/at_end c1) (gw_pass/eq_fief f v)
+
+  + is_onboarding_xtr
+    \ xtr=nat
+    ^ bool
+    ? (gw_pass/parse_xtr xtr)
+      > ./onboarding ./true
+      > {./foreign_kelvin _} ./false
+      > {./log _} ./false
+      > {./log_too_long _} ./false
+      > {./malformed _} ./false
+
+  + is_foreign_kelvin
+    \ xtr=nat want=nat
+    ^ bool
+    ? (gw_pass/parse_xtr xtr)
+      > {./foreign_kelvin k=_} (eq k want)
+      > ./onboarding ./false
+      > {./log _} ./false
+      > {./log_too_long _} ./false
+      > {./malformed _} ./false
+
+  + is_malformed_xtr
+    \ xtr=nat
+    ^ bool
+    ? (gw_pass/parse_xtr xtr)
+      > {./malformed _} ./true
+      > ./onboarding ./false
+      > {./foreign_kelvin _} ./false
+      > {./log _} ./false
+      > {./log_too_long _} ./false
+
+  + check_dat_and_fief
+    \ spawn=gw_pass/sont
     ^ row[testing/check]
-    = txid0 (btc_crypto/sha256 (btc_bytes/from_str "fund-tx"))
-      spawn (gw_pass/sont txid0 1 546)
-      dat (gw_pass/encode_dat spawn)
-      dat_len (btc_bytes/len dat)
-      dat_ok
-        ? (gw_pass/parse_dat dat)
-         > {./err _} ./false
-         > {./ok pair=_}
+    = dat     | gw_pass/encode_dat spawn
+      dat_len | btc_bytes/len dat
+    = dat_ok
+      ? (gw_pass/parse_dat dat)
+        > {./err _} ./false
+        > {./ok pair=_}
           = {* dom=_ sp=_} pair
           | and (equal[str] dom "gwbtc") (gw_pass/eq_sont sp spawn)
-      '  Domain validation: fixed 5 ASCII alphanumeric characters
-      dom_ok (gw_pass/is_valid_domain_bar (btc_bytes/from_str "gwbtc"))
-      dom_dash (gw_pass/is_valid_domain_bar (btc_bytes/from_str "gw-bt"))
-      dom_short (gw_pass/is_valid_domain_bar (btc_bytes/from_str "gwbt"))
-      dom_long (gw_pass/is_valid_domain_bar (btc_bytes/from_str "gwbtc1"))
-      '  Snapshot & fief variants
-      gen_pub (btc_crypto/sha256 (btc_bytes/from_str "gen-pub"))
-      live_pub (btc_crypto/sha256 (btc_bytes/from_str "live-pub"))
-      sponsor_id (btc_bytes/slice 0 16 (btc_crypto/sha256 (btc_bytes/from_str "sponsor")))
-      f_none=gw_pass/fief ./none
-      f_v4 (gw_pass/fief/ipv4 (btc_bytes/cat_all [(btc_bytes/u8 127) (btc_bytes/u8 0) (btc_bytes/u8 0) (btc_bytes/u8 1)]) 8443)
-      f_v6 (gw_pass/fief/ipv6 (btc_bytes/cat (btc_bytes/zeros 15) (btc_bytes/u8 1)) 9000)
-      f_turf (gw_pass/fief/turf [["org" "axsys" "shrine"] ["net" "gw"]] 4433)
-      rt_fief
-        \ f=gw_pass/fief
-        ^ bool
-        = enc (gw_pass/encode_fief f)
-        ? (gw_pass/parse_fief (btc_bytes/cur_of enc))
-         > {./err _} ./false
-         > {./ok pair=_}
-          = {* v=_ c1=_} pair
-          | and (btc_bytes/at_end c1) (gw_pass/eq_fief f v)
-      fief_all_ok (and (rt_fief f_none) (and (rt_fief f_v4) (and (rt_fief f_v6) (rt_fief f_turf))))
-      '  Full pass roundtrip with kelvin-8 xtr
-      ik (gw_verifier_tests/sample_ik "ik0")
-      snap (gw_pass/snapshot 1 0 live_pub (./some sponsor_id) f_v4)
-      so (gw_pass/spawn_opening spawn 100)
-      op0 (gw_pass/opening ik snap (./some so))
-      ent0 (gw_pass/custody_entry (btc_crypto/sha256 (btc_bytes/from_str "hop0")) 101 (./some op0))
-      ent1 (gw_pass/custody_entry (btc_crypto/sha256 (btc_bytes/from_str "hop1")) 105 ./none)
-      xtr (gw_pass/encode_xtr [ent0 ent1])
-      xtr_kel (load8 0 xtr)
-      p0 (gw_pass/make_pass gen_pub live_pub spawn xtr)
-      p_bytes (gw_pass/encode_pass p0)
-      p_rt_ok
-        ? (gw_pass/parse_pass p_bytes)
-         > {./err _} ./false
-         > {./ok p1=_}
-          ? (gw_pass/parse_xtr p1.xtr)
-           > {./log ents=_}
-            | and (gw_pass/same_identity_key p0 p1)
-              (and (eq ents.len 2)
-               (and (gw_verify/eq_entry_full ents.at(0) ent0)
-                    (gw_verify/eq_entry_full ents.at(1) ent1)))
-           > ./onboarding ./false
-           > {./foreign_kelvin _} ./false
-           > {./log_too_long _} ./false
-           > {./malformed _} ./false
-      '  with_xtr preserves identity & peer_id
-      p_grown (gw_pass/with_xtr p0 (gw_pass/encode_xtr [ent0]))
-      id_preserved (and (gw_pass/same_identity_key p0 p_grown)
-                        (btc_bytes/eq_bar (gw_pass/peer_id_from_pass p0) (gw_pass/peer_id_from_pass p_grown)))
-      '  xtr classification: onboarding, foreign kelvin (7 and 9), trailing bytes, non-canonical csize
-      onb_ok
-        ? (gw_pass/parse_xtr btc_bytes/empty)
-         > ./onboarding ./true
-         > {./foreign_kelvin _} ./false
-         > {./log _} ./false
-         > {./log_too_long _} ./false
-         > {./malformed _} ./false
-      fk7_ok
-        ? (gw_pass/parse_xtr (btc_bytes/cat (btc_bytes/u8 7) (btc_bytes/u8 0)))
-         > {./foreign_kelvin k=_} (eq k 7)
-         > ./onboarding ./false
-         > {./log _} ./false
-         > {./log_too_long _} ./false
-         > {./malformed _} ./false
-      fk9_ok
-        ? (gw_pass/parse_xtr (btc_bytes/cat (btc_bytes/u8 9) (btc_bytes/u8 0)))
-         > {./foreign_kelvin k=_} (eq k 9)
-         > ./onboarding ./false
-         > {./log _} ./false
-         > {./log_too_long _} ./false
-         > {./malformed _} ./false
-      '  Non-canonical csize in xtr (0xfd 0x01 0x00 for count=1) must fail as malformed
-      noncanon_xtr (btc_bytes/cat_all [(btc_bytes/u8 8) (btc_bytes/u8 253) (btc_bytes/u16_le 1)])
-      noncanon_rej
-        ? (gw_pass/parse_xtr noncanon_xtr)
-         > {./malformed _} ./true
-         > ./onboarding ./false
-         > {./foreign_kelvin _} ./false
-         > {./log _} ./false
-         > {./log_too_long _} ./false
-      trailing_rej (either/is_err (gw_pass/parse_pass (btc_bytes/cat p_bytes (btc_bytes/u8 0))))
-      '  Taproot commitment key & OP_RETURN publication roundtrip
-      sk_ok (either/is_ok (gw_pass/state_key ik snap))
-      pub (gw_pass/publication p_grown op0)
-      pub_rt_ok
-        ? (gw_pass/encode_publication_script pub)
-         > {./err _} ./false
-         > {./ok script=_}
-          ? (gw_pass/parse_publication_script script)
-           > {./ok got=_}
-            | and (gw_pass/same_identity_key got.pass pub.pass)
-                  (gw_pass/eq_opening_id (./some got.opening) (./some pub.opening))
-           > ./not_gw ./false
-           > {./foreign_kelvin _} ./false
-           > {./malformed _} ./false
-      '  OP_RETURN publication cap (>1024B rejected)
-      huge_pass (gw_pass/with_xtr p0 (btc_bytes/zeros 1100))
-      pub_over_cap (either/is_err (gw_pass/encode_publication_script (gw_pass/publication huge_pass op0)))
+    = f_n=gw_pass/fief ./none
+    = d_ok  | gw_verifier_tests/dom_ok "gwbtc"
+      d_dsh | gw_verifier_tests/dom_ok "gw-bt"
+      d_sht | gw_verifier_tests/dom_ok "gwbt"
+      d_lng | gw_verifier_tests/dom_ok "gwbtc1"
+      b127  | btc_bytes/u8 127
+      b0    | btc_bytes/u8 0
+      b1    | btc_bytes/u8 1
+      lo4   | btc_bytes/cat_all [b127 b0 b0 b1]
+      lo6   | btc_bytes/cat (btc_bytes/zeros 15) b1
+      f_4   | gw_pass/fief/ipv4 lo4 8443
+      f_6   | gw_pass/fief/ipv6 lo6 9000
+    = trf=row[row[str]] [["org" "axsys" "shrine"] ["net" "gw"]]
+    = f_t   | gw_pass/fief/turf trf 4433
+      r1    | gw_verifier_tests/rt_fief f_n
+      r2    | gw_verifier_tests/rt_fief f_4
+      r3    | gw_verifier_tests/rt_fief f_6
+      r4    | gw_verifier_tests/rt_fief f_t
+      ok_a  | and (and r1 r2) (and r3 r4)
     *
-      (testing/nat "gwbtc dat is fixed 49 bytes (no kelvin)" 49 dat_len)
+      (testing/nat "gwbtc dat is fixed 49 bytes" 49 dat_len)
       (testing/true "dat roundtrips domain and spawn satpoint" dat_ok)
-      (testing/true "5-char alnum domain accepted" dom_ok)
-      (testing/false "domain with hyphen rejected" dom_dash)
-      (testing/false "4-char domain rejected" dom_short)
-      (testing/false "6-char domain rejected" dom_long)
-      (testing/true "all four fief variants roundtrip" fief_all_ok)
-      (testing/nat "xtr head byte is kelvin 8" 8 xtr_kel)
-      (testing/true "full kelvin-8 pass and custody log roundtrip" p_rt_ok)
-      (testing/true "with_xtr preserves immutable identity key and peer id" id_preserved)
-      (testing/true "empty xtr classifies as onboarding" onb_ok)
-      (testing/true "kelvin 7 classifies as foreign_kelvin" fk7_ok)
-      (testing/true "kelvin 9 classifies as foreign_kelvin" fk9_ok)
-      (testing/true "non-canonical csize in xtr rejected" noncanon_rej)
-      (testing/true "trailing bytes after pass rejected" trailing_rej)
-      (testing/true "taproot state_key computes cleanly" sk_ok)
-      (testing/true "OP_RETURN publication script roundtrips" pub_rt_ok)
-      (testing/true "OP_RETURN publication over 1024B cap rejected" pub_over_cap)
+      (testing/true "5-char alnum domain accepted" d_ok)
+      (testing/false "domain with hyphen rejected" d_dsh)
+      (testing/false "4-char domain rejected" d_sht)
+      (testing/false "6-char domain rejected" d_lng)
+      (testing/true "all four fief variants roundtrip" ok_a)
 
-  +  custody_chain_valid_and_hostile
+  + check_pass_rt
+    \ p0=gw_pass/pass
+      p_bytes=nat
+      ent0=gw_pass/custody_entry
+      ent1=gw_pass/custody_entry
+    ^ bool
+    ? (gw_pass/parse_pass p_bytes)
+      > {./err _} ./false
+      > {./ok p1=_}
+        ? (gw_pass/parse_xtr p1.xtr)
+          > {./log ents=_}
+            ? (not (gw_pass/same_identity_key p0 p1)) ./false
+            ? (ne ents.len 2) ./false
+            ? (not (gw_verify/eq_entry_full ents.at(0) ent0)) ./false
+            | gw_verify/eq_entry_full ents.at(1) ent1
+          > ./onboarding ./false
+          > {./foreign_kelvin _} ./false
+          > {./log_too_long _} ./false
+          > {./malformed _} ./false
+
+  + check_pub_rt
+    \ pub=gw_pass/publication
+    ^ bool
+    ? (gw_pass/encode_publication_script pub)
+      > {./err _} ./false
+      > {./ok script=_}
+        ? (gw_pass/parse_publication_script script)
+          > {./ok got=_}
+            ? (not (gw_pass/same_identity_key got.pass pub.pass))
+              ./false
+            | gw_pass/eq_opening_id (./some got.opening)
+              (./some pub.opening)
+          > ./not_gw ./false
+          > {./foreign_kelvin _} ./false
+          > {./malformed _} ./false
+
+  + check_xtr_and_pub
+    \ p0=gw_pass/pass
+      p_bytes=nat
+      p_grown=gw_pass/pass
+      ik=nat
+      snap=gw_pass/snapshot
+      op0=gw_pass/opening
+    ^ row[testing/check]
+    = id1  | gw_pass/same_identity_key p0 p_grown
+      pid0 | gw_pass/peer_id_from_pass p0
+      pid1 | gw_pass/peer_id_from_pass p_grown
+      idp  | and id1 (btc_bytes/eq_bar pid0 pid1)
+      onb  | gw_verifier_tests/is_onboarding_xtr btc_bytes/empty
+      k7   | btc_bytes/cat (btc_bytes/u8 7) (btc_bytes/u8 0)
+      k9   | btc_bytes/cat (btc_bytes/u8 9) (btc_bytes/u8 0)
+      fk7  | gw_verifier_tests/is_foreign_kelvin k7 7
+      fk9  | gw_verifier_tests/is_foreign_kelvin k9 9
+      nc_p [(btc_bytes/u8 8) (btc_bytes/u8 253) (btc_bytes/u16_le 1)]
+      nc   | btc_bytes/cat_all nc_p
+      nc_r | gw_verifier_tests/is_malformed_xtr nc
+      tr_b | btc_bytes/cat p_bytes (btc_bytes/u8 0)
+      tr_r | either/is_err (gw_pass/parse_pass tr_b)
+      sk   | either/is_ok (gw_pass/state_key ik snap)
+      pub  | gw_pass/publication p_grown op0
+      prt  | gw_verifier_tests/check_pub_rt pub
+      hp   | gw_pass/with_xtr p0 (btc_bytes/zeros 1100)
+      hpub | gw_pass/publication hp op0
+      cap  | either/is_err (gw_pass/encode_publication_script hpub)
+    *
+      (testing/true "with_xtr preserves identity and peer id" idp)
+      (testing/true "empty xtr classifies as onboarding" onb)
+      (testing/true "kelvin 7 classifies as foreign_kelvin" fk7)
+      (testing/true "kelvin 9 classifies as foreign_kelvin" fk9)
+      (testing/true "non-canonical csize in xtr rejected" nc_r)
+      (testing/true "trailing bytes after pass rejected" tr_r)
+      (testing/true "taproot state_key computes cleanly" sk)
+      (testing/true "OP_RETURN publication script roundtrips" prt)
+      (testing/true "OP_RETURN over 1024B cap rejected" cap)
+
+  + kelvin8_pass_codec
     \ ignored=unit
     ^ row[testing/check]
-    = gen_pub (btc_crypto/sha256 (btc_bytes/from_str "comet-gen"))
-      live1 (btc_crypto/sha256 (btc_bytes/from_str "comet-live-1"))
-      live2 (btc_crypto/sha256 (btc_bytes/from_str "comet-live-2"))
-      ik0 (gw_verifier_tests/sample_ik "comet-ik-0")
-      ik1 (gw_verifier_tests/sample_ik "comet-ik-1")
-      ik2 (gw_verifier_tests/sample_ik "comet-ik-2")
-      '  Funding tx: output 0 = 1000 sats, output 1 = 5000 sats (our sat is at vout=1, off=1234)
-      start_tx
-        | gw_verifier_tests/make_tx (btc_bytes/zeros 32) 0 row[nat]/empty
-            [(btc_types/tx_out 1000 (btc_bytes/from_str "other"))
-             (btc_types/tx_out 5000 (btc_bytes/from_str "wallet-utxo"))]
-      start_id (btc_tx/txid start_tx)
-      spawn (gw_pass/sont start_id 1 1234)
-      '  Hop 0 (spawn): spends start_tx:1, creates out0=1000, out1=3000 (sat lands at vout=1, off=234)
-      snap1 (gw_pass/snapshot 1 0 live1 ./none ./none)
-    > {./ok q0=_} (gw_pass/state_key ik0 snap1) row[testing/check]/empty
-    = tx0
-        | gw_verifier_tests/make_tx start_id 1 row[nat]/empty
-            [(btc_types/tx_out 1000 (btc_bytes/from_str "change"))
-             (btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q0))]
-      tx0_id (btc_tx/txid tx0)
-      so (gw_pass/spawn_opening spawn 100)
-      op0 (gw_pass/opening ik0 snap1 (./some so))
-      ent0 (gw_pass/custody_entry tx0_id 101 (./some op0))
-      '  Hop 1 (plain custody move, no opening): key-path spend of tx0:1 -> out0=2000 P2TR(ik1) (sat lands at vout=0, off=234)
-    > {./ok p1_out=_} (btc_crypto/taproot_output_key_compressed ik1 ./none) row[testing/check]/empty
-    = {* q1=_ _} p1_out
-      tx1
-        | gw_verifier_tests/make_tx tx0_id 1 (gw_verifier_tests/keypath_wit tx0_id)
-            [(btc_types/tx_out 2000 (gw_verifier_tests/p2tr_spk q1))]
-      tx1_id (btc_tx/txid tx1)
-      ent1 (gw_pass/custody_entry tx1_id 102 ./none)
-      '  Hop 2 (rekey to life=2, live2): key-path spend of tx1:0 -> out0=1500 P2TR(state_key(ik2, snap2))
-      snap2 (gw_pass/snapshot 2 0 live2 ./none (gw_pass/fief/ipv4 (btc_bytes/zeros 4) 5555))
-    > {./ok q2=_} (gw_pass/state_key ik2 snap2) row[testing/check]/empty
-    = tx2
-        | gw_verifier_tests/make_tx tx1_id 0 (gw_verifier_tests/keypath_wit tx1_id)
-            [(btc_types/tx_out 1500 (gw_verifier_tests/p2tr_spk q2))]
-      tx2_id (btc_tx/txid tx2)
-      op2 (gw_pass/opening ik2 snap2 ./none)
-      ent2 (gw_pass/custody_entry tx2_id 103 (./some op2))
-      chain [ent0 ent1 ent2]
-      pass (gw_pass/make_pass gen_pub live2 spawn (gw_pass/encode_xtr chain))
-      who (gw_pass/peer_id_from_pass pass)
-      bhash (btc_crypto/sha256 (btc_bytes/from_str "block-103"))
-      '  1. Valid 3-hop chain
-      r_valid (gw_verify/run_checks who pass chain start_tx [tx0 tx1 tx2] (./some ./true) ./none row[nat]/empty (./some bhash))
-      valid_life
-        ? r_valid.point
-         > ./none 0
-         > {./some pt=_} pt.snapshot.life
-      valid_tip_off
-        ? r_valid.point
-         > ./none 0
-         > {./some pt=_} pt.tip.off
-      '  2. Hostile: tampered snapshot in opening (life=3 instead of committed life=2) -> fraud
-      bad_op2 (gw_pass/opening ik2 (gw_pass/snapshot 3 0 live2 ./none ./none) ./none)
-      bad_ent2 (gw_pass/custody_entry tx2_id 103 (./some bad_op2))
-      r_tamper (gw_verify/run_checks who pass [ent0 ent1 bad_ent2] start_tx [tx0 tx1 tx2] (./some ./true) ./none row[nat]/empty (./some bhash))
-      '  3. Hostile: hop 1 without key-path witness (empty witness stack) -> fraud
-      tx1_nowit (gw_verifier_tests/make_tx tx0_id 1 row[nat]/empty [(btc_types/tx_out 2000 (gw_verifier_tests/p2tr_spk q1))])
-      ent1_nowit (gw_pass/custody_entry (btc_tx/txid tx1_nowit) 102 ./none)
-      tx2_nowit (gw_verifier_tests/make_tx (btc_tx/txid tx1_nowit) 0 (gw_verifier_tests/keypath_wit tx0_id) [(btc_types/tx_out 1500 (gw_verifier_tests/p2tr_spk q2))])
-      ent2_nowit (gw_pass/custody_entry (btc_tx/txid tx2_nowit) 103 (./some op2))
-      r_nowit (gw_verify/run_checks who pass [ent0 ent1_nowit ent2_nowit] start_tx [tx0 tx1_nowit tx2_nowit] (./some ./true) ./none row[nat]/empty (./some bhash))
-      '  4. Hostile: sat lands in miner fee (tx0 total outputs = 1000 < offset 1234) -> fraud
-      tx0_fee (gw_verifier_tests/make_tx start_id 1 row[nat]/empty [(btc_types/tx_out 1000 (gw_verifier_tests/p2tr_spk q0))])
-      ent0_fee (gw_pass/custody_entry (btc_tx/txid tx0_fee) 101 (./some op0))
-      r_fee (gw_verify/run_checks who pass [ent0_fee] start_tx [tx0_fee] (./some ./true) ./none row[nat]/empty (./some bhash))
-      '  5. Hostile: pass live_pub disagrees with latest snapshot live_key -> fraud
-      bad_live_pass (gw_pass/make_pass gen_pub live1 spawn (gw_pass/encode_xtr chain))
-      r_badkey (gw_verify/run_checks who bad_live_pass chain start_tx [tx0 tx1 tx2] (./some ./true) ./none row[nat]/empty (./some bhash))
-      '  6. Hostile: pass dat names a different spawn satpoint -> fraud
-      other_pass (gw_pass/make_pass gen_pub live2 (gw_pass/sont start_id 1 999) (gw_pass/encode_xtr chain))
-      r_badspawn (gw_verify/run_checks who other_pass chain start_tx [tx0 tx1 tx2] (./some ./true) ./none row[nat]/empty (./some bhash))
-    *
-      (testing/true "3-hop custody chain verifies valid" r_valid.ok)
-      (testing/text "valid outcome tag" "valid" (gw_verifier_tests/outcome_tag r_valid.outcome))
-      (testing/nat "resolved latest snapshot life is 2" 2 valid_life)
-      (testing/nat "resolved tip ordinal offset is 234" 234 valid_tip_off)
-      (testing/text "tampered Taproot snapshot classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_tamper.outcome))
-      (testing/text "missing key-path witness on hop 1 classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_nowit.outcome))
-      (testing/text "sat landing in miner fee classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_fee.outcome))
-      (testing/text "pass live_pub mismatch classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_badkey.outcome))
-      (testing/text "spawn satpoint mismatch classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_badspawn.outcome))
+    = txid0 | gw_verifier_tests/h256 "fund-tx"
+      spawn | gw_pass/sont txid0 1 546
+      c1    | gw_verifier_tests/check_dat_and_fief spawn
+      gen   | gw_verifier_tests/h256 "gen-pub"
+      live  | gw_verifier_tests/h256 "live-pub"
+      sp_id | btc_bytes/slice 0 16 (gw_verifier_tests/h256 "sponsor")
+      f_v4  | gw_pass/fief/ipv4 (btc_bytes/zeros 4) 8443
+      ik    | gw_verifier_tests/sample_ik "ik0"
+      snap  | gw_pass/snapshot 1 0 live (./some sp_id) f_v4
+      so    | gw_pass/spawn_opening spawn 100
+      op0   | gw_pass/opening ik snap (./some so)
+      h0    | gw_verifier_tests/h256 "hop0"
+      h1    | gw_verifier_tests/h256 "hop1"
+      ent0  | gw_pass/custody_entry h0 101 (./some op0)
+      ent1  | gw_pass/custody_entry h1 105 ./none
+      xtr   | gw_pass/encode_xtr [ent0 ent1]
+      kel   | load8 0 xtr
+      p0    | gw_pass/make_pass gen live spawn xtr
+      pb    | gw_pass/encode_pass p0
+      rt    | gw_verifier_tests/check_pass_rt p0 pb ent0 ent1
+      pg    | gw_pass/with_xtr p0 (gw_pass/encode_xtr [ent0])
+      c2    | gw_verifier_tests/check_xtr_and_pub p0 pb pg ik snap op0
+      t_kel | testing/nat "xtr head byte is kelvin 8" 8 kel
+      t_rt  | testing/true "full kelvin-8 pass roundtrips" rt
+    | c1.weld([t_kel t_rt]).weld(c2)
 
-  +  classification_and_anchors
+  + custody_fixture
+    @ gen=nat
+      live1=nat
+      live2=nat
+      ik2=nat
+      q0=nat
+      q1=nat
+      q2=nat
+      start_tx=btc_types/tx
+      start_id=nat
+      spawn=gw_pass/sont
+      tx0=btc_types/tx
+      tx0_id=nat
+      tx1=btc_types/tx
+      tx2=btc_types/tx
+      tx2_id=nat
+      op0=gw_pass/opening
+      op2=gw_pass/opening
+      ent0=gw_pass/custody_entry
+      ent1=gw_pass/custody_entry
+      ent2=gw_pass/custody_entry
+      pass=gw_pass/pass
+      who=nat
+      bhash=nat
+
+  + build_custody_tail
+    \ gen=nat live1=nat live2=nat q0=nat stx=btc_types/tx sid=nat
+      spawn=gw_pass/sont tx0=btc_types/tx t0id=nat op0=gw_pass/opening
+      ent0=gw_pass/custody_entry
+    ^ maybe[gw_verifier_tests/custody_fixture]
+    = ik1   | gw_verifier_tests/sample_ik "comet-ik-1"
+      ik2   | gw_verifier_tests/sample_ik "comet-ik-2"
+    > {./ok p1o=_} (btc_crypto/taproot_output_key_compressed ik1 ./none)
+      ./none
+    = {* q1=_ _} p1o
+    = o1    | btc_types/tx_out 2000 (gw_verifier_tests/p2tr_spk q1)
+      w1    | gw_verifier_tests/keypath_wit t0id
+      tx1   | gw_verifier_tests/make_tx t0id 1 w1 [o1]
+      t1id  | btc_tx/txid tx1
+      ent1  | gw_pass/custody_entry t1id 102 ./none
+      f2    | gw_pass/fief/ipv4 (btc_bytes/zeros 4) 5555
+      snap2 | gw_pass/snapshot 2 0 live2 ./none f2
+    > {./ok q2=_} (gw_pass/state_key ik2 snap2) ./none
+    = o2    | btc_types/tx_out 1500 (gw_verifier_tests/p2tr_spk q2)
+      w2    | gw_verifier_tests/keypath_wit t1id
+      tx2   | gw_verifier_tests/make_tx t1id 0 w2 [o2]
+      t2id  | btc_tx/txid tx2
+      op2   | gw_pass/opening ik2 snap2 ./none
+      ent2  | gw_pass/custody_entry t2id 103 (./some op2)
+      xtr   | gw_pass/encode_xtr [ent0 ent1 ent2]
+      pass  | gw_pass/make_pass gen live2 spawn xtr
+      who   | gw_pass/peer_id_from_pass pass
+      bhash | gw_verifier_tests/h256 "block-103"
+    = fx
+      | gw_verifier_tests/custody_fixture gen live1 live2 ik2 q0 q1 q2
+        stx sid spawn tx0 t0id tx1 tx2 t2id op0 op2 ent0 ent1 ent2 pass
+        who bhash
+    | ./some fx
+
+  + build_custody_fixture
+    \ ignored=unit
+    ^ maybe[gw_verifier_tests/custody_fixture]
+    = gen   | gw_verifier_tests/h256 "comet-gen"
+      live1 | gw_verifier_tests/h256 "comet-live-1"
+      live2 | gw_verifier_tests/h256 "comet-live-2"
+      ik0   | gw_verifier_tests/sample_ik "comet-ik-0"
+      z32   | btc_bytes/zeros 32
+      empty row[nat]/empty
+      so0   | btc_types/tx_out 1000 (btc_bytes/from_str "other")
+      so1   | btc_types/tx_out 5000 (btc_bytes/from_str "wallet-utxo")
+      stx   | gw_verifier_tests/make_tx z32 0 empty [so0 so1]
+      sid   | btc_tx/txid stx
+      spawn | gw_pass/sont sid 1 1234
+      snap1 | gw_pass/snapshot 1 0 live1 ./none ./none
+    > {./ok q0=_} (gw_pass/state_key ik0 snap1) ./none
+    = o0a   | btc_types/tx_out 1000 (btc_bytes/from_str "change")
+      o0b   | btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q0)
+      tx0   | gw_verifier_tests/make_tx sid 1 empty [o0a o0b]
+      t0id  | btc_tx/txid tx0
+      so    | gw_pass/spawn_opening spawn 100
+      op0   | gw_pass/opening ik0 snap1 (./some so)
+      ent0  | gw_pass/custody_entry t0id 101 (./some op0)
+    | gw_verifier_tests/build_custody_tail gen live1 live2 q0 stx sid
+      spawn tx0 t0id op0 ent0
+
+  + run_custody
+    \ fx=gw_verifier_tests/custody_fixture
+      pass=gw_pass/pass
+      chain=row[gw_pass/custody_entry]
+      txl=row[btc_types/tx]
+    ^ gw_verify/result
+    | gw_verify/run_checks fx.who pass chain fx.start_tx txl
+      (./some ./true) ./none row[nat]/empty (./some fx.bhash)
+
+  + hostile_custody_checks
+    \ fx=gw_verifier_tests/custody_fixture
+      ch=row[gw_pass/custody_entry]
+      txs=row[btc_types/tx]
+    ^ row[testing/check]
+    = empty row[nat]/empty
+      bsnap | gw_pass/snapshot 3 0 fx.live2 ./none ./none
+      bop2  | gw_pass/opening fx.ik2 bsnap ./none
+      bent2 | gw_pass/custody_entry fx.tx2_id 103 (./some bop2)
+      ch_t  [fx.ent0 fx.ent1 bent2]
+      rtmp  | gw_verifier_tests/run_custody fx fx.pass ch_t txs
+      o1    | btc_types/tx_out 2000 (gw_verifier_tests/p2tr_spk fx.q1)
+      tx1n  | gw_verifier_tests/make_tx fx.tx0_id 1 empty [o1]
+      t1nid | btc_tx/txid tx1n
+      e1n   | gw_pass/custody_entry t1nid 102 ./none
+      o2    | btc_types/tx_out 1500 (gw_verifier_tests/p2tr_spk fx.q2)
+      w2    | gw_verifier_tests/keypath_wit fx.tx0_id
+      tx2n  | gw_verifier_tests/make_tx t1nid 0 w2 [o2]
+      t2nid | btc_tx/txid tx2n
+      e2n   | gw_pass/custody_entry t2nid 103 (./some fx.op2)
+      ch_nw [fx.ent0 e1n e2n]
+      tx_nw [fx.tx0 tx1n tx2n]
+      rnw   | gw_verifier_tests/run_custody fx fx.pass ch_nw tx_nw
+      ofee  | btc_types/tx_out 1000 (gw_verifier_tests/p2tr_spk fx.q0)
+      tx0f  | gw_verifier_tests/make_tx fx.start_id 1 empty [ofee]
+      t0fid | btc_tx/txid tx0f
+      e0f   | gw_pass/custody_entry t0fid 101 (./some fx.op0)
+      rfee  | gw_verifier_tests/run_custody fx fx.pass [e0f] [tx0f]
+      xtr   | gw_pass/encode_xtr ch
+      blp   | gw_pass/make_pass fx.gen fx.live1 fx.spawn xtr
+      rbk   | gw_verifier_tests/run_custody fx blp ch txs
+      osp   | gw_pass/sont fx.start_id 1 999
+      opass | gw_pass/make_pass fx.gen fx.live2 osp xtr
+      rbs   | gw_verifier_tests/run_custody fx opass ch txs
+    *
+      (gw_verifier_tests/chk_tag "tampered snap is fraud" "fraud" rtmp)
+      (gw_verifier_tests/chk_tag "missing witness is fraud" "fraud" rnw)
+      (gw_verifier_tests/chk_tag "sat in fee is fraud" "fraud" rfee)
+      (gw_verifier_tests/chk_tag "live_pub mismatch fraud" "fraud" rbk)
+      (gw_verifier_tests/chk_tag "spawn mismatch is fraud" "fraud" rbs)
+
+  + custody_chain_valid_and_hostile
     \ ignored=unit
     ^ row[testing/check]
-    = gen_pub (btc_crypto/sha256 (btc_bytes/from_str "anc-gen"))
-      live1 (btc_crypto/sha256 (btc_bytes/from_str "anc-live-1"))
-      live2 (btc_crypto/sha256 (btc_bytes/from_str "anc-live-2"))
-      sponsor_id (btc_bytes/slice 0 16 (btc_crypto/sha256 (btc_bytes/from_str "pub-sponsor")))
-      ik0 (gw_verifier_tests/sample_ik "anc-ik-0")
-      ik1 (gw_verifier_tests/sample_ik "anc-ik-1")
-      ik1_fork (gw_verifier_tests/sample_ik "anc-ik-1-fork")
-      start_tx (gw_verifier_tests/make_tx (btc_bytes/zeros 32) 0 row[nat]/empty [(btc_types/tx_out 5000 (btc_bytes/from_str "utxo"))])
-      start_id (btc_tx/txid start_tx)
-      spawn (gw_pass/sont start_id 0 100)
-      snap1 (gw_pass/snapshot 1 0 live1 (./some sponsor_id) ./none)
-    > {./ok q0=_} (gw_pass/state_key ik0 snap1) row[testing/check]/empty
-    = tx0 (gw_verifier_tests/make_tx start_id 0 row[nat]/empty [(btc_types/tx_out 4000 (gw_verifier_tests/p2tr_spk q0))])
-      tx0_id (btc_tx/txid tx0)
-      so (gw_pass/spawn_opening spawn 100)
-      op0 (gw_pass/opening ik0 snap1 (./some so))
-      ent0 (gw_pass/custody_entry tx0_id 101 (./some op0))
-      '  Hop 1 (life=2)
-      snap2 (gw_pass/snapshot 2 0 live2 (./some sponsor_id) ./none)
-    > {./ok q1=_} (gw_pass/state_key ik1 snap2) row[testing/check]/empty
-    = tx1 (gw_verifier_tests/make_tx tx0_id 0 (gw_verifier_tests/keypath_wit tx0_id) [(btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q1))])
-      tx1_id (btc_tx/txid tx1)
-      op1 (gw_pass/opening ik1 snap2 ./none)
-      ent1 (gw_pass/custody_entry tx1_id 102 (./some op1))
-      '  Conflicting fork at hop 1 (different internal key -> different txid!)
-    > {./ok q1f=_} (gw_pass/state_key ik1_fork snap2) row[testing/check]/empty
-    = tx1_fork (gw_verifier_tests/make_tx tx0_id 0 (gw_verifier_tests/keypath_wit tx0_id) [(btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q1f))])
-      op1_fork (gw_pass/opening ik1_fork snap2 ./none)
-      ent1_fork (gw_pass/custody_entry (btc_tx/txid tx1_fork) 102 (./some op1_fork))
-      p1 (gw_pass/make_pass gen_pub live1 spawn (gw_pass/encode_xtr [ent0]))
-      p2 (gw_pass/make_pass gen_pub live2 spawn (gw_pass/encode_xtr [ent0 ent1]))
-      p2_fork (gw_pass/make_pass gen_pub live2 spawn (gw_pass/encode_xtr [ent0 ent1_fork]))
-      who (gw_pass/peer_id_from_pass p1)
-      '  1. Sponsor unknown -> unknown (not fraud!)
-      r_no_sp (gw_verify/run_checks who p1 [ent0] start_tx [tx0] (./some ./true) ./none row[nat]/empty ./none)
-      '  2. Tip liveness scan failed (./none) -> unknown (not stale, not fraud!)
-      r_unscanned (gw_verify/run_checks who p1 [ent0] start_tx [tx0] ./none ./none [sponsor_id] ./none)
-      '  3. Tip proven spent (./some ./false) -> stale (not fraud!)
-      r_spent (gw_verify/run_checks who p1 [ent0] start_tx [tx0] (./some ./false) ./none [sponsor_id] ./none)
-      '  4. Precedence: unknown + stale -> unknown
-      r_unk_stale (gw_verify/run_checks who p1 [ent0] start_tx [tx0] (./some ./false) ./none row[nat]/empty ./none)
-      '  5. Build verified anchor at hop 1 (life=2)
-      r_p2 (gw_verify/run_checks who p2 [ent0 ent1] start_tx [tx0 tx1] (./some ./true) ./none [sponsor_id] ./none)
-    > {./some pt2=_} r_p2.point row[testing/check]/empty
-    = anc2 (gw_verify/anchor pt2 pt2.tip)
-      '  6. Reorg height shift on same log (heights 101/102 -> 105/106, start_height 100 -> 104) -> still valid!
-      so_shift (gw_pass/spawn_opening spawn 104)
-      ent0_shift (gw_pass/custody_entry tx0_id 105 (./some (gw_pass/opening ik0 snap1 (./some so_shift))))
-      ent1_shift (gw_pass/custody_entry tx1_id 106 (./some op1))
-      p2_shift (gw_pass/make_pass gen_pub live2 spawn (gw_pass/encode_xtr [ent0_shift ent1_shift]))
-      r_reorg_shift (gw_verify/run_checks who p2_shift [ent0_shift ent1_shift] start_tx [tx0 tx1] (./some ./true) (./some anc2) [sponsor_id] ./none)
-      '  7. Lagging replay (old 1-hop p1 replayed against 2-hop anchor anc2) -> stale, NEVER fraud!
-      r_lag (gw_verify/run_checks who p1 [ent0] start_tx [tx0] (./some ./true) (./some anc2) [sponsor_id] ./none)
-      '  8. Conflicting fork at hop 1 against 2-hop anchor anc2 -> fraud!
-      r_fork (gw_verify/run_checks who p2_fork [ent0 ent1_fork] start_tx [tx0 tx1_fork] (./some ./true) (./some anc2) [sponsor_id] ./none)
-      '  9. Different genesis_pub for same peer against anc2 -> fraud!
-      p2_other_gen (gw_pass/make_pass (btc_crypto/sha256 (btc_bytes/from_str "evil-gen")) live2 spawn (gw_pass/encode_xtr [ent0 ent1]))
-      r_other_gen (gw_verify/run_checks who p2_other_gen [ent0 ent1] start_tx [tx0 tx1] (./some ./true) (./some anc2) [sponsor_id] ./none)
-      '  10. Idempotent extend_log
-      ext1 (gw_verify/extend_log [ent0] ent1)
-      ext1_dup (gw_verify/extend_log ext1 ent1)
+    > {./some fx=_} (gw_verifier_tests/build_custody_fixture unit)
+      row[testing/check]/empty
+    = ch  [fx.ent0 fx.ent1 fx.ent2]
+      txs [fx.tx0 fx.tx1 fx.tx2]
+      rv  | gw_verifier_tests/run_custody fx fx.pass ch txs
+    = vlife
+      ? rv.point
+        > ./none 0
+        > {./some pt=_} pt.snapshot.life
+    = voff
+      ? rv.point
+        > ./none 0
+        > {./some pt=_} pt.tip.off
+    = head
+      [(testing/true "3-hop custody chain verifies valid" rv.ok)
+       (gw_verifier_tests/chk_tag "valid outcome tag" "valid" rv)
+       (testing/nat "resolved latest snapshot life is 2" 2 vlife)
+       (testing/nat "resolved tip ordinal offset is 234" 234 voff)]
+    | head.weld (gw_verifier_tests/hostile_custody_checks fx ch txs)
+
+  + anc_fixture
+    @ gen=nat
+      live2=nat
+      sp_id=nat
+      ik0=nat
+      snap1=gw_pass/snapshot
+      start_tx=btc_types/tx
+      spawn=gw_pass/sont
+      tx0=btc_types/tx
+      tx0_id=nat
+      tx1=btc_types/tx
+      tx1_fork=btc_types/tx
+      op1=gw_pass/opening
+      ent0=gw_pass/custody_entry
+      ent1=gw_pass/custody_entry
+      ent1_fork=gw_pass/custody_entry
+      p1=gw_pass/pass
+      p2=gw_pass/pass
+      p2_fork=gw_pass/pass
+      who=nat
+
+  + build_anc_tail
+    \ gen=nat
+      live1=nat
+      live2=nat
+      sp_id=nat
+      ik0=nat
+      snap1=gw_pass/snapshot
+      stx=btc_types/tx
+      spawn=gw_pass/sont
+      tx0=btc_types/tx
+      t0id=nat
+      ent0=gw_pass/custody_entry
+    ^ maybe[gw_verifier_tests/anc_fixture]
+    = ik1   | gw_verifier_tests/sample_ik "anc-ik-1"
+      ik1f  | gw_verifier_tests/sample_ik "anc-ik-1-fork"
+      snap2 | gw_pass/snapshot 2 0 live2 (./some sp_id) ./none
+    > {./ok q1=_} (gw_pass/state_key ik1 snap2) ./none
+    = w1    | gw_verifier_tests/keypath_wit t0id
+      o1    | btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q1)
+      tx1   | gw_verifier_tests/make_tx t0id 0 w1 [o1]
+      op1   | gw_pass/opening ik1 snap2 ./none
+      ent1  | gw_pass/custody_entry (btc_tx/txid tx1) 102 (./some op1)
+    > {./ok q1f=_} (gw_pass/state_key ik1f snap2) ./none
+    = o1f   | btc_types/tx_out 3000 (gw_verifier_tests/p2tr_spk q1f)
+      tx1f  | gw_verifier_tests/make_tx t0id 0 w1 [o1f]
+      op1f  | gw_pass/opening ik1f snap2 ./none
+      ent1f | gw_pass/custody_entry (btc_tx/txid tx1f) 102 (./some op1f)
+      x1    | gw_pass/encode_xtr [ent0]
+      x2    | gw_pass/encode_xtr [ent0 ent1]
+      x2f   | gw_pass/encode_xtr [ent0 ent1f]
+      p1    | gw_pass/make_pass gen live1 spawn x1
+      p2    | gw_pass/make_pass gen live2 spawn x2
+      p2f   | gw_pass/make_pass gen live2 spawn x2f
+      who   | gw_pass/peer_id_from_pass p1
+    = fx
+      | gw_verifier_tests/anc_fixture gen live2 sp_id ik0 snap1 stx
+        spawn tx0 t0id tx1 tx1f op1 ent0 ent1 ent1f p1 p2 p2f who
+    | ./some fx
+
+  + build_anc_fixture
+    \ ignored=unit
+    ^ maybe[gw_verifier_tests/anc_fixture]
+    = gen   | gw_verifier_tests/h256 "anc-gen"
+      live1 | gw_verifier_tests/h256 "anc-live-1"
+      live2 | gw_verifier_tests/h256 "anc-live-2"
+      sp_h  | gw_verifier_tests/h256 "pub-sponsor"
+      sp_id | btc_bytes/slice 0 16 sp_h
+      ik0   | gw_verifier_tests/sample_ik "anc-ik-0"
+      z32   | btc_bytes/zeros 32
+      empty row[nat]/empty
+      su    | btc_types/tx_out 5000 (btc_bytes/from_str "utxo")
+      stx   | gw_verifier_tests/make_tx z32 0 empty [su]
+      sid   | btc_tx/txid stx
+      spawn | gw_pass/sont sid 0 100
+      snap1 | gw_pass/snapshot 1 0 live1 (./some sp_id) ./none
+    > {./ok q0=_} (gw_pass/state_key ik0 snap1) ./none
+    = o0    | btc_types/tx_out 4000 (gw_verifier_tests/p2tr_spk q0)
+      tx0   | gw_verifier_tests/make_tx sid 0 empty [o0]
+      t0id  | btc_tx/txid tx0
+      so    | gw_pass/spawn_opening spawn 100
+      op0   | gw_pass/opening ik0 snap1 (./some so)
+      ent0  | gw_pass/custody_entry t0id 101 (./some op0)
+    | gw_verifier_tests/build_anc_tail gen live1 live2 sp_id ik0 snap1
+      stx spawn tx0 t0id ent0
+
+  + run_anc
+    \ fx=gw_verifier_tests/anc_fixture
+      pass=gw_pass/pass
+      ch=row[gw_pass/custody_entry]
+      txs=row[btc_types/tx]
+      live=maybe[bool]
+      anc=maybe[gw_verify/anchor]
+      pubs=row[nat]
+    ^ gw_verify/result
+    | gw_verify/run_checks fx.who pass ch fx.start_tx txs live anc pubs
+      ./none
+
+  + anchor_reconcile_checks
+    \ fx=gw_verifier_tests/anc_fixture anc2=maybe[gw_verify/anchor]
+    ^ row[testing/check]
+    = ok_l=maybe[bool] (./some ./true)
+    = pubs  [fx.sp_id]
+      ch1   [fx.ent0]
+      ch2   [fx.ent0 fx.ent1]
+      ch2f  [fx.ent0 fx.ent1_fork]
+      tx1s  [fx.tx0]
+      tx2s  [fx.tx0 fx.tx1]
+      tx2fs [fx.tx0 fx.tx1_fork]
+      so_s  | gw_pass/spawn_opening fx.spawn 104
+      op0_s | gw_pass/opening fx.ik0 fx.snap1 (./some so_s)
+      e0_s  | gw_pass/custody_entry fx.tx0_id 105 (./some op0_s)
+      t1id  | btc_tx/txid fx.tx1
+      e1_s  | gw_pass/custody_entry t1id 106 (./some fx.op1)
+      ch_s  [e0_s e1_s]
+      x_s   | gw_pass/encode_xtr ch_s
+      p2_s  | gw_pass/make_pass fx.gen fx.live2 fx.spawn x_s
+      r_rs  | gw_verifier_tests/run_anc fx p2_s ch_s tx2s ok_l anc2 pubs
+      r_lag | gw_verifier_tests/run_anc fx fx.p1 ch1 tx1s ok_l anc2 pubs
+      pfk   fx.p2_fork
+      r_fk  | gw_verifier_tests/run_anc fx pfk ch2f tx2fs ok_l anc2 pubs
+      egen  | gw_verifier_tests/h256 "evil-gen"
+      x2    | gw_pass/encode_xtr ch2
+      p2_eg | gw_pass/make_pass egen fx.live2 fx.spawn x2
+      r_og  | gw_verifier_tests/run_anc fx p2_eg ch2 tx2s ok_l anc2 pubs
+      ext1  | gw_verify/extend_log ch1 fx.ent1
+      ext2  | gw_verify/extend_log ext1 fx.ent1
     *
-      (testing/text "missing sponsor classifies as unknown" "unknown" (gw_verifier_tests/outcome_tag r_no_sp.outcome))
-      (testing/text "unevaluable liveness scan classifies as unknown" "unknown" (gw_verifier_tests/outcome_tag r_unscanned.outcome))
-      (testing/text "proven spent tip classifies as stale" "stale" (gw_verifier_tests/outcome_tag r_spent.outcome))
-      (testing/text "unknown beats stale in classification precedence" "unknown" (gw_verifier_tests/outcome_tag r_unk_stale.outcome))
-      (testing/true "2-hop anchor verifies valid with known sponsor" r_p2.ok)
-      (testing/true "reorg height shift on identical hops verifies valid" r_reorg_shift.ok)
-      (testing/text "lagging replay against newer anchor classifies as stale (never fraud)" "stale" (gw_verifier_tests/outcome_tag r_lag.outcome))
-      (testing/text "conflicting custody fork against anchor classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_fork.outcome))
-      (testing/text "genesis_pub swap against anchor classifies as fraud" "fraud" (gw_verifier_tests/outcome_tag r_other_gen.outcome))
+      (testing/true "reorg height shift verifies valid" r_rs.ok)
+      (gw_verifier_tests/chk_tag "lagging replay stale" "stale" r_lag)
+      (gw_verifier_tests/chk_tag "conflicting fork fraud" "fraud" r_fk)
+      (gw_verifier_tests/chk_tag "genesis swap is fraud" "fraud" r_og)
       (testing/nat "extend_log appends new entry" 2 ext1.len)
-      (testing/nat "extend_log is idempotent on duplicate tail" 2 ext1_dup.len)
+      (testing/nat "extend_log is idempotent on dup" 2 ext2.len)
 
-+  tests
+  + classification_and_anchors
+    \ ignored=unit
+    ^ row[testing/check]
+    > {./some fx=_} (gw_verifier_tests/build_anc_fixture unit)
+      row[testing/check]/empty
+    = ok_l=maybe[bool]             (./some ./true)
+      sp_l=maybe[bool]             (./some ./false)
+      no_l=maybe[bool]             ./none
+      no_a=maybe[gw_verify/anchor] ./none
+    = pubs  [fx.sp_id]
+      empty row[nat]/empty
+      ch1   [fx.ent0]
+      ch2   [fx.ent0 fx.ent1]
+      tx1s  [fx.tx0]
+      tx2s  [fx.tx0 fx.tx1]
+      p1    fx.p1
+      r_ns  | gw_verifier_tests/run_anc fx p1 ch1 tx1s ok_l no_a empty
+      r_un  | gw_verifier_tests/run_anc fx p1 ch1 tx1s no_l no_a pubs
+      r_sp  | gw_verifier_tests/run_anc fx p1 ch1 tx1s sp_l no_a pubs
+      r_us  | gw_verifier_tests/run_anc fx p1 ch1 tx1s sp_l no_a empty
+      r_p2  | gw_verifier_tests/run_anc fx fx.p2 ch2 tx2s ok_l no_a pubs
+    > {./some pt2=_} r_p2.point row[testing/check]/empty
+    = a_val | gw_verify/anchor pt2 pt2.tip
+    = anc2=maybe[gw_verify/anchor] (./some a_val)
+    = c_ns | gw_verifier_tests/chk_tag "no sponsor" "unknown" r_ns
+      c_un | gw_verifier_tests/chk_tag "no liveness" "unknown" r_un
+      c_sp | gw_verifier_tests/chk_tag "spent tip" "stale" r_sp
+      c_us | gw_verifier_tests/chk_tag "unknown > stale" "unknown" r_us
+      c_p2 | testing/true "2-hop anchor verifies valid" r_p2.ok
+      head [c_ns c_un c_sp c_us c_p2]
+    | head.weld (gw_verifier_tests/anchor_reconcile_checks fx anc2)
+
++ tests
   ^ row[testing/case]
   *
-    (testing/case "kelvin-8 binary pass, xtr, Taproot, and OP_RETURN codecs" gw_verifier_tests/kelvin8_pass_codec)
-    (testing/case "custody-log walk, Taproot commitments, and hostile evidence" gw_verifier_tests/custody_chain_valid_and_hostile)
-    (testing/case "classification precedence, liveness, sponsors, and anchor reconciliation" gw_verifier_tests/classification_and_anchors)
+    | testing/case "kelvin-8 pass, xtr, Taproot, and OP_RETURN codecs"
+      gw_verifier_tests/kelvin8_pass_codec
+    | testing/case "custody-log walk, Taproot, and hostile evidence"
+      gw_verifier_tests/custody_chain_valid_and_hostile
+    | testing/case "classification precedence and anchor reconciliation"
+      gw_verifier_tests/classification_and_anchors
