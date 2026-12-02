@@ -1,0 +1,212 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_crypto
+-* '/btc_types
+-* '/btc_tx
+
+'  Bitcoin block header & full block codecs, compact target (nBits) math,
+'  proof-of-work verification, chainwork calculation, and network parameters.
+
++  btc_block
+  +  max_block_txs
+    ^ nat
+    100000
+
+  '  --- Network parameters ---
+
+  +  network_magic
+    '  Little-endian u32 P2P magic value (f9beb4d9 mainnet, fabfb5da regtest).
+    \ net=btc_types/network
+    ^ nat
+    ? net
+     > ./mainnet 3652501241
+     > ./regtest 3669344250
+
+  +  network_port
+    \ net=btc_types/network
+    ^ nat
+    ? net
+     > ./mainnet 8333
+     > ./regtest 18444
+
+  +  pow_limit_bits
+    '  Maximum target in compact nBits form (0x1d00ffff mainnet, 0x207fffff regtest).
+    \ net=btc_types/network
+    ^ nat
+    ? net
+     > ./mainnet 486604799
+     > ./regtest 545259519
+
+  +  genesis_merkle_root
+    '  32-byte wire-order genesis Merkle root (shared by mainnet and regtest).
+    ^ nat
+    = hex=str "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+    > {./ok h=_} (btc_bytes/hash_from_display_hex hex) (btc_bytes/zeros 32)
+    h
+
+  +  genesis_header
+    \ net=btc_types/network
+    ^ btc_types/header
+    = prev (btc_bytes/zeros 32)
+      merkle btc_block/genesis_merkle_root
+    ? net
+     > ./mainnet (btc_types/header 1 prev merkle 1231006505 486604799 2083236893)
+     > ./regtest (btc_types/header 1 prev merkle 1296688602 545259519 2)
+
+  +  genesis_hash
+    \ net=btc_types/network
+    ^ nat
+    | btc_block/header_hash (btc_block/genesis_header net)
+
+  '  --- Header codec ---
+
+  +  parse_header
+    \ c=btc_bytes/cur
+    ^ either[str {* val=btc_types/header next=btc_bytes/cur}]
+    ? (lt (btc_bytes/remaining c) 80) (./err "header truncated")
+    > {./ok p1=_} (btc_bytes/read_u32_le c) (./err "header version eof")
+    = {* ver=_ c1=_} p1
+    > {./ok p2=_} (btc_bytes/read_bytes 32 c1) (./err "header prev_block eof")
+    = {* prev=_ c2=_} p2
+    > {./ok p3=_} (btc_bytes/read_bytes 32 c2) (./err "header merkle_root eof")
+    = {* merkle=_ c3=_} p3
+    > {./ok p4=_} (btc_bytes/read_u32_le c3) (./err "header timestamp eof")
+    = {* ts=_ c4=_} p4
+    > {./ok p5=_} (btc_bytes/read_u32_le c4) (./err "header bits eof")
+    = {* bits=_ c5=_} p5
+    > {./ok p6=_} (btc_bytes/read_u32_le c5) (./err "header nonce eof")
+    = {* nonce=_ c6=_} p6
+    | ./ok (* (btc_types/header ver prev merkle ts bits nonce) c6)
+
+  +  decode_header
+    \ b=nat
+    ^ either[str btc_types/header]
+    ? (not (eq (btc_bytes/len b) 80)) (./err "header must be 80 bytes")
+    ? (btc_block/parse_header (btc_bytes/cur_of b))
+     > {./err why=_} (./err why)
+     > {./ok pair=_}
+      = {* hdr=_ _} pair
+      | ./ok hdr
+
+  +  encode_header
+    \ hdr=btc_types/header
+    ^ nat
+    | btc_bytes/cat_all
+      [(btc_bytes/u32_le hdr.version)
+       hdr.prev_block
+       hdr.merkle_root
+       (btc_bytes/u32_le hdr.timestamp)
+       (btc_bytes/u32_le hdr.bits)
+       (btc_bytes/u32_le hdr.nonce)]
+
+  +  header_hash
+    '  32-byte wire-order block hash (hash256 of 80-byte header).
+    \ hdr=btc_types/header
+    ^ nat
+    | btc_crypto/hash256 (btc_block/encode_header hdr)
+
+  '  --- Compact target (nBits), PoW, and chainwork ---
+
+  +  bits_to_target
+    '  Decode Bitcoin compact nBits to unsigned 256-bit target (rejecting negative/zero/overflow).
+    \ bits=nat
+    ^ either[str nat]
+    = exp (rsh bits 24)
+      mant (mod bits 16777216)
+    ? (eq mant 0) (./err "compact target is zero")
+    ? (ge mant 8388608) (./err "compact target is negative")
+    ? (gt exp 34) (./err "compact target overflow")
+    ? (and (gt mant 255) (gt exp 33)) (./err "compact target overflow")
+    ? (and (gt mant 65535) (gt exp 32)) (./err "compact target overflow")
+    ? (le exp 3)
+      | ./ok (rsh mant (mul 8 (sub 3 exp)))
+    | ./ok (lsh mant (mul 8 (sub exp 3)))
+
+  +  target_to_bits
+    '  Encode an unsigned 256-bit target to canonical Bitcoin compact nBits.
+    \ target=nat
+    ^ nat
+    ? (eq target 0) 0
+    = nbytes (wid target)
+      mant0
+        ? (le nbytes 3) (lsh target (mul 8 (sub 3 nbytes)))
+        | rsh target (mul 8 (sub nbytes 3))
+      high (ge mant0 8388608)
+      mant (? high (rsh mant0 8) mant0)
+      exp (? high nbytes.inc nbytes)
+    | add (lsh exp 24) mant
+
+  +  pow_limit_target
+    \ net=btc_types/network
+    ^ nat
+    > {./ok t=_} (btc_block/bits_to_target (btc_block/pow_limit_bits net)) 0
+    t
+
+  +  check_pow
+    '  Verify header hash (interpreted as 256-bit LE unsigned int) <= target <= pow_limit.
+    \ hdr=btc_types/header pow_limit=nat
+    ^ bool
+    > {./ok target=_} (btc_block/bits_to_target hdr.bits) ./false
+    ? (eq target 0) ./false
+    ? (gt target pow_limit) ./false
+    = h_nat (btc_bytes/raw (btc_block/header_hash hdr))
+    | le h_nat target
+
+  +  header_work
+    '  Bitcoin Core GetBlockProof: floor(2^256 / (target + 1)). Returns 0 on invalid bits.
+    \ bits=nat
+    ^ nat
+    > {./ok target=_} (btc_block/bits_to_target bits) 0
+    | div (bex 256) target.inc
+
+  '  --- Full block codec ---
+
+  +  parse_block_cur
+    \ c=btc_bytes/cur
+    ^ either[str {* val=btc_types/block next=btc_bytes/cur}]
+    ? (btc_block/parse_header c)
+     > {./err why=_} (./err why)
+     > {./ok p1=_}
+      = {* hdr=_ c1=_} p1
+      > {./ok p2=_} (btc_bytes/read_varint c1) (./err "block tx count error")
+      = {* tx_count=_ c2=_} p2
+      ? (eq tx_count 0) (./err "block has zero transactions")
+      ? (gt tx_count btc_block/max_block_txs) (./err "too many transactions in block")
+      % i=nat 0 cur=btc_bytes/cur c2 acc=list[btc_types/tx] ./nil
+      ^ either[str {* val=btc_types/block next=btc_bytes/cur}]
+      ? (eq i tx_count) (./ok (* (btc_types/block hdr acc.row.rev) cur))
+      ? (btc_tx/parse_tx cur)
+       > {./err why=_} (./err why)
+       > {./ok pair=_}
+        = {* t=_ next=_} pair
+        | _ i.inc next (list/cons[btc_types/tx] t acc)
+
+  +  decode_block
+    '  Decode a complete serialized Bitcoin block, rejecting trailing bytes.
+    \ b=nat
+    ^ either[str btc_types/block]
+    ? (btc_block/parse_block_cur (btc_bytes/cur_of b))
+     > {./err why=_} (./err why)
+     > {./ok pair=_}
+      = {* blk=_ rest=_} pair
+      ? (not (btc_bytes/at_end rest)) (./err "trailing bytes after block")
+      | ./ok blk
+
+  +  encode_block
+    \ blk=btc_types/block
+    ^ nat
+    = head [(btc_block/encode_header blk.header) (btc_bytes/encode_varint blk.txs.len)]
+      tx_bars blk.txs.map(btc_tx/encode_tx)
+      all head.weld(tx_bars)
+    | btc_bytes/cat_all all
+
+  +  validate_merkle_root
+    '  Verify that the block header merkle_root matches txids without CVE-2012-2459 mutation.
+    \ blk=btc_types/block
+    ^ bool
+    = ids blk.txs.map(btc_tx/txid)
+    > {./ok pair=_} (btc_tx/merkle_root ids) ./false
+    = {* root=_ mutated=_} pair
+    ? mutated ./false
+    | btc_bytes/eq_bar root blk.header.merkle_root
