@@ -855,7 +855,7 @@
   (define viewed (_1 vr))
   (cond
     ((nt:sum-type? viewed) [(_0 vr) (nt:sum-options viewed)])
-    ((nt:row-type? viewed) [(_0 vr) [viewed]])
+    ((nt:row-type? viewed) [(_0 vr) [typ]])
     (else (new-elab-error env what typ))))
 
 ;; Option runtime keys ([brand arity] or 0), threaded through the compiler.
@@ -884,7 +884,7 @@
   (define vr (view-type (_0 or0) env member "member is not a row type"))
   (define row (_1 vr))
   (need env (nt:row-type? row) ["member is not a row type" tag] member)
-  (define kr (nt:runtime-key (compiler-world (_0 vr)) row))
+  (define kr (nt:typed-key (compiler-world (_0 vr)) member))
   [(compiler-with-world (_0 kr) (_0 vr)) row member (flat-arm-key (_1 kr))])
 
 ;; The scrutinee rides the arm frame under a name no source binder can
@@ -1017,25 +1017,47 @@
 ;; way accessors bake (Ix idx).
 (define (sum-is-case brand arity v)
   (Ifz arity
-    (Eq brand v)
-    (And (IsApp v) (And (Eq brand (Hd v)) (Eq arity (Sz v))))))
+    (And (IsNat v) (Eq brand v))
+    (And (IsApp v)
+      (And (IsNat (Hd v))
+        (And (Eq brand (Hd v)) (Eq arity (Sz v)))))))
 (define (sum-try-case some none brand arity unwrap? v)
   (If (sum-is-case brand arity v)
     (some (If unwrap? (Ix 0 v) v))
     none))
-;; pail/as[t]: some when the pail value carries t's brand at t's arity.
-(define (pail-as-key some none brand arity p)
-  (If (sum-is-case brand arity p) (some p) none))
+(define (retag-val new-hd arity v)
+  (Ifz arity new-hd (Coup new-hd v)))
+(define (coerce-row-fields fns v)
+  (ifoldl (lambda (r i f) (If f (Up i (f (Ix i r)) r) r)) v fns))
+(define (coerce-sum-cases cases v)
+  (define n (Sz cases))
+  (define (go i)
+    (If (Ge i n) v
+      (let ((c (Ix i cases)))
+        (If (sum-is-case (_0 c) (_1 c) v)
+          ((_2 c) v)
+          (go (Inc i))))))
+  (go 0))
+;; pail/as[t]: some when the pail value carries t's global brand at t's arity,
+;; retagging the head back to t's canonical typed head on unboxing.
+(define (pail-as-key some none pail-brand typed-hd arity p)
+  (If (sum-is-case pail-brand arity p)
+    (some (If (Eq pail-brand typed-hd) p (retag-val typed-hd arity p)))
+    none))
 
 (define (system-path compiler name)
   (Weld (_0 (NewCompiler.system-root compiler)) name))
 (define (option-brands compiler)
-  (Ifz (sut-context (compiler-subject compiler))
-    [maybe-some-brand maybe-none-brand]
-    (map (lambda (name)
-      (_0 (_1 (nt:runtime-key (compiler-world compiler)
-        (nt:type-ref (system-path compiler ["maybe" name]))))))
-      ["some" "none"])))
+  (define (type-entry? path)
+    (let ((hit (compiler-get-const path compiler)))
+      (And hit (Eq "TC_TYP" (Hd (entry-tc path (unpin-soft (_0 hit))))))))
+  (let ((sp (system-path compiler ["maybe" "some"]))
+        (np (system-path compiler ["maybe" "none"])))
+    (If (And (type-entry? sp) (type-entry? np))
+      (let* ((sr (nt:typed-key (compiler-world compiler) (nt:type-ref sp)))
+             (nr (nt:typed-key (_0 sr) (nt:type-ref np))))
+        [(_0 (_1 sr)) (_0 (_1 nr))])
+      [maybe-some-brand maybe-none-brand])))
 
 ;; pail/as[t] is the one specialization whose runtime value depends on
 ;; its type argument: t must be a declared record (the pail universe is
@@ -1052,11 +1074,15 @@
   (need env (And (nt:row-type? row) (Ifz (nt:row-cstr row) 0 1))
     "pail/as needs a declared record as its type argument - sums, anonymous rows and nat do not inhabit pail"
     t)
-  (define kr (nt:runtime-key (compiler-world (_0 vr)) row))
-  (define key (_1 kr))
+  (define pkr (nt:pail-key (compiler-world (_0 vr)) t))
+  (define tkr (nt:typed-key (_0 pkr) t))
+  (define pkey (_1 pkr))
+  (define tkey (_1 tkr))
   (define options (option-brands compiler))
-  [(compiler-with-world (_0 kr) (_0 vr))
-   (tc-ffi spec-ty (pail-as-key (_0 options) (_1 options) (_0 key) (_1 key)))])
+  [(compiler-with-world (_0 tkr) (_0 vr))
+   (tc-ffi spec-ty
+     (pail-as-key (_0 options) (_1 options)
+       (_0 pkey) (_0 tkey) (_1 pkey)))])
 
 ;; fit is an ordinary builtin function with one type argument. Foil code
 ;; writes fit[t] and then the value, as it writes pail/as[t]. There is no
@@ -1108,7 +1134,18 @@
                  (seen [(_0 state) (Weld (_1 state) [0])
                         (Weld (_2 state) [[typ index]])])
                  (opened (nt:view (_0 seen) typ))
-                 (r (fit-describe [(_0 opened) (_1 seen) (_2 seen)] (_1 opened)))
+                 (body (_1 opened))
+                 (r (If (nt:row-type? body)
+                      (let* ((tkr (nt:typed-key (_0 opened) typ))
+                             (hd (If (_1 tkr) (_0 (_1 tkr)) (nt:row-cstr body)))
+                             (fr (foldl
+                                   (lambda (acc item)
+                                     (let ((ir (fit-describe (_0 acc) item)))
+                                       [(_0 ir) (Weld (_1 acc) [(_1 ir)])]))
+                                   [[(_0 tkr) (_1 seen) (_2 seen)] []]
+                                   (map nt:row-item-value (nt:row-items body)))))
+                        [(_0 fr) [6 hd (_1 fr)]])
+                      (fit-describe [(_0 opened) (_1 seen) (_2 seen)] body)))
                  (after (_0 r)))
             [[(_0 after) (Up index (_1 r) (_1 after)) (_2 after)] [9 index]]))))
     (else [state [3]])))
@@ -1204,13 +1241,15 @@
       (nt:type-app (system-path compiler ["maybe"])
         [(nt:type-arg self-ty)])))
   (define options (option-brands compiler))
-  [compiler
+  (define tkr (nt:typed-key (compiler-world compiler) (nt:type-ref path)))
+  (define typed-hd (_0 (_1 tkr)))
+  [(compiler-with-world (_0 tkr) compiler)
    [[key wack-span
      (tc-ffi (Ifz (Sz params) typ (nt:scheme params typ))
        (pail-as-key (_0 options) (_1 options)
-         (nt:row-cstr row) (Sz (nt:row-items row))))]]])
+         (nt:row-cstr row) typed-hd (Sz (nt:row-items row))))]]])
 
-;; A closed enum's source member names decode to its exact runtime brands.
+;; A closed enum's source member names decode to its exact typed heads.
 ;; Unknown text is an ordinary missing value, not an exception.
 (define (enum-read-str some none cases text)
   (define hit (find (lambda (entry) (Eq text (_0 entry))) cases))
@@ -1223,7 +1262,10 @@
     (define c1 (compiler-with-world (_0 rr) (_0 state)))
     (define row (_1 rr))
     (If (And row (And (nt:row-cstr row) (Nil (Sz (nt:row-items row)))))
-      [c1 (snoc [(option-member-tag option) (nt:row-cstr row)] (_1 state)) (_2 state)]
+      (let* ((tkr (nt:typed-key (compiler-world c1) option))
+             (c2 (compiler-with-world (_0 tkr) c1))
+             (hd (If (_1 tkr) (_0 (_1 tkr)) (nt:row-cstr row))))
+        [c2 (snoc [(option-member-tag option) hd] (_1 state)) (_2 state)])
       [c1 (_1 state) 0]))
   (define collected
     (foldl collect [compiler [] 1] (nt:flat-sum-options (nt:scheme-body scm))))
@@ -1311,6 +1353,146 @@
 
 ;;; Core expression elaboration ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(define (retag-tc target-ty source-ty new-hd old-hd arity tc)
+  (cond
+    ((Eq new-hd old-hd) (set-tc-ty target-ty tc))
+    ((And (Eq "TC_ROW" (Hd tc)) (Eq old-hd (tc-row-hd tc)))
+      (tc-row target-ty new-hd (tc-row-items tc)))
+    ((Eq "TC_DEMAND" (Hd tc))
+      (tc-demand target-ty
+        (retag-tc target-ty source-ty new-hd old-hd arity (tc-demand-val tc))))
+    ((Ifz arity 1 0)
+      (tc-before target-ty tc (tc-lit target-ty new-hd)))
+    (else
+      (fold-tc-app
+        (tc-ffi (nt:tfun [source-ty] target-ty) (Coup new-hd))
+        [tc] target-ty))))
+
+;; Build a runtime coercion function actual -> expected, or 0 if identity.
+;; Handles direct R -> pail plus covariant containers (rows, records, sums, arrays).
+(define (coercer-for compiler env seen actual expected)
+  (cond
+    ((Equal actual expected) [compiler 0])
+    ((includes (Equal [actual expected]) seen) [compiler 0])
+    (else
+      (let* ((seen1 (snoc [actual expected] seen))
+             (avr (view-deep compiler actual))
+             (evr (view-deep (_0 avr) expected))
+             (c2 (_0 evr))
+             (av (_1 avr))
+             (ev (_1 evr)))
+        (cond
+          ((Or (nt:any-type? av)
+             (Or (nt:any-type? ev)
+               (Or (nt:bottom-type? av) (nt:bottom-type? ev))))
+            [c2 0])
+          ((And (nt:pail-type? ev)
+             (And (nt:row-type? av) (Ifz (nt:row-cstr av) 0 1)))
+            (let* ((tkr (nt:typed-key (compiler-world c2) actual))
+                   (pkr (nt:pail-key (_0 tkr) actual))
+                   (c3 (compiler-with-world (_0 pkr) c2))
+                   (th (_0 (_1 tkr)))
+                   (pb (_0 (_1 pkr)))
+                   (arity (_1 (_1 pkr))))
+              [c3 (If (Eq th pb) 0 (retag-val pb arity))]))
+          ((And (nt:array-type? av) (nt:array-type? ev))
+            (let ((r (coercer-for c2 env seen1 (nt:array-item av) (nt:array-item ev))))
+              [(_0 r) (If (_1 r) (map (_1 r)) 0)]))
+          ((And (nt:row-type? av)
+             (And (Ifz (nt:row-cstr av) 1 0) (nt:array-type? ev)))
+            (let* ((e-item (nt:array-item ev))
+                   (fr (foldl
+                         (lambda (st item)
+                           (let ((r (coercer-for (_0 st) env seen1
+                                      (nt:row-item-value item) e-item)))
+                             [(_0 r) (snoc (_1 r) (_1 st))]))
+                         [c2 []] (nt:row-items av)))
+                   (fns (_1 fr)))
+              [(_0 fr) (If (any (lambda (f) f) fns) (coerce-row-fields fns) 0)]))
+          ((And (nt:row-type? av) (nt:row-type? ev))
+            (let ((ai (nt:row-items av))
+                  (ei (nt:row-items ev)))
+              (If (And (Eq (nt:row-cstr av) (nt:row-cstr ev))
+                    (Eq (Sz ai) (Sz ei)))
+                (let* ((fr (ifoldl
+                             (lambda (st i aitem)
+                               (let ((r (coercer-for (_0 st) env seen1
+                                          (nt:row-item-value aitem)
+                                          (nt:row-item-value (Ix i ei)))))
+                                 [(_0 r) (snoc (_1 r) (_1 st))]))
+                             [c2 []] ai))
+                       (fns (_1 fr)))
+                  [(_0 fr) (If (any (lambda (f) f) fns) (coerce-row-fields fns) 0)])
+                [c2 0])))
+          ((And (nt:row-type? av) (nt:sum-type? ev))
+            (let* ((acstr (nt:row-cstr av))
+                   (found
+                     (foldl
+                       (lambda (st opt)
+                         (If (_1 st) st
+                           (let ((vr (view-deep (_0 st) opt)))
+                             (If (And (nt:row-type? (_1 vr))
+                                   (Eq acstr (nt:row-cstr (_1 vr))))
+                               [(_0 vr) [opt]]
+                               [(_0 vr) 0]))))
+                       [c2 0] (nt:sum-options ev))))
+              (If (_1 found)
+                (coercer-for (_0 found) env seen1 actual (_0 (_1 found)))
+                [(_0 found) 0])))
+          ((And (nt:sum-type? av) (nt:sum-type? ev))
+            (let* ((cr (foldl
+                         (lambda (st aopt)
+                           (let ((r (coercer-for (_0 st) env seen1 aopt expected)))
+                             (Ifz (_1 r)
+                               [(_0 r) (_1 st)]
+                               (let ((tkr (nt:typed-key (compiler-world (_0 r)) aopt)))
+                                 [(compiler-with-world (_0 tkr) (_0 r))
+                                  (If (_1 tkr)
+                                    (snoc [(_0 (_1 tkr)) (_1 (_1 tkr)) (_1 r)] (_1 st))
+                                    (_1 st))]))))
+                         [c2 []] (nt:sum-options av)))
+                   (cases (_1 cr)))
+              [(_0 cr) (If (Sz cases) (coerce-sum-cases cases) 0)]))
+          ((And (nt:pin-type? av) (nt:pin-type? ev))
+            (let ((r (coercer-for c2 env seen1 (nt:pin-item av) (nt:pin-item ev))))
+              (need env (Ifz (_1 r) 1 0)
+                "cannot implicitly coerce pin[T] to pin[pail] when representation differs"
+                [actual expected])
+              [(_0 r) 0]))
+          (else [c2 0]))))))
+
+(define (coerce-tc compiler env tc actual expected)
+  (If (Equal actual expected)
+    [compiler tc]
+    (let* ((avr (view-deep compiler actual))
+           (evr (view-deep (_0 avr) expected))
+           (c2 (_0 evr))
+           (av (_1 avr))
+           (ev (_1 evr)))
+      (cond
+        ((Or (nt:any-type? av)
+           (Or (nt:any-type? ev)
+             (Or (nt:bottom-type? av) (nt:bottom-type? ev))))
+          [c2 (set-tc-ty expected tc)])
+        ;; Direct nominal record -> pail: fuse into TC_ROW or retag.
+        ((And (nt:pail-type? ev)
+           (And (nt:row-type? av) (Ifz (nt:row-cstr av) 0 1)))
+          (let* ((tkr (nt:typed-key (compiler-world c2) actual))
+                 (pkr (nt:pail-key (_0 tkr) actual))
+                 (c3 (compiler-with-world (_0 pkr) c2))
+                 (th (_0 (_1 tkr)))
+                 (pb (_0 (_1 pkr)))
+                 (arity (_1 (_1 pkr))))
+            [c3 (retag-tc expected actual pb th arity tc)]))
+        (else
+          (let ((cr (coercer-for c2 env [] actual expected)))
+            (Ifz (_1 cr)
+              [(_0 cr) (set-tc-ty expected tc)]
+              [(_0 cr)
+               (fold-tc-app
+                 (tc-ffi (nt:tfun [actual] expected) (_1 cr))
+                 [tc] expected)])))))))
+
 (define (elab-value-go compiler env surf)
   ;; A branch result annotation is inside the selected branch, not a
   ;; caller-side annotation on If's lazy operand.
@@ -1324,7 +1506,7 @@
     (If (Equal ty expected)
       r
       (let ((c1 (ensure-subtype (_0 r) env ty expected "type mismatch")))
-        [c1 (set-tc-ty expected tc)])))
+        (coerce-tc c1 env tc ty expected))))
   (define (elab-values-reusing compiler env surfs goals pre)
     (define n (Sz surfs))
     (need env (Or (Nil goals) (Eq n (Sz goals)))
@@ -1345,7 +1527,7 @@
                     (let* ((sr (nt:subtype (compiler-world c) ty goal))
                            (c1 (compiler-with-world (_0 sr) c)))
                       (If (_1 sr)
-                        [c1 (set-tc-ty goal tc)]
+                        (coerce-tc c1 env tc ty goal)
                         (check-value c1 env surf goal)))))
                 (check-value c env surf goal))
               (If cached
@@ -1484,7 +1666,7 @@
         (need env (Eq (Sz args) (Sz fields))
           ["member arity mismatch" tag] ["want" (Sz fields) "got" (Sz args)])
         (let ((er (elab-values (_0 mr) env args fields)))
-          [(_0 er) (tc-row goal (nt:row-cstr row) (_1 er))]))))
+          [(_0 er) (tc-row goal (_1 (_3 mr)) (_1 er))]))))
   ;; The call proper, over an already-elaborated head (elab-ordinary-call
   ;; and elab-flipped-call below supply it).
   (define (elab-call-with compiler env f fsurf args)
@@ -1538,9 +1720,13 @@
                   (flow compiler
                     ((fields
                        (elab-values compiler env args
-                         (map nt:row-item-value (nt:row-items body)))))
+                         (map nt:row-item-value (nt:row-items body))))
+                     (tkey
+                       (lift-world compiler
+                         (nt:typed-key (compiler-world compiler)
+                           (nt:type-ref path)))))
                     [compiler
-                     (tc-row (nt:type-ref path) (nt:row-cstr body)
+                     (tc-row (nt:type-ref path) (_0 tkey)
                        fields)]))))
             (let ((inner (tc-typ-inner f)))
               (need env (Nil (nt:scheme? inner))
@@ -1557,8 +1743,12 @@
                      (need env (nt:row-type? body)
                        "anonymous called type is not a row" inner)
                      (elab-values compiler env args
-                       (map nt:row-item-value (nt:row-items body))))))
-                [compiler (tc-row inner (nt:row-cstr body) fields)]))))
+                       (map nt:row-item-value (nt:row-items body)))))
+                 (tkey
+                   (lift-world compiler
+                     (nt:typed-key (compiler-world compiler) inner))))
+                [compiler
+                 (tc-row inner (If tkey (_0 tkey) (nt:row-cstr body)) fields)]))))
         (If (nt:scheme? (tc-ty f))
           ;; Explicit-specialization-free generic call: infer, then
           ;; apply at the instantiated type reusing synthesized args.
@@ -1703,10 +1893,12 @@
             (let* ((tr (elab-type c env ann-surf 0))
                    (ann (_1 tr))
                    (c1 (ensure-subtype (_0 tr) env fty ann
-                         "pattern annotation does not fit the member field")))
-              [c1
+                         "pattern annotation does not fit the member field"))
+                   (proj (field-projection-tc scrut-ty fty i (Sz binds)))
+                   (cr (coerce-tc c1 env proj fty ann)))
+              [(_0 cr)
                (push-local name ann e)
-               (snoc (field-projection-tc scrut-ty ann i (Sz binds)) binds)]))
+               (snoc (_1 cr) binds)]))
           (cond
             ((Eq "s_hole" (_0 binder)) state)
             ((And (Eq "s_ref" (_0 binder))
@@ -1761,10 +1953,13 @@
           (need env (nt:row-type? row)
             "binder pattern is not a row (constructor) type" typ)
           (let* ((items (nt:row-items row))
-                 (kr (nt:runtime-key (compiler-world (_0 vr)) row))
+                 (open? (Ifz opt-keys 1 0))
+                 (kr (If open?
+                       (nt:pail-key (compiler-world (_0 vr)) typ)
+                       (nt:typed-key (compiler-world (_0 vr)) typ)))
                  (key (flat-arm-key (_1 kr)))
                  (c1 (compiler-with-world (_0 kr) (_0 vr))))
-            (need env (Or (Ifz opt-keys 1 0) (includes (Equal key) opt-keys))
+            (need env (Or open? (includes (Equal key) opt-keys))
               "match arm is not a member of the scrutinee union" typ)
             (need env (Eq (Sz binders) (Sz items))
               "binder arity mismatch in pattern"
@@ -1783,20 +1978,33 @@
              (row (_1 vr)))
         (need env (nt:row-type? row)
           "match arm pattern is not a row (constructor) type" typ)
-        (let* ((kr (nt:runtime-key (compiler-world (_0 vr)) row))
+        (let* ((open? (Ifz opt-keys 1 0))
+               (kr (If open?
+                     (nt:pail-key (compiler-world (_0 vr)) typ)
+                     (nt:typed-key (compiler-world (_0 vr)) typ)))
                (key (flat-arm-key (_1 kr)))
-               (c1 (compiler-with-world (_0 kr) (_0 vr))))
+               (tkr (If (And open? binder-name)
+                      (nt:typed-key (_0 kr) typ)
+                      kr))
+               (c1 (compiler-with-world (_0 tkr) (_0 vr))))
           ;; Open mode (opt-keys 0): every branded row arm is admissible.
-          (need env (Or (Ifz opt-keys 1 0) (includes (Equal key) opt-keys))
+          (need env (Or open? (includes (Equal key) opt-keys))
             "match arm is not a member of the scrutinee union" typ)
           (let* ((e0 (narrow-scrutinee env typ))
                  (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
                  (br (arm-body c1 e1))
+                 (bound-tc
+                   (Ifz binder-name
+                     0
+                     (If open?
+                       (retag-tc typ scrut-ty
+                         (_0 (_1 tkr)) (_0 (_1 kr)) (_1 (_1 kr))
+                         (tc-local scrut-ty 0 binder-name))
+                       (tc-local typ 0 binder-name))))
                  (body-tc
                    (Ifz binder-name
                      (_1 br)
-                     (tc-letrec (tc-ty (_1 br))
-                       [(tc-local typ 0 binder-name)] (_1 br)))))
+                     (tc-letrec (tc-ty (_1 br)) [bound-tc] (_1 br)))))
             [(_0 br)
              [(tc-arm (tc-ty (_1 br)) typ body-tc key) key]]))))
     ;; Relative variants and absolute variants share the member-by-tag
@@ -1907,7 +2115,23 @@
           [(_0 fallr)
            (If no-heir? nt:tbot (tc-ty (_1 fallr)))]
           arm-tcs)))
-    [(_0 out-r) (tc-match (_1 out-r) scrut arm-tcs (_1 fallr))])
+    (define out-ty (_1 out-r))
+    (If goal
+      [(_0 out-r) (tc-match out-ty scrut arm-tcs (_1 fallr))]
+      (let* ((carms
+               (foldl
+                 (lambda (st arm)
+                   (let ((r (coerce-tc (_0 st) env (tc-arm-val arm)
+                              (tc-ty arm) out-ty)))
+                     [(_0 r)
+                      (snoc (tc-arm out-ty (tc-arm-pat arm) (_1 r) (tc-arm-key arm))
+                        (_1 st))]))
+                 [(_0 out-r) []] arm-tcs))
+             (cfall
+               (If no-heir?
+                 [(_0 carms) (_1 fallr)]
+                 (coerce-tc (_0 carms) env (_1 fallr) (tc-ty (_1 fallr)) out-ty))))
+        [(_0 cfall) (tc-match out-ty scrut (_1 carms) (_1 cfall))])))
   (define (elab-case compiler env surf)
     (define sr (elab-value-go compiler (clear-goal env) (_1 surf)))
     (elab-case-go (_0 sr) env (_1 sr) (_2 surf) (_3 surf)))
@@ -2239,10 +2463,13 @@
                ["want" (Sz (nt:fun-args fun)) "got" (Inc (Sz margs))])
              (elab-values-reusing compiler env margs
                (take (Sz margs) (nt:fun-args fun)) (_1 f-pre))))))
-      [(ensure-subtype compiler env (tc-ty rcvr1)
-         (Ix (Sz margs) (nt:fun-args fun))
-         "receiver does not fit the method's trailing parameter")
-       (fold-tc-app (_0 f-pre) (snoc rcvr1 margs-tc) (nt:fun-return fun))]))
+      (let* ((rcvr-want (Ix (Sz margs) (nt:fun-args fun)))
+             (c1 (ensure-subtype compiler env (tc-ty rcvr1) rcvr-want
+                   "receiver does not fit the method's trailing parameter"))
+             (rcvr-coerced (coerce-tc c1 env rcvr1 (tc-ty rcvr1) rcvr-want)))
+        [(_0 rcvr-coerced)
+         (fold-tc-app (_0 f-pre) (snoc (_1 rcvr-coerced) margs-tc)
+           (nt:fun-return fun))])))
   (define (elab-meth compiler env surf)
     (define els (_1 surf))
     (define head (_0 els))
@@ -2539,11 +2766,19 @@
                  (nt:trow 0
                    (imap (lambda (i item) (nt:trow-item i (tc-ty item))) (_1 er)))))
              (typ
-               (If (Or array-goal row-goal) (env-goal env) body)))
-        [(_0 er)
-         (tc-row typ
-           (If array-goal 0 (nt:row-cstr body))
-           (_1 er))]))
+               (If (Or array-goal row-goal) (env-goal env) body))
+             (hkr
+               (If row-goal
+                 (nt:typed-key (compiler-world (_0 er)) (env-goal env))
+                 [(compiler-world (_0 er)) 0]))
+             (c-out (compiler-with-world (_0 hkr) (_0 er)))
+             (row-hd
+               (cond
+                 (array-goal 0)
+                 ((And row-goal (_1 hkr)) (_0 (_1 hkr)))
+                 (else (nt:row-cstr body)))))
+        [c-out
+         (tc-row typ row-hd (_1 er))]))
     ((Eq tag "s_variant")
       (let ((typ (nt:trow (_1 surf) [])))
         [compiler (tc-row typ (_1 surf) [])]))
@@ -2563,10 +2798,18 @@
              [compiler (env-goal env)]
              (lift-world compiler
                (nt:join (compiler-world compiler)
-                 (tc-ty yes) (tc-ty no))))))
+                 (tc-ty yes) (tc-ty no)))))
+         (yes1
+           (If (env-goal env)
+             [compiler yes]
+             (coerce-tc compiler env yes (tc-ty yes) out)))
+         (no1
+           (If (env-goal env)
+             [compiler no]
+             (coerce-tc compiler env no (tc-ty no) out))))
         [compiler
          (fold-tc-app (tc-ffi (nt:tfun [(nt:tnat 0) out out] out) If)
-           [cnd (region yes) (region no)] out)]))
+           [cnd (region yes1) (region no1)] out)]))
     ((Eq tag "s_letrec")
       (let* ((outer-goal (env-goal env))
              (lr
@@ -2638,14 +2881,18 @@
                                              (ty
                                                (If ann-surf
                                                  (_1 tr)
-                                                 (Ix i items))))
-                                        [c2
+                                                 (Ix i items)))
+                                             (proj
+                                               (field-projection-tc typ
+                                                 (Ix i items) i (_3 st)))
+                                             (pr
+                                               (If ann-surf
+                                                 (coerce-tc c2 e proj (Ix i items) ty)
+                                                 [c2 proj])))
+                                        [(_0 pr)
                                          (push-local (_0 (Ix i specs))
                                            ty (_1 st))
-                                         (snoc
-                                           (field-projection-tc typ
-                                             ty i (_3 st))
-                                           (_2 st))
+                                         (snoc (_1 pr) (_2 st))
                                          (Inc (_3 st))])))
                                   [(_0 wr)
                                    (push-local "#foil-new-elab/destructure"
@@ -2703,6 +2950,17 @@
   ;; A live value elaborates at module level: both anchors name the
   ;; compilation root.
   (elab-value-go compiler empty-env (cref-expand [] [] surf)))
+
+(define (elab-value-checked compiler env surf expected what)
+  ;; Elaborate against an expected type and apply any representation coercion
+  ;; (e.g., Tier-0/Tier-1 record -> Tier-2 pail).
+  (define r (elab-value-go compiler (env-with-goal expected env) (cref-expand [] [] surf)))
+  (define tc (_1 r))
+  (define ty (tc-ty tc))
+  (If (Equal ty expected)
+    r
+    (let ((c1 (ensure-subtype (_0 r) env ty expected what)))
+      (coerce-tc c1 env tc ty expected))))
 
 
 ;;; Module sealing and elaboration ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -2794,19 +3052,13 @@
                  (definition-brand (compiler-subject compiler) (_1 row))))
            (scm (_1 sr))
            (mono (nt:scheme-body scm))
-           ;; A row body brands itself; an alias body (type-ref/app to
-           ;; its target) forwards the target's runtime key, so pattern
-           ;; matching through the alias dispatches on the real brand.
-           (kr
-             (If (nt:row-type? mono)
-               [(compiler-world (_0 sr))
-                [(nt:row-cstr mono) (Sz (nt:row-items mono))]]
-               (nt:runtime-key (compiler-world (_0 sr)) mono)))
-           (key (_1 kr))
-           (brand (If key (_0 key) 0))
-           (arity (If key (_1 key) 0))
+           ;; A row body brands itself; aliases stay brand=0/arity=0 so
+           ;; typed-key/pail-key forward through their target consistently
+           ;; with subject-type-row on reload.
+           (brand (If (nt:row-type? mono) (nt:row-cstr mono) 0))
+           (arity (If (nt:row-type? mono) (Sz (nt:row-items mono)) 0))
            (world1
-             (nt:replace-type (_0 kr) path scm
+             (nt:replace-type (compiler-world (_0 sr)) path scm
                brand arity body))
            (subject1
              (insert-tc path (_2 row) (tc-typ scm)
@@ -3021,6 +3273,35 @@
   (define h (ZoneStart lbl))
   (Seq h (Seq (DeepSeq v 0) (Seq (ZoneEnd h) v))))
 
+(define (assign-module-typed-heads state decls)
+  (define compiler (_0 state))
+  (define failed (_2 state))
+  (define subject (compiler-subject compiler))
+  (define world (compiler-world compiler))
+  (define rows
+    (foldl
+      (lambda (acc row)
+        (define path (root-path subject (_1 row)))
+        (If (Or (includes (Equal path) failed)
+              (Or (reserved-decl-name? (_1 row))
+                (Nil (type-declaration? compiler (_3 row)))))
+          acc
+          (let* ((hit (nt:world-find-direct world path))
+                 (entry (And hit (_0 hit))))
+            (Ifz entry
+              acc
+              (snoc [path (nt:type-entry-scheme entry)
+                     (nt:type-entry-runtime-brand entry)
+                     (nt:type-entry-runtime-arity entry)
+                     0]
+                acc)))))
+      [] decls))
+  (define assigned (nt:assign-layer-typed-heads rows))
+  (define updates (map (lambda (r) [(_0 r) (_4 r)]) assigned))
+  [(compiler-with-world (nt:replace-typed-heads world updates) compiler)
+   (_1 state)
+   failed])
+
 (define (elab-mod-diags compiler mod)
   (define base-subject (compiler-subject compiler))
   (If (sut-context base-subject) 0
@@ -3034,14 +3315,15 @@
   (define state0 [compiler (module-scan-diags mod) []])
   (define seeded-types (ez "e-seed-types" (run-pass seed-type-declaration state0 decls)))
   (define refined-types (ez "e-refine-types" (run-pass refine-type-declaration seeded-types decls)))
-  ;; derived union members: after every refine, before seed-value
+  (define typed-heads (ez "e-typed-heads" (assign-module-typed-heads refined-types decls)))
+  ;; derived union members: after every refine and typed-head assignment, before seed-value
   (define declared
     (foldl
       (lambda (acc r) (cairn:putax (root-path base-subject (_1 r)) 1 acc))
       cairn:empty-ax decls))
   (define derived-sums
     (ez "e-derive-sums"
-      (run-pass (derive-type-members-pass declared) refined-types decls)))
+      (run-pass (derive-type-members-pass declared) typed-heads decls)))
   (define seeded-values (ez "e-seed-values" (run-pass seed-value-declaration derived-sums decls)))
   (define elabbed (ez "e-elab-decls" (run-pass elab-declaration seeded-values decls)))
   (define result (ez "e-wf" (run-pass wf-declaration elabbed decls)))
