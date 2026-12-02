@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Python unit & catalog checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Layer & slot catalog checks
+        run: |
+          python3 x/foil_layers.py
+          python3 x/foil_layers_test.py
+          python3 x/slot_catalog.py --check
+          python3 x/slot-catalog-test.py
+      - name: Test runner & cache unit tests
+        run: |
+          python3 -m unittest discover -s x -p '*_tests.py' -v
+          python3 x/eden-mounts-test.py
+
+  check-fast:
+    name: Fast Reaver, native Foil & doctests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: DeterminateSystems/magic-nix-cache-action@v14
+      - name: Cache staged templates & incremental Foil arena
+        uses: actions/cache@v4
+        with:
+          path: |
+            .check/boot-*
+            .check/template-*
+            .check/test-artifacts
+          key: check-fast-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/sys/**', 'x/test_runner.py', 'x/test_artifact_cache.py') }}-${{ github.run_id }}
+          restore-keys: |
+            check-fast-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/sys/**', 'x/test_runner.py', 'x/test_artifact_cache.py') }}-
+            check-fast-${{ runner.os }}-
+      - name: Build Wisp runtime
+        run: |
+          WISP="$(nix build .#runtime --no-link --print-out-paths)/bin/wisp"
+          echo "WISP=$WISP" >> "$GITHUB_ENV"
+      - name: Verify real-runtime incremental Foil cache
+        run: python3 x/test_artifact_cache_tests.py -v
+      - name: Run fast gate (Reaver, 75 native Foil suites, doctests)
+        run: ./x/check --fast --jobs 4
+      - name: Prune stale cache generations
+        if: success()
+        run: |
+          ls -dt .check/test-artifacts/* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/template-compiler-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/boot-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-fast-logs
+          path: |
+            .check/run-*/results.json
+            .check/run-*/*/out.log
+            .check/run-*/*/result.json
+
+  grove-and-publication:
+    name: Grove & namespace publication suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: DeterminateSystems/magic-nix-cache-action@v14
+      - name: Cache staged compiler & Grove fixture templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            .check/boot-*
+            .check/template-*
+          key: check-grove-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/**', 'src/foil/**') }}
+          restore-keys: |
+            check-grove-${{ runner.os }}-${{ hashFiles('flake.lock', 'src/plan/**', 'src/reaver/foil-new-*.rvr') }}-
+            check-grove-${{ runner.os }}-
+      - name: Build Wisp runtime
+        run: |
+          WISP="$(nix build .#runtime --no-link --print-out-paths)/bin/wisp"
+          echo "WISP=$WISP" >> "$GITHUB_ENV"
+      - name: Run namespace publication & Grove suites
+        run: |
+          ./x/check --jobs 4 \
+            namespace-publication-tests \
+            foil-grove-backend-tests \
+            foil-grove-action-tests \
+            foil-grove-norm-tests \
+            foil-grove-role-tests \
+            foil-grove-sewn-tests \
+            foil-grove-tree-tests \
+            foil-grove-stencil-tests
+      - name: Prune stale cache generations
+        if: success()
+        run: |
+          ls -dt .check/template-compiler-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/template-fixture-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+          ls -dt .check/boot-* 2>/dev/null | tail -n +2 | xargs -r rm -rf
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grove-publication-logs
+          path: |
+            .check/run-*/results.json
+            .check/run-*/*/out.log
+            .check/run-*/*/result.json
