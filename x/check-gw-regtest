@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Live Stage 3 Groundwire kelvin-8 verifier end-to-end suite against bitcoind -regtest.
+
+Exercises real Bitcoin Core-validated BIP-341 Taproot key-path spends and
+kelvin-8 binary attestations through gw_provider -> btc_foot over real TCP:
+  1. Initial 105-block sync & READY true lifecycle
+  2. Real Taproot spawn tx (committing kelvin-8 snapshot) -> ACCEPT (life=1)
+  3. Hostile evidence (tampered Taproot snapshot, Mesa claim mismatch) -> REJECT
+     Non-fraud dispositions (foreign kelvin 7, onboarding, unknown sponsor) -> UNAVAILABLE
+     Sponsor added to known_public -> ACCEPT
+  4. Real BIP-341 key-path spend of committed Taproot UTXO -> live BIP-158 WITHDRAW
+     (tip-spent), stale hop-0 re-attestation -> WITHDRAW (never REJECT), updated 2-hop
+     attestation -> ACCEPT (life=2), lagging replay -> WITHDRAW (never REJECT)
+  5. Live chain reorg (invalidateblock + 3-block fork) -> live WITHDRAW (reorg-orphaned),
+     re-broadcast hop 1 at shifted height -> ACCEPT (life=2)
+  6. Own-identity INGEST_OWN (%anew) -> REFRESH, bitcoind stop -> READY false + UNAVAILABLE
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / 'x'))
+from test_runner import stage
+
+
+# --- Pure-Python secp256k1 + BIP-340 / BIP-341 + Bech32m ---
+
+SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+def point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and y1 != y2:
+        return None
+    if x1 == x2:
+        lam = (3 * x1 * x1 * pow(2 * y1, SECP_P - 2, SECP_P)) % SECP_P
+    else:
+        lam = ((y2 - y1) * pow((x2 - x1) % SECP_P, SECP_P - 2, SECP_P)) % SECP_P
+    x3 = (lam * lam - x1 - x2) % SECP_P
+    y3 = (lam * (x1 - x3) - y1) % SECP_P
+    return (x3, y3)
+
+
+def point_mul(p, k):
+    r = None
+    a = p
+    k %= SECP_N
+    while k:
+        if k & 1:
+            r = point_add(r, a)
+        a = point_add(a, a)
+        k >>= 1
+    return r
+
+
+def sha256(b: bytes) -> bytes:
+    return hashlib.sha256(b).digest()
+
+
+def hash256(b: bytes) -> bytes:
+    return sha256(sha256(b))
+
+
+def tagged_hash(tag: bytes, msg: bytes) -> bytes:
+    th = sha256(tag)
+    return sha256(th + th + msg)
+
+
+def encode_csize(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b'\xfd' + struct.pack('<H', n)
+    if n <= 0xFFFFFFFF:
+        return b'\xfe' + struct.pack('<I', n)
+    return b'\xff' + struct.pack('<Q', n)
+
+
+def even_y_key(secret_int: int):
+    """Return (d_even, xonly_32, compressed_33) with even Y."""
+    d = secret_int % SECP_N
+    P = point_mul(SECP_G, d)
+    if P[1] & 1:
+        d = SECP_N - d
+        P = (P[0], SECP_P - P[1])
+    xonly = P[0].to_bytes(32, 'big')
+    return d, xonly, b'\x02' + xonly
+
+
+def taproot_tweak(d_even: int, xonly: bytes, merkle_root: bytes | None):
+    tweak_bytes = tagged_hash(b'TapTweak', xonly + (merkle_root or b''))
+    t = int.from_bytes(tweak_bytes, 'big')
+    d_q = (d_even + t) % SECP_N
+    Q = point_mul(SECP_G, d_q)
+    return d_q, Q[0].to_bytes(32, 'big')
+
+
+def bip340_sign(secret_int: int, msg32: bytes) -> bytes:
+    d = secret_int % SECP_N
+    P = point_mul(SECP_G, d)
+    if P[1] & 1:
+        d = SECP_N - d
+        P = (P[0], SECP_P - P[1])
+    pk_bytes = P[0].to_bytes(32, 'big')
+    aux = b'\x00' * 32
+    t = d ^ int.from_bytes(tagged_hash(b'BIP0340/aux', aux), 'big')
+    rand = tagged_hash(b'BIP0340/nonce', t.to_bytes(32, 'big') + pk_bytes + msg32)
+    k0 = int.from_bytes(rand, 'big') % SECP_N
+    R = point_mul(SECP_G, k0)
+    k = SECP_N - k0 if (R[1] & 1) else k0
+    R_bytes = R[0].to_bytes(32, 'big')
+    e = int.from_bytes(tagged_hash(b'BIP0340/challenge', R_bytes + pk_bytes + msg32), 'big') % SECP_N
+    s = (k + e * d) % SECP_N
+    return R_bytes + s.to_bytes(32, 'big')
+
+
+def p2tr_spk(xonly32: bytes) -> bytes:
+    return b'\x51\x20' + xonly32
+
+
+# Bech32m (BIP-350) for regtest "bcrt" P2TR addresses
+BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+
+
+def bech32_polymod(values):
+    gen = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    chk = 1
+    for v in values:
+        b = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            chk ^= gen[i] if ((b >> i) & 1) else 0
+    return chk
+
+
+def convertbits(data: bytes, frombits: int, tobits: int):
+    acc = 0
+    bits = 0
+    ret = []
+    maxv = (1 << tobits) - 1
+    for value in data:
+        acc = (acc << frombits) | value
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            ret.append((acc >> bits) & maxv)
+    if bits:
+        ret.append((acc << (tobits - bits)) & maxv)
+    return ret
+
+
+def encode_p2tr_address(hrp: str, xonly32: bytes) -> str:
+    data = [1] + convertbits(xonly32, 8, 5)
+    hrp_exp = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+    polymod = bech32_polymod(hrp_exp + data + [0] * 6) ^ 0x2BC830A3
+    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + '1' + ''.join(BECH32_CHARSET[d] for d in data + checksum)
+
+
+def build_keypath_taproot_tx(
+    prev_txid_wire: bytes,
+    prev_vout: int,
+    prev_value: int,
+    prev_spk: bytes,
+    tweaked_seckey: int,
+    outputs: list[tuple[int, bytes]],
+) -> tuple[bytes, bytes]:
+    """Build and sign a 1-input BIP-341 Taproot key-path spend tx. Returns (raw_tx, txid_wire)."""
+    version = struct.pack('<I', 2)
+    locktime = struct.pack('<I', 0)
+    seq = struct.pack('<I', 0xFFFFFFFF)
+    outs_ser = b''.join(struct.pack('<Q', v) + encode_csize(len(spk)) + spk for v, spk in outputs)
+
+    sighash_pre = (
+        b'\x00'  # epoch
+        + b'\x00'  # SIGHASH_DEFAULT
+        + version
+        + locktime
+        + sha256(prev_txid_wire + struct.pack('<I', prev_vout))
+        + sha256(struct.pack('<Q', prev_value))
+        + sha256(encode_csize(len(prev_spk)) + prev_spk)
+        + sha256(seq)
+        + sha256(outs_ser)
+        + b'\x00'  # spend_type: key-path, no annex
+        + struct.pack('<I', 0)  # input_index
+    )
+    sighash = tagged_hash(b'TapSighash', sighash_pre)
+    sig = bip340_sign(tweaked_seckey, sighash)
+
+    legacy = (
+        version
+        + b'\x01'
+        + prev_txid_wire
+        + struct.pack('<I', prev_vout)
+        + b'\x00'
+        + seq
+        + encode_csize(len(outputs))
+        + outs_ser
+        + locktime
+    )
+    txid_wire = hash256(legacy)
+    full = (
+        version
+        + b'\x00\x01'  # segwit marker + flag
+        + b'\x01'
+        + prev_txid_wire
+        + struct.pack('<I', prev_vout)
+        + b'\x00'
+        + seq
+        + encode_csize(len(outputs))
+        + outs_ser
+        + b'\x01'  # 1 witness item
+        + encode_csize(len(sig))
+        + sig
+        + locktime
+    )
+    return full, txid_wire
+
+
+# --- Groundwire Kelvin 8 Binary Encoders (matching doc/groundwire-kelvin-8.md) ---
+
+def encode_sont(txid_wire: bytes, vout: int, off: int) -> bytes:
+    return txid_wire + struct.pack('<IQ', vout, off)
+
+
+def encode_snapshot(life: int, rift: int, live_key: bytes, sponsor: bytes | None, fief: bytes = b'\x00') -> bytes:
+    sp = b'\x00' if sponsor is None else (b'\x01' + sponsor)
+    return struct.pack('<II', life, rift) + live_key + sp + fief
+
+
+def encode_fief_ipv4(a: int, b: int, c: int, d: int, port: int) -> bytes:
+    return bytes([1, a, b, c, d]) + struct.pack('<H', port)
+
+
+def state_leaf_hash(snap_bytes: bytes) -> bytes:
+    c = tagged_hash(b'gw/state-commit', snap_bytes)
+    leaf_script = b'\x6a\x02gw\x20' + c
+    return tagged_hash(b'TapLeaf', b'\xc0' + encode_csize(len(leaf_script)) + leaf_script)
+
+
+def encode_opening(ik33: bytes, snap_bytes: bytes, spawn_opening: tuple[bytes, int] | None) -> bytes:
+    if spawn_opening is None:
+        return ik33 + snap_bytes + b'\x00'
+    spawn_sont, start_height = spawn_opening
+    return ik33 + snap_bytes + b'\x01' + spawn_sont + struct.pack('<I', start_height)
+
+
+def encode_entry(txid_wire: bytes, height: int, opening_bytes: bytes | None) -> bytes:
+    if opening_bytes is None:
+        return txid_wire + struct.pack('<I', height) + b'\x00'
+    return txid_wire + struct.pack('<I', height) + b'\x01' + opening_bytes
+
+
+def encode_xtr(entries: list[bytes], kelvin: int = 8) -> bytes:
+    return bytes([kelvin]) + encode_csize(len(entries)) + b''.join(entries)
+
+
+def encode_dat(spawn_sont: bytes) -> bytes:
+    return b'gwbtc' + spawn_sont
+
+
+def encode_pass(gen_pub: bytes, live_pub: bytes, dat: bytes, xtr: bytes) -> bytes:
+    return b'c' + gen_pub + live_pub + encode_csize(len(dat)) + dat + encode_csize(len(xtr)) + xtr
+
+
+def peer_id_from_pass(gen_pub: bytes, dat: bytes) -> bytes:
+    return tagged_hash(b'gw/shrine-peer-id', gen_pub + dat)[:16]
+
+
+# --- Test infrastructure ---
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def parse_kv(line):
+    out = {}
+    for tok in line.split():
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            out[k] = v
+    return out
+
+
+class BitcoinRegtest:
+    def __init__(self, datadir, p2p_port, rpc_port):
+        self.datadir = datadir
+        self.p2p_port = p2p_port
+        self.rpc_port = rpc_port
+        self.proc = None
+
+    def start(self):
+        bitcoind = shutil.which('bitcoind')
+        if not bitcoind:
+            raise RuntimeError('bitcoind not found on PATH')
+        cmd = [
+            bitcoind, '-regtest', '-server', '-listen=1', '-bind=127.0.0.1',
+            f'-port={self.p2p_port}', f'-rpcport={self.rpc_port}',
+            '-rpcuser=shrine', '-rpcpassword=shrinepass',
+            f'-datadir={self.datadir}', '-blockfilterindex=1', '-peerblockfilters=1',
+            '-txindex=0', '-fallbackfee=0.0002', '-printtoconsole=0',
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f'bitcoind exited early with code {self.proc.returncode}')
+            try:
+                info = self.rpc('getblockchaininfo')
+                if info.get('chain') == 'regtest':
+                    return
+            except Exception:
+                time.sleep(0.2)
+        raise RuntimeError('timed out waiting for bitcoind RPC')
+
+    def rpc(self, *args, wallet=None):
+        cli = shutil.which('bitcoin-cli')
+        cmd = [cli, '-regtest', f'-datadir={self.datadir}', f'-rpcport={self.rpc_port}',
+               '-rpcuser=shrine', '-rpcpassword=shrinepass']
+        if wallet:
+            cmd.append(f'-rpcwallet={wallet}')
+        cmd.extend(str(a) for a in args)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        out = res.stdout.strip()
+        if not out:
+            return None
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            return out
+
+    def stop(self):
+        if self.proc is None:
+            return
+        try:
+            self.rpc('stop')
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc = None
+
+
+class ProbeClient:
+    def __init__(self, port):
+        self.sock = socket.create_connection(('127.0.0.1', port), timeout=30.0)
+        self.f = self.sock.makefile('rwb', buffering=0)
+        self.buf = b''
+
+    def cmd(self, line):
+        self.sock.sendall((line + '\n').encode('utf-8'))
+        while b'\n' not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError('probe closed control socket unexpectedly')
+            self.buf += chunk
+        raw, self.buf = self.buf.split(b'\n', 1)
+        return raw.decode('utf-8').strip()
+
+    def close(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def drain_events(probe):
+    resp = probe.cmd('EVENTS')
+    assert resp.startswith('OK'), f'EVENTS failed: {resp}'
+    payload = resp[3:].strip()
+    return [e for e in payload.split(';') if e] if payload else []
+
+
+def wait_event(probe, predicate, timeout=20.0, seen_acc=None):
+    deadline = time.monotonic() + timeout
+    acc = [] if seen_acc is None else seen_acc
+    while time.monotonic() < deadline:
+        for ev in drain_events(probe):
+            acc.append(ev)
+            if predicate(ev):
+                return ev, acc
+        time.sleep(0.1)
+    raise AssertionError(f'Timed out waiting for event; saw: {acc}')
+
+
+def wait_height(probe, want_height, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = parse_kv(probe.cmd('STATUS'))
+        if int(st.get('best_height', '0')) >= want_height and st.get('synced') == '1':
+            return st
+        probe.cmd('SYNC')
+        time.sleep(0.2)
+    raise AssertionError(f'Timed out waiting for gw_provider height {want_height}')
+
+
+def wait_filter_index(btc, want_height):
+    for _ in range(100):
+        idx = btc.rpc('getindexinfo')
+        if idx.get('basic block filter index', {}).get('best_block_height', 0) >= want_height:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'bitcoind filter index did not reach {want_height}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Live Groundwire kelvin-8 regtest integration test')
+    parser.add_argument('--startup-timeout', type=float, default=60.0)
+    args = parser.parse_args()
+
+    runtime = os.environ.get('WISP') or shutil.which('wisp') or str(root / 'wisp')
+    if not os.access(runtime, os.X_OK):
+        raise SystemExit('Set WISP to a working Enki/wisp executable.')
+
+    template = stage(runtime, False, int(args.startup_timeout))
+    work = Path(tempfile.mkdtemp(prefix='gw-regtest-'))
+    btc_dir = work / 'btc'
+    btc_dir.mkdir()
+    foil_dir = work / 'foil'
+    foil_dir.mkdir()
+    (foil_dir / 'snap').mkdir()
+    shutil.copyfile(template / 'arena.dat', foil_dir / 'snap' / 'arena.dat')
+
+    p2p_port = free_port()
+    rpc_port = free_port()
+    ctrl_port = free_port()
+    btc = BitcoinRegtest(btc_dir, p2p_port, rpc_port)
+    wisp_proc = None
+    probe = None
+
+    try:
+        print(f'[1/6] Starting bitcoind -regtest (p2p={p2p_port}, rpc={rpc_port})...', flush=True)
+        btc.start()
+        btc.rpc('createwallet', 'test')
+        miner_addr = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+        btc.rpc('generatetoaddress', 105, miner_addr, wallet='test')
+        wait_filter_index(btc, 105)
+
+        log_path = foil_dir / 'out.log'
+        print(f'[2/6] Launching gw_probe on ctrl_port={ctrl_port}...', flush=True)
+        with log_path.open('w') as log:
+            wisp_proc = subprocess.Popen(
+                [runtime, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+                cwd=foil_dir, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
+            launch = f"""(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind publication (#module foil-publication))
+(#bind contexts (#module foil-context))
+(#bind lower (#module foil-lower))
+(#bind foil-subject (#module foil-subject))
+(#import foil-subject)
+(define (go ignored)
+  (define system-plan (publication:prepare-system (Pin driver:compile) source:read-module bootstrap:system-roots))
+  (define system-code (publication:compile system-plan driver:empty-foil-cache))
+  (define (module-root name)
+    (define found (find (lambda (pair) (Equal name (_0 pair))) bootstrap:system-roots))
+    (If found (_1 (_0 found)) [["x" 1] ["ts" "lib"] ["ts" name]]))
+  (define plan (source:prepare-publication
+    (contexts:publication-key (publication:compilation-context system-plan))
+    (Pin driver:compile) module-root (_2 system-code) (lambda (path) 0) ["gw_probe"]))
+  (define perc (force (_1 (source:compile (publication:compilation-context plan)
+    (_1 system-code) "gw_probe"))))
+  (define sut (driver:perc-subject perc))
+  (define run-fn (driver:source-entry-val ["gw_probe" "run"] sut))
+  (Seq (print "GW-LAUNCH-START") (DeepSeq run-fn (run-fn {p2p_port} {ctrl_port}))))
+(Seq (go 0) 0)
+"""
+            wisp_proc.stdin.write(launch)
+            wisp_proc.stdin.flush()
+            wisp_proc.stdin.close()
+
+            deadline = time.monotonic() + args.startup_timeout
+            while time.monotonic() < deadline:
+                out = log_path.read_text(errors='replace')
+                if 'GW-PROBE-READY' in out:
+                    break
+                if 'GW-PROBE-CONNECT-ERR' in out:
+                    raise RuntimeError(f'gw_probe failed to connect:\n{out}')
+                if wisp_proc.poll() is not None:
+                    raise RuntimeError(f'wisp exited early ({wisp_proc.returncode}):\n{out}')
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f'Timed out waiting for GW-PROBE-READY:\n{log_path.read_text(errors="replace")}')
+
+            probe = ProbeClient(ctrl_port)
+            ev, _ = wait_event(probe, lambda e: e.startswith('READY true'))
+            print(f'      Provider ready: {ev}', flush=True)
+            wait_height(probe, 105)
+
+            # --- Step 2: Real Taproot Spawn (Hop 0) -> ACCEPT ---
+            print('[3/6] Mining real Taproot funding + kelvin-8 spawn tx and verifying live...', flush=True)
+            d_fund, fund_xonly, _ = even_y_key(int.from_bytes(sha256(b'regtest-fund-sk'), 'big'))
+            d_fund_q, fund_q = taproot_tweak(d_fund, fund_xonly, None)
+            fund_spk = p2tr_spk(fund_q)
+            fund_addr = encode_p2tr_address('bcrt', fund_q)
+
+            fund_txid_hex = btc.rpc('sendtoaddress', fund_addr, '0.001', wallet='test')
+            blk106 = btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')[0]  # height 106
+            wait_filter_index(btc, 106)
+            fund_tx = btc.rpc('getrawtransaction', fund_txid_hex, 'true', blk106)
+            fund_vout = next(
+                v['n'] for v in fund_tx['vout']
+                if v['scriptPubKey']['hex'] == fund_spk.hex()
+            )
+            fund_val = 100_000
+            fund_txid_wire = bytes.fromhex(fund_txid_hex)[::-1]
+            spawn_sont = encode_sont(fund_txid_wire, fund_vout, 500)
+
+            gen_pub = sha256(b'comet-genesis-ed25519')
+            live1 = sha256(b'comet-live-key-1')
+            live2 = sha256(b'comet-live-key-2')
+            fief1 = encode_fief_ipv4(127, 0, 0, 1, 4433)
+            snap1 = encode_snapshot(1, 0, live1, None, fief1)
+            lh1 = state_leaf_hash(snap1)
+
+            d_ik0, ik0_xonly, ik0_33 = even_y_key(int.from_bytes(sha256(b'comet-ik0-sk'), 'big'))
+            d_q0, q0 = taproot_tweak(d_ik0, ik0_xonly, lh1)
+            q0_spk = p2tr_spk(q0)
+
+            tx0_raw, tx0_wire = build_keypath_taproot_tx(
+                fund_txid_wire, fund_vout, fund_val, fund_spk, d_fund_q, [(90_000, q0_spk)]
+            )
+            tx0_hex_rpc = btc.rpc('sendrawtransaction', tx0_raw.hex())
+            assert tx0_hex_rpc == tx0_wire[::-1].hex()
+            btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')  # height 107
+            wait_filter_index(btc, 107)
+            wait_height(probe, 107)
+            drain_events(probe)
+
+            op0 = encode_opening(ik0_33, snap1, (spawn_sont, 106))
+            ent0 = encode_entry(tx0_wire, 107, op0)
+            dat = encode_dat(spawn_sont)
+            who = peer_id_from_pass(gen_pub, dat)
+            pass1 = encode_pass(gen_pub, live1, dat, encode_xtr([ent0]))
+
+            assert probe.cmd(f'VERIFY 1 {who.hex()} {pass1.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: e.startswith('ACCEPT ticket=1 '))
+            kv = parse_kv(ev)
+            assert kv['life'] == '1' and kv['rift'] == '0' and kv['key'] == live1.hex(), ev
+            print(f'      Spawn accepted live: {ev}', flush=True)
+
+            # --- Step 3: Hostile & non-fraud dispositions + sponsor-known ---
+            print('[4/6] Testing hostile evidence, foreign kelvin, onboarding, and sponsor-known...', flush=True)
+            # 3a. Tampered snapshot (life=99 in opening vs committed life=1) -> REJECT
+            bad_snap = encode_snapshot(99, 0, live1, None, fief1)
+            bad_pass = encode_pass(
+                gen_pub, live1, dat,
+                encode_xtr([encode_entry(tx0_wire, 107, encode_opening(ik0_33, bad_snap, (spawn_sont, 106)))])
+            )
+            assert probe.cmd(f'VERIFY 2 {who.hex()} {bad_pass.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=2 ' in e)
+            assert ev.startswith('REJECT ticket=2 ') and 'entry-0-commitment' in ev, ev
+
+            # 3b. Claimed-header mismatch (Mesa claims life=2, chain proves life=1) -> REJECT
+            assert probe.cmd(f'VERIFY_CLAIMED 3 {who.hex()} 2 0 {live1.hex()} {pass1.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=3 ' in e)
+            assert ev.startswith('REJECT ticket=3 ') and 'claim-mismatch' in ev, ev
+
+            # 3c. Foreign kelvin (7) -> UNAVAILABLE (never REJECT)
+            fk_pass = encode_pass(gen_pub, live1, dat, encode_xtr([ent0], kelvin=7))
+            assert probe.cmd(f'VERIFY 4 {who.hex()} {fk_pass.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=4 ' in e)
+            assert ev.startswith('UNAVAILABLE ticket=4 ') and 'foreign-kelvin' in ev, ev
+
+            # 3d. Empty onboarding xtr -> UNAVAILABLE (never REJECT)
+            onb_pass = encode_pass(gen_pub, live1, dat, b'')
+            assert probe.cmd(f'VERIFY 5 {who.hex()} {onb_pass.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=5 ' in e)
+            assert ev.startswith('UNAVAILABLE ticket=5 ') and 'onboarding' in ev, ev
+
+            # 3e. Named sponsor absent -> UNAVAILABLE (sponsor-known), then ADD_PUBLIC -> ACCEPT
+            d_f2, f2_x, _ = even_y_key(int.from_bytes(sha256(b'regtest-fund2-sk'), 'big'))
+            d_f2_q, f2_q = taproot_tweak(d_f2, f2_x, None)
+            f2_spk = p2tr_spk(f2_q)
+            f2_txid_hex = btc.rpc('sendtoaddress', encode_p2tr_address('bcrt', f2_q), '0.001', wallet='test')
+            blk108 = btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')[0]  # height 108
+            wait_filter_index(btc, 108)
+            f2_tx = btc.rpc('getrawtransaction', f2_txid_hex, 'true', blk108)
+            f2_vout = next(v['n'] for v in f2_tx['vout'] if v['scriptPubKey']['hex'] == f2_spk.hex())
+            f2_wire = bytes.fromhex(f2_txid_hex)[::-1]
+            spawn2 = encode_sont(f2_wire, f2_vout, 100)
+            sponsor_id = sha256(b'known-public-sponsor')[:16]
+            gen2 = sha256(b'comet2-gen')
+            live_c2 = sha256(b'comet2-live')
+            snap_c2 = encode_snapshot(1, 0, live_c2, sponsor_id, b'\x00')
+            d_ikc2, ikc2_x, ikc2_33 = even_y_key(int.from_bytes(sha256(b'comet2-ik0'), 'big'))
+            _, qc2 = taproot_tweak(d_ikc2, ikc2_x, state_leaf_hash(snap_c2))
+            tx_c2_raw, tx_c2_wire = build_keypath_taproot_tx(
+                f2_wire, f2_vout, 100_000, f2_spk, d_f2_q, [(90_000, p2tr_spk(qc2))]
+            )
+            btc.rpc('sendrawtransaction', tx_c2_raw.hex())
+            btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')  # height 109
+            wait_filter_index(btc, 109)
+            wait_height(probe, 109)
+            dat2 = encode_dat(spawn2)
+            who2 = peer_id_from_pass(gen2, dat2)
+            pass_c2 = encode_pass(
+                gen2, live_c2, dat2,
+                encode_xtr([encode_entry(tx_c2_wire, 109, encode_opening(ikc2_33, snap_c2, (spawn2, 108)))])
+            )
+            assert probe.cmd(f'VERIFY 6 {who2.hex()} {pass_c2.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=6 ' in e)
+            assert ev.startswith('UNAVAILABLE ticket=6 ') and 'sponsor-known' in ev, ev
+            assert probe.cmd(f'ADD_PUBLIC {sponsor_id.hex()}') == 'OK'
+            assert probe.cmd(f'VERIFY 7 {who2.hex()} {pass_c2.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=7 ' in e)
+            assert ev.startswith('ACCEPT ticket=7 '), ev
+            print('      Hostile rejections, non-fraud holds, and sponsor-known lifecycle verified!', flush=True)
+
+            # --- Step 4: Live Key-Path Spend (Hop 1) -> Automatic WITHDRAW + Re-Attest ACCEPT ---
+            print('[5/6] Mining real BIP-341 key-path spend (hop 1) and verifying live WITHDRAW + ACCEPT + reorg...', flush=True)
+            snap2 = encode_snapshot(2, 0, live2, None, fief1)
+            lh2 = state_leaf_hash(snap2)
+            d_ik1, ik1_xonly, ik1_33 = even_y_key(int.from_bytes(sha256(b'comet-ik1-sk'), 'big'))
+            _, q1 = taproot_tweak(d_ik1, ik1_xonly, lh2)
+            tx1_raw, tx1_wire = build_keypath_taproot_tx(
+                tx0_wire, 0, 90_000, q0_spk, d_q0, [(80_000, p2tr_spk(q1))]
+            )
+            btc.rpc('sendrawtransaction', tx1_raw.hex())
+            blk110 = btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')[0]  # height 110
+            wait_filter_index(btc, 110)
+            wait_height(probe, 110)
+
+            # Automatic live BIP-158 spend watcher must emit WITHDRAW (tip-spent)!
+            ev, _ = wait_event(probe, lambda e: e == f'WITHDRAW who={who.hex()} reason=tip-spent')
+            print(f'      Live BIP-158 spend watch triggered: {ev}', flush=True)
+
+            # Re-submitting old stale pass1 -> WITHDRAW + UNAVAILABLE (never REJECT!)
+            assert probe.cmd(f'VERIFY 8 {who.hex()} {pass1.hex()}') == 'OK'
+            ev, seen8 = wait_event(probe, lambda e: 'ticket=8 ' in e)
+            assert ev.startswith('UNAVAILABLE ticket=8 ') and 'tip-unspent' in ev, (ev, seen8)
+            assert not any(e.startswith('REJECT ticket=8') for e in seen8), seen8
+
+            # Updated 2-hop pass2 -> ACCEPT (life=2)
+            op1 = encode_opening(ik1_33, snap2, None)
+            ent1 = encode_entry(tx1_wire, 110, op1)
+            pass2 = encode_pass(gen_pub, live2, dat, encode_xtr([ent0, ent1]))
+            assert probe.cmd(f'VERIFY 9 {who.hex()} {pass2.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=9 ' in e)
+            assert ev.startswith('ACCEPT ticket=9 ') and 'life=2 ' in ev and f'key={live2.hex()}' in ev, ev
+
+            # --- Step 5: Live Reorg -> Automatic WITHDRAW (reorg-orphaned) + Re-Mine at Shifted Height ---
+            fork_addr = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+            btc.rpc('invalidateblock', blk110)
+            for _ in range(3):
+                btc.rpc('generateblock', fork_addr, '[]')  # competing fork heights 110, 111, 112 (without tx1)
+            wait_filter_index(btc, 112)
+            wait_height(probe, 112)
+            ev, _ = wait_event(probe, lambda e: e == f'WITHDRAW who={who.hex()} reason=reorg-orphaned')
+            print(f'      Live reorg withdrawal triggered: {ev}', flush=True)
+
+            # Re-mine tx1 onto winning fork at height 113 and re-attest with updated height hint!
+            btc.rpc('generateblock', fork_addr, json.dumps([tx1_raw.hex()]))  # height 113
+            wait_filter_index(btc, 113)
+            wait_height(probe, 113)
+            ent1_remined = encode_entry(tx1_wire, 113, op1)
+            pass2_reorg = encode_pass(gen_pub, live2, dat, encode_xtr([ent0, ent1_remined]))
+            assert probe.cmd(f'VERIFY 10 {who.hex()} {pass2_reorg.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: 'ticket=10 ' in e)
+            assert ev.startswith('ACCEPT ticket=10 ') and 'life=2 ' in ev and 'height=113 ' in ev, ev
+            print(f'      Post-reorg shifted-height re-attestation accepted: {ev}', flush=True)
+
+            # --- Step 6: Own-identity INGEST_OWN (%anew) + Live Outage ---
+            print('[6/6] Verifying own-identity INGEST_OWN (%anew) and live outage handling...', flush=True)
+            base_own = encode_pass(gen_pub, live2, dat, encode_xtr([ent0]))
+            assert probe.cmd(f'INGEST_OWN {who.hex()} {base_own.hex()} {ent1_remined.hex()}') == 'OK'
+            ev, _ = wait_event(probe, lambda e: e.startswith(f'REFRESH who={who.hex()} '))
+            assert 'life=2 ' in ev and f'key={live2.hex()}' in ev, ev
+            print(f'      Own-identity refresh validated live: {ev}', flush=True)
+
+            # Stop bitcoind -> READY false + UNAVAILABLE (unsynced), no REJECT
+            btc.stop()
+            ev, _ = wait_event(probe, lambda e: e.startswith('READY false'))
+            assert probe.cmd(f'VERIFY 11 {who.hex()} {pass2_reorg.hex()}') == 'OK'
+            ev2, _ = wait_event(probe, lambda e: 'ticket=11 ' in e)
+            assert ev2.startswith('UNAVAILABLE ticket=11 ') and 'unsynced' in ev2, ev2
+            print(f'      Live disconnect & fail-closed unsynced hold verified: {ev} / {ev2}', flush=True)
+
+            assert probe.cmd('QUIT') == 'OK'
+            probe.close()
+            probe = None
+
+        wisp_proc.wait(timeout=15)
+        assert wisp_proc.returncode == 0, f'wisp exited with {wisp_proc.returncode}'
+        print('GW-REGTEST-PASS', flush=True)
+    finally:
+        if probe is not None:
+            probe.close()
+        if wisp_proc is not None and wisp_proc.poll() is None:
+            wisp_proc.terminate()
+            try:
+                wisp_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                wisp_proc.kill()
+        btc.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()
