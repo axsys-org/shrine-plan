@@ -63,9 +63,12 @@ legacy declarative source bags; they had no Eden startup entrypoint.
   host arguments; it registers actors without reinstalling application records.
 - `host`: Python file with optional `validate(manifest)` for application-specific
   descriptor checks during selection, and `prepare(root, work, check, cleanup, context)`
-  returning a scan bag and string arguments, `scan(root, bag)` for preparation on
-  explicit scans, and `check(url, node, timeout)` for integration checks. Register
-  companion cleanup on the supplied `ExitStack`.
+  returning the folder the world reads and string arguments, `scan(root, folder)`
+  for a build step before each wire reload, and `check(url, node, timeout)` for
+  integration checks. A hook that builds files writes them into the mount's
+  folder: the runtime reads that folder where it is. `context['io']` is the
+  world's own folder, which the runtime sees as `/io`. Register companion
+  cleanup on the supplied `ExitStack`.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 
@@ -102,17 +105,18 @@ installation and service startup.
 With `x/eden --world DIR`, `world.json` records `initializing` until bootstrap
 saves the prepared namespace and writes a checkpoint receipt, before starting
 actors. An interrupted initialization is rebuilt on the next launch; a failure
-after that checkpoint resumes the saved world. The launcher checks the receipt
-before refreshing its source tree, so it can recover completion even if it died
+after that checkpoint resumes the saved world. The receipt is in the world's
+own folder, so the launcher can recover completion even if it died
 before marking the descriptor `ready`. Older descriptors without a lifecycle
 state are treated as ready.
 
-Resume launches that saved code and namespace, restarts filesystem and
-HTTP feet and every mount's `start` hook, then requests source scans through Helm.
-The saved compiler hand processes scan results just as it does during a running
-session. Unchanged sources reuse their publication; invalid changes record a
-failure while saved services continue to run. Resume does not reinstall the
-compiler hand or rebuild HTTP routes from the checkout.
+Resume launches that saved code and namespace and opens the launcher's mounts
+in it: a mount the world does not hold is added, and a changed `mount.json`
+is taken. It then assembles the HTTP routes and the `start` hooks from the
+published mount images, restarts the filesystem and HTTP feet, and requests
+source scans through Helm. The saved compiler hand processes scan results just
+as it does during a running session. Unchanged sources reuse their publication;
+invalid changes record a failure while saved services continue to run.
 
 Host companions are recreated by `host.prepare` on every launch. Their current
 ports, tokens, and other string arguments are passed to the service entrypoints;
@@ -151,7 +155,7 @@ behavior without Goo views. See the
 [application integration guide](mounts/explorer/APPLICATION-INTEGRATION.md).
 
 Debugger and SRS declaration tests and debugger transport fixtures call
-`eden:prepare` with captured mount bags. Seeds, source scans, compiler hands,
+`eden:prepare` with each mount's name and descriptor. Seeds, source scans, compiler hands,
 publication, and activation follow the production path; synthetic paging data
 is supplied only after preparation. Fixtures capture the real host-built assets
 and route registrations too.

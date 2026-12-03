@@ -208,8 +208,9 @@ def check(port, directory, timeout, count=20, node='0x11'):
     finally:
         world.stop()
         log2.close()
-    # Saved HTTP closures start immediately. Source changes go through the live
-    # scan/compiler hand path, including failures; no bootstrap remount runs.
+    # A start assembles its routes from what is published, and serves at once.
+    # Source changes go through the live scan/compiler hand path, including
+    # failures; no bootstrap remount runs.
     # A test service records its fresh host argument after each restart.
     extras = directory.parent / (directory.name + '-extras')
     for name in ('mcp', 'probe'):
@@ -228,10 +229,11 @@ def prepare(root, work, check, cleanup, context):
     marker = 'fail' if os.environ.get('EDEN_TEST_START_FAIL') else uuid.uuid4().hex
     (Path(work).parent / 'restart-marker').write_text(marker)
     if os.environ.get('EDEN_TEST_BOOT_FAIL'):
-        shutil.copytree(root, work)
-        source = work / 'probe.foil'
-        source.write_text(source.read_text() + '\\n+ broken_boot\\n  ^ missing_type\\n  0\\n')
-        return work, [marker]
+        # The world reads the mount where it is: break the source there for this launch.
+        source = root / 'probe.foil'
+        good = source.read_text()
+        source.write_text(good + '\\n+ broken_boot\\n  ^ missing_type\\n  0\\n')
+        cleanup.callback(source.write_text, good)
     return root, [marker]
 """)
     fixture = Path(__file__).with_name('restart.foil').read_text()
@@ -249,7 +251,7 @@ def prepare(root, work, check, cleanup, context):
             expect('initial source compilation failed through the hand', 'Initial mount publication failed' in output, True)
             expect('invalid initial publication starts no HTTP foot', 'HTTP foot listening' in output, False)
             expect('failed initialization stays retryable', json.loads((changed / 'world.json').read_text())['state'], 'initializing')
-            expect('failed initialization produces no checkpoint receipt', (changed / 'src/.eden-checkpoint').exists(), False)
+            expect('failed initialization produces no checkpoint receipt', (changed / 'io/eden/checkpoint').exists(), False)
         finally:
             world.stop()
         try:
@@ -285,7 +287,7 @@ def prepare(root, work, check, cleanup, context):
         expect('all services restart with fresh host arguments', wait_marker() != first_marker, True)
         expect('source changes are published through the saved compiler hand',
                int(world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']) > publication, True)
-        expect('saved HTTP closures serve until explicit runtime reload', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('the routes of this start serve until the next start', world.get(f'/probe/ok?path=/{node}'), 'ok')
         expect('resume does not run the old remount path', 'Remounted' in (changed / 'out.log').read_text(), False)
         expect('over the records as they were saved', world.read('/user/keep/one')['properties'].get('/n'), '1')
         publication = world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']
@@ -294,7 +296,7 @@ def prepare(root, work, check, cleanup, context):
         world.boot()
         wait_marker()
         props = world.read('/io/fs/probe')['properties']
-        expect('invalid changed source does not prevent saved services starting', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('a start serves the last successful publication', world.get(f'/probe/ok?path=/{node}'), 'ok again')
         expect('compiler hand records the failed publication', props['/sys/fs/source/ready'], '0')
         expect('failed update retains the last publication', props['/sys/fs/source/publication'], publication)
         world.stop()

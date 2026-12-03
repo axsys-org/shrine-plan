@@ -21,6 +21,7 @@ x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
 (default `~/.local/share/shrine/worlds/`). `--world PATH` selects an explicit
 directory; the mount selection and source workspace are remembered there.
+A `--mount` given to a kept world is added to it at that start.
 `--workspace PATH` selects the source workspace used by host captures.
 The namespace, history, cells and executable definitions are committed together
 through native `Save` before a write is acknowledged. Restarts reconnect I/O
@@ -39,34 +40,60 @@ or convert the arena, and an older upstream runtime cannot reopen it. Keep the
 compatible runtime for such a world; independent review of storage optimization
 does not remove this existing format dependency.
 
-A saved world resumes its captured service and compiler. Editing repository
-sources does not alter that saved program, and restarting does not load a new
-core runtime. Bootstrap closure patching and the `--upgrade` path are removed.
-Publication updates namespace definitions and explicit behavior registrations;
-it does not replace the captured service. There is no replacement-service API
-or launcher handoff. A running world's compiler, transport and persistence
-changes cannot be activated by pretending they are mount publications.
+## What a world holds of a mount
 
-The existing publication path has narrower, useful boundaries:
+A mount is a record of the world, at `/<node>/io/fs/<mount>`. The record holds
+the mount's descriptor text (`mount.json` as it is in the folder) and, beneath
+it, the mount's files. The world reads every field of the descriptor from that
+text. The launcher names the mounts at every start, and gives this process's
+host arguments for each. It hands over nothing else.
+
+The world reads each named mount's `mount.json` from the mount's folder. It
+takes the mounts that those depend on, puts a dependency before its consumer,
+and refuses a start whose mounts do not fit together:
+
+- a descriptor names the mount whose folder holds it, at version 1;
+- no mount depends on itself through others;
+- a module belongs to one mount, and never to the kernel;
+- no publication root is inside another;
+- a route belongs to one mount;
+- a hook is in a module of its mount or of a mount that it depends on.
+
+Then it opens each mount:
+
+| The world | What happens |
+| --- | --- |
+| does not hold the mount | It is registered, scanned, published and activated. Its routes and services start. |
+| holds it with another descriptor | The new descriptor replaces the old one. The mount is published again and its install hook runs. Activation does not run again. |
+| holds it unchanged | Nothing is written. Its files are scanned again after the services start. |
+
+Routes and services are assembled from the records at every start. So
+`x/eden --world W --mount new` adds a mount to a kept world, and an edited
+`mount.json` takes effect at the next start. A world keeps every mount it
+has: there is no removal.
+
+The runtime reads each folder where it is. `x/eden` gives it a file table:
+each directory of `src/` under its own name, the mounts folder at `/mounts`,
+and the world's own folder at `/io`. Nothing is copied into
+the world, and there is no scan server. A host hook that builds files writes
+them into the mount's folder. The runtime has no read-only table entry, so a
+world could write into a mounted folder; the kernel writes only under `/io`.
+
+The compiler belongs to the saved world. A saved world resumes its captured
+compiler, transport and persistence code. Editing repository sources does not
+alter that saved program, and restarting does not load a new core runtime.
 
 | Change | Existing update path | What stays captured |
 | --- | --- | --- |
 | Mounted Foil modules and Grove definitions | Explicit source scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
-| HTTP route handlers and post-start hooks | Restart resolves them from the saved mount images under the captured mount contracts | Core HTTP transport, supervisor and compiler closures |
+| A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
+| HTTP route handlers and post-start hooks | Each start resolves them from the published mount images | Core HTTP transport, supervisor and compiler closures |
 | A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
 | Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
 
 Native publication appends new definitions; it does not rewrite historical laws
-or infer type identity from unchanged declarations. A mount can list owned
-`pinned_modules` in its descriptor. First publication compiles missing artifacts;
-subsequent scans import those exact artifacts from the mount's existing native
-image record, including their original dependency graphs. Their source files are
-bootstrap inputs, not refresh inputs once pinned. To change a contract, publish a
-new explicitly selected module/version and handle compatibility at activation.
-
-The mount descriptor and compiler belong to the saved service. These changes
-govern newly compiled services, not an automatic upgrade of a running saved world.
+or infer type identity from unchanged declarations.
 
 Startup first computes reconnect and draft reconciliation, constructs and
 validates routes, and resolves provider and foot entrypoints. These pure
@@ -96,7 +123,7 @@ Each flat bag has a version-1 `mount.json`. It maps logical Foil module names to
 filenames, declares ordered Grove units and their publication roots, and declares
 assets, dependencies and optional activation, HTTP and host entrypoints. See the
 [extras guide](extras/README.md) for the schema and application checks.
-Core rejects unknown names, cycles, core-module overrides,
+The world rejects unknown names, cycles, core-module overrides,
 overlapping publication ownership and duplicate route claims. HTTP dispatch uses
 the longest matching path prefix, with segment boundaries.
 
@@ -155,7 +182,9 @@ publication, and leaves the edited source on disk for repair. The response's
 `saved` field tells you whether the disk write succeeded. A timeout can leave a
 reload in progress; inspect live status before retrying. Reload republishes
 definitions and assets; it does not rerun activation or migrate existing
-application instances. Manifest registration changes require an Eden restart.
+application instances. A changed `mount.json` is taken at the next start; a
+reload under a changed descriptor fails and keeps the last publication. A host
+`scan` hook (a build step) runs before each reload.
 
 The standalone `x/repl --mount clockwork` server supports status and
 `save-mount --no-reload`; live reload requires `x/eden --wire-port`. The wire is a
@@ -327,8 +356,8 @@ rejects the candidate and retains the previous published definitions, registrati
 and assets. Installation reuses `goo_workspace/install` and hosted receivers;
 HTTP and hydration continue through the existing Goo boundaries.
 
-Mount descriptor changes (including shell and receiver settings) require a service
-built with those registrations; restarting a saved service retains its descriptor. Grove and asset rescans retain the existing atomic
+Mount descriptor changes (including shell and receiver settings) take effect at
+the next start. Grove and asset rescans retain the existing atomic
 publication behavior. Custom receiver constructors, guards beyond the two
 admission policies, host operation mappings, and custom page shells still use
 the manual Foil endpoint interface. Documentation's compiler-metadata reader is
@@ -347,10 +376,9 @@ For node `0x11` and mount `srs`:
 
 A compiler custom reader reads only the captured source records, plus declared
 dependency artifacts and core sources. Extras are never overlaid into core's Foil
-source directory. The runtime prohibits symlinks outside its file root, so a
-private scanner captures each requested bag into a separate `mounts/` directory
-before importing it. Every request reads the current checkout. Missing files in
-old namespace history are excluded from the compiler snapshot.
+source directory. The runtime reads each mount's folder at `/mounts/<name>`, and
+every scan reads the current checkout. Missing files in old namespace history
+are excluded from the compiler snapshot.
 
 ## Explicit rescan
 
@@ -377,11 +405,10 @@ migrate instances. New installations can use the newer definitions. Route handle
 remain captured by the running HTTP foot. Declared asset URLs read bytes from
 the latest successful mount publication, so rescan followed by browser reload
 picks up HTML, CSS and JavaScript changes. Failed publication retains the previous
-assets. Restart can select explicitly published handlers from retained mount images
-under the saved service's existing registrations. New mounts, descriptor contracts
-(including asset URL mappings), or core driver code require a service built with
-those registrations and implementations; restarting the saved service does not
-change them.
+assets. A restart resolves route handlers and services from the published mount
+images, and it takes new mounts and changed descriptors (including asset URL
+mappings). Core driver code requires a world built with it; restarting a saved
+world does not change that.
 
 Watching, persistence and automatic instance migration are outside this interface.
 
@@ -419,6 +446,7 @@ slots immediately without retaining per-object cache entries.
 ```sh
 python3 x/eden-mounts-test.py
 python3 x/test_runner_tests.py
+x/check eden-mounts-tests eden-add-mount
 x/check foil:tests/source_mount foil:tests/fs_reconcile foil:tests/http_foot foil:tests/inspect_read
 x/eden --check
 x/eden --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check

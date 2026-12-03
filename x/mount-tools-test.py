@@ -28,10 +28,9 @@ class Tests(unittest.TestCase):
         def live(name, rescan):
             events.append((name, rescan))
             return {'ok': True}
-        service = MountWire(CompilerStub(), mounts, live,
-                            refresh_core=lambda: events.append('capture'))
+        service = MountWire(CompilerStub(), mounts, live, scans={'clockwork': lambda: events.append('built')})
         self.assertTrue(service.request({'op': 'core/reload'})['ok'])
-        self.assertEqual(events, ['capture', ('@core', True)])
+        self.assertEqual(events, ['built', ('@core', True)])
         add_file(self.root, 'clockwork', 'extra.foil')
         events.clear()
         self.assertTrue(service.request({'op': 'core/reload'})['restart_required'])

@@ -38,9 +38,9 @@ RESETS = 30
 
 
 class World:
-    def __init__(self, directory, port, mounts=('mcp', 'probe'), node=NODE, ring=None):
+    def __init__(self, directory, port, mounts=('mcp', 'probe'), node=NODE, ring=None, extras=ROOT / 'extras'):
         self.directory, self.port, self.mounts = directory, port, mounts
-        self.node, self.ring = node, ring
+        self.node, self.ring, self.extras = node, ring, extras
         self.base = f'http://127.0.0.1:{port}'
         self.launcher = self.wisp = None
         self.boots = 0
@@ -53,7 +53,7 @@ class World:
             self.launcher = subprocess.Popen(
                 [sys.executable, str(ROOT / 'x/eden'), '--world', str(self.directory), '--node', self.node,
                  *(['--ring', str(self.ring)] if self.ring else []),
-                 '--extras-root', str(ROOT / 'extras'),
+                 '--extras-root', str(self.extras),
                  *[part for mount in self.mounts for part in ('--mount', mount)],
                  '--port', str(self.port), '--startup-timeout', '1500'],
                 env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), stdout=stream, stderr=stream)
@@ -173,7 +173,9 @@ class KillTest(unittest.TestCase):
                 subprocess.check_output([inspector, snap, 'verify'], text=True)
                 measured['restart_s'] = round(world.boot(), 2)
                 measured['footprint_after_restart_mb'] = world.footprint_mb()
-                self.assertEqual(world.read('/' + NODE)[1]['epoch'], epoch)
+                # A start scans the mounts again, and each scan is an event.
+                resumed = world.read('/' + NODE)[1]['epoch']
+                self.assertGreaterEqual(resumed, epoch)
                 for i in range(WRITES):
                     status, record = world.read(f'{HOME}/r{i}')
                     self.assertEqual((status, record.get('n')), (200, str(i)))
@@ -182,7 +184,7 @@ class KillTest(unittest.TestCase):
                     self.assertEqual(world.tool('read', path=reference, care='x')['properties']['/n'], str(n))
                 measured['footprint_after_reading_all_mb'] = world.footprint_mb()
                 self.assertEqual(world.put('make', f'{HOME}/after', 1), 200)
-                self.assertEqual(world.read('/' + NODE)[1]['epoch'], epoch + 1)
+                self.assertGreater(world.read('/' + NODE)[1]['epoch'], resumed)
 
                 # In the middle of a burst: whatever was acknowledged stays.
                 acknowledged = []
@@ -224,7 +226,7 @@ class KillTest(unittest.TestCase):
             node = subprocess.run([sys.executable, str(ROOT / 'x/mint'), str(ring)], capture_output=True, text=True,
                                   env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), check=True).stdout.strip()
             world = World(Path(temporary) / 'world', free_port(), ('mcp', 'probe', 'mesa'), node, ring)
-            kept = world.directory / 'src' / 'io' / 'mesa'
+            kept = world.directory / 'io' / 'mesa'
             foot = f'/{node}/io/mesa'
 
             def key():
