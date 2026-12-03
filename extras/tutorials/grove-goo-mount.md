@@ -457,7 +457,7 @@ notes. A broader browser needs broader member views or explicit fallback recipes
   + query_valid
     \ target=str
     ^ bool
-    = parts (http_foot/split 63 target)
+    = parts (str/split_byte 63 target)
     ? (gt parts.len 2) .false
     = query=str (? (eq parts.len 2) parts.at(1) "")
     ? (eq query.len 0) .true
@@ -472,7 +472,7 @@ notes. A broader browser needs broader member views or explicit fallback recipes
         \ request=http_foot/request now=nat
         ^ http_foot/action
         ? !(eq request.method "GET") (./reply (http_driver/response 405 "GET required"))
-        = url (http_foot/split 63 request.target).at(0)
+        = url (str/split_byte 63 request.target).at(0)
         ? ((eq url "/hello-grove") || (eq url "/hello-grove/"))
           ? !(hello_grove_mount/query_valid request.target)
             | ./reply (http_driver/response 400 "Use one canonical absolute namespace path.")
