@@ -1,0 +1,355 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/wm
+-* '/clim/ui/text
+-* '/clim/goo/topos
+
+ ' General Goo @view tree model, structural version diffing, draft/focus state,
+ ' and recursive HarfBuzz editorial layout for interactive controls (inputs,
+ ' actions, rows/columns, headings, code, and diff highlights).
+
+ + clim_goo_view
+   + node
+     @ id=str route=row[nat] kind=str text=str role=str slot=path
+       label=str children=row[clim_goo_view/node]
+
+   + view_snapshot
+     @ recipe=path title=str target=path expected_ver=nat
+       nodes=row[clim_goo_view/node]
+
+   + leaf_sig
+     @ recipe=path id=str kind=str text=str
+
+   + diff_summary
+     @ added=nat modified=nat removed=nat prev_leaves=row[clim_goo_view/leaf_sig]
+
+   + draft_entry
+     @ recipe=path slot=path text=str
+
+   + state
+     @ drafts=row[clim_goo_view/draft_entry] focused_slot=maybe[path]
+       focused_recipe=maybe[path] status_msg=str pending=bool
+
+   + action_hit
+     @ recipe=path target=path route=row[nat] expected_ver=nat label=str
+
+   + input_hit
+     @ recipe=path target=path slot=path text=str
+
+   + initial_state
+     ^ clim_goo_view/state
+     | clim_goo_view/state row[clim_goo_view/draft_entry]/empty ./none ./none "" ./false
+
+   + draft_for
+     \ st=clim_goo_view/state recipe=path slot=path fallback=str
+     ^ str
+     % i=nat 0
+     ^ str
+     ? (ge i st.drafts.len) fallback
+     = d st.drafts.at(i)
+     ? (and (equal d.recipe recipe) (equal d.slot slot)) d.text
+     | _ i.inc
+
+   + set_draft
+     \ st=clim_goo_view/state recipe=path slot=path text=str
+     ^ clim_goo_view/state
+     = keep
+         \ d=clim_goo_view/draft_entry
+         ^ bool
+         | not (and (equal d.recipe recipe) (equal d.slot slot))
+       entry | clim_goo_view/draft_entry recipe slot text
+       nxt   | (st.drafts.filter(keep)).snoc(entry)
+     | st.set_drafts(nxt)
+
+   + clear_drafts_for
+     \ st=clim_goo_view/state recipe=path
+     ^ clim_goo_view/state
+     = keep (\ d=clim_goo_view/draft_entry (not (equal d.recipe recipe)))
+     | st.set_drafts((st.drafts.filter(keep)))
+
+   + is_container_kind
+     \ k=str
+     ^ bool
+     | or (equal k "columns")
+       (or (equal k "row")
+         (or (equal k "col")
+           (or (equal k "group")
+             (or (equal k "lines") (equal k "present")))))
+
+   + collect_node_leaves
+     \ recipe=path nodes=row[clim_goo_view/node]
+       acc=list[clim_goo_view/leaf_sig]
+     ^ list[clim_goo_view/leaf_sig]
+     % i=nat 0 out=list[clim_goo_view/leaf_sig] acc
+     ^ list[clim_goo_view/leaf_sig]
+     ? (ge i nodes.len) out
+     = nd nodes.at(i)
+     ? (clim_goo_view/is_container_kind nd.kind)
+       | _ i.inc (clim_goo_view/collect_node_leaves recipe nd.children out)
+     ? (or (gt nd.text.len 0) (or (equal nd.kind "input") (equal nd.kind "action")))
+       = ls | clim_goo_view/leaf_sig recipe nd.id nd.kind nd.text
+       | _ i.inc (list/cons[clim_goo_view/leaf_sig] ls out)
+     | _ i.inc out
+
+   + collect_leaves
+     \ views=row[clim_goo_view/view_snapshot]
+     ^ row[clim_goo_view/leaf_sig]
+     % i=nat 0 acc=list[clim_goo_view/leaf_sig] ./nil
+     ^ row[clim_goo_view/leaf_sig]
+     ? (ge i views.len) acc.row.rev
+     = v views.at(i)
+     | _ i.inc (clim_goo_view/collect_node_leaves v.recipe v.nodes acc)
+
+   + leaf_diff_status
+     \ sig=clim_goo_view/leaf_sig prev=row[clim_goo_view/leaf_sig]
+     ^ str
+     = exact=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i prev.len) ./false
+         = p prev.at(i)
+         ? (and (equal p.recipe sig.recipe)
+             (and (equal p.kind sig.kind) (equal p.text sig.text)))
+           ./true
+         | _ i.inc
+     ? exact ""
+     = same_id=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i prev.len) ./false
+         = p prev.at(i)
+         ? (and (equal p.recipe sig.recipe)
+             (and (equal p.id sig.id) (equal p.kind sig.kind)))
+           ./true
+         | _ i.inc
+     ? same_id "mod"
+     "add"
+
+   + diff_views
+     \ prev_views=row[clim_goo_view/view_snapshot]
+       cur_views=row[clim_goo_view/view_snapshot]
+     ^ clim_goo_view/diff_summary
+     ? (eq prev_views.len 0)
+       | clim_goo_view/diff_summary 0 0 0 row[clim_goo_view/leaf_sig]/empty
+     = pleaves | clim_goo_view/collect_leaves prev_views
+       cleaves | clim_goo_view/collect_leaves cur_views
+       {* n_add=_ n_mod=_}
+         % i=nat 0 na=nat 0 nm=nat 0
+         ^ {* nat nat}
+         ? (ge i cleaves.len) (* na nm)
+         = st | clim_goo_view/leaf_diff_status cleaves.at(i) pleaves
+         ? (equal st "add") (_ i.inc na.inc nm)
+         ? (equal st "mod") (_ i.inc na nm.inc)
+         | _ i.inc na nm
+       n_rem=nat
+         % i=nat 0 nr=nat 0
+         ^ nat
+         ? (ge i pleaves.len) nr
+         = pl pleaves.at(i)
+           found=bool
+             % j=nat 0
+             ^ bool
+             ? (ge j cleaves.len) ./false
+             = cl cleaves.at(j)
+             ? (and (equal cl.recipe pl.recipe)
+                 (and (equal cl.kind pl.kind)
+                   (or (equal cl.text pl.text) (equal cl.id pl.id))))
+               ./true
+             | _ j.inc
+         ? found (_ i.inc nr)
+         | _ i.inc nr.inc
+     | clim_goo_view/diff_summary n_add n_mod n_rem pleaves
+
+   + layout_node
+     \ v=clim_goo_view/view_snapshot nd=clim_goo_view/node
+       x=nat y=nat avail_w=nat vst=clim_goo_view/state
+       prev_leaves=row[clim_goo_view/leaf_sig]
+       fonts=maybe[clim_ui_text/font_set]
+     ^ {* drawing=medium/drawing height=nat hits=row[clim_topos/hit_region]}
+     ' Horizontal row / columns container
+     ? (or (equal nd.kind "row") (equal nd.kind "columns"))
+       = n nd.children.len
+       ? (eq n 0) (* medium/empty 0 row[clim_topos/hit_region]/empty)
+       = gap   10
+         tot_g | mul gap n.dec
+         col_w | if (gt avail_w tot_g) (div (sub avail_w tot_g) n) 80
+       % i=nat 0 cx=nat x max_h=nat 0 drws=list[medium/drawing] ./nil
+         hs=row[clim_topos/hit_region] row[clim_topos/hit_region]/empty
+       ^ {* drawing=medium/drawing height=nat hits=row[clim_topos/hit_region]}
+       ? (ge i n) (* (medium/group drws.row.rev) max_h hs)
+       = ch  | clim_goo_view/layout_node v nd.children.at(i) cx y col_w vst prev_leaves fonts
+         {* cd=_ ch_h=_ ch_hs=_} ch
+         nh  | if (gt ch_h max_h) ch_h max_h
+       | _ i.inc (add cx (add col_w gap)) nh
+           (list/cons[medium/drawing] cd drws) (hs.weld(ch_hs))
+     ' Vertical col / group / lines / present container
+     ? (clim_goo_view/is_container_kind nd.kind)
+       % i=nat 0 cy=nat y drws=list[medium/drawing] ./nil
+         hs=row[clim_topos/hit_region] row[clim_topos/hit_region]/empty
+       ^ {* drawing=medium/drawing height=nat hits=row[clim_topos/hit_region]}
+       ? (ge i nd.children.len) (* (medium/group drws.row.rev) (sub cy y) hs)
+       = ch  | clim_goo_view/layout_node v nd.children.at(i) x cy avail_w vst prev_leaves fonts
+         {* cd=_ ch_h=_ ch_hs=_} ch
+         step | if (gt ch_h 0) (add ch_h 8) 0
+       | _ i.inc (add cy step)
+           (list/cons[medium/drawing] cd drws) (hs.weld(ch_hs))
+     ' Action button control
+     ? (or (equal nd.kind "action") (equal nd.kind "button"))
+       = lbl=str
+           ? (gt nd.label.len 0) nd.label
+           ? (gt nd.text.len 0) nd.text
+           "Run"
+         bw0 | add 28 (mul lbl.len 8)
+         bw  | if (gt bw0 avail_w) avail_w (if (lt bw0 84) 84 bw0)
+         bh  30
+         prim | or (equal nd.role "primary") (equal nd.role "submit")
+         bg=medium/color
+           ? prim clim_topos/col_accent
+           clim_topos/col_paper
+         fg=medium/color
+           ? prim clim_topos/col_paper
+           clim_topos/col_ink
+         bd=medium/color
+           ? prim clim_topos/col_accent
+           clim_topos/col_rule_strong
+         b_txt=medium/drawing
+           ? fonts
+             > ./none medium/empty
+             > {./some fs=_}
+               = sh | clim_ui_text/shape_sans fs lbl 12 (sub bw 12) fg
+               | clim_ui_text/center_in (clim_wm/rect_i x y bw bh) sh
+         drw
+           | medium/group
+             [(clim_topos/fill_rect x y bw bh bg)
+              (clim_topos/stroke_rect x y bw bh bd)
+              b_txt]
+         ah | clim_goo_view/action_hit v.recipe v.target nd.route v.expected_ver lbl
+         hr | clim_topos/hit_region x y bw bh "goo-action" ah
+       | (* drw bh [hr])
+     ' Editable input control
+     ? (equal nd.kind "input")
+       = val | clim_goo_view/draft_for vst v.recipe nd.slot nd.text
+         is_foc=bool
+           ? vst.focused_slot
+             > ./none ./false
+             > {./some fs_p=_} (equal fs_p nd.slot)
+         bh 36
+         bd=medium/color
+           ? is_foc clim_topos/col_accent
+           clim_topos/col_rule_strong
+         bg=medium/color
+           ? is_foc clim_topos/col_paper
+           clim_topos/col_sidebar
+         in_txt=medium/drawing
+           ? fonts
+             > ./none medium/empty
+             > {./some fs=_}
+               = shown=str
+                   ? (gt val.len 0) val
+                   ? (gt nd.label.len 0) nd.label
+                   "Click to edit…"
+                 col=medium/color
+                   ? (gt val.len 0) clim_topos/col_ink
+                   clim_topos/col_ink_soft
+                 sh | clim_ui_text/shape_mono fs shown 12 (if (gt avail_w 20) (sub avail_w 20) 80) col
+                 caret_x | if (gt val.len 0) (add x (add 11 sh.advance_w)) (add x 10)
+                 caret=medium/drawing
+                   ? is_foc (clim_topos/fill_rect caret_x (add y 8) 2 20 clim_topos/col_accent)
+                   medium/empty
+               | medium/group
+                 [(clim_ui_text/left_in (clim_wm/rect_i x y avail_w bh) 10 sh)
+                  caret]
+         drw
+           | medium/group
+             [(clim_topos/fill_rect x y avail_w bh bg)
+              (clim_topos/stroke_rect x y avail_w bh bd)
+              in_txt]
+         ih | clim_goo_view/input_hit v.recipe v.target nd.slot val
+         hr | clim_topos/hit_region x y avail_w bh "goo-input" ih
+       | (* drw bh [hr])
+     ' Passive text / number / time / duration / code leaf
+     = sig  | clim_goo_view/leaf_sig v.recipe nd.id nd.kind nd.text
+       diff | if (gt prev_leaves.len 0)
+                (clim_goo_view/leaf_diff_status sig prev_leaves) ""
+       add_bg  | clim_topos/rgba8 238 244 236 255
+       add_bar | clim_topos/rgba8 112 146 112 255
+       mod_bg  | clim_topos/rgba8 247 238 236 255
+       mod_bar | clim_topos/rgba8 176 112 106 255
+       is_hdr  | or (equal nd.role "heading") (equal nd.role "title")
+       is_code | or (equal nd.kind "code") (equal nd.role "code")
+       f_sz    | if is_hdr 16 (if is_code 11 13)
+       tw      | if (gt avail_w 24) (sub avail_w 24) 100
+       n_ln    | clim_topos/estimate_lines nd.text tw 7
+       rh      | add 22 (mul n_ln (if is_hdr 22 18))
+       bg=medium/color
+         ? (equal diff "add") add_bg
+         ? (equal diff "mod") mod_bg
+         clim_topos/col_sidebar
+       bar=medium/color
+         ? (equal diff "add") add_bar
+         ? (equal diff "mod") mod_bar
+         ? is_hdr clim_topos/col_accent
+         clim_topos/col_rule_strong
+       t_drw=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             ? is_code
+               = wrap | clim_ui_text/wrap_paragraph fs.mono "mono" nd.text 11 tw 6 16 clim_topos/col_ink
+                 {* wd=_ _} wrap
+               | clim_topos/at (add x 12) (add y 9) wd
+             = wrap | clim_ui_text/wrap_paragraph fs.serif "serif" nd.text f_sz tw 6 (if is_hdr 22 18) clim_topos/col_ink
+               {* wd=_ _} wrap
+             | clim_topos/at (add x 12) (add y 9) wd
+       card
+         | medium/group
+           [(clim_topos/fill_rect x y avail_w rh bg)
+            (clim_topos/fill_rect x y 3 rh bar)
+            (clim_topos/stroke_rect x y avail_w rh clim_topos/col_rule)
+            t_drw]
+       hr | clim_topos/hit_region x y avail_w rh nd.kind nd.id
+     | (* card rh [hr])
+
+   + layout_views_with_fonts
+     \ views=row[clim_goo_view/view_snapshot] avail_w=nat
+       vst=clim_goo_view/state prev_leaves=row[clim_goo_view/leaf_sig]
+       fonts=maybe[clim_ui_text/font_set]
+     ^ clim_topos/folio_layout
+     = pad_x   18
+       inner_w | if (gt avail_w (mul pad_x 2)) (sub avail_w (mul pad_x 2)) 220
+     % vi=nat 0 y=nat 16 drws=list[medium/drawing] ./nil
+       hs=row[clim_topos/hit_region] row[clim_topos/hit_region]/empty
+     ^ clim_topos/folio_layout
+     ? (ge vi views.len)
+       = tot_h | if (lt (add y 6) 140) 140 (add y 6)
+         bg    | clim_topos/fill_rect 0 0 avail_w tot_h clim_topos/col_paper
+       | clim_topos/folio_layout
+         (medium/pinned (medium/group (drws.row.rev.cons(bg))))
+         tot_h hs
+     = v views.at(vi)
+       hdr_drw=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh | clim_ui_text/shape_serif fs v.title 17 inner_w clim_topos/col_ink
+             | clim_ui_text/at pad_x y t_sh
+       y1 | add y 28
+       {* y2=_ v_drws=_ v_hs=_}
+         % ni=nat 0 cy=nat y1 acc_d=list[medium/drawing] (list/cons[medium/drawing] hdr_drw drws)
+           acc_h=row[clim_topos/hit_region] hs
+         ^ {* nat list[medium/drawing] row[clim_topos/hit_region]}
+         ? (ge ni v.nodes.len) (* cy acc_d acc_h)
+         = res | clim_goo_view/layout_node v v.nodes.at(ni) pad_x cy inner_w vst prev_leaves fonts
+           {* nd_d=_ nd_h=_ nd_hs=_} res
+         | _ ni.inc (add cy (add nd_h 10))
+             (list/cons[medium/drawing] nd_d acc_d) (acc_h.weld(nd_hs))
+     | _ vi.inc (add y2 12) v_drws v_hs
+
+   + layout_views
+     \ views=row[clim_goo_view/view_snapshot] avail_w=nat
+       prev_leaves=row[clim_goo_view/leaf_sig]
+     ^ clim_topos/folio_layout
+     | clim_goo_view/layout_views_with_fonts views avail_w
+         clim_goo_view/initial_state prev_leaves ./none

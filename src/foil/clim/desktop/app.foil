@@ -1,0 +1,133 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/medium
+-* '/clim/input
+-* '/clim/render
+-* '/clim/host
+-* '/clim/ui/text
+-* '/clim/world/bridge
+-* '/clim/desktop/state
+-* '/clim/desktop/render
+-* '/clim/desktop/actions
+
+ ' Shrine Spatial Desktop Application Runner & Foot Entrypoint.
+ ' Connects the native Metal GPU + Cocoa window host loop to a live
+ ' Eden Shrine namespace foot via helm gateway messages (feet/changed).
+
+ + clim_desktop_app
+   + render_offscreen
+     \ shader_path=str st=clim_desktop/state
+     ^ {* pixels=nat stats=row[nat]}
+     = ;shader | ReadFile shader_path
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       drw     | clim_desktop_render/render_with_fonts st (./some fonts)
+       ;px     | clim_render/render dev pso fonts.ctx st.win_w st.win_h geom/one drw
+     ; (Seq px 0)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats  | clim_native/as_nats
+                   (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     (* px stats)
+
+   + drain_helm_messages
+     \ parent=nat st=clim_desktop/state
+     ^ clim_desktop/state
+     % cur=clim_desktop/state st
+     ^ clim_desktop/state
+     = ;incoming | TryRecv[feet/message[unit]] 0
+     ? incoming
+       > ./none cur
+       > {./some box=_}
+         = {* message=_ caps=_} box
+         ; (helm/close_caps caps)
+         ? message
+           > ch=feet/changed
+             ? (gt ch.revision.epoch cur.revision)
+               = ;snap | clim_world/capture parent
+                 ;sub  | clim_world/subscribe parent ./true snap.revision.epoch
+               ; (Seq sub 0)
+               | _ (clim_desktop/sync_namespace cur snap.state)
+             | _ cur
+         | _ cur
+
+   + run_window
+     \ parent=nat has_parent=bool shader_path=str title=str
+       initial_st=clim_desktop/state max_ticks=nat
+     ^ {* state=clim_desktop/state stats=row[nat]}
+     = ;shader | ReadFile shader_path
+       ;sess   | clim_window/open title initial_st.win_w initial_st.win_h shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       ;done_pair
+         % st=clim_desktop/state initial_st serial=nat 1 tick=nat 0
+           cache=clim_render/gpu_scoped_cache clim_render/empty_gpu_scoped_cache
+           sc=clim_desktop_render/scene_cache clim_desktop_render/empty_scene_cache
+           kb_on=bool ./false
+         ^ {* clim_desktop/state clim_render/gpu_scoped_cache}
+         ? (and (gt max_ticks 0) (ge tick max_ticks)) (* st cache)
+         = ;st_h=clim_desktop/state
+             ? has_parent (clim_desktop_app/drain_helm_messages parent st)
+             st
+           q0     | clim_input/make_queue 256
+           poll_ms | if (or st_h.dirty (clim_desktop/is_animating st_h)) 0 16
+           ;q1    | clim_host/poll sess.host q0 poll_ms
+           evs    q1.events
+           stepped=clim_desktop_actions/step_result
+             % i=nat 0 cur=clim_desktop/state st_h
+             ^ clim_desktop_actions/step_result
+             ? (ge i evs.len) (clim_desktop_actions/step_result cur ./false)
+             = sr | clim_desktop_actions/handle_event cur evs.at(i)
+             ? sr.quit sr
+             | _ i.inc sr.state
+         ? stepped.quit (* stepped.state cache)
+         = ;now    | Now 0
+           st_t    | clim_desktop/tick stepped.state now
+           st_c    | if st_t.dirty (clim_desktop/ensure_talmud_cache st_t (./some fonts)) st_t
+           want_kb | clim_desktop/wants_keyboard st_c
+         ; (if (not (equal want_kb kb_on))
+              (clim_native/unit "InputTextKeyboard" [sess.host] [sess.surface (if want_kb 1 0)])
+              0)
+         = ;pres_res={* presented=bool cache=clim_render/gpu_scoped_cache sc=clim_desktop_render/scene_cache}
+             ? st_c.dirty
+               = built | clim_desktop_render/render_gpu_scopes_with_fonts st_c (./some fonts) sc
+                 {* scopes=_ next_sc=_} built
+                 ;pr   | clim_window/present_gpu_scopes sess serial fonts.ctx st_c.win_w st_c.win_h scopes cache
+                 {* ok=_ nc=_} pr
+               (* ok nc next_sc)
+             (* ./false cache sc)
+         = {* shown=_ next_cache=_ next_sc=_} pres_res
+         = next_s  | if shown serial.inc serial
+           still_a | clim_desktop/is_animating st_c
+           st_done | if shown (st_c.set_dirty(still_a)) st_c
+         | _ st_done next_s tick.inc next_cache next_sc want_kb
+     = {* final_st=_ final_cache=_} done_pair
+     ; (clim_render/release_gpu_scoped_cache final_cache)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_window/close sess)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     (* final_st stats)
+
+   + run_foot
+     \ shader_path=str max_ticks=nat initial=feet/init actor=nat
+     ^ nat
+     = ;snap | clim_world/capture initial.parent
+       ;sub  | clim_world/subscribe initial.parent ./true snap.revision.epoch
+     ; (Seq sub 0)
+     = st0   | clim_desktop/init snap.state [snap.state.self] 1280 800
+       ;res  | clim_desktop_app/run_window initial.parent ./true shader_path
+                 "Shrine Spatial Desktop" st0 max_ticks
+     ; (Seq res 0)
+     0
+
+   + run_mobile
+     \ ns=namespace start_path=path shader_path=str win_w=nat win_h=nat
+       safe_t=nat safe_b=nat max_ticks=nat
+     ^ {* state=clim_desktop/state stats=row[nat]}
+     = st0 | clim_desktop/init_with_insets ns start_path win_w win_h safe_t safe_b
+     | clim_desktop_app/run_window 0 ./false shader_path "Shrine Spatial OS" st0 max_ticks

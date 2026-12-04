@@ -1,0 +1,1024 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/wm
+-* '/clim/ui/theme
+-* '/clim/ui/text
+-* '/clim/render
+-* '/clim/goo/topos
+
+ ' Responsive Talmud Commentary Study Layout & Gesture-Locked Slide Drawers.
+ ' Desktop (>= 760pt): 3-column Vilna layout (Tosafot | Mishnah & Gemara | Rashi)
+ '   with strong editorial borders and passage-anchored marginalia.
+ ' Mobile (< 760pt): Full-width Mishnah & Gemara page with strong 2px ink borders,
+ '   tactile edge pull handles, and tight spring-animated slide-in drawers from
+ '   left (Tosafot) and right (Rashi) with 1:1 finger tracking and cached GPU layers.
+
+ + clim_talmud
+   + passage
+     @ idx=nat target=path title=str kind=str primary=str secondary=str
+       rashi_count=nat tosafot_count=nat
+
+   + gloss
+     @ target=path title=str side=str layer_name=str passage_idx=nat
+       quote=str primary=str secondary=str
+
+   + page_data
+     @ target=path title=str he_title=str description=str
+       passages=row[clim_talmud/passage]
+       left_glosses=row[clim_talmud/gloss]
+       right_glosses=row[clim_talmud/gloss]
+
+   + action_hit
+     @ kind=str passage_idx=nat target=path
+
+   + drawer_state
+     @ pos=geom/scalar target=geom/scalar vel=geom/scalar
+       dragging=bool last_tick_ns=nat
+       drawer_scroll_y=geom/scalar selected_passage=nat
+
+   + cached_layers
+     @ rev=nat target=path avail_w=nat selected_passage=nat has_fonts=bool
+       is_desktop=bool
+       page_title=str left_label=str right_label=str
+       passage_ys=row[nat]
+       center_drw=medium/drawing center_h=nat center_hits=row[clim_topos/hit_region]
+       left_drw=medium/drawing left_h=nat left_hits=row[clim_topos/hit_region]
+       right_drw=medium/drawing right_h=nat right_hits=row[clim_topos/hit_region]
+       left_count=nat right_count=nat
+       handles_drw=medium/drawing scrim_drw=medium/drawing
+       left_bg_drw=medium/drawing left_chrome_drw=medium/drawing left_hdr_txt=medium/drawing
+       right_bg_drw=medium/drawing right_chrome_drw=medium/drawing right_hdr_txt=medium/drawing
+
+   ' === Strong Editorial Palette ===
+
+   + col_border_strong
+     ^ medium/color
+     | clim_topos/rgba8 35 31 27 255
+
+   + col_border_mid
+     ^ medium/color
+     | clim_topos/rgba8 120 110 98 255
+
+   + col_rashi
+     ^ medium/color
+     | clim_topos/rgba8 184 50 28 255
+
+   + col_rashi_tint
+     ^ medium/color
+     | clim_topos/rgba8 251 243 236 255
+
+   + col_tosafot
+     ^ medium/color
+     | clim_topos/rgba8 39 76 119 255
+
+   + col_tosafot_tint
+     ^ medium/color
+     | clim_topos/rgba8 239 244 250 255
+
+   + col_drawer_bg
+     ^ medium/color
+     | clim_topos/rgba8 248 245 239 255
+
+   + col_masthead
+     ^ medium/color
+     | clim_topos/rgba8 243 238 228 255
+
+   + col_sel_bg
+     ^ medium/color
+     | clim_topos/rgba8 252 245 229 255
+
+   + border_rect
+     ' Crisp multi-pixel solid border frame (top, bottom, left, right).
+     \ x=nat y=nat w=nat h=nat thick=nat col=medium/color
+     ^ medium/drawing
+     ? (or (eq w 0) (or (eq h 0) (eq thick 0))) medium/empty
+     = t | if (gt thick w) w (if (gt thick h) h thick)
+     | medium/group
+       [(clim_topos/fill_rect x y w t col)
+        (clim_topos/fill_rect x (sub (add y h) t) w t col)
+        (clim_topos/fill_rect x y t h col)
+        (clim_topos/fill_rect (sub (add x w) t) y t h col)]
+
+   ' === Native Hardware f32 Spring Physics (zero bigint growth, single-op FMA/DIV) ===
+
+   + s_to_f32
+     \ s=geom/scalar
+     ^ nat
+     ? (eq s.magnitude 0) 0
+     | f32_from_rat (if s.negative 1 0) s.magnitude s.denominator
+
+   + f32_to_s
+     ' Convert f32 bit pattern to quantized 1/100000 geom/scalar (zero bigint growth).
+     \ f=nat
+     ^ geom/scalar
+     = is_neg | eq (rsh f 31) 1
+       af     | f32_abs f
+       m      | f32_to_nat (f32_round (f32_mul af (f32_from_nat 100000)))
+     ? (eq m 0) geom/zero
+     | geom/make_scalar is_neg m 100000
+
+   + quant_1000
+     ' Quantize to 1/100000 precision using hardware f32.
+     \ s=geom/scalar
+     ^ geom/scalar
+     | clim_talmud/f32_to_s (clim_talmud/s_to_f32 s)
+
+   + synced_drawer_scroll
+     ' Locks commentary sidebar vertical scroll proportionally to main content scroll.
+     \ scroll_y=nat center_h=nat body_h=nat stream_h=nat content_h=nat
+     ^ nat
+     = max_c | if (gt center_h body_h) (sub center_h body_h) 0
+       max_d | if (gt stream_h content_h) (sub stream_h content_h) 0
+     ? (or (eq max_c 0) (eq max_d 0)) 0
+     = sy    | if (gt scroll_y max_c) max_c scroll_y
+       ratio | f32_div (f32_from_nat sy) (f32_from_nat max_c)
+       raw   | f32_to_nat (f32_round (f32_mul ratio (f32_from_nat max_d)))
+     | if (gt raw max_d) max_d raw
+
+   + is_hebrew
+     \ s=str
+     ^ bool
+     = lim | if (gt s.len 32) 32 s.len
+     % i=nat 0
+     ^ bool
+     ? (ge i lim) ./false
+     ? (eq s.at(i) 215) ./true
+     | _ i.inc
+
+   + left_layer_label
+     \ pg=clim_talmud/page_data
+     ^ str
+     ? (gt pg.left_glosses.len 0) pg.left_glosses.at(0).layer_name
+     "Tosafot"
+
+   + right_layer_label
+     \ pg=clim_talmud/page_data
+     ^ str
+     ? (gt pg.right_glosses.len 0) pg.right_glosses.at(0).layer_name
+     "Rashi"
+
+   + initial_drawer
+     ^ clim_talmud/drawer_state
+     | clim_talmud/drawer_state geom/zero geom/zero geom/zero ./false 0 geom/zero 0
+
+   + drawer_width
+     \ avail_w=nat
+     ^ nat
+     = w0 | div (mul avail_w 86) 100
+     ? (gt w0 348) 348
+     ? (lt w0 240) 240
+     w0
+
+   + drawer_header_h
+     ^ nat
+     48
+
+   + is_animating
+     \ d=clim_talmud/drawer_state
+     ^ bool
+     ? d.dragging ./true
+     = diff | f32_abs (f32_sub (clim_talmud/s_to_f32 d.target) (clim_talmud/s_to_f32 d.pos))
+       av   | f32_abs (clim_talmud/s_to_f32 d.vel)
+       eps  | f32_from_rat 0 3 1000
+       veps | f32_from_rat 0 20 1000
+     | or (eq (f32_lt eps diff) 1) (eq (f32_lt veps av) 1)
+
+   + is_drawer_open
+     \ d=clim_talmud/drawer_state
+     ^ bool
+     = ap  | f32_abs (clim_talmud/s_to_f32 d.pos)
+       eps | f32_from_rat 0 15 1000
+     | eq (f32_lt eps ap) 1
+
+   + open_left
+     \ d=clim_talmud/drawer_state
+     ^ clim_talmud/drawer_state
+     = kick | geom/make_scalar ./false 2500 1000
+     | d.set_target(geom/one).set_vel(kick).set_dragging(./false).set_drawer_scroll_y(geom/zero).set_last_tick_ns(0)
+
+   + open_right
+     \ d=clim_talmud/drawer_state
+     ^ clim_talmud/drawer_state
+     = kick | geom/make_scalar ./true 2500 1000
+     | d.set_target((geom/neg_int 1)).set_vel(kick).set_dragging(./false).set_drawer_scroll_y(geom/zero).set_last_tick_ns(0)
+
+   + close_drawer
+     \ d=clim_talmud/drawer_state
+     ^ clim_talmud/drawer_state
+     = kick=geom/scalar
+         ? (geom/is_neg d.pos) (geom/make_scalar ./false 2000 1000)
+         ? (geom/is_zero d.pos) geom/zero
+         | geom/make_scalar ./true 2000 1000
+     | d.set_target(geom/zero).set_vel(kick).set_dragging(./false).set_last_tick_ns(0)
+
+   + drag_begin
+     \ d=clim_talmud/drawer_state
+     ^ clim_talmud/drawer_state
+     | d.set_dragging(./true).set_vel(geom/zero).set_last_tick_ns(0)
+
+   + drag_move
+     ' 1:1 finger tracking with subtle rubber-banding past [-1, +1] (hardware f32).
+     \ d=clim_talmud/drawer_state dx_pt=geom/scalar avail_w=nat
+     ^ clim_talmud/drawer_state
+     = dw   | f32_from_nat (clim_talmud/drawer_width avail_w)
+       pos  | clim_talmud/s_to_f32 d.pos
+       step | f32_div (clim_talmud/s_to_f32 dx_pt) dw
+       one  1065353216
+       none | f32_neg one
+       s_neg | eq (rsh step 31) 1
+       at_edge=bool
+         | or (and (eq (f32_lt one pos) 1) (not s_neg))
+              (and (eq (f32_lt pos none) 1) s_neg)
+       eff  | if at_edge (f32_mul step (f32_from_rat 0 22 100)) step
+       raw  | f32_add pos eff
+       hi   | f32_from_rat 0 106 100
+       lo   | f32_neg hi
+       cl   | f32_max lo (f32_min raw hi)
+     | d.set_pos((clim_talmud/f32_to_s cl)).set_dragging(./true).set_vel(geom/zero)
+
+   + drag_end
+     ' Velocity-projected snap with fast-flick open/close thresholds (hardware f32).
+     \ d=clim_talmud/drawer_state flick_vx_pt=geom/scalar avail_w=nat
+     ^ clim_talmud/drawer_state
+     = dw    | f32_from_nat (clim_talmud/drawer_width avail_w)
+       pos   | clim_talmud/s_to_f32 d.pos
+       v_raw | f32_div (clim_talmud/s_to_f32 flick_vx_pt) dw
+       v_hi  | f32_from_nat 7
+       v_lo  | f32_neg v_hi
+       v_n   | f32_max v_lo (f32_min v_raw v_hi)
+       proj  | f32_fma v_n (f32_from_rat 0 16 100) pos
+       th_p  | f32_from_rat 0 25 100
+       th_n  | f32_neg th_p
+       fv_o  | f32_from_rat 0 110 100
+       fv_on | f32_neg fv_o
+       fv_c  | f32_from_rat 0 85 100
+       fv_cn | f32_neg fv_c
+       tgt=geom/scalar
+         ? (and (geom/is_zero d.target) (eq (f32_lt fv_o v_n) 1)) geom/one
+         ? (and (geom/is_zero d.target) (eq (f32_lt v_n fv_on) 1)) (geom/neg_int 1)
+         ? (and (geom/eq_scalar d.target geom/one) (eq (f32_lt v_n fv_cn) 1)) geom/zero
+         ? (and (geom/eq_scalar d.target (geom/neg_int 1)) (eq (f32_lt fv_c v_n) 1)) geom/zero
+         ? (eq (f32_lt th_p proj) 1) geom/one
+         ? (eq (f32_lt proj th_n) 1) (geom/neg_int 1)
+         geom/zero
+       reset_sc | not (geom/eq_scalar tgt d.target)
+       sc1      | if reset_sc geom/zero d.drawer_scroll_y
+     | d.set_target(tgt).set_vel((clim_talmud/f32_to_s v_n)).set_dragging(./false).set_drawer_scroll_y(sc1).set_last_tick_ns(0)
+
+   + scroll_drawer
+     \ d=clim_talmud/drawer_state delta_y=geom/scalar max_scroll=nat
+     ^ clim_talmud/drawer_state
+     = raw | geom/add d.drawer_scroll_y delta_y
+       cl  | geom/clamp raw geom/zero (geom/int max_scroll)
+     | d.set_drawer_scroll_y(cl)
+
+   + spring_tick
+     ' Tight critically-damped iOS spring (stiffness=560, damping=47) using hardware f32 FMA.
+     \ d=clim_talmud/drawer_state now_ns=nat
+     ^ clim_talmud/drawer_state
+     ? d.dragging (d.set_last_tick_ns(now_ns))
+     ? (not (clim_talmud/is_animating d))
+       | d.set_pos(d.target).set_vel(geom/zero).set_last_tick_ns(0)
+     = dt_ms=nat
+         ? (or (eq d.last_tick_ns 0) (le now_ns d.last_tick_ns)) 12
+         = diff_ms | div (sub now_ns d.last_tick_ns) 1000000
+         ? (lt diff_ms 6) 6
+         ? (gt diff_ms 24) 24
+         diff_ms
+       dt   | f32_div (f32_from_nat dt_ms) (f32_from_nat 1000)
+       pos  | clim_talmud/s_to_f32 d.pos
+       tgt  | clim_talmud/s_to_f32 d.target
+       vel  | clim_talmud/s_to_f32 d.vel
+       err  | f32_sub tgt pos
+       acc  | f32_sub (f32_mul (f32_from_nat 560) err) (f32_mul (f32_from_nat 47) vel)
+       v1   | f32_fma acc dt vel
+       p1   | f32_fma v1 dt pos
+       rem  | f32_abs (f32_sub tgt p1)
+       eps  | f32_from_rat 0 5 1000
+       veps | f32_from_rat 0 80 1000
+     ? (and (eq (f32_le rem eps) 1) (eq (f32_le (f32_abs v1) veps) 1))
+       | d.set_pos(d.target).set_vel(geom/zero).set_last_tick_ns(0)
+     | d.set_pos((clim_talmud/f32_to_s p1)).set_vel((clim_talmud/f32_to_s v1)).set_last_tick_ns(now_ns)
+
+   ' === Text Height Estimation (UTF-8 aware for Hebrew) ===
+
+   + est_he_lines
+     \ text=str avail_w=nat size=nat max_lines=nat
+     ^ nat
+     ? (eq text.len 0) 0
+     = cw   | if (gt size 2) (div (mul size 58) 100) 6
+       cpl0 | if (gt avail_w cw) (div avail_w cw) 8
+       cpl  | if (lt cpl0 8) 8 cpl0
+       n    | (clim_ui_text/split_words_lines_utf8 text cpl max_lines).len
+     ? (eq n 0) 1
+     n
+
+   + est_en_lines
+     \ text=str avail_w=nat size=nat max_lines=nat
+     ^ nat
+     ? (eq text.len 0) 0
+     = cw   | if (gt size 2) (div (mul size 60) 100) 6
+       cpl0 | if (gt avail_w cw) (div avail_w cw) 10
+       cpl  | if (lt cpl0 8) 8 cpl0
+       n    | (clim_ui_text/split_words_lines text cpl max_lines).len
+     ? (eq n 0) 1
+     n
+
+   ' === Gloss Card Builder (shared by Desktop columns & Mobile Slide Drawers) ===
+
+   + build_gloss_card
+     \ gl=clim_talmud/gloss x=nat y=nat w=nat is_left=bool is_sel_passage=bool
+       fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hit=clim_topos/hit_region}
+     = acc_col  | if is_left clim_talmud/col_tosafot clim_talmud/col_rashi
+       tint_col | if is_left clim_talmud/col_tosafot_tint clim_talmud/col_rashi_tint
+       hdr_bg   | if is_sel_passage clim_talmud/col_sel_bg tint_col
+       bd_col   | if is_sel_passage acc_col clim_talmud/col_border_strong
+       pad_x    12
+       txt_w    | if (gt w 28) (sub w 28) 100
+       he_src   | gl.primary
+       en_src   | gl.secondary
+       is_he    | clim_talmud/is_hebrew he_src
+       he_sz    | if is_he 15 13
+       he_lh    | if is_he 22 19
+       en_sz    12
+       en_lh    17
+       he_max   10
+       en_max   10
+       he_lines | if is_he (clim_talmud/est_he_lines he_src txt_w he_sz he_max)
+                    (clim_talmud/est_en_lines he_src txt_w he_sz he_max)
+       en_lines | clim_talmud/est_en_lines en_src txt_w en_sz en_max
+       hdr_h    28
+       he_h     | mul he_lines he_lh
+       en_h     | mul en_lines en_lh
+       has_en   | gt en_src.len 0
+       tot_h    | if has_en (add hdr_h (add 10 (add he_h (add 12 (add en_h 12)))))
+                    (add hdr_h (add 10 (add he_h 12)))
+       ref_pfx=str
+         ? is_he "  ·  2a:"
+         "  ·  S"
+       tag_s    | str/cat_all [gl.layer_name ref_pfx gl.passage_idx.inc.show]
+       txt_drw=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = h_sh  | clim_ui_text/shape_mono fs tag_s 10 txt_w acc_col
+               he_w  | if is_he
+                         (clim_ui_text/wrap_hebrew_paragraph fs he_src he_sz txt_w he_max he_lh clim_topos/col_ink)
+                         (clim_ui_text/wrap_paragraph fs.serif "serif" he_src he_sz txt_w he_max he_lh clim_topos/col_ink)
+               {* he_d=_ _} he_w
+               y_he  | add y (add hdr_h 8)
+               y_div | add y_he (add he_h 5)
+               y_en  | add y_div 7
+               en_part=medium/drawing
+                 ? (not has_en) medium/empty
+                 = en_w | clim_ui_text/wrap_paragraph fs.sans "sans" en_src en_sz txt_w en_max en_lh clim_topos/col_ink_muted
+                   {* en_d=_ _} en_w
+                 | medium/group
+                     [(clim_topos/fill_rect (add x pad_x) y_div txt_w 1 clim_topos/col_rule_strong)
+                      (clim_topos/at (add x pad_x) y_en en_d)]
+             | medium/group
+               [(clim_ui_text/left_in (clim_wm/rect_i (add x 6) y (sub w 12) hdr_h) 8 h_sh)
+                (clim_topos/at (add x pad_x) y_he he_d)
+                en_part]
+       bar_x | if is_left x (sub (add x w) 4)
+       drw
+         | medium/group
+           [(clim_topos/fill_rect x y w tot_h clim_topos/col_paper)
+            (clim_topos/fill_rect x y w hdr_h hdr_bg)
+            (clim_topos/fill_rect x (add y hdr_h) w 1 clim_talmud/col_border_mid)
+            (clim_topos/fill_rect bar_x y 4 tot_h acc_col)
+            (clim_talmud/border_rect x y w tot_h 2 bd_col)
+            txt_drw]
+       ah  | clim_talmud/action_hit "open-gloss" gl.passage_idx gl.target
+       hr  | clim_topos/hit_region x y w tot_h "talmud" ah
+     | (* drw tot_h hr)
+
+   ' === Gloss Stream Builder (for Mobile Slide-In Drawers) ===
+
+   + build_drawer_stream
+     \ glosses=row[clim_talmud/gloss] drawer_w=nat is_left=bool sel_p=nat
+       fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
+     = pad_x 12
+       cw    | if (gt drawer_w 24) (sub drawer_w 24) 180
+     % i=nat 0 y=nat 12 drws=list[medium/drawing] ./nil hits=list[clim_topos/hit_region] ./nil
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
+     ? (ge i glosses.len)
+       = tot_h | if (lt (add y 28) 240) 240 (add y 28)
+         bg    | clim_topos/fill_rect 0 0 drawer_w tot_h clim_talmud/col_drawer_bg
+       (* (medium/pinned (medium/group (drws.row.rev.cons(bg)))) tot_h hits.row.rev)
+     = gl  glosses.at(i)
+       res | clim_talmud/build_gloss_card gl pad_x y cw is_left (eq gl.passage_idx sel_p) fonts
+       {* cd=_ ch=_ chr=_} res
+     | _ i.inc (add y (add ch 12)) (list/cons[medium/drawing] cd drws) (list/cons[clim_topos/hit_region] chr hits)
+
+   ' === Passage Card Builder (Responsive Mobile & Desktop Center Column) ===
+
+   + build_passage_card_labeled
+     \ psg=clim_talmud/passage x=nat y=nat w=nat is_sel=bool show_slide_chips=bool
+       left_lbl=str right_lbl=str fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
+     = pad_x   14
+       txt_w   | if (gt w 28) (sub w 28) 120
+       is_he   | clim_talmud/is_hebrew psg.primary
+       he_sz   | if is_he 19 15
+       he_lh   | if is_he 28 22
+       en_sz   | if is_he 13 12
+       en_lh   | if is_he 19 17
+       he_max  14
+       en_max  12
+       he_lines | if is_he (clim_talmud/est_he_lines psg.primary txt_w he_sz he_max)
+                    (clim_talmud/est_en_lines psg.primary txt_w he_sz he_max)
+       en_lines | clim_talmud/est_en_lines psg.secondary txt_w en_sz en_max
+       hdr_h   30
+       he_h    | mul he_lines he_lh
+       en_h    | mul en_lines en_lh
+       has_en  | gt psg.secondary.len 0
+       foot_h  | if (and show_slide_chips (or (gt psg.tosafot_count 0) (gt psg.rashi_count 0))) 34 0
+       tot_h   | if has_en
+                   (add hdr_h (add 10 (add he_h (add 14 (add en_h (add 12 foot_h))))))
+                   (add hdr_h (add 10 (add he_h (add 12 foot_h))))
+       bg_col  | if is_sel clim_talmud/col_sel_bg clim_topos/col_paper
+       hdr_col | if is_sel clim_talmud/col_rashi_tint clim_talmud/col_masthead
+       bd_col  | if is_sel clim_talmud/col_rashi clim_talmud/col_border_strong
+       hdr_s   | str/cat_all [psg.title "  ·  " psg.kind]
+       y_he    | add y (add hdr_h 10)
+       y_div   | add y_he (add he_h 6)
+       y_en    | add y_div 8
+       y_foot  | if has_en (add y_en (add en_h 8)) (add y_he (add he_h 8))
+       txt_drw=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = h_sh | clim_ui_text/shape_mono fs hdr_s 10 txt_w (if is_sel clim_talmud/col_rashi clim_topos/col_ink)
+               he_w | if is_he
+                        (clim_ui_text/wrap_hebrew_paragraph fs psg.primary he_sz txt_w he_max he_lh clim_topos/col_ink)
+                        (clim_ui_text/wrap_paragraph fs.serif "serif" psg.primary he_sz txt_w he_max he_lh clim_topos/col_ink)
+               {* he_d=_ _} he_w
+               en_part=medium/drawing
+                 ? (not has_en) medium/empty
+                 = en_w | if is_he
+                            (clim_ui_text/wrap_paragraph fs.serif "serif" psg.secondary en_sz txt_w en_max en_lh clim_topos/col_ink_muted)
+                            (clim_ui_text/wrap_paragraph fs.sans "sans" psg.secondary en_sz txt_w en_max en_lh clim_topos/col_ink_muted)
+                   {* en_d=_ _} en_w
+                 | medium/group
+                     [(clim_topos/fill_rect (add x pad_x) y_div txt_w 1 clim_topos/col_rule_strong)
+                      (clim_topos/at (add x pad_x) y_en en_d)]
+             | medium/group
+               [(clim_ui_text/left_in (clim_wm/rect_i (add x 6) y (sub w 12) hdr_h) 8 h_sh)
+                (clim_topos/at (add x pad_x) y_he he_d)
+                en_part]
+       ' Optional inline left / right commentary jump chips on mobile
+       chip_w  | if (gt txt_w 10) (div (sub txt_w 8) 2) 110
+       l_chip_r | clim_wm/rect_i (add x pad_x) y_foot chip_w 24
+       r_chip_r | clim_wm/rect_i (add x (add pad_x (add chip_w 8))) y_foot chip_w 24
+       has_l   | and show_slide_chips (gt psg.tosafot_count 0)
+       has_r   | and show_slide_chips (gt psg.rashi_count 0)
+       l_lbl   | str/cat_all ["< " left_lbl " (" psg.tosafot_count.show ")"]
+       r_lbl   | str/cat_all [right_lbl " (" psg.rashi_count.show ") >"]
+       chips_drw=medium/drawing
+         ? (not (or has_l has_r)) medium/empty
+         = l_d=medium/drawing
+             ? (not has_l) medium/empty
+             = lt=medium/drawing
+                 ? fonts
+                   > ./none medium/empty
+                   > {./some fs=_}
+                     = sh | clim_ui_text/shape_sans fs l_lbl 10 (sub chip_w 8) clim_talmud/col_tosafot
+                     | clim_ui_text/center_in l_chip_r sh
+             | medium/group
+               [(clim_topos/fill_rect l_chip_r.x l_chip_r.y l_chip_r.w l_chip_r.h clim_talmud/col_tosafot_tint)
+                (clim_topos/fill_rect l_chip_r.x l_chip_r.y 3 l_chip_r.h clim_talmud/col_tosafot)
+                (clim_talmud/border_rect l_chip_r.x l_chip_r.y l_chip_r.w l_chip_r.h 1 clim_talmud/col_tosafot)
+                lt]
+           r_d=medium/drawing
+             ? (not has_r) medium/empty
+             = rt=medium/drawing
+                 ? fonts
+                   > ./none medium/empty
+                   > {./some fs=_}
+                     = sh | clim_ui_text/shape_sans fs r_lbl 10 (sub chip_w 8) clim_talmud/col_rashi
+                     | clim_ui_text/center_in r_chip_r sh
+             | medium/group
+               [(clim_topos/fill_rect r_chip_r.x r_chip_r.y r_chip_r.w r_chip_r.h clim_talmud/col_rashi_tint)
+                (clim_topos/fill_rect (sub (add r_chip_r.x r_chip_r.w) 3) r_chip_r.y 3 r_chip_r.h clim_talmud/col_rashi)
+                (clim_talmud/border_rect r_chip_r.x r_chip_r.y r_chip_r.w r_chip_r.h 1 clim_talmud/col_rashi)
+                rt]
+         | medium/group [l_d r_d]
+       drw
+         | medium/group
+           [(clim_topos/fill_rect x y w tot_h bg_col)
+            (clim_topos/fill_rect x y w hdr_h hdr_col)
+            (clim_topos/fill_rect x (add y hdr_h) w 1 clim_talmud/col_border_strong)
+            (clim_talmud/border_rect x y w tot_h 2 bd_col)
+            txt_drw
+            chips_drw]
+       sel_hit | clim_topos/hit_region x y w tot_h "talmud" (clim_talmud/action_hit "select-passage" psg.idx psg.target)
+       lh_r    | clim_topos/hit_region l_chip_r.x l_chip_r.y l_chip_r.w l_chip_r.h "talmud" (clim_talmud/action_hit "open-left" psg.idx psg.target)
+       rh_r    | clim_topos/hit_region r_chip_r.x r_chip_r.y r_chip_r.w r_chip_r.h "talmud" (clim_talmud/action_hit "open-right" psg.idx psg.target)
+       h0=row[clim_topos/hit_region]
+         ? has_l [lh_r]
+         row[clim_topos/hit_region]/empty
+       h1=row[clim_topos/hit_region]
+         ? has_r (h0.snoc(rh_r))
+         h0
+       hits    | h1.snoc(sel_hit)
+     | (* drw tot_h hits)
+
+   + build_passage_card
+     \ psg=clim_talmud/passage x=nat y=nat w=nat is_sel=bool show_slide_chips=bool
+       fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
+     | clim_talmud/build_passage_card_labeled psg x y w is_sel show_slide_chips "Tosafot" "Rashi" fonts
+
+   ' === Desktop 3-Column Vilna Layout (>= 760pt) ===
+
+   + build_desktop_folio
+     \ pg=clim_talmud/page_data avail_w=nat sel_p=nat fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region] pys=row[nat]}
+     = pad_x   16
+       inner_w | if (gt avail_w 32) (sub avail_w 32) 720
+       side_w  | div (mul inner_w 26) 100
+       mid_w   | sub inner_w (mul side_w 2)
+       lx      pad_x
+       mx      | add lx side_w
+       rx      | add mx mid_w
+       mast_h  72
+       col_h   32
+       y0      | add mast_h (add col_h 12)
+       l_lbl   | clim_talmud/left_layer_label pg
+       r_lbl   | clim_talmud/right_layer_label pg
+       is_he_p | clim_talmud/is_hebrew pg.he_title
+       mid_hdr=str
+         ? is_he_p "MISHNAH & GEMARA"
+         "TREATISE · FOLIO"
+       mast_txt=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh  | clim_ui_text/shape_serif fs pg.title 22 (div (mul inner_w 65) 100) clim_topos/col_ink
+               he_sh | if is_he_p
+                         (clim_ui_text/shape_hebrew fs pg.he_title 22 (div inner_w 3) clim_topos/col_ink)
+                         (clim_ui_text/shape_mono fs pg.he_title 11 (div inner_w 3) clim_talmud/col_rashi)
+               d_sh  | clim_ui_text/shape_sans fs pg.description 11 inner_w clim_topos/col_ink_muted
+               cl_sh | clim_ui_text/shape_sans fs l_lbl 11 (sub side_w 16) clim_talmud/col_tosafot
+               cm_sh | clim_ui_text/shape_sans fs mid_hdr 11 (sub mid_w 16) clim_topos/col_ink
+               cr_sh | clim_ui_text/shape_sans fs r_lbl 11 (sub side_w 16) clim_talmud/col_rashi
+             | medium/group
+               [(clim_ui_text/at pad_x 12 t_sh)
+                (clim_ui_text/right_in (clim_wm/rect_i pad_x 10 inner_w 28) 0 he_sh)
+                (clim_ui_text/at pad_x 44 d_sh)
+                (clim_ui_text/center_in (clim_wm/rect_i lx mast_h side_w col_h) cl_sh)
+                (clim_ui_text/center_in (clim_wm/rect_i mx mast_h mid_w col_h) cm_sh)
+                (clim_ui_text/center_in (clim_wm/rect_i rx mast_h side_w col_h) cr_sh)]
+       ' Center column passages + recorded Y anchors
+       {* mid_y=_ p_drws=_ p_hits=_ p_ys=_}
+         % i=nat 0 cy=nat y0 drws=list[medium/drawing] ./nil
+           hs=row[clim_topos/hit_region] row[clim_topos/hit_region]/empty
+           ys=list[nat] ./nil
+         ^ {* nat row[medium/drawing] row[clim_topos/hit_region] row[nat]}
+         ? (ge i pg.passages.len) (* cy drws.row.rev hs ys.row.rev)
+         = psg pg.passages.at(i)
+           res | clim_talmud/build_passage_card_labeled psg (add mx 10) cy (sub mid_w 20) (eq i sel_p) ./false l_lbl r_lbl fonts
+           {* pd=_ ph=_ phs=_} res
+         | _ i.inc (add cy (add ph 14))
+             (list/cons[medium/drawing] pd drws) (hs.weld(phs)) (list/cons[nat] cy ys)
+       ' Left column (Tosafot) anchored to passage Y
+       {* left_y=_ l_drws=_ l_hits=_}
+         % i=nat 0 cy=nat y0 drws=list[medium/drawing] ./nil hits=list[clim_topos/hit_region] ./nil
+         ^ {* nat row[medium/drawing] row[clim_topos/hit_region]}
+         ? (ge i pg.left_glosses.len) (* cy drws.row.rev hits.row.rev)
+         = gl pg.left_glosses.at(i)
+           ay | if (lt gl.passage_idx p_ys.len) (p_ys.at(gl.passage_idx)) y0
+           gy | if (gt ay cy) ay cy
+           res | clim_talmud/build_gloss_card gl (add lx 6) gy (sub side_w 16) ./true (eq gl.passage_idx sel_p) fonts
+           {* gd=_ gh=_ ghr=_} res
+         | _ i.inc (add gy (add gh 12)) (list/cons[medium/drawing] gd drws) (list/cons[clim_topos/hit_region] ghr hits)
+       ' Right column (Rashi) anchored to passage Y
+       {* right_y=_ r_drws=_ r_hits=_}
+         % i=nat 0 cy=nat y0 drws=list[medium/drawing] ./nil hits=list[clim_topos/hit_region] ./nil
+         ^ {* nat row[medium/drawing] row[clim_topos/hit_region]}
+         ? (ge i pg.right_glosses.len) (* cy drws.row.rev hits.row.rev)
+         = gl pg.right_glosses.at(i)
+           ay | if (lt gl.passage_idx p_ys.len) (p_ys.at(gl.passage_idx)) y0
+           gy | if (gt ay cy) ay cy
+           res | clim_talmud/build_gloss_card gl (add rx 10) gy (sub side_w 16) ./false (eq gl.passage_idx sel_p) fonts
+           {* gd=_ gh=_ ghr=_} res
+         | _ i.inc (add gy (add gh 12)) (list/cons[medium/drawing] gd drws) (list/cons[clim_topos/hit_region] ghr hits)
+       m1    | if (gt left_y right_y) left_y right_y
+       m2    | if (gt mid_y m1) mid_y m1
+       tot_h | if (lt (add m2 32) 400) 400 (add m2 32)
+       col_body_h | sub tot_h mast_h
+       chrome=row[medium/drawing]
+         [(clim_topos/fill_rect 0 0 avail_w tot_h clim_topos/col_paper)
+          (clim_topos/fill_rect 0 0 avail_w mast_h clim_talmud/col_masthead)
+          (clim_topos/fill_rect 0 (sub mast_h 4) avail_w 1 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect 0 (sub mast_h 2) avail_w 2 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect lx mast_h side_w col_h clim_talmud/col_tosafot_tint)
+          (clim_topos/fill_rect mx mast_h mid_w col_h clim_topos/col_paper)
+          (clim_topos/fill_rect rx mast_h side_w col_h clim_talmud/col_rashi_tint)
+          (clim_topos/fill_rect lx mast_h side_w 3 clim_talmud/col_tosafot)
+          (clim_topos/fill_rect mx mast_h mid_w 3 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect rx mast_h side_w 3 clim_talmud/col_rashi)
+          (clim_topos/fill_rect 0 (add mast_h col_h) avail_w 2 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect mx mast_h 2 col_body_h clim_talmud/col_border_strong)
+          (clim_topos/fill_rect rx mast_h 2 col_body_h clim_talmud/col_border_strong)
+          mast_txt]
+       all_drws | chrome.weld(p_drws).weld(l_drws).weld(r_drws)
+       all_hits | l_hits.weld(r_hits).weld(p_hits)
+     | (* (medium/pinned (medium/group all_drws)) tot_h all_hits p_ys)
+
+   ' === Responsive Mobile Center Page (< 760pt) ===
+
+   + build_mobile_center
+     \ pg=clim_talmud/page_data avail_w=nat sel_p=nat fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region] pys=row[nat]}
+     = pad_x  14
+       inner_w | if (gt avail_w 28) (sub avail_w 28) 240
+       mast_h 66
+       bar_h  40
+       bar_y  | add mast_h 10
+       half_w | if (gt inner_w 8) (div (sub inner_w 8) 2) 120
+       l_btn  | clim_wm/rect_i pad_x bar_y half_w bar_h
+       r_btn  | clim_wm/rect_i (add pad_x (add half_w 8)) bar_y half_w bar_h
+       l_lbl  | clim_talmud/left_layer_label pg
+       r_lbl  | clim_talmud/right_layer_label pg
+       is_he_p | clim_talmud/is_hebrew pg.he_title
+       l_txt  | str/cat_all ["<  " l_lbl " (" pg.left_glosses.len.show ")"]
+       r_txt  | str/cat_all [r_lbl " (" pg.right_glosses.len.show ")  >"]
+       y0     | add bar_y (add bar_h 12)
+       mast_txt=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh  | clim_ui_text/shape_serif fs pg.title 19 (div (mul inner_w 68) 100) clim_topos/col_ink
+               he_sh | if is_he_p
+                         (clim_ui_text/shape_hebrew fs pg.he_title 20 (div inner_w 3) clim_topos/col_ink)
+                         (clim_ui_text/shape_mono fs pg.he_title 10 (div inner_w 3) clim_talmud/col_rashi)
+               d_sh  | clim_ui_text/shape_sans fs pg.description 11 inner_w clim_topos/col_ink_muted
+               lb_sh | clim_ui_text/shape_sans fs l_txt 12 (sub half_w 12) clim_talmud/col_tosafot
+               rb_sh | clim_ui_text/shape_sans fs r_txt 12 (sub half_w 12) clim_talmud/col_rashi
+             | medium/group
+               [(clim_ui_text/at pad_x 10 t_sh)
+                (clim_ui_text/right_in (clim_wm/rect_i pad_x 8 inner_w 26) 0 he_sh)
+                (clim_ui_text/at pad_x 40 d_sh)
+                (clim_ui_text/center_in l_btn lb_sh)
+                (clim_ui_text/center_in r_btn rb_sh)]
+       {* body_y=_ p_drws=_ p_hits=_ p_ys=_}
+         % i=nat 0 cy=nat y0 drws=list[medium/drawing] ./nil
+           hs=row[clim_topos/hit_region] row[clim_topos/hit_region]/empty
+           ys=list[nat] ./nil
+         ^ {* nat row[medium/drawing] row[clim_topos/hit_region] row[nat]}
+         ? (ge i pg.passages.len) (* cy drws.row.rev hs ys.row.rev)
+         = psg pg.passages.at(i)
+           res | clim_talmud/build_passage_card_labeled psg pad_x cy inner_w (eq i sel_p) ./true l_lbl r_lbl fonts
+           {* pd=_ ph=_ phs=_} res
+         | _ i.inc (add cy (add ph 12)) (list/cons[medium/drawing] pd drws) (hs.weld(phs)) (list/cons[nat] cy ys)
+       tot_h | if (lt (add body_y 28) 320) 320 (add body_y 28)
+       chrome=row[medium/drawing]
+         [(clim_topos/fill_rect 0 0 avail_w tot_h clim_topos/col_paper)
+          (clim_topos/fill_rect 0 0 avail_w mast_h clim_talmud/col_masthead)
+          (clim_topos/fill_rect 0 (sub mast_h 4) avail_w 1 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect 0 (sub mast_h 2) avail_w 2 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect l_btn.x l_btn.y l_btn.w l_btn.h clim_talmud/col_tosafot_tint)
+          (clim_topos/fill_rect l_btn.x l_btn.y 4 l_btn.h clim_talmud/col_tosafot)
+          (clim_talmud/border_rect l_btn.x l_btn.y l_btn.w l_btn.h 2 clim_talmud/col_border_strong)
+          (clim_topos/fill_rect r_btn.x r_btn.y r_btn.w r_btn.h clim_talmud/col_rashi_tint)
+          (clim_topos/fill_rect (sub (add r_btn.x r_btn.w) 4) r_btn.y 4 r_btn.h clim_talmud/col_rashi)
+          (clim_talmud/border_rect r_btn.x r_btn.y r_btn.w r_btn.h 2 clim_talmud/col_border_strong)
+          mast_txt]
+       bar_hits=row[clim_topos/hit_region]
+         [(clim_topos/hit_region l_btn.x l_btn.y l_btn.w l_btn.h "talmud" (clim_talmud/action_hit "open-left" sel_p pg.target))
+          (clim_topos/hit_region r_btn.x r_btn.y r_btn.w r_btn.h "talmud" (clim_talmud/action_hit "open-right" sel_p pg.target))]
+       all_drws | chrome.weld(p_drws)
+       all_hits | bar_hits.weld(p_hits)
+     | (* (medium/pinned (medium/group all_drws)) tot_h all_hits p_ys)
+
+   ' === Build & Pin All Layers (cached across animation frames!) ===
+
+   + build_layers
+     \ rev=nat pg=clim_talmud/page_data avail_w=nat sel_p=nat
+       fonts=maybe[clim_ui_text/font_set]
+     ^ clim_talmud/cached_layers
+     = is_desk | ge avail_w 760
+       dw      | clim_talmud/drawer_width avail_w
+       hh      clim_talmud/drawer_header_h
+       tall_h  2400
+       l_lbl   | clim_talmud/left_layer_label pg
+       r_lbl   | clim_talmud/right_layer_label pg
+     ? is_desk
+       = df | clim_talmud/build_desktop_folio pg avail_w sel_p fonts
+         {* dd=_ dh=_ dhs=_ dpys=_} df
+       | clim_talmud/cached_layers rev pg.target avail_w sel_p fonts.is_some ./true
+           pg.title l_lbl r_lbl dpys
+           dd dh dhs
+           medium/empty 0 row[clim_topos/hit_region]/empty
+           medium/empty 0 row[clim_topos/hit_region]/empty
+           pg.left_glosses.len pg.right_glosses.len
+           medium/empty medium/empty
+           medium/empty medium/empty medium/empty
+           medium/empty medium/empty medium/empty
+     = cf | clim_talmud/build_mobile_center pg avail_w sel_p fonts
+       {* cd=_ ch=_ chs=_ cpys=_} cf
+       lf | clim_talmud/build_drawer_stream pg.left_glosses dw ./true sel_p fonts
+       {* ld=_ lh=_ lhs=_} lf
+       rf | clim_talmud/build_drawer_stream pg.right_glosses dw ./false sel_p fonts
+       {* rd=_ rh=_ rhs=_} rf
+       close_r | clim_wm/rect_i (sub dw 74) 9 62 30
+       is_he_p | clim_talmud/is_hebrew pg.he_title
+       ' Pre-shape static drawer header text ONCE (zero HarfBuzz per slide frame!)
+       l_hdr_txt=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh  | clim_ui_text/shape_sans fs l_lbl 12 135 clim_talmud/col_tosafot
+               sub_d=medium/drawing
+                 ? is_he_p
+                   = he_sh | clim_ui_text/shape_hebrew fs "תוספות" 15 90 clim_topos/col_ink
+                   | clim_ui_text/left_in (clim_wm/rect_i 106 0 90 hh) 0 he_sh
+                 = m_sh | clim_ui_text/shape_mono fs "LOCKED" 9 72 clim_topos/col_ink_muted
+                 | clim_ui_text/left_in (clim_wm/rect_i 154 0 72 hh) 0 m_sh
+               cl_sh | clim_ui_text/shape_sans fs "Close" 11 54 clim_topos/col_ink
+             | medium/pinned
+                 (medium/group
+                   [(clim_ui_text/left_in (clim_wm/rect_i 12 0 140 hh) 4 t_sh)
+                    sub_d
+                    (clim_ui_text/center_in close_r cl_sh)])
+       r_hdr_txt=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh  | clim_ui_text/shape_sans fs r_lbl 12 135 clim_talmud/col_rashi
+               sub_d=medium/drawing
+                 ? is_he_p
+                   = he_sh | clim_ui_text/shape_hebrew fs "רש״י" 15 80 clim_topos/col_ink
+                   | clim_ui_text/left_in (clim_wm/rect_i 82 0 90 hh) 0 he_sh
+                 = m_sh | clim_ui_text/shape_mono fs "LOCKED" 9 72 clim_topos/col_ink_muted
+                 | clim_ui_text/left_in (clim_wm/rect_i 154 0 72 hh) 0 m_sh
+               cl_sh | clim_ui_text/shape_sans fs "Close" 11 54 clim_topos/col_ink
+             | medium/pinned
+                 (medium/group
+                   [(clim_ui_text/left_in (clim_wm/rect_i 14 0 140 hh) 4 t_sh)
+                    sub_d
+                    (clim_ui_text/center_in close_r cl_sh)])
+       handles_d
+         | medium/pinned
+             (medium/group
+               [(clim_topos/fill_rect 0 0 6 88 clim_talmud/col_tosafot)
+                (clim_topos/fill_rect 6 0 2 88 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect (if (gt avail_w 6) (sub avail_w 6) 0) 0 6 88 clim_talmud/col_rashi)
+                (clim_topos/fill_rect (if (gt avail_w 8) (sub avail_w 8) 0) 0 2 88 clim_talmud/col_border_strong)])
+       scrim_d
+         | medium/pinned (clim_topos/fill_rect 0 0 avail_w tall_h (clim_topos/rgba8 28 26 23 1))
+       l_bg_d
+         | medium/pinned
+             (medium/group
+               [(clim_topos/fill_rect dw 0 8 tall_h (clim_topos/rgba8 28 26 23 40))
+                (clim_topos/fill_rect 0 0 dw tall_h clim_talmud/col_drawer_bg)])
+       l_chr_d
+         | medium/pinned
+             (medium/group
+               [(clim_topos/fill_rect 0 0 dw hh clim_talmud/col_tosafot_tint)
+                (clim_topos/fill_rect 0 0 dw 3 clim_talmud/col_tosafot)
+                (clim_topos/fill_rect 0 (sub hh 2) dw 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect close_r.x close_r.y close_r.w close_r.h clim_topos/col_paper)
+                (clim_talmud/border_rect close_r.x close_r.y close_r.w close_r.h 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect (sub dw 7) 0 4 tall_h clim_talmud/col_tosafot)
+                (clim_topos/fill_rect (sub dw 3) 0 3 tall_h clim_talmud/col_border_strong)
+                l_hdr_txt])
+       r_sh_d
+         | medium/transform (geom/translate (geom/neg_int 8) geom/zero)
+             (clim_topos/fill_rect 0 0 8 tall_h (clim_topos/rgba8 28 26 23 40))
+       r_bg_d
+         | medium/pinned
+             (medium/group
+               [r_sh_d
+                (clim_topos/fill_rect 0 0 dw tall_h clim_talmud/col_drawer_bg)])
+       r_chr_d
+         | medium/pinned
+             (medium/group
+               [(clim_topos/fill_rect 0 0 dw hh clim_talmud/col_rashi_tint)
+                (clim_topos/fill_rect 0 0 dw 3 clim_talmud/col_rashi)
+                (clim_topos/fill_rect 0 (sub hh 2) dw 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect close_r.x close_r.y close_r.w close_r.h clim_topos/col_paper)
+                (clim_talmud/border_rect close_r.x close_r.y close_r.w close_r.h 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect 0 0 3 tall_h clim_talmud/col_border_strong)
+                (clim_topos/fill_rect 3 0 4 tall_h clim_talmud/col_rashi)
+                r_hdr_txt])
+     | clim_talmud/cached_layers rev pg.target avail_w sel_p fonts.is_some ./false
+         pg.title l_lbl r_lbl cpys
+         cd ch chs ld lh lhs rd rh rhs
+         pg.left_glosses.len pg.right_glosses.len
+         handles_d scrim_d l_bg_d l_chr_d l_hdr_txt r_bg_d r_chr_d r_hdr_txt
+
+   ' === Zero-Cost Per-Frame Responsive Compositor (60-120fps slide!) ===
+
+   + signed_to_int_x
+     \ s=geom/scalar
+     ^ geom/scalar
+     = px | div s.magnitude s.denominator
+     | if s.negative (geom/neg_int px) (geom/int px)
+
+   + compose_responsive_scopes
+     ' Produces hardware-shifted GPU scopes for 60-120fps slide & scroll with
+     ' ZERO per-frame prepare, ZERO byte-packing, and ZERO GPU heap churn!
+     ' Left and right commentary sidebars are scroll-locked to main scroll_y.
+     \ lay=clim_talmud/cached_layers d=clim_talmud/drawer_state
+       scroll_y=nat body_r=clim_wm/rect_i
+     ^ row[clim_render/gpu_scope]
+     = clip_body | clim_theme/rect_i body_r.x body_r.y body_r.w body_r.h
+       bx        | geom/int body_r.x
+       by        | geom/int body_r.y
+     ? lay.is_desktop
+       = sy_t | geom/sub by (geom/int scroll_y)
+       [(clim_render/shifted_scope "talmud:desktop" lay.center_drw bx sy_t (./some clip_body))]
+     = dw        | clim_talmud/drawer_width body_r.w
+       hh        clim_talmud/drawer_header_h
+       content_h | if (gt body_r.h hh) (sub body_r.h hh) 80
+       clip_sub  | clim_theme/rect_i body_r.x (add body_r.y hh) body_r.w content_h
+       pf        | clim_talmud/s_to_f32 d.pos
+       apf       | f32_abs pf
+       p_vis     | f32_min apf (f32_from_rat 0 104 100)
+       par_px    | f32_to_nat (f32_mul apf (f32_from_nat 20))
+       par_s     | if d.pos.negative (geom/neg_int par_px) (geom/int par_px)
+       off_x     | geom/neg_int 100000
+       show_h    | eq (f32_le apf (f32_from_rat 0 12 100)) 1
+       hy        | if (gt body_r.h 88) (div (sub body_r.h 88) 2) 40
+       a_raw     | f32_to_nat (f32_mul p_vis (f32_from_nat 112))
+       alpha     | if (gt a_raw 115) 115 a_raw
+       scrim_col | clim_topos/rgba8 28 26 23 (if (gt alpha 1) alpha 1)
+       vis_eps   | f32_from_rat 0 3 1000
+       shown_px  | f32_to_nat (f32_mul p_vis (f32_from_nat dw))
+       ' Left Drawer (scroll-locked to center scroll_y) when pos > 0
+       left_vis  | and (not d.pos.negative) (eq (f32_lt vis_eps pf) 1)
+       dsc_l     | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_r.h lay.left_h content_h
+       dx_l=geom/scalar
+         ? (not left_vis) off_x
+         ? (ge shown_px dw) (geom/add bx (geom/int (sub shown_px dw)))
+         | geom/sub bx (geom/int (sub dw shown_px))
+       dy_l      | geom/sub (geom/int (add body_r.y hh)) (geom/int dsc_l)
+       ' Right Drawer (scroll-locked to center scroll_y) when pos < 0
+       right_vis | and d.pos.negative (eq (f32_lt vis_eps apf) 1)
+       dsc_r     | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_r.h lay.right_h content_h
+       dx_r=geom/scalar
+         ? (not right_vis) off_x
+         ? (ge body_r.w shown_px) (geom/add bx (geom/int (sub body_r.w shown_px)))
+         | geom/sub bx (geom/int (sub shown_px body_r.w))
+       dy_r      | geom/sub (geom/int (add body_r.y hh)) (geom/int dsc_r)
+     [(clim_render/shifted_scope "talmud:center" lay.center_drw
+         (geom/add bx par_s) (geom/sub by (geom/int scroll_y)) (./some clip_body))
+      (clim_render/shifted_scope "talmud:handles" lay.handles_drw
+         (if show_h bx off_x) (geom/int (add body_r.y hy)) (./some clip_body))
+      (clim_render/tinted_scope "talmud:scrim" lay.scrim_drw
+         (if (gt alpha 1) bx off_x) by (./some clip_body) (./some scrim_col))
+      (clim_render/shifted_scope "talmud:left_bg" lay.left_bg_drw
+         dx_l by (./some clip_body))
+      (clim_render/shifted_scope "talmud:left_body" lay.left_drw
+         dx_l dy_l (./some clip_sub))
+      (clim_render/shifted_scope "talmud:left_chrome" lay.left_chrome_drw
+         dx_l by (./some clip_body))
+      (clim_render/shifted_scope "talmud:right_bg" lay.right_bg_drw
+         dx_r by (./some clip_body))
+      (clim_render/shifted_scope "talmud:right_body" lay.right_drw
+         dx_r dy_r (./some clip_sub))
+      (clim_render/shifted_scope "talmud:right_chrome" lay.right_chrome_drw
+         dx_r by (./some clip_body))]
+
+   + compose_responsive
+     \ lay=clim_talmud/cached_layers d=clim_talmud/drawer_state
+       scroll_y=nat body_w=nat body_h=nat fonts=maybe[clim_ui_text/font_set]
+     ^ medium/drawing
+     ? lay.is_desktop
+       = mat | geom/translate geom/zero (geom/neg_int scroll_y)
+       | medium/transform mat lay.center_drw
+     = dw      | clim_talmud/drawer_width body_w
+       pf      | clim_talmud/s_to_f32 d.pos
+       apf     | f32_abs pf
+       p_vis   | f32_min apf (f32_from_rat 0 104 100)
+       par_px  | f32_to_nat (f32_mul apf (f32_from_nat 20))
+       par_s   | if d.pos.negative (geom/neg_int par_px) (geom/int par_px)
+       c_mat   | geom/translate par_s (geom/neg_int scroll_y)
+       center  | medium/transform c_mat lay.center_drw
+       ' Edge pull-handle affordances when closed
+       handles=medium/drawing
+         ? (eq (f32_lt (f32_from_rat 0 12 100) apf) 1) medium/empty
+         = hy | if (gt body_h 88) (div (sub body_h 88) 2) 40
+         | medium/transform (geom/translate geom/zero (geom/int hy)) lay.handles_drw
+       ' Smooth opacity scrim tracking |pos|
+       a_raw   | f32_to_nat (f32_mul p_vis (f32_from_nat 112))
+       alpha   | if (gt a_raw 115) 115 a_raw
+       scrim=medium/drawing
+         ? (le alpha 1) medium/empty
+         | clim_topos/fill_rect 0 0 body_w body_h (clim_topos/rgba8 28 26 23 alpha)
+       hh      clim_talmud/drawer_header_h
+       content_h | if (gt body_h hh) (sub body_h hh) 80
+       vis_eps | f32_from_rat 0 3 1000
+       shown   | f32_to_nat (f32_mul p_vis (f32_from_nat dw))
+       ' Left Drawer (scroll-locked to center scroll_y) when pos > 0
+       left_panel=medium/drawing
+         ? (or d.pos.negative (eq (f32_le pf vis_eps) 1)) medium/empty
+         = dsc | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_h lay.left_h content_h
+           dx_s=geom/scalar
+             ? (ge shown dw) (geom/int (sub shown dw))
+             | geom/neg_int (sub dw shown)
+           close_r | clim_wm/rect_i (sub dw 74) 9 62 30
+           body_clip | clim_theme/rect_i 0 hh dw content_h
+           body_t    | geom/translate geom/zero (geom/sub (geom/int hh) (geom/int dsc))
+           panel
+             | medium/group
+               [(clim_topos/fill_rect dw 0 8 body_h (clim_topos/rgba8 28 26 23 40))
+                (clim_topos/fill_rect 0 0 dw body_h clim_talmud/col_drawer_bg)
+                (medium/clip body_clip (medium/transform body_t lay.left_drw))
+                (clim_topos/fill_rect 0 0 dw hh clim_talmud/col_tosafot_tint)
+                (clim_topos/fill_rect 0 0 dw 3 clim_talmud/col_tosafot)
+                (clim_topos/fill_rect 0 (sub hh 2) dw 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect close_r.x close_r.y close_r.w close_r.h clim_topos/col_paper)
+                (clim_talmud/border_rect close_r.x close_r.y close_r.w close_r.h 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect (sub dw 7) 0 4 body_h clim_talmud/col_tosafot)
+                (clim_topos/fill_rect (sub dw 3) 0 3 body_h clim_talmud/col_border_strong)
+                lay.left_hdr_txt]
+         | medium/transform (geom/translate dx_s geom/zero) panel
+       ' Right Drawer (scroll-locked to center scroll_y) when pos < 0
+       right_panel=medium/drawing
+         ? (or (not d.pos.negative) (eq (f32_le apf vis_eps) 1)) medium/empty
+         = dsc | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_h lay.right_h content_h
+           dx_s=geom/scalar
+             ? (ge body_w shown) (geom/int (sub body_w shown))
+             | geom/neg_int (sub shown body_w)
+           close_r | clim_wm/rect_i (sub dw 74) 9 62 30
+           body_clip | clim_theme/rect_i 0 hh dw content_h
+           body_t    | geom/translate geom/zero (geom/sub (geom/int hh) (geom/int dsc))
+           panel
+             | medium/group
+               [(clim_topos/fill_rect 0 0 dw body_h clim_talmud/col_drawer_bg)
+                (medium/clip body_clip (medium/transform body_t lay.right_drw))
+                (clim_topos/fill_rect 0 0 dw hh clim_talmud/col_rashi_tint)
+                (clim_topos/fill_rect 0 0 dw 3 clim_talmud/col_rashi)
+                (clim_topos/fill_rect 0 (sub hh 2) dw 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect close_r.x close_r.y close_r.w close_r.h clim_topos/col_paper)
+                (clim_talmud/border_rect close_r.x close_r.y close_r.w close_r.h 2 clim_talmud/col_border_strong)
+                (clim_topos/fill_rect 0 0 3 body_h clim_talmud/col_border_strong)
+                (clim_topos/fill_rect 3 0 4 body_h clim_talmud/col_rashi)
+                lay.right_hdr_txt]
+           sh_x | geom/sub dx_s (geom/int 8)
+           shadow | medium/transform (geom/translate sh_x geom/zero)
+                      (clim_topos/fill_rect 0 0 8 body_h (clim_topos/rgba8 28 26 23 40))
+         | medium/group [shadow (medium/transform (geom/translate dx_s geom/zero) panel)]
+     | medium/group [center handles scrim left_panel right_panel]
+
+   ' === Responsive Hit Testing (Drawers + Scrim + Edge Handles + Center Page) ===
+
+   + hit_test_responsive
+     \ lay=clim_talmud/cached_layers d=clim_talmud/drawer_state
+       lx=nat ly_view=nat scroll_y=nat body_w=nat body_h=nat
+     ^ maybe[clim_talmud/action_hit]
+     ? lay.is_desktop
+       ? (clim_topos/hit_test lay.center_hits lx (add ly_view scroll_y))
+         > ./none ./none
+         > {./some hr=_} (fit[clim_talmud/action_hit] hr.payload)
+     = dw | clim_talmud/drawer_width body_w
+       hh clim_talmud/drawer_header_h
+       content_h | if (gt body_h hh) (sub body_h hh) 80
+     ' 1. Left drawer open?
+     ? (geom/lt (geom/make_scalar ./false 40 100) d.pos)
+       ? (ge lx dw)
+         | ./some (clim_talmud/action_hit "close-drawer" d.selected_passage lay.target)
+       ? (lt ly_view hh)
+         ? (ge lx (sub dw 80))
+           | ./some (clim_talmud/action_hit "close-drawer" d.selected_passage lay.target)
+         ./none
+       = dsc | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_h lay.left_h content_h
+         dy  | add (sub ly_view hh) dsc
+       ? (clim_topos/hit_test lay.left_hits lx dy)
+         > ./none ./none
+         > {./some hr=_} (fit[clim_talmud/action_hit] hr.payload)
+     ' 2. Right drawer open?
+     ? (geom/lt d.pos (geom/make_scalar ./true 40 100))
+       = rx0 | if (gt body_w dw) (sub body_w dw) 0
+       ? (lt lx rx0)
+         | ./some (clim_talmud/action_hit "close-drawer" d.selected_passage lay.target)
+       = dlx | sub lx rx0
+       ? (lt ly_view hh)
+         ? (ge dlx (sub dw 80))
+           | ./some (clim_talmud/action_hit "close-drawer" d.selected_passage lay.target)
+         ./none
+       = dsc | clim_talmud/synced_drawer_scroll scroll_y lay.center_h body_h lay.right_h content_h
+         dy  | add (sub ly_view hh) dsc
+       ? (clim_topos/hit_test lay.right_hits dlx dy)
+         > ./none ./none
+         > {./some hr=_} (fit[clim_talmud/action_hit] hr.payload)
+     ' 3. Edge pull-handle taps on center view
+     = hy | if (gt body_h 88) (div (sub body_h 88) 2) 40
+     ? (and (ge ly_view hy) (le ly_view (add hy 88)))
+       ? (le lx 18) (./some (clim_talmud/action_hit "open-left" d.selected_passage lay.target))
+       ? (ge lx (sub body_w 18)) (./some (clim_talmud/action_hit "open-right" d.selected_passage lay.target))
+       ? (clim_topos/hit_test lay.center_hits lx (add ly_view scroll_y))
+         > ./none ./none
+         > {./some hr=_} (fit[clim_talmud/action_hit] hr.payload)
+     ' 4. Normal center page hits
+     ? (clim_topos/hit_test lay.center_hits lx (add ly_view scroll_y))
+       > ./none ./none
+       > {./some hr=_} (fit[clim_talmud/action_hit] hr.payload)

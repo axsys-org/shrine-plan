@@ -1,0 +1,198 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/native
+-* '/clim/text
+-* '/clim/render
+-* '/clim/host
+-* '/clim/editor
+-* '/clim/ui/text
+
+ + clim_gpu_tests
+   + editor_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = init | clim_editor/make_state (clim_native/bar_str "Hello world") 1
+       st1  | clim_editor_native/replace init (clim_editor/selection 5 11)
+                (clim_native/bar_str " Foil")
+       st2  | clim_editor_native/backspace st1
+       st3  | clim_editor/undo st2
+       st4  | clim_editor/redo st3
+       st5  | clim_editor_native/commit st3 (clim_native/bar_str "Hello Shrine")
+                (clim_editor/selection 12 12)
+       req  | clim_editor/save_request st5 "doc.foil"
+       st6  | clim_editor/saved st5 req 2
+       ' ICU TextAnalyze directly via clim_paragraph/analyze
+       an   | clim_paragraph/analyze (clim_native/bar_str "Hello\nworld")
+                (clim_native/bar_str "en") 0 ./none
+     *
+       | testing/text "editor replace produces 'Hello Foil'"
+         "Hello Foil" (clim_native/unbar_str st1.text)
+       | testing/true "editor dirty after edit" st1.dirty
+       | testing/text "editor backspace removes last char"
+         "Hello Foi" (clim_native/unbar_str st2.text)
+       | testing/text "editor undo restores 'Hello Foil'"
+         "Hello Foil" (clim_native/unbar_str st3.text)
+       | testing/text "editor redo reapplies backspace"
+         "Hello Foi" (clim_native/unbar_str st4.text)
+       | testing/text "editor native commit diffs cleanly"
+         "Hello Shrine" (clim_native/unbar_str st5.text)
+       | testing/false "editor saved clears dirty flag" st6.dirty
+       | testing/true "ICU analyze finds grapheme boundaries" (gt an.graphemes.len 5)
+       | testing/true "ICU analyze finds mandatory line break" (gt an.breaks.len 1)
+
+   + metal_offscreen_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;ctx    | clim_native/resource "FontCreate" row[nat]/empty row[any]/empty
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       bg_r    | geom/make_rect geom/zero geom/zero (geom/int 64) (geom/int 64)
+       bg_col  | medium/rgba_bytes 240 232 216 255
+       sq_r    | geom/make_rect (geom/int 16) (geom/int 16) (geom/int 32) (geom/int 32)
+       sq_col  | medium/rgba_bytes 200 48 40 255
+       hl_r    | geom/make_rect (geom/int 0) (geom/int 60) (geom/int 64) (geom/int 2)
+       hl_col  | medium/rgba_bytes 30 80 180 255
+       scene
+         | medium/group
+           [(medium/fill_rect bg_r bg_col)
+            (medium/opacity (geom/make_scalar ./false 1 2)
+              (medium/fill_rect sq_r sq_col))
+            (medium/hairline hl_r hl_col)]
+       ;pixels | clim_render/render dev pso ctx 64 64 geom/one scene
+     ; (Seq pixels 0)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     ; (clim_native/unit "FontDestroy" [ctx] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats"
+                    row[nat]/empty row[any]/empty)
+       ' Sample pixel (4, 4) = background (bg_col), pixel (32, 32) = blended crimson
+       off_bg | mul 4 (add 4 (mul 4 64))
+       off_sq | mul 4 (add 32 (mul 32 64))
+       bg_r_px | load8 off_bg pixels
+       bg_a_px | load8 (add off_bg 3) pixels
+       sq_r_px | load8 off_sq pixels
+       sq_b_px | load8 (add off_sq 2) pixels
+       px_len  | clim_native/bar_size pixels
+       leaks_zero
+         | and (eq stats.len 3)
+           (and (eq stats.at(0) 0) (and (eq stats.at(1) 0) (eq stats.at(2) 0)))
+     *
+       | testing/nat "offscreen Metal readback size == 64*64*4" 16384 px_len
+       | testing/true "background pixel alpha == 255" (eq bg_a_px 255)
+       | testing/true "background pixel red > 200" (gt bg_r_px 200)
+       | testing/true "blended crimson square red > blue" (gt sq_r_px sq_b_px)
+       | testing/true "GfxResourceStats == [0 0 0] after Metal render" leaks_zero
+
+   + glyph_atlas_and_cache_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       ink     | medium/rgba_bytes 28 26 23 255
+       paper   | medium/rgba_bytes 253 252 250 255
+       ' Repeated letters ("eeeeee aaaaaa") verify mode-6 shared glyph outline atlas dedup!
+       ;sh1    | clim_ui_text/shape_sans fonts "Shrine Spatial Desktop: eeeeee aaaaaa" 16 400 ink
+       ;sh_tr  | clim_ui_text/shape_sans fonts "Very long archival title that must truncate cleanly" 16 110 ink
+       bg_r    | geom/make_rect geom/zero geom/zero (geom/int 320) (geom/int 64)
+       scene1  | medium/group [(medium/fill_rect bg_r paper) (clim_ui_text/at 12 16 sh1)]
+       raster
+         \ ps=row[clim_render/primitive]
+         ^ clim_render/layer_pixels
+         | clim_render/layer_pixels/cpu 320 64 1
+       prims1  | clim_render/prepare fonts.ctx raster geom/identity row[clim_render/clip_entry]/empty scene1
+       ' Frame 1: cold upload builds shared glyph atlas
+       ;u1     | clim_render/upload_cached dev prims1 320 64 clim_render/empty_cache
+       c1      u1.cache
+       ' Frame 2: identical scene reuses persistent GPU heap with 0 allocations!
+       ;u2     | clim_render/upload_cached dev prims1 320 64 c1
+       c2      u2.cache
+       ' Frame 3: render full text scene to pixels and verify dark glyph ink
+       ;px     | clim_render/render dev pso fonts.ctx 320 64 geom/one scene1
+     ; (Seq px 0)
+     ; (clim_render/release_cache c2)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+       has_dark_glyph=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i (mul 320 64)) ./false
+         = r | load8 (mul i 4) px
+         ? (lt r 120) ./true
+         | _ i.inc
+     *
+       | testing/true "HarfBuzz shaped text has positive advance" (gt sh1.advance_w 100)
+       | testing/true "Binary-search truncation fits within max_width=110" (le sh_tr.advance_w 110)
+       | testing/true "Mode-6 shared atlas deduplicated repeated glyph blobs"
+           (and (gt c1.unique_blobs 0) (lt c1.unique_blobs prims1.len))
+       | testing/false "Cold frame 1 allocates GPU heap" c1.heap_reused
+       | testing/true "Warm frame 2 reuses persistent GPU heap (0 allocs)" c2.heap_reused
+       | testing/true "Rendered HarfBuzz glyphs contain dark ink pixels" has_dark_glyph
+       | testing/true "Zero GPU resource leaks after release_cache [0 0 0]" (equal stats [0 0 0])
+
+   + scoped_cache_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;dev   | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;fonts | clim_ui_text/open_default_fonts 0
+       ink    | medium/rgba_bytes 28 26 23 255
+       paper  | medium/rgba_bytes 253 252 250 255
+       accent | medium/rgba_bytes 178 58 38 255
+       bg_d   | medium/fill_rect (geom/make_rect geom/zero geom/zero (geom/int 320) (geom/int 120)) paper
+       ;sh_a  | clim_ui_text/shape_sans fonts "Window Alpha: unchanged scope" 14 260 ink
+       ;sh_b1 | clim_ui_text/shape_sans fonts "Window Beta: frame 1" 14 260 accent
+       ;sh_b2 | clim_ui_text/shape_sans fonts "Window Beta: dragged frame 3" 14 260 accent
+       win_a  | medium/group [(medium/fill_rect (geom/make_rect (geom/int 10) (geom/int 10) (geom/int 140) (geom/int 90)) paper)
+                              (clim_ui_text/at 16 24 sh_a)]
+       win_b1 | medium/group [(medium/fill_rect (geom/make_rect (geom/int 160) (geom/int 10) (geom/int 140) (geom/int 90)) paper)
+                              (clim_ui_text/at 166 24 sh_b1)]
+       win_b2 | medium/group [(medium/fill_rect (geom/make_rect (geom/int 180) (geom/int 20) (geom/int 140) (geom/int 90)) paper)
+                              (clim_ui_text/at 186 34 sh_b2)]
+       sc1=row[{* str medium/drawing}] [(* "bg" bg_d) (* "win:a" win_a) (* "win:b" win_b1)]
+       sc3=row[{* str medium/drawing}] [(* "bg" bg_d) (* "win:a" win_a) (* "win:b" win_b2)]
+       raster
+         \ ps=row[clim_render/primitive]
+         ^ clim_render/layer_pixels
+         | clim_render/layer_pixels/cpu 320 120 1
+       ' Frame 1: cold scoped upload
+       ;r1 | clim_render/upload_scoped dev fonts.ctx raster geom/identity sc1 320 120 clim_render/empty_scoped_cache
+       c1  r1.cache
+       ' Frame 2: identical scopes -> full heap reuse (0 GPU allocs)
+       ;r2 | clim_render/upload_scoped dev fonts.ctx raster geom/identity sc1 320 120 c1
+       c2  r2.cache
+       ' Frame 3: only win:b changed -> 2 of 3 scopes reused with zero prepare/pack!
+       ;r3 | clim_render/upload_scoped dev fonts.ctx raster geom/identity sc3 320 120 c2
+       c3  r3.cache
+     ; (clim_render/release_scoped_cache c3)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     *
+       | testing/nat  "Cold scoped frame 1 reuses 0 scopes" c1.scopes_reused 0
+       | testing/true "Warm scoped frame 2 reuses persistent GPU heap" c2.heap_reused
+       | testing/nat  "Warm scoped frame 2 reuses all 3 scopes" c2.scopes_reused 3
+       | testing/false "Partial-update frame 3 reallocates GPU heap" c3.heap_reused
+       | testing/nat  "Partial-update frame 3 skips prepare/pack for 2 unchanged scopes" c3.scopes_reused 2
+       | testing/true "Partial-update frame 3 reused > 10 unchanged primitives" (gt c3.prims_reused 10)
+       | testing/true "Zero GPU resource leaks after release_scoped_cache [0 0 0]" (equal stats [0 0 0])
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "CLIM piece-table editor and ICU text analysis"
+       clim_gpu_tests/editor_checks
+     | testing/case "CLIM Metal offscreen GPU rendering"
+       clim_gpu_tests/metal_offscreen_checks
+     | testing/case "CLIM HarfBuzz typography, mode-6 glyph atlas dedup and persistent GPU arena"
+       clim_gpu_tests/glyph_atlas_and_cache_checks
+     | testing/case "CLIM scoped structural-sharing GPU cache (partial-window reuse)"
+       clim_gpu_tests/scoped_cache_checks
