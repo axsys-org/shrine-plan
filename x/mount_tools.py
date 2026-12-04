@@ -9,49 +9,11 @@ import socket
 import sys
 import tempfile
 
-from eden_mounts import catalog as read_catalog, select
+from eden_mounts import catalog, select
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = re.compile(r'[a-z][a-z0-9_-]*\Z')
 MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\Z')
-
-
-def catalog(extras):
-    """The mounts of a folder, each descriptor checked as the world checks it (describe in src/reaver/eden.rvr), so
-    that an authoring tool refuses a descriptor before it writes one the world would refuse."""
-    found = read_catalog(extras)
-    for mount in found.values():
-        path, data = mount.root / 'mount.json', mount.manifest
-        name = data.get('name')
-        if data.get('version') != 1 or name != path.parent.name or not re.fullmatch(r'[a-z][a-z0-9_-]*', name or ''):
-            raise ValueError(f'Invalid mount descriptor: {path}')
-        if not isinstance(data.get('dependencies', []), list) or any(
-                not isinstance(dep, str) or not re.fullmatch(r'[a-z][a-z0-9_-]*', dep)
-                for dep in data.get('dependencies', [])):
-            raise ValueError(f'{name}: invalid dependencies')
-        for route in data.get('routes', []):
-            if not isinstance(route, str) or not route.startswith('/') or '?' in route or '#' in route:
-                raise ValueError(f'{name}: invalid route prefix')
-        for key in ('modules', 'assets'):
-            if not isinstance(data.get(key, {}), dict):
-                raise ValueError(f'{name}: {key} must be an object')
-        if any(not re.fullmatch(r'[A-Za-z0-9_/-]+', module) or '..' in module
-               for module in data.get('modules', {})):
-            raise ValueError(f'{name}: invalid logical module name')
-        leaves = list(data.get('modules', {}).values()) + list(data.get('assets', {}).values())
-        for unit in data.get('grove', []):
-            leaves.extend(unit['files'])
-        for leaf in leaves:
-            if not isinstance(leaf, str) or Path(leaf).name != leaf or leaf in ('.', '..'):
-                raise ValueError(f'{name}: mount files must be flat: {leaf!r}')
-        for key in ('activate', 'http', 'start', 'terminal', 'publish', 'install'):
-            hook = data.get(key)
-            if hook and (not isinstance(hook, dict) or
-                         not isinstance(hook.get('module'), str) or not hook['module'] or
-                         not isinstance(hook.get('entry'), list) or not hook['entry'] or
-                         not all(isinstance(part, str) and part for part in hook['entry'])):
-                raise ValueError(f'{name}: invalid {key} entrypoint')
-    return found
 
 
 def leaf_name(value):
@@ -164,7 +126,7 @@ def create(extras, name, kind='grove', dependencies=(), terminal=False):
             (staged / 'cli.foil').write_text(terminal_template())
         (staged / 'mount.json').write_text(json.dumps(data, indent=2) + '\n')
         (staged / 'README.md').write_text(f'# {name}\n\nStart from the core checkout:\n\n'
-            f'```sh\nx/eden --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
+            f'```sh\nx/eden-host --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
             f'After editing registered source files: `x/reload-mount {name}`.\n'
             'Manifest registration changes require an Eden restart.\n')
         staged.rename(folder)

@@ -1,6 +1,5 @@
-"""What the launcher does for mounts on the host: run their host hooks and give the runtime its file table."""
+"""What the launcher reads of mounts: their folders, for the runtime's file table and for staging."""
 from dataclasses import dataclass
-import importlib.util
 import json
 from pathlib import Path
 
@@ -29,14 +28,14 @@ class Mount:
 
 
 def catalog(root):
-    """Every mount in a folder of mounts, by name, with what its descriptor says. The launcher reads a descriptor
-    only to prepare the host. The world reads the same file and judges it."""
+    """Every mount in a folder of mounts, by name, with what its descriptor says. The world reads the same file
+    and judges it."""
     return {path.parent.name: Mount(path.parent.name, path.parent, json.loads(path.read_text()))
             for path in sorted((Path(root).resolve() / 'mounts').glob('*/mount.json'))}
 
 
 def select(root, names):
-    """The mounts that a launch prepares on the host, a dependency before its consumer."""
+    """The named mounts and the mounts they depend on, a dependency before its consumer."""
     available = catalog(root)
     active, order = [], []
     def visit(name):
@@ -53,44 +52,20 @@ def select(root, names):
         order.append(available[name])
     for name in names:
         visit(name)
-    for mount in order:
-        host = hook_module(mount)
-        if host and hasattr(host, 'validate'):
-            host.validate(mount.manifest)
     return order
 
 
-def hook_module(mount):
-    name = mount.manifest.get('host')
-    if not name:
+def held_world(world):
+    """What a kept world says of itself. The world writes io/eden/world once it is saved: its name, its port and
+    its mounts. The launcher keeps no record of its own."""
+    path = Path(world) / 'io/eden/world' if world else None
+    if not path or not path.is_file():
         return None
-    if Path(name).name != name:
-        raise ValueError(f'{mount.name}: host entrypoint must be in the flat bag')
-    spec = importlib.util.spec_from_file_location('eden_extra_' + mount.name, mount.root / name)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def prepare(mounts, work, check, cleanup, context):
-    """Host hooks own their build/companion lifecycle through an ExitStack."""
-    result = []
-    for mount in mounts:
-        module = hook_module(mount)
-        args = []
-        if module and hasattr(module, 'prepare'):
-            folder, args = module.prepare(mount.root, work / mount.name, check, cleanup, context)
-            # The world reads a mount where it is. A hook that builds files builds them there.
-            if Path(folder).resolve() != mount.root.resolve():
-                raise ValueError(f'{mount.name}: the host hook must leave the mount in its own folder')
-        result.append((mount, mount.root.resolve(), args, module))
-    return result
-
-
-def host_arguments(prepared):
-    """What the launcher hands the world for each mount: its name and this run's
-    host arguments. The world reads the descriptor from the mount's folder."""
-    return [[mount.name, args] for mount, _, args, _ in prepared]
+    try:
+        held = json.loads(path.read_text())
+        return dict(node=str(held['node']).lstrip('/'), port=int(held['port']), mounts=[str(m) for m in held['mounts']])
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f'{path} is not what a world writes of itself ({error})') from error
 
 
 def file_mounts(source, extras, io):

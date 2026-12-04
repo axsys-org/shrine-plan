@@ -8,14 +8,19 @@ namespace navigation, commentary, a local wallet, agents and a change workbench.
 Their server tests and study setup tools live in `extras/shuin`.
 
 `x/eden` boots Shrine's namespace, Pact, helm, filesystem driver and HTTP
-transport. It does not install a browser application or build browser assets.
-Unregistered HTTP routes return 404.
+transport. It only starts a world: it does not install a browser application,
+build browser assets, run a companion process, or check anything. Unregistered
+HTTP routes return 404.
+
+`x/eden-host` takes the same arguments and does the host work a mount needs
+around `x/eden`: the hooks of its `host` file (builds, companion processes,
+checks), `--check` and the editor wire (`--wire-port`).
 
 ```sh
 x/eden
 x/list-mounts
-x/eden --mount debugger --mount srs
-x/eden --extras-root ../shrine-extras --mount explorer --mount codex
+x/eden-host --mount debugger --mount srs
+x/eden-host --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
 Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
@@ -27,7 +32,7 @@ start.
 The namespace, history, cells and executable definitions are committed together
 through native `Save` before a write is acknowledged. Restarts reconnect I/O
 services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. `--check` uses a disposable world.
+replay completed work. `x/eden-host --check` uses a disposable world.
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -41,52 +46,14 @@ or convert the arena, and an older upstream runtime cannot reopen it. Keep the
 compatible runtime for such a world; independent review of storage optimization
 does not remove this existing format dependency.
 
-## What a world holds of a mount
-
-A mount is a record of the world, at `/<node>/io/fs/<mount>`. The record holds
-the mount's descriptor text (`mount.json` as it is in the folder) and, beneath
-it, the mount's files. The world reads every field of the descriptor from that
-text. The launcher names the mounts at every start, and gives this process's
-host arguments for each. It hands over nothing else.
-
-The world reads each named mount's `mount.json` from the mount's folder. It
-takes the mounts that those depend on, puts a dependency before its consumer,
-and refuses a start whose mounts do not fit together:
-
-- a descriptor names the mount whose folder holds it, at version 1;
-- no mount depends on itself through others;
-- a module belongs to one mount, and never to the kernel;
-- no publication root is inside another;
-- a route belongs to one mount;
-- a hook is in a module of its mount or of a mount that it depends on.
-
-Then it opens each mount:
-
-| The world | What happens |
-| --- | --- |
-| does not hold the mount | It is registered, scanned, published and activated. Its routes and services start. |
-| holds it with another descriptor | The new descriptor replaces the old one. The mount is published again and its install hook runs. Activation does not run again. |
-| holds it unchanged | Nothing is written. Its files are scanned again after the services start. |
-
-Routes and services are assembled from the records at every start. So
-`x/eden --world W --mount new` adds a mount to a kept world, and an edited
-`mount.json` takes effect at the next start. A world keeps every mount it
-has: there is no removal.
-
-The runtime reads each folder where it is. `x/eden` gives it a file table:
-each directory of `src/` under its own name, the mounts folder at `/mounts`,
-and the world's own folder at `/io`. Nothing is copied into
-the world, and there is no scan server. A host hook that builds files writes
-them into the mount's folder. The runtime has no read-only table entry, so a
-world could write into a mounted folder; the kernel writes only under `/io`.
-
-The launch program is the world's own (`src/reaver/eden-launch.rvr`). The
-launcher gives it the facts of a start as one row and writes no program text.
-The world says in its own folder how a start went: `io/eden/world` once it is
-saved, `io/eden/ready` when it serves. A start that fails prints its error at
-the top level, and the launcher reads it in the log. The world also refuses a
-descriptor that is not well formed (`describe` in `src/reaver/eden.rvr`); the
-launcher judges no descriptor.
+A world holds each mount as a record at `/<node>/io/fs/<mount>`, with the text
+of its `mount.json`. At every start the world reads `mount.json` from each named
+mount's folder, orders the mounts by their dependencies, and refuses a
+malformed descriptor or mounts that conflict (a module, a route or a
+publication root claimed twice). A mount the world does not hold yet is added.
+A changed `mount.json` is applied. A mount cannot be removed. The runtime reads
+`src/`, the mounts folder and the world's own folder in place; nothing is copied
+into the world.
 
 The compiler belongs to the saved world. A saved world resumes its captured
 compiler, transport and persistence code. Editing repository sources does not
@@ -150,7 +117,7 @@ x/add-file clockwork tests.foil --kind test
 x/add-file clockwork style.css --kind asset --url /clockwork/style.css
 x/list-mounts
 x/show-mount clockwork
-x/eden --mount clockwork --wire-port 8679
+x/eden-host --mount clockwork --wire-port 8679
 ```
 
 `create-mount` writes a manifest, a Foil module, a small Grove tree, and a README.
@@ -196,7 +163,7 @@ reload under a changed descriptor fails and keeps the last publication. A host
 `scan` hook (a build step) runs before each reload.
 
 The standalone `x/repl --mount clockwork` server supports status and
-`save-mount --no-reload`; live reload requires `x/eden --wire-port`. The wire is a
+`save-mount --no-reload`; live reload requires `x/eden-host --wire-port`. The wire is a
 trusted local development interface, bound to `127.0.0.1`.
 
 For editor clients, requests are newline-terminated JSON, one per TCP connection:
@@ -219,7 +186,7 @@ Create a mount with a Foil terminal entrypoint and run it directly:
 
 ```sh
 x/create-mount clockwork --terminal
-x/eden --terminal clockwork --wire-port 8679
+x/eden-host --terminal clockwork --wire-port 8679
 ```
 
 The generated `cli.foil` is an echo loop using `(Input 4096)` and `Output`.
@@ -228,7 +195,7 @@ selects that mount and its dependencies automatically; `--mount` can select
 additional mounts. Arguments after `--` are passed as a `row[str]`:
 
 ```sh
-x/eden --terminal clockwork --wire-port 8679 -- campaign-one
+x/eden-host --terminal clockwork --wire-port 8679 -- campaign-one
 printf 'look\n' | x/eden --terminal clockwork
 ```
 
@@ -272,8 +239,8 @@ launcher messages go to stderr.
 Return a number from 0 to 255 as the command's exit status. Returning shuts down
 Eden's background actors; an uncaught error reports failure and exits 1.
 Ctrl-C stops the launcher. Terminal mode cannot be combined with `--check`.
-Saved-world launch (`--world`) currently supports HTTP only; it cannot be
-combined with `--terminal` or `--wire-port`.
+A saved world serves HTTP only: `--terminal`, `--repl` and `--wire-port` need
+a new world.
 
 With `--wire-port`, `save-mount` and `reload-mount` continue to work while the
 terminal is waiting in `Input`. Control requests run through a separate actor
@@ -457,8 +424,8 @@ python3 x/eden-mounts-test.py
 python3 x/test_runner_tests.py
 x/check eden-mounts-tests eden-add-mount
 x/check foil:tests/source_mount foil:tests/fs_reconcile foil:tests/http_foot foil:tests/inspect_read
-x/eden --check
-x/eden --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check
+x/eden-host --check
+x/eden-host --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check
 ```
 
 Application suites live in extras. Core Grove compiler tests use independent
@@ -561,7 +528,7 @@ HTML and attaches local selection/follow behavior. Its layout lives in
 for the namespace source.
 
 ```sh
-WISP=/path/to/wisp python3 x/eden --compiler none --mount goo-inspector --mount srs --port 8176
+WISP=/path/to/wisp python3 x/eden-host --compiler none --mount goo-inspector --mount srs --port 8176
 ```
 
 Open `/goo-inspector?path=/0x11/app/srs/cards` and select a child. Address changes,
@@ -582,7 +549,7 @@ for the matching Mash build, launch command, supported authoring model, and chec
 
 ### Goo moodboard
 
-`python3 x/eden --mount goo-moodboard --port 8135` serves `/goo-moodboard`:
+`python3 x/eden-host --mount goo-moodboard --port 8135` serves `/goo-moodboard`:
 notes, image references, and real live Goo subject presentations on the existing
 patch canvas. Positions and card content are typed namespace data, with ordinary
 Goo create/edit/delete forms and bound movement receipts. The default seed includes

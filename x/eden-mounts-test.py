@@ -10,7 +10,8 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
-from eden_mounts import select, host_arguments, file_mounts, prepare
+from eden_mounts import select, file_mounts, held_world
+from eden_host import prepare, without_own
 from eden_runtime import runtime_failed, terminal_exit_status
 
 
@@ -35,23 +36,23 @@ class MountTests(unittest.TestCase):
         return folder
 
     def test_a_saved_world_says_what_it_is(self):
-        loader = importlib.machinery.SourceFileLoader('eden_launcher', str(Path(__file__).with_name('eden')))
-        launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader('eden_launcher', loader))
-        loader.exec_module(launcher)
-        self.assertIsNone(launcher.held_world(None))
-        self.assertIsNone(launcher.held_world(self.root))
+        self.assertIsNone(held_world(None))
+        self.assertIsNone(held_world(self.root))
         said = self.root / 'io/eden/world'
         said.parent.mkdir(parents=True)
         said.write_text('{"node":"/0x11","port":8450,"mounts":["probe","mcp"]}')
-        self.assertEqual(launcher.held_world(self.root), dict(node='0x11', port=8450, mounts=['probe', 'mcp']))
+        self.assertEqual(held_world(self.root), dict(node='0x11', port=8450, mounts=['probe', 'mcp']))
         said.write_text('{"node":"/0x11"')
         with self.assertRaisesRegex(ValueError, 'not what a world writes'):
-            launcher.held_world(self.root)
+            held_world(self.root)
 
     def test_the_launcher_hands_over_names_and_the_file_table(self):
         bag = self.bag('app', modules={'apps/app/main': 'main.foil'})
         mount = select(self.root, ['app'])[0]
-        self.assertEqual(host_arguments([(mount, bag, ['session token'], None)]), [['app', ['session token']]])
+        self.assertEqual(mount.root, bag.resolve())
+        # x/eden-host keeps its own arguments and gives x/eden the rest.
+        self.assertEqual(without_own(['--mount', 'app', '--check', '--wire-port', '8679', '--request-timeout=5',
+                                      '--port', '8130']), ['--mount', 'app', '--port', '8130'])
         source = self.root / 'src'
         (source / 'foil').mkdir(parents=True)
         (source / 'reaver').mkdir()
@@ -115,7 +116,8 @@ class MountTests(unittest.TestCase):
                                     "    if not data['options']['allowed']:\n"
                                     "        raise ValueError('invalid consumer options')\n")
         with self.assertRaisesRegex(ValueError, 'invalid consumer options'):
-            select(self.root, ['consumer'])
+            with ExitStack() as cleanup:
+                prepare(select(self.root, ['consumer']), self.root / 'work', True, cleanup, {})
         self.assertEqual(select(self.root, []), [])
 
     def test_host_cleanup_after_startup_preparation_failure(self):
@@ -140,13 +142,15 @@ class MountTests(unittest.TestCase):
         self.assertTrue((folder / 'cli.foil').exists())
         self.assertEqual(mount.manifest['terminal'], {'module': 'apps/terminal_demo/cli', 'entry': ['terminal', 'main']})
         launcher = Path(__file__).with_name('eden')
-        for flags, error in ((['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
-                             (['--world', str(self.root / 'world'), '--terminal', 'terminal-demo'], 'currently supports HTTP'),
-                             (['--world', str(self.root / 'world'), '--wire-port', '8679'], 'currently supports HTTP'),
-                             (['--', 'unexpected'], 'require --terminal')):
-            result = subprocess.run([sys.executable, str(launcher), '--extras-root', str(self.root), *flags],
+        host = Path(__file__).with_name('eden-host')
+        for tool, flags, error in ((host, ['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
+                                   (host, ['--world', str(self.root / 'world'), '--check'], 'cannot be combined'),
+                                   (launcher, ['--mount', 'terminal-demo', '--arg', 'other=1'], '--arg is MOUNT=TEXT'),
+                                   (launcher, ['--mount', 'terminal-demo', '--check'], 'unrecognized arguments'),
+                                   (launcher, ['--', 'unexpected'], 'require --terminal')):
+            result = subprocess.run([sys.executable, str(tool), '--extras-root', str(self.root), *flags],
                                     capture_output=True, text=True)
-            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(error, result.stderr)
         data = json.loads((folder / 'mount.json').read_text())
         data.pop('terminal')
@@ -172,10 +176,15 @@ class MountTests(unittest.TestCase):
         launcher = Path(__file__).with_name('eden')
         result = subprocess.run([sys.executable, str(launcher), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        for flag in ('--mount', '--extras-root', '--world', '--wire-port', '--terminal'):
+        for flag in ('--mount', '--arg', '--extras-root', '--world', '--terminal'):
             self.assertIn(flag, result.stdout)
-        for flag in ('--debug', '--srs', '--codex', '--mash-root', '--hand', '--list-mounts'):
+        # The launcher starts a world. Checks, the editor wire and host hooks are x/eden-host's.
+        for flag in ('--debug', '--srs', '--codex', '--mash-root', '--hand', '--list-mounts', '--check', '--wire-port'):
             self.assertNotIn(flag, result.stdout)
+        result = subprocess.run([sys.executable, str(launcher.with_name('eden-host')), '--help'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        for flag in ('--check', '--wire-port'):
+            self.assertIn(flag, result.stdout)
         result = subprocess.run([sys.executable, str(launcher), '--srs'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
 

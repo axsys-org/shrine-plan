@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from eden_mounts import select
-from mount_tools import catalog
+from eden_mounts import catalog, select
 from mount_tools import create, add_file
 from mount_wire import MountWire
 
