@@ -71,9 +71,33 @@ struct si_host {
 namespace {
 si_host* g_active_host = nullptr;
 
+extern "C" void er_gfx_wake(void) __attribute__((weak));
+
+inline void wake_vm_thread() {
+  if (er_gfx_wake)
+    er_gfx_wake();
+}
+
 void push_event_locked(si_host* h, QueuedEvent&& qe) {
   qe.ev.surface = h->attached_surface ? h->attached_surface : 1;
   qe.ev.time_ns = now_ns();
+  /* Coalesce consecutive SI_UPDATE scroll events on the same axis/momentum
+   * so 120-240Hz UIKit touch / display-link samples merge cleanly into 1 step. */
+  if (qe.ev.kind == SI_EV_SCROLL && qe.ev.as.scroll.phase == SI_UPDATE &&
+      !h->queue.empty()) {
+    auto& back = h->queue.back();
+    if (back.ev.kind == SI_EV_SCROLL &&
+        back.ev.as.scroll.phase == SI_UPDATE &&
+        back.ev.as.scroll.momentum == qe.ev.as.scroll.momentum &&
+        back.ev.as.scroll.modifiers == qe.ev.as.scroll.modifiers &&
+        back.ev.as.scroll.unit == qe.ev.as.scroll.unit) {
+      back.ev.as.scroll.delta.x += qe.ev.as.scroll.delta.x;
+      back.ev.as.scroll.delta.y += qe.ev.as.scroll.delta.y;
+      back.ev.as.scroll.position = qe.ev.as.scroll.position;
+      back.ev.time_ns = qe.ev.time_ns;
+      return;
+    }
+  }
   qe.ev.seq = h->seq++;
   h->queue.push_back(std::move(qe));
 }
@@ -123,18 +147,21 @@ void shrine_uikit_update_metrics(float width_pt, float height_pt, float scale,
     h = g_active_host;
   }
   if (h) {
-    std::lock_guard<std::mutex> ql(h->q_mu);
-    QueuedEvent qe{};
-    qe.ev.kind = SI_EV_SURFACE;
-    qe.ev.as.surface.kind = SI_SURFACE_RESIZE;
-    qe.ev.as.surface.width = width_pt;
-    qe.ev.as.surface.height = height_pt;
-    qe.ev.as.surface.scale = scale;
-    qe.ev.as.surface.inset_top = safe_top;
-    qe.ev.as.surface.inset_right = safe_right;
-    qe.ev.as.surface.inset_bottom = safe_bottom;
-    qe.ev.as.surface.inset_left = safe_left;
-    push_event_locked(h, std::move(qe));
+    {
+      std::lock_guard<std::mutex> ql(h->q_mu);
+      QueuedEvent qe{};
+      qe.ev.kind = SI_EV_SURFACE;
+      qe.ev.as.surface.kind = SI_SURFACE_RESIZE;
+      qe.ev.as.surface.width = width_pt;
+      qe.ev.as.surface.height = height_pt;
+      qe.ev.as.surface.scale = scale;
+      qe.ev.as.surface.inset_top = safe_top;
+      qe.ev.as.surface.inset_right = safe_right;
+      qe.ev.as.surface.inset_bottom = safe_bottom;
+      qe.ev.as.surface.inset_left = safe_left;
+      push_event_locked(h, std::move(qe));
+    }
+    wake_vm_thread();
   }
 }
 
@@ -154,19 +181,22 @@ void shrine_uikit_push_pointer(uint64_t pointer_id, uint32_t kind,
   }
   if (!h)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.ev.kind = SI_EV_POINTER;
-  qe.ev.as.pointer.id = pointer_id;
-  qe.ev.as.pointer.kind = kind;
-  qe.ev.as.pointer.phase = phase;
-  qe.ev.as.pointer.buttons = buttons;
-  qe.ev.as.pointer.changed_button = changed_button;
-  qe.ev.as.pointer.modifiers = modifiers;
-  qe.ev.as.pointer.valid = 0;
-  qe.ev.as.pointer.position.x = x;
-  qe.ev.as.pointer.position.y = y;
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.ev.kind = SI_EV_POINTER;
+    qe.ev.as.pointer.id = pointer_id;
+    qe.ev.as.pointer.kind = kind;
+    qe.ev.as.pointer.phase = phase;
+    qe.ev.as.pointer.buttons = buttons;
+    qe.ev.as.pointer.changed_button = changed_button;
+    qe.ev.as.pointer.modifiers = modifiers;
+    qe.ev.as.pointer.valid = 0;
+    qe.ev.as.pointer.position.x = x;
+    qe.ev.as.pointer.position.y = y;
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 void shrine_uikit_push_scroll(float x, float y, float dx, float dy,
@@ -179,18 +209,21 @@ void shrine_uikit_push_scroll(float x, float y, float dx, float dy,
   }
   if (!h)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.ev.kind = SI_EV_SCROLL;
-  qe.ev.as.scroll.position.x = x;
-  qe.ev.as.scroll.position.y = y;
-  qe.ev.as.scroll.delta.x = dx;
-  qe.ev.as.scroll.delta.y = dy;
-  qe.ev.as.scroll.unit = SI_POINTS;
-  qe.ev.as.scroll.phase = phase;
-  qe.ev.as.scroll.momentum = momentum;
-  qe.ev.as.scroll.modifiers = modifiers;
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.ev.kind = SI_EV_SCROLL;
+    qe.ev.as.scroll.position.x = x;
+    qe.ev.as.scroll.position.y = y;
+    qe.ev.as.scroll.delta.x = dx;
+    qe.ev.as.scroll.delta.y = dy;
+    qe.ev.as.scroll.unit = SI_POINTS;
+    qe.ev.as.scroll.phase = phase;
+    qe.ev.as.scroll.momentum = momentum;
+    qe.ev.as.scroll.modifiers = modifiers;
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 void shrine_uikit_push_gesture(uint64_t gesture_id, uint32_t kind,
@@ -204,20 +237,23 @@ void shrine_uikit_push_gesture(uint64_t gesture_id, uint32_t kind,
   }
   if (!h)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.ev.kind = SI_EV_GESTURE;
-  qe.ev.as.gesture.id = gesture_id;
-  qe.ev.as.gesture.kind = kind;
-  qe.ev.as.gesture.phase = phase;
-  qe.ev.as.gesture.modifiers = modifiers;
-  qe.ev.as.gesture.center.x = cx;
-  qe.ev.as.gesture.center.y = cy;
-  qe.ev.as.gesture.translate.x = tx;
-  qe.ev.as.gesture.translate.y = ty;
-  qe.ev.as.gesture.scale = scale;
-  qe.ev.as.gesture.rotation = rotation;
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.ev.kind = SI_EV_GESTURE;
+    qe.ev.as.gesture.id = gesture_id;
+    qe.ev.as.gesture.kind = kind;
+    qe.ev.as.gesture.phase = phase;
+    qe.ev.as.gesture.modifiers = modifiers;
+    qe.ev.as.gesture.center.x = cx;
+    qe.ev.as.gesture.center.y = cy;
+    qe.ev.as.gesture.translate.x = tx;
+    qe.ev.as.gesture.translate.y = ty;
+    qe.ev.as.gesture.scale = scale;
+    qe.ev.as.gesture.rotation = rotation;
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 void shrine_uikit_push_key(uint32_t hid_usage, uint32_t logical,
@@ -229,15 +265,18 @@ void shrine_uikit_push_key(uint32_t hid_usage, uint32_t logical,
   }
   if (!h)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.ev.kind = SI_EV_KEY;
-  qe.ev.as.key.physical = (7u << 16) | (hid_usage & 0xffffu);
-  qe.ev.as.key.logical = logical;
-  qe.ev.as.key.phase = phase;
-  qe.ev.as.key.modifiers = modifiers;
-  qe.ev.as.key.flags = 0;
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.ev.kind = SI_EV_KEY;
+    qe.ev.as.key.physical = (7u << 16) | (hid_usage & 0xffffu);
+    qe.ev.as.key.logical = logical;
+    qe.ev.as.key.phase = phase;
+    qe.ev.as.key.modifiers = modifiers;
+    qe.ev.as.key.flags = 0;
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 void shrine_uikit_push_text_commit(const char* utf8, size_t len) {
@@ -248,20 +287,23 @@ void shrine_uikit_push_text_commit(const char* utf8, size_t len) {
   }
   if (!h || !utf8 || len == 0)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.str_a.assign(utf8, len);
-  qe.ev.kind = SI_EV_TEXT;
-  qe.ev.as.text.session = h->active_session;
-  qe.ev.as.text.epoch = h->text_epoch;
-  qe.ev.as.text.before = h->text_rev;
-  qe.ev.as.text.after = ++h->text_rev;
-  qe.ev.as.text.kind = SI_TEXT_REPLACE;
-  qe.ev.as.text.action = 0;
-  qe.ev.as.text.modifiers = 0;
-  qe.ev.as.text.range = si_no_range();
-  qe.ev.as.text.selection = si_no_range();
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.str_a.assign(utf8, len);
+    qe.ev.kind = SI_EV_TEXT;
+    qe.ev.as.text.session = h->active_session;
+    qe.ev.as.text.epoch = h->text_epoch;
+    qe.ev.as.text.before = h->text_rev;
+    qe.ev.as.text.after = ++h->text_rev;
+    qe.ev.as.text.kind = SI_TEXT_REPLACE;
+    qe.ev.as.text.action = 0;
+    qe.ev.as.text.modifiers = 0;
+    qe.ev.as.text.range = si_no_range();
+    qe.ev.as.text.selection = si_no_range();
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 void shrine_uikit_push_surface_focus(bool focused) {
@@ -272,12 +314,15 @@ void shrine_uikit_push_surface_focus(bool focused) {
   }
   if (!h)
     return;
-  std::lock_guard<std::mutex> ql(h->q_mu);
-  QueuedEvent qe{};
-  qe.ev.kind = SI_EV_SURFACE;
-  qe.ev.as.surface.kind = SI_SURFACE_FOCUS;
-  qe.ev.as.surface.value = focused ? 1 : 0;
-  push_event_locked(h, std::move(qe));
+  {
+    std::lock_guard<std::mutex> ql(h->q_mu);
+    QueuedEvent qe{};
+    qe.ev.kind = SI_EV_SURFACE;
+    qe.ev.as.surface.kind = SI_SURFACE_FOCUS;
+    qe.ev.as.surface.value = focused ? 1 : 0;
+    push_event_locked(h, std::move(qe));
+  }
+  wake_vm_thread();
 }
 
 /* ── SDL3 shim functions used by enki-three/pkg/nogfx/src/bridge.cpp ── */
