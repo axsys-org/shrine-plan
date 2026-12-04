@@ -661,3 +661,268 @@
            | ./some (clim_stream/scroll_anchor d 0 geom/zero)
          | _ i.inc
      | clim_stream/correspondence fn
+
+   ' ---- M7 Higher-Rank Formatting & Optional Optimising Paragraph Fitter (doc/clim.md §4.3, M7) ----
+
+   + rank_spec
+     ' Specification for one layout rank (0=inline, 1=line, 2=column/depth, 3=page).
+     @ name=str limit=geom/scalar gap=geom/scalar bounded=bool
+
+   + ranked_item
+     @ id=str coords=row[geom/scalar] indices=row[nat]
+       width=geom/scalar height=geom/scalar
+       record=clim_records/output_record
+
+   + multi_rank_writer
+     ' General N-rank spatial mixed-radix typewriter (doc/clim.md §4.1-4.3).
+     @ ranks=row[clim_stream/rank_spec]
+       positions=row[geom/scalar]
+       envelopes=row[geom/scalar]
+       indices=row[nat]
+       items=list[clim_stream/ranked_item]
+
+   + mr_row_set_s
+     \ xs=row[geom/scalar] idx=nat val=geom/scalar
+     ^ row[geom/scalar]
+     | xs.take(idx).snoc(val).weld(xs.drop(idx.inc))
+
+   + mr_row_set_n
+     \ xs=row[nat] idx=nat val=nat
+     ^ row[nat]
+     | xs.take(idx).snoc(val).weld(xs.drop(idx.inc))
+
+   + mr_begin
+     \ ranks=row[clim_stream/rank_spec]
+     ^ clim_stream/multi_rank_writer
+     = z_s=row[geom/scalar]
+         % i=nat 0 acc=list[geom/scalar] ./nil
+         ^ row[geom/scalar]
+         ? (ge i ranks.len) acc.row.rev
+         | _ i.inc (list/cons[geom/scalar] geom/zero acc)
+       z_n=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i ranks.len) acc.row.rev
+         | _ i.inc (list/cons[nat] 0 acc)
+     | clim_stream/multi_rank_writer ranks z_s z_s z_n ./nil
+
+   + mr_break
+     ' Generalised break(k): closes subordinate ranks 0..k-1, advances rank k
+     ' by envelope[k-1] + gap[k], resets subordinate state, and cascades if
+     ' rank k exceeds its configured limit (mixed-radix carry!).
+     \ w=clim_stream/multi_rank_writer k=nat
+     ^ clim_stream/multi_rank_writer
+     ? (or (eq k 0) (ge k w.ranks.len)) w
+     = rk      w.ranks.at(k)
+       sub_env | w.envelopes.at(k.dec)
+       step_k=geom/scalar
+         ? (eq k 1) (geom/add (if (geom/gt sub_env geom/zero) sub_env geom/one) rk.gap)
+         | geom/add geom/one rk.gap
+       next_pk | geom/add (w.positions.at(k)) step_k
+       next_ik | w.indices.at(k).inc
+       ' Reset subordinate positions, envelopes, and indices 0..k-1
+       pos1=row[geom/scalar]
+         % i=nat 0 acc=list[geom/scalar] ./nil
+         ^ row[geom/scalar]
+         ? (ge i w.positions.len) acc.row.rev
+         = v=geom/scalar
+             ? (lt i k) geom/zero
+             ? (eq i k) next_pk
+             w.positions.at(i)
+         | _ i.inc (list/cons[geom/scalar] v acc)
+       env1=row[geom/scalar]
+         % i=nat 0 acc=list[geom/scalar] ./nil
+         ^ row[geom/scalar]
+         ? (ge i w.envelopes.len) acc.row.rev
+         = v=geom/scalar
+             ? (lt i k) geom/zero
+             ? (eq i k) (geom/max (w.envelopes.at(k)) next_pk)
+             w.envelopes.at(i)
+         | _ i.inc (list/cons[geom/scalar] v acc)
+       idx1=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i w.indices.len) acc.row.rev
+         = v=nat
+             ? (lt i k) 0
+             ? (eq i k) next_ik
+             w.indices.at(i)
+         | _ i.inc (list/cons[nat] v acc)
+       w1 | w.set_positions(pos1).set_envelopes(env1).set_indices(idx1)
+     ' Mixed-radix carry: if rank k is bounded and overflowed, carry into rank k+1!
+     ? (and rk.bounded (and (lt k.inc w1.ranks.len) (geom/ge next_pk rk.limit)))
+       | clim_stream/mr_break w1 k.inc
+     w1
+
+   + mr_emit
+     ' Emit an object into the N-rank writer, auto-breaking across inline -> line ->
+     ' column -> page (or depth) ranks whenever a bounded rank limit would be exceeded.
+     \ w=clim_stream/multi_rank_writer id=str content_id=str
+       item_w=geom/scalar item_h=geom/scalar
+       drw=medium/drawing pres=row[clim_records/presentation_ref]
+     ^ clim_stream/multi_rank_writer
+     ' 1. Inline overflow (rank 0) -> break(1) to next line
+     = w1=clim_stream/multi_rank_writer
+         ? (and (gt w.ranks.len 1)
+             (and w.ranks.at(0).bounded
+               (and (geom/gt (w.positions.at(0)) geom/zero)
+                    (geom/gt (geom/add (w.positions.at(0)) item_w) w.ranks.at(0).limit))))
+           | clim_stream/mr_break w 1
+         w
+       w2=clim_stream/multi_rank_writer
+         ? (and (gt w1.ranks.len 2)
+             (and w1.ranks.at(1).bounded
+               (and (geom/gt (w1.positions.at(1)) geom/zero)
+                    (geom/gt (geom/add (w1.positions.at(1)) item_h) w1.ranks.at(1).limit))))
+           | clim_stream/mr_break w1 2
+         w1
+       x0   w2.positions.at(0)
+       gap0 w2.ranks.at(0).gap
+       nx0  | geom/add x0 (geom/add item_w gap0)
+       pos2 | clim_stream/mr_row_set_s w2.positions 0 nx0
+       e0   | geom/max (w2.envelopes.at(0)) item_h
+       env2 | clim_stream/mr_row_set_s w2.envelopes 0 e0
+       env3=row[geom/scalar]
+         ? (gt env2.len 1)
+           | clim_stream/mr_row_set_s env2 1 (geom/max (env2.at(1)) (geom/add (w2.positions.at(1)) item_h))
+         env2
+       idx2 | clim_stream/mr_row_set_n w2.indices 0 w2.indices.at(0).inc
+       sb   | geom/make_rect geom/zero geom/zero item_w item_h
+       rec  | clim_records/make_output id content_id
+                (clim_records/extent_info/exact item_w item_h)
+                (./some sb) (clim_records/pin_drawing drw) pres
+                row[clim_records/output_record]/empty
+       it   | clim_stream/ranked_item id w2.positions w2.indices item_w item_h rec
+       its  | list/cons[clim_stream/ranked_item] it w2.items
+     | w2.set_positions(pos2).set_envelopes(env3).set_indices(idx2).set_items(its)
+
+   + mr_finish
+     \ w=clim_stream/multi_rank_writer
+     ^ row[clim_stream/ranked_item]
+     | w.items.row.rev
+
+   + mr_group
+     ' Hierarchical layout group combinator: runs body_fn and collects all emitted
+     ' child output_records into a parent OutputRecord (keeping self_drawing separate).
+     \ w=clim_stream/multi_rank_writer id=str
+       body_fn={\ clim_stream/multi_rank_writer ^ clim_stream/multi_rank_writer}
+     ^ {* writer=clim_stream/multi_rank_writer group=clim_records/output_record}
+     = prev_n w.items.row.len
+       w1     | body_fn w
+       all    w1.items.row.rev
+       added  | all.drop(prev_n)
+       kids=row[clim_records/output_record]
+         % i=nat 0 acc=list[clim_records/output_record] ./nil
+         ^ row[clim_records/output_record]
+         ? (ge i added.len) acc.row.rev
+         | _ i.inc (list/cons[clim_records/output_record] added.at(i).record acc)
+       grp | clim_records/make_output id id (clim_records/extent_info/unknown)
+               ./none ./none row[clim_records/presentation_ref]/empty kids
+     (* w1 grp)
+
+   + column_writer
+     ' 3-rank newspaper multi-column writer: (inline, line, column) on a 2D surface.
+     \ col_w=geom/scalar col_h=geom/scalar inline_gap=geom/scalar line_gap=geom/scalar
+       col_gap=geom/scalar
+     ^ clim_stream/multi_rank_writer
+     = r0 | clim_stream/rank_spec "inline" col_w inline_gap ./true
+       r1 | clim_stream/rank_spec "line"   col_h line_gap   ./true
+       r2 | clim_stream/rank_spec "column" geom/zero col_gap ./false
+     | clim_stream/mr_begin [r0 r1 r2]
+
+   + page_writer
+     ' 4-rank paginated multi-column writer: (inline, line, column, page).
+     \ col_w=geom/scalar col_h=geom/scalar inline_gap=geom/scalar line_gap=geom/scalar
+       cols_per_page=nat
+     ^ clim_stream/multi_rank_writer
+     = r0 | clim_stream/rank_spec "inline" col_w inline_gap ./true
+       r1 | clim_stream/rank_spec "line"   col_h line_gap   ./true
+       ' Rank 2 counts columns (each break(2) steps position[2] by col_h+1, bounded by cols_per_page*step -> use step=1!)
+       r2 | clim_stream/rank_spec "column" (geom/int cols_per_page) geom/zero ./true
+       r3 | clim_stream/rank_spec "page"   geom/zero geom/zero ./false
+     | clim_stream/mr_begin [r0 r1 r2 r3]
+
+   + depth_writer
+     ' 3-rank depth-oriented writer: (inline, line, depth layer) for 3D scenes.
+     \ layer_w=geom/scalar layer_h=geom/scalar inline_gap=geom/scalar line_gap=geom/scalar
+     ^ clim_stream/multi_rank_writer
+     = r0 | clim_stream/rank_spec "inline" layer_w inline_gap ./true
+       r1 | clim_stream/rank_spec "line"   layer_h line_gap   ./true
+       r2 | clim_stream/rank_spec "depth"  geom/zero geom/zero ./false
+     | clim_stream/mr_begin [r0 r1 r2]
+
+   + project_columns_2d
+     ' Project 3-rank (inline, line, column) items into 2D positioned_records.
+     \ items=row[clim_stream/ranked_item] col_w=geom/scalar col_gap=geom/scalar
+     ^ row[clim_records/positioned_record]
+     = col_stride | geom/add col_w col_gap
+     % i=nat 0 acc=list[clim_records/positioned_record] ./nil
+     ^ row[clim_records/positioned_record]
+     ? (ge i items.len) acc.row.rev
+     = it  items.at(i)
+       col | if (gt it.indices.len 2) it.indices.at(2) 0
+       px  | geom/add (geom/mul (geom/int col) col_stride) (it.coords.at(0))
+       py  | it.coords.at(1)
+       pr  | clim_records/positioned_record it.record (geom/translate px py) ./none
+     | _ i.inc (list/cons[clim_records/positioned_record] pr acc)
+
+   + fit_paragraph_optimal
+     ' Optional Knuth-Plass-style DP paragraph fitter (doc/clim.md M7):
+     ' Minimizes total squared line raggedness (max_w - line_w)^2 across all
+     ' non-final lines over measured word widths. Returns row of (start_idx, end_idx) lines.
+     \ word_ws=row[nat] space_w=nat max_w=nat
+     ^ row[{* start=nat end=nat}]
+     = n word_ws.len
+     ? (eq n 0) row[{* start=nat end=nat}]/empty
+     = inf 1000000000000
+       ' Bottom-up DP from i = n-1 down to 0:
+       ' dp_cost[i] = min cost to lay out words[i..n-1], dp_next[i] = optimal end index
+       {* dp_cost=_ dp_next=_}
+         % rev_i=nat 0
+           costs=row[nat] [0]
+           nexts=row[nat] [n]
+         ^ {* row[nat] row[nat]}
+         ? (ge rev_i n) (* costs nexts)
+         = i | sub n.dec rev_i
+           ' Try placing words[i .. j] on one line while width <= max_w (always allow j == i)
+           {* best_c=_ best_end=_}
+             % j=nat i cur_w=nat 0 bc=nat inf be=nat i.inc
+             ^ {* nat nat}
+             ? (ge j n) (* bc be)
+             = wj  word_ws.at(j)
+               nw  | if (eq j i) wj (add cur_w (add space_w wj))
+             ? (and (gt j i) (gt nw max_w)) (* bc be)
+             = rem_idx | sub n j.inc
+               tail_c  | costs.at(rem_idx)
+               slack   | if (gt max_w nw) (sub max_w nw) 0
+               ' Final line (j == n-1) carries zero raggedness penalty
+               pen     | if (eq j.inc n) 0 (mul slack slack)
+               cand_c  | add pen tail_c
+               better  | lt cand_c bc
+             | _ j.inc nw (if better cand_c bc) (if better j.inc be)
+         | _ rev_i.inc (costs.snoc(best_c)) (nexts.snoc(best_end))
+     ' Reconstruct optimal line slices from i = 0 forward
+     % i=nat 0 acc=list[{* start=nat end=nat}] ./nil
+     ^ row[{* start=nat end=nat}]
+     ? (ge i n) acc.row.rev
+     = end_idx | dp_next.at((sub n i))
+       safe_e  | if (le end_idx i) i.inc end_idx
+     | _ safe_e (list/cons[{* start=nat end=nat}] (* i safe_e) acc)
+
+   + paragraph_raggedness
+     \ word_ws=row[nat] space_w=nat max_w=nat lines=row[{* start=nat end=nat}]
+     ^ nat
+     % li=nat 0 tot=nat 0
+     ^ nat
+     ? (ge li lines.len) tot
+     ? (eq li.inc lines.len) tot
+     = {* s=_ e=_} lines.at(li)
+       lw=nat
+         % j=nat s w=nat 0
+         ^ nat
+         ? (ge j e) w
+         = wj word_ws.at(j)
+           nw | if (eq j s) wj (add w (add space_w wj))
+         | _ j.inc nw
+       sl | if (gt max_w lw) (sub max_w lw) 0
+     | _ li.inc (add tot (mul sl sl))
