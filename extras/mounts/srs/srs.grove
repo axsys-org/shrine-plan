@@ -63,7 +63,7 @@ grade =
      > value=grade/good value
      > value=grade/easy value
   + contract
-    | curb/of_type (^ grade)
+    pail/brands[grade]
 
 due =
   @slot

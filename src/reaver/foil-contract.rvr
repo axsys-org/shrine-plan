@@ -1,0 +1,738 @@
+;;;; Foil TypeWorld -> Shrine v5.1 Compositional 1-Level Contract Compiler.
+;;;;
+;;;; Compiles ground Foil monotypes into content-addressed Shrine v5.1
+;;;; type_contracts and canonical brands using Tarjan SCCs over the
+;;;; instantiated monotype dependency graph:
+;;;;   - Acyclic types compile compositionally with external child Pins.
+;;;;   - Cyclic SCCs (self, mutual, or generic-recursive like node <-> maybe[node])
+;;;;     compile into canonically ordered pinned recursive groups.
+;;;;   - Closed sums compile as unions of 1-level arm contracts (no wrapper).
+;;;;   - Strips compiler/world-local storage prefixes so independent worlds
+;;;;     produce bit-for-bit identical contracts and PinHashes.
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind ca (#module cairn))
+(#bind foil-subject (#module foil-subject))
+(#import foil-subject)
+(#bind nt (#module foil-new-types))
+(#bind core (#module foil-type-core))
+(#bind sc (#module shrine-contract))
+(#bind brands (#module shrine-brand))
+
+
+;;; 1. World-independent canonical naming & helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define MAX-MONO-NODES 8192)
+
+;; Strip compiler/storage prefixes (["foil-module" <pin> ...] or ["boot" ...])
+;; to obtain the world-independent local declaration path.
+(define (local-decl-path path)
+  (cond
+    ((And (Ge (Sz path) 2) (Eq "foil-module" (_0 path))) (drop 2 path))
+    ((And (Ge (Sz path) 1) (Eq "boot" (_0 path))) (drop 1 path))
+    (else path)))
+
+(define (join-slash segs)
+  (Ifz (Sz segs)
+    ""
+    (foldl (lambda (acc seg) (strWeld (strWeld acc "/") seg))
+      (_0 segs) (drop 1 segs))))
+
+;; Extract the bare member tag of a structural row constructor or nominal path.
+(define (legacy-cstr-tag cstr)
+  (define n (Bytes cstr))
+  (define (go i last)
+    (If (Ge i n)
+      (Rsh cstr (Mul 8 last))
+      (go (Inc i)
+        (If (Eq 47 (Mod (Rsh cstr (Mul 8 i)) 256)) (Inc i) last))))
+  (go 0 0))
+
+(define (row-cstr-tag cstr)
+  (cond
+    ((Ifz cstr 1 0) "")
+    ((core:iota-brand? cstr) (core:brand-aura cstr))
+    ((brands:brand? cstr) (brands:member-name cstr))
+    (else (legacy-cstr-tag cstr))))
+
+(define (option-arm-name opt)
+  (cond
+    ((nt:type-ref? opt)
+      (let* ((p (nt:type-ref-path opt))
+             (base (If (ty-ap-path? p) (_0 (ty-ap-decode p)) p)))
+        (Ix (Dec (Sz base)) base)))
+    ((nt:type-app? opt)
+      (let ((base (nt:ty-app-base opt)))
+        (Ix (Dec (Sz base)) base)))
+    ((nt:row-type? opt) (row-cstr-tag (nt:row-cstr opt)))
+    (else "")))
+
+(define (cmp-option-lex a b)
+  (nt:cmp-cord-lex (option-arm-name a) (option-arm-name b)))
+
+;; Recognize the 14-aura kernel `iota` sum body.
+(define (iota-sum? viewed)
+  (If (Nil (nt:sum-type? viewed))
+    0
+    (let ((opts (nt:sum-options viewed)))
+      (If (Ne (Sz opts) (Sz core:aura-tags))
+        0
+        (all (lambda (opt)
+               (And (nt:row-type? opt)
+                 (And (core:iota-brand? (nt:row-cstr opt))
+                   (Eq 1 (Sz (nt:row-items opt))))))
+             opts)))))
+
+;; Lookup an explicit nominal salt for a local path (defaults to 0).
+(define (lookup-salt salts local-path)
+  (Ifz salts 0
+    (let ((hit (ca:getax local-path salts)))
+      (If hit (_0 hit) 0))))
+
+
+;;; 2. Instantiated monotype graph discovery ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Normalize a Foil type into a canonical world-independent key + descriptor:
+;;   State during discovery = [world nodes-ax count]
+;;   nodes-ax : key -> node-desc
+;;   node-desc:
+;;     ["prim" "nat"|"any"|"pail"|"bot"]
+;;     ["aura" aura-tag]
+;;     ["const" nat]
+;;     ["iota"]
+;;     ["rec" scoped-name salt [field-key ...]]
+;;     ["sum" [arm-key ...]]                 ;; sorted in lex arm-name order
+;;     ["row" elem-key]
+;;     ["pin" inner-key]
+;;     ["anon-row" [field-key ...]]
+;;     ["alias" target-key]                  ;; only for detecting unguarded cycles!
+
+;; Decode a ground TypeRef (possibly /ty-ap) or TypeApp into [base-path args].
+;; Returns 0 if not a nominal reference/application.
+(define (decode-nominal world typ)
+  (cond
+    ((nt:type-app? typ)
+      [world (nt:ty-app-base typ) (nt:ty-app-arguments typ)])
+    ((nt:type-ref? typ)
+      (let ((p (nt:type-ref-path typ)))
+        (If (ty-ap-path? p)
+          (let* ((lr (nt:lookup-type-entry world p))
+                 (entry (_1 lr)))
+            [(_0 lr) (nt:type-entry-origin entry) (nt:type-entry-arguments entry)])
+          [world p []])))
+    (else 0)))
+
+;; Unfold aliases while stopping at nominal records, nominal sums, or builtins.
+;; Detects direct alias cycles cleanly.
+(define (resolve-nominal-body world typ seen)
+  (If (includes (Equal typ) seen)
+    (error ["unguarded-recursive-contract" ["alias-cycle" typ]])
+    (let ((seen1 (snoc typ seen)))
+      (cond
+        ((Or (nt:type-ref? typ) (nt:type-app? typ))
+          (let* ((vr (nt:view world typ))
+                 (w1 (_0 vr))
+                 (body (_1 vr)))
+            (cond
+              ((Equal body typ) [w1 "opaque" typ []])
+              ((iota-sum? body) [w1 "iota" body []])
+              ;; Nominal record: keep its nominal identity!
+              ((And (nt:row-type? body) (Ifz (nt:row-cstr body) 0 1))
+                (let ((dn (decode-nominal w1 typ)))
+                  [(_0 dn) "nom-rec" body [(_1 dn) (_2 dn)]]))
+              ;; Nominal sum: keep its nominal identity!
+              ((nt:sum-type? body)
+                (let ((dn (decode-nominal w1 typ)))
+                  [(_0 dn) "nom-sum" body [(_1 dn) (_2 dn)]]))
+              ;; Transparent alias to another type (e.g. path -> row[iota],
+              ;; myth -> mop[path pail lt_pith], str -> nat/tu, alias -> rec):
+              ;; continue unfolding!
+              (else (resolve-nominal-body w1 body seen1)))))
+        ((iota-sum? typ) [world "iota" typ []])
+        (else [world "direct" typ []])))))
+
+;; Compute canonical node key for a nominal type without re-discovering its body
+;; (breaks recursion when a type references itself!).
+(define (nominal-node-key salts state kind base-path args)
+  (define local (local-decl-path base-path))
+  (define scoped (join-slash local))
+  (define salt (lookup-salt salts local))
+  ;; Note: for generic args, compute shallow arg-keys so self-recursion terminates!
+  ;; To handle generic recursion (e.g. node -> maybe[node] -> maybe/some[node] -> node),
+  ;; arg-key uses a structural key function that does NOT unfold nominal bodies!
+  (define (shallow-type-key w t)
+    (cond
+      ((nt:nat-type? t)
+        (let ((a (nt:nat-aura t)))
+          [w (If a ["aura" a] ["prim" "nat"])]))
+      ((nt:const-type? t) [w ["const" (nt:const-value t)]])
+      ((nt:pail-type? t) [w ["prim" "pail"]])
+      ((nt:any-type? t) [w ["prim" "any"]])
+      ((nt:bottom-type? t) [w ["prim" "bot"]])
+      ((nt:array-type? t)
+        (let ((r (shallow-type-key w (nt:array-item t))))
+          [(_0 r) ["row" (_1 r)]]))
+      ((nt:pin-type? t)
+        (let ((r (shallow-type-key w (nt:pin-item t))))
+          [(_0 r) ["pin" (_1 r)]]))
+      ((nt:row-type? t)
+        (let ((fr (foldl (lambda (st item)
+                    (let ((r (shallow-type-key (_0 st) (nt:row-item-value item))))
+                      [(_0 r) (snoc (_1 r) (_1 st))]))
+                    [w []] (nt:row-items t))))
+          [(_0 fr)
+           (Ifz (nt:row-cstr t)
+             ["anon-row" (_1 fr)]
+             ["srec" (row-cstr-tag (nt:row-cstr t)) (_1 fr)])]))
+      ((nt:sum-type? t)
+        (If (iota-sum? t)
+          [w ["iota"]]
+          (let* ((sorted (sort cmp-option-lex (nt:sum-options t)))
+                 (fr (foldl (lambda (st opt)
+                       (let ((r (shallow-type-key (_0 st) opt)))
+                         [(_0 r) (snoc (_1 r) (_1 st))]))
+                       [w []] sorted)))
+            [(_0 fr) ["ssum" (_1 fr)]])))
+      ((Or (nt:type-ref? t) (nt:type-app? t))
+        (let ((rb (resolve-nominal-body w t [])))
+          (let ((w1 (_0 rb)) (rk (_1 rb)) (body (_2 rb)) (info (_3 rb)))
+            (cond
+              ((Eq "iota" rk) [w1 ["iota"]])
+              ((Or (Eq "nom-rec" rk) (Eq "nom-sum" rk))
+                (let* ((bp (_0 info))
+                       (gargs (_1 info))
+                       (loc (local-decl-path bp))
+                       (scn (join-slash loc))
+                       (slt (lookup-salt salts loc))
+                       (ar (foldl (lambda (st a)
+                             (If (Eq "type" (nt:argument-kind a))
+                               (let ((kr (shallow-type-key (_0 st) (nt:argument-value a))))
+                                 [(_0 kr) (snoc ["t" (_1 kr)] (_1 st))])
+                               (let ((v (nt:argument-value a)))
+                                 [(_0 st) (snoc ["c" (If (IsApp v) (local-decl-path v) v)] (_1 st))])))
+                             [w1 []] gargs)))
+                  [(_0 ar)
+                   (If (Eq "nom-rec" rk)
+                     ["n-rec" scn slt (_1 ar)]
+                     ["n-sum" scn (_1 ar)])]))
+              (else (shallow-type-key w1 body))))))
+      ((nt:fun-type? t)
+        (let* ((ar (foldl (lambda (st arg)
+                     (let ((r (shallow-type-key (_0 st) arg)))
+                       [(_0 r) (snoc (_1 r) (_1 st))]))
+                     [w []] (nt:fun-args t)))
+               (rr (shallow-type-key (_0 ar) (nt:fun-return t))))
+          [(_0 rr) ["fun" (_1 ar) (_1 rr)]]))
+      ((nt:type-var? t) [w ["tvar" (nt:ty-var-name t)]])
+      ((nt:const-var? t) [w ["cvar" (nt:const-var-name t)]])
+      (else (error ["non-data-type-in-contract" t]))))
+  (define ar
+    (foldl (lambda (st a)
+      (If (Eq "type" (nt:argument-kind a))
+        (let ((kr (shallow-type-key (_0 st) (nt:argument-value a))))
+          [(_0 kr) (snoc ["t" (_1 kr)] (_1 st))])
+        (let ((v (nt:argument-value a)))
+          [(_0 st) (snoc ["c" (If (IsApp v) (local-decl-path v) v)] (_1 st))])))
+      [(_0 state) []] args))
+  (define key
+    (If (Eq "nom-rec" kind)
+      ["n-rec" scoped salt (_1 ar)]
+      ["n-sum" scoped (_1 ar)]))
+  [[(_0 ar) (_1 state) (_2 state) (_3 state)] key scoped salt])
+
+;; Add a node into discovery state [world nodes-ax count typ-to-key-ax], enforcing bound.
+(define (put-node state key desc)
+  (define cnt (_2 state))
+  (If (Ge cnt MAX-MONO-NODES)
+    (error ["non-regular-or-oversized-monotype-graph" MAX-MONO-NODES key])
+    [(_0 state) (ca:putax key desc (_1 state)) (Inc cnt) (_3 state)]))
+
+(define (record-typ-key typ state key)
+  [(_0 state) (_1 state) (_2 state) (ca:putax [typ] key (_3 state))])
+
+;; Discover a type and all its transitive instantiated monotype dependencies.
+;; allow-fun? = 0 -> strict data-admissible Shrine interchange mode (rejects fun).
+;; allow-fun? = 1 -> local Foil runtime mode (assigns deterministic content-addressed
+;;                   brands to behavior records like spun/dyed/op containing functions).
+;; compiled-ax    -> forward-closed cache of already-compiled node-key -> entry.
+;; Returns [state1 key].
+(define (discover-type-mode-cached allow-fun? salts compiled-ax state typ)
+  (define (has-node? k st)
+    (Or (ca:getax k (_1 st)) (ca:getax k compiled-ax)))
+  (define (discover-type salts state typ)
+    (discover-type-mode-cached allow-fun? salts compiled-ax state typ))
+  (define cached-k (ca:getax [typ] (_3 state)))
+  (If (And cached-k (has-node? (_0 cached-k) state))
+    [state (_0 cached-k)]
+    (let* ((rb (resolve-nominal-body (_0 state) typ []))
+           (st0 [(_0 rb) (_1 state) (_2 state) (_3 state)])
+           (rkind (_1 rb))
+           (body (_2 rb))
+           (info (_3 rb)))
+      (define (finish st-out k)
+        [(record-typ-key typ st-out k) k])
+      (cond
+        ((Eq "iota" rkind)
+          (let ((k ["iota"]))
+            (finish (If (has-node? k st0) st0 (put-node st0 k ["iota"])) k)))
+        ((Eq "nom-rec" rkind)
+          (let* ((nk (nominal-node-key salts st0 "nom-rec" (_0 info) (_1 info)))
+                 (st1 (_0 nk))
+                 (k (_1 nk))
+                 (scoped (_2 nk))
+                 (salt (_3 nk)))
+            (If (has-node? k st1)
+              (finish st1 k)
+              ;; Insert placeholder + typ->key first to break recursive cycles!
+              (let* ((st2 (record-typ-key typ (put-node st1 k ["pending"]) k))
+                     (fr (foldl (lambda (acc item)
+                           (let ((r (discover-type salts (_0 acc) (nt:row-item-value item))))
+                             [(_0 r) (snoc (_1 r) (_1 acc))]))
+                           [st2 []] (nt:row-items body)))
+                     (st3 (_0 fr)))
+                [[(_0 st3) (ca:putax k ["rec" scoped salt (_1 fr)] (_1 st3)) (_2 st3) (_3 st3)] k]))))
+        ((Eq "nom-sum" rkind)
+          (let* ((nk (nominal-node-key salts st0 "nom-sum" (_0 info) (_1 info)))
+                 (st1 (_0 nk))
+                 (k (_1 nk)))
+            (If (has-node? k st1)
+              (finish st1 k)
+              (let* ((st2 (record-typ-key typ (put-node st1 k ["pending"]) k))
+                     (sorted (sort cmp-option-lex (nt:sum-options body)))
+                     (has-struct?
+                       (any (lambda (opt) (And (nt:row-type? opt) (Ifz (nt:row-cstr opt) 0 1))) sorted))
+                     (fr (foldl (lambda (acc opt)
+                           (let ((r (discover-type salts (_0 acc) opt)))
+                             [(_0 r) (snoc (_1 r) (_1 acc))]))
+                           [st2 []] sorted))
+                     (st3 (_0 fr))
+                     (aks (_1 fr))
+                     (desc
+                       (If has-struct?
+                         ["sum-tagged"
+                          (imap (lambda (i opt)
+                            [(If (And (nt:row-type? opt) (Ifz (nt:row-cstr opt) 0 1))
+                               (nt:row-cstr opt) i)
+                             (Ix i aks)])
+                            sorted)]
+                         ["sum" aks])))
+                [[(_0 st3) (ca:putax k desc (_1 st3)) (_2 st3) (_3 st3)] k]))))
+        (else
+          ;; Direct structural / primitive type
+          (cond
+            ((nt:nat-type? body)
+              (let* ((a (nt:nat-aura body))
+                     (k (If a ["aura" a] ["prim" "nat"]))
+                     (d (If a ["aura" a] ["prim" "nat"])))
+                (finish (If (has-node? k st0) st0 (put-node st0 k d)) k)))
+            ((nt:const-type? body)
+              (let ((k ["const" (nt:const-value body)]))
+                (finish (If (has-node? k st0) st0 (put-node st0 k k)) k)))
+            ((nt:pail-type? body)
+              (let ((k ["prim" "pail"]))
+                (finish (If (has-node? k st0) st0 (put-node st0 k k)) k)))
+            ((nt:any-type? body)
+              (let ((k ["prim" "any"]))
+                (finish (If (has-node? k st0) st0 (put-node st0 k k)) k)))
+            ((nt:bottom-type? body)
+              (let ((k ["prim" "bot"]))
+                (finish (If (has-node? k st0) st0 (put-node st0 k k)) k)))
+            ((nt:array-type? body)
+              (let* ((er (discover-type salts st0 (nt:array-item body)))
+                     (st1 (_0 er))
+                     (ek (_1 er))
+                     (k ["row" ek]))
+                (finish (If (has-node? k st1) st1 (put-node st1 k ["row" ek])) k)))
+            ((nt:pin-type? body)
+              (let* ((ir (discover-type salts st0 (nt:pin-item body)))
+                     (st1 (_0 ir))
+                     (ik (_1 ir))
+                     (k ["pin" ik]))
+                (finish (If (has-node? k st1) st1 (put-node st1 k ["pin" ik])) k)))
+            ((nt:row-type? body)
+              (let* ((cstr (nt:row-cstr body))
+                     (fr (foldl (lambda (acc item)
+                           (let ((r (discover-type salts (_0 acc) (nt:row-item-value item))))
+                             [(_0 r) (snoc (_1 r) (_1 acc))]))
+                           [st0 []] (nt:row-items body)))
+                     (st1 (_0 fr))
+                     (fks (_1 fr)))
+                (Ifz cstr
+                  (let ((k ["anon-row" fks]))
+                    (finish (If (has-node? k st1) st1 (put-node st1 k ["anon-row" fks])) k))
+                  (let* ((tag (row-cstr-tag cstr))
+                         (k ["srec" tag fks]))
+                    (finish (If (has-node? k st1) st1 (put-node st1 k ["rec" tag 0 fks])) k)))))
+            ((nt:sum-type? body)
+              (let* ((sorted (sort cmp-option-lex (nt:sum-options body)))
+                     (has-struct?
+                       (any (lambda (opt) (And (nt:row-type? opt) (Ifz (nt:row-cstr opt) 0 1))) sorted))
+                     (fr (foldl (lambda (acc opt)
+                           (let ((r (discover-type salts (_0 acc) opt)))
+                             [(_0 r) (snoc (_1 r) (_1 acc))]))
+                           [st0 []] sorted))
+                     (st1 (_0 fr))
+                     (aks (_1 fr))
+                     (k ["ssum" aks])
+                     (desc
+                       (If has-struct?
+                         ["sum-tagged"
+                          (imap (lambda (i opt)
+                            [(If (And (nt:row-type? opt) (Ifz (nt:row-cstr opt) 0 1))
+                               (nt:row-cstr opt) i)
+                             (Ix i aks)])
+                            sorted)]
+                         ["sum" aks])))
+                (finish (If (has-node? k st1) st1 (put-node st1 k desc)) k)))
+            ((And allow-fun? (nt:fun-type? body))
+              (let* ((ar (foldl (lambda (acc arg)
+                           (let ((r (discover-type salts (_0 acc) arg)))
+                             [(_0 r) (snoc (_1 r) (_1 acc))]))
+                           [st0 []] (nt:fun-args body)))
+                     (rr (discover-type salts (_0 ar) (nt:fun-return body)))
+                     (st1 (_0 rr))
+                     (aks (_1 ar))
+                     (rk (_1 rr))
+                     (k ["fun" aks rk]))
+                (finish (If (has-node? k st1) st1 (put-node st1 k ["fun" aks rk])) k)))
+            (else (error ["non-data-type-in-contract" body]))))))))
+
+
+;;; 3. Tarjan's Strongly Connected Components over instantiated monotypes ;;;;;
+
+(define (node-edges desc)
+  (define tag (_0 desc))
+  (cond
+    ((Eq "rec" tag) (_3 desc))
+    ((Eq "sum" tag) (_1 desc))
+    ((Eq "sum-tagged" tag) (map _1 (_1 desc)))
+    ((Eq "row" tag) [(_1 desc)])
+    ((Eq "pin" tag) [(_1 desc)])
+    ((Eq "anon-row" tag) (_1 desc))
+    ((Eq "fun" tag) (snoc (_2 desc) (_1 desc)))
+    (else [])))
+
+;; Run Tarjan SCC over all nodes in `nodes-ax`, returning a row of SCCs
+;; in reverse topological order (dependencies FIRST, dependents AFTER).
+(define (tarjan-sccs nodes-ax)
+  (define all-keys (sort cmp-total (map _0 (rowify (ca:tapax nodes-ax)))))
+  ;; State = [next-idx index-ax low-ax stack on-stack-ax sccs]
+  (define (on-stack? k on-ax)
+    (define hit (ca:getax k on-ax))
+    (And hit (_0 hit)))
+  (define (pop-until root stack on-ax acc)
+    (define top (_0 stack))
+    (define rest (drop 1 stack))
+    (define on1 (ca:putax top 0 on-ax))
+    (define acc1 (snoc top acc))
+    (If (Equal top root)
+      [rest on1 acc1]
+      (pop-until root rest on1 acc1)))
+  (define (strongconnect v st)
+    (define idx (_0 st))
+    (define st1
+      [(Inc idx)
+       (ca:putax v idx (_1 st))
+       (ca:putax v idx (_2 st))
+       (Weld [v] (_3 st))
+       (ca:putax v 1 (Ix 4 st))
+       (Ix 5 st)])
+    (define desc (_0 (ca:getax v nodes-ax)))
+    (define st2
+      (foldl
+        (lambda (s w)
+          (If (Nil (ca:getax w nodes-ax))
+            s
+            (let ((w-idx (ca:getax w (_1 s))))
+              (cond
+                ((Nil w-idx)
+                  (let* ((s1 (strongconnect w s))
+                         (lv (_0 (ca:getax v (_2 s1))))
+                         (lw (_0 (ca:getax w (_2 s1)))))
+                    [(_0 s1) (_1 s1)
+                     (ca:putax v (If (Lt lw lv) lw lv) (_2 s1))
+                     (_3 s1) (Ix 4 s1) (Ix 5 s1)]))
+                ((on-stack? w (Ix 4 s))
+                  (let* ((lv (_0 (ca:getax v (_2 s))))
+                         (iw (_0 w-idx)))
+                    [(_0 s) (_1 s)
+                     (ca:putax v (If (Lt iw lv) iw lv) (_2 s))
+                     (_3 s) (Ix 4 s) (Ix 5 s)]))
+                (else s)))))
+        st1 (node-edges desc)))
+    (define lv (_0 (ca:getax v (_2 st2))))
+    (define iv (_0 (ca:getax v (_1 st2))))
+    (If (Eq lv iv)
+      (let ((pr (pop-until v (_3 st2) (Ix 4 st2) [])))
+        [(_0 st2) (_1 st2) (_2 st2) (_0 pr) (_1 pr) (snoc (_2 pr) (Ix 5 st2))])
+      st2))
+  (define final
+    (foldl
+      (lambda (st v)
+        (If (ca:getax v (_1 st)) st (strongconnect v st)))
+      [0 ca:empty-ax ca:empty-ax [] ca:empty-ax []]
+      all-keys))
+  (Ix 5 final))
+
+
+;;; 4. Compositional SCC compilation -> Shrine v5.1 contracts ;;;;;;;;;;;;;;;;;
+
+;; Flatten nested sum arms cleanly for a closed sum's canonical arm list.
+(define (flatten-sum-specs specs)
+  (foldl
+    (lambda (acc sp)
+      (cond
+        ((Eq "sum-ext" (_0 sp))
+          (Weld acc (map (lambda (c) ["ext" c]) (_1 sp))))
+        ((Eq "sum-specs" (_0 sp))
+          (Weld acc (_1 sp)))
+        (else (snoc sp acc))))
+    [] specs))
+
+;; Close any group-local ["loc" i] refs into concrete ["ext" (Ix i contracts)]
+;; before storing specs in `compiled1` so later outer SCCs never see stale
+;; local indices from this SCC!
+(define (close-loc contracts sp)
+  (define tg (_0 sp))
+  (cond
+    ((Eq "loc" tg) ["ext" (Ix (_1 sp) contracts)])
+    ((Eq "sum-specs" tg) ["sum-specs" (map (close-loc contracts) (_1 sp))])
+    ((Eq "sum-tagged" tg)
+      ["sum-tagged" (map (lambda (p) [(_0 p) (close-loc contracts (_1 p))]) (_1 sp))])
+    ((Eq "fun" tg)
+      ["fun" (map (close-loc contracts) (_1 sp)) (close-loc contracts (_2 sp))])
+    (else sp)))
+
+;; Compile all SCCs in reverse topological order.
+;; Each compiled node maps key -> [spec primary-contract-or-0 arm-contracts-or-0].
+(define (compile-sccs nodes-ax sccs compiled0 resolver0)
+  (define (compile-one state scc)
+    (define compiled (_0 state))
+    (define res (_1 state))
+    (define (spec-of k) (_0 (_0 (ca:getax k compiled))))
+    (define m (Sz scc))
+    (define k0 (_0 scc))
+    (define desc0 (_0 (ca:getax k0 nodes-ax)))
+    (define cyclic?
+      (Or (Gt m 1) (includes (Equal k0) (node-edges desc0))))
+    (If (Nil cyclic?)
+      ;; Acyclic 1-node SCC: compositional O(size) contract referencing child Pins!
+      (let ((tag (_0 desc0)))
+        (cond
+          ((Eq "prim" tag)
+            (let ((p (_1 desc0)))
+              (cond
+                ((Eq "nat" p)
+                  [(ca:putax k0 [["ext" (sc:system-contract (sc:aura-to-system-brand "u"))]
+                                 (sc:system-contract (sc:aura-to-system-brand "u")) 0] compiled)
+                   res])
+                ((Eq "pail" p)
+                  [(ca:putax k0 [["prim" "pail"] sc:core-pail-contract 0] compiled) res])
+                ((Eq "any" p)
+                  [(ca:putax k0 [["prim" "any"] sc:core-any-contract 0] compiled) res])
+                ((Eq "bot" p)
+                  [(ca:putax k0 [["prim" "bot"] sc:core-bot-contract 0] compiled) res])
+                (else (error ["unknown-prim-node" p])))))
+          ((Eq "aura" tag)
+            (let* ((b (sc:aura-to-system-brand (_1 desc0)))
+                   (c (sc:system-contract b)))
+              [(ca:putax k0 [["ext" c] c 0] compiled) res]))
+          ((Eq "const" tag)
+            [(ca:putax k0 [desc0 0 0] compiled) res])
+          ((Eq "iota" tag)
+            (let ((arm-cs (map (lambda (a) (sc:system-contract (sc:aura-to-system-brand a)))
+                            sc:iota-aura-tags)))
+              [(ca:putax k0 [["iota-any"] 0 arm-cs] compiled) res]))
+          ((Eq "anon-row" tag)
+            [(ca:putax k0 [["anon-row" (map spec-of (_1 desc0))] 0 0] compiled) res])
+          ((Eq "row" tag)
+            (let* ((esp (spec-of (_1 desc0)))
+                   (c (sc:row-contract esp)))
+              [(ca:putax k0 [["ext" c] c 0] compiled)
+               (sc:register-contract res c)]))
+          ((Eq "pin" tag)
+            (let* ((isp (spec-of (_1 desc0)))
+                   (c (sc:pin-contract isp)))
+              [(ca:putax k0 [["ext" c] c 0] compiled)
+               (sc:register-contract res c)]))
+          ((Eq "rec" tag)
+            (let* ((fspecs (map spec-of (_3 desc0)))
+                   (c (sc:record-contract (_1 desc0) (_2 desc0) fspecs)))
+              [(ca:putax k0 [["ext" c] c 0] compiled)
+               (sc:register-contract res c)]))
+          ((Eq "sum" tag)
+            (let* ((arm-specs (flatten-sum-specs (map spec-of (_1 desc0))))
+                   (all-ext? (all (lambda (sp) (Eq "ext" (_0 sp))) arm-specs))
+                   (arm-cs (If all-ext? (map _1 arm-specs) 0))
+                   (sum-sp (If all-ext? ["sum-ext" arm-cs] ["sum-specs" arm-specs])))
+              [(ca:putax k0 [sum-sp 0 arm-cs] compiled) res]))
+          ((Eq "sum-tagged" tag)
+            (let* ((t-specs (map (lambda (p) [(_0 p) (spec-of (_1 p))]) (_1 desc0)))
+                   (all-ext? (all (lambda (p) (Eq "ext" (_0 (_1 p)))) t-specs))
+                   (arm-cs (If all-ext? (map (lambda (p) (_1 (_1 p))) t-specs) 0)))
+              [(ca:putax k0 [["sum-tagged" t-specs] 0 arm-cs] compiled) res]))
+          ((Eq "fun" tag)
+            [(ca:putax k0 [["fun" (map spec-of (_1 desc0)) (spec-of (_2 desc0))] 0 0] compiled) res])
+          (else (error ["unknown-acyclic-node" desc0]))))
+      ;; Cyclic SCC: canonical deterministic member order by cmp-total on mono-key!
+      (let* ((sorted (sort cmp-total scc))
+             (idx-ax (ifoldl (lambda (ax i k) (ca:putax k i ax)) ca:empty-ax sorted))
+             (ref-of
+               (lambda (k)
+                 (let ((hit (ca:getax k idx-ax)))
+                   (If hit ["loc" (_0 hit)] (spec-of k)))))
+             (members
+               (map (lambda (k)
+                 (let* ((d (_0 (ca:getax k nodes-ax)))
+                        (t (_0 d)))
+                   (cond
+                     ((Eq "rec" t) ["rec" (_1 d) (_2 d) (map ref-of (_3 d))])
+                     ((Eq "sum" t) ["sum" (flatten-sum-specs (map ref-of (_1 d)))])
+                     ((Eq "sum-tagged" t)
+                       ["sum-tagged" (map (lambda (p) [(_0 p) (ref-of (_1 p))]) (_1 d))])
+                     ((Eq "row" t) ["row" (ref-of (_1 d))])
+                     ((Eq "pin" t) ["pin" (ref-of (_1 d))])
+                     ((Eq "anon-row" t) ["anon-row" (map ref-of (_1 d))])
+                     ((Eq "fun" t) ["fun" (map ref-of (_1 d)) (ref-of (_2 d))])
+                     (else (error ["unsupported-cyclic-member" d])))))
+                 sorted))
+             (gr (sc:group-contracts members))
+             (contracts (_1 gr))
+             (res1
+               (ifoldl (lambda (r i k)
+                 (let ((d (_0 (ca:getax k nodes-ax))))
+                   (If (Or (Eq "sum" (_0 d)) (Or (Eq "sum-tagged" (_0 d)) (Eq "fun" (_0 d))))
+                     r
+                     (sc:register-contract r (Ix i contracts)))))
+                 res sorted))
+             (arm-contract-for
+               (lambda (sp)
+                 (cond
+                   ((Eq "ext" (_0 sp)) (_1 sp))
+                   ((Eq "loc" (_0 sp)) (Ix (_1 sp) contracts))
+                   (else 0))))
+             (compiled1
+               (ifoldl (lambda (acc i k)
+                 (let* ((d (_0 (ca:getax k nodes-ax)))
+                        (t (_0 d))
+                        (c (Ix i contracts)))
+                   (cond
+                     ((Eq "sum" t)
+                       (let* ((asps (map (close-loc contracts) (flatten-sum-specs (map ref-of (_1 d)))))
+                              (acs (map arm-contract-for asps))
+                              (all-c? (all (lambda (x) x) acs)))
+                         (ca:putax k
+                           [(If all-c? ["sum-ext" acs] ["sum-specs" asps])
+                            0 (If all-c? acs 0)]
+                           acc)))
+                     ((Eq "sum-tagged" t)
+                       (let* ((tsps (map (lambda (p) [(_0 p) (close-loc contracts (ref-of (_1 p)))]) (_1 d)))
+                              (acs (map (lambda (p) (arm-contract-for (_1 p))) tsps))
+                              (all-c? (all (lambda (x) x) acs)))
+                         (ca:putax k
+                           [["sum-tagged" tsps] 0 (If all-c? acs 0)]
+                           acc)))
+                     ((Eq "fun" t)
+                       (ca:putax k
+                         [["fun"
+                           (map (lambda (x) (close-loc contracts (ref-of x))) (_1 d))
+                           (close-loc contracts (ref-of (_2 d)))]
+                          0 0]
+                         acc))
+                     (else (ca:putax k [["ext" c] c 0] acc)))))
+                 compiled sorted)))
+        [compiled1 res1])))
+  (foldl compile-one [compiled0 resolver0] sccs))
+
+
+;;; 5. Public entry points ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Compile a single Foil monotype from `world` into v5.1 contracts.
+;; allow-fun? : 0 = strict data-admissible Shrine interchange; 1 = local runtime
+;; salts      : optional cairn AX mapping local-path -> salt nat (or 0)
+;; resolver   : existing shrine-contract resolver (or sc:default-resolver)
+;; Returns [world1 resolver1 spec primary-contract-or-0 arm-contracts-or-0].
+(define (compile-type-mode allow-fun? salts world resolver typ)
+  (define dr (discover-type-mode-cached allow-fun? salts ca:empty-ax [world ca:empty-ax 0 ca:empty-ax] typ))
+  (define st (_0 dr))
+  (define root-key (_1 dr))
+  (define w1 (_0 st))
+  (define nodes-ax (_1 st))
+  (define sccs (tarjan-sccs nodes-ax))
+  (define cr (compile-sccs nodes-ax sccs ca:empty-ax resolver))
+  (define entry (_0 (ca:getax root-key (_0 cr))))
+  [w1 (_1 cr) (_0 entry) (_1 entry) (_2 entry)])
+
+;; Cached runtime compilation sharing forward-closed node & typ->key caches.
+;; cache : ["fc-cache" typ-to-key-ax compiled-ax] (or 0 / empty-ax)
+;; Returns [world1 resolver1 cache1 spec primary-contract-or-0 arm-contracts-or-0].
+(define (compile-runtime-type-cached world resolver cache typ)
+  (define ok? (And (IsApp cache) (And (Eq 3 (Sz cache)) (Equal "fc-cache" (_0 cache)))))
+  (define t2k (If ok? (_1 cache) ca:empty-ax))
+  (define comp0 (If ok? (_2 cache) ca:empty-ax))
+  (define fast-k (ca:getax [typ] t2k))
+  (define fast-e (If fast-k (ca:getax (_0 fast-k) comp0) 0))
+  (If fast-e
+    (let ((entry (_0 fast-e)))
+      [world resolver ["fc-cache" t2k comp0] (_0 entry) (_1 entry) (_2 entry)])
+    (let* ((dr (discover-type-mode-cached 1 0 comp0 [world ca:empty-ax 0 t2k] typ))
+           (st (_0 dr))
+           (root-key (_1 dr))
+           (w1 (_0 st))
+           (nodes-ax (_1 st))
+           (t2k1 (_3 st))
+           (sccs (tarjan-sccs nodes-ax))
+           (cr (compile-sccs nodes-ax sccs comp0 resolver))
+           (comp1 (_0 cr))
+           (entry (_0 (ca:getax root-key comp1))))
+      [w1 (_1 cr) ["fc-cache" t2k1 comp1] (_0 entry) (_1 entry) (_2 entry)])))
+
+(define (compile-type-with salts world resolver typ)
+  (compile-type-mode 0 salts world resolver typ))
+
+(define (compile-type world resolver typ)
+  (compile-type-mode 0 0 world resolver typ))
+
+(define (compile-runtime-type world resolver typ)
+  (compile-type-mode 1 0 world resolver typ))
+
+;; Compile a named type path in `world` -> [world1 resolver1 spec contract arms].
+(define (compile-path world resolver path)
+  (compile-type world resolver (nt:type-ref path)))
+
+;; Compile a contract and return its canonical brand (for records/rows/pins/prims).
+(define (compile-brand world resolver typ)
+  (define r (compile-type world resolver typ))
+  (define c (_3 r))
+  (Ifz c
+    (error ["type-has-no-single-brand-use-sum-arms" typ])
+    [(_0 r) (_1 r) (sc:canonical-brand c) c]))
+
+;; Runtime brand compilation (allows function-bearing Shrine behavior records).
+(define (compile-runtime-brand world resolver typ)
+  (define r (compile-runtime-type world resolver typ))
+  (define c (_3 r))
+  (Ifz c
+    (error ["type-has-no-single-brand-use-sum-arms" typ])
+    [(_0 r) (_1 r) (sc:canonical-brand c) c]))
+
+;; Compile all canonical runtime brands inhabited by a type:
+;;   - concrete record/row/pin/prim -> [world1 [brand]]
+;;   - closed sum                   -> [world1 [brand_0 ... brand_{k-1}]]
+(define (compile-runtime-brands world resolver typ)
+  (define r (compile-runtime-type world resolver typ))
+  (define c (_3 r))
+  (define arms (Ix 4 r))
+  (cond
+    (c [(_0 r) [(sc:canonical-brand c)]])
+    (arms [(_0 r) (map sc:canonical-brand arms)])
+    (else (error ["type-has-no-pail-brands" typ]))))
+
+(#export
+  local-decl-path cmp-option-lex iota-sum?
+  compile-type-mode compile-type-with compile-type compile-runtime-type
+  compile-runtime-type-cached
+  compile-path compile-brand compile-runtime-brand compile-runtime-brands)
