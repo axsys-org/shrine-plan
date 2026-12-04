@@ -1,0 +1,412 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+
+ ' Generic monadic/applicative parser combinator library over any
+ ' input state s and error type e, plus a binary cursor layer (bin/*)
+ ' specialized to btc_bytes/cur and str errors.
+
+ + parse_stream
+  !! s
+   @ from_bar={\ nat ^ s} is_end={\ s ^ bool}
+
+ + parse_reply
+  !! s a
+   @ val=a rest=s
+
+   + map
+     ! b
+     \ f={\ a ^ b} r=parse_reply[s a]
+     ^ parse_reply[s b]
+     | parse_reply[s b] (f r.val) r.rest
+
+ + parser
+  !! s e a
+   @ run={\ s ^ either[e parse_reply[s a]]}
+
+   + parse
+     ' Run the parser on an initial input state.
+     \ src=s p=parser[s e a]
+     ^ either[e parse_reply[s a]]
+     | p..run src
+
+   + pure
+     ' Succeed with val without consuming input.
+     \ val=a
+     ^ parser[s e a]
+     = fn={\ s ^ either[e parse_reply[s a]]}
+       \ src=s
+       | ./ok (parse_reply[s a] val src)
+     | parser[s e a] fn
+
+   + fail
+     ' Fail immediately with err.
+     \ err=e
+     ^ parser[s e a]
+     = fn={\ s ^ either[e parse_reply[s a]]}
+       \ src=s
+       | ./err err
+     | parser[s e a] fn
+
+   + map
+     ' Transform the parsed value.
+     ! b
+     \ f={\ a ^ b} p=parser[s e a]
+     ^ parser[s e b]
+     = fn={\ s ^ either[e parse_reply[s b]]}
+       \ src=s
+       < r=_ (p..run src)
+       | ./ok r.map(f)
+     | parser[s e b] fn
+
+   + then
+     ' Monadic bind: feed the parsed value into the next parser.
+     ! b
+     \ k={\ a ^ parser[s e b]} p=parser[s e a]
+     ^ parser[s e b]
+     = fn={\ s ^ either[e parse_reply[s b]]}
+       \ src=s
+       < r=_ (p..run src)
+       | (k r.val)..run r.rest
+     | parser[s e b] fn
+
+   + skip
+     ' Run p, then q, keeping p's value.
+     ! b
+     \ q=parser[s e b] p=parser[s e a]
+     ^ parser[s e a]
+     = fn={\ s ^ either[e parse_reply[s a]]}
+       \ src=s
+       < r1=_ (p..run src)
+       < r2=_ (q..run r1.rest)
+       | ./ok (parse_reply[s a] r1.val r2.rest)
+     | parser[s e a] fn
+
+   + keep_right
+     ' Run p, discard its value, then run q.
+     ! b
+     \ q=parser[s e b] p=parser[s e a]
+     ^ parser[s e b]
+     = fn={\ s ^ either[e parse_reply[s b]]}
+       \ src=s
+       < r1=_ (p..run src)
+       | q..run r1.rest
+     | parser[s e b] fn
+
+   + pair
+     ' Run p then q, returning both values as a tuple.
+     ! b
+     \ q=parser[s e b] p=parser[s e a]
+     ^ parser[s e {* a b}]
+     = fn={\ s ^ either[e parse_reply[s {* a b}]]}
+       \ src=s
+       < r1=_ (p..run src)
+       < r2=_ (q..run r1.rest)
+       = v (* r1.val r2.val)
+       | ./ok (parse_reply[s {* a b}] v r2.rest)
+     | parser[s e {* a b}] fn
+
+   + map_err
+     ' Map a function over parse errors.
+     ! e2
+     \ f={\ e ^ e2} p=parser[s e a]
+     ^ parser[s e2 a]
+     = fn={\ s ^ either[e2 parse_reply[s a]]}
+       \ src=s
+       < r=_ (p..run src) f
+       | ./ok r
+     | parser[s e2 a] fn
+
+   + label
+     ' Replace any parse error with err.
+     \ err=e p=parser[s e a]
+     ^ parser[s e a]
+     = fn={\ s ^ either[e parse_reply[s a]]}
+       \ src=s
+       < r=_ (p..run src) (\ ignored=e err)
+       | ./ok r
+     | parser[s e a] fn
+
+   + check
+     ' Validate the parsed value; fail with err if pred returns false.
+     \ pred={\ a ^ bool} err=e p=parser[s e a]
+     ^ parser[s e a]
+     = fn={\ s ^ either[e parse_reply[s a]]}
+       \ src=s
+       < r=_ (p..run src)
+       ? (pred r.val) (./ok r)
+       | ./err err
+     | parser[s e a] fn
+
+   + expect
+     ' Require the parsed value to equal want, else fail with err.
+     \ want=a err=e p=parser[s e a]
+     ^ parser[s e a]
+     | p.check (\ got=a (equal[a] got want)) err
+
+   + count
+     ' Run p exactly n times, returning a row of parsed values.
+     \ n=nat p=parser[s e a]
+     ^ parser[s e row[a]]
+     = fn={\ s ^ either[e parse_reply[s row[a]]]}
+       \ src=s
+       = empty=list[a] ./nil
+         init          (parse_reply[s list[a]] empty src)
+         idxs          (row/range 0 n)
+       = step={\ parse_reply[s list[a]] nat
+                 ^ either[e parse_reply[s list[a]]]}
+         \ st=parse_reply[s list[a]] ignored=nat
+         < r=_ (p..run st.rest)
+         | ./ok (parse_reply[s list[a]] st.val.cons(r.val) r.rest)
+       < done=_ (idxs.fold_ok init step)
+       | ./ok (parse_reply[s row[a]] done.val.row.rev done.rest)
+     | parser[s e row[a]] fn
+
+   + counted_by
+     ' Parse a count with cnt_p, then parse that many items with p.
+     \ cnt_p=parser[s e nat] p=parser[s e a]
+     ^ parser[s e row[a]]
+     | cnt_p.then (\ n=nat p.count(n))
+
+   + opt_by
+     ' Parse a 0/1 flag via flag_p; 0 -> none, 1 -> some(p), else fail.
+     \ flag_p=parser[s e nat] bad_err=e p=parser[s e a]
+     ^ parser[s e maybe[a]]
+     = step={\ nat ^ parser[s e maybe[a]]}
+       \ tag=nat
+       ? (eq tag 0) (parser/pure[s e maybe[a]] ./none)
+       ? (ne tag 1) (parser/fail[s e maybe[a]] bad_err)
+       | p.map (\ v=a (./some v))
+     flag_p.then(step)
+
+   + complete
+     ' Run p on src and reject unconsumed input per is_end.
+     \ is_end={\ s ^ bool} err=e src=s p=parser[s e a]
+     ^ either[e a]
+     < r=_ (p..run src)
+     ? (is_end r.rest) (./ok r.val)
+     | ./err err
+
+   + decode_on
+     ' Decode a complete bar using stream adapter st.
+     \ st=parse_stream[s] err=e bar=nat p=parser[s e a]
+     ^ either[e a]
+     | p.complete st..is_end err (st..from_bar bar)
+
+ + parse_comb
+   ' Polymorphic parser combinators that introduce multiple value
+   ' types without fixing parser's single receiver parameter.
+
+   + get
+     ' Inspect the current input state without consuming it.
+     ! s e
+     ^ parser[s e s]
+     = fn={\ s ^ either[e parse_reply[s s]]}
+       \ src=s
+       | ./ok (parse_reply[s s] src src)
+     | parser[s e s] fn
+
+   + guard
+     ' Fail with err when ok is false; otherwise succeed with ./unit.
+     ! s e
+     \ ok=bool err=e
+     ^ parser[s e unit]
+     ? ok (parser/pure[s e unit] ./unit)
+     | parser/fail[s e unit] err
+
+   + fold_with
+     ' Thread an accumulator and parser state across a row of items.
+     ! s e x acc
+     \ init=acc step={\ acc x ^ parser[s e acc]} xs=row[x]
+     ^ parser[s e acc]
+     = fn={\ s ^ either[e parse_reply[s acc]]}
+       \ src=s
+       = st0 (parse_reply[s acc] init src)
+       = go={\ parse_reply[s acc] x ^ either[e parse_reply[s acc]]}
+         \ st=parse_reply[s acc] item=x
+         | (step st.val item)..run st.rest
+       | xs.fold_ok st0 go
+     | parser[s e acc] fn
+
+   + map2
+     ! s e a b r
+     \ f={\ a b ^ r} p1=parser[s e a] p2=parser[s e b]
+     ^ parser[s e r]
+     = fn={\ s ^ either[e parse_reply[s r]]}
+       \ src=s
+       < r1=_ (p1..run src)
+       < r2=_ (p2..run r1.rest)
+       | ./ok (parse_reply[s r] (f r1.val r2.val) r2.rest)
+     | parser[s e r] fn
+
+   + map3
+     ! s e a b c r
+     \ f={\ a b c ^ r}
+       p1=parser[s e a] p2=parser[s e b] p3=parser[s e c]
+     ^ parser[s e r]
+     = fn={\ s ^ either[e parse_reply[s r]]}
+       \ src=s
+       < r1=_ (p1..run src)
+       < r2=_ (p2..run r1.rest)
+       < r3=_ (p3..run r2.rest)
+       | ./ok (parse_reply[s r] (f r1.val r2.val r3.val) r3.rest)
+     | parser[s e r] fn
+
+   + map4
+     ! s e a b c d r
+     \ f={\ a b c d ^ r}
+       p1=parser[s e a] p2=parser[s e b]
+       p3=parser[s e c] p4=parser[s e d]
+     ^ parser[s e r]
+     = fn={\ s ^ either[e parse_reply[s r]]}
+       \ src=s
+       < r1=_ (p1..run src)
+       < r2=_ (p2..run r1.rest)
+       < r3=_ (p3..run r2.rest)
+       < r4=_ (p4..run r3.rest)
+       = v | f r1.val r2.val r3.val r4.val
+       | ./ok (parse_reply[s r] v r4.rest)
+     | parser[s e r] fn
+
+   + map5
+     ! s e a b c d g r
+     \ f={\ a b c d g ^ r}
+       p1=parser[s e a] p2=parser[s e b] p3=parser[s e c]
+       p4=parser[s e d] p5=parser[s e g]
+     ^ parser[s e r]
+     = fn={\ s ^ either[e parse_reply[s r]]}
+       \ src=s
+       < r1=_ (p1..run src)
+       < r2=_ (p2..run r1.rest)
+       < r3=_ (p3..run r2.rest)
+       < r4=_ (p4..run r3.rest)
+       < r5=_ (p5..run r4.rest)
+       = v | f r1.val r2.val r3.val r4.val r5.val
+       | ./ok (parse_reply[s r] v r5.rest)
+     | parser[s e r] fn
+
+   + map6
+     ! s e a b c d g h r
+     \ f={\ a b c d g h ^ r}
+       p1=parser[s e a] p2=parser[s e b] p3=parser[s e c]
+       p4=parser[s e d] p5=parser[s e g] p6=parser[s e h]
+     ^ parser[s e r]
+     = fn={\ s ^ either[e parse_reply[s r]]}
+       \ src=s
+       < r1=_ (p1..run src)
+       < r2=_ (p2..run r1.rest)
+       < r3=_ (p3..run r2.rest)
+       < r4=_ (p4..run r3.rest)
+       < r5=_ (p5..run r4.rest)
+       < r6=_ (p6..run r5.rest)
+       = v | f r1.val r2.val r3.val r4.val r5.val r6.val
+       | ./ok (parse_reply[s r] v r6.rest)
+     | parser[s e r] fn
+
+ + bin
+   ' Binary cursor parsers specialized to (btc_bytes/cur, str).
+
+   + lift
+     ' Lift a btc_bytes cursor reader into a parser.
+     \ reader={\ btc_bytes/cur
+                 ^ either[str {* val=nat next=btc_bytes/cur}]}
+     ^ parser[btc_bytes/cur str nat]
+     = fn={\ btc_bytes/cur ^ either[str parse_reply[btc_bytes/cur nat]]}
+       \ c=btc_bytes/cur
+       < p=_ (reader c)
+       = {* val=_ next=_} p
+       | ./ok (parse_reply[btc_bytes/cur nat] val next)
+     | parser[btc_bytes/cur str nat] fn
+
+   + pure
+     ! a
+     \ val=a
+     ^ parser[btc_bytes/cur str a]
+     | parser/pure[btc_bytes/cur str a] val
+
+   + fail
+     ! a
+     \ err=str
+     ^ parser[btc_bytes/cur str a]
+     | parser/fail[btc_bytes/cur str a] err
+
+   + guard
+     \ ok=bool err=str
+     ^ parser[btc_bytes/cur str unit]
+     | parse_comb/guard[btc_bytes/cur str] ok err
+
+   + need
+     ' Require at least n unread bytes remaining in the cursor.
+     \ n=nat err=str
+     ^ parser[btc_bytes/cur str unit]
+     = fn={\ btc_bytes/cur
+             ^ either[str parse_reply[btc_bytes/cur unit]]}
+       \ c=btc_bytes/cur
+       ? (lt (btc_bytes/remaining c) n) (./err err)
+       | ./ok (parse_reply[btc_bytes/cur unit] ./unit c)
+     | parser[btc_bytes/cur str unit] fn
+
+   + at_end
+     ' Succeed with true iff the cursor has no unread bytes left.
+     ^ parser[btc_bytes/cur str bool]
+     = g (parse_comb/get[btc_bytes/cur str])
+     g.map(btc_bytes/at_end)
+
+   + bytes
+     \ n=nat
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift (btc_bytes/read_bytes n)
+
+   + u8
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u8
+
+   + u16_le
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u16_le
+
+   + u16_be
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u16_be
+
+   + u32_le
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u32_le
+
+   + u32_be
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u32_be
+
+   + u64_le
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_u64_le
+
+   + varint
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift btc_bytes/read_varint
+
+   + varbytes
+     \ max=nat
+     ^ parser[btc_bytes/cur str nat]
+     | :/lift (btc_bytes/read_varbytes max)
+
+   + stream
+     ^ parse_stream[btc_bytes/cur]
+     | parse_stream[btc_bytes/cur] btc_bytes/cur_of btc_bytes/at_end
+
+   + count_le
+     ' Read a varint count and require count <= max.
+     \ max=nat err=str
+     ^ parser[btc_bytes/cur str nat]
+     = v  :/varint
+       ok (\ n=nat (le n max))
+     v.check(ok err)
+
+   + count_in
+     ' Read a varint count in [lo, hi] with explicit EOF/range errors.
+     \ lo=nat hi=nat eof_err=str range_err=str
+     ^ parser[btc_bytes/cur str nat]
+     = v  :/varint
+       v1 v.label(eof_err)
+       ok (\ n=nat (and (ge n lo) (le n hi)))
+     v1.check(ok range_err)
