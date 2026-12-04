@@ -61,10 +61,11 @@ alter that saved program, and restarting does not load a new core runtime.
 
 | Change | Existing update path | What stays captured |
 | --- | --- | --- |
-| Mounted Foil modules and Grove definitions | Explicit source scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
+| Mounted Foil modules and Grove definitions | The world watches each mount's folder and scans a mount whose files changed; the scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
 | A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
-| HTTP route handlers and post-start hooks | Each start resolves them from the published mount images | Core HTTP transport, supervisor and compiler closures |
+| HTTP route handlers | The HTTP foot takes a mount's routes again after each publication, and at each start | Core HTTP transport, supervisor and compiler closures |
+| Background services (`start` hooks) | Each start resolves them from the published mount images | A running service keeps its code until the next start |
 | A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
 | Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
 
@@ -378,11 +379,11 @@ is installed only after all Foil modules, Grove units and required assets valida
 Activation runs on initial selection. Existing instances and feet retain their
 captured code and state; rescan does not rerun activation, replace drivers or
 migrate instances. New installations can use the newer definitions. Route handlers
-remain captured by the running HTTP foot. Declared asset URLs read bytes from
-the latest successful mount publication, so rescan followed by browser reload
-picks up HTML, CSS and JavaScript changes. Failed publication retains the previous
-assets. A restart resolves route handlers and services from the published mount
-images, and it takes new mounts and changed descriptors (including asset URL
+follow the publication: the HTTP foot serves the new handler at its next
+connection. Declared asset URLs read bytes from the latest successful mount
+publication, so a browser reload picks up HTML, CSS and JavaScript changes. Failed publication retains the previous
+assets. A restart starts services from the published mount images, and it takes
+new mounts and changed descriptors (including asset URL
 mappings). Core driver code requires a world built with it; restarting a saved
 world does not change that.
 

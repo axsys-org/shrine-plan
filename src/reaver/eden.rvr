@@ -88,7 +88,8 @@
   [images (tarr tany)]
   [startup tany]
   [terminal tany]
-  [world tany])
+  [world tany]
+  [live tany])
 
 (declare-row RunningWorld
   [helm (tnat 0)]
@@ -553,33 +554,50 @@
     (define current
       (If (Sz touched) (bind made ((_3 made) installed)) installed))
     (define specs (map (spec-at current) names))
+    ;; The routes of one mount in a state, from what the mount last published.
     ;; Mounts compose their own routes. Declared assets read the live bundle.
-    (define config
-      (foldl (lambda (config spec)
-        (Ifz (Sz (MountSpec.http spec)) config
-          (let* ((target (home (MountSpec.name spec)))
-                 (routes ((hook names current (MountSpec.http spec))
-                           ((tool ["source_mount" "snapshot"]) target current)
-                           current))
-                 (extra ((driver:get-perc ["http_foot" "live_assets"] http)
-                           target (MountSpec.manifest spec) routes))
-                 (joined ((driver:get-perc ["http_foot" "add_routes"] http) (_0 extra) config)))
-            (Seq (If (And (Eq (Sz (_0 extra)) (Sz (MountSpec.routes spec)))
-                          (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) (_0 extra)))
-                     0 (error ["undeclared-mount-routes" (MountSpec.name spec)]))
-              joined))))
-        empty specs))
+    (define (mount-routes state spec)
+      (Ifz (Sz (MountSpec.http spec)) []
+        (let* ((target (home (MountSpec.name spec)))
+               (routes ((hook names state (MountSpec.http spec))
+                         ((tool ["source_mount" "snapshot"]) target state)
+                         state))
+               (extra ((driver:get-perc ["http_foot" "live_assets"] http)
+                         target (MountSpec.manifest spec) routes)))
+          (Seq (If (And (Eq (Sz (_0 extra)) (Sz (MountSpec.routes spec)))
+                        (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) (_0 extra)))
+                   0 (error ["undeclared-mount-routes" (MountSpec.name spec)]))
+            (_0 extra)))))
+    ;; What the HTTP foot serves in a state. held is what this answered
+    ;; before: for each mount its name, its publication and its routes. A
+    ;; mount whose publication did not change keeps its routes, so after a
+    ;; publication only that mount's routes are made again.
+    (define status-at (tool ["source_mount" "status_at"]))
+    (define (serve state held)
+      (define rows (map (lambda (name)
+        (define publication (_3 (status-at (home name) state)))
+        (define kept (find (lambda (row)
+          (And (Equal name (_0 row)) (Eq publication (_1 row)))) held))
+        (If kept (_0 kept)
+          [name publication (mount-routes state (spec-at state name))])) names))
+      (force [rows
+        (foldl (lambda (config row)
+          ((driver:get-perc ["http_foot" "add_routes"] http) (_2 row) config))
+          empty rows)]))
+    (define served (serve current []))
+    (define config (_1 served))
+    (define live ((abi:constructor core ["http_foot" "live"]) serve (_0 served) 0))
     (define services (map (lambda (spec)
       ((abi:constructor core ["eden" "service"])
         (MountSpec.name spec) (hook names current (MountSpec.start spec))))
       (filter (lambda (spec) (Sz (MountSpec.start spec))) specs)))
     (define startup ((abi:constructor core ["eden" "startup"]) services (map home names)))
-    (force [current config startup names]))
+    (force [current config startup names live]))
   ;; What a saved world runs at each start (eden/resume).
   (define (world named state)
     (define opened (open 0 named state))
     ((abi:constructor core ["eden" "launch"]) (_0 opened)
-      ((tool ["http_foot" "run_with"]) (_1 opened)) (_2 opened)))
+      ((tool ["http_foot" "run_live"]) (Ix 4 opened) (_1 opened)) (_2 opened)))
   (Seq (force local) (print "Core publication compiled"))
   (define initial
     (If prior (need-ok ((tool ["eden" "refresh"]) (CoreBuild.state local)))
@@ -603,7 +621,7 @@
         (MountSpec.terminal (spec-at (_0 opened) terminal)))
       0))
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"]) (_1 opened)
-    core-images (_2 opened) terminal-hook world)))
+    core-images (_2 opened) terminal-hook world (Ix 4 opened))))
 
 ;; given is what the launcher says of each mount at this start: its name and
 ;; the host arguments of this process.
@@ -612,7 +630,8 @@
   (define core (module (PreparedWorld.images built) "stdlib/runtime"))
   (define plan
     ((abi:constructor core ["eden" "launch"]) (PreparedWorld.state built)
-      ((driver:get-perc ["http_foot" "run_with"] core) (PreparedWorld.http built))
+      ((driver:get-perc ["http_foot" "run_live"] core)
+        (PreparedWorld.live built) (PreparedWorld.http built))
       (PreparedWorld.startup built)))
   (define server
     ((driver:get-perc ["eden" "serve_saved"] core)
