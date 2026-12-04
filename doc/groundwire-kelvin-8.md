@@ -18,7 +18,7 @@ This specification covers Shrine-to-Shrine attestation packets, on-chain Taproot
 | `hash32` | 32 B | Raw Bitcoin wire byte order (txid / block hash, no display reversal) |
 | `ed25519_pub` | 32 B | Raw Ed25519 public key bytes |
 | `secp_pub33` | 33 B | Compressed secp256k1 public key (`0x02` or `0x03` followed by 32-byte big-endian X coordinate) |
-| `domain` | 5 B | Fixed 5 ASCII alphanumeric bytes (`[0-9A-Za-z]{5}`); Groundwire Bitcoin is `"urbtc"` (`75 72 62 74 63`) |
+| `domain` | 5 B | Fixed 5 lowercase ASCII bytes (`[a-z][a-z0-9]{4}`); Groundwire Bitcoin is `"urbtc"` (`75 72 62 74 63`) |
 | `csize` | 1, 3, 5, or 9 B | Canonical Bitcoin CompactSize unsigned integer |
 
 ### Canonical CompactSize (`csize`)
