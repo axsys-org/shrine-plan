@@ -17,6 +17,7 @@
    + font_set
      @ ctx=nat sans_face=nat serif_face=nat mono_face=nat hebrew_face=nat
        sans=nat serif=nat mono=nat hebrew=nat
+       sans_upem=nat serif_upem=nat mono_upem=nat hebrew_upem=nat
 
    + shaped_label
      @ advance_w=nat size=nat drawing=medium/drawing
@@ -43,15 +44,25 @@
      ^ str
      "foil/clim/fonts/hebrew.ttf"
 
+   + face_upem
+     \ face=nat
+     ^ nat
+     = raw | clim_native/as_row (clim_native/value "FontGetFaceInfo" [face] [0])
+       u   | clim_native/at_nat raw 1
+     ? (gt u 0) u
+     2048
+
    + open_face_and_font
      \ ctx=nat path_str=str
-     ^ {* face=nat font=nat}
+     ^ {* face=nat font=nat upem=nat}
      = ;raw   | ReadFile path_str
        f_args=row[any] [raw 0]
        ;fc    | clim_native/resource "FontOpenFace" [ctx] f_args
        var_a=row[any] [0]
        ;fn_h  | clim_native/resource "FontOpenFont" [fc] [var_a]
-     | (* fc fn_h)
+       upem   | clim_ui_text/face_upem fc
+     ; (Seq upem 0)
+     | (* fc fn_h upem)
 
    + open_fonts
      \ sans_path=str serif_path=str mono_path=str hebrew_path=str
@@ -61,11 +72,12 @@
        ;se  | clim_ui_text/open_face_and_font ctx serif_path
        ;mo  | clim_ui_text/open_face_and_font ctx mono_path
        ;he  | clim_ui_text/open_face_and_font ctx hebrew_path
-       {* sa_fc=_ sa_fn=_} sa
-       {* se_fc=_ se_fn=_} se
-       {* mo_fc=_ mo_fn=_} mo
-       {* he_fc=_ he_fn=_} he
-     | clim_ui_text/font_set ctx sa_fc se_fc mo_fc he_fc sa_fn se_fn mo_fn he_fn
+       {* sa_fc=_ sa_fn=_ sa_u=_} sa
+       {* se_fc=_ se_fn=_ se_u=_} se
+       {* mo_fc=_ mo_fn=_ mo_u=_} mo
+       {* he_fc=_ he_fn=_ he_u=_} he
+     | clim_ui_text/font_set ctx sa_fc se_fc mo_fc he_fc
+         sa_fn se_fn mo_fn he_fn sa_u se_u mo_u he_u
 
    + open_default_fonts
      \ ignored=nat
@@ -127,13 +139,14 @@
      ' Direction 1 = LTR, Script Latn = 1281455214, Language "en"
      | clim_text/shape font font_key bytes 1 1281455214 (clim_native/bar_str "en")
 
-   + shape_text
-     \ font=nat font_key=str source=str size=nat max_width=nat
+   + shape_text_upem
+     \ font=nat font_key=str source=str size=nat upem=nat max_width=nat
        color=medium/color
      ^ clim_ui_text/shaped_label
      ? (eq source.len 0)
        | clim_ui_text/shaped_label 0 size medium/empty
-     = scale    | geom/make_scalar ./false size 2048
+     = u        | if (gt upem 0) upem 2048
+       scale    | geom/make_scalar ./false size u
        bytes    | clim_native/bar_str source
        original | clim_ui_text/shape_raw font font_key bytes
        ext_orig | geom/mul scale original.run.advance.x
@@ -164,20 +177,26 @@
      ; (DeepSeq drw 0)
      | clim_ui_text/shaped_label adv_nat size drw
 
+   + shape_text
+     \ font=nat font_key=str source=str size=nat max_width=nat
+       color=medium/color
+     ^ clim_ui_text/shaped_label
+     | clim_ui_text/shape_text_upem font font_key source size 2048 max_width color
+
    + shape_sans
      \ fs=clim_ui_text/font_set source=str size=nat max_width=nat color=medium/color
      ^ clim_ui_text/shaped_label
-     | clim_ui_text/shape_text fs.sans "sans" source size max_width color
+     | clim_ui_text/shape_text_upem fs.sans "sans" source size fs.sans_upem max_width color
 
    + shape_serif
      \ fs=clim_ui_text/font_set source=str size=nat max_width=nat color=medium/color
      ^ clim_ui_text/shaped_label
-     | clim_ui_text/shape_text fs.serif "serif" source size max_width color
+     | clim_ui_text/shape_text_upem fs.serif "serif" source size fs.serif_upem max_width color
 
    + shape_mono
      \ fs=clim_ui_text/font_set source=str size=nat max_width=nat color=medium/color
      ^ clim_ui_text/shaped_label
-     | clim_ui_text/shape_text fs.mono "mono" source size max_width color
+     | clim_ui_text/shape_text_upem fs.mono "mono" source size fs.mono_upem max_width color
 
    + at
      \ x=nat y=nat sh=clim_ui_text/shaped_label
@@ -250,20 +269,174 @@
          | _ wi.inc w (list/cons[str] cur a) c.inc
      | _ li.inc out_acc out_cnt
 
+   + word_spans
+     ' Extract non-whitespace byte ranges [start, end) from a single hard line.
+     \ ln=str
+     ^ row[{* nat nat}]
+     % i=nat 0 acc=list[{* nat nat}] ./nil
+     ^ row[{* nat nat}]
+     ? (ge i ln.len) acc.row.rev
+     = b ln.at(i)
+     ? (or (eq b 32) (or (eq b 9) (eq b 13))) (_ i.inc acc)
+     = end=nat
+         % j=nat i.inc
+         ^ nat
+         ? (ge j ln.len) j
+         = bj ln.at(j)
+         ? (or (eq bj 32) (or (eq bj 9) (eq bj 13))) j
+         | _ j.inc
+     | _ end (list/cons[{* nat nat}] (* i end) acc)
+
+   + shape_glyph_advs
+     ' Single-pass HarfBuzz measurement (FontShape only, no outline encoding).
+     ' Returns (row of (cluster_byte, adv_x_fu), total_adv_fu).
+     \ font=nat text_bar=nat text_len=nat direction=nat script=nat lang_bar=nat
+     ^ {* row[{* nat nat}] nat}
+     ? (eq text_len 0) (* row[{* nat nat}]/empty 0)
+     = rng=row[any] [0 text_len]
+       empty_feats=row[any] row[any]/empty
+       spec=row[any] [1 text_bar rng direction script lang_bar empty_feats 3 0]
+       run_raw | clim_native/as_row
+                   (clim_native/value "FontShape" [font] [spec 0])
+       glyphs  | clim_native/at_row run_raw 1
+     % i=nat 0 tot=nat 0 acc=list[{* nat nat}] ./nil
+     ^ {* row[{* nat nat}] nat}
+     ? (ge i glyphs.len) (* acc.row.rev tot)
+     = g   | clim_native/as_row glyphs.at(i)
+       cl  | clim_native/at_nat g 2
+       adv | clim_native/at_row g 3
+       zz  | clim_native/at_nat adv 0
+       neg | eq (mod zz 2) 1
+       mag | div zz.inc 2
+       afu | if neg 0 mag
+       nt  | if neg (if (gt tot mag) (sub tot mag) 0) (add tot mag)
+     | _ i.inc nt (list/cons[{* nat nat}] (* cl afu) acc)
+
+   + measure_line_width
+     \ font=nat source=str size=nat upem=nat direction=nat script=nat lang=str
+     ^ nat
+     ? (eq source.len 0) 0
+     = u    | if (gt upem 0) upem 2048
+       tbar | clim_native/bar_str source
+       {* _ tot_fu=_}
+         | clim_ui_text/shape_glyph_advs font tbar source.len direction script
+             (clim_native/bar_str lang)
+     | div (add (mul tot_fu size) (div u 2)) u
+
+   + measure_sans_width
+     \ fs=clim_ui_text/font_set source=str size=nat
+     ^ nat
+     | clim_ui_text/measure_line_width fs.sans source size fs.sans_upem 1 1281455214 "en"
+
+   + span_adv_fu
+     ' Sum font-unit advances for glyphs whose cluster lies in [ws, we).
+     \ gadvs=row[{* nat nat}] ws=nat we=nat start_gi=nat is_rtl=bool
+     ^ {* nat nat}
+     ? is_rtl
+       % i=nat 0 sum=nat 0
+       ^ {* nat nat}
+       ? (ge i gadvs.len) (* sum 0)
+       = {* cl=_ afu=_} gadvs.at(i)
+       ? (and (ge cl ws) (lt cl we)) (_ i.inc (add sum afu))
+       | _ i.inc sum
+     % i=nat start_gi sum=nat 0
+     ^ {* nat nat}
+     ? (ge i gadvs.len) (* sum i)
+     = {* cl=_ afu=_} gadvs.at(i)
+     ? (lt cl ws) (_ i.inc sum)
+     ? (ge cl we) (* sum i)
+     | _ i.inc (add sum afu)
+
+   + wrap_hard_line_measured
+     \ font=nat ln=str size=nat upem=nat max_width=nat limit_lines=nat
+       direction=nat script=nat lang_bar=nat
+     ^ row[{* str bool}]
+     = spans | clim_ui_text/word_spans ln
+     ? (eq spans.len 0) [(* "" ./true)]
+     ? (eq max_width 0) [(* ln ./true)]
+     = u        | if (gt upem 0) upem 2048
+       sz       | if (gt size 0) size 12
+       limit_fu | div (mul max_width u) sz
+       tbar     | clim_native/bar_str ln
+       {* gadvs=_ tot_fu=_}
+         | clim_ui_text/shape_glyph_advs font tbar ln.len direction script lang_bar
+     ? (le tot_fu limit_fu) [(* ln ./true)]
+     = is_rtl   | eq direction 2
+       space_fu=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i gadvs.len) (div u 4)
+         = {* cl=_ afu=_} gadvs.at(i)
+         ? (and (lt cl ln.len) (eq ln.at(cl) 32))
+           ? (gt afu 0) afu
+           (_ i.inc)
+         | _ i.inc
+     % wi=nat 0 gi=nat 0 l_start=nat 0 l_end=nat 0 l_fu=nat 0 has_cur=bool ./false
+       acc=list[{* str bool}] ./nil cnt=nat 0
+     ^ row[{* str bool}]
+     ? (and (gt limit_lines 0) (ge cnt limit_lines)) acc.row.rev
+     ? (ge wi spans.len)
+       ? has_cur
+         | (list/cons[{* str bool}]
+             (* (ln.slice(l_start (sub l_end l_start))) (le l_fu limit_fu)) acc).row.rev
+       acc.row.rev
+     = {* ws=_ we=_} spans.at(wi)
+       {* w_fu=_ ngi=_} | clim_ui_text/span_adv_fu gadvs ws we gi is_rtl
+     ? (not has_cur)
+       | _ wi.inc ngi ws we w_fu ./true acc cnt
+     = cand_fu | add l_fu (add space_fu w_fu)
+     ? (le cand_fu limit_fu)
+       | _ wi.inc ngi l_start we cand_fu ./true acc cnt
+     = is_last_allowed | and (gt limit_lines 0) (eq cnt.inc limit_lines)
+     ? is_last_allowed
+       | (list/cons[{* str bool}]
+           (* (ln.slice(l_start (sub ln.len l_start))) ./false) acc).row.rev
+     = emitted | (* (ln.slice(l_start (sub l_end l_start))) (le l_fu limit_fu))
+     | _ wi.inc ngi ws we w_fu ./true (list/cons[{* str bool}] emitted acc) cnt.inc
+
+   + wrap_measured_lines
+     ' Wrap multi-paragraph text using HarfBuzz cluster advances (no byte-count guessing).
+     \ font=nat source=str size=nat upem=nat max_width=nat max_lines=nat
+       direction=nat script=nat lang=str
+     ^ row[{* str bool}]
+     ? (eq source.len 0) row[{* str bool}]/empty
+     = raw_lines | str/split_byte 10 source
+       lang_bar  | clim_native/bar_str lang
+     % li=nat 0 acc=list[{* str bool}] ./nil cnt=nat 0
+     ^ row[{* str bool}]
+     ? (or (ge li raw_lines.len) (and (gt max_lines 0) (ge cnt max_lines))) acc.row.rev
+     = rem | if (gt max_lines 0) (sub max_lines cnt) 0
+       wrapped | clim_ui_text/wrap_hard_line_measured font raw_lines.at(li)
+                   size upem max_width rem direction script lang_bar
+     = {* next_acc=_ next_cnt=_}
+         % wi=nat 0 a=list[{* str bool}] acc c=nat cnt
+         ^ {* list[{* str bool}] nat}
+         ? (ge wi wrapped.len) (* a c)
+         | _ wi.inc (list/cons[{* str bool}] wrapped.at(wi) a) c.inc
+     | _ li.inc next_acc next_cnt
+
+   + wrap_paragraph_upem
+     \ font=nat font_key=str source=str size=nat upem=nat max_width=nat
+       max_lines=nat line_h=nat color=medium/color
+     ^ {* drawing=medium/drawing height=nat}
+     ? (eq source.len 0) (* medium/empty 0)
+     = lines | clim_ui_text/wrap_measured_lines font source size upem max_width
+                 max_lines 1 1281455214 "en"
+     % i=nat 0 y=nat 0 drws=list[medium/drawing] ./nil
+     ^ {* drawing=medium/drawing height=nat}
+     ? (ge i lines.len) (* (medium/group drws.row.rev) y)
+     = {* ln=_ fits=_} lines.at(i)
+       cap | if fits 0 max_width
+       sh  | clim_ui_text/shape_text_upem font font_key ln size upem cap color
+       drw | clim_ui_text/at 0 y sh
+     | _ i.inc (add y line_h) (list/cons[medium/drawing] drw drws)
+
    + wrap_paragraph
      \ font=nat font_key=str source=str size=nat max_width=nat
        max_lines=nat line_h=nat color=medium/color
      ^ {* drawing=medium/drawing height=nat}
-     = char_w | if (gt size 2) (div (mul size 60) 100) 6
-       cpl    | if (gt max_width char_w) (div max_width char_w) 12
-       lines  | clim_ui_text/split_words_lines source cpl max_lines
-     % i=nat 0 y=nat 0 drws=list[medium/drawing] ./nil
-     ^ {* drawing=medium/drawing height=nat}
-     ? (ge i lines.len) (* (medium/group drws.row.rev) y)
-     = ln  lines.at(i)
-       sh  | clim_ui_text/shape_text font font_key ln size max_width color
-       drw | clim_ui_text/at 0 y sh
-     | _ i.inc (add y line_h) (list/cons[medium/drawing] drw drws)
+     | clim_ui_text/wrap_paragraph_upem font font_key source size 2048
+         max_width max_lines line_h color
 
    + sanitize_hebrew
      ' Replace punctuation not present in compact hebrew.ttf (geresh, gershayim, en-dash)
@@ -309,7 +482,8 @@
      ? (eq source.len 0)
        | clim_ui_text/shaped_label 0 size medium/empty
      = clean    | clim_ui_text/sanitize_hebrew source
-       scale    | geom/make_scalar ./false size 2048
+       u        | if (gt fs.hebrew_upem 0) fs.hebrew_upem 2048
+       scale    | geom/make_scalar ./false size u
        bytes    | clim_native/bar_str clean
        original | clim_ui_text/shape_hebrew_raw fs.hebrew "hebrew" bytes
        ext_orig | geom/mul scale original.run.advance.x
@@ -369,18 +543,20 @@
      | _ li.inc out_acc out_cnt
 
    + wrap_hebrew_paragraph
-     ' Right-aligned RTL Hebrew paragraph wrapper.
+     ' Right-aligned RTL Hebrew paragraph wrapper using HarfBuzz cluster advances.
      \ fs=clim_ui_text/font_set source=str size=nat max_width=nat
        max_lines=nat line_h=nat color=medium/color
      ^ {* drawing=medium/drawing height=nat}
-     = char_w | if (gt size 2) (div (mul size 58) 100) 6
-       cpl    | if (gt max_width char_w) (div max_width char_w) 12
-       lines  | clim_ui_text/split_words_lines_utf8 source cpl max_lines
+     ? (eq source.len 0) (* medium/empty 0)
+     = clean | clim_ui_text/sanitize_hebrew source
+       lines | clim_ui_text/wrap_measured_lines fs.hebrew clean size fs.hebrew_upem
+                 max_width max_lines 2 1214603890 "he"
      % i=nat 0 y=nat 0 drws=list[medium/drawing] ./nil
      ^ {* drawing=medium/drawing height=nat}
      ? (ge i lines.len) (* (medium/group drws.row.rev) y)
-     = ln  lines.at(i)
-       sh  | clim_ui_text/shape_hebrew fs ln size max_width color
+     = {* ln=_ fits=_} lines.at(i)
+       cap | if fits 0 max_width
+       sh  | clim_ui_text/shape_hebrew fs ln size cap color
        rx  | if (gt max_width sh.advance_w) (sub max_width sh.advance_w) 0
        drw | clim_ui_text/at rx y sh
      | _ i.inc (add y line_h) (list/cons[medium/drawing] drw drws)
