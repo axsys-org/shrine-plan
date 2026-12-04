@@ -50,7 +50,7 @@ class StartupTests(unittest.TestCase):
         for entry in ('start-srs', 'start-debug', 'start-debug-srs'):
             source = runtime.startup_source(entry, 49152, 17)
             self.assertIn('bootstrap:build-system', source)
-            self.assertIn('(eden:start ("x" 17) system resolve slot 49152 [] 0 (strcat []) (lambda (ignored) 0))', source)
+            self.assertIn('(eden:start ("x" 17) system resolve slot 49152 [] (lambda (ignored) 0))', source)
             self.assertIn('(Try launch 0)', source)
         for entry, port, node in [('missing', 49152, 17), ('start-debug', 8138, 17), ('start-debug', 49152, 0)]:
             with self.assertRaises(ValueError):

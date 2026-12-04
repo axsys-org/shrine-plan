@@ -137,56 +137,71 @@
      helm
 
    + service
-     ' Saved entrypoints, with fresh host arguments supplied on each
-     ' launch.
+     ' A saved entrypoint. Each launch supplies fresh host arguments.
      @ name=str start={\ nat iota row[str] ^ nat}
 
    + startup
      @ services=row[eden/service] mounts=row[path]
 
+   + launch
+     ' What one start serves: the state with the named mounts opened in
+     ' it, the HTTP entry, and the services.
+     @ state=namespace entry={\ feet/init nat ^ nat} boot=eden/startup
+
    + host_error
      ! t
      \ value=t
      ^ t
-     ; (error (pails/t "Invalid Eden host arguments"))
+     ; (error (pails/t "Invalid Eden mount arguments"))
      value
 
-   + host_argument
+   + descriptor
+     ' Parse the text of a mount's descriptor.
+     \ text=str
+     ^ jres
+     | parse text
+
+   + mount_argument
+     ' What the launcher says of one mount: its name and the host
+     ' arguments of this process.
      \ item=json
      ^ {* str row[str]}
      = bad={* str row[str]} (* "" row[str]/empty)
-     > pair=json/arr item (eden/host_error[{* str row[str]}] bad)
-     ? (not (eq pair.xs.len 2)) (eden/host_error[{* str row[str]}] bad)
-     > name=json/str pair.xs.at(0)
+     > part=json/arr item (eden/host_error[{* str row[str]}] bad)
+     ? (not (eq part.xs.len 2))
        | eden/host_error[{* str row[str]}] bad
-     > args=json/arr pair.xs.at(1)
+     > name=json/str part.xs.at(0)
+       | eden/host_error[{* str row[str]}] bad
+     > args=json/arr part.xs.at(1)
        | eden/host_error[{* str row[str]}] bad
      = texts
        | args.xs.map
        \ arg=json
        ^ str
-       > text=json/str arg (eden/host_error[str] "")
-       text.s
+       > one=json/str arg (eden/host_error[str] "")
+       one.s
      (* name.s texts)
 
-   + host_arguments
-     \ text=str
+   + mount_arguments
+     ' The launcher gives one JSON argument for each mount.
+     \ args=row[str]
      ^ row[{* str row[str]}]
-     = empty row[{* str row[str]}]/empty
-     ? (eq text "") empty
+     | args.map
+     \ text=str
+     ^ {* str row[str]}
+     = bad={* str row[str]} (* "" row[str]/empty)
      > {./ok value=_ _} (parse text)
-       | eden/host_error[row[{* str row[str]}]] empty
-     > value=json/arr value
-       | eden/host_error[row[{* str row[str]}]] empty
-     | value.xs.map eden/host_argument
+       | eden/host_error[{* str row[str]}] bad
+     | eden/mount_argument value
 
    + start_services
-     \ helm=nat self=iota boot=eden/startup hosts=row[{* str row[str]}]
+     \ helm=nat self=iota boot=eden/startup
+       mounts=row[{* str row[str]}]
      ^ nat
      = ;done
        | boot.services.fold 0
        \ ;ignored=_ foot=_
-       = found hosts.filter(\ {* name=_ args=_} equal(name foot.name))
+       = found mounts.filter(\ {* name=_ args=_} equal(name foot.name))
        ? (not (eq found.len 1))
          | error (pails/t "Missing or duplicate Eden host arguments")
        = {* name=_ args=_} found.at(0)
@@ -211,64 +226,84 @@
        | error (pails/t "Startup scan request rejected")
      | _ idx.inc
 
-   + checkpoint
-     ' Write the launcher's receipt after saving the initial root.
-     ' The token is process-local; the saved resume program omits it.
-     \ token=str
+   + mark
+     ' Write a file in the world's own folder. The launcher reads there
+     ' how a start went.
+     \ name=str text=str
      ^ nat
-     ? (eq token "") 0
-     = bytes | helm/bar (str/to_atom token)
-       ;done | WriteFile ".eden-checkpoint" bytes
+     = bytes | helm/bar (str/to_atom text)
+       ;done | WriteFile name bytes
      ? done 0
-     | error (pails/t "Cannot record Eden checkpoint completion")
+     | error (pails/t "Cannot write in the world's own folder")
+
+   + world
+     ' Write what this world is in its own folder: its name, its HTTP
+     ' port, and the mounts of this start. The world writes the file
+     ' after it has saved, so the file says that the folder holds a
+     ' saved world. The launcher reads it and keeps no copy.
+     \ state=namespace names=row[str]
+     ^ nat
+     = http=path [state.self 'io 'http]
+       self=path [state.self]
+       held     | sovereign_peek_value http state
+       record   held.fil.fall(myth/new)
+       mounts=row[json] names.map(\ name=str json/str(name))
+     = fields=row[jkv]
+       *
+         (jkv "node" (json/str (path_show self)))
+         (jkv "port" (json/num ./false record.nat_at('/port 0)))
+         (jkv "mounts" (json/arr mounts))
+     | eden/mark "io/eden/world" (show (json/obj fields))
 
    + serve_saved
-     ' Save the prepared world before starting actors. Fresh boot and
-     ' resume start the same services without saving host credentials.
+     ' Save the world before starting actors. Fresh boot and resume
+     ' start the same services. The saved root holds no host argument.
      ' Scans arrive through the ordinary compiler hand.
      \ ports=helm/access[namespace]
-       read={\ str ^ either[str row[fs_read/file]]}
-       state=namespace entry={\ feet/init nat ^ nat}
-       setup={\ nat ^ nat} boot=eden/startup
-       hosts=row[{* str row[str]}] token=str
+       world={\ row[str] namespace ^ eden/launch}
+       setup={\ nat ^ nat} plan=eden/launch
+       mounts=row[{* str row[str]}]
      ^ nat
-     = keep | eden/keeper ports entry setup boot
+     = state plan.state
+       keep  | eden/keeper ports world setup
+       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (keep state)
-     ; (eden/checkpoint token)
-     = ;helm | eden/serve_keeping ports read state entry keep
-     | eden/start_services helm state.self boot hosts
+     ; (eden/world state names)
+     = ;helm
+       | eden/serve_keeping ports fs_read/read state plan.entry keep
+     | eden/start_services helm state.self plan.boot mounts
 
    + keeper
      ' The store root is the program that restarts this saved world.
      \ ports=helm/access[namespace]
-       entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
-       boot=eden/startup
+       world={\ row[str] namespace ^ eden/launch}
+       setup={\ nat ^ nat}
      ^ {\ namespace ^ nat}
      \ state=namespace
      ^ nat
-     | Save (pin (eden/resume ports entry setup boot state))
+     | Save (pin (eden/resume ports world setup state))
 
    + resume
-     ' Launch the saved code and state with new process-local
-     ' resources. Arguments: scanner port, scanner token, JSON mount
-     ' host arguments.
+     ' Start the saved world again. The launcher gives one JSON argument
+     ' for each mount: its name and its host arguments. world opens the
+     ' named mounts in the saved state. It reads each descriptor from the
+     ' mount's folder. A mount that the world does not hold is added. A
+     ' changed descriptor takes effect.
      \ ports=helm/access[namespace]
-       entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
-       boot=eden/startup state=namespace
+       world={\ row[str] namespace ^ eden/launch}
+       setup={\ nat ^ nat} state=namespace
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
-     = port  | eden/arg_nat args 0
-       token | eden/arg_str args 1
-       hosts | eden/host_arguments (eden/arg_str args 2)
-     = read
-       \ root=str
-       ^ either[str row[fs_read/file]]
-       | fs_read/remote port token root
+     = mounts | eden/mount_arguments args
+       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (setup 0)
+     = ;plan | world names state
      = ;helm
-       | eden/serve_saved ports read state entry setup boot hosts ""
+       | eden/serve_saved ports world setup plan mounts
+     = boot plan.boot
      ; (eden/scan_mounts helm boot.mounts)
+     ; (eden/mark "io/eden/ready" "ready")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.
      % kept=nat helm
@@ -276,17 +311,3 @@
      = ;got | Input 65536
      ? (le got 1) kept
      | _ kept
-
-   + arg_nat
-     ' A launcher argument as a number; 0 when absent or not a number.
-     \ args=row[str] idx=nat
-     ^ nat
-     ? (le args.len idx) 0
-     nat/parse(args.at(idx)).fall(0)
-
-   + arg_str
-     ' A launcher argument as text; empty when absent.
-     \ args=row[str] idx=nat
-     ^ str
-     ? (le args.len idx) ""
-     args.at(idx)

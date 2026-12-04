@@ -1,0 +1,130 @@
+;;;; How the world orders mounts, reads a descriptor, and judges that mounts fit
+;;;; together. The descriptors here are wire-json's host tree, as the world
+;;;; has them after it parses a mount.json.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
+(#bind eden (#module eden))
+(define MountSpec eden:MountSpec)
+(define MountHook eden:MountHook)
+(define GroveUnit eden:GroveUnit)
+
+(define (text value) ("wire/json/str" value))
+(define (array values) ("wire/json/arr" values))
+(define (object members) ("wire/json/obj" members))
+(define (hook module entry)
+  (object [["module" (text module)] ["entry" (array (map text entry))]]))
+(define (modules pairs)
+  ["modules" (object (map (lambda (pair) [(_0 pair) (text (_1 pair))]) pairs))])
+(define (routes names) ["routes" (array (map text names))])
+(define (grove root files)
+  ["grove" (array [(object [["root" (array (map text root))]
+                            ["files" (array (map text files))]])])])
+
+;; A table row is a mount's name, the mounts it names, and its other fields.
+(define (row table name)
+  (define found (find (lambda (entry) (Equal name (_0 entry))) table))
+  (If found (_0 found) (error ["unknown-mount" name])))
+(define (direct table name) (_1 (row table name)))
+(define (document table name)
+  (object (Weld [["version" ("wire/json/num" 0 1)] ["name" (text name)]
+                 ["dependencies" (array (map text (direct table name)))]]
+    (_2 (row table name)))))
+(define (spec table name)
+  (eden:describe (lambda (name) "the text") (document table) name))
+(define (raises thunk)
+  (Eq 1 (Hd (Try (lambda (ignored) (DeepSeq (thunk 0) 0)) 0))))
+
+;;; Order: a dependency before its consumer, each mount once.
+(define diamond
+  [["shared" [] []] ["left" ["shared"] []] ["right" ["shared"] []]])
+assert(Equal ["shared" "right" "left"]
+  (eden:order (direct diamond) ["right" "left" "right"]))
+assert(Equal [] (eden:order (direct diamond) []))
+assert(raises (lambda (ignored) (eden:order (direct diamond) ["missing"])))
+(define circle [["a" ["b"] []] ["b" ["a"] []]])
+assert(raises (lambda (ignored) (eden:order (direct circle) ["a"])))
+
+;;; Describe: every field comes from the descriptor.
+(define app
+  [["provider" [] [(modules [["shared_hooks" "hooks.foil"]])]]
+   ["middle" ["provider"] []]
+   ["consumer" ["middle"]
+     [(modules [["apps/consumer/main" "main.foil"]])
+      (grove ["gov" "consumer"] ["one.grove" "two.grove"])
+      (routes ["/consumer"])
+      ["assets" (object [["/consumer/style.css" (text "style.css")]])]
+      ["http" (hook "shared_hooks" ["hooks" "http"])]]]])
+(define consumer (spec app "consumer"))
+assert(Equal "consumer" (MountSpec.name consumer))
+assert(Equal "the text" (MountSpec.manifest consumer))
+assert(Equal [["apps/consumer/main" "main.foil"]] (MountSpec.modules consumer))
+assert(Equal ["provider" "middle"] (MountSpec.dependencies consumer))
+assert(Equal ["style.css"] (MountSpec.required-assets consumer))
+assert(Equal ["/consumer"] (MountSpec.routes consumer))
+assert(Equal "shared_hooks" (MountHook.module (MountSpec.http consumer)))
+assert(Equal ["hooks" "http"] (MountHook.entry (MountSpec.http consumer)))
+assert(Equal 0 (MountSpec.terminal consumer))
+(define unit (_0 (MountSpec.grove consumer)))
+assert(Equal ["gov" "consumer"] (GroveUnit.root unit))
+assert(Equal ["one.grove" "two.grove"] (GroveUnit.files unit))
+assert(Equal "stdlib/runtime" (GroveUnit.prelude unit))
+;; A descriptor names the mount whose folder holds it.
+assert(raises (lambda (ignored)
+  (eden:describe (lambda (name) "") (lambda (name) (document app "middle")) "other")))
+
+;;; A descriptor that is not well formed is refused.
+(define (shaped fields)
+  (DeepSeq (spec [["m" [] fields]] "m") 0))
+(define (refused fields) (raises (lambda (ignored) (shaped fields))))
+assert(Equal 0 (shaped []))
+assert(Equal 0 (shaped [(modules [["apps/M-1/main_x" "main.foil"]]) (routes ["/m" "/m/sub"])]))
+;; A file of a mount is in the mount's own folder.
+assert(refused [(modules [["main" "nested/main.foil"]])])
+assert(refused [(modules [["main" ".."]])])
+assert(refused [["assets" (object [["/m/style.css" (text "../other/style.css")]])]])
+assert(refused [(grove ["gov" "m"] ["sub/one.grove"])])
+;; Names and routes are spelled as the world expects.
+assert(refused [(modules [["main module" "main.foil"]])])
+assert(refused [(routes ["m"])])
+assert(refused [(routes ["/m?x"])])
+assert(refused [["routes" (text "/m")]])
+assert(refused [["modules" (array [])]])
+assert(raises (lambda (ignored) (DeepSeq (spec [["Bad_Name" [] []]] "Bad_Name") 0)))
+assert(raises (lambda (ignored) (DeepSeq (spec [["m" ["Bad Name"] []] ["Bad Name" [] []]] "m") 0)))
+;; A hook names a module and an entry.
+assert(refused [["start" (object [["module" (text "m_mount")]])]])
+assert(refused [["start" (hook "m_mount" [])]])
+assert(refused [["start" (text "m_mount")]])
+
+;;; Fit: what one world refuses to hold together.
+(define (fits table names)
+  (eden:fit (spec table) ["namespace" "stdlib/runtime"] names))
+assert(Equal 0 (fits app ["provider" "middle" "consumer"]))
+;; A hook is in a module of its mount or of a mount that it depends on.
+(define stray
+  [["provider" [] [(modules [["shared_hooks" "hooks.foil"]])]]
+   ["consumer" [] [["publish" (hook "shared_hooks" ["publish"])]]]])
+assert(raises (lambda (ignored) (fits stray ["provider" "consumer"])))
+;; A module belongs to one mount, and never to the kernel.
+(define twice
+  [["a" [] [(modules [["common" "a.foil"]])]]
+   ["b" [] [(modules [["common" "b.foil"]])]]])
+assert(raises (lambda (ignored) (fits twice ["a" "b"])))
+assert(Equal 0 (fits twice ["a"]))
+(define shadow [["shadow" [] [(modules [["stdlib/runtime" "eden.foil"]])]]])
+assert(raises (lambda (ignored) (fits shadow ["shadow"])))
+;; No publication root is inside another.
+(define nested
+  [["c" [] [(grove ["gov" "example"] ["one.grove"])]]
+   ["d" [] [(grove ["gov" "example" "child"] ["two.grove"])]]])
+assert(raises (lambda (ignored) (fits nested ["c" "d"])))
+assert(raises (lambda (ignored) (fits nested ["d" "c"])))
+;; A route belongs to one mount.
+(define claimed
+  [["e" [] [(routes ["/ns"])]] ["f" [] [(routes ["/ns"])]]])
+assert(raises (lambda (ignored) (fits claimed ["e" "f"])))
+(print "EDEN-MOUNTS-TESTS-PASS")
