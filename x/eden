@@ -172,6 +172,15 @@ def main():
         elif not (work / 'snap').is_dir():
             raise ValueError(f'{work} has a world descriptor but no snap directory; remove world.json to boot it afresh')
         with ExitStack() as cleanup:
+            # A world kept nowhere leaves nothing behind once it has ended well
+            # or was stopped. After a failure its folder stays, for the log.
+            ended_well = []
+            def dispose(kind, error, trace):
+                stopped = kind is KeyboardInterrupt or (kind is SystemExit and error.code == 143)
+                if ended_well or stopped:
+                    shutil.rmtree(work, ignore_errors=True)
+            if not world:
+                cleanup.push(dispose)
             lock = cleanup.enter_context((work / 'world.lock').open('a'))
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -333,6 +342,7 @@ def main():
                         except urllib.error.HTTPError as error:
                             raise RuntimeError(f'{mount.name}: {error.code} at {error.url}: {error.read().decode(errors="replace")[:1200]}') from error
                 print('Eden checks passed.', flush=True)
+                ended_well.append(True)
                 return 0
             if terminal_mode:
                 # The helm and its feet outlive the terminal function.
@@ -340,8 +350,12 @@ def main():
                 # otherwise finished command waiting on background actors.
                 while process.poll() is None and not finished_path.exists():
                     time.sleep(.05)
-                return terminal_exit_status(process.returncode or 0, result_path, log_path)
-            return runtime_exit_status(process.wait(), log_path)
+                status = terminal_exit_status(process.returncode or 0, result_path, log_path)
+            else:
+                status = runtime_exit_status(process.wait(), log_path)
+            if not status:
+                ended_well.append(True)
+            return status
     except KeyboardInterrupt:
         return 130
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
