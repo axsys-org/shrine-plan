@@ -1,0 +1,600 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/medium
+-* '/clim/render
+
+ ' CLIM Independent GPU Residency Allocator & Single-Heap Metal Arena (doc/clim.md §10).
+ ' Strictly free of zippers, typography, namespace, and presentations.
+ '
+ ' Single persistent GpuHeap layout (100% compatible with medium.metal mode=1):
+ '   [0 .. 48)                   Header (root ptr reloc @+0, count @+16, mode=1 @+20, wh @+32)
+ '   [48 .. shift_base)          Mutable Instance Table (max_instances * 8B: (prim_off, scope_off))
+ '   [shift_base .. scope_base)  Shift Table (max_scopes * 16B: float4(sx, sy, tx, ty))
+ '   [scope_base .. atlas_base)  Stable Scope Slot Pool (max_scopes * 96B)
+ '   [atlas_base .. prim_base)   Shared Glyph Outline Atlas (append-only deduplicated blobs)
+ '   [prim_base .. total_bytes)  Variable-Sized Free-List Primitive Block Pool
+
+ + clim_residency
+   + arena_config
+     @ max_instances=nat max_scopes=nat atlas_bytes=nat prim_bytes=nat
+       max_resident_drawings=nat
+
+   + default_config
+     ^ clim_residency/arena_config
+     | clim_residency/arena_config 16384 256 2097152 4194304 128
+
+   + free_range
+     @ offset=nat size=nat
+
+   + retired_prim
+     @ offset=nat size=nat retired_at=nat
+
+   + retired_slot
+     @ slot_idx=nat retired_at=nat
+
+   + drawing_alloc
+     @ handle=nat drawing_id=nat prim_offset=nat prim_size=nat
+       prim_offs=row[nat] references=nat last_used=nat
+       packed_bytes=row[nat]
+
+   + scope_slot
+     @ scope_id=str slot_idx=nat drawing_handle=nat
+       sx=geom/scalar sy=geom/scalar tx=geom/scalar ty=geom/scalar
+       fixed_clip=maybe[geom/rect] visible=bool
+
+   + metrics
+     @ drawings_admitted=nat drawings_shared_hits=nat drawings_evicted=nat
+       bytes_uploaded=nat allocations_relocated=nat glyphs_admitted=nat
+       compactions=nat
+
+   + empty_metrics
+     ^ clim_residency/metrics
+     | clim_residency/metrics 0 0 0 0 0 0 0
+
+   + arena
+     @ device=nat heap=nat cpu=nat gpu=nat
+       width=nat height=nat mat=geom/matrix
+       cfg=clim_residency/arena_config
+       shift_base=nat scope_base=nat atlas_base=nat prim_base=nat total_bytes=nat
+       atlas_tree=clim_render/atlas_tree atlas_cursor=nat
+       allocs=row[clim_residency/drawing_alloc]
+       next_handle=nat
+       free_prims=row[clim_residency/free_range]
+       retired_prims=row[clim_residency/retired_prim]
+       slots=row[clim_residency/scope_slot]
+       free_slots=row[nat]
+       retired_slots=row[clim_residency/retired_slot]
+       next_slot=nat
+       last_drawn_count=nat
+       tick=nat
+       stats=clim_residency/metrics
+
+   + align16
+     \ n=nat
+     ^ nat
+     | mul 16 (div (add n 15) 16)
+
+   + create
+     \ device=nat width=nat height=nat mat=geom/matrix cfg=clim_residency/arena_config
+     ^ clim_residency/arena
+     = tbl_bytes  | clim_residency/align16 (mul 8 cfg.max_instances)
+       shift_base | add 48 tbl_bytes
+       scope_base | add shift_base (mul 16 cfg.max_scopes)
+       atlas_base | add scope_base (mul 96 cfg.max_scopes)
+       prim_base  | add atlas_base (clim_residency/align16 cfg.atlas_bytes)
+       prim_sz    | clim_residency/align16 cfg.prim_bytes
+       total_sz   | add prim_base prim_sz
+       ;heap | clim_native/resource "GfxCreateGpuHeap" [device] [total_sz 0]
+       ;cpu  | clim_native/resource "GfxGpuHeapCpuRange" [heap] row[any]/empty
+       ;gpu  | clim_native/resource "GfxGpuHeapRange" [heap] row[any]/empty
+       ;buf  | bytebuffer/create 48
+     ; (bytebuffer/write_uint buf 16 4 0)
+     ; (bytebuffer/write_uint buf 20 4 1)
+     = wh_f=row[any] [(f32_from_nat width) (f32_from_nat height) 0 0]
+     ; (bytebuffer/floats buf 32 wh_f)
+     = init_rel=row[any] [0 2]
+       relocs=row[any] [init_rel]
+     ; (clim_native/unit "GfxUploadBufferRelocated" [cpu buf gpu] [0 0 48 relocs])
+     ; (bytebuffer/close buf)
+     | clim_residency/arena device heap cpu gpu width height mat cfg
+         shift_base scope_base atlas_base prim_base total_sz
+         (clim_render/atlas_tree/empty) 0
+         row[clim_residency/drawing_alloc]/empty 1
+         [(clim_residency/free_range prim_base prim_sz)]
+         row[clim_residency/retired_prim]/empty
+         row[clim_residency/scope_slot]/empty
+         row[nat]/empty
+         row[clim_residency/retired_slot]/empty
+         0 0 0 clim_residency/empty_metrics
+
+   + destroy
+     \ ar=clim_residency/arena
+     ^ nat
+     ; (clim_native/unit "GfxRelease" [ar.gpu] row[any]/empty)
+     ; (clim_native/unit "GfxRelease" [ar.cpu] row[any]/empty)
+     | clim_native/unit "GfxDestroyGpuHeap" [ar.heap] row[any]/empty
+
+   + find_alloc_by_did
+     \ allocs=row[clim_residency/drawing_alloc] did=nat
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i allocs.len) ./none
+     ? (eq allocs.at(i).drawing_id did) (./some i)
+     | _ i.inc
+
+   + find_alloc_by_handle
+     \ allocs=row[clim_residency/drawing_alloc] h=nat
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i allocs.len) ./none
+     ? (eq allocs.at(i).handle h) (./some i)
+     | _ i.inc
+
+   + find_slot_by_id
+     \ slots=row[clim_residency/scope_slot] sid=str
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i slots.len) ./none
+     ? (equal slots.at(i).scope_id sid) (./some i)
+     | _ i.inc
+
+   + insert_free_coalesced
+     ' Insert a freed range into the sorted free list, coalescing adjacent ranges.
+     \ frees=row[clim_residency/free_range] nr=clim_residency/free_range
+     ^ row[clim_residency/free_range]
+     ? (eq nr.size 0) frees
+     = inserted=row[clim_residency/free_range]
+         % i=nat 0 placed=bool ./false acc=list[clim_residency/free_range] ./nil
+         ^ row[clim_residency/free_range]
+         ? (ge i frees.len)
+           ? placed acc.row.rev
+           | (list/cons[clim_residency/free_range] nr acc).row.rev
+         = cur frees.at(i)
+         ? (and (not placed) (le nr.offset cur.offset))
+           | _ i.inc ./true
+               (list/cons[clim_residency/free_range] cur
+                 (list/cons[clim_residency/free_range] nr acc))
+         | _ i.inc placed (list/cons[clim_residency/free_range] cur acc)
+     % i=nat 0 acc=list[clim_residency/free_range] ./nil
+     ^ row[clim_residency/free_range]
+     ? (ge i inserted.len) acc.row.rev
+     = cur inserted.at(i)
+     ? acc
+       > ./nil (_ i.inc (list/cons[clim_residency/free_range] cur ./nil))
+       > {./cons prev=_ rest=_}
+         ? (eq (add prev.offset prev.size) cur.offset)
+           = merged | clim_residency/free_range prev.offset (add prev.size cur.size)
+           | _ i.inc (list/cons[clim_residency/free_range] merged rest)
+         | _ i.inc (list/cons[clim_residency/free_range] cur acc)
+
+   + alloc_free_range
+     ' First-fit allocation from the primitive block free list (never relocates live blocks).
+     \ frees=row[clim_residency/free_range] need=nat
+     ^ maybe[{* offset=nat frees=row[clim_residency/free_range]}]
+     = want | clim_residency/align16 need
+     % i=nat 0
+     ^ maybe[{* offset=nat frees=row[clim_residency/free_range]}]
+     ? (ge i frees.len) ./none
+     = fr frees.at(i)
+     ? (ge fr.size want)
+       = rem  | sub fr.size want
+         head | frees.take(i)
+         tail | frees.drop(i.inc)
+         nf=row[clim_residency/free_range]
+           ? (gt rem 0)
+             | head.snoc((clim_residency/free_range (add fr.offset want) rem)).weld(tail)
+           | head.weld(tail)
+       | ./some (* fr.offset nf)
+     | _ i.inc
+
+   + upload_bytes
+     \ ar=clim_residency/arena dst_off=nat buf=nat len=nat
+     ^ nat
+     ? (eq len 0) 0
+     | clim_native/unit "GfxUploadBuffer" [ar.cpu buf] [dst_off 0 len]
+
+   + retire_completed
+     ' Transition retired primitive ranges and scope slots whose retired_at <= completed_sub
+     ' from retired -> reusable, coalescing freed ranges cleanly.
+     \ ar=clim_residency/arena completed_sub=nat
+     ^ clim_residency/arena
+     = {* keep_rp=_ next_fp=_}
+         % i=nat 0 kp=list[clim_residency/retired_prim] ./nil
+           fp=row[clim_residency/free_range] ar.free_prims
+         ^ {* row[clim_residency/retired_prim] row[clim_residency/free_range]}
+         ? (ge i ar.retired_prims.len) (* kp.row.rev fp)
+         = r ar.retired_prims.at(i)
+         ? (le r.retired_at completed_sub)
+           = fp1 | clim_residency/insert_free_coalesced fp (clim_residency/free_range r.offset r.size)
+           | _ i.inc kp fp1
+         | _ i.inc (list/cons[clim_residency/retired_prim] r kp) fp
+       {* keep_rs=_ next_fs=_}
+         % i=nat 0 ks=list[clim_residency/retired_slot] ./nil
+           fs=row[nat] ar.free_slots
+         ^ {* row[clim_residency/retired_slot] row[nat]}
+         ? (ge i ar.retired_slots.len) (* ks.row.rev fs)
+         = r ar.retired_slots.at(i)
+         ? (le r.retired_at completed_sub)
+           | _ i.inc ks (fs.snoc(r.slot_idx))
+         | _ i.inc (list/cons[clim_residency/retired_slot] r ks) fs
+     | ar.set_free_prims(next_fp).set_retired_prims(keep_rp).set_free_slots(next_fs).set_retired_slots(keep_rs)
+
+   + upload_atlas_tail
+     \ ar=clim_residency/arena new_blobs=row[clim_render/atlas_item] new_atlas_bytes=nat
+     ^ nat
+     ? (eq new_atlas_bytes 0) 0
+     = ;abuf | bytebuffer/create new_atlas_bytes
+       _w=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i new_blobs.len) 0
+         = ai  new_blobs.at(i)
+           gsz | clim_native/bar_size ai.blob
+         ; (bytebuffer/write_bar abuf (sub ai.rel_off ar.atlas_cursor) ai.blob 0 gsz)
+         | _ i.inc
+     ; (Seq _w 0)
+     ; (clim_residency/upload_bytes ar (add ar.atlas_base ar.atlas_cursor) abuf new_atlas_bytes)
+     | bytebuffer/close abuf
+
+   + upload_prim_blocks
+     \ ar=clim_residency/arena dst_off=nat alloc_sz=nat blocks=row[nat]
+       rel_poffs=row[nat] gpatches=row[{* nat nat}]
+     ^ row[nat]
+     = ;pbuf | bytebuffer/create alloc_sz
+       _wp=nat
+         % i=nat 0 o=nat 0
+         ^ nat
+         ? (ge i blocks.len) 0
+         = blk blocks.at(i)
+           bsz | clim_native/bar_size blk
+         ; (bytebuffer/write_bar pbuf o blk 0 bsz)
+         | _ i.inc (add o bsz)
+     ; (Seq _wp 0)
+     = _pg=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i gpatches.len) 0
+         = {* dst=_ abs_a=_} gpatches.at(i)
+         ; (bytebuffer/write_uint pbuf dst 4 abs_a)
+         | _ i.inc
+     ; (Seq _pg 0)
+     ; (clim_residency/upload_bytes ar dst_off pbuf alloc_sz)
+     = patched_blks=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i blocks.len) acc.row.rev
+         = bsz | clim_native/bar_size blocks.at(i)
+           po  rel_poffs.at(i)
+           ;bar | bytebuffer/read_bar pbuf po bsz
+         | _ i.inc (list/cons[nat] bar acc)
+     ; (DeepSeq patched_blks 0)
+     ; (bytebuffer/close pbuf)
+     patched_blks
+
+   + admit_dedup_glyphs
+     \ ar=clim_residency/arena prims=row[clim_render/primitive] blocks=row[nat]
+     ^ {* clim_render/atlas_tree nat row[clim_render/atlas_item] row[{* nat nat}] nat row[nat]}
+     % i=nat 0 off=nat 0 tree=clim_render/atlas_tree ar.atlas_tree
+       acur=nat ar.atlas_cursor nb=list[clim_render/atlas_item] ./nil
+       gp=list[{* nat nat}] ./nil po=list[nat] ./nil
+     ^ {* clim_render/atlas_tree nat row[clim_render/atlas_item] row[{* nat nat}] nat row[nat]}
+     ? (ge i blocks.len) (* tree acur nb.row.rev gp.row.rev off po.row.rev)
+     = blk blocks.at(i)
+       bsz | clim_native/bar_size blk
+       pr  prims.at(i)
+       po1 | list/cons[nat] off po
+     ? (not (eq pr.mode 0))
+       | _ i.inc (add off bsz) tree acur nb gp po1
+     = gk  | clim_render/blob_key pr.blob
+       hit | clim_render/atlas_lookup tree gk pr.blob
+     ? hit
+       > {./some rel=_}
+         = pair (* (add off 8) (add ar.atlas_base rel))
+         | _ i.inc (add off bsz) tree acur nb (list/cons[{* nat nat}] pair gp) po1
+       > ./none
+         = gsz     | clim_native/bar_size pr.blob
+           aligned | clim_residency/align16 gsz
+           t2      | clim_render/atlas_insert tree gk pr.blob acur
+           ai      | clim_render/atlas_item pr.blob acur
+           pair    (* (add off 8) (add ar.atlas_base acur))
+         | _ i.inc (add off bsz) t2 (add acur aligned)
+             (list/cons[clim_render/atlas_item] ai nb)
+             (list/cons[{* nat nat}] pair gp) po1
+
+   + admit_pack_blocks
+     \ ar=clim_residency/arena prims=row[clim_render/primitive]
+     ^ row[nat]
+     = ;scratch | bytebuffer/create 4096
+     = blocks=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i prims.len) acc.row.rev
+         = ;b | clim_render/primitive_bytes_shared_into scratch prims.at(i) ar.width ar.height ./true
+         | _ i.inc (list/cons[nat] b acc)
+     ; (DeepSeq blocks 0)
+     ; (bytebuffer/close scratch)
+     blocks
+
+   + shift_offsets
+     \ base=nat rels=row[nat]
+     ^ row[nat]
+     % i=nat 0 acc=list[nat] ./nil
+     ^ row[nat]
+     ? (ge i rels.len) acc.row.rev
+     | _ i.inc (list/cons[nat] (add base rels.at(i)) acc)
+
+   + admit_commit
+     \ ar=clim_residency/arena drawing_id=nat t1=nat
+       blocks=row[nat] a_tree=clim_render/atlas_tree a_cur=nat
+       new_blobs=row[clim_render/atlas_item] gpatches=row[{* nat nat}]
+       tot_pbytes=nat rel_poffs=row[nat]
+     ^ {* arena=clim_residency/arena handle=nat}
+     = new_atlas_bytes | sub a_cur ar.atlas_cursor
+     ; (clim_residency/upload_atlas_tail ar new_blobs new_atlas_bytes)
+     = alloc_res | clim_residency/alloc_free_range ar.free_prims tot_pbytes
+     ? alloc_res
+       > ./none
+         ; (Throw "residency-arena-exhausted")
+         | (* ar 0)
+       > {./some sl=_}
+         = {* dst_off=_ next_frees=_} sl
+           alloc_sz   | clim_residency/align16 tot_pbytes
+           ;patched_blks | clim_residency/upload_prim_blocks ar dst_off alloc_sz blocks rel_poffs gpatches
+           abs_poffs  | clim_residency/shift_offsets dst_off rel_poffs
+           h          ar.next_handle
+           al         | clim_residency/drawing_alloc h drawing_id dst_off alloc_sz abs_poffs 1 t1 patched_blks
+           tot_up     | add ar.stats.bytes_uploaded (add alloc_sz new_atlas_bytes)
+           tot_gl     | add ar.stats.glyphs_admitted new_blobs.len
+           st0        | ar.stats.set_drawings_admitted(ar.stats.drawings_admitted.inc)
+           st1        | st0.set_bytes_uploaded(tot_up).set_glyphs_admitted(tot_gl)
+           al_row     | ar.allocs.snoc(al)
+           ar0        | ar.set_atlas_tree(a_tree).set_atlas_cursor(a_cur).set_allocs(al_row)
+           ar1        | ar0.set_next_handle(h.inc).set_free_prims(next_frees).set_tick(t1).set_stats(st1)
+         (* ar1 h)
+
+   + admit
+     ' Incrementally admit a pinned drawing by finite DrawingId (PinHash).
+     ' - If already resident: increments refcount (structural sharing, 0 bytes uploaded!).
+     ' - If new: packs ONLY this drawing, appends unseen glyph blobs to shared atlas,
+     '   suballocates from free list, and uploads ONLY this drawing (0 relocations!).
+     \ ar=clim_residency/arena ctx=nat drawing_id=nat drw=medium/drawing
+     ^ {* arena=clim_residency/arena handle=nat}
+     = t1 ar.tick.inc
+     ? (clim_residency/find_alloc_by_did ar.allocs drawing_id)
+       > {./some idx=_}
+         = old | ar.allocs.at(idx)
+           upd | old.set_references(old.references.inc).set_last_used(t1)
+           as1 | ar.allocs.take(idx).snoc(upd).weld(ar.allocs.drop(idx.inc))
+           st1 | ar.stats.set_drawings_shared_hits(ar.stats.drawings_shared_hits.inc)
+         (* (ar.set_allocs(as1).set_tick(t1).set_stats(st1)) old.handle)
+       > ./none
+         = dummy_r
+             \ ps=row[clim_render/primitive]
+             ^ clim_render/layer_pixels
+             | clim_render/layer_pixels/cpu 0 0 1
+           prims | clim_render/prepare ctx dummy_r ar.mat row[clim_render/clip_entry]/empty drw
+           ;blocks | clim_residency/admit_pack_blocks ar prims
+         ? (eq blocks.len 0)
+           = h   ar.next_handle
+             al  | clim_residency/drawing_alloc h drawing_id 0 0 row[nat]/empty 1 t1 row[nat]/empty
+             st1 | ar.stats.set_drawings_admitted(ar.stats.drawings_admitted.inc)
+             ar1 | ar.set_allocs((ar.allocs.snoc(al))).set_next_handle(h.inc).set_tick(t1).set_stats(st1)
+           (* ar1 h)
+         = dedup | clim_residency/admit_dedup_glyphs ar prims blocks
+           {* a_tree=_ a_cur=_ new_blobs=_ gpatches=_ tot_pbytes=_ rel_poffs=_} dedup
+         | clim_residency/admit_commit ar drawing_id t1 blocks a_tree a_cur
+             new_blobs gpatches tot_pbytes rel_poffs
+
+   + release
+     ' Decrement reference count; when 0, transition allocation live -> retired(sub_id).
+     \ ar=clim_residency/arena handle=nat submission_id=nat
+     ^ clim_residency/arena
+     ? (clim_residency/find_alloc_by_handle ar.allocs handle)
+       > ./none ar
+       > {./some idx=_}
+         = al ar.allocs.at(idx)
+         ? (gt al.references 1)
+           = upd | al.set_references(al.references.dec)
+             as1 | ar.allocs.take(idx).snoc(upd).weld(ar.allocs.drop(idx.inc))
+           | ar.set_allocs(as1)
+         = as1 | ar.allocs.take(idx).weld(ar.allocs.drop(idx.inc))
+           rp1=row[clim_residency/retired_prim]
+             ? (gt al.prim_size 0)
+               | ar.retired_prims.snoc((clim_residency/retired_prim al.prim_offset al.prim_size submission_id))
+             ar.retired_prims
+           st1 | ar.stats.set_drawings_evicted(ar.stats.drawings_evicted.inc)
+         | ar.set_allocs(as1).set_retired_prims(rp1).set_stats(st1)
+
+   + write_slot_gpu
+     \ ar=clim_residency/arena slot=clim_residency/scope_slot
+     ^ nat
+     = sh_off | add ar.shift_base (mul 16 slot.slot_idx)
+       sc_off | add ar.scope_base (mul 96 slot.slot_idx)
+       ma     | clim_render/scalar_f32 ar.mat.a
+       md     | clim_render/scalar_f32 ar.mat.d
+       sxp=any (clim_render/scalar_f32 slot.sx)
+       syp=any (clim_render/scalar_f32 slot.sy)
+       txp=any (f32_mul (clim_render/scalar_f32 slot.tx) ma)
+       typ=any (f32_mul (clim_render/scalar_f32 slot.ty) md)
+       sh_row=row[any] [sxp syp txp typ]
+       ;sbuf | bytebuffer/create 16
+     ; (bytebuffer/pack sbuf 0 16 clim_render/shift_fields [sh_row])
+     ; (clim_residency/upload_bytes ar sh_off sbuf 16)
+     ; (bytebuffer/close sbuf)
+     = one_r | clim_render/scalar_raw geom/one
+       z_r   | clim_render/scalar_raw geom/zero
+       cc    | if slot.fixed_clip.is_some 1 0
+       sr=row[any] [one_r z_r z_r z_r  z_r one_r z_r z_r  cc sh_off cc 0]
+       ;cbuf | bytebuffer/create 96
+     ; (bytebuffer/pack cbuf 0 48 clim_render/scope_hdr_fields [sr])
+     = inv_mat | (geom/inverse ar.mat).fall(geom/identity)
+       _wc=nat
+         ? slot.fixed_clip
+           > ./none 0
+           > {./some rect=_}
+             | clim_render/write_clips cbuf 48 [(clim_render/clip_entry inv_mat rect)]
+     ; (Seq _wc 0)
+     ; (clim_residency/upload_bytes ar sc_off cbuf 96)
+     | bytebuffer/close cbuf
+
+   + place
+     ' Assign or update a stable scope slot referencing a resident DrawingHandle.
+     ' Scope identity is completely independent of visible draw-order array index.
+     \ ar=clim_residency/arena scope_id=str drawing_handle=nat
+       sx=geom/scalar sy=geom/scalar tx=geom/scalar ty=geom/scalar
+       fixed_clip=maybe[geom/rect] visible=bool
+     ^ clim_residency/arena
+     ? (clim_residency/find_slot_by_id ar.slots scope_id)
+       > {./some idx=_}
+         = old | ar.slots.at(idx)
+           upd | clim_residency/scope_slot scope_id old.slot_idx drawing_handle
+                   sx sy tx ty fixed_clip visible
+         ; (clim_residency/write_slot_gpu ar upd)
+         = sls1 | ar.slots.take(idx).snoc(upd).weld(ar.slots.drop(idx.inc))
+           st1  | ar.stats.set_bytes_uploaded((add ar.stats.bytes_uploaded 112))
+         | ar.set_slots(sls1).set_stats(st1)
+       > ./none
+         = {* slot_i=_ next_fs=_ next_ns=_}
+             ? (gt ar.free_slots.len 0)
+               (* ar.free_slots.at(0) (ar.free_slots.drop(1)) ar.next_slot)
+             (* ar.next_slot ar.free_slots ar.next_slot.inc)
+         ? (ge slot_i ar.cfg.max_scopes)
+           ; (Throw "residency-scope-slots-exhausted")
+           ar
+         = sl | clim_residency/scope_slot scope_id slot_i drawing_handle
+                  sx sy tx ty fixed_clip visible
+         ; (clim_residency/write_slot_gpu ar sl)
+         = st1 | ar.stats.set_bytes_uploaded((add ar.stats.bytes_uploaded 112))
+         | ar.set_slots((ar.slots.snoc(sl))).set_free_slots(next_fs).set_next_slot(next_ns).set_stats(st1)
+
+   + hide
+     ' Hide a scope slot without evicting its drawing allocation.
+     \ ar=clim_residency/arena scope_id=str
+     ^ clim_residency/arena
+     ? (clim_residency/find_slot_by_id ar.slots scope_id)
+       > ./none ar
+       > {./some idx=_}
+         = old  ar.slots.at(idx)
+           upd  | old.set_visible(./false)
+           sls1 | ar.slots.take(idx).snoc(upd).weld(ar.slots.drop(idx.inc))
+         | ar.set_slots(sls1)
+
+   + evict_scope
+     ' Remove a scope slot and retire its slot_idx until submission_id completes.
+     \ ar=clim_residency/arena scope_id=str submission_id=nat
+     ^ clim_residency/arena
+     ? (clim_residency/find_slot_by_id ar.slots scope_id)
+       > ./none ar
+       > {./some idx=_}
+         = old  ar.slots.at(idx)
+           sls1 | ar.slots.take(idx).weld(ar.slots.drop(idx.inc))
+           rs1  | ar.retired_slots.snoc((clim_residency/retired_slot old.slot_idx submission_id))
+         | ar.set_slots(sls1).set_retired_slots(rs1)
+
+   + draw_scene
+     ' Build the mutable instance table in exact requested draw order (independent of
+     ' allocation order and scope-slot index), upload table + count, and draw coalesced!
+     \ ar=clim_residency/arena cmds=nat ordered_scope_ids=row[str]
+     ^ clim_residency/arena
+     = tbl_rows=row[any]
+         % i=nat 0 acc=list[any] ./nil
+         ^ row[any]
+         ? (ge i ordered_scope_ids.len) acc.row.rev
+         = sid ordered_scope_ids.at(i)
+         ? (clim_residency/find_slot_by_id ar.slots sid)
+           > ./none (_ i.inc acc)
+           > {./some sidx=_}
+             = sl ar.slots.at(sidx)
+             ? (not sl.visible) (_ i.inc acc)
+             ? (clim_residency/find_alloc_by_handle ar.allocs sl.drawing_handle)
+               > ./none (_ i.inc acc)
+               > {./some aidx=_}
+                 = al     ar.allocs.at(aidx)
+                   sc_off | add ar.scope_base (mul 96 sl.slot_idx)
+                   next_acc=list[any]
+                     % pi=nat 0 out=list[any] acc
+                     ^ list[any]
+                     ? (ge pi al.prim_offs.len) out
+                     = ent=row[any] [al.prim_offs.at(pi) sc_off]
+                     | _ pi.inc (list/cons[any] ent out)
+                 | _ i.inc next_acc
+       cnt tbl_rows.len
+       tbytes | mul 8 cnt
+       ;hbuf  | bytebuffer/create 4
+     ; (bytebuffer/write_uint hbuf 0 4 cnt)
+     ; (clim_residency/upload_bytes ar 16 hbuf 4)
+     ; (bytebuffer/close hbuf)
+     = _up_tbl=nat
+         ? (eq cnt 0) 0
+         = ;tbuf | bytebuffer/create tbytes
+         ; (bytebuffer/pack tbuf 0 8 clim_render/scoped_tbl_fields tbl_rows)
+         ; (clim_residency/upload_bytes ar 48 tbuf tbytes)
+         | bytebuffer/close tbuf
+     ; (Seq _up_tbl 0)
+     ; (if (gt cnt 0)
+         (clim_native/unit "GfxDraw" [cmds ar.gpu] [(clim_render/ref_idx 1) 6 cnt 0 0])
+         0)
+     = st1 | ar.stats.set_bytes_uploaded((add ar.stats.bytes_uploaded (add 4 tbytes)))
+     | ar.set_last_drawn_count(cnt).set_stats(st1)
+
+   + compact
+     ' Explicit maintenance operation: repacks all live primitive blocks tightly from
+     ' prim_base (respecting live handles) and resets the free list to one tail block.
+     \ ar=clim_residency/arena
+     ^ clim_residency/arena
+     = {* end_off=_ next_allocs=_ reloc_n=_}
+         % i=nat 0 cur_off=nat ar.prim_base acc=list[clim_residency/drawing_alloc] ./nil rel=nat 0
+         ^ {* nat row[clim_residency/drawing_alloc] nat}
+         ? (ge i ar.allocs.len) (* cur_off acc.row.rev rel)
+         = al ar.allocs.at(i)
+         ? (eq al.prim_size 0)
+           | _ i.inc cur_off (list/cons[clim_residency/drawing_alloc] al acc) rel
+         = ;pbuf | bytebuffer/create al.prim_size
+           {* _ new_poffs=_}
+             % bi=nat 0 o=nat 0 po=list[nat] ./nil
+             ^ {* nat row[nat]}
+             ? (ge bi al.packed_bytes.len) (* o po.row.rev)
+             = bar al.packed_bytes.at(bi)
+               bsz | clim_native/bar_size bar
+             ; (bytebuffer/write_bar pbuf o bar 0 bsz)
+             | _ bi.inc (add o bsz) (list/cons[nat] (add cur_off o) po)
+         ; (clim_residency/upload_bytes ar cur_off pbuf al.prim_size)
+         ; (bytebuffer/close pbuf)
+         = upd | al.set_prim_offset(cur_off).set_prim_offs(new_poffs)
+           moved | if (eq cur_off al.prim_offset) 0 1
+         | _ i.inc (add cur_off al.prim_size)
+             (list/cons[clim_residency/drawing_alloc] upd acc) (add rel moved)
+       rem | if (gt ar.total_bytes end_off) (sub ar.total_bytes end_off) 0
+       nf=row[clim_residency/free_range]
+         ? (gt rem 0) [(clim_residency/free_range end_off rem)]
+         row[clim_residency/free_range]/empty
+       st0 | ar.stats.set_allocations_relocated((add ar.stats.allocations_relocated reloc_n))
+       st1 | st0.set_compactions(ar.stats.compactions.inc)
+     | ar.set_allocs(next_allocs).set_free_prims(nf).set_stats(st1)
+
+   + enforce_budget
+     ' Bounded residency policy: evict least-recently-used unreferenced/hidden scopes
+     ' when live drawings exceed max_resident_drawings (with hysteresis margin).
+     \ ar=clim_residency/arena active_scope_ids=row[str] submission_id=nat
+     ^ clim_residency/arena
+     ? (le ar.allocs.len ar.cfg.max_resident_drawings) ar
+     ' Find scopes not in active_scope_ids and evict them + release their drawings until under budget
+     % i=nat 0 cur=clim_residency/arena ar
+     ^ clim_residency/arena
+     ? (or (ge i cur.slots.len) (le cur.allocs.len cur.cfg.max_resident_drawings)) cur
+     = sl cur.slots.at(i)
+       is_active=bool
+         % j=nat 0
+         ^ bool
+         ? (ge j active_scope_ids.len) ./false
+         ? (equal active_scope_ids.at(j) sl.scope_id) ./true
+         | _ j.inc
+     ? is_active (_ i.inc cur)
+     = cur1 | clim_residency/evict_scope cur sl.scope_id submission_id
+       cur2 | clim_residency/release cur1 sl.drawing_handle submission_id
+     | _ i cur2

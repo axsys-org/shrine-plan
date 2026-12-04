@@ -1,5 +1,6 @@
 ~~ next
 -* '/stdlib/base
+-* '/stdlib/zipper
 -* '/clim/geometry
 -* '/clim/medium
 -* '/clim/records
@@ -406,3 +407,134 @@
        th  | geom/max (clim_stream/cursor_total_h tw1.cursor) (clim_stream/cursor_y tw1.cursor)
      | clim_stream/fitted_stream tw1.max_w th
          tw1.records.row.rev tw1.blocks.row.rev tw1.hits.row.rev tw1.validity
+
+   ' ---- M3 Lazy Bidirectional Streams, Anchors & Viewport Realisation (doc/clim.md §§3, 7) ----
+
+   + scroll_anchor
+     ' Stable semantic anchor into a bidirectional stream (doc/clim.md §7.3).
+     @ content_id=str occurrence=nat local_offset=geom/scalar
+
+   + stream_elem
+     ' Lazy stream element with finite identity (never forces spines on identity compare).
+     @ id=str content_id=str source_ver=nat
+       fit_fn={\ clim_stream/layout_key ^ clim_stream/block_boundary}
+
+   + elem_fit_key
+     \ el=clim_stream/stream_elem lk=clim_stream/layout_key
+     ^ clim_stream/fit_key
+     | clim_stream/fit_key (str/cat_all [el.content_id "#v" el.source_ver.show]) lk
+
+   + same_elem_identity
+     ' Compare finite identities of two stream zippers without forcing either spine!
+     \ a=zipper[clim_stream/stream_elem] b=zipper[clim_stream/stream_elem]
+     ^ bool
+     | and (equal a.focus.content_id b.focus.content_id)
+           (eq a.focus.source_ver b.focus.source_ver)
+
+   + positioned_block
+     @ block=clim_stream/block_boundary y=geom/scalar
+
+   + realised_window
+     ' Viewport-demanded slice realised around a stable anchor in both directions.
+     @ anchor=clim_stream/scroll_anchor
+       above=row[clim_stream/positioned_block]
+       focus=clim_stream/positioned_block
+       below=row[clim_stream/positioned_block]
+       top_y=geom/scalar bot_y=geom/scalar
+       elements_forced=nat
+       extent_known=clim_records/extent_info
+
+   + fit_elem
+     \ el=clim_stream/stream_elem lk=clim_stream/layout_key
+     ^ clim_stream/block_boundary
+     = fn el.fit_fn
+     | fn lk
+
+   + realise_viewport
+     ' Demand-driven bidirectional realisation around content_z.focus (doc/clim.md §7.1-7.2).
+     ' Realises ONLY enough blocks above and below anchor to cover
+     ' [viewport_top - prefetch, viewport_bot + prefetch] with bounded work.
+     \ content_z=zipper[clim_stream/stream_elem]
+       anchor=clim_stream/scroll_anchor
+       lk=clim_stream/layout_key
+       gap_y=geom/scalar
+       viewport_top=geom/scalar viewport_bot=geom/scalar
+       prefetch=geom/scalar
+       max_steps=nat
+       total_extent=clim_records/extent_info
+     ^ clim_stream/realised_window
+     = f_blk   | clim_stream/fit_elem content_z.focus lk
+       fy      | geom/negate anchor.local_offset
+       f_pb    | clim_stream/positioned_block f_blk fy
+       lim_top | geom/sub viewport_top prefetch
+       lim_bot | geom/add viewport_bot prefetch
+       ' Forward realisation from after spine
+       {* below_rs=_ bot_y=_ fwd_n=_}
+         % cur_sp={\ nat ^ zipper_spine[clim_stream/stream_elem]} content_z.after
+           cy=geom/scalar (geom/add fy (geom/add f_blk.height gap_y))
+           acc=list[clim_stream/positioned_block] ./nil
+           n=nat 0
+         ^ {* row[clim_stream/positioned_block] geom/scalar nat}
+         ? (or (ge n max_steps) (geom/ge cy lim_bot)) (* acc.row.rev cy n)
+         ? (zipper/force[clim_stream/stream_elem] cur_sp)
+           > ./end (* acc.row.rev cy n)
+           > {./cons el=_ tl=_}
+             = blk | clim_stream/fit_elem el lk
+               pb  | clim_stream/positioned_block blk cy
+               ny  | geom/add cy (geom/add blk.height gap_y)
+             | _ tl ny (list/cons[clim_stream/positioned_block] pb acc) n.inc
+       ' Backward realisation from before spine (fit each sync block forwards locally,
+       ' then place above current top edge!)
+       {* above_rs=_ top_y=_ bwd_n=_}
+         % cur_sp={\ nat ^ zipper_spine[clim_stream/stream_elem]} content_z.before
+           cy=geom/scalar fy
+           acc=list[clim_stream/positioned_block] ./nil
+           n=nat 0
+         ^ {* row[clim_stream/positioned_block] geom/scalar nat}
+         ? (or (ge n max_steps) (geom/le cy lim_top)) (* acc.row cy n)
+         ? (zipper/force[clim_stream/stream_elem] cur_sp)
+           > ./end (* acc.row cy n)
+           > {./cons el=_ tl=_}
+             = blk | clim_stream/fit_elem el lk
+               ny  | geom/sub cy (geom/add blk.height gap_y)
+               pb  | clim_stream/positioned_block blk ny
+             | _ tl ny (list/cons[clim_stream/positioned_block] pb acc) n.inc
+     | clim_stream/realised_window anchor above_rs f_pb below_rs top_y bot_y
+         (add 1 (add fwd_n bwd_n)) total_extent
+
+   + window_blocks
+     ' Ordered blocks (top-to-bottom) in a realised viewport window.
+     \ w=clim_stream/realised_window
+     ^ row[clim_stream/positioned_block]
+     | (w.above.snoc(w.focus)).weld(w.below)
+
+   + scroll_window_anchor
+     ' Advance or retreat the zipper focus when scroll_delta moves past the current
+     ' focus block, preserving a stable content anchor across navigation.
+     \ content_z=zipper[clim_stream/stream_elem]
+       anchor=clim_stream/scroll_anchor
+       lk=clim_stream/layout_key
+       gap_y=geom/scalar
+       delta_y=geom/scalar
+     ^ {* zipper=zipper[clim_stream/stream_elem] anchor=clim_stream/scroll_anchor}
+     = off0 | geom/add anchor.local_offset delta_y
+     % z=zipper[clim_stream/stream_elem] content_z
+       off=geom/scalar off0
+       steps=nat 0
+     ^ {* zipper=zipper[clim_stream/stream_elem] anchor=clim_stream/scroll_anchor}
+     ? (ge steps 64)
+       (* z (clim_stream/scroll_anchor z.focus.content_id 0 off))
+     = f_blk | clim_stream/fit_elem z.focus lk
+       step_h | geom/add f_blk.height gap_y
+     ? (geom/ge off step_h)
+       ? (zipper/move_next[clim_stream/stream_elem] z)
+         > ./none (* z (clim_stream/scroll_anchor z.focus.content_id 0 off))
+         > {./some nz=_} (_ nz (geom/sub off step_h) steps.inc)
+     ? (geom/lt off geom/zero)
+       ? (zipper/move_prev[clim_stream/stream_elem] z)
+         > ./none (* z (clim_stream/scroll_anchor z.focus.content_id 0 geom/zero))
+         > {./some pz=_}
+           = p_blk | clim_stream/fit_elem pz.focus lk
+             p_step | geom/add p_blk.height gap_y
+           | _ pz (geom/add off p_step) steps.inc
+     (* z (clim_stream/scroll_anchor z.focus.content_id 0 off))
