@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Live end-to-end Groundwire + Mesa regtest suite against bitcoind -regtest.
+
+Boots TWO real Shrine worlds (helm + mesa_wire + gw_mesa + gw_provider +
+btc_foot) against a live bitcoind -regtest node and verifies:
+  1. Initial 105-block sync + real BIP-341 Taproot spawns for %urbtc worlds A & B
+  2. Automatic fail-closed boot (/ready=0) -> live sync -> automatic /ready=1
+  3. Stranger knocks carrying real Kelvin-8 urbtc passes -> automatic Bitcoin SPV
+     + Taproot + BIP-158 verification -> knock culled & verified peer cards written
+     -> real Shrine records cross live over Mesa UDP loopback between A & B
+  4. Hostile tampered-snapshot knock (world C) -> automatic REJECT -> knock culled,
+     /barred=1 + /cause=entry-0-commitment on stand, zero peer card written
+  5. Real BIP-341 key-path spend of B's committed Taproot UTXO -> live BIP-158
+     spend watch -> automatic /withdrawn=1 on A's card for B -> traffic fenced
+  6. Live bitcoind stop -> automatic /ready=0 outage quarantine on /io/mesa
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / 'x'))
+from test_runner import stage
+
+_loader = importlib.machinery.SourceFileLoader('gw_regtest', str(root / 'x/check-gw-regtest'))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+gw = importlib.util.module_from_spec(_spec)
+_loader.exec_module(gw)
+
+
+def wait_until(desc, fn, timeout=30.0, step=0.25):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = fn()
+        if last:
+            return last
+        time.sleep(step)
+    raise AssertionError(f'Timed out waiting for {desc}; last={last}')
+
+
+def mine_spawn(btc, miner_addr, label, live_pub, port):
+    """Fund + mine a real BIP-341 Taproot spawn tx committing a Kelvin-8 snapshot."""
+    d_fund, fund_xonly, _ = gw.even_y_key(int.from_bytes(gw.sha256(f'{label}-fund'.encode()), 'big'))
+    d_fund_q, fund_q = gw.taproot_tweak(d_fund, fund_xonly, None)
+    fund_spk = gw.p2tr_spk(fund_q)
+    fund_addr = gw.encode_p2tr_address('bcrt', fund_q)
+
+    fund_txid_hex = btc.rpc('sendtoaddress', fund_addr, '0.001', wallet='test')
+    blk_fund = btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')[0]
+    h_fund = btc.rpc('getblockcount')
+    gw.wait_filter_index(btc, h_fund)
+    fund_tx = btc.rpc('getrawtransaction', fund_txid_hex, 'true', blk_fund)
+    fund_vout = next(v['n'] for v in fund_tx['vout'] if v['scriptPubKey']['hex'] == fund_spk.hex())
+    fund_wire = bytes.fromhex(fund_txid_hex)[::-1]
+    spawn_sont = gw.encode_sont(fund_wire, fund_vout, 500)
+
+    fief = gw.encode_fief_ipv4(127, 0, 0, 1, port)
+    snap = gw.encode_snapshot(1, 0, live_pub, None, fief)
+    lh = gw.state_leaf_hash(snap)
+    d_ik0, ik0_x, ik0_33 = gw.even_y_key(int.from_bytes(gw.sha256(f'{label}-ik0'.encode()), 'big'))
+    d_q0, q0 = gw.taproot_tweak(d_ik0, ik0_x, lh)
+    q0_spk = gw.p2tr_spk(q0)
+
+    tx0_raw, tx0_wire = gw.build_keypath_taproot_tx(
+        fund_wire, fund_vout, 100_000, fund_spk, d_fund_q, [(90_000, q0_spk)]
+    )
+    btc.rpc('sendrawtransaction', tx0_raw.hex())
+    btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')
+    h_spawn = btc.rpc('getblockcount')
+    gw.wait_filter_index(btc, h_spawn)
+
+    op0 = gw.encode_opening(ik0_33, snap, (spawn_sont, h_fund))
+    ent0 = gw.encode_entry(tx0_wire, h_spawn, op0)
+    dat = gw.encode_dat(spawn_sont)
+    return {
+        'spawn_sont': spawn_sont,
+        'h_fund': h_fund,
+        'h_spawn': h_spawn,
+        'tx0_wire': tx0_wire,
+        'q0_spk': q0_spk,
+        'd_q0': d_q0,
+        'ik0_33': ik0_33,
+        'fief': fief,
+        'op0': op0,
+        'ent0': ent0,
+        'dat': dat,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Live Groundwire + Mesa regtest integration test')
+    parser.add_argument('--startup-timeout', type=float, default=90.0)
+    args = parser.parse_args()
+
+    runtime = os.environ.get('WISP') or shutil.which('wisp') or str(root / 'wisp')
+    if not os.access(runtime, os.X_OK):
+        raise SystemExit('Set WISP to a working Enki/wisp executable.')
+
+    template = stage(runtime, False, int(args.startup_timeout))
+    work = Path(tempfile.mkdtemp(prefix='gw-mesa-regtest-'))
+    btc_dir = work / 'btc'
+    btc_dir.mkdir()
+    foil_dir = work / 'foil'
+    foil_dir.mkdir()
+    (foil_dir / 'snap').mkdir()
+    shutil.copyfile(template / 'arena.dat', foil_dir / 'snap' / 'arena.dat')
+
+    p2p_port = gw.free_port()
+    rpc_port = gw.free_port()
+    ctrl_port = gw.free_port()
+    mesa_a_port = gw.free_port()
+    mesa_b_port = gw.free_port()
+    btc = gw.BitcoinRegtest(btc_dir, p2p_port, rpc_port)
+    wisp_proc = None
+    probe = None
+
+    try:
+        print(f'[1/6] Starting bitcoind -regtest (p2p={p2p_port}, rpc={rpc_port}) and mining spawns...', flush=True)
+        btc.start()
+        btc.rpc('createwallet', 'test')
+        miner_addr = btc.rpc('getnewaddress', '', 'bech32m', wallet='test')
+        btc.rpc('generatetoaddress', 105, miner_addr, wallet='test')
+        gw.wait_filter_index(btc, 105)
+
+        seed_a = gw.sha256(b'gw-mesa-live-a')
+        seed_b = gw.sha256(b'gw-mesa-live-b')
+        pub_a = gw.ed25519_pubkey_from_seed(seed_a)
+        pub_b = gw.ed25519_pubkey_from_seed(seed_b)
+
+        sp_a = mine_spawn(btc, miner_addr, 'world-a', pub_a, mesa_a_port)
+        sp_b = mine_spawn(btc, miner_addr, 'world-b', pub_b, mesa_b_port)
+        tip_h = btc.rpc('getblockcount')
+
+        who_a = gw.peer_id_from_pass(pub_a, sp_a['dat'])
+        who_b = gw.peer_id_from_pass(pub_b, sp_b['dat'])
+        pass_a = gw.encode_pass(pub_a, pub_a, sp_a['dat'], gw.encode_xtr([sp_a['ent0']]))
+        pass_b = gw.encode_pass(pub_b, pub_b, sp_b['dat'], gw.encode_xtr([sp_b['ent0']]))
+
+        log_path = foil_dir / 'out.log'
+        print(f'[2/6] Launching gw_mesa_probe (ctrl={ctrl_port}, mesaA={mesa_a_port}, mesaB={mesa_b_port})...', flush=True)
+        with log_path.open('w') as log:
+            wisp_proc = subprocess.Popen(
+                [runtime, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+                cwd=foil_dir, stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
+            launch = f"""(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind publication (#module foil-publication))
+(#bind contexts (#module foil-context))
+(#bind lower (#module foil-lower))
+(#bind foil-subject (#module foil-subject))
+(#import foil-subject)
+(define (go ignored)
+  (define system-plan (publication:prepare-system (Pin driver:compile) source:read-module bootstrap:system-roots))
+  (define system-code (publication:compile system-plan driver:empty-foil-cache))
+  (define (module-root name)
+    (define found (find (lambda (pair) (Equal name (_0 pair))) bootstrap:system-roots))
+    (If found (_1 (_0 found)) [["x" 1] ["ts" "lib"] ["ts" name]]))
+  (define plan (source:prepare-publication
+    (contexts:publication-key (publication:compilation-context system-plan))
+    (Pin driver:compile) module-root (_2 system-code) (lambda (path) 0) ["tests/gw_mesa_probe"]))
+  (define perc (force (_1 (source:compile (publication:compilation-context plan)
+    (_1 system-code) "tests/gw_mesa_probe"))))
+  (define sut (driver:perc-subject perc))
+  (define run-fn (driver:source-entry-val ["gw_mesa_probe" "run"] sut))
+  (Seq (print "GW-MESA-LAUNCH-START") (DeepSeq run-fn (run-fn {ctrl_port}))))
+(Seq (go 0) 0)
+"""
+            wisp_proc.stdin.write(launch)
+            wisp_proc.stdin.flush()
+            wisp_proc.stdin.close()
+
+            deadline = time.monotonic() + args.startup_timeout
+            while time.monotonic() < deadline:
+                out = log_path.read_text(errors='replace')
+                if 'GW-MESA-PROBE-READY' in out:
+                    break
+                if wisp_proc.poll() is not None:
+                    raise RuntimeError(f'wisp exited early ({wisp_proc.returncode}):\n{out}')
+                time.sleep(0.2)
+            else:
+                raise RuntimeError(f'Timed out waiting for GW-MESA-PROBE-READY:\n{log_path.read_text(errors="replace")}')
+
+            probe = gw.ProbeClient(ctrl_port)
+            assert probe.cmd(f'BOOT a {who_a.hex()} {seed_a.hex()} {pass_a.hex()} {mesa_a_port} {p2p_port}') == 'OK'
+            assert probe.cmd(f'BOOT b {who_b.hex()} {seed_b.hex()} {pass_b.hex()} {mesa_b_port} {p2p_port}') == 'OK'
+
+            def is_ready(w):
+                raw = probe.cmd(f'PEEK_MESA {w}')
+                kv = gw.parse_kv(raw)
+                return kv if kv.get('ready') == '1' and int(kv.get('height', '0')) >= tip_h else None
+
+            try:
+                ra = wait_until('world A gw_mesa ready', lambda: is_ready('a'), timeout=30.0)
+                rb = wait_until('world B gw_mesa ready', lambda: is_ready('b'), timeout=30.0)
+            except AssertionError:
+                print('DEBUG PEEK_MESA a:', probe.cmd('PEEK_MESA a'), flush=True)
+                print('DEBUG PEEK_MESA b:', probe.cmd('PEEK_MESA b'), flush=True)
+                print('DEBUG LOG TAIL:\n' + log_path.read_text(errors='replace')[-2000:], flush=True)
+                raise
+            print(f'      Both worlds synced & ready automatically: A={ra} B={rb}', flush=True)
+
+            # --- Step 3: Knocks -> automatic verification -> live UDP record exchange ---
+            print('[3/6] Delivering real Kelvin-8 knocks -> automatic verification -> live Mesa UDP...', flush=True)
+            assert probe.cmd(f'KNOCK a {who_b.hex()} {pub_b.hex()} 1 127.0.0.1 {mesa_b_port} {pass_b.hex()}') == 'OK'
+            assert probe.cmd(f'KNOCK b {who_a.hex()} {pub_a.hex()} 1 127.0.0.1 {mesa_a_port} {pass_a.hex()}') == 'OK'
+
+            def card_admitted(w, peer_hex):
+                kv = gw.parse_kv(probe.cmd(f'PEEK_CARD {w} {peer_hex}'))
+                return kv if kv.get('exists') == '1' and kv.get('knock') == '0' and kv.get('withdrawn') == '0' else None
+
+            try:
+                ca = wait_until('A admits B card', lambda: card_admitted('a', who_b.hex()), timeout=25.0)
+                cb = wait_until('B admits A card', lambda: card_admitted('b', who_a.hex()), timeout=25.0)
+            except AssertionError:
+                print('DEBUG PEEK_CARD a->b:', probe.cmd(f'PEEK_CARD a {who_b.hex()}'), flush=True)
+                print('DEBUG PEEK_CARD b->a:', probe.cmd(f'PEEK_CARD b {who_a.hex()}'), flush=True)
+                print('DEBUG LOG TAIL:\n' + log_path.read_text(errors='replace')[-2000:], flush=True)
+                raise
+            print(f'      Verified cards written & knocks culled: A->B={ca} B->A={cb}', flush=True)
+
+            assert probe.cmd(f'WRITE_DOC a {who_b.hex()} 42') == 'OK'
+            wait_until('doc=42 crosses A->B over UDP', lambda: probe.cmd(f'READ_DOC b {who_a.hex()} {who_b.hex()}') == 'OK 42', timeout=20.0)
+            print('      Live encrypted/signed Shrine record (value=42) crossed A -> B over UDP!', flush=True)
+
+            # --- Step 4: Hostile tampered knock -> REJECT ---
+            print('[4/6] Delivering hostile tampered knock -> automatic REJECT without card...', flush=True)
+            seed_c = gw.sha256(b'gw-mesa-live-c-hostile')
+            pub_c = gw.ed25519_pubkey_from_seed(seed_c)
+            who_c = gw.peer_id_from_pass(pub_c, sp_b['dat'])
+            bad_snap = gw.encode_snapshot(99, 0, pub_c, None, sp_b['fief'])
+            bad_ent = gw.encode_entry(
+                sp_b['tx0_wire'], sp_b['h_spawn'],
+                gw.encode_opening(sp_b['ik0_33'], bad_snap, (sp_b['spawn_sont'], sp_b['h_fund'])),
+            )
+            bad_pass = gw.encode_pass(pub_c, pub_c, sp_b['dat'], gw.encode_xtr([bad_ent]))
+            assert probe.cmd(f'KNOCK a {who_c.hex()} {pub_c.hex()} 99 127.0.0.1 39999 {bad_pass.hex()}') == 'OK'
+
+            def hostile_barred():
+                kv = gw.parse_kv(probe.cmd(f'PEEK_CARD a {who_c.hex()}'))
+                return kv if kv.get('barred') == '1' and kv.get('exists') == '0' and kv.get('knock') == '0' else None
+
+            hc = wait_until('hostile knock C rejected', hostile_barred, timeout=25.0)
+            assert 'entry-0-commitment' in hc.get('cause', ''), hc
+            print(f'      Hostile knock rejected & barred cleanly: {hc}', flush=True)
+
+            # --- Step 5: Real BIP-341 spend of B's tip -> automatic WITHDRAW + traffic fenced ---
+            print('[5/6] Spending B Taproot UTXO on regtest -> automatic /withdrawn=1 + traffic fenced...', flush=True)
+            live_b2 = gw.ed25519_pubkey_from_seed(gw.sha256(b'gw-mesa-live-b-v2'))
+            snap_b2 = gw.encode_snapshot(2, 0, live_b2, None, sp_b['fief'])
+            d_ik1, ik1_x, _ = gw.even_y_key(int.from_bytes(gw.sha256(b'world-b-ik1'), 'big'))
+            _, q1 = gw.taproot_tweak(d_ik1, ik1_x, gw.state_leaf_hash(snap_b2))
+            tx1_raw, _ = gw.build_keypath_taproot_tx(
+                sp_b['tx0_wire'], 0, 90_000, sp_b['q0_spk'], sp_b['d_q0'], [(80_000, gw.p2tr_spk(q1))]
+            )
+            btc.rpc('sendrawtransaction', tx1_raw.hex())
+            btc.rpc('generatetoaddress', 1, miner_addr, wallet='test')
+            gw.wait_filter_index(btc, btc.rpc('getblockcount'))
+
+            def card_withdrawn():
+                kv = gw.parse_kv(probe.cmd(f'PEEK_CARD a {who_b.hex()}'))
+                return kv if kv.get('withdrawn') == '1' else None
+
+            wd = wait_until('A auto-withdraws B via BIP-158', card_withdrawn, timeout=25.0)
+            assert wd.get('cause') == 'tip-spent', wd
+            print(f'      Live BIP-158 spend auto-withdrew B on A: {wd}', flush=True)
+
+            time.sleep(1.5)
+            assert probe.cmd(f'WRITE_DOC a {who_b.hex()} 99') == 'OK'
+            time.sleep(3.0)
+            assert probe.cmd(f'READ_DOC b {who_a.hex()} {who_b.hex()}') == 'OK 42', 'traffic leaked after withdraw!'
+            print('      Live Mesa UDP traffic fenced immediately after withdrawal!', flush=True)
+
+            # --- Step 6: bitcoind outage -> automatic /ready=0 quarantine ---
+            print('[6/6] Stopping bitcoind -> verifying automatic /ready=0 outage quarantine...', flush=True)
+            btc.stop()
+
+            def not_ready():
+                kv = gw.parse_kv(probe.cmd('PEEK_MESA a'))
+                return kv if kv.get('ready') == '0' else None
+
+            nr = wait_until('A auto-quarantines on bitcoind stop', not_ready, timeout=25.0)
+            print(f'      Live bitcoind outage auto-flipped /ready=0: {nr}', flush=True)
+
+            assert probe.cmd('QUIT') == 'OK'
+            probe.close()
+            probe = None
+
+        wisp_proc.wait(timeout=15)
+        assert wisp_proc.returncode == 0, f'wisp exited with {wisp_proc.returncode}'
+        print('GW-MESA-REGTEST-PASS', flush=True)
+    finally:
+        if probe is not None:
+            probe.close()
+        if wisp_proc is not None and wisp_proc.poll() is None:
+            wisp_proc.terminate()
+            try:
+                wisp_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                wisp_proc.kill()
+        btc.stop()
+        for p in (root / 'src').glob('gw_live_*'):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -77,6 +77,101 @@ def sha256(b: bytes) -> bytes:
     return hashlib.sha256(b).digest()
 
 
+def sha512(b: bytes) -> bytes:
+    return hashlib.sha512(b).digest()
+
+
+# --- Pure-Python RFC 8032 Ed25519 + Suite-C add_scalar / PeerId ---
+
+ED_P = (1 << 255) - 19
+ED_L = (1 << 252) + 27742317777372353535851937790883648493
+ED_D = (-121665 * pow(121666, ED_P - 2, ED_P)) % ED_P
+ED_I = pow(2, (ED_P - 1) // 4, ED_P)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(ED_D * y * y + 1, ED_P - 2, ED_P) % ED_P
+    x = pow(xx, (ED_P + 3) // 8, ED_P)
+    if (x * x - xx) % ED_P != 0:
+        x = (x * ED_I) % ED_P
+    if x & 1:
+        x = ED_P - x
+    return x
+
+
+ED_BY = (4 * pow(5, ED_P - 2, ED_P)) % ED_P
+ED_BX = _ed_xrecover(ED_BY)
+ED_B = (ED_BX, ED_BY, 1, (ED_BX * ED_BY) % ED_P)
+ED_ID = (0, 1, 1, 0)
+
+
+def _ed_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % ED_P
+    b = ((y1 + x1) * (y2 + x2)) % ED_P
+    c = (2 * ED_D * t1 * t2) % ED_P
+    d = (2 * z1 * z2) % ED_P
+    e = (b - a) % ED_P
+    f = (d - c) % ED_P
+    g = (d + c) % ED_P
+    h = (b + a) % ED_P
+    return ((e * f) % ED_P, (g * h) % ED_P, (f * g) % ED_P, (e * h) % ED_P)
+
+
+def _ed_mul(p, k: int):
+    r = ED_ID
+    a = p
+    k %= ED_L
+    while k:
+        if k & 1:
+            r = _ed_add(r, a)
+        a = _ed_add(a, a)
+        k >>= 1
+    return r
+
+
+def _ed_encode(p) -> bytes:
+    x, y, z, _ = p
+    zi = pow(z, ED_P - 2, ED_P)
+    xn = (x * zi) % ED_P
+    yn = (y * zi) % ED_P
+    out = bytearray(yn.to_bytes(32, 'little'))
+    if xn & 1:
+        out[31] |= 0x80
+    return bytes(out)
+
+
+def _ed_decode(b: bytes):
+    assert len(b) == 32
+    y = int.from_bytes(b, 'little') & ((1 << 255) - 1)
+    sign = (b[31] >> 7) & 1
+    x = _ed_xrecover(y)
+    if (x & 1) != sign:
+        x = ED_P - x
+    return (x, y, 1, (x * y) % ED_P)
+
+
+def ed25519_pubkey_from_seed(seed32: bytes) -> bytes:
+    h = sha512(seed32)
+    a = int.from_bytes(h[:32], 'little')
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encode(_ed_mul(ED_B, a))
+
+
+def ed25519_add_scalar_pub(pub32: bytes, scalar32: bytes) -> bytes:
+    p = _ed_decode(pub32)
+    sc = bytearray(scalar32)
+    sc[31] &= 0x7F
+    s = int.from_bytes(sc, 'little') % ED_L
+    return _ed_encode(_ed_add(p, _ed_mul(ED_B, s)))
+
+
+def atom_bytes(b: bytes) -> bytes:
+    return b.rstrip(b'\x00')
+
+
 def hash256(b: bytes) -> bytes:
     return sha256(sha256(b))
 
@@ -276,7 +371,7 @@ def encode_xtr(entries: list[bytes], kelvin: int = 8) -> bytes:
 
 
 def encode_dat(spawn_sont: bytes) -> bytes:
-    return b'gwbtc' + spawn_sont
+    return b'urbtc' + spawn_sont
 
 
 def encode_pass(gen_pub: bytes, live_pub: bytes, dat: bytes, xtr: bytes) -> bytes:
@@ -284,7 +379,13 @@ def encode_pass(gen_pub: bytes, live_pub: bytes, dat: bytes, xtr: bytes) -> byte
 
 
 def peer_id_from_pass(gen_pub: bytes, dat: bytes) -> bytes:
-    return tagged_hash(b'gw/shrine-peer-id', gen_pub + dat)[:16]
+    scalar = sha256(atom_bytes(gen_pub + atom_bytes(dat)))
+    name_key = ed25519_add_scalar_pub(gen_pub, scalar)
+    salted = bytearray(sha256(atom_bytes(name_key)))
+    for i, b in enumerate(b'cfig'):
+        salted[i] ^= b
+    h = sha256(bytes(salted))
+    return bytes(h[i] ^ h[i + 16] for i in range(16))
 
 
 # --- Test infrastructure ---
@@ -540,9 +641,9 @@ def main():
             fund_txid_wire = bytes.fromhex(fund_txid_hex)[::-1]
             spawn_sont = encode_sont(fund_txid_wire, fund_vout, 500)
 
-            gen_pub = sha256(b'comet-genesis-ed25519')
-            live1 = sha256(b'comet-live-key-1')
-            live2 = sha256(b'comet-live-key-2')
+            gen_pub = ed25519_pubkey_from_seed(sha256(b'comet-genesis-ed25519'))
+            live1 = ed25519_pubkey_from_seed(sha256(b'comet-live-key-1'))
+            live2 = ed25519_pubkey_from_seed(sha256(b'comet-live-key-2'))
             fief1 = encode_fief_ipv4(127, 0, 0, 1, 4433)
             snap1 = encode_snapshot(1, 0, live1, None, fief1)
             lh1 = state_leaf_hash(snap1)
@@ -614,8 +715,8 @@ def main():
             f2_wire = bytes.fromhex(f2_txid_hex)[::-1]
             spawn2 = encode_sont(f2_wire, f2_vout, 100)
             sponsor_id = sha256(b'known-public-sponsor')[:16]
-            gen2 = sha256(b'comet2-gen')
-            live_c2 = sha256(b'comet2-live')
+            gen2 = ed25519_pubkey_from_seed(sha256(b'comet2-gen'))
+            live_c2 = ed25519_pubkey_from_seed(sha256(b'comet2-live'))
             snap_c2 = encode_snapshot(1, 0, live_c2, sponsor_id, b'\x00')
             d_ikc2, ikc2_x, ikc2_33 = even_y_key(int.from_bytes(sha256(b'comet2-ik0'), 'big'))
             _, qc2 = taproot_tweak(d_ikc2, ikc2_x, state_leaf_hash(snap_c2))
