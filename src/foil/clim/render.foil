@@ -108,7 +108,8 @@
        color_off=nat
        prim_start=nat prim_count=nat
        prims=row[clim_render/primitive]
-       blocks=row[nat]
+       packed_bar=nat
+       local_offs=row[nat]
 
    + gpu_scoped_cache
      @ width=nat height=nat mat=geom/matrix
@@ -613,51 +614,37 @@
            | clim_render/upload_result ar nc
          > ./none (clim_render/upload_result (clim_render/arena 0 0 0 0) prev)
      ; (clim_render/release_cache prev)
-     = ;scratch | bytebuffer/create 256
-     = blk_res
-         % i=nat 0 bl=list[nat] ./nil el=list[clim_render/cached_entry] ./nil rc=nat 0
-         ^ {* row[nat] row[clim_render/cached_entry] nat}
-         ? (ge i prims.len) (* bl.row.rev el.row.rev rc)
+     = next_ents=row[clim_render/cached_entry]
+         % i=nat 0 el=list[clim_render/cached_entry] ./nil
+         ^ row[clim_render/cached_entry]
+         ? (ge i prims.len) el.row.rev
          = pr prims.at(i)
-           reused_opt=maybe[nat]
-             ? (or (eq pr.mode 3) (ge i old_ents.len)) ./none
-             ? old_ents.at(i).prim
-               > ./none ./none
-               > {./some op=_}
-                 ? (equal pr op) (./some old_ents.at(i).bytes)
-                 ./none
-         ? reused_opt
-           > {./some b=_}
-             = ce | clim_render/cached_entry (./some pr) b
-             | _ i.inc (list/cons[nat] b bl)
-                 (list/cons[clim_render/cached_entry] ce el) rc.inc
-           > ./none
-             = ;blk | clim_render/primitive_bytes_shared_into scratch pr width height ./true
-               p_opt=maybe[clim_render/primitive]
-                 ? (eq pr.mode 3) ./none
-                 | ./some pr
-               ce | clim_render/cached_entry p_opt blk
-             | _ i.inc (list/cons[nat] blk bl)
-                 (list/cons[clim_render/cached_entry] ce el) rc
-     = {* blocks=_ next_ents=_ reused_cnt=_} blk_res
-     ; (DeepSeq blocks 0)
-     ; (bytebuffer/close scratch)
-     = table_sz | mul 16 (div (add (mul 4 blocks.len) 15) 16)
+           p_opt=maybe[clim_render/primitive]
+             ? (eq pr.mode 3) ./none
+             | ./some pr
+           ce | clim_render/cached_entry p_opt 1
+         | _ i.inc (list/cons[clim_render/cached_entry] ce el)
+       table_sz | mul 16 (div (add (mul 4 prims.len) 15) 16)
        base_off | add 48 table_sz
        init_rel=row[any] [0 2]
-     ' Walk blocks once: build instance table, relocations, and deduplicated glyph atlas!
-     = pack_res
-         % i=nat 0 off=nat base_off tbl=list[any] ./nil
+     = ;buf | bytebuffer/create base_off
+     = ;pk  | bytebuffer/pack_primitives buf base_off prims ./true
+       atlas_base pk.end_off
+       prim_offs  pk.offsets
+     = ;at_res | bytebuffer/build_atlas buf atlas_base prim_offs prims
+       total_sz  at_res.end_off
+       uniq_cnt  at_res.unique_count
+     ? (gt total_sz 67108864)
+       ; (bytebuffer/close buf)
+       ; (Throw "frame-upload-budget")
+       | clim_render/upload_result (clim_render/arena 0 0 0 0) clim_render/empty_cache
+     = meta_res
+         % i=nat 0 tbl=list[any] ./nil
            rels=list[any] (list/cons[any] init_rel ./nil)
            hs=list[nat] ./nil hcnt=nat 0
-           tree=clim_render/atlas_tree (clim_render/atlas_tree/empty)
-           a_off=nat 0 ublobs=list[clim_render/atlas_item] ./nil
-           gpatches=list[{* nat nat}] ./nil
-         ^ {* nat row[any] row[any] row[nat] nat row[clim_render/atlas_item] row[{* nat nat}]}
-         ? (ge i blocks.len)
-           (* off tbl.row.rev rels.row.rev hs.row.rev a_off ublobs.row.rev gpatches.row.rev)
-         = blk   blocks.at(i)
-           bsz   | clim_native/bar_size blk
+         ^ {* row[any] row[any] row[nat]}
+         ? (ge i prims.len) (* tbl.row.rev rels.row.rev hs.row.rev)
+         = off   prim_offs.at(i)
            pr    prims.at(i)
            t_ent=row[any] [off]
            is_ly | eq pr.mode 3
@@ -670,69 +657,14 @@
              ? is_ly (list/cons[nat] pr.layer_gpu hs)
              hs
            next_hc | if is_ly hcnt.inc hcnt
-           is_gl   | eq pr.mode 0
-         ? (not is_gl)
-           | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-             next_rels next_hs next_hc tree a_off ublobs gpatches
-         = gk  | clim_render/blob_key pr.blob
-           hit | clim_render/atlas_lookup tree gk pr.blob
-         ? hit
-           > {./some rel=_}
-             = gp (* (add off 8) rel)
-             | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-               next_rels next_hs next_hc tree a_off ublobs
-               (list/cons[{* nat nat}] gp gpatches)
-           > ./none
-             = gsz     | clim_native/bar_size pr.blob
-               aligned | mul 16 (div (add 15 gsz) 16)
-               t2      | clim_render/atlas_insert tree gk pr.blob a_off
-               ai      | clim_render/atlas_item pr.blob a_off
-               gp      (* (add off 8) a_off)
-             | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-               next_rels next_hs next_hc t2 (add a_off aligned)
-               (list/cons[clim_render/atlas_item] ai ublobs)
-               (list/cons[{* nat nat}] gp gpatches)
-     = {* atlas_base=_ tbl_rows=_ relocs=_ handles=_ atlas_sz=_ uniq_blobs=_ glyph_patches=_} pack_res
-     = total_sz | add atlas_base atlas_sz
-     ? (gt total_sz 67108864)
-       ; (Throw "frame-upload-budget")
-       | clim_render/upload_result (clim_render/arena 0 0 0 0) clim_render/empty_cache
-     = ;buf | bytebuffer/create total_sz
-     ; (bytebuffer/write_uint buf 16 4 blocks.len)
+         | _ i.inc (list/cons[any] t_ent tbl) next_rels next_hs next_hc
+       {* tbl_rows=_ relocs=_ handles=_} meta_res
+     ; (bytebuffer/write_uint buf 16 4 prims.len)
      = wh_f=row[any] [(f32_from_nat width) (f32_from_nat height) 0 0]
      ; (bytebuffer/floats buf 32 wh_f)
      = u32f=row[any] [0 "u32le"]
        u32fs=row[any] [u32f]
-     ; (bytebuffer/pack buf 48 4 u32fs tbl_rows)
-     = _write_blks=nat
-         % i=nat 0 off=nat base_off
-         ^ nat
-         ? (ge i blocks.len) off
-         = blk blocks.at(i)
-           bsz | clim_native/bar_size blk
-         ; (bytebuffer/write_bar buf off blk 0 bsz)
-         | _ i.inc (add off bsz)
-     ; (Seq _write_blks 0)
-     ' Patch each mode-6 glyph primitive's root-relative atlas_offset (+8)
-     = _patch_gl=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i glyph_patches.len) 0
-         = gp_it glyph_patches.at(i)
-         = {* dst_off=_ rel=_} gp_it
-         ; (bytebuffer/write_uint buf dst_off 4 (add atlas_base rel))
-         | _ i.inc
-     ; (Seq _patch_gl 0)
-     ' Write each unique glyph outline blob once into the shared atlas tail!
-     = _write_atlas=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i uniq_blobs.len) 0
-         = ai  uniq_blobs.at(i)
-           gsz | clim_native/bar_size ai.blob
-         ; (bytebuffer/write_bar buf (add atlas_base ai.rel_off) ai.blob 0 gsz)
-         | _ i.inc
-     ; (Seq _write_atlas 0)
+     ; (if (gt tbl_rows.len 0) (bytebuffer/pack buf 48 4 u32fs tbl_rows) 0)
      = ;heap | clim_native/resource "GfxCreateGpuHeap" [device] [total_sz 0]
        ;cpu  | clim_native/resource "GfxGpuHeapCpuRange" [heap] row[any]/empty
        ;gpu  | clim_native/resource "GfxGpuHeapRange" [heap] row[any]/empty
@@ -750,9 +682,9 @@
            | _ i.inc
          | _ i.inc
      ; (Seq _rel_layers 0)
-     = ar | clim_render/arena heap cpu gpu blocks.len
+     = ar | clim_render/arena heap cpu gpu prims.len
      = nc | clim_render/frame_cache width height next_ents (./some ar)
-              uniq_blobs.len reused_cnt ./false
+              uniq_cnt 0 ./false
      | clim_render/upload_result ar nc
 
    + upload_primitives
@@ -1111,16 +1043,14 @@
                     upd_sc (./some ar) prev.unique_blobs scopes.len tot_p ./true
            | clim_render/gpu_scoped_upload_result ar nc
          > ./none (clim_render/gpu_scoped_upload_result (clim_render/arena 0 0 0 0) prev)
-     ' Partial or full rebuild: reuse prepared prims/blocks for any scope whose drw matches!
-     = ;scratch | bytebuffer/create 256
+     ' Partial or full rebuild: pack dirty scopes in 1 native BufferPackPrimitives call each!
+     = ;scratch | bytebuffer/create 4096
      = prep_res
          % i=nat 0 sc_acc=list[clim_render/gpu_scoped_entry] ./nil
            p_acc=row[clim_render/primitive] row[clim_render/primitive]/empty
-           b_acc=row[nat] row[nat]/empty
-           sidx_acc=list[nat] ./nil
            sr_cnt=nat 0 pr_cnt=nat 0
-         ^ {* row[clim_render/gpu_scoped_entry] row[clim_render/primitive] row[nat] row[nat] nat nat}
-         ? (ge i scopes.len) (* sc_acc.row.rev p_acc b_acc sidx_acc.row.rev sr_cnt pr_cnt)
+         ^ {* row[clim_render/gpu_scoped_entry] row[clim_render/primitive] nat nat}
+         ? (ge i scopes.len) (* sc_acc.row.rev p_acc sr_cnt pr_cnt)
          = s   scopes.at(i)
            hit=maybe[clim_render/gpu_scoped_entry]
              ? (clim_render/find_gpu_scoped_entry old_sc s.id)
@@ -1130,38 +1060,25 @@
                  ./none
          ? hit
            > {./some oe=_}
-             = sidxs=list[nat]
-                 % k=nat 0 la=list[nat] sidx_acc
-                 ^ list[nat]
-                 ? (ge k oe.prims.len) la
-                 | _ k.inc (list/cons[nat] i la)
-               ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.fixed_clip s.color_patch 0
-                      p_acc.len oe.prims.len oe.prims oe.blocks
+             = ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.fixed_clip s.color_patch 0
+                      p_acc.len oe.prims.len oe.prims oe.packed_bar oe.local_offs
              | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
-                 (p_acc.weld(oe.prims)) (b_acc.weld(oe.blocks)) sidxs
-                 sr_cnt.inc (add pr_cnt oe.prims.len)
+                 (p_acc.weld(oe.prims)) sr_cnt.inc (add pr_cnt oe.prims.len)
            > ./none
-             = ps | clim_render/prepare ctx raster mat row[clim_render/clip_entry]/empty s.drw
-               bs=row[nat]
-                 % j=nat 0 bl=list[nat] ./nil
-                 ^ row[nat]
-                 ? (ge j ps.len) bl.row.rev
-                 = ;blk | clim_render/primitive_bytes_shared_into scratch ps.at(j) width height ./true
-                 | _ j.inc (list/cons[nat] blk bl)
-             ; (DeepSeq bs 0)
-             = sidxs=list[nat]
-                 % k=nat 0 la=list[nat] sidx_acc
-                 ^ list[nat]
-                 ? (ge k ps.len) la
-                 | _ k.inc (list/cons[nat] i la)
-               ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.fixed_clip s.color_patch 0
-                      p_acc.len ps.len ps bs
+             = ps  | clim_render/prepare ctx raster mat row[clim_render/clip_entry]/empty s.drw
+               ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+               ;pbar | if (gt pk.end_off 0) (bytebuffer/read_bar scratch 0 pk.end_off) 1
+             ; (Seq pbar 0)
+             ; (DeepSeq pk.offsets 0)
+             = ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.fixed_clip s.color_patch 0
+                      p_acc.len ps.len ps pbar pk.offsets
              | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
-                 (p_acc.weld(ps)) (b_acc.weld(bs)) sidxs sr_cnt pr_cnt
-     = {* raw_scopes=_ prims=_ blocks=_ prim_sidxs=_ sc_reused=_ pr_reused=_} prep_res
-     ; (DeepSeq blocks 0)
+                 (p_acc.weld(ps)) sr_cnt pr_cnt
+     = {* raw_scopes=_ prims=_ sc_reused=_ pr_reused=_} prep_res
+     ; (DeepSeq raw_scopes 0)
      ; (bytebuffer/close scratch)
-     = table_sz   | mul 16 (div (add (mul 8 blocks.len) 15) 16)
+     = nprims     prims.len
+       table_sz   | mul 16 (div (add (mul 8 nprims) 15) 16)
        shift_base | add 48 table_sz
        scope_base | add shift_base (mul 16 scopes.len)
        {* prim_base=_ sc_offs=_}
@@ -1170,63 +1087,20 @@
          ? (ge i scopes.len) (* off acc.row.rev)
          = sz | if scopes.at(i).fixed_clip.is_some 96 48
          | _ i.inc (add off sz) (list/cons[nat] off acc)
+       atlas_base=nat
+         % si=nat 0 off=nat prim_base
+         ^ nat
+         ? (ge si raw_scopes.len) off
+         = se  raw_scopes.at(si)
+           bsz | if (gt se.prim_count 0) (clim_native/bar_size se.packed_bar) 0
+         | _ si.inc (add off bsz)
        init_rel=row[any] [0 2]
-     = pack_res
-         % i=nat 0 off=nat prim_base tbl=list[any] ./nil
-           rels=list[any] (list/cons[any] init_rel ./nil)
-           hs=list[nat] ./nil hcnt=nat 0
-           tree=clim_render/atlas_tree (clim_render/atlas_tree/empty)
-           a_off=nat 0 ublobs=list[clim_render/atlas_item] ./nil
-           gpatches=list[{* nat nat}] ./nil
-         ^ {* nat row[any] row[any] row[nat] nat row[clim_render/atlas_item] row[{* nat nat}]}
-         ? (ge i blocks.len)
-           (* off tbl.row.rev rels.row.rev hs.row.rev a_off ublobs.row.rev gpatches.row.rev)
-         = blk   blocks.at(i)
-           bsz   | clim_native/bar_size blk
-           pr    prims.at(i)
-           s_off | sc_offs.at(prim_sidxs.at(i))
-           t_ent=row[any] [off s_off]
-           is_ly | eq pr.mode 3
-           next_rels=list[any]
-             ? is_ly
-               = rel=row[any] [(add off 16) (add 3 hcnt)]
-               | list/cons[any] rel rels
-             rels
-           next_hs=list[nat]
-             ? is_ly (list/cons[nat] pr.layer_gpu hs)
-             hs
-           next_hc | if is_ly hcnt.inc hcnt
-           is_gl   | eq pr.mode 0
-         ? (not is_gl)
-           | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-             next_rels next_hs next_hc tree a_off ublobs gpatches
-         = gk  | clim_render/blob_key pr.blob
-           hit | clim_render/atlas_lookup tree gk pr.blob
-         ? hit
-           > {./some rel=_}
-             = gp (* (add off 8) rel)
-             | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-               next_rels next_hs next_hc tree a_off ublobs
-               (list/cons[{* nat nat}] gp gpatches)
-           > ./none
-             = gsz     | clim_native/bar_size pr.blob
-               aligned | mul 16 (div (add 15 gsz) 16)
-               t2      | clim_render/atlas_insert tree gk pr.blob a_off
-               ai      | clim_render/atlas_item pr.blob a_off
-               gp      (* (add off 8) a_off)
-             | _ i.inc (add off bsz) (list/cons[any] t_ent tbl)
-               next_rels next_hs next_hc t2 (add a_off aligned)
-               (list/cons[clim_render/atlas_item] ai ublobs)
-               (list/cons[{* nat nat}] gp gpatches)
-     = {* atlas_base=_ tbl_rows=_ relocs=_ handles=_ atlas_sz=_ uniq_blobs=_ glyph_patches=_} pack_res
-     = total_sz | add atlas_base atlas_sz
        inv_mat  | (geom/inverse mat).fall(geom/identity)
-     = ;buf | bytebuffer/create total_sz
-     ; (bytebuffer/write_uint buf 16 4 blocks.len)
+     = ;buf | bytebuffer/create atlas_base
+     ; (bytebuffer/write_uint buf 16 4 nprims)
      ; (bytebuffer/write_uint buf 20 4 1)
      = wh_f=row[any] [(f32_from_nat width) (f32_from_nat height) 0 0]
      ; (bytebuffer/floats buf 32 wh_f)
-     ; (if (gt tbl_rows.len 0) (bytebuffer/pack buf 48 8 clim_render/scoped_tbl_fields tbl_rows) 0)
      ; (clim_render/pack_gpu_shifts buf shift_base scopes mat)
      = one_r | clim_render/scalar_raw geom/one
        z_r   | clim_render/scalar_raw geom/zero
@@ -1249,23 +1123,23 @@
          ; (Seq _wc 0)
          | _ i.inc
      ; (Seq _write_scopes 0)
-     ' Write primitive blocks and record color_off for any tinted scopes!
-     = {* _end_off=_ next_scopes=_}
-         % si=nat 0 bi=nat 0 off=nat prim_base acc=list[clim_render/gpu_scoped_entry] ./nil
-         ^ {* nat row[clim_render/gpu_scoped_entry]}
-         ? (ge si raw_scopes.len) (* off acc.row.rev)
-         = se raw_scopes.at(si)
-           n  se.blocks.len
+     ' Write each scope's contiguous packed bar once and build global prim_offs/tbl/relocs!
+     = asm_res
+         % si=nat 0 off=nat prim_base
+           sc_out=list[clim_render/gpu_scoped_entry] ./nil
+           po_acc=list[nat] ./nil
+           tbl=list[any] ./nil
+           rels=list[any] (list/cons[any] init_rel ./nil)
+           hs=list[nat] ./nil hcnt=nat 0
+         ^ {* row[clim_render/gpu_scoped_entry] row[nat] row[any] row[any] row[nat]}
+         ? (ge si raw_scopes.len)
+           (* sc_out.row.rev po_acc.row.rev tbl.row.rev rels.row.rev hs.row.rev)
+         = se    raw_scopes.at(si)
+           n     se.prim_count
+           s_off sc_offs.at(si)
+           bsz   | if (gt n 0) (clim_native/bar_size se.packed_bar) 0
            c_off | if (and se.color_patch.is_some (gt n 0)) (add off 96) 0
-           next_off=nat
-             % k=nat 0 cur_o=nat off
-             ^ nat
-             ? (ge k n) cur_o
-             = blk se.blocks.at(k)
-               bsz | clim_native/bar_size blk
-             ; (bytebuffer/write_bar buf cur_o blk 0 bsz)
-             | _ k.inc (add cur_o bsz)
-         ; (Seq next_off 0)
+         ; (if (gt bsz 0) (bytebuffer/write_bar buf off se.packed_bar 0 bsz) 0)
          = _pc=nat
              ? (gt c_off 0)
                ? se.color_patch
@@ -1273,27 +1147,34 @@
                  > {./some col=_} (clim_render/pack_gpu_color buf c_off col)
              0
          ; (Seq _pc 0)
-         | _ si.inc (add bi n) next_off
-             (list/cons[clim_render/gpu_scoped_entry] (se.set_color_off(c_off)) acc)
-     ; (Seq _end_off 0)
-     = _patch_gl=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i glyph_patches.len) 0
-         = gp_it glyph_patches.at(i)
-         = {* dst_off=_ rel=_} gp_it
-         ; (bytebuffer/write_uint buf dst_off 4 (add atlas_base rel))
-         | _ i.inc
-     ; (Seq _patch_gl 0)
-     = _write_atlas=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i uniq_blobs.len) 0
-         = ai  uniq_blobs.at(i)
-           gsz | clim_native/bar_size ai.blob
-         ; (bytebuffer/write_bar buf (add atlas_base ai.rel_off) ai.blob 0 gsz)
-         | _ i.inc
-     ; (Seq _write_atlas 0)
+         = inner
+             % k=nat 0 po=list[nat] po_acc tb=list[any] tbl
+               rl=list[any] rels hl=list[nat] hs hc=nat hcnt
+             ^ {* list[nat] list[any] list[any] list[nat] nat}
+             ? (ge k n) (* po tb rl hl hc)
+             = poff  | add off se.local_offs.at(k)
+               pr    se.prims.at(k)
+               t_ent=row[any] [poff s_off]
+               is_ly | eq pr.mode 3
+               nrl=list[any]
+                 ? is_ly
+                   = rel=row[any] [(add poff 16) (add 3 hc)]
+                   | list/cons[any] rel rl
+                 rl
+               nhl=list[nat]
+                 ? is_ly (list/cons[nat] pr.layer_gpu hl)
+                 hl
+               nhc | if is_ly hc.inc hc
+             | _ k.inc (list/cons[nat] poff po) (list/cons[any] t_ent tb) nrl nhl nhc
+           {* po2=_ tb2=_ rl2=_ hl2=_ hc2=_} inner
+         | _ si.inc (add off bsz)
+             (list/cons[clim_render/gpu_scoped_entry] (se.set_color_off(c_off)) sc_out)
+             po2 tb2 rl2 hl2 hc2
+       {* next_scopes=_ prim_offs=_ tbl_rows=_ relocs=_ handles=_} asm_res
+     ; (if (gt tbl_rows.len 0) (bytebuffer/pack buf 48 8 clim_render/scoped_tbl_fields tbl_rows) 0)
+     = ;at_res   | bytebuffer/build_atlas buf atlas_base prim_offs prims
+       total_sz  at_res.end_off
+       uniq_cnt  at_res.unique_count
      ' Reuse existing GPU heap when it has capacity and no cross-heap layer handles!
      = can_reuse_heap | and (eq handles.len 0) (and prev.arena.is_some (ge prev.capacity total_sz))
        heap_res={* clim_render/arena nat bool}
@@ -1301,7 +1182,7 @@
            ? prev.arena
              > {./some oar=_}
                ; (clim_native/unit "GfxUploadBufferRelocated" [oar.cpu buf oar.gpu] [0 0 total_sz relocs])
-               | (* (clim_render/arena oar.heap oar.cpu oar.gpu blocks.len) prev.capacity ./true)
+               | (* (clim_render/arena oar.heap oar.cpu oar.gpu nprims) prev.capacity ./true)
              > ./none
                = ncap  | if (lt total_sz 65536) 65536 (add total_sz (div total_sz 4))
                  ;heap | clim_native/resource "GfxCreateGpuHeap" [device] [ncap 0]
@@ -1309,7 +1190,7 @@
                  ;gpu  | clim_native/resource "GfxGpuHeapRange" [heap] row[any]/empty
                  all_hs | [cpu buf gpu].weld(handles)
                ; (clim_native/unit "GfxUploadBufferRelocated" all_hs [0 0 total_sz relocs])
-               | (* (clim_render/arena heap cpu gpu blocks.len) ncap ./false)
+               | (* (clim_render/arena heap cpu gpu nprims) ncap ./false)
          ; (clim_render/release_gpu_scoped_cache prev)
          = ncap  | if (lt total_sz 65536) 65536 (add total_sz (div total_sz 4))
            ;heap | clim_native/resource "GfxCreateGpuHeap" [device] [ncap 0]
@@ -1317,12 +1198,12 @@
            ;gpu  | clim_native/resource "GfxGpuHeapRange" [heap] row[any]/empty
            all_hs | [cpu buf gpu].weld(handles)
          ; (clim_native/unit "GfxUploadBufferRelocated" all_hs [0 0 total_sz relocs])
-         | (* (clim_render/arena heap cpu gpu blocks.len) ncap ./false)
+         | (* (clim_render/arena heap cpu gpu nprims) ncap ./false)
        {* ar=_ cap=_ reused_h=_} heap_res
      ; (Seq ar (Seq cap (Seq reused_h 0)))
      ; (bytebuffer/close buf)
      = nc | clim_render/gpu_scoped_cache width height mat shift_base cap next_scopes (./some ar)
-              uniq_blobs.len sc_reused pr_reused reused_h
+              uniq_cnt sc_reused pr_reused reused_h
      | clim_render/gpu_scoped_upload_result ar nc
 
    + upload_gpu_scopes

@@ -224,35 +224,20 @@
          | _ i.inc (list/cons[clim_residency/retired_slot] r ks) fs
      | ar.set_free_prims(next_fp).set_retired_prims(keep_rp).set_free_slots(next_fs).set_retired_slots(keep_rs)
 
-   + upload_atlas_tail
-     \ ar=clim_residency/arena new_blobs=row[clim_render/atlas_item] new_atlas_bytes=nat
-     ^ nat
-     ? (eq new_atlas_bytes 0) 0
-     = ;abuf | bytebuffer/create new_atlas_bytes
-       _w=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i new_blobs.len) 0
-         = ai  new_blobs.at(i)
-           gsz | clim_native/bar_size ai.blob
-         ; (bytebuffer/write_bar abuf (sub ai.rel_off ar.atlas_cursor) ai.blob 0 gsz)
-         | _ i.inc
-     ; (Seq _w 0)
-     ; (clim_residency/upload_bytes ar (add ar.atlas_base ar.atlas_cursor) abuf new_atlas_bytes)
-     | bytebuffer/close abuf
-
-   + upload_prim_blocks
+   + upload_admit_batch
      \ ar=clim_residency/arena dst_off=nat alloc_sz=nat blocks=row[nat]
        rel_poffs=row[nat] gpatches=row[{* nat nat}]
+       new_blobs=row[clim_render/atlas_item] new_atlas_bytes=nat
      ^ row[nat]
-     = ;pbuf | bytebuffer/create alloc_sz
+     = tot_buf | add alloc_sz new_atlas_bytes
+       ;ubuf   | bytebuffer/create tot_buf
        _wp=nat
          % i=nat 0 o=nat 0
          ^ nat
          ? (ge i blocks.len) 0
          = blk blocks.at(i)
            bsz | clim_native/bar_size blk
-         ; (bytebuffer/write_bar pbuf o blk 0 bsz)
+         ; (bytebuffer/write_bar ubuf o blk 0 bsz)
          | _ i.inc (add o bsz)
      ; (Seq _wp 0)
      = _pg=nat
@@ -260,20 +245,36 @@
          ^ nat
          ? (ge i gpatches.len) 0
          = {* dst=_ abs_a=_} gpatches.at(i)
-         ; (bytebuffer/write_uint pbuf dst 4 abs_a)
+         ; (bytebuffer/write_uint ubuf dst 4 abs_a)
          | _ i.inc
      ; (Seq _pg 0)
-     ; (clim_residency/upload_bytes ar dst_off pbuf alloc_sz)
+     = _wa=nat
+         ? (eq new_atlas_bytes 0) 0
+         % i=nat 0
+         ^ nat
+         ? (ge i new_blobs.len) 0
+         = ai  new_blobs.at(i)
+           gsz | clim_native/bar_size ai.blob
+           off | add alloc_sz (sub ai.rel_off ar.atlas_cursor)
+         ; (bytebuffer/write_bar ubuf off ai.blob 0 gsz)
+         | _ i.inc
+     ; (Seq _wa 0)
+     = r_prim=row[any] [dst_off 0 alloc_sz]
+       r_atl=row[any] [(add ar.atlas_base ar.atlas_cursor) alloc_sz new_atlas_bytes]
+       ranges=row[any]
+         ? (gt new_atlas_bytes 0) [r_prim r_atl]
+         [r_prim]
+     ; (bytebuffer/upload_batch ar.cpu ubuf ranges)
      = patched_blks=row[nat]
          % i=nat 0 acc=list[nat] ./nil
          ^ row[nat]
          ? (ge i blocks.len) acc.row.rev
          = bsz | clim_native/bar_size blocks.at(i)
            po  rel_poffs.at(i)
-           ;bar | bytebuffer/read_bar pbuf po bsz
+           ;bar | bytebuffer/read_bar ubuf po bsz
          | _ i.inc (list/cons[nat] bar acc)
      ; (DeepSeq patched_blks 0)
-     ; (bytebuffer/close pbuf)
+     ; (bytebuffer/close ubuf)
      patched_blks
 
    + admit_dedup_glyphs
@@ -309,12 +310,18 @@
    + admit_pack_blocks
      \ ar=clim_residency/arena prims=row[clim_render/primitive]
      ^ row[nat]
+     ? (eq prims.len 0) row[nat]/empty
      = ;scratch | bytebuffer/create 4096
-     = blocks=row[nat]
+       ;pk      | bytebuffer/pack_primitives scratch 0 prims ./true
+       offs     pk.offsets
+       end_o    pk.end_off
+       blocks=row[nat]
          % i=nat 0 acc=list[nat] ./nil
          ^ row[nat]
-         ? (ge i prims.len) acc.row.rev
-         = ;b | clim_render/primitive_bytes_shared_into scratch prims.at(i) ar.width ar.height ./true
+         ? (ge i offs.len) acc.row.rev
+         = o0  offs.at(i)
+           o1  | if (lt i.inc offs.len) offs.at(i.inc) end_o
+           ;b  | bytebuffer/read_bar scratch o0 (sub o1 o0)
          | _ i.inc (list/cons[nat] b acc)
      ; (DeepSeq blocks 0)
      ; (bytebuffer/close scratch)
@@ -335,8 +342,7 @@
        tot_pbytes=nat rel_poffs=row[nat]
      ^ {* arena=clim_residency/arena handle=nat}
      = new_atlas_bytes | sub a_cur ar.atlas_cursor
-     ; (clim_residency/upload_atlas_tail ar new_blobs new_atlas_bytes)
-     = alloc_res | clim_residency/alloc_free_range ar.free_prims tot_pbytes
+       alloc_res | clim_residency/alloc_free_range ar.free_prims tot_pbytes
      ? alloc_res
        > ./none
          ; (Throw "residency-arena-exhausted")
@@ -344,7 +350,7 @@
        > {./some sl=_}
          = {* dst_off=_ next_frees=_} sl
            alloc_sz   | clim_residency/align16 tot_pbytes
-           ;patched_blks | clim_residency/upload_prim_blocks ar dst_off alloc_sz blocks rel_poffs gpatches
+           ;patched_blks | clim_residency/upload_admit_batch ar dst_off alloc_sz blocks rel_poffs gpatches new_blobs new_atlas_bytes
            abs_poffs  | clim_residency/shift_offsets dst_off rel_poffs
            h          ar.next_handle
            al         | clim_residency/drawing_alloc h drawing_id dst_off alloc_sz abs_poffs 1 t1 patched_blks
