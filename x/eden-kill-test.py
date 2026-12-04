@@ -307,12 +307,13 @@ class KillTest(unittest.TestCase):
                 for i in acknowledged:
                     self.assertEqual(world.read(f'/{node}/our/public/b{i}')[0], 200)
                 after = settled()
+                held = stand()
                 self.assertEqual(key(), first)
                 self.assertEqual(files()['ring'], ring)
                 world.kill()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + node)[1]['epoch'], after)
+                self.assertEqual(stand(), held)
                 print(json.dumps(dict(mesa_restart_epoch=after, mesa_burst_acknowledged=len(acknowledged))), flush=True)
             finally:
                 world.stop()
