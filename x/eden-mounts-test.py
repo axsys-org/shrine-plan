@@ -10,14 +10,13 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
-from eden_mounts import catalog, select, host_arguments, file_mounts, prepare
-from eden_world import begin_world, read_world, write_world, keep_mounts, CHECKPOINT
+from eden_mounts import select, host_arguments, file_mounts, prepare
 from eden_runtime import runtime_failed, terminal_exit_status
 
 
 class MountTests(unittest.TestCase):
     def test_the_log_is_read_only_for_what_the_world_cannot_say(self):
-        self.assertFalse(runtime_failed('"HTTP foot listening"\n("EDEN-LAUNCH-FAILED" "activation failed")\n'))
+        self.assertFalse(runtime_failed('"HTTP foot listening"\n(0 "Activating mount" "probe")\n'))
         self.assertTrue(runtime_failed('prefix\n("ERROR"\n "failed")'))
         self.assertTrue(runtime_failed('pump: listen failed'))
         self.assertFalse(runtime_failed('(0 "print" (0 "ERROR" 0))'))
@@ -35,44 +34,19 @@ class MountTests(unittest.TestCase):
         (folder / 'mount.json').write_text(json.dumps(data))
         return folder
 
-    def test_initializing_world_keeps_configuration_without_claiming_a_checkpoint(self):
-        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
-        saved = read_world(self.root)
-        self.assertEqual(saved['state'], 'initializing')
-        self.assertEqual(saved['mounts'], ['probe'])
-        self.assertEqual(saved['port'], 8450)
-        self.assertNotEqual(begin_world(self.root, ['probe'], 8450, '0x11', []), attempt)
-
-    def test_checkpoint_receipt_recovers_after_launcher_interruption(self):
-        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
-        receipt = self.root / CHECKPOINT
-        receipt.parent.mkdir(parents=True)
-        receipt.write_text(attempt[:-1])
-        self.assertEqual(read_world(self.root)['state'], 'initializing')
-        receipt.write_text(attempt)
-        self.assertEqual(read_world(self.root)['state'], 'ready')
-        self.assertNotIn('attempt', json.loads((self.root / 'world.json').read_text()))
-        receipt.unlink()
-        self.assertEqual(read_world(self.root)['state'], 'ready')
-
-    def test_receipt_from_an_old_attempt_cannot_complete_a_new_boot(self):
-        attempt = begin_world(self.root, [], 8450, '0x11', [])
-        (self.root / CHECKPOINT).parent.mkdir(parents=True)
-        (self.root / CHECKPOINT).write_text(attempt)
-        begin_world(self.root, [], 8450, '0x11', [])
-        self.assertEqual(read_world(self.root)['state'], 'initializing')
-
-    def test_legacy_descriptors_remain_resumable_and_invalid_state_is_rejected(self):
-        write_world(self.root, dict(mounts=[], port=8450, node='0x11'))
-        self.assertEqual(read_world(self.root)['state'], 'ready')
-        write_world(self.root, dict(mounts=[], port=8450, node='0x11', state='unknown'))
-        with self.assertRaisesRegex(ValueError, 'invalid lifecycle state'):
-            read_world(self.root)
-
-    def test_a_new_world_takes_mounts_at_a_later_start(self):
-        begin_world(self.root, ['probe'], 8450, '0x11', [])
-        keep_mounts(self.root, ['probe', 'chat'])
-        self.assertEqual(read_world(self.root)['mounts'], ['probe', 'chat'])
+    def test_a_saved_world_says_what_it_is(self):
+        loader = importlib.machinery.SourceFileLoader('eden_launcher', str(Path(__file__).with_name('eden')))
+        launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader('eden_launcher', loader))
+        loader.exec_module(launcher)
+        self.assertIsNone(launcher.held_world(None))
+        self.assertIsNone(launcher.held_world(self.root))
+        said = self.root / 'io/eden/world'
+        said.parent.mkdir(parents=True)
+        said.write_text('{"node":"/0x11","port":8450,"mounts":["probe","mcp"]}')
+        self.assertEqual(launcher.held_world(self.root), dict(node='0x11', port=8450, mounts=['probe', 'mcp']))
+        said.write_text('{"node":"/0x11"')
+        with self.assertRaisesRegex(ValueError, 'not what a world writes'):
+            launcher.held_world(self.root)
 
     def test_the_launcher_hands_over_names_and_the_file_table(self):
         bag = self.bag('app', modules={'apps/app/main': 'main.foil'})
@@ -134,11 +108,6 @@ class MountTests(unittest.TestCase):
             select(self.root, ['missing'])
         with self.assertRaisesRegex(ValueError, 'Cyclic'):
             select(self.root, ['a'])
-
-    def test_flat_file_validation(self):
-        self.bag('bad', modules={'main': '../main.foil'})
-        with self.assertRaisesRegex(ValueError, 'must be flat'):
-            catalog(self.root)
 
     def test_selected_host_validates_its_descriptor(self):
         bag = self.bag('consumer', host='host.py', options={'allowed': False})
@@ -203,9 +172,9 @@ class MountTests(unittest.TestCase):
         launcher = Path(__file__).with_name('eden')
         result = subprocess.run([sys.executable, str(launcher), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        for flag in ('--mount', '--extras-root', '--list-mounts', '--wire-port', '--terminal'):
+        for flag in ('--mount', '--extras-root', '--world', '--wire-port', '--terminal'):
             self.assertIn(flag, result.stdout)
-        for flag in ('--debug', '--srs', '--codex', '--mash-root'):
+        for flag in ('--debug', '--srs', '--codex', '--mash-root', '--hand', '--list-mounts'):
             self.assertNotIn(flag, result.stdout)
         result = subprocess.run([sys.executable, str(launcher), '--srs'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)

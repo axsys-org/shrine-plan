@@ -132,15 +132,71 @@
         (snoc name (foldl (visit (snoc name active)) out (dependencies name))))))
   (foldl (visit []) [] names))
 
+;; Words of a descriptor. Each answers 0 for a value that is not text.
+(define (spelled? first? rest? text)
+  (define (go i)
+    (Or (Ge i (Bytes text)) (And (rest? (Load8 i text)) (go (Inc i)))))
+  (And (IsNat text) (And (Gt (Bytes text) 0)
+    (And (first? (Load8 0 text)) (go 0)))))
+(define (lower? c) (And (Ge c 97) (Le c 122)))
+(define (digit? c) (And (Ge c 48) (Le c 57)))
+(define (mark? c) (Or (Eq c 95) (Eq c 45)))
+(define (any? c) 1)
+;; A mount's name: a lower-case letter, then lower-case letters, digits, "_", "-".
+(define (mount-name? text)
+  (spelled? lower? (lambda (c) (Or (lower? c) (Or (digit? c) (mark? c)))) text))
+;; A file of a mount is in the mount's own folder.
+(define (own-file? text)
+  (And (spelled? any? (lambda (c) (Nil (Eq c 47))) text)
+    (Nil (Or (Equal text ".") (Equal text "..")))))
+;; A module's name: letters, digits, "_", "-" and "/".
+(define (module-name? text)
+  (spelled? any? (lambda (c)
+    (Or (Or (lower? c) (And (Ge c 65) (Le c 90)))
+      (Or (digit? c) (Or (mark? c) (Eq c 47))))) text))
+;; A route starts with "/" and has no query and no fragment.
+(define (route? text)
+  (spelled? (Eq 47) (lambda (c) (Nil (Or (Eq c 63) (Eq c 35)))) text))
+
 ;; A mount's descriptor, read from its text. document answers the parsed
 ;; descriptor of a mount by name, and text-of answers its text. A mount
 ;; depends on each mount its descriptor names and on what those depend on,
-;; a dependency before its consumer.
+;; a dependency before its consumer. A descriptor that is not well formed is
+;; refused, with the field that is wrong.
 (define (describe text-of document name)
   (define doc (document name))
-  (If (And (Equal name (json:jget-str "name" doc))
-           (Eq 1 (json:jnat 0 (json:jget "version" doc)))) 0
-    (error ["invalid-mount-descriptor" name]))
+  (define (want field ok)
+    (If ok 0 (error ["invalid-mount-descriptor" name field])))
+  (define (text ok?) (lambda (value) (ok? (json:jstr value))))
+  ;; A field may be absent. An array's items and an object's members must fit.
+  (define (listed field ok?)
+    (define found (json:jget field doc))
+    (want field (Or (Nil found)
+      (And (json:shaped? "wire/json/arr" 1 found) (all ok? (items found))))))
+  (define (keyed field key? value?)
+    (define found (json:jget field doc))
+    (want field (Or (Nil found)
+      (And (json:shaped? "wire/json/obj" 1 found)
+        (all (lambda (member) (And (key? (_0 member)) (value? (_1 member))))
+          (members found))))))
+  (define (entry field)
+    (define found (json:jget field doc))
+    (define path (json:jget "entry" found))
+    (want field (Or (Nil found)
+      (And (spelled? any? any? (json:jget-str "module" found))
+        (And (json:shaped? "wire/json/arr" 1 path)
+          (And (Sz (items path)) (all (text (spelled? any? any?)) (items path))))))))
+  (want "name" (And (mount-name? name) (Equal name (json:jget-str "name" doc))))
+  (want "version" (Eq 1 (json:jnat 0 (json:jget "version" doc))))
+  (listed "dependencies" (text mount-name?))
+  (listed "routes" (text route?))
+  (keyed "modules" module-name? (text own-file?))
+  (keyed "assets" (spelled? any? any?) (text own-file?))
+  (listed "grove" (lambda (unit)
+    (And (json:shaped? "wire/json/arr" 1 (json:jget "files" unit))
+      (all (text own-file?) (items (json:jget "files" unit))))))
+  (entry "activate") (entry "http") (entry "start")
+  (entry "publish") (entry "terminal") (entry "install")
   (define (reach out at)
     (define seen
       (foldl reach out (texts (json:jget "dependencies" (document at)))))
@@ -551,7 +607,7 @@
 
 ;; given is what the launcher says of each mount at this start: its name and
 ;; the host arguments of this process.
-(define (mounted self system resolve slot port given install terminal checkpoint)
+(define (mounted self system resolve slot port given install terminal)
   (define built (prepare self system resolve slot port (map _0 given) terminal 0))
   (define core (module (PreparedWorld.images built) "stdlib/runtime"))
   (define plan
@@ -561,18 +617,17 @@
   (define server
     ((driver:get-perc ["eden" "serve_saved"] core)
       (PreparedWorld.access built) (PreparedWorld.world built) install
-      plan given checkpoint))
+      plan given))
   ;; A plain row: the constructor of a declared row forces its fields, and the
   ;; runtime does not let a program force the helm's handle.
   [server (PreparedWorld.terminal built) (PreparedWorld.images built)])
 
-(define (start-session self system resolve slot port given install checkpoint)
-  (mounted self system resolve slot port given install "" checkpoint))
+(define (start-session self system resolve slot port given install)
+  (mounted self system resolve slot port given install ""))
 (define (start self system resolve slot port given install)
-  (RunningWorld.helm
-    (start-session self system resolve slot port given install "")))
+  (RunningWorld.helm (start-session self system resolve slot port given install)))
 (define (start-terminal self system resolve slot port given install name)
-  (mounted self system resolve slot port given install name ""))
+  (mounted self system resolve slot port given install name))
 ;; Fresh HTTP launch owns the root process after the REPL's #run handoff.
 (define (wait-stop ignored)
   (If (Le (Input 65536) 1) 0 (wait-stop 0)))

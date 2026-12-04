@@ -102,13 +102,11 @@ initial scans through the same admission and publication path used by the
 filesystem foot. Each mount must publish successfully before application
 installation and service startup.
 
-With `x/eden --world DIR`, `world.json` records `initializing` until bootstrap
-saves the prepared namespace and writes a checkpoint receipt, before starting
-actors. An interrupted initialization is rebuilt on the next launch; a failure
-after that checkpoint resumes the saved world. The receipt is in the world's
-own folder, so the launcher can recover completion even if it died
-before marking the descriptor `ready`. Older descriptors without a lifecycle
-state are treated as ready.
+With `x/eden --world DIR`, the world saves the prepared namespace and then
+writes `io/eden/world` in its own folder, before it starts actors. The file
+holds the world's name, its HTTP port and its mounts. A folder with that file
+is a saved world, and the next launch resumes it. A start that stopped before
+the file was written is built again. The launcher keeps no record of its own.
 
 Resume launches that saved code and namespace and opens the launcher's mounts
 in it: a mount the world does not hold is added, and a changed `mount.json`

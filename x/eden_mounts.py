@@ -1,9 +1,8 @@
-"""Resolve versioned flat mount bags. This module has no application policy."""
+"""What the launcher does for mounts on the host: run their host hooks and give the runtime its file table."""
 from dataclasses import dataclass
 import importlib.util
 import json
 from pathlib import Path
-import re
 
 
 def runtime_literal(value):
@@ -30,46 +29,14 @@ class Mount:
 
 
 def catalog(root):
-    folder = Path(root).resolve() / 'mounts'
-    result = {}
-    for path in sorted(folder.glob('*/mount.json')):
-        data = json.loads(path.read_text())
-        name = data.get('name')
-        if data.get('version') != 1 or name != path.parent.name or not re.fullmatch(r'[a-z][a-z0-9_-]*', name or ''):
-            raise ValueError(f'Invalid mount descriptor: {path}')
-        if not isinstance(data.get('dependencies', []), list) or any(
-                not isinstance(dep, str) or not re.fullmatch(r'[a-z][a-z0-9_-]*', dep)
-                for dep in data.get('dependencies', [])):
-            raise ValueError(f'{name}: invalid dependencies')
-        for route in data.get('routes', []):
-            if not isinstance(route, str) or not route.startswith('/') or '?' in route or '#' in route:
-                raise ValueError(f'{name}: invalid route prefix')
-        for key in ('modules', 'assets'):
-            if not isinstance(data.get(key, {}), dict):
-                raise ValueError(f'{name}: {key} must be an object')
-        if any(not re.fullmatch(r'[A-Za-z0-9_/-]+', module) or '..' in module
-               for module in data.get('modules', {})):
-            raise ValueError(f'{name}: invalid logical module name')
-        leaves = list(data.get('modules', {}).values()) + list(data.get('assets', {}).values())
-        for unit in data.get('grove', []):
-            leaves.extend(unit['files'])
-        for leaf in leaves:
-            if not isinstance(leaf, str) or Path(leaf).name != leaf or leaf in ('.', '..'):
-                raise ValueError(f'{name}: mount files must be flat: {leaf!r}')
-        for key in ('activate', 'http', 'start', 'terminal', 'publish', 'install'):
-            hook = data.get(key)
-            if hook and (not isinstance(hook, dict) or
-                         not isinstance(hook.get('module'), str) or not hook['module'] or
-                         not isinstance(hook.get('entry'), list) or not hook['entry'] or
-                         not all(isinstance(part, str) and part for part in hook['entry'])):
-                raise ValueError(f'{name}: invalid {key} entrypoint')
-        result[name] = Mount(name, path.parent, data)
-    return result
+    """Every mount in a folder of mounts, by name, with what its descriptor says. The launcher reads a descriptor
+    only to prepare the host. The world reads the same file and judges it."""
+    return {path.parent.name: Mount(path.parent.name, path.parent, json.loads(path.read_text()))
+            for path in sorted((Path(root).resolve() / 'mounts').glob('*/mount.json'))}
 
 
 def select(root, names):
-    """The mounts that a launch prepares on the host, a dependency before its
-    consumer. The world itself judges whether mounts fit together."""
+    """The mounts that a launch prepares on the host, a dependency before its consumer."""
     available = catalog(root)
     active, order = [], []
     def visit(name):

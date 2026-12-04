@@ -13,20 +13,21 @@ Unregistered HTTP routes return 404.
 
 ```sh
 x/eden
-x/eden --list-mounts
+x/list-mounts
 x/eden --mount debugger --mount srs
 x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
 Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
 (default `~/.local/share/shrine/worlds/`). `--world PATH` selects an explicit
-directory; the mount selection and source workspace are remembered there.
-A `--mount` given to a kept world is added to it at that start.
-`--workspace PATH` selects the source workspace used by host captures.
+directory. A saved world says what it is in its own folder, in `io/eden/world`:
+its name, its HTTP port and its mounts. The launcher reads that file and keeps
+no record of its own. A `--mount` given to a kept world is added to it at that
+start.
 The namespace, history, cells and executable definitions are committed together
 through native `Save` before a write is acknowledged. Restarts reconnect I/O
 services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. `--ephemeral` and `--check` use disposable worlds.
+replay completed work. `--check` uses a disposable world.
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -81,10 +82,11 @@ world could write into a mounted folder; the kernel writes only under `/io`.
 
 The launch program is the world's own (`src/reaver/eden-launch.rvr`). The
 launcher gives it the facts of a start as one row and writes no program text.
-The world says in its own folder how a start went: `io/eden/ready` when it
-serves, `io/eden/failed` when it does not. The launcher reads the log only for
-what the world cannot say: an error outside its launch, or a listener the
-runtime could not open.
+The world says in its own folder how a start went: `io/eden/world` once it is
+saved, `io/eden/ready` when it serves. A start that fails prints its error at
+the top level, and the launcher reads it in the log. The world also refuses a
+descriptor that is not well formed (`describe` in `src/reaver/eden.rvr`); the
+launcher judges no descriptor.
 
 The compiler belongs to the saved world. A saved world resumes its captured
 compiler, transport and persistence code. Editing repository sources does not

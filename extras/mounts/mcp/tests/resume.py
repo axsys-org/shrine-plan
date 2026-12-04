@@ -195,7 +195,7 @@ def check(port, directory, timeout, count=20, node='0x11'):
         world.stop()
         log.close()
     # A world needs no application writes to resume. Bootstrap saves its initial
-    # root before starting services and records checkpoint completion.
+    # root before starting services, and then says so in its own folder.
     empty = directory.parent / (directory.name + '-empty')
     log2 = (directory.parent / (empty.name + '.log')).open('w')
     world = World(empty, port, log2, timeout)
@@ -227,7 +227,7 @@ import os
 import shutil
 def prepare(root, work, check, cleanup, context):
     marker = 'fail' if os.environ.get('EDEN_TEST_START_FAIL') else uuid.uuid4().hex
-    (Path(work).parent / 'restart-marker').write_text(marker)
+    (Path(context['world']) / 'restart-marker').write_text(marker)
     if os.environ.get('EDEN_TEST_BOOT_FAIL'):
         # The world reads the mount where it is: break the source there for this launch.
         source = root / 'probe.foil'
@@ -250,8 +250,7 @@ def prepare(root, work, check, cleanup, context):
             output = (changed / 'out.log').read_text()
             expect('initial source compilation failed through the hand', 'Initial mount publication failed' in output, True)
             expect('invalid initial publication starts no HTTP foot', 'HTTP foot listening' in output, False)
-            expect('failed initialization stays retryable', json.loads((changed / 'world.json').read_text())['state'], 'initializing')
-            expect('failed initialization produces no checkpoint receipt', (changed / 'io/eden/checkpoint').exists(), False)
+            expect('a world that failed before it was saved does not say it is saved', (changed / 'io/eden/world').exists(), False)
         finally:
             world.stop()
         try:
@@ -262,7 +261,7 @@ def prepare(root, work, check, cleanup, context):
                    'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
         finally:
             world.stop()
-        expect('retry reached a complete checkpoint before service failure', json.loads((changed / 'world.json').read_text())['state'], 'ready')
+        expect('the retry saved the world before the service failed', json.loads((changed / 'io/eden/world').read_text())['mounts'], ['mcp', 'probe'])
         world.boot()
         expect('the prepared root resumes after a failed first service start',
                'EDEN-RESUMED' in (changed / 'out.log').read_text(), True)
@@ -303,7 +302,7 @@ def prepare(root, work, check, cleanup, context):
         source.unlink()
         world.boot()
         wait_marker()
-        expect('missing source does not block saved-world startup', world.get(f'/probe/ok?path=/{node}'), 'ok')
+        expect('missing source does not block saved-world startup', world.get(f'/probe/ok?path=/{node}'), 'ok again')
         expect('missing source retains the last publication',
                world.read('/io/fs/probe')['properties']['/sys/fs/source/publication'], publication)
     finally:

@@ -27,7 +27,7 @@ class AddMountTest(unittest.TestCase):
             for name in ('probe', 'mcp'):
                 shutil.copytree(ROOT / 'extras/mounts' / name, extras / 'mounts' / name)
             world = harness.World(Path(temporary) / 'world', harness.free_port(), ('probe',), extras=extras)
-            kept = world.directory / 'world.json'
+            said = world.directory / 'io/eden/world'
             try:
                 world.boot()
                 self.assertEqual(world.put('make', HOME + '/kept', 7), 200)
@@ -37,7 +37,8 @@ class AddMountTest(unittest.TestCase):
                 # A mount named at a later start is added. The world keeps what it had.
                 world.mounts = ('mcp',)
                 world.boot()
-                self.assertEqual(json.loads(kept.read_text())['mounts'], ['probe', 'mcp'])
+                # The world says what it holds, in its own folder.
+                self.assertEqual(json.loads(said.read_text()), {'node': '/' + NODE, 'port': world.port, 'mounts': ['probe', 'mcp']})
                 self.assertEqual(world.read(HOME + '/kept')[0], 200)
                 held = world.tool('read', path=f'/{NODE}/io/fs/mcp', care='x')
                 self.assertIn('mcp_mount', json.dumps(held))

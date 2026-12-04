@@ -5,12 +5,6 @@ import sys
 import urllib.request
 
 
-def prepare(root, work, check, cleanup, context):
-    if not check:
-        print('MCP at /mcp of the world\'s URL (local, no credential); the live page at /live?views=/0x11/user/<folder>; setup in extras/mounts/mcp/SETUP.md', flush=True)
-    return root, []
-
-
 def ready(url, context):
     """Write /agent/launcher/world so an agent can tell a kept world from a temporary one."""
     record = {'path': '/agent/launcher/world',

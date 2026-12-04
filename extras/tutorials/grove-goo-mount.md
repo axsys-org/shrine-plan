@@ -29,7 +29,7 @@ host hook prepares the shared browser assets. The first run may build or fetch
 those dependencies.
 
 ```sh
-python3 x/eden --list-mounts
+python3 x/list-mounts
 python3 x/eden --compiler none --mount hello-grove --port 8137
 ```
 
@@ -643,7 +643,7 @@ a declared and connected port.
 
 | Symptom | What to inspect |
 | --- | --- |
-| Mount is absent from `--list-mounts` | Directory, manifest name/version, and the selected extras root |
+| Mount is absent from `x/list-mounts` | Directory, manifest name/version, and the selected extras root |
 | Startup rejects publication ownership | `roots` must match the declared Foil and Grove outputs |
 | Definitions exist but notes do not | The activation hook must instantiate the template under `/app` |
 | Workspace reports a receiver mismatch | Its role slot and the host's `source_slot` must identify the same declaration |

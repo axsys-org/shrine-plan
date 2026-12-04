@@ -100,13 +100,11 @@ the bootstrap REPL. Its services receive new host resources on each process
 start; source updates arrive through filesystem scans and the saved compiler
 hand.
 
-For a persistent world's first boot, the launcher records an `initializing`
-descriptor with a unique attempt token. After saving the prepared root, Eden
-writes that token to a checkpoint receipt before starting actors. The launcher
-promotes the descriptor to `ready` when it sees the matching receipt. On the
-next launch it checks this receipt before replacing the staged source tree:
-incomplete initialization is rebuilt, while a checkpointed world resumes even
-if service startup failed. This boundary does not depend on probing the REPL
+On a persistent world's first boot, Eden saves the prepared root and then
+writes `io/eden/world` in the world's own folder, before starting actors. The
+file holds the world's name, port and mounts. On the next launch the launcher
+looks for that file: a start that stopped before it was written is rebuilt,
+while a saved world resumes even if service startup failed. This boundary does not depend on probing the REPL
 or interpreting service readiness as evidence that the root was saved.
 
 ## Fresh-world namespace data

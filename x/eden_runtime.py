@@ -33,6 +33,6 @@ def runtime_exit_status(returncode, log_path):
 
 import re
 def runtime_failed(output):
-    """What the world cannot say for itself: an error outside its launch, or a listener the runtime could not open."""
+    """A start that failed: the runtime printed an error at the top level, or could not open a listener."""
     return bool(re.search(r'^\("ERROR"(?:\s|\))', output, re.M)
                 or 'pump: listen failed' in output or 'bind/listen failed' in output)
