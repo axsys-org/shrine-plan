@@ -11,22 +11,16 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from eden_mounts import catalog, select, host_arguments, file_mounts, prepare
-from eden_world import begin_world, read_world, write_world, keep_mounts, CHECKPOINT, LAUNCH
-from eden_runtime import startup_ready, startup_failed, terminal_exit_status
+from eden_world import begin_world, read_world, write_world, keep_mounts, CHECKPOINT
+from eden_runtime import runtime_failed, terminal_exit_status
 
 
 class MountTests(unittest.TestCase):
-    def test_ready_waits_for_activation_and_reports_failure(self):
-        listening = '"HTTP foot listening"\n'
-        self.assertFalse(startup_ready(listening, 'DONE'))
-        success = '("DONE" (0 17))\n'
-        self.assertFalse(startup_ready(success, 'DONE'))
-        self.assertTrue(startup_ready(listening + success, 'DONE'))
-        self.assertTrue(startup_ready(listening + '("EDEN-WORLD-READY" "committed")\n', 'DONE'))
-        self.assertTrue(startup_ready(listening + '(0 "EDEN-WORLD-READY"\n "committed")\n', 'DONE'))
-        failure = listening + '("DONE" (1 "activation failed"))\n'
-        self.assertFalse(startup_ready(failure, 'DONE'))
-        self.assertTrue(startup_failed(failure, 'DONE'))
+    def test_the_log_is_read_only_for_what_the_world_cannot_say(self):
+        self.assertFalse(runtime_failed('"HTTP foot listening"\n("EDEN-LAUNCH-FAILED" "activation failed")\n'))
+        self.assertTrue(runtime_failed('prefix\n("ERROR"\n "failed")'))
+        self.assertTrue(runtime_failed('pump: listen failed'))
+        self.assertFalse(runtime_failed('(0 "print" (0 "ERROR" 0))'))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -71,14 +65,12 @@ class MountTests(unittest.TestCase):
     def test_legacy_descriptors_remain_resumable_and_invalid_state_is_rejected(self):
         write_world(self.root, dict(mounts=[], port=8450, node='0x11'))
         self.assertEqual(read_world(self.root)['state'], 'ready')
-        self.assertEqual(read_world(self.root)['launch'], 1)
         write_world(self.root, dict(mounts=[], port=8450, node='0x11', state='unknown'))
         with self.assertRaisesRegex(ValueError, 'invalid lifecycle state'):
             read_world(self.root)
 
     def test_a_new_world_takes_mounts_at_a_later_start(self):
         begin_world(self.root, ['probe'], 8450, '0x11', [])
-        self.assertEqual(read_world(self.root)['launch'], LAUNCH)
         keep_mounts(self.root, ['probe', 'chat'])
         self.assertEqual(read_world(self.root)['mounts'], ['probe', 'chat'])
 

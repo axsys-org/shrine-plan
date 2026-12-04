@@ -64,8 +64,8 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `host`: Python file with optional `validate(manifest)` for application-specific
   descriptor checks during selection, and `prepare(root, work, check, cleanup, context)`
   returning the folder the world reads and string arguments, `scan(root, folder)`
-  for a build step before each wire reload, and `check(url, node, timeout)` for
-  integration checks. A hook that builds files writes them into the mount's
+  for a build step before each wire reload, `ready(url, context)` once the world
+  serves, and `check(url, node, timeout)` for integration checks. A hook that builds files writes them into the mount's
   folder: the runtime reads that folder where it is. `context['io']` is the
   world's own folder, which the runtime sees as `/io`. Register companion
   cleanup on the supplied `ExitStack`.

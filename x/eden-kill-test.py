@@ -267,21 +267,26 @@ class KillTest(unittest.TestCase):
                 # The world publishes, so that its foot has something to tell.
                 for i, name in enumerate(('', '/note')):
                     self.assertEqual(world.put('make', f'/{node}/our/public{name}', i), 200)
-                epoch = settled()
+                settled()
 
-                # Killed while it runs, then started: the same key, the same key file, and no event.
+                def stand():
+                    return world.tool('read', path=foot, care='x')['reference']
+                before = stand()
+
+                # Killed while it runs, then started: the same key, the same key file, and the foot's
+                # record as it was. (A start scans the mounts again; those events are not the foot's.)
                 world.kill()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + node)[1]['epoch'], epoch)
+                self.assertEqual(stand(), before)
                 self.assertEqual(key(), first)
                 self.assertEqual(files()['ring'], ring)
 
-                # Stopped in order, then started: again no event.
+                # Stopped in order, then started: again the foot writes nothing.
                 world.stop()
                 world.boot()
                 time.sleep(8)
-                self.assertEqual(world.read('/' + node)[1]['epoch'], epoch)
+                self.assertEqual(stand(), before)
                 self.assertEqual(key(), first)
                 self.assertEqual(sorted(files()), ['mark', 'ring', 'ring.authority', 'ring.manifest'])
 

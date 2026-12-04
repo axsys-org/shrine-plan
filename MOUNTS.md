@@ -79,6 +79,13 @@ the world, and there is no scan server. A host hook that builds files writes
 them into the mount's folder. The runtime has no read-only table entry, so a
 world could write into a mounted folder; the kernel writes only under `/io`.
 
+The launch program is the world's own (`src/reaver/eden-launch.rvr`). The
+launcher gives it the facts of a start as one row and writes no program text.
+The world says in its own folder how a start went: `io/eden/ready` when it
+serves, `io/eden/failed` when it does not. The launcher reads the log only for
+what the world cannot say: an error outside its launch, or a listener the
+runtime could not open.
+
 The compiler belongs to the saved world. A saved world resumes its captured
 compiler, transport and persistence code. Editing repository sources does not
 alter that saved program, and restarting does not load a new core runtime.

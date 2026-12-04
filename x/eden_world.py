@@ -7,8 +7,6 @@ import secrets
 
 # The world's own folder is the runtime's /io. The runtime writes the receipt there.
 CHECKPOINT = Path('io') / 'eden' / 'checkpoint'
-# The arguments a saved world takes when it resumes. A world kept before 2 takes the older row.
-LAUNCH = 2
 
 
 def write_world(world, descriptor):
@@ -26,7 +24,7 @@ def write_world(world, descriptor):
 def begin_world(world, mounts, port, node, hands):
     attempt = secrets.token_hex(16)
     write_world(world, dict(mounts=mounts, port=port, node=node, hands=hands,
-                           state='initializing', attempt=attempt, launch=LAUNCH))
+                           state='initializing', attempt=attempt))
     return attempt
 
 
@@ -64,7 +62,6 @@ def read_world(world):
                 saved.pop('attempt')
                 write_world(world, saved)
         return dict(mounts=list(mounts), port=int(port), node=str(node),
-                    hands=list(saved.get('hands', [])), state=state,
-                    launch=int(saved.get('launch', 1)))
+                    hands=list(saved.get('hands', [])), state=state)
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f'{world / "world.json"} is not a world descriptor ({error})') from error

@@ -18,8 +18,8 @@ import threading
 import urllib.error
 import urllib.request
 from eden_mounts import catalog, select, prepare, host_arguments, file_mounts, runtime_literal
-from eden_world import read_world, begin_world, keep_mounts, LAUNCH
-from eden_runtime import terminal_exit_status, runtime_exit_status, startup_failed, startup_ready
+from eden_world import read_world, begin_world, keep_mounts
+from eden_runtime import terminal_exit_status, runtime_exit_status, runtime_failed
 from eden_hands import parse_hand, start_hands
 from namespace_identity import parse_node_identity
 from test_runner import stage, stage_modules, stage_library, copy_snapshot
@@ -51,29 +51,6 @@ def enter_environment(argv):
 
 def literal(value):
     return runtime_literal(value)
-
-
-def announce_world(url, work, kept, mounts, timeout):
-    """Write /agent/launcher/world so an agent can tell a kept world from a temporary one."""
-    if 'mcp' not in mounts:
-        return
-    record = {'path': '/agent/launcher/world',
-              'slots': {'kept': kept, 'directory': str(work), 'mounts': ' '.join(mounts)}}
-    body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                       'params': {'name': 'mcp/write', 'arguments': {'records': [record], 'who': 'launcher'}}}).encode()
-    request = urllib.request.Request(url + '/mcp', body, {'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            reply = json.load(response)
-        if 'error' in reply or reply.get('result', {}).get('isError'):
-            print(f'The world record was refused: {reply}', file=sys.stderr, flush=True)
-    except (OSError, ValueError) as error:
-        print(f'The world record was not written: {error}', file=sys.stderr, flush=True)
-
-
-def resumed(output):
-    # A saved world announces resume after all configured services have started.
-    return 'EDEN-RESUMED' in output and 'HTTP foot listening' in output
 
 
 def main():
@@ -138,8 +115,6 @@ def main():
                                      f'({pair[1]}); omit it or pass the same')
             # A kept world keeps every mount it has. A mount named now is added to it.
             mounts = descriptor['mounts'] + [name for name in args.mount if name not in descriptor['mounts']]
-            if mounts != descriptor['mounts'] and descriptor['launch'] < LAUNCH:
-                raise ValueError(f'The world kept in {world} was made before mounts could be added; omit --mount')
             port, node_text, hands = descriptor['port'], descriptor['node'], descriptor.get('hands', [])
         else:
             mounts, port, node_text = args.mount, args.port or 8130, args.node or '0x11'
@@ -187,7 +162,7 @@ def main():
         if not kept:
             with redirect_stdout(console):
                 template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
-                                         ['std', 'plangrm', 'eden', 'foil-bootstrap'], args.startup_timeout)
+                                         ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch'], args.startup_timeout)
                 if library:
                     template = stage_library(runtime, template, [
                         (mount.name, {module: mount.root / leaf
@@ -205,10 +180,6 @@ def main():
             # The world's own folder is the runtime's /io. The kernel sources and the
             # mounts are read where they are.
             io = work / 'io'
-            if (work / 'src' / 'io').is_dir() and not io.exists():
-                # A world kept when the runtime had one file root.
-                (work / 'src' / 'io').rename(io)
-            shutil.rmtree(work / 'src', ignore_errors=True)
             (io / 'eden').mkdir(parents=True, exist_ok=True)
             if args.ring and not kept:
                 kept_mesa = io / 'mesa'
@@ -231,8 +202,11 @@ def main():
             if world:
                 cleanup.callback(read_world, world)
             with redirect_stdout(console):
-                prepared = prepare(selected, work / 'host', args.check, cleanup,
-                                   {"node": node, "timeout": args.startup_timeout, "workspace": str(workspace), "io": str(io)})
+                # What a mount's host hook may know of this launch.
+                context = {"node": node, "timeout": args.startup_timeout, "workspace": str(workspace), "io": str(io),
+                           "world": str(work), "kept": bool(world), "mounts": [m.name for m in selected],
+                           "request_timeout": args.request_timeout}
+                prepared = prepare(selected, work / 'host', args.check, cleanup, context)
             hosted = host_arguments(prepared)
             runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io), 'snap', 'root', '_']
             log_path = work / 'out.log'
@@ -257,19 +231,20 @@ def main():
             # was half of a first start. A runtime without the warm-up reads nothing from this and
             # compiles on first entry.
             runtime_environment = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP))
-            def spawn(resume):
+            def spawn(arguments, script=None):
                 # A saved world's root is a program applied to the argument
                 # row (eden/resume); the boot repl takes its script on stdin.
-                # Both read stdin to stay alive, so the pipe stays open.
-                command = list(runtime_command)
-                if resume and descriptor['launch'] < LAUNCH:
-                    command += ['0', '', json.dumps(hosted), str(port)]
-                elif resume:
-                    command += [json.dumps(mount, ensure_ascii=False) for mount in hosted]
-                process = subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE,
-                                           stdout=log, stderr=log, text=True, restore_signals=False,
-                                           env=runtime_environment)
+                # Both read stdin to stay alive, so the pipe stays open. A
+                # terminal owns stdin and stdout, so its script is a file.
+                owned = script is not None and terminal_mode
+                process = subprocess.Popen([*runtime_command, *arguments], cwd=work,
+                                           stdin=None if owned else subprocess.PIPE,
+                                           stdout=None if owned else log, stderr=log, text=True,
+                                           restore_signals=False, env=runtime_environment)
                 cleanup.callback(stop, process)
+                if script is not None and not owned:
+                    process.stdin.write(script)
+                    process.stdin.flush()
                 return process
             def listening():
                 try:
@@ -277,122 +252,50 @@ def main():
                         return True
                 except OSError:
                     return False
-            deadline = time.monotonic() + args.startup_timeout
-            process = None
+            # The world says in its own folder how a start went.
+            ready, failed = io / 'eden/ready', io / 'eden/failed'
+            result_path, finished_path = io / 'eden/terminal-result.json', io / 'eden/terminal-finished'
+            for mark in (ready, failed, result_path, finished_path):
+                mark.unlink(missing_ok=True)
+            control = None
             if kept:
                 print(f'Resuming the world kept in {work}. Log: {log_path}', flush=True)
-                process = spawn(True)
-                while True:
-                    output = log_path.read_text(errors='replace')
-                    if process.poll() is not None:
-                        return runtime_exit_status(process.returncode, log_path) or 1
-                    if startup_failed(output, 'EDEN-RESUMED'):
-                        raise RuntimeError(output[-6000:])
-                    if resumed(output) and listening():
-                        keep_mounts(world, mounts)
-                        break
-                    if time.monotonic() > deadline:
-                        raise RuntimeError(f'Startup timed out; inspect {log_path}')
-                    time.sleep(.25)
-            if process is None:
+                process = spawn([json.dumps(mount, ensure_ascii=False) for mount in hosted])
+            else:
                 print(f'Compiling Eden. Log: {log_path}', file=console, flush=True)
                 control = cleanup.enter_context(EdenMountBridge(max(args.request_timeout, args.startup_timeout))) if args.wire_port else None
-                # The repl re-installs the boot compiler at every session start, so
-                # the requested tier is installed here, per session.  Compiled
-                # code is attached lazily and cached across processes by the
-                # runtime, so only laws the boot actually runs pay for the tier.
-                install = ''
-                if args.compiler != 'none':
-                    install = f'(#bind opt (#module plangrm))\n(Install opt:compile{args.compiler})\n'
-                installer = '0' if args.compiler == 'none' else f'(Install opt:compile{args.compiler})'
-                start = 'start-terminal' if args.terminal else 'start-session'
-                launch_tail = ' ' + literal(args.terminal if args.terminal else checkpoint)
-                terminal_imports = '(#bind terminal (#module eden-terminal))\n(#bind driver (#module foil-new-env))\n' if terminal_mode else ''
-                result_path = io / 'eden/terminal-result.json'
-                finished_path = io / 'eden/terminal-finished'
-                # What the launch does once the world serves. The helm is a handle:
-                # the runtime lets a program sequence on a handle (SeqHost) and pass
-                # it on, and refuses to try it, print it or bind it at the top level.
-                after = '(eden:wait-stop 0)'
-                if terminal_mode:
-                    core = '(eden:module (RunningWorld.images eden-started) "stdlib/runtime")'
-                    entry = '(RunningWorld.terminal eden-started)'
-                    if args.repl:
-                        entry = f'(lambda (parent arguments) ((driver:get-perc ["repl_foot" "start_console"] {core}) parent ("x" eden-node)))'
-                    after = f"""(Seq (write-text-file "io/eden/terminal-result.json"
-        (terminal:run {entry} eden-helm {literal(terminal_args)}
-          (driver:get-perc ["helm" "endpoint"] {core})))
-        (write-text-file "io/eden/terminal-finished" "done"))"""
-                    if args.repl:
-                        after = f"""(SeqHost ((driver:get-perc ["repl_foot" "install_console"] {core}) eden-helm ("x" eden-node) 16)
-      {after})"""
-                if control:
-                    after = f"""(SeqHost (eden-wire:start system eden-helm ("x" eden-node) {control.port} {literal(control.token)} (RunningWorld.images eden-started) {port} {literal(hosted)})
-      {after})"""
-                script = install + terminal_imports + f"""(#bind eden (#module eden))
-(#bind bootstrap (#module foil-bootstrap))
-(#bind source (#module foil-source))
-(#bind std (#module std))
-(#import std)
-(#bind reef (#module reef))
-(#import reef)
-(#bind newtype (#module newtype))
-(#import newtype)
-(define RunningWorld eden:RunningWorld)
-(#bind eden-wire (#module eden-wire))
-(define eden-node {number})
-(define (launch ignored)
-  (define (resolve name) (Weld [["x" {number}] ["ts" "lib"]] (source:module-segments name)))
-  (define slot [("x" {number}) ("ts" "compiler") ("ts" "artifact")])
-  (define system {'staged_library' if library else '(bootstrap:build-system (Pin eden:start) resolve slot)'})
-  (define (install ignored) {installer})
-  (define eden-started (eden:{start} ("x" {number}) system resolve slot {port} {literal(hosted)} install{launch_tail}))
-  (define eden-helm (RunningWorld.helm eden-started))
-  (SeqHost eden-helm
-    (Seq (print ("EDEN-LAUNCH-RETURNED" (0 1)))
-      {after})))
-(#run (begin
-(Seq (define eden-result (Try launch 0)) 0)
-(If (Eq 1 (Hd eden-result)) (print ("EDEN-LAUNCH-RETURNED" eden-result)) 0)
-))
-"""
+                # The launch program is the world's (src/reaver/eden-launch.rvr). These are the facts of this start.
+                facts = [number, port, args.compiler, hosted, checkpoint, args.terminal or '', int(args.repl),
+                         terminal_args, [control.port, control.token] if control else []]
+                script = ('(#bind launch (#module eden-launch))\n'
+                          f'(#run (launch:main {"staged_library" if library else 0} {literal(facts)}))\n')
                 if terminal_mode:
                     (io / 'eden/launch.rvr').write_text(script)
-                command = list(runtime_command)
-                if terminal_mode:
-                    command.append('io/eden/launch.rvr')
-                process = subprocess.Popen(command, cwd=work,
-                    stdin=None if terminal_mode else subprocess.PIPE,
-                    stdout=None if terminal_mode else log, stderr=log, text=True, restore_signals=False,
-                    env=runtime_environment)
-                cleanup.callback(stop, process)
-                if not terminal_mode:
-                    process.stdin.write(script)
-                    process.stdin.flush()
-                deadline = time.monotonic() + args.startup_timeout
-                while True:
-                    output = log_path.read_text(errors='replace')
-                    if world:
-                        read_world(world)
-                    if terminal_mode and finished_path.exists():
-                        return terminal_exit_status(0, result_path, log_path)
-                    if startup_failed(output, 'EDEN-LAUNCH-RETURNED'):
-                        raise RuntimeError(output[-6000:])
-                    if process.poll() is not None:
-                        if terminal_mode and result_path.exists():
-                            return terminal_exit_status(process.returncode, result_path, log_path)
-                        return runtime_exit_status(process.returncode, log_path) or 1
-                    if startup_ready(output, 'EDEN-LAUNCH-RETURNED'):
-                        try:
-                            with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                                break
-                        except OSError:
-                            pass
-                    if time.monotonic() > deadline:
-                        raise RuntimeError(f'Startup timed out; inspect {log_path}')
-                    time.sleep(.25)
+                process = spawn(['io/eden/launch.rvr'] if terminal_mode else [], script)
+            deadline = time.monotonic() + args.startup_timeout
+            while True:
+                output = log_path.read_text(errors='replace')
+                if world:
+                    read_world(world)
+                if terminal_mode and finished_path.exists():
+                    return terminal_exit_status(0, result_path, log_path)
+                if failed.exists() or runtime_failed(output):
+                    raise RuntimeError(output[-6000:])
+                if process.poll() is not None:
+                    if terminal_mode and result_path.exists():
+                        return terminal_exit_status(process.returncode, result_path, log_path)
+                    return runtime_exit_status(process.returncode, log_path) or 1
+                if ready.exists() and listening():
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f'Startup timed out; inspect {log_path}')
+                time.sleep(.25)
+            if kept:
+                keep_mounts(world, mounts)
             url = f'http://127.0.0.1:{port}'
-            announce_world(url, work, bool(world), [m.name for m in selected], args.request_timeout)
+            for mount, _, _, host in prepared:
+                if host and hasattr(host, 'ready'):
+                    host.ready(url, context)
             # the hands the descriptor names run beside the world, each its own process, each with its log
             running = start_hands(hands, url, node, work, cleanup) if hands and not args.check else []
             print(f'Eden: {url}; mounts: {", ".join(m.name for m in selected) or "none"}'
