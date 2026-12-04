@@ -313,6 +313,8 @@ static void* shrine_vm_thread_main(void* arg) {
 @property (nonatomic, assign) double scrollAccumY;      /* sub-step residual accumulator (pt) */
 @property (nonatomic, assign) double lastArrestedVelY;  /* for consecutive-flick momentum boost */
 @property (nonatomic, assign) CFTimeInterval lastArrestedTime;
+@property (nonatomic, assign) CGFloat keyboardHeight;
+@property (nonatomic, assign) BOOL isChatMode;
 @end
 
 static __weak ShrineMetalView* g_shrine_view = nil;
@@ -350,18 +352,33 @@ static void handle_keyboard_request(bool visible) {
     ml.framebufferOnly = YES;
     ml.maximumDrawableCount = 3;
 
-    /* Keyboard accessory toolbar: Tab, Esc, Undo, Save, Hide */
-    UIToolbar* tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 393, 40)];
-    tb.barTintColor = [UIColor colorWithRed:0.95 green:0.93 blue:0.89 alpha:1.0];
-    tb.tintColor = [UIColor colorWithRed:0.18 green:0.16 blue:0.14 alpha:1.0];
-    UIBarButtonItem* bTab = [[UIBarButtonItem alloc] initWithTitle:@"Tab" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryTab)];
-    UIBarButtonItem* bEsc = [[UIBarButtonItem alloc] initWithTitle:@"Esc" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryEsc)];
-    UIBarButtonItem* bUndo = [[UIBarButtonItem alloc] initWithTitle:@"Undo" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryUndo)];
-    UIBarButtonItem* bSave = [[UIBarButtonItem alloc] initWithTitle:@"Save" style:UIBarButtonItemStyleDone target:self action:@selector(onAccessorySave)];
-    UIBarButtonItem* flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem* bDone = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryDone)];
-    tb.items = @[bTab, bEsc, bUndo, bSave, flex, bDone];
-    self.accessoryToolbar = tb;
+    NSString* modeStr = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"ShrineAppMode"] ?: @"docs";
+    self.isChatMode = [modeStr isEqualToString:@"chat"];
+
+    /* Keyboard accessory toolbar: docs editor gets Tab/Esc/Undo/Save/Done;
+     * chat keeps the keyboard clean (composer sits flush right above the keyboard). */
+    if (!self.isChatMode) {
+      UIToolbar* tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 393, 40)];
+      tb.barTintColor = [UIColor colorWithRed:0.95 green:0.93 blue:0.89 alpha:1.0];
+      tb.tintColor = [UIColor colorWithRed:0.18 green:0.16 blue:0.14 alpha:1.0];
+      UIBarButtonItem* bTab = [[UIBarButtonItem alloc] initWithTitle:@"Tab" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryTab)];
+      UIBarButtonItem* bEsc = [[UIBarButtonItem alloc] initWithTitle:@"Esc" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryEsc)];
+      UIBarButtonItem* bUndo = [[UIBarButtonItem alloc] initWithTitle:@"Undo" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryUndo)];
+      UIBarButtonItem* bSave = [[UIBarButtonItem alloc] initWithTitle:@"Save" style:UIBarButtonItemStyleDone target:self action:@selector(onAccessorySave)];
+      UIBarButtonItem* flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+      UIBarButtonItem* bDone = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStylePlain target:self action:@selector(onAccessoryDone)];
+      tb.items = @[bTab, bEsc, bUndo, bSave, flex, bDone];
+      self.accessoryToolbar = tb;
+    }
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onKeyboardFrameChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onKeyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification
+                                               object:nil];
 
     /* 1-finger Pan -> smooth scrolling / swipe */
     UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
@@ -394,6 +411,43 @@ static void handle_keyboard_request(bool visible) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)g1
     shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer*)g2 {
   return YES;
+}
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)pushCurrentMetrics {
+  CGRect b = self.bounds;
+  if (b.size.width < 1.0 || b.size.height < 1.0 || !self.vmStarted)
+    return;
+  CGFloat scale = (self.window && self.window.windowScene)
+      ? self.window.windowScene.screen.scale
+      : (self.traitCollection.displayScale > 0 ? self.traitCollection.displayScale : 3.0);
+  UIEdgeInsets sa = self.safeAreaInsets;
+  float st = (float)(sa.top > 0 ? sa.top : 44.0);
+  float base_sb = (float)(sa.bottom > 0 ? sa.bottom : 20.0);
+  float eff_sb = self.keyboardHeight > base_sb ? (float)self.keyboardHeight : base_sb;
+  shrine_uikit_update_metrics((float)b.size.width, (float)b.size.height,
+                              (float)scale, st, (float)sa.right, eff_sb, (float)sa.left);
+}
+
+- (void)onKeyboardFrameChange:(NSNotification*)note {
+  CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+  CGRect kbInView = [self convertRect:endFrame fromView:nil];
+  CGFloat overlap = MAX(0.0, CGRectGetMaxY(self.bounds) - CGRectGetMinY(kbInView));
+  if (fabs(overlap - self.keyboardHeight) > 0.5) {
+    self.keyboardHeight = overlap;
+    [self pushCurrentMetrics];
+  }
+}
+
+- (void)onKeyboardWillHide:(NSNotification*)note {
+  (void)note;
+  if (self.keyboardHeight > 0.0) {
+    self.keyboardHeight = 0.0;
+    [self pushCurrentMetrics];
+  }
 }
 
 - (UIView*)inputAccessoryView {
@@ -437,8 +491,9 @@ static void handle_keyboard_request(bool visible) {
                          safeTop:(int)round(st)
                       safeBottom:(int)round(sb)];
   } else {
+    float eff_sb = self.keyboardHeight > sb ? (float)self.keyboardHeight : sb;
     shrine_uikit_update_metrics((float)b.size.width, (float)b.size.height,
-                                (float)scale, st, (float)sa.right, sb, (float)sa.left);
+                                (float)scale, st, (float)sa.right, eff_sb, (float)sa.left);
   }
 }
 
@@ -693,8 +748,9 @@ static void handle_keyboard_request(bool visible) {
 
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (BOOL)hasText { return YES; }
-- (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
-- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
+- (UITextAutocorrectionType)autocorrectionType { return self.isChatMode ? UITextAutocorrectionTypeDefault : UITextAutocorrectionTypeNo; }
+- (UITextAutocapitalizationType)autocapitalizationType { return self.isChatMode ? UITextAutocapitalizationTypeSentences : UITextAutocapitalizationTypeNone; }
+- (UIReturnKeyType)returnKeyType { return self.isChatMode ? UIReturnKeySend : UIReturnKeyDefault; }
 - (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
 - (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
 
