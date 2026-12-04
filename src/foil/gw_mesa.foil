@@ -1,0 +1,780 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/helm
+-* '/stdlib/runtime/net
+-* '/stdlib/runtime/mesa_foot
+-* '/stdlib/runtime/mesa_wire
+-* '/btc_bytes
+-* '/btc_types
+-* '/btc_foot
+-* '/gw_pass
+-* '/gw_verify
+-* '/gw_provider
+
+ ' Companion Groundwire kelvin-8 (%urbtc) identity verifier mount/actor
+ ' for Shrine's domain-agnostic Mesa foot (mesa_wire).
+ '
+ ' Architecture:
+ '   - Registered at /<self>/io/groundwire (beside /<self>/io/mesa)
+ '   - Reads config & manual controls from /<self>/io/groundwire
+ '   - Peeks /<self>/io/mesa for stranger knocks carrying /pass
+ '   - Drives btc_foot + gw_provider for Bitcoin SPV + Taproot + BIP-158
+ '     verification
+ '   - Translates gw_provider/event into /<self>/io/mesa writes:
+ '       ready            -> /ready, /btc_height, /btc_hash on /io/mesa
+ '       accept           -> cull knock, upsert peer card (/key, /life,
+ '                           /rift, /pass, /host, /port, /withdrawn=0)
+ '       reject           -> cull knock, write /barred & /cause on stand
+ '       unavailable      -> write non-banning status/cause on stand
+ '       withdraw         -> poke /withdrawn=1 on peer card & stand
+ '       refresh_evidence -> poke /pass on /<self>/io/mesa
+
+ + gw_mesa
+   ' --- Pure state & action types ---
+
+   + pending
+     ' One in-flight verification request keyed by monotonic ticket.
+     @ ticket=nat
+       who_nat=nat
+       who_bar=nat
+       pass_bar=nat
+       host=str
+       port=nat
+       from_knock=bool
+
+   + seen_item
+     ' Deduplication entry for knocks and manual verify requests.
+     @ who_nat=nat pass_bar=nat retryable=bool
+
+   + action
+     ' Effect emitted by the pure decision core.
+     & ,/write ,/cull ,/to_provider
+     + write
+       @ target=path record=myth upsert=bool
+     + cull
+       @ target=path
+     + to_provider
+       @ cmd=gw_provider/msg
+
+   + core
+     ' Pure state of the companion verifier bridge.
+     @ domain=str
+       ready=bool
+       next_ticket=nat
+       pending=row[gw_mesa/pending]
+       seen=row[gw_mesa/seen_item]
+       known_sent=row[nat]
+       last_own=nat
+
+   + step_out
+     @ core=gw_mesa/core acts=row[gw_mesa/action]
+
+   + core_init
+     \ domain=str
+     ^ :/core
+     | :/core domain ./false 1 row[gw_mesa/pending]/empty
+       row[gw_mesa/seen_item]/empty row[nat]/empty 0
+
+   ' --- Network & fief formatting helpers ---
+
+   + parse_network
+     \ name=str
+     ^ btc_types/network
+     ? (equal[str] name "regtest") ./regtest
+     ./mainnet
+
+   + default_btc_port
+     \ net=btc_types/network
+     ^ nat
+     ? net
+       > ./mainnet 8333
+       > ./regtest 18444
+
+   + fmt_ipv4
+     \ addr=nat
+     ^ str
+     ? (ne (btc_bytes/len addr) 4) ""
+     = a | nat/show (load8 0 addr)
+       b | nat/show (load8 1 addr)
+       c | nat/show (load8 2 addr)
+       d | nat/show (load8 3 addr)
+     | str/cat_all [a "." b "." c "." d]
+
+   + hex_nibble
+     \ v=nat
+     ^ str
+     ? (lt v 10) (str/from_atom (add 48 v))
+     | str/from_atom (add 87 v)
+
+   + hex_u16
+     \ hi=nat lo=nat
+     ^ str
+     = n0 | :/hex_nibble (div hi 16)
+       n1 | :/hex_nibble (mod hi 16)
+       n2 | :/hex_nibble (div lo 16)
+       n3 | :/hex_nibble (mod lo 16)
+     | str/cat_all [n0 n1 n2 n3]
+
+   + fmt_ipv6
+     \ addr=nat
+     ^ str
+     ? (ne (btc_bytes/len addr) 16) ""
+     % i=nat 0 acc=str ""
+     ^ str
+     ? (eq i 8) acc
+     = off | mul i 2
+       grp | :/hex_u16 (load8 off addr) (load8 off.inc addr)
+       nxt (? (eq i 0) grp (str/cat_all [acc ":" grp]))
+     | _ i.inc nxt
+
+   + fief_endpoint
+     ' Extract numeric host and port from a Groundwire snapshot fief.
+     \ f=gw_pass/fief
+     ^ {* host=str port=nat}
+     ? f
+       > ./none (* "" 0)
+       > {./ipv4 addr=_ port=_} (* (:/fmt_ipv4 addr) port)
+       > {./ipv6 addr=_ port=_} (* (:/fmt_ipv6 addr) port)
+       > {./turf _ port=_} (* "" port)
+
+   + pick_endpoint
+     \ h0=str p0=nat f=gw_pass/fief
+     ^ {* host=str port=nat}
+     ? (and (gt h0.len 0) (gt p0 0)) (* h0 p0)
+     = {* fh=_ fp=_} | :/fief_endpoint f
+       host          (? (gt h0.len 0) h0 fh)
+       port          (? (gt p0 0) p0 fp)
+     * host port
+
+   ' --- Pending & dedup collection helpers ---
+
+   + find_pending
+     \ ticket=nat items=row[gw_mesa/pending]
+     ^ maybe[gw_mesa/pending]
+     = hits items.keep(\ p=:/pending eq(p.ticket ticket))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + drop_pending
+     \ ticket=nat items=row[gw_mesa/pending]
+     ^ row[gw_mesa/pending]
+     items.keep(\ p=:/pending ne(p.ticket ticket))
+
+   + has_seen
+     \ who=nat pass=nat items=row[gw_mesa/seen_item]
+     ^ bool
+     = same={\ :/seen_item ^ bool}
+       \ s=:/seen_item
+       | and (eq s.who_nat who) (eq s.pass_bar pass)
+     items.any(same)
+
+   + put_seen
+     \ who=nat pass=nat retry=bool items=row[gw_mesa/seen_item]
+     ^ row[gw_mesa/seen_item]
+     = rest
+       | items.keep
+       \ s=:/seen_item
+       | not (and (eq s.who_nat who) (eq s.pass_bar pass))
+     rest.snoc(:/seen_item(who pass retry))
+
+   + clear_seen_peer
+     \ who=nat items=row[gw_mesa/seen_item]
+     ^ row[gw_mesa/seen_item]
+     items.keep(\ s=:/seen_item ne(s.who_nat who))
+
+   + clear_retryable
+     \ items=row[gw_mesa/seen_item]
+     ^ row[gw_mesa/seen_item]
+     items.keep(\ s=:/seen_item not(s.retryable))
+
+   ' --- Pure decision kernel: knock & control intake ---
+
+   + dispatch_one
+     \ who_nat=nat
+       pass_bar=nat
+       el=maybe[nat]
+       er=maybe[nat]
+       ek=maybe[nat]
+       host=str
+       port=nat
+       from_knock=bool
+       acc=:/step_out
+     ^ :/step_out
+     ? (eq 0 pass_bar) acc
+     ? (:/has_seen who_nat pass_bar acc.core.seen) acc
+     = tk      acc.core.next_ticket
+       who_bar | gw_pass/peer_id_nat_to_bar who_nat
+     = pend
+       | :/pending tk who_nat who_bar pass_bar host port from_knock
+     = cmd  | gw_provider/msg/verify tk who_bar pass_bar el er ek
+       act  | :/action/to_provider cmd
+       seen | :/put_seen who_nat pass_bar ./false acc.core.seen
+       c1   acc.core.set_next_ticket(tk.inc)
+       c2   c1.set_pending(acc.core.pending.snoc(pend))
+       c3   c2.set_seen(seen)
+     | :/step_out c3 acc.acts.snoc(act)
+
+   + intake_one_knock
+     \ me=nat acc=:/step_out key=iota tree=axal[saga]
+     ^ :/step_out
+     = who_nat | quip_val key
+     ? (eq me who_nat) acc
+     = leaf=path '/knock
+     > {./some ver=_} tree.dip(leaf).fil acc
+     = rec  | unpin ver.myth
+       pass rec.nat_at('/pass 0)
+     ? (eq 0 pass) acc
+     = l_raw         rec.nat_at('/life 0)
+       k_raw         rec.nat_at('/key 0)
+       host          rec.txt_at('/host)
+       port          rec.nat_at('/port 0)
+       el=maybe[nat] (? (gt l_raw 0) (./some l_raw) ./none)
+       er=maybe[nat] ./none
+       ek=maybe[nat] (? (gt k_raw 0) (./some k_raw) ./none)
+     | :/dispatch_one who_nat pass el er ek host port ./true acc
+
+   + intake_knocks
+     ' Scan /<self>/io/mesa children for unverified stranger knocks.
+     \ self=iota mesa_tree=axal[saga] st=:/core
+     ^ :/step_out
+     = me   | mesa_foot/id self
+       init | :/step_out st row[gw_mesa/action]/empty
+     | mesa_tree.kid_tap.fold init
+     \ acc=:/step_out {* key=_ tree=_}
+     ^ :/step_out
+     | :/intake_one_knock me acc key tree
+
+   + intake_known_one
+     \ acc=:/step_out key=iota tree=axal[saga]
+     ^ :/step_out
+     ? tree.fil.is_none acc
+     = who_nat | quip_val key
+     ? (acc.core.known_sent.any (\ x=nat eq(x who_nat))) acc
+     = who_bar | gw_pass/peer_id_nat_to_bar who_nat
+       cmd     | gw_provider/msg/add_known_public who_bar
+       act     | :/action/to_provider cmd
+       next_k  acc.core.known_sent.snoc(who_nat)
+     | :/step_out acc.core.set_known_sent(next_k) acc.acts.snoc(act)
+
+   + intake_verify_one
+     \ me=nat acc=:/step_out key=iota tree=axal[saga]
+     ^ :/step_out
+     = who_nat | quip_val key
+     ? (eq me who_nat) acc
+     > {./some ver=_} tree.fil acc
+     = rec  | unpin ver.myth
+       pass rec.nat_at('/pass 0)
+     ? (eq 0 pass) acc
+     = l_raw         rec.nat_at('/life 0)
+       r_raw         rec.nat_at('/rift 0)
+       k_raw         rec.nat_at('/key 0)
+       host          rec.txt_at('/host)
+       port          rec.nat_at('/port 0)
+       el=maybe[nat] (? (gt l_raw 0) (./some l_raw) ./none)
+       er=maybe[nat] (? (gt r_raw 0) (./some r_raw) ./none)
+       ek=maybe[nat] (? (gt k_raw 0) (./some k_raw) ./none)
+     | :/dispatch_one who_nat pass el er ek host port ./false acc
+
+   + intake_own
+     \ self=iota gw_tree=axal[saga] acc=:/step_out
+     ^ :/step_out
+     = sub=path '/own_entry
+     > {./some ver=_} gw_tree.dip(sub).fil acc
+     = rec   | unpin ver.myth
+       base  rec.nat_at('/base_pass 0)
+       ebars rec.nat_at('/entry 0)
+     ? (or (eq 0 base) (eq 0 ebars)) acc
+     ? (eq ebars acc.core.last_own) acc
+     = cur | btc_bytes/cur_of ebars
+     > {./ok pe=_} (gw_pass/parse_entry cur) acc
+     = {* ent=_ next_cur=_} pe
+     ? (not (btc_bytes/at_end next_cur)) acc
+     = who_bar | gw_pass/peer_id_nat_to_bar (mesa_foot/id self)
+       cmd     | gw_provider/msg/ingest_own who_bar base ent
+       act     | :/action/to_provider cmd
+     | :/step_out acc.core.set_last_own(ebars) acc.acts.snoc(act)
+
+   + intake_control
+     ' Scan /<self>/io/groundwire children for known sponsors, manual
+     ' verify requests, and own-identity custody entries.
+     \ self=iota gw_tree=axal[saga] st=:/core
+     ^ :/step_out
+     = me   | mesa_foot/id self
+       init | :/step_out st row[gw_mesa/action]/empty
+       kp   | gw_tree.dip '/known
+       vp   | gw_tree.dip '/verify
+     = a1
+       | kp.kid_tap.fold init
+       \ acc=:/step_out {* key=_ tree=_}
+       ^ :/step_out
+       | :/intake_known_one acc key tree
+     = a2
+       | vp.kid_tap.fold a1
+       \ acc=:/step_out {* key=_ tree=_}
+       ^ :/step_out
+       | :/intake_verify_one me acc key tree
+     | :/intake_own self gw_tree a2
+
+   ' --- Pure decision kernel: gw_provider/event translation ---
+
+   + on_ready
+     \ self=iota is_ready=bool h=nat bh=nat st=:/core
+     ^ :/step_out
+     = home=path [self 'io 'mesa]
+       r_n       (? is_ready 1 0)
+       m0        | myth/sing '/ready (pails/n r_n)
+       m1        m0.put('/btc_height pails/n(h))
+       m2        m1.put('/btc_hash pails/n(bh))
+       act       | :/action/write home m2 ./false
+       rose      | and is_ready (not st.ready)
+       seen      (? rose (:/clear_retryable st.seen) st.seen)
+       c1        st.set_ready(is_ready).set_seen(seen)
+     | :/step_out c1 [act]
+
+   + build_card
+     \ live_key=nat
+       life=nat
+       rift=nat
+       pass_bytes=nat
+       tip_height=nat
+       host=str
+       port=nat
+     ^ myth
+     = m0 | myth/sing '/key (pails/n live_key)
+       m1 m0.put('/life pails/n(life))
+       m2 m1.put('/rift pails/n(rift))
+       m3 m2.put('/pass pails/n(pass_bytes))
+       m4 m3.put('/withdrawn pails/n(0))
+       m5 m4.put('/tip_height pails/n(tip_height))
+       m6 (? (gt host.len 0) m5.put('/host pails/t(host)) m5)
+     ? (gt port 0) m6.put('/port pails/n(port))
+     m6
+
+   + on_accept
+     \ self=iota
+       ticket=nat
+       who=nat
+       life=nat
+       rift=nat
+       live_key=nat
+       fief=gw_pass/fief
+       tip_height=nat
+       pass_bytes=nat
+       st=:/core
+     ^ :/step_out
+     = empty row[gw_mesa/action]/empty
+     > {./some p=_} (:/find_pending ticket st.pending)
+       | :/step_out st empty
+     = who_nat | gw_pass/peer_id_bar_to_nat who
+     ? (ne who_nat p.who_nat) (:/step_out st empty)
+     = {* host=_ port=_} | :/pick_endpoint p.host p.port fief
+       world=iota        ($x who_nat)
+       card_p=path       [self 'io 'mesa world]
+       knock_p=path      [self 'io 'mesa world 'knock]
+     = card
+       | :/build_card live_key life rift pass_bytes tip_height host port
+     = w_card | :/action/write card_p card ./true
+       acts0  (? p.from_knock [:/action/cull(knock_p)] empty)
+       acts   acts0.snoc(w_card)
+       rem    | :/drop_pending ticket st.pending
+     | :/step_out st.set_pending(rem) acts
+
+   + on_reject
+     \ self=iota ticket=nat who=nat reason=str st=:/core
+     ^ :/step_out
+     = empty row[gw_mesa/action]/empty
+     > {./some p=_} (:/find_pending ticket st.pending)
+       | :/step_out st empty
+     = who_nat      | gw_pass/peer_id_bar_to_nat who
+       world=iota   ($x who_nat)
+       knock_p=path [self 'io 'mesa world 'knock]
+       stand_p=path [self 'io 'mesa world 'stand]
+       s0           | myth/sing '/barred (pails/n 1)
+       s1           s0.put('/status pails/t("rejected"))
+       stand        s1.put('/cause pails/t(reason))
+       w_stand      | :/action/write stand_p stand ./true
+       acts0        (? p.from_knock [:/action/cull(knock_p)] empty)
+       acts         acts0.snoc(w_stand)
+       rem          | :/drop_pending ticket st.pending
+     | :/step_out st.set_pending(rem) acts
+
+   + on_unavailable
+     \ self=iota ticket=nat who=nat reason=str st=:/core
+     ^ :/step_out
+     = empty row[gw_mesa/action]/empty
+     > {./some p=_} (:/find_pending ticket st.pending)
+       | :/step_out st empty
+     = who_nat      | gw_pass/peer_id_bar_to_nat who
+       world=iota   ($x who_nat)
+       stand_p=path [self 'io 'mesa world 'stand]
+       s0           | myth/sing '/status (pails/t "unavailable")
+       stand        s0.put('/cause pails/t(reason))
+       w_stand      | :/action/write stand_p stand ./true
+       rem          | :/drop_pending ticket st.pending
+       seen         | :/put_seen p.who_nat p.pass_bar ./true st.seen
+       next         st.set_pending(rem).set_seen(seen)
+     | :/step_out next [w_stand]
+
+   + on_withdraw
+     \ self=iota who=nat reason=str st=:/core
+     ^ :/step_out
+     = who_nat      | gw_pass/peer_id_bar_to_nat who
+       world=iota   ($x who_nat)
+       card_p=path  [self 'io 'mesa world]
+       stand_p=path [self 'io 'mesa world 'stand]
+       wd           | myth/sing '/withdrawn (pails/n 1)
+       s0           | myth/sing '/status (pails/t "withdrawn")
+       stand        s0.put('/cause pails/t(reason))
+       w_card       | :/action/write card_p wd ./false
+       w_stand      | :/action/write stand_p stand ./true
+       seen         | :/clear_seen_peer who_nat st.seen
+     | :/step_out st.set_seen(seen) [w_card w_stand]
+
+   + on_refresh
+     \ self=iota pass_bytes=nat life=nat live_key=nat st=:/core
+     ^ :/step_out
+     = mesa_p=path [self 'io 'mesa]
+       gw_p=path   [self 'io 'groundwire]
+       m_word      | myth/sing '/pass (pails/n pass_bytes)
+       g0          | myth/sing '/own_life (pails/n life)
+       g1          g0.put('/own_key pails/n(live_key))
+       w_mesa      | :/action/write mesa_p m_word ./false
+       w_gw        | :/action/write gw_p g1 ./false
+     | :/step_out st [w_mesa w_gw]
+
+   + on_event
+     ' Translate one gw_provider/event into namespace writes.
+     \ self=iota ev=gw_provider/event st=:/core
+     ^ :/step_out
+     ? ev
+       > {./ready ok=_ h=_ bh=_}
+         | :/on_ready self ok h bh st
+       > {./accept tk=_ who=_ l=_ r=_ k=_ _ f=_ _ th=_ _ pb=_}
+         | :/on_accept self tk who l r k f th pb st
+       > {./reject tk=_ who=_ reason=_}
+         | :/on_reject self tk who reason st
+       > {./unavailable tk=_ who=_ reason=_}
+         | :/on_unavailable self tk who reason st
+       > {./withdraw who=_ reason=_}
+         | :/on_withdraw self who reason st
+       > {./refresh_evidence _ pb=_ l=_ _ k=_}
+         | :/on_refresh self pb l k st
+
+   ' --- Live actor machinery ---
+
+   + poll_tick
+     @ seq=nat
+   + prov_msg
+     @ ev=gw_provider/event
+   + conn_res
+     @ ok=bool
+   + bridge_stop
+     @ seq=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       gw_mesa/poll_tick
+       gw_mesa/prov_msg
+       gw_mesa/conn_res
+
+   + write_job
+     @ target=path
+       record=myth
+       upsert=bool
+       is_cull=bool
+       tried_make=bool
+
+   + rt_cfg
+     @ self=iota
+       parent=nat
+       btc=nat
+       prov=nat
+       ev_bridge=nat
+       poller=nat
+       btc_host=str
+       btc_port=nat
+
+   + rt_state
+     @ core=gw_mesa/core
+       queue=row[gw_mesa/write_job]
+       connected=bool
+       connecting=bool
+       stopping=bool
+
+   + try_prov_ev_a
+     \ msg=any
+     ^ maybe[gw_provider/event]
+     ? (gw_provider/event/ready/try_from_pail msg)
+       > {./some e=_} (./some e)
+       > ./none
+         ? (gw_provider/event/accept/try_from_pail msg)
+           > {./some e=_} (./some e)
+           > ./none
+             ? (gw_provider/event/reject/try_from_pail msg)
+               > {./some e=_} (./some e)
+               > ./none ./none
+
+   + try_prov_ev_b
+     \ msg=any
+     ^ maybe[gw_provider/event]
+     ? (gw_provider/event/unavailable/try_from_pail msg)
+       > {./some e=_} (./some e)
+       > ./none
+         ? (gw_provider/event/withdraw/try_from_pail msg)
+           > {./some e=_} (./some e)
+           > ./none
+             ? (gw_provider/event/refresh_evidence/try_from_pail msg)
+               > {./some e=_} (./some e)
+               > ./none ./none
+
+   + try_prov_ev
+     \ msg=any
+     ^ maybe[gw_provider/event]
+     ? (:/try_prov_ev_a msg)
+       > {./some e=_} (./some e)
+       > ./none (:/try_prov_ev_b msg)
+
+   + ev_bridge_loop
+     \ self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       target        caps.at(0)
+     % ignored=nat 0
+     ^ nat
+     = ;{* msg=_ extra=_} | Recv[any] 0
+     ; (helm/close_caps extra)
+     ? (gw_mesa/bridge_stop/try_from_pail msg)
+       > {./some _} (CloseHandle target)
+       > ./none
+         ? (:/try_prov_ev msg)
+           > {./some e=_}
+             ; (Send target (:/prov_msg e))
+             | _ 0
+           > ./none (_ 0)
+
+   + poller_actor
+     \ interval_s=nat self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       target        caps.at(0)
+     % seq=nat 1
+     ^ nat
+     ; (Sleep interval_s)
+     = msg | gw_mesa/poll_tick seq
+       ;ok | Try (\ x=nat (Send target msg)) 0
+     ? ok
+       > {./err _} (CloseHandle target)
+       > {./ok _} (_ seq.inc)
+
+   + job_writ
+     \ job=:/write_job
+     ^ writ
+     ? job.is_cull ./cull
+     ? job.tried_make (writ/make job.record)
+     | writ/poke job.record
+
+   + send_write_head
+     \ parent=nat q=row[gw_mesa/write_job]
+     ^ nat
+     ? (eq q.len 0) 0
+     = job                    q.at(0)
+       wr                     | :/job_writ job
+       cmds=row[foot_command] [(task/vine job.target wr)]
+       qry                    | feet/query/commit ./none cmds
+     | Send parent (feet/request '/gw/write qry)
+
+   + enqueue_one
+     \ prov=nat q=row[gw_mesa/write_job] act=:/action
+     ^ row[gw_mesa/write_job]
+     ? act
+       > {./to_provider cmd=_}
+         ; (Send prov cmd)
+         q
+       > {./write tgt=_ rec=_ up=_}
+         q.snoc(:/write_job(tgt rec up ./false ./false))
+       > {./cull tgt=_}
+         q.snoc(:/write_job(tgt myth/new ./false ./true ./false))
+
+   + enqueue_acts
+     \ cfg=:/rt_cfg acts=row[gw_mesa/action] st=:/rt_state
+     ^ :/rt_state
+     = was_empty | eq st.queue.len 0
+       q_next    | acts.fold st.queue (:/enqueue_one cfg.prov)
+       kick      | and was_empty (gt q_next.len 0)
+     ; (? kick (:/send_write_head cfg.parent q_next) 0)
+     st.set_queue(q_next)
+
+   + request_mesa_peek
+     \ cfg=:/rt_cfg
+     ^ nat
+     = home=path [cfg.self 'io 'mesa]
+       qry       | feet/query/peek ./z ./none home
+     | Send cfg.parent (feet/request '/gw/mesa qry)
+
+   + on_committed
+     \ cfg=:/rt_cfg done=feet/result/committed st=:/rt_state
+     ^ :/rt_state
+     ? (eq st.queue.len 0) st
+     = head   st.queue.at(0)
+       rest   st.queue.drop(1)
+       failed done.err.is_some
+     ? (and failed (and head.upsert (not head.tried_make)))
+       = retry head.set_tried_make(./true)
+         q2    [retry].weld(rest)
+       ; (:/send_write_head cfg.parent q2)
+       st.set_queue(q2)
+     ; (:/send_write_head cfg.parent rest)
+     st.set_queue(rest)
+
+   + on_page
+     \ cfg=:/rt_cfg pg=feet/result/page st=:/rt_state
+     ^ :/rt_state
+     > {./known tree=_} pg.axe st
+     = out | :/intake_knocks cfg.self tree st.core
+     | :/enqueue_acts cfg out.acts st.set_core(out.core)
+
+   + on_reply
+     \ cfg=:/rt_cfg reply=feet/reply st=:/rt_state
+     ^ :/rt_state
+     ? reply.body
+       > done=feet/result/committed (:/on_committed cfg done st)
+       > pg=feet/result/page (:/on_page cfg pg st)
+     st
+
+   + on_gw_fact
+     \ cfg=:/rt_cfg binding=axal[saga] st=:/rt_state
+     ^ :/rt_state
+     ? (mesa_wire/stopped binding) st.set_stopping(./true)
+     = out | :/intake_control cfg.self binding st.core
+     ; (:/request_mesa_peek cfg)
+     | :/enqueue_acts cfg out.acts st.set_core(out.core)
+
+   + connect_actor
+     \ host=str port=nat self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       target        caps.at(0)
+       btc           caps.at(1)
+       msg           | btc_foot/msg/connect host port
+     ; (SendCaps btc msg [0])
+     = ;{* ans=_ r_caps=_} | Recv[either[str nat]] 0
+     ; (btc_foot/close_caps r_caps)
+     = ;ok
+       ? ans
+         > {./ok _} ./true
+         > {./err why=_}
+           ; (Trace (* "gw_mesa: btc connect failed" why) 0)
+           ./false
+     ; (Try (\ x=nat (Send target (:/conn_res ok))) 0)
+     ; (CloseHandle btc)
+     | CloseHandle target
+
+   + start_connect
+     \ cfg=:/rt_cfg
+     ^ nat
+     = ;worker | Spawn (:/connect_actor cfg.btc_host cfg.btc_port)
+     ; (SendCaps worker 0 [0 cfg.btc])
+     | CloseHandle worker
+
+   + shutdown
+     \ cfg=:/rt_cfg
+     ^ nat
+     = stop_b | gw_mesa/bridge_stop 1
+     ; (Try (\ x=nat (Send cfg.prov gw_provider/cmd_stop)) 0)
+     ; (Try (\ x=nat (Send cfg.btc btc_foot/cmd_stop)) 0)
+     ; (Try (\ x=nat (Send cfg.ev_bridge stop_b)) 0)
+     ; (CloseHandle cfg.prov)
+     ; (CloseHandle cfg.btc)
+     ; (CloseHandle cfg.ev_bridge)
+     | CloseHandle cfg.poller
+
+   + step
+     \ cfg=:/rt_cfg msg=:/task st=:/rt_state
+     ^ maybe[gw_mesa/rt_state]
+     ? msg
+       > reply=feet/reply
+         = ;next | :/on_reply cfg reply st
+         | ./some next
+       > {feet/fact _ binding=_}
+         = ;next | :/on_gw_fact cfg binding st
+         ? next.stopping ./none
+         | ./some next
+       > {gw_mesa/prov_msg ev=_}
+         = out   | :/on_event cfg.self ev st.core
+           ;next | :/enqueue_acts cfg out.acts st.set_core(out.core)
+         | ./some next
+       > {gw_mesa/conn_res ok=_}
+         | ./some st.set_connected(ok).set_connecting(./false)
+       > tick=gw_mesa/poll_tick
+         ? st.stopping ./none
+         = need | and (not st.connected) (not st.connecting)
+         ; (? need (:/start_connect cfg) 0)
+         ; (:/request_mesa_peek cfg)
+         | ./some (? need st.set_connecting(./true) st)
+     | ./some st
+
+   + init_mesa_slot
+     \ self=iota domain=str
+     ^ :/action
+     = home=path [self 'io 'mesa]
+       m0        | myth/sing '/domain (pails/t domain)
+       m1        m0.put('/managed pails/n(1))
+       m2        m1.put('/ready pails/n(0))
+     | :/action/write home m2 ./true
+
+   + run
+     ' Foot entrypoint registered at /<self>/io/groundwire.
+     \ init=feet/init self=nat
+     ^ nat
+     = rec       | mesa_wire/own init.ax
+       net_str   rec.txt_at('/network)
+       net       | :/parse_network net_str
+       h0        rec.txt_at('/btc_host)
+       def_h=str "127.0.0.1"
+       host=str  (? (eq 0 h0.len) def_h h0)
+       p0        rec.nat_at('/btc_port 0)
+       port      (? (eq 0 p0) (:/default_btc_port net) p0)
+       d0        rec.txt_at('/domain)
+       dom=str   (? (eq 0 d0.len) gw_pass/domain_tag d0)
+       world     init.home.at(0)
+       ;btc      | btc_foot/start net
+       ;evb      | Spawn :/ev_bridge_loop
+     ; (SendCaps evb 0 [0])
+     = ;prov    | gw_provider/start btc evb
+       ;poller  | Spawn (:/poller_actor 1)
+     ; (SendCaps poller 0 [0])
+     = cfg | :/rt_cfg world init.parent btc prov evb poller host port
+     ; (:/start_connect cfg)
+     = c0       | :/core_init dom
+       ctrl_out | :/intake_control world init.ax c0
+       acts0    [(:/init_mesa_slot world dom)].weld(ctrl_out.acts)
+       no_q     row[gw_mesa/write_job]/empty
+       st0      | :/rt_state ctrl_out.core no_q ./false ./true ./false
+       ;st1     | :/enqueue_acts cfg acts0 st0
+     ; (:/request_mesa_peek cfg)
+     % st=:/rt_state st1
+     ^ nat
+     = ;{* msg=_ caps=_} | Recv[gw_mesa/task] 0
+     ; (helm/close_caps caps)
+     ? (:/step cfg msg st)
+       > ./none (:/shutdown cfg)
+       > {./some next=_} (_ next)
+
+   + start
+     ' Mount entrypoint: ensures /<self>/io/groundwire exists and
+     ' registers gw_mesa/run with helm.
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home=path [self 'io 'groundwire]
+     ? (not (mesa_wire/present server home))
+       | error (pails/t "Groundwire verifier record refused")
+     = reg | helm/startup/register home :/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? (not (mesa_wire/accepted reply))
+       | error (pails/t "Groundwire verifier registration failed")
+     0
