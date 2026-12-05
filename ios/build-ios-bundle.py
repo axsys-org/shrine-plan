@@ -19,7 +19,9 @@ import tempfile
 REPO = Path(__file__).resolve().parent.parent
 ENKI = Path("/Users/test/dev/enki-three")
 WISP_BUILD = ENKI / "build" / "nogfx-release-sljit"
-WISP_BIN = Path(os.environ.get("WISP", str(WISP_BUILD / "bin" / "wisp")))
+HOST_WISP = REPO / "ios" / "build" / "host" / "wisp"
+DEFAULT_WISP = HOST_WISP if HOST_WISP.exists() else (WISP_BUILD / "bin" / "wisp")
+WISP_BIN = Path(os.environ.get("WISP", str(DEFAULT_WISP)))
 EXPORT_SRC = REPO / "ios" / "tools" / "export_pack.c"
 EXPORT_BIN = REPO / "ios" / "build" / "export_pack"
 OUT_BUNDLE = REPO / "ios" / "build" / "clim-ios.bundle"
