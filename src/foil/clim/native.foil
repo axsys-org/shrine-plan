@@ -1,0 +1,325 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+
+ ' Native nogfx boundary, byte-bar helpers, exact f32 conversion,
+ ' wall-clock budget containment, profiling, and background worker jobs.
+
+ + clim_native
+   + reply
+     @ value=any handles=row[nat]
+
+   + call_either
+     \ name=str handles=row[nat] data=row[any]
+     ^ either[any clim_native/reply]
+     ? (NogfxCall name handles data)
+       > {./err reason=_} (./err reason)
+       > {./ok res=_}
+         = {* v=_ hs=_} res
+         | ./ok (clim_native/reply v hs)
+
+   + call
+     \ name=str handles=row[nat] data=row[any]
+     ^ clim_native/reply
+     ? (NogfxCall name handles data)
+       > {./err reason=_}
+         ; (Throw (* "native" name reason))
+         | clim_native/reply 0 row[nat]/empty
+       > {./ok res=_}
+         = {* v=_ hs=_} res
+         | clim_native/reply v hs
+
+   + value
+     \ name=str handles=row[nat] data=row[any]
+     ^ any
+     | (clim_native/call name handles data).value
+
+   + value_nat
+     \ name=str handles=row[nat] data=row[any]
+     ^ nat
+     = raw | clim_native/value name handles data
+     ? (fit[nat] raw)
+       > {./some n=_} n
+       > ./none       0
+
+   + as_nat
+     \ raw=any
+     ^ nat
+     ? (fit[nat] raw)
+       > {./some n=_} n
+       > ./none       0
+
+   + as_row
+     \ raw=any
+     ^ row[any]
+     ? (fit[row[any]] raw)
+       > {./some xs=_} xs
+       > ./none        row[any]/empty
+
+   + as_nats
+     \ raw=any
+     ^ row[nat]
+     ? (fit[row[nat]] raw)
+       > {./some xs=_} xs
+       > ./none        row[nat]/empty
+
+   + at_nat
+     \ xs=row[any] idx=nat
+     ^ nat
+     ? (lt idx xs.len) (clim_native/as_nat xs.at(idx))
+     0
+
+   + at_row
+     \ xs=row[any] idx=nat
+     ^ row[any]
+     ? (lt idx xs.len) (clim_native/as_row xs.at(idx))
+     row[any]/empty
+
+   + at_nats
+     \ xs=row[any] idx=nat
+     ^ row[nat]
+     ? (lt idx xs.len) (clim_native/as_nats xs.at(idx))
+     row[nat]/empty
+
+   + resource
+     \ name=str handles=row[nat] data=row[any]
+     ^ nat
+     | (clim_native/call name handles data).handles.at(0)
+
+   + unit
+     \ name=str handles=row[nat] data=row[any]
+     ^ nat
+     ; (clim_native/call name handles data)
+     0
+
+   + bar
+     ' Sentinel-terminated byte bar from a raw cord nat.
+     \ cord=nat
+     ^ nat
+     | add cord (lsh 1 (mul 8 (wid cord)))
+
+   + bar_str
+     ' Sentinel-terminated byte bar from a UTF-8 string.
+     \ text=str
+     ^ nat
+     | clim_native/bar (str/to_atom text)
+
+   + bar_size
+     \ bytes=nat
+     ^ nat
+     | dec (wid bytes)
+
+   + unbar
+     \ bytes=nat
+     ^ nat
+     | loadvar 0 (dec (wid bytes)) bytes
+
+   + unbar_str
+     \ bytes=nat
+     ^ str
+     | str/from_atom (clim_native/unbar bytes)
+
+   + zeros
+     \ count=nat
+     ^ nat
+     | lsh 1 (mul count 8)
+
+   + weld_bars
+     \ a=nat b=nat
+     ^ nat
+     | add (clim_native/unbar a) (lsh b (mul 8 (clim_native/bar_size a)))
+
+   + weld_tree
+     \ bars=row[nat] offset=nat count=nat
+     ^ any
+     ? (eq count 0) (str_text 0)
+     ? (eq count 1)
+       = b bars.at(offset)
+       | str_slice b 0 (clim_native/bar_size b)
+     = half | div count 2
+     | str_cat
+       (clim_native/weld_tree bars offset half)
+       (clim_native/weld_tree bars (add offset half) (sub count half))
+
+   + weld_many
+     ' Flatten a row of sentinel-terminated byte bars in one linear pass.
+     \ bars=row[nat]
+     ^ nat
+     | str_run
+       (str_cat (clim_native/weld_tree bars 0 bars.len) (str_text 1))
+
+   + slice
+     \ bytes=nat start=nat end=nat
+     ^ nat
+     = sz | clim_native/bar_size bytes
+     ? (and (le start end) (le end sz))
+       = len | sub end start
+       | add (loadvar start len bytes) (lsh 1 (mul len 8))
+     ; (Throw "invalid-byte-slice")
+     1
+
+   + splice
+     \ bytes=nat start=nat end=nat replacement=nat
+     ^ nat
+     = sz   | clim_native/bar_size bytes
+       head | clim_native/slice bytes 0 start
+       tail | clim_native/slice bytes end sz
+     | clim_native/weld_bars head (clim_native/weld_bars replacement tail)
+
+   + rounded
+     ' Exact round-to-nearest, ties-to-even.
+     \ n=nat d=nat
+     ^ nat
+     = q | div n d
+       r | mod n d
+       two_r | mul r 2
+     ? (gt two_r d) q.inc
+     ? (and (eq two_r d) (eq (mod q 2) 1)) q.inc
+     q
+
+   + f32
+     ' Exact IEEE-754 binary32 conversion from a rational scalar (hardware F32Rat primop).
+     \ x=geom/scalar
+     ^ nat
+     ? (eq x.magnitude 0) 0
+     = bits | f32_from_rat (if x.negative 1 0) x.magnitude x.denominator
+       exp  | mod (rsh bits 23) 256
+     ? (eq exp 255)
+       ; (Throw "f32-overflow")
+       0
+     bits
+
+   + from_f32
+     ' Exact rational scalar from an IEEE-754 binary32 bit pattern.
+     \ raw=nat
+     ^ geom/scalar
+     ? (ge raw (lsh 1 32))
+       ; (Throw "invalid-f32-bits")
+       geom/zero
+     = sign     | eq (rsh raw 31) 1
+       e        | mod (rsh raw 23) 256
+       fraction | mod raw (lsh 1 23)
+     ? (eq e 255)
+       ; (Throw "nonfinite-scalar")
+       geom/zero
+     = m
+         ? (gt e 0) (add fraction (lsh 1 23))
+         fraction
+       exponent
+         ? (gt e 0) e
+         1
+     ? (ge exponent 150)
+       | geom/make_scalar sign (lsh m (sub exponent 150)) 1
+     | geom/make_scalar sign m (lsh 1 (sub 150 exponent))
+
+   + store32
+     \ offset=nat value=nat bytes=nat
+     ^ nat
+     = b0 | store8 offset       (mod value 256)          bytes
+       b1 | store8 (add offset 1) (mod (rsh value 8) 256)  b0
+       b2 | store8 (add offset 2) (mod (rsh value 16) 256) b1
+     | store8 (add offset 3) (mod (rsh value 24) 256) b2
+
+   + load32
+     \ offset=nat bytes=nat
+     ^ nat
+     | loadvar offset 4 bytes
+
+   + float_bar
+     \ scalars=row[geom/scalar]
+     ^ nat
+     % i=nat 0 parts=list[nat] ./nil
+     ^ nat
+     ? (ge i scalars.len)
+       | clim_native/weld_many parts.row.rev
+     = word | add (clim_native/f32 scalars.at(i)) (lsh 1 32)
+     | _ i.inc (list/cons[nat] word parts)
+
+ + clim_budget
+   ' Cooperative wall-clock containment; result is either[any b].
+   + run
+     ! a b
+     \ ms=nat fn={\ a ^ b} arg=a
+     ^ either[any b]
+     | TryTimed ms fn arg
+
+ + clim_profile
+   ' Lightweight profiling hooks; enabled flag passed explicitly by callers.
+   + now
+     \ enabled=bool
+     ^ nat
+     ? enabled (clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty)
+     0
+
+   + counter
+     \ enabled=bool name=str count=nat
+     ^ nat
+     ? enabled
+       = line | str/cat_all ["CLIM_COUNTER," name "," count.show "\n"]
+       ; (Print line)
+       0
+     0
+
+   + finish
+     \ enabled=bool name=str start=nat
+     ^ nat
+     ? enabled
+       = ;end  | clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty
+         delta | sub end start
+         line  | str/cat_all ["CLIM_PROFILE," name "," delta.show "\n"]
+       ; (Print line)
+       0
+     0
+
+ + clim_jobs
+   ' Actor boundary for immutable CPU/Unicode/layout background jobs.
+   + request
+     @ id=nat token=any fn={\ any ^ any} arg=any
+
+   + result
+     @ id=nat token=any outcome=either[any any] finished=nat
+
+   + worker_loop
+     \ self=nat
+     ^ nat
+     = ;{* req=_ caps=_} | Recv[clim_jobs/request] 0
+       reply     caps.at(0)
+       run_fn    req.fn
+       eval_job
+         \ ignored=nat
+         ^ any
+         = out (run_fn req.arg)
+         | DeepSeq out out
+       res       | Try eval_job 0
+     ; (DeepSeq res 0)
+     = ;finished | clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty
+     ; (Send reply (clim_jobs/result req.id req.token res finished))
+     ; (CloseHandle reply)
+     | clim_jobs/worker_loop self
+
+   + start
+     \ ignored=nat
+     ^ nat
+     | Spawn clim_jobs/worker_loop
+
+   + submit
+     \ worker=nat id=nat token=any fn={\ any ^ any} arg=any
+     ^ nat
+     | SendCaps worker (clim_jobs/request id token fn arg) [0]
+
+   + close
+     \ worker=nat
+     ^ nat
+     | CloseHandle worker
+
+   + poll
+     \ limit=nat
+     ^ row[clim_jobs/result]
+     % rem=nat limit out=list[clim_jobs/result] ./nil
+     ^ row[clim_jobs/result]
+     ? (eq rem 0) out.row.rev
+     ? (TryRecv[clim_jobs/result] 0)
+       > ./none out.row.rev
+       > {./some item=_}
+         = {* msg=_ _} item
+         | _ rem.dec (list/cons[clim_jobs/result] msg out)

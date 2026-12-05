@@ -1,0 +1,267 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/native
+-* '/clim/text
+-* '/clim/render
+-* '/clim/residency
+-* '/clim/host
+-* '/clim/editor
+-* '/clim/ui/text
+
+ + clim_gpu_tests
+   + editor_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = init | clim_editor/make_state (clim_native/bar_str "Hello world") 1
+       st1  | clim_editor_native/replace init (clim_editor/selection 5 11)
+                (clim_native/bar_str " Foil")
+       st2  | clim_editor_native/backspace st1
+       st3  | clim_editor/undo st2
+       st4  | clim_editor/redo st3
+       st5  | clim_editor_native/commit st3 (clim_native/bar_str "Hello Shrine")
+                (clim_editor/selection 12 12)
+       req  | clim_editor/save_request st5 "doc.foil"
+       st6  | clim_editor/saved st5 req 2
+       ' ICU TextAnalyze directly via clim_paragraph/analyze
+       an   | clim_paragraph/analyze (clim_native/bar_str "Hello\nworld")
+                (clim_native/bar_str "en") 0 ./none
+     *
+       | testing/text "editor replace produces 'Hello Foil'"
+         "Hello Foil" (clim_native/unbar_str st1.text)
+       | testing/true "editor dirty after edit" st1.dirty
+       | testing/text "editor backspace removes last char"
+         "Hello Foi" (clim_native/unbar_str st2.text)
+       | testing/text "editor undo restores 'Hello Foil'"
+         "Hello Foil" (clim_native/unbar_str st3.text)
+       | testing/text "editor redo reapplies backspace"
+         "Hello Foi" (clim_native/unbar_str st4.text)
+       | testing/text "editor native commit diffs cleanly"
+         "Hello Shrine" (clim_native/unbar_str st5.text)
+       | testing/false "editor saved clears dirty flag" st6.dirty
+       | testing/true "ICU analyze finds grapheme boundaries" (gt an.graphemes.len 5)
+       | testing/true "ICU analyze finds mandatory line break" (gt an.breaks.len 1)
+
+   + metal_offscreen_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;ctx    | clim_native/resource "FontCreate" row[nat]/empty row[any]/empty
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       bg_r    | geom/make_rect geom/zero geom/zero (geom/int 64) (geom/int 64)
+       bg_col  | medium/rgba_bytes 240 232 216 255
+       sq_r    | geom/make_rect (geom/int 16) (geom/int 16) (geom/int 32) (geom/int 32)
+       sq_col  | medium/rgba_bytes 200 48 40 255
+       hl_r    | geom/make_rect (geom/int 0) (geom/int 60) (geom/int 64) (geom/int 2)
+       hl_col  | medium/rgba_bytes 30 80 180 255
+       scene
+         | medium/group
+           [(medium/fill_rect bg_r bg_col)
+            (medium/opacity (geom/make_scalar ./false 1 2)
+              (medium/fill_rect sq_r sq_col))
+            (medium/hairline hl_r hl_col)]
+       ;pixels | clim_render/render dev pso ctx 64 64 geom/one scene
+     ; (Seq pixels 0)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     ; (clim_native/unit "FontDestroy" [ctx] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats"
+                    row[nat]/empty row[any]/empty)
+       ' Sample pixel (4, 4) = background (bg_col), pixel (32, 32) = blended crimson
+       off_bg | mul 4 (add 4 (mul 4 64))
+       off_sq | mul 4 (add 32 (mul 32 64))
+       bg_r_px | load8 off_bg pixels
+       bg_a_px | load8 (add off_bg 3) pixels
+       sq_r_px | load8 off_sq pixels
+       sq_b_px | load8 (add off_sq 2) pixels
+       px_len  | clim_native/bar_size pixels
+       leaks_zero
+         | and (eq stats.len 3)
+           (and (eq stats.at(0) 0) (and (eq stats.at(1) 0) (eq stats.at(2) 0)))
+     *
+       | testing/nat "offscreen Metal readback size == 64*64*4" 16384 px_len
+       | testing/true "background pixel alpha == 255" (eq bg_a_px 255)
+       | testing/true "background pixel red > 200" (gt bg_r_px 200)
+       | testing/true "blended crimson square red > blue" (gt sq_r_px sq_b_px)
+       | testing/true "GfxResourceStats == [0 0 0] after Metal render" leaks_zero
+
+   + glyph_atlas_and_cache_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       ink     | medium/rgba_bytes 28 26 23 255
+       paper   | medium/rgba_bytes 253 252 250 255
+       ' Repeated letters ("eeeeee aaaaaa") verify mode-6 shared glyph outline atlas dedup!
+       ;sh1    | clim_ui_text/shape_sans fonts "Shrine Spatial Desktop: eeeeee aaaaaa" 16 400 ink
+       ;sh_tr  | clim_ui_text/shape_sans fonts "Very long archival title that must truncate cleanly" 16 110 ink
+       bg_r    | geom/make_rect geom/zero geom/zero (geom/int 320) (geom/int 64)
+       scene1  | medium/group [(medium/fill_rect bg_r paper) (clim_ui_text/at 12 16 sh1)]
+       raster
+         \ ps=row[clim_render/primitive]
+         ^ clim_render/layer_pixels
+         | clim_render/layer_pixels/cpu 320 64 1
+       prims1  | clim_render/prepare fonts.ctx raster geom/identity row[clim_render/clip_entry]/empty scene1
+       ' Frame 1: cold upload builds shared glyph atlas
+       ;u1     | clim_render/upload_cached dev prims1 320 64 clim_render/empty_cache
+       c1      u1.cache
+       ' Frame 2: identical scene reuses persistent GPU heap with 0 allocations!
+       ;u2     | clim_render/upload_cached dev prims1 320 64 c1
+       c2      u2.cache
+       ' Frame 3: render full text scene to pixels and verify dark glyph ink
+       ;px     | clim_render/render dev pso fonts.ctx 320 64 geom/one scene1
+     ; (Seq px 0)
+     ; (clim_render/release_cache c2)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+       has_dark_glyph=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i (mul 320 64)) ./false
+         = r | load8 (mul i 4) px
+         ? (lt r 120) ./true
+         | _ i.inc
+     *
+       | testing/true "HarfBuzz shaped text has positive advance" (gt sh1.advance_w 100)
+       | testing/true "Binary-search truncation fits within max_width=110" (le sh_tr.advance_w 110)
+       | testing/true "Mode-6 shared atlas deduplicated repeated glyph blobs"
+           (and (gt c1.unique_blobs 0) (lt c1.unique_blobs prims1.len))
+       | testing/false "Cold frame 1 allocates GPU heap" c1.heap_reused
+       | testing/true "Warm frame 2 reuses persistent GPU heap (0 allocs)" c2.heap_reused
+       | testing/true "Rendered HarfBuzz glyphs contain dark ink pixels" has_dark_glyph
+       | testing/true "Zero GPU resource leaks after release_cache [0 0 0]" (equal stats [0 0 0])
+
+   + m3_residency_checks
+     ' Tests independent GPU residency, structural sharing, draw-order independence,
+     ' submission-safe retirement, explicit compaction, and bounded traversal on Metal GPU.
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;fonts  | clim_ui_text/open_default_fonts 0
+       ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       cfg     | clim_residency/arena_config 4096 64 262144 524288 8
+       ;ar0    | clim_residency/create dev 120 120 geom/identity cfg
+       red     | medium/rgba8_linear 220 50 40 255
+       blue    | medium/rgba8_linear 40 90 220 255
+       green   | medium/rgba8_linear 40 180 80 255
+       d_red   | medium/fill_quad (geom/make_rect geom/zero geom/zero (geom/int 40) (geom/int 40)) red
+       d_blue  | medium/fill_quad (geom/make_rect geom/zero geom/zero (geom/int 40) (geom/int 40)) blue
+       d_green | medium/fill_quad (geom/make_rect geom/zero geom/zero (geom/int 30) (geom/int 30)) green
+       id_red   | PinHash (pin d_red)
+       id_blue  | PinHash (pin d_blue)
+       id_green | PinHash (pin d_green)
+       ' 1. Incremental admission without relocating unrelated resident drawings
+       ;r1     | clim_residency/admit ar0 fonts.ctx id_red d_red
+       {* ar1=_ h_red=_} r1
+       red_off_before | ar1.allocs.at(0).prim_offset
+       ;r2     | clim_residency/admit ar1 fonts.ctx id_blue d_blue
+       {* ar2=_ h_blue=_} r2
+       red_off_after  | ar2.allocs.at(0).prim_offset
+       ' 2. GPU structural sharing: second admit of identical PinHash reuses allocation (0 upload!)
+       up_before_share ar2.stats.bytes_uploaded
+       ;r3     | clim_residency/admit ar2 fonts.ctx id_red d_red
+       {* ar3=_ h_red2=_} r3
+       up_after_share  ar3.stats.bytes_uploaded
+       ' 3. Place shared drawing in two distinct scopes + overlapping blue scope; test draw-order independence on Metal!
+       ;ar4    | clim_residency/place ar3 "s-red-a" h_red geom/one geom/one (geom/int 10) (geom/int 10) ./none ./true
+       ;ar5    | clim_residency/place ar4 "s-red-b" h_red2 geom/one geom/one (geom/int 70) (geom/int 70) ./none ./true
+       ;ar6    | clim_residency/place ar5 "s-blue" h_blue geom/one geom/one (geom/int 25) (geom/int 25) ./none ./true
+       draw_order_a
+         \ cmds=nat view=nat
+         ^ clim_residency/arena
+         = ;defs | clim_native/as_row (clim_native/value "GfxDefaultRenderingDesc" row[nat]/empty row[any]/empty)
+           clr=row[any] [0 0 0 0]
+           att=row[any] [1 (clim_render/ref_idx 1) 1 0 clr]
+           pass | clim_render/row_set defs 1 [att]
+         ; (clim_native/unit "GfxBeginRenderPass" [cmds view] [pass 0])
+         ; (clim_native/unit "GfxBindPso" [cmds pso] row[any]/empty)
+         = ;a_out | clim_residency/draw_scene ar6 cmds ["s-red-a" "s-blue" "s-red-b"]
+         ; (clim_native/unit "GfxEndRenderPass" [cmds] row[any]/empty)
+         a_out
+       ;cap_a  | clim_render/capture_offscreen dev 120 120 9 draw_order_a
+       {* px_a=_ ar7=_} cap_a
+       draw_order_b
+         \ cmds=nat view=nat
+         ^ clim_residency/arena
+         = ;defs | clim_native/as_row (clim_native/value "GfxDefaultRenderingDesc" row[nat]/empty row[any]/empty)
+           clr=row[any] [0 0 0 0]
+           att=row[any] [1 (clim_render/ref_idx 1) 1 0 clr]
+           pass | clim_render/row_set defs 1 [att]
+         ; (clim_native/unit "GfxBeginRenderPass" [cmds view] [pass 0])
+         ; (clim_native/unit "GfxBindPso" [cmds pso] row[any]/empty)
+         = ;a_out | clim_residency/draw_scene ar7 cmds ["s-blue" "s-red-a" "s-red-b"]
+         ; (clim_native/unit "GfxEndRenderPass" [cmds] row[any]/empty)
+         a_out
+       ;cap_b  | clim_render/capture_offscreen dev 120 120 9 draw_order_b
+       {* px_b=_ ar8=_} cap_b
+       ' 4. Submission-safe resource retirement: release blue at sub=10 -> stays retired while sub < 10 -> reclaimed at sub=10
+       ;ar9    | clim_residency/evict_scope ar8 "s-blue" 10
+       ;ar10   | clim_residency/release ar9 h_blue 10
+       retired_while_inflight ar10.retired_prims.len
+       ;ar11   | clim_residency/retire_completed ar10 9
+       retired_after_sub9     ar11.retired_prims.len
+       ;ar12   | clim_residency/retire_completed ar11 10
+       retired_after_sub10    ar12.retired_prims.len
+       ' 5. Explicit compaction repacks live allocations cleanly
+       ;r_g    | clim_residency/admit ar12 fonts.ctx id_green d_green
+       {* ar13=_ h_green=_} r_g
+       ;ar14   | clim_residency/compact ar13
+       ' 6. Bounded residency over 30-step stream traversal with max_resident_drawings = 8
+       ;ar_fin
+         % step=nat 0 cur=clim_residency/arena ar14
+         ^ clim_residency/arena
+         ? (ge step 30) cur
+         = col_i | medium/rgba8_linear (add 20 (mul step 6)) 100 160 255
+           d_i   | medium/fill_quad (geom/make_rect geom/zero geom/zero (geom/int 16) (geom/int 16)) col_i
+           did_i | PinHash (pin d_i)
+           sid_i | str/cat_all ["stream:" step.show]
+           ;adm  | clim_residency/admit cur fonts.ctx did_i d_i
+           {* c1=_ hi=_} adm
+           ;c2   | clim_residency/place c1 sid_i hi geom/one geom/one (geom/int step) geom/zero ./none ./true
+           ;c3   | clim_residency/enforce_budget c2 [sid_i] (add 20 step)
+           ;c4   | clim_residency/retire_completed c3 (add 20 step)
+         | _ step.inc c4
+       max_live_bounded | le ar_fin.allocs.len cfg.max_resident_drawings
+     ; (Seq px_a (Seq px_b (Seq red_off_before (Seq red_off_after
+         (Seq up_before_share (Seq up_after_share (Seq retired_while_inflight
+           (Seq retired_after_sub9 (Seq retired_after_sub10 (Seq max_live_bounded 0))))))))))
+     ; (clim_residency/destroy ar_fin)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     *
+       | testing/nat  "Unrelated resident drawing offset unchanged after new admission" red_off_before red_off_after
+       | testing/nat  "Zero allocations relocated during incremental admission" 0 ar8.stats.allocations_relocated
+       | testing/nat  "Structural sharing returns identical DrawingHandle" h_red h_red2
+       | testing/nat  "Structural sharing uploads 0 additional bytes" up_before_share up_after_share
+       | testing/nat  "Structural sharing increments drawings_shared_hits" 1 ar3.stats.drawings_shared_hits
+       | testing/true "Reordering draw_scene changes rendered overlap pixels without relocation" (not (eq px_a px_b))
+       | testing/nat  "Released allocation stays retired while submission 10 is in-flight" 1 retired_while_inflight
+       | testing/nat  "Incomplete submission 9 does NOT prematurely reclaim submission 10 range" 1 retired_after_sub9
+       | testing/nat  "Completed submission 10 reclaims retired primitive range cleanly" 0 retired_after_sub10
+       | testing/nat  "Explicit compact records 1 compaction" 1 ar14.stats.compactions
+       | testing/true "30-step stream traversal stays within max_resident_drawings <= 8" max_live_bounded
+       | testing/true "Zero GPU resource leaks after residency destroy [0 0 0]" (equal stats [0 0 0])
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "CLIM piece-table editor and ICU text analysis"
+       clim_gpu_tests/editor_checks
+     | testing/case "CLIM Metal offscreen GPU rendering"
+       clim_gpu_tests/metal_offscreen_checks
+     | testing/case "CLIM HarfBuzz typography, mode-6 glyph atlas dedup and persistent GPU arena"
+       clim_gpu_tests/glyph_atlas_and_cache_checks
+     | testing/case "CLIM M3 independent GPU residency, sharing, retirement & bounded traversal"
+       clim_gpu_tests/m3_residency_checks

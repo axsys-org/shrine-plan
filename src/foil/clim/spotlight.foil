@@ -1,0 +1,370 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/ui/theme
+-* '/clim/wm
+
+ ' Spotlight-style two/three-stage verb + Quip path + disambiguation combo-box.
+ ' Stage 1: verb ("go", "reinterpret", "inspect", "do", "modify")
+ ' Stage 2: path target supporting relative ./.., #slot, @vN, @history
+ ' Stage 3: inline picker for multi-choice reinterpret / do targets.
+
+ + clim_spotlight
+   + verb_spec
+     @ id=str label=str mnemonic=str description=str needs_stage3=bool
+
+   + parsed_path
+     @ ok=bool target=path canonical=str slot=path slot_str=str
+       version=maybe[nat] history_tab=bool error_msg=str
+
+   + stage
+     & clim_spotlight/stage/verb clim_spotlight/stage/target
+       clim_spotlight/stage/choice
+     + verb
+       @
+     + target
+       @
+     + choice
+       @
+
+   + candidate
+     @ label=str subtitle=str value=str target=path
+
+   + state
+     @ is_open=bool stage=clim_spotlight/stage query=str
+       selected_verb=str target_query=str selected_idx=nat
+       current_path=path candidates=row[clim_spotlight/candidate]
+       error_msg=str
+
+   + action
+     & clim_spotlight/action/none clim_spotlight/action/dismiss
+       clim_spotlight/action/dispatch
+     + none
+       @
+     + dismiss
+       @
+     + dispatch
+       @ verb=str parsed=clim_spotlight/parsed_path choice=maybe[str]
+
+   + verbs
+     ^ row[clim_spotlight/verb_spec]
+     [(clim_spotlight/verb_spec "go" "go" "g"
+         "Navigate to path and open its default view" ./false)
+      (clim_spotlight/verb_spec "reinterpret" "reinterpret" "r"
+         "Switch view/recipe or edit how path is presented" ./true)
+      (clim_spotlight/verb_spec "inspect" "inspect" "i"
+         "Inspect record metadata, stored fields, and history" ./false)
+      (clim_spotlight/verb_spec "do" "do" "d"
+         "Run an eligible command or Goo action on path" ./true)
+      (clim_spotlight/verb_spec "modify" "modify" "m"
+         "Open editable-slots inspector for path or #slot" ./false)]
+
+   + matching_verbs
+     \ query=str
+     ^ row[clim_spotlight/verb_spec]
+     = q  | clim_theme/trim query
+       vs clim_spotlight/verbs
+     ? (eq q.len 0) vs
+     = by_pre (\ v=clim_spotlight/verb_spec (clim_theme/starts_with_ci v.id q))
+       pref   | vs.filter(by_pre)
+     ? (gt pref.len 0) pref
+     = by_sub
+         \ v=clim_spotlight/verb_spec
+         ^ bool
+         | or (clim_theme/contains_ci v.id q)
+           (clim_theme/contains_ci v.description q)
+     | vs.filter(by_sub)
+
+   + parse_fast_verb
+     \ text=str
+     ^ maybe[{* str str}]
+     = trimmed | clim_theme/trim_left text
+     ? (clim_theme/find_byte trimmed 32)
+       > ./none ./none
+       > {./some sp=_}
+         = head    | trimmed.slice(0 sp)
+           rem_len | sub trimmed.len sp.inc
+           rest    | clim_theme/trim_left (trimmed.slice(sp.inc rem_len))
+           pred    (\ v=clim_spotlight/verb_spec (clim_theme/starts_with_ci v.id head))
+           matches | clim_spotlight/verbs.filter(pred)
+         ? (and (gt head.len 0) (eq matches.len 1))
+           | ./some (* matches.at(0).id rest)
+         ./none
+
+   + parse_version_suffix
+     \ after_at=str
+     ^ {* bool maybe[nat] bool str}
+     ? (equal after_at "history") (* ./true ./none ./true "")
+     ? (and (gt after_at.len 1)
+         (or (eq after_at.at(0) 118) (eq after_at.at(0) 86)))
+       = digits | after_at.slice(1 after_at.len.dec)
+       ? (nat/parse digits)
+         > {./some n=_} (* ./true (./some n) ./false "")
+         > ./none (* ./false ./none ./false "Invalid version suffix (use @vN or @history)")
+     (* ./false ./none ./false "Invalid version suffix (use @vN or @history)")
+
+   + resolve_rel_path
+     \ raw=str current=path
+     ^ either[str path]
+     ? (or (equal raw ".") (equal raw "./")) (./ok current)
+     ? (or (equal raw "..") (equal raw "../")) (./ok (clim_wm/parent_path current))
+     ? (clim_theme/starts_with_ci raw "../")
+       = rest | raw.slice(3 (sub raw.len 3))
+         norm | str/cat_all ["/" rest]
+       ? (path_parse norm)
+         > ./none (./err "Invalid relative path")
+         > {./some sub_p=_} (./ok ((clim_wm/parent_path current).weld(sub_p)))
+     ? (clim_theme/starts_with_ci raw "./")
+       = rest | raw.slice(2 (sub raw.len 2))
+         norm | str/cat_all ["/" rest]
+       ? (path_parse norm)
+         > ./none (./err "Invalid relative path")
+         > {./some sub_p=_} (./ok (current.weld(sub_p)))
+     ? (equal raw "/") (./ok row[iota]/empty)
+     = norm=str
+         ? (eq raw.at(0) 47) raw
+         | str/cat_all ["/" raw]
+     ? (path_parse norm)
+       > ./none (./err "Invalid Quip path")
+       > {./some p=_} (./ok p)
+
+   + parse_path_expr
+     \ raw=str current=path
+     ^ clim_spotlight/parsed_path
+     = s | clim_theme/trim raw
+       err_p
+         \ msg=str
+         ^ clim_spotlight/parsed_path
+         | clim_spotlight/parsed_path ./false row[iota]/empty "" row[iota]/empty ""
+           ./none ./false msg
+     ? (eq s.len 0) (err_p "Enter a path or pick a candidate")
+     = at_opt | clim_theme/find_byte s 64
+       before_at=str
+         ? at_opt
+           > ./none s
+           > {./some i=_} s.slice(0 i)
+       ver_res={* bool maybe[nat] bool str}
+         ? at_opt
+           > ./none (* ./true ./none ./false "")
+           > {./some i=_}
+             = after | s.slice(i.inc (sub s.len i.inc))
+             | clim_spotlight/parse_version_suffix after
+       {* v_ok=_ v_opt=_ v_hist=_ v_err=_} ver_res
+     ? (not v_ok) (err_p v_err)
+     = hash_opt | clim_theme/find_byte before_at 35
+       path_part=str
+         ? hash_opt
+           > ./none before_at
+           > {./some i=_} before_at.slice(0 i)
+       slot_res={* bool path str str}
+         ? hash_opt
+           > ./none (* ./true row[iota]/empty "" "")
+           > {./some i=_}
+             = sp | before_at.slice(i.inc (sub before_at.len i.inc))
+             ? (eq sp.len 0) (* ./false row[iota]/empty "" "Empty slot suffix after #")
+             = norm_s=str
+                 ? (eq sp.at(0) 47) sp
+                 | str/cat_all ["/" sp]
+             ? (path_parse norm_s)
+               > ./none (* ./false row[iota]/empty "" "Invalid slot path after #")
+               > {./some slp=_} (* ./true slp (clim_wm/path_str slp) "")
+       {* sl_ok=_ sl_p=_ sl_s=_ sl_err=_} slot_res
+     ? (not sl_ok) (err_p sl_err)
+     = eff_path=str
+         ? (eq path_part.len 0) "."
+         path_part
+     ? (clim_spotlight/resolve_rel_path eff_path current)
+       > {./err msg=_} (err_p msg)
+       > {./ok p=_}
+         | clim_spotlight/parsed_path ./true p (clim_wm/path_str p)
+           sl_p sl_s v_opt v_hist ""
+
+   + closed
+     ^ clim_spotlight/state
+     | clim_spotlight/state ./false (clim_spotlight/stage/verb) "" "" "" 0
+       row[iota]/empty row[clim_spotlight/candidate]/empty ""
+
+   + open
+     \ current=path cands=row[clim_spotlight/candidate]
+     ^ clim_spotlight/state
+     | clim_spotlight/state ./true (clim_spotlight/stage/verb) "" "" "" 0
+       current cands ""
+
+   + set_text
+     \ st=clim_spotlight/state text=str
+     ^ clim_spotlight/state
+     ? st.stage
+       > ./verb
+         ? (clim_spotlight/parse_fast_verb text)
+           > {./some pair=_}
+             = {* v=_ rest=_} pair
+               stg (clim_spotlight/stage/target)
+               s1  | st.set_stage(stg)
+               s2  | s1.set_selected_verb(v)
+               s3  | s2.set_target_query(rest)
+               s4  | s3.set_selected_idx(0)
+             | s4.set_error_msg("")
+           > ./none
+             = s1 | st.set_query(text)
+               s2 | s1.set_selected_idx(0)
+             | s2.set_error_msg("")
+       > ./target
+         = s1 | st.set_target_query(text)
+           s2 | s1.set_selected_idx(0)
+         | s2.set_error_msg("")
+       > ./choice
+         = s1 | st.set_query(text)
+           s2 | s1.set_selected_idx(0)
+         | s2.set_error_msg("")
+
+   + submit
+     \ st=clim_spotlight/state
+     ^ {* clim_spotlight/state clim_spotlight/action}
+     ? (not st.is_open) (* st (clim_spotlight/action/none))
+     ? st.stage
+       > ./verb
+         = ms | clim_spotlight/matching_verbs st.query
+         ? (eq ms.len 0) (* (st.set_error_msg("Unknown verb")) (clim_spotlight/action/none))
+         = idx | if (lt st.selected_idx ms.len) st.selected_idx 0
+           v   ms.at(idx).id
+           stg (clim_spotlight/stage/target)
+           s1  | st.set_stage(stg)
+           s2  | s1.set_selected_verb(v)
+           s3  | s2.set_selected_idx(0)
+         (* (s3.set_error_msg("")) (clim_spotlight/action/none))
+       > ./target
+         = parsed | clim_spotlight/parse_path_expr st.target_query st.current_path
+         ? (not parsed.ok)
+           (* (st.set_error_msg(parsed.error_msg)) (clim_spotlight/action/none))
+         (* clim_spotlight/closed
+            (clim_spotlight/action/dispatch st.selected_verb parsed ./none))
+       > ./choice
+         = parsed | clim_spotlight/parse_path_expr st.target_query st.current_path
+           ch_opt=maybe[str]
+             ? (lt st.selected_idx st.candidates.len)
+               | ./some st.candidates.at(st.selected_idx).value
+             ./none
+         (* clim_spotlight/closed
+            (clim_spotlight/action/dispatch st.selected_verb parsed ch_opt))
+
+   + drop_last_byte
+     \ s=str
+     ^ str
+     ? (eq s.len 0) ""
+     | s.slice(0 s.len.dec)
+
+   + filtered_candidates
+     \ st=clim_spotlight/state
+     ^ row[clim_spotlight/candidate]
+     = q=str
+         ? st.stage
+           > ./verb   (clim_theme/trim st.query)
+           > ./target (clim_theme/trim st.target_query)
+           > ./choice (clim_theme/trim st.query)
+     ? (eq q.len 0) st.candidates
+     = pred
+         \ c=clim_spotlight/candidate
+         ^ bool
+         | or (clim_theme/contains_ci c.label q)
+           (or (clim_theme/contains_ci c.value q)
+               (clim_theme/contains_ci c.subtitle q))
+     | st.candidates.filter(pred)
+
+   + stage3_choices
+     \ verb=str target=path
+     ^ row[clim_spotlight/candidate]
+     ? (equal verb "reinterpret")
+       [(clim_spotlight/candidate "Goo Topos" "Bilateral archival folio" "topos" target)
+        (clim_spotlight/candidate "Inspector" "Editable slots & metadata" "inspector" target)
+        (clim_spotlight/candidate "Time Split" "Side-by-side past vs live diff" "timesplit" target)
+        (clim_spotlight/candidate "Overlay Lens" "Compose /o/ lens over target" "overlay" target)]
+     [(clim_spotlight/candidate "Inspect Record" "Open floating inspector" "inspect" target)
+      (clim_spotlight/candidate "Backlinks" "Open incoming & outgoing references" "backlinks" target)
+      (clim_spotlight/candidate "Time Machine" "Browse historical versions" "time_machine" target)
+      (clim_spotlight/candidate "Copy Path" "Copy canonical Quip path" "copy" target)]
+
+   + verb_needs_stage3
+     \ verb=str
+     ^ bool
+     | or (equal verb "reinterpret") (equal verb "do")
+
+   + reduce_key
+     \ st=clim_spotlight/state code=nat
+     ^ {* clim_spotlight/state clim_spotlight/action}
+     ? (not st.is_open) (* st (clim_spotlight/action/none))
+     ' Esc (41) dismisses
+     ? (eq code 41) (* clim_spotlight/closed (clim_spotlight/action/dismiss))
+     ' Backspace (42)
+     ? (eq code 42)
+       ? st.stage
+         > ./verb
+           = nq | clim_spotlight/drop_last_byte st.query
+           (* (st.set_query(nq).set_selected_idx(0).set_error_msg(""))
+              (clim_spotlight/action/none))
+         > ./target
+           ? (eq st.target_query.len 0)
+             (* (st.set_stage((clim_spotlight/stage/verb)).set_selected_verb("").set_selected_idx(0).set_error_msg(""))
+                (clim_spotlight/action/none))
+           = nt | clim_spotlight/drop_last_byte st.target_query
+           (* (st.set_target_query(nt).set_selected_idx(0).set_error_msg(""))
+              (clim_spotlight/action/none))
+         > ./choice
+           ? (eq st.query.len 0)
+             (* (st.set_stage((clim_spotlight/stage/target)).set_selected_idx(0).set_error_msg(""))
+                (clim_spotlight/action/none))
+           = nq | clim_spotlight/drop_last_byte st.query
+           (* (st.set_query(nq).set_selected_idx(0).set_error_msg(""))
+              (clim_spotlight/action/none))
+     ' Up (82) / Down (81) navigate list
+     ? (or (eq code 81) (eq code 82))
+       = count=nat
+           ? st.stage
+             > ./verb   (clim_spotlight/matching_verbs st.query).len
+             > ./target (clim_spotlight/filtered_candidates st).len
+             > ./choice (clim_spotlight/filtered_candidates st).len
+         n   | if (gt count 0) count 1
+         nxt | if (eq code 81) (mod st.selected_idx.inc n) (mod (add st.selected_idx n.dec) n)
+       (* (st.set_selected_idx(nxt)) (clim_spotlight/action/none))
+     ' Tab (43) autocompletes verb or candidate path
+     ? (eq code 43)
+       ? st.stage
+         > ./verb (clim_spotlight/submit st)
+         > ./target
+           = fc | clim_spotlight/filtered_candidates st
+           ? (eq fc.len 0) (* st (clim_spotlight/action/none))
+           = idx | if (lt st.selected_idx fc.len) st.selected_idx 0
+             c   fc.at(idx)
+           (* (st.set_target_query(c.value).set_selected_idx(0).set_error_msg(""))
+              (clim_spotlight/action/none))
+         > ./choice (clim_spotlight/submit st)
+     ' Enter (40) submits or advances Stage 2 -> Stage 3 for reinterpret/do
+     ? (eq code 40)
+       ? st.stage
+         > ./verb (clim_spotlight/submit st)
+         > ./target
+           = fc  | clim_spotlight/filtered_candidates st
+             eff_q=str
+               ? (and (eq (clim_theme/trim st.target_query).len 0) (gt fc.len 0))
+                 = idx | if (lt st.selected_idx fc.len) st.selected_idx 0
+                 fc.at(idx).value
+               st.target_query
+             parsed | clim_spotlight/parse_path_expr eff_q st.current_path
+           ? (not parsed.ok)
+             (* (st.set_error_msg(parsed.error_msg)) (clim_spotlight/action/none))
+           ? (clim_spotlight/verb_needs_stage3 st.selected_verb)
+             = chs | clim_spotlight/stage3_choices st.selected_verb parsed.target
+               s1  | st.set_stage((clim_spotlight/stage/choice)).set_target_query(eff_q)
+               s2  | s1.set_query("").set_candidates(chs).set_selected_idx(0).set_error_msg("")
+             (* s2 (clim_spotlight/action/none))
+           (* clim_spotlight/closed
+              (clim_spotlight/action/dispatch st.selected_verb parsed ./none))
+         > ./choice
+           = fc     | clim_spotlight/filtered_candidates st
+             parsed | clim_spotlight/parse_path_expr st.target_query st.current_path
+             ch_opt=maybe[str]
+               ? (gt fc.len 0)
+                 = idx | if (lt st.selected_idx fc.len) st.selected_idx 0
+                 | ./some fc.at(idx).value
+               ./none
+           (* clim_spotlight/closed
+              (clim_spotlight/action/dispatch st.selected_verb parsed ch_opt))
+     (* st (clim_spotlight/action/none))

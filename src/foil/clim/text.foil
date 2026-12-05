@@ -1,0 +1,721 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/native
+
+ ' Native HarfBuzz shaping and ICU paragraph layout (bidi, grapheme fallback,
+ ' line breaking, visual caret movement, and multi-run selection rectangles).
+ ' Native font handles stay transient; returned paragraphs are pure Foil data.
+
+ + clim_text
+   + shaped
+     @ run=medium/glyph_run ink=geom/rect
+
+   + signed
+     \ zigzag=nat
+     ^ geom/scalar
+     = neg | eq (mod zigzag 2) 1
+       mag | div zigzag.inc 2
+     | geom/make_scalar neg mag 1
+
+   + position
+     \ p=row[any]
+     ^ geom/point
+     | geom/point
+       (clim_text/signed (clim_native/at_nat p 0))
+       (geom/negate (clim_text/signed (clim_native/at_nat p 1)))
+
+   + shape_range
+     \ font=nat font_key=str text=nat start=nat end=nat
+       direction=nat script=nat language=nat flags=nat
+     ^ clim_text/shaped
+     ? (ge start end)
+       = gr
+           | medium/glyph_run 1 text font_key direction row[any]/empty
+             row[medium/encoded_glyph]/empty (geom/point geom/zero geom/zero)
+       | clim_text/shaped gr geom/empty
+     = rng=row[any] [start end]
+       empty_feats=row[any] row[any]/empty
+       spec=row[any] [1 text rng direction script language empty_feats flags 0]
+       run_raw | clim_native/as_row
+                   (clim_native/value "FontShape" [font] [spec 0])
+       glyphs  | clim_native/at_row run_raw 1
+       gids=row[any]
+         % i=nat 0 acc=list[any] ./nil
+         ^ row[any]
+         ? (ge i glyphs.len) acc.row.rev
+         = g | clim_native/as_row glyphs.at(i)
+         | _ i.inc (list/cons[any] (clim_native/at_nat g 1) acc)
+       enc_hdr=row[any] [1 1 0]
+       enc_raw | clim_native/as_row
+                   (clim_native/value "FontEncodeGlyphs" [font] [enc_hdr gids 0])
+       items   | clim_native/at_row enc_raw 2
+     % i=nat 0 cur_x=geom/scalar geom/zero cur_y=geom/scalar geom/zero
+       enc_acc=list[medium/encoded_glyph] ./nil ink=geom/rect geom/empty
+     ^ clim_text/shaped
+     ? (ge i glyphs.len)
+       = gr
+           | medium/glyph_run 1 text font_key direction glyphs
+             enc_acc.row.rev (geom/point cur_x cur_y)
+       | clim_text/shaped gr ink
+     = glyph | clim_native/as_row glyphs.at(i)
+       item  | clim_native/as_row items.at(i)
+       adv   | clim_text/position (clim_native/at_row glyph 3)
+       off   | clim_text/position (clim_native/at_row glyph 4)
+       ox    | geom/add cur_x off.x
+       oy    | geom/add cur_y off.y
+       mat   | geom/translate ox oy
+       b_raw | clim_native/at_row item 2
+       b0    | clim_native/from_f32 (clim_native/at_nat b_raw 0)
+       b1    | clim_native/from_f32 (clim_native/at_nat b_raw 1)
+       b2    | clim_native/from_f32 (clim_native/at_nat b_raw 2)
+       b3    | clim_native/from_f32 (clim_native/at_nat b_raw 3)
+       b_sc=row[geom/scalar] [b0 b1 b2 b3]
+       is_empty_glyph | gt (clim_native/at_nat item 3) 0
+       blob  | clim_native/at_nat item 4
+       nx    | geom/add cur_x adv.x
+       ny    | geom/add cur_y adv.y
+     ? is_empty_glyph (_ i.inc nx ny enc_acc ink)
+     = g_ink | geom/box_rect b0 (geom/negate b3) b2 (geom/negate b1)
+       t_ink | geom/transform_bounds mat g_ink
+       eg    | medium/encoded_glyph mat b_sc blob
+     | _ i.inc nx ny (list/cons[medium/encoded_glyph] eg enc_acc)
+       (geom/union ink t_ink)
+
+   + face_upem
+     ' Query authoritative units_per_em from native FontGetFaceInfo (fallback 2048).
+     \ face=nat
+     ^ nat
+     = raw | clim_native/as_row (clim_native/value "FontGetFaceInfo" [face] [0])
+       u   | clim_native/at_nat raw 1
+     ? (gt u 0) u
+     2048
+
+   + shape_advances
+     ' Consolidated single-pass HarfBuzz measurement (FontShape only, no outline encoding).
+     ' Returns (row of (cluster_byte, adv_x_fu), total_adv_fu).
+     \ font=nat text_bar=nat text_len=nat direction=nat script=nat lang_bar=nat
+     ^ {* row[{* nat nat}] nat}
+     ? (eq text_len 0) (* row[{* nat nat}]/empty 0)
+     = rng=row[any] [0 text_len]
+       empty_feats=row[any] row[any]/empty
+       spec=row[any] [1 text_bar rng direction script lang_bar empty_feats 3 0]
+       run_raw | clim_native/as_row
+                   (clim_native/value "FontShape" [font] [spec 0])
+       glyphs  | clim_native/at_row run_raw 1
+     % i=nat 0 tot=nat 0 acc=list[{* nat nat}] ./nil
+     ^ {* row[{* nat nat}] nat}
+     ? (ge i glyphs.len) (* acc.row.rev tot)
+     = g   | clim_native/as_row glyphs.at(i)
+       cl  | clim_native/at_nat g 2
+       adv | clim_native/at_row g 3
+       zz  | clim_native/at_nat adv 0
+       neg | eq (mod zz 2) 1
+       mag | div zz.inc 2
+       afu | if neg 0 mag
+       nt  | if neg (if (gt tot mag) (sub tot mag) 0) (add tot mag)
+     | _ i.inc nt (list/cons[{* nat nat}] (* cl afu) acc)
+
+   + shape
+     \ font=nat font_key=str text=nat direction=nat script=nat language=nat
+     ^ clim_text/shaped
+     | clim_text/shape_range font font_key text 0 (clim_native/bar_size text)
+       direction script language 3
+
+   + drawing
+     \ sh=clim_text/shaped rgba=medium/color
+     ^ medium/drawing
+     | medium/glyphs sh.run sh.ink rgba
+
+   + label
+     \ font=nat source=str scale=geom/scalar x=geom/scalar y=geom/scalar
+       rgba=medium/color
+     ^ medium/drawing
+     = sh
+         | clim_text/shape font "DejaVuSans" (clim_native/bar_str source)
+           1 1281455214 (clim_native/bar_str "en")
+       mat | geom/matrix scale geom/zero geom/zero scale x y
+     | medium/transform mat (clim_text/drawing sh rgba)
+
+   + with_fonts
+     ! a
+     \ filenames=row[str] action={\ nat row[nat] ^ a}
+     ^ a
+     = ;ctx | clim_native/resource "FontCreate" row[nat]/empty row[any]/empty
+       faces=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i filenames.len) acc.row.rev
+         = ;bytes | ReadFile filenames.at(i)
+           ;fc    | clim_native/resource "FontOpenFace" [ctx] [bytes 0]
+         | _ i.inc (list/cons[nat] fc acc)
+       fonts=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i faces.len) acc.row.rev
+         = var_arg=row[any] [0]
+           ;fn_h  | clim_native/resource "FontOpenFont" [faces.at(i)] [var_arg]
+         | _ i.inc (list/cons[nat] fn_h acc)
+       ;res | action ctx fonts
+     ; (Seq res 0)
+     = _close_fonts=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i fonts.len) 0
+         ; (clim_native/unit "FontCloseFont" [fonts.at(i)] row[any]/empty)
+         | _ i.inc
+       _close_faces=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i faces.len) 0
+         ; (clim_native/unit "FontCloseFace" [faces.at(i)] row[any]/empty)
+         | _ i.inc
+     ; (Seq _close_fonts (Seq _close_faces
+         (clim_native/unit "FontDestroy" [ctx] row[any]/empty)))
+     res
+
+   + with_font
+     ! a
+     \ filename=str action={\ nat ^ a}
+     ^ a
+     = run
+         \ ctx=nat fonts=row[nat]
+         ^ a
+         | action fonts.at(0)
+     | clim_text/with_fonts[a] [filename] run
+
+ + clim_paragraph
+   + font_desc
+     @ handle=nat key=str units_per_em=nat
+
+   + break_point
+     @ offset=nat mandatory=bool
+
+   + visual_run
+     @ start=nat end=nat direction=nat
+
+   + script_run
+     @ start=nat end=nat script=nat
+
+   + analysis
+     @ graphemes=row[nat] breaks=row[clim_paragraph/break_point]
+       visual=row[clim_paragraph/visual_run]
+       scripts=row[clim_paragraph/script_run]
+       base_direction=nat
+
+   + piece
+     @ start=nat end=nat font_idx=nat script=nat direction=nat
+
+   + line_caret
+     @ offset=nat x=geom/scalar direction=nat
+
+   + caret_info
+     @ offset=nat x=geom/scalar y=geom/scalar height=geom/scalar
+       direction=nat line_idx=nat
+
+   + shaped_line
+     @ drawing=medium/drawing width=geom/scalar
+       carets=row[clim_paragraph/line_caret]
+       visual=row[clim_paragraph/visual_run]
+       font_keys=row[str]
+
+   + line_entry
+     @ start=nat end=nat shaped=clim_paragraph/shaped_line
+
+   + paragraph_data
+     @ version=nat bytes=nat width=geom/scalar height=geom/scalar
+       ascent=geom/scalar drawing=medium/drawing
+       lines=row[clim_paragraph/line_entry]
+       carets=row[clim_paragraph/caret_info]
+       base_direction=nat
+
+   + analyze
+     \ bytes=nat locale=nat direction=nat rng=maybe[{* nat nat}]
+     ^ clim_paragraph/analysis
+     = rng_arg=row[any]
+         ? rng
+           > ./none row[any]/empty
+           > {./some sp=_}
+             = {* s=_ e=_} sp
+             [s e]
+       raw | clim_native/as_row
+               (clim_native/value "TextAnalyze" row[nat]/empty
+                 [bytes locale direction rng_arg])
+       graphemes | clim_native/at_nats raw 1
+       brk_raw   | clim_native/at_row raw 2
+       breaks=row[clim_paragraph/break_point]
+         % i=nat 0 acc=list[clim_paragraph/break_point] ./nil
+         ^ row[clim_paragraph/break_point]
+         ? (ge i brk_raw.len) acc.row.rev
+         = b | clim_native/as_row brk_raw.at(i)
+           bp | clim_paragraph/break_point
+                  (clim_native/at_nat b 0) (gt (clim_native/at_nat b 1) 0)
+         | _ i.inc (list/cons[clim_paragraph/break_point] bp acc)
+       vis_raw | clim_native/at_row raw 3
+       visual=row[clim_paragraph/visual_run]
+         % i=nat 0 acc=list[clim_paragraph/visual_run] ./nil
+         ^ row[clim_paragraph/visual_run]
+         ? (ge i vis_raw.len) acc.row.rev
+         = v | clim_native/as_row vis_raw.at(i)
+           vr | clim_paragraph/visual_run
+                  (clim_native/at_nat v 0) (clim_native/at_nat v 1)
+                  (clim_native/at_nat v 2)
+         | _ i.inc (list/cons[clim_paragraph/visual_run] vr acc)
+       scr_raw | clim_native/at_row raw 4
+       scripts=row[clim_paragraph/script_run]
+         % i=nat 0 acc=list[clim_paragraph/script_run] ./nil
+         ^ row[clim_paragraph/script_run]
+         ? (ge i scr_raw.len) acc.row.rev
+         = sc | clim_native/as_row scr_raw.at(i)
+           sr | clim_paragraph/script_run
+                  (clim_native/at_nat sc 0) (clim_native/at_nat sc 1)
+                  (clim_native/at_nat sc 2)
+         | _ i.inc (list/cons[clim_paragraph/script_run] sr acc)
+       base_dir | clim_native/at_nat raw 5
+     | clim_paragraph/analysis graphemes breaks visual scripts base_dir
+
+   + bounded_nats
+     \ points=row[nat] start=nat end=nat
+     ^ row[nat]
+     = keep (\ x=nat (and (ge x start) (le x end)))
+     | points.filter(keep)
+
+   + script_at
+     \ an=clim_paragraph/analysis offset=nat
+     ^ nat
+     % i=nat 0
+     ^ nat
+     ? (ge i an.scripts.len) 1517910393
+     = r an.scripts.at(i)
+     ? (and (le r.start offset) (lt offset r.end)) r.script
+     | _ i.inc
+
+   + font_for
+     \ fonts=row[clim_paragraph/font_desc] bytes=nat start=nat end=nat
+       direction=nat script=nat language=nat
+     ^ nat
+     % idx=nat 0
+     ^ nat
+     ? (ge idx.inc fonts.len) idx
+     = f fonts.at(idx)
+       rng=row[any] [start end]
+       ef=row[any] row[any]/empty
+       spec=row[any] [1 bytes rng direction script language ef 0 0]
+       probe | clim_native/as_row
+                 (clim_native/value "FontShape" [f.handle] [spec 0])
+       gs    | clim_native/at_row probe 1
+       all_ok=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i gs.len) ./true
+         = g | clim_native/as_row gs.at(i)
+         ? (eq (clim_native/at_nat g 1) 0) ./false
+         | _ i.inc
+     ? all_ok idx
+     | _ idx.inc
+
+   + pieces_for_run
+     \ fonts=row[clim_paragraph/font_desc] bytes=nat an=clim_paragraph/analysis
+       run=clim_paragraph/visual_run language=nat
+     ^ row[clim_paragraph/piece]
+     = pts | clim_paragraph/bounded_nats an.graphemes run.start run.end
+     ? (le pts.len 1) row[clim_paragraph/piece]/empty
+     = chunks=row[clim_paragraph/piece]
+         % i=nat 0 acc=row[clim_paragraph/piece] row[clim_paragraph/piece]/empty
+         ^ row[clim_paragraph/piece]
+         ? (ge i.inc pts.len) acc
+         = s   pts.at(i)
+           e   pts.at(i.inc)
+           sc  | clim_paragraph/script_at an s
+           fi  | clim_paragraph/font_for fonts bytes s e run.direction sc language
+         ? (gt acc.len 0)
+           = last acc.at(acc.len.dec)
+           ? (and (eq last.font_idx fi) (eq last.script sc))
+             = upd | last.set_end(e)
+               nxt | (acc.take(acc.len.dec)).snoc(upd)
+             | _ i.inc nxt
+           = pc | clim_paragraph/piece s e fi sc run.direction
+           | _ i.inc (acc.snoc(pc))
+         = pc | clim_paragraph/piece s e fi sc run.direction
+         | _ i.inc (acc.snoc(pc))
+     ? (eq run.direction 2) chunks.rev
+     chunks
+
+   + visible_end
+     \ bytes=nat start=nat end=nat
+     ^ nat
+     % cur=nat end
+     ^ nat
+     = cnt | sub cur start
+     ? (eq cnt 0) cur
+     = b1 | load8 cur.dec bytes
+     ? (or (or (eq b1 10) (eq b1 11)) (or (eq b1 12) (eq b1 13)))
+       | _ cur.dec
+     ? (and (ge cnt 2) (and (eq (load8 (sub cur 2) bytes) 194) (eq b1 133)))
+       | sub cur 2
+     ? (and (ge cnt 3) (and (eq (load8 (sub cur 3) bytes) 226)
+         (and (eq (load8 (sub cur 2) bytes) 128)
+           (or (eq b1 168) (eq b1 169)))))
+       | sub cur 3
+     cur
+
+   + glyph_width
+     \ glyph=row[any] scale=geom/scalar
+     ^ geom/scalar
+     = adv | clim_native/at_row glyph 3
+     | geom/mul scale (clim_text/signed (clim_native/at_nat adv 0))
+
+   + cluster_carets
+     \ font=clim_paragraph/font_desc direction=nat scale=geom/scalar
+       source_bounds=row[nat] piece_end=nat glyphs=row[any] origin=geom/scalar
+     ^ row[clim_paragraph/line_caret]
+     = groups=row[{* nat row[any]}]
+         % i=nat 0 acc=row[{* nat row[any]}] row[{* nat row[any]}]/empty
+         ^ row[{* nat row[any]}]
+         ? (ge i glyphs.len) acc
+         = g  | clim_native/as_row glyphs.at(i)
+           cl | clim_native/at_nat g 2
+         ? (gt acc.len 0)
+           = {* lc=_ lg=_} acc.at(acc.len.dec)
+           ? (eq lc cl)
+             = pair (* lc (lg.snoc(glyphs.at(i))))
+             | _ i.inc ((acc.take(acc.len.dec)).snoc(pair))
+           = pair (* cl [glyphs.at(i)])
+           | _ i.inc (acc.snoc(pair))
+         = pair (* cl [glyphs.at(i)])
+         | _ i.inc (acc.snoc(pair))
+       clusters=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i groups.len) acc.row.rev
+         = {* cl=_ _} groups.at(i)
+         | _ i.inc (list/cons[nat] cl acc)
+     % gi=nat 0 cur_x=geom/scalar origin out=list[clim_paragraph/line_caret] ./nil
+     ^ row[clim_paragraph/line_caret]
+     ? (ge gi groups.len) out.row.rev
+     = {* start=_ grp=_} groups.at(gi)
+       end=nat
+         % ci=nat 0 best=nat piece_end
+         ^ nat
+         ? (ge ci clusters.len) best
+         = c clusters.at(ci)
+         ? (and (gt c start) (lt c best)) (_ ci.inc c)
+         | _ ci.inc best
+       bds | clim_paragraph/bounded_nats source_bounds start end
+       width=geom/scalar
+         % i=nat 0 s=geom/scalar geom/zero
+         ^ geom/scalar
+         ? (ge i grp.len) (geom/abs s)
+         = g | clim_native/as_row grp.at(i)
+         | _ i.inc (geom/add s (clim_paragraph/glyph_width g scale))
+       carets=row[geom/scalar]
+         ? (and (eq grp.len 1) (gt bds.len 2))
+           = g0  | clim_native/as_row grp.at(0)
+             gid | clim_native/at_nat g0 1
+             raw | clim_native/as_row
+                     (clim_native/value "FontGlyphCarets" [font.handle]
+                       [direction gid 0])
+             cs  | clim_native/at_nats raw 1
+           % i=nat 0 ca=list[geom/scalar] ./nil
+           ^ row[geom/scalar]
+           ? (ge i cs.len) ca.row.rev
+           = cv | geom/mul scale (clim_text/signed cs.at(i))
+           | _ i.inc (list/cons[geom/scalar] cv ca)
+         row[geom/scalar]/empty
+       next_out=list[clim_paragraph/line_caret]
+         % i=nat 0 acc=list[clim_paragraph/line_caret] out
+         ^ list[clim_paragraph/line_caret]
+         ? (ge i bds.len) acc
+         = logical | if (eq direction 2) (sub bds.len.dec i) i
+           off=geom/scalar
+             ? (eq i 0) geom/zero
+             ? (eq i.inc bds.len) width
+             ? (eq carets.len (sub bds.len 2)) (geom/abs carets.at(i.dec))
+             | geom/mul width (geom/make_scalar ./false i bds.len.dec)
+           lc | clim_paragraph/line_caret bds.at(logical) (geom/add cur_x off)
+                  direction
+         | _ i.inc (list/cons[clim_paragraph/line_caret] lc acc)
+     | _ gi.inc (geom/add cur_x width) next_out
+
+   + shape_line
+     \ fonts=row[clim_paragraph/font_desc] full=nat start=nat end=nat
+       size=geom/scalar rgba=medium/color language=nat base_dir=nat
+     ^ clim_paragraph/shaped_line
+     = bytes    | clim_native/slice full start end
+       loc_an   | clim_paragraph/analyze bytes language base_dir ./none
+       vis_an   | clim_paragraph/analyze full language base_dir (./some (* start end))
+       visual   vis_an.visual
+       all_pcs=row[clim_paragraph/piece]
+         % ri=nat 0 acc=row[clim_paragraph/piece] row[clim_paragraph/piece]/empty
+         ^ row[clim_paragraph/piece]
+         ? (ge ri visual.len) acc
+         = vr    visual.at(ri)
+           lrun  | clim_paragraph/visual_run
+                     (sub vr.start start) (sub vr.end start) vr.direction
+           pcs   | clim_paragraph/pieces_for_run fonts bytes loc_an lrun language
+         | _ ri.inc (acc.weld(pcs))
+       blen | clim_native/bar_size bytes
+     % pi=nat 0 cur_x=geom/scalar geom/zero drws=list[medium/drawing] ./nil
+       carets=list[clim_paragraph/line_caret] ./nil fkeys=list[str] ./nil
+     ^ clim_paragraph/shaped_line
+     ? (ge pi all_pcs.len)
+       | clim_paragraph/shaped_line (medium/group drws.row.rev) cur_x
+         carets.row.rev visual fkeys.row.rev
+     = pc    all_pcs.at(pi)
+       font  fonts.at(pc.font_idx)
+       scale | geom/div size (geom/int font.units_per_em)
+       f0    | if (eq pc.start 0) 1 0
+       f1    | if (eq pc.end blen) 2 0
+       sh    | clim_text/shape_range font.handle font.key bytes pc.start pc.end
+                 pc.direction pc.script language (add f0 f1)
+       width | geom/abs (geom/mul scale sh.run.advance.x)
+       mat   | geom/matrix scale geom/zero geom/zero scale cur_x geom/zero
+       drw   | medium/transform mat (clim_text/drawing sh rgba)
+       cs    | clim_paragraph/cluster_carets font pc.direction scale
+                 loc_an.graphemes pc.end sh.run.glyphs cur_x
+       next_carets=list[clim_paragraph/line_caret]
+         % ci=nat 0 ca=list[clim_paragraph/line_caret] carets
+         ^ list[clim_paragraph/line_caret]
+         ? (ge ci cs.len) ca
+         = c cs.at(ci)
+           off_s   | add start c.offset
+           shifted | c.set_offset(off_s)
+         | _ ci.inc (list/cons[clim_paragraph/line_caret] shifted ca)
+     | _ pi.inc (geom/add cur_x width)
+       (list/cons[medium/drawing] drw drws) next_carets
+       (list/cons[str] font.key fkeys)
+
+   + measure_line
+     \ fonts=row[clim_paragraph/font_desc] full=nat start=nat end=nat
+       size=geom/scalar language=nat base_dir=nat
+     ^ geom/scalar
+     = bytes  | clim_native/slice full start end
+       loc_an | clim_paragraph/analyze bytes language base_dir ./none
+       vis_an | clim_paragraph/analyze full language base_dir (./some (* start end))
+       visual vis_an.visual
+       blen   | clim_native/bar_size bytes
+     % ri=nat 0 tot=geom/scalar geom/zero
+     ^ geom/scalar
+     ? (ge ri visual.len) tot
+     = vr   visual.at(ri)
+       lrun | clim_paragraph/visual_run
+                (sub vr.start start) (sub vr.end start) vr.direction
+       pcs  | clim_paragraph/pieces_for_run fonts bytes loc_an lrun language
+       run_w=geom/scalar
+         % pi=nat 0 rw=geom/scalar geom/zero
+         ^ geom/scalar
+         ? (ge pi pcs.len) rw
+         = pc   pcs.at(pi)
+           font fonts.at(pc.font_idx)
+           f0   | if (eq pc.start 0) 1 0
+           f1   | if (eq pc.end blen) 2 0
+           rng=row[any] [pc.start pc.end]
+           ef=row[any] row[any]/empty
+           spec=row[any] [1 bytes rng pc.direction pc.script language ef (add f0 f1) 0]
+           raw  | clim_native/as_row
+                    (clim_native/value "FontShape" [font.handle] [spec 0])
+           gs   | clim_native/at_row raw 1
+           adv_sum=geom/scalar
+             % gi=nat 0 s=geom/scalar geom/zero
+             ^ geom/scalar
+             ? (ge gi gs.len) s
+             = g   | clim_native/as_row gs.at(gi)
+               adv | clim_native/at_row g 3
+             | _ gi.inc (geom/add s (clim_text/signed (clim_native/at_nat adv 0)))
+           pw | geom/abs (geom/mul (geom/div size (geom/int font.units_per_em)) adv_sum)
+         | _ pi.inc (geom/add rw pw)
+     | _ ri.inc (geom/add tot run_w)
+
+   + paragraph
+     \ fonts=row[clim_paragraph/font_desc] bytes=nat width=geom/scalar
+       size=geom/scalar line_height=geom/scalar rgba=medium/color
+       language=nat direction=nat
+     ^ clim_paragraph/paragraph_data
+     = an     | clim_paragraph/analyze bytes language direction ./none
+       length | clim_native/bar_size bytes
+       shape_span
+         \ s=nat e=nat
+         ^ clim_paragraph/shaped_line
+         = stop | clim_paragraph/visible_end bytes s e
+         | clim_paragraph/shape_line fonts bytes s stop size rgba language direction
+       meas_span
+         \ s=nat e=nat
+         ^ geom/scalar
+         = stop | clim_paragraph/visible_end bytes s e
+         | clim_paragraph/measure_line fonts bytes s stop size language direction
+       choose_end
+         \ s=nat cands=row[nat]
+         ^ maybe[nat]
+         % i=nat 0 best=maybe[nat] ./none
+         ^ maybe[nat]
+         ? (ge i cands.len) best
+         = e cands.at(i)
+         ? (geom/le (meas_span s e) width) (_ i.inc (./some e))
+         best
+       next_line
+         \ s=nat
+         ^ clim_paragraph/line_entry
+         = limit=nat
+             % i=nat 0
+             ^ nat
+             ? (ge i an.breaks.len) length
+             = b an.breaks.at(i)
+             ? (and b.mandatory (gt b.offset s)) b.offset
+             | _ i.inc
+           cands=row[nat]
+             % i=nat 0 acc=list[nat] ./nil
+             ^ row[nat]
+             ? (ge i an.breaks.len) acc.row.rev
+             = off an.breaks.at(i).offset
+             ? (and (gt off s) (le off limit)) (_ i.inc (list/cons[nat] off acc))
+             | _ i.inc acc
+         ? (choose_end s cands)
+           > {./some e=_} (clim_paragraph/line_entry s e (shape_span s e))
+           > ./none
+             = first_cand | if (gt cands.len 0) cands.at(0) length
+               gs=row[nat]
+                 % i=nat 0 acc=list[nat] ./nil
+                 ^ row[nat]
+                 ? (ge i an.graphemes.len) acc.row.rev
+                 = g an.graphemes.at(i)
+                 ? (and (gt g s) (le g first_cand))
+                   | _ i.inc (list/cons[nat] g acc)
+                 | _ i.inc acc
+               end=nat
+                 ? (choose_end s gs)
+                   > {./some e=_} e
+                   > ./none (if (gt gs.len 0) gs.at(0) length)
+             | clim_paragraph/line_entry s end (shape_span s end)
+       body_lines=row[clim_paragraph/line_entry]
+         ? (eq length 0)
+           [(clim_paragraph/line_entry 0 0 (shape_span 0 0))]
+         % s=nat 0 acc=list[clim_paragraph/line_entry] ./nil
+         ^ row[clim_paragraph/line_entry]
+         ? (ge s length) acc.row.rev
+         = ln | next_line s
+         | _ ln.end (list/cons[clim_paragraph/line_entry] ln acc)
+       trailing_hard=bool
+         ? (or (eq length 0) (eq an.breaks.len 0)) ./false
+         an.breaks.at(an.breaks.len.dec).mandatory
+       lines=row[clim_paragraph/line_entry]
+         ? trailing_hard
+           = tail_ln | clim_paragraph/line_entry length length
+                         (shape_span length length)
+           | body_lines.snoc(tail_ln)
+         body_lines
+       ascent=geom/scalar
+         % i=nat 0 mx=geom/scalar geom/zero
+         ^ geom/scalar
+         ? (ge i fonts.len) mx
+         = f   fonts.at(i)
+           raw | clim_native/as_row
+                   (clim_native/value "FontFontMetrics" [f.handle] row[any]/empty)
+           asc | geom/mul (geom/div size (geom/int f.units_per_em))
+                   (clim_text/signed (clim_native/at_nat raw 3))
+         | _ i.inc (geom/max mx asc)
+       drws=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i lines.len) acc.row.rev
+         = y | geom/add ascent (geom/mul line_height (geom/int i))
+           d | medium/transform (geom/translate geom/zero y)
+                 lines.at(i).shaped.drawing
+         | _ i.inc (list/cons[medium/drawing] d acc)
+       carets=row[clim_paragraph/caret_info]
+         % i=nat 0 acc=list[clim_paragraph/caret_info] ./nil
+         ^ row[clim_paragraph/caret_info]
+         ? (ge i lines.len) acc.row.rev
+         = ln lines.at(i)
+           y  | geom/mul line_height (geom/int i)
+           mapped=row[clim_paragraph/caret_info]
+             % ci=nat 0 ca=list[clim_paragraph/caret_info] ./nil
+             ^ row[clim_paragraph/caret_info]
+             ? (ge ci ln.shaped.carets.len) ca.row.rev
+             = lc ln.shaped.carets.at(ci)
+               ci_v | clim_paragraph/caret_info lc.offset lc.x y line_height
+                        lc.direction i
+             | _ ci.inc (list/cons[clim_paragraph/caret_info] ci_v ca)
+           has_start=bool
+             % ci=nat 0
+             ^ bool
+             ? (ge ci mapped.len) ./false
+             ? (eq mapped.at(ci).offset ln.start) ./true
+             | _ ci.inc
+           anchored=row[clim_paragraph/caret_info]
+             ? has_start mapped
+             = c0 | clim_paragraph/caret_info ln.start geom/zero y line_height 1 i
+             | mapped.cons(c0)
+           has_end=bool
+             % ci=nat 0
+             ^ bool
+             ? (ge ci anchored.len) ./false
+             ? (eq anchored.at(ci).offset ln.end) ./true
+             | _ ci.inc
+           full_line=row[clim_paragraph/caret_info]
+             ? has_end anchored
+             = last_x=geom/scalar
+                 ? (gt anchored.len 0) anchored.at(anchored.len.dec).x
+                 geom/zero
+               last_d=nat
+                 ? (gt anchored.len 0) anchored.at(anchored.len.dec).direction
+                 1
+               ce | clim_paragraph/caret_info ln.end last_x y line_height last_d i
+             | anchored.snoc(ce)
+           next_acc=list[clim_paragraph/caret_info]
+             % ci=nat 0 out=list[clim_paragraph/caret_info] acc
+             ^ list[clim_paragraph/caret_info]
+             ? (ge ci full_line.len) out
+             | _ ci.inc (list/cons[clim_paragraph/caret_info] full_line.at(ci) out)
+         | _ i.inc next_acc
+       tot_h | geom/mul line_height (geom/int lines.len)
+     | clim_paragraph/paragraph_data 1 bytes width tot_h ascent
+       (medium/group drws) lines carets an.base_direction
+
+   + caret
+     \ p=clim_paragraph/paragraph_data offset=nat
+     ^ row[clim_paragraph/caret_info]
+     = keep (\ c=clim_paragraph/caret_info (eq c.offset offset))
+     | p.carets.filter(keep)
+
+   + hit
+     \ p=clim_paragraph/paragraph_data pt=geom/point
+     ^ maybe[clim_paragraph/caret_info]
+     = on_line
+         \ c=clim_paragraph/caret_info
+         ^ bool
+         | and (geom/le c.y pt.y) (geom/lt pt.y (geom/add c.y c.height))
+       cands | p.carets.filter(on_line)
+     ? (eq cands.len 0) ./none
+     % i=nat 1 best=clim_paragraph/caret_info cands.at(0)
+     ^ maybe[clim_paragraph/caret_info]
+     ? (ge i cands.len) (./some best)
+     = nxt cands.at(i)
+       d_nxt  | geom/abs (geom/sub nxt.x pt.x)
+       d_best | geom/abs (geom/sub best.x pt.x)
+     ? (geom/lt d_nxt d_best) (_ i.inc nxt)
+     | _ i.inc best
+
+   + selection
+     \ p=clim_paragraph/paragraph_data start=nat end=nat
+     ^ row[geom/rect]
+     ? (or (gt start end)
+         (or (eq (clim_paragraph/caret p start).len 0)
+             (eq (clim_paragraph/caret p end).len 0)))
+       ; (Throw "invalid-selection-boundary")
+       row[geom/rect]/empty
+     ? (eq start end) row[geom/rect]/empty
+     % i=nat 0 acc=list[geom/rect] ./nil
+     ^ row[geom/rect]
+     ? (ge i.inc p.carets.len) acc.row.rev
+     = a p.carets.at(i)
+       b p.carets.at(i.inc)
+       low  | if (lt a.offset b.offset) a.offset b.offset
+       high | if (gt a.offset b.offset) a.offset b.offset
+       ok
+         | and (and (eq a.line_idx b.line_idx) (eq a.direction b.direction))
+           (and (geom/lt a.x b.x) (and (ge low start) (le high end)))
+     ? ok
+       = r | geom/make_rect a.x a.y (geom/sub b.x a.x) a.height
+       | _ i.inc (list/cons[geom/rect] r acc)
+     | _ i.inc acc

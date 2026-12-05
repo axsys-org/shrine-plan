@@ -1,0 +1,657 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+
+ ' Immutable output records, persistent compressed extent index,
+ ' and incremental redisplay diff / damage / bounded LRU cache.
+
+ + clim_records
+   + annotation
+     @ key=str value=any
+
+   + record
+     @ key=any matrix=geom/matrix clip=maybe[geom/rect]
+       drawing=medium/drawing children=row[clim_records/record]
+       layout=geom/rect ink=geom/rect hit=maybe[geom/rect]
+       annotations=row[clim_records/annotation]
+
+   + traversed
+     @ path=row[any] record=clim_records/record world=geom/matrix
+
+   + hit_result
+     @ path=row[any] record=clim_records/record local=geom/point
+
+   + drawing
+     \ rec=clim_records/record
+     ^ medium/drawing
+     = child_drawings rec.children.map(clim_records/drawing)
+       content        | medium/group (child_drawings.cons(rec.drawing))
+       clipped=medium/drawing
+         ? rec.clip
+           > ./none content
+           > {./some r=_} (medium/clip r content)
+     | medium/transform rec.matrix clipped
+
+   + check_unique_keys
+     \ children=row[clim_records/record]
+     ^ nat
+     % i=nat 0
+     ^ nat
+     ? (ge i children.len) 0
+     = k children.at(i).key
+     = dup=bool
+         % j=nat 0
+         ^ bool
+         ? (ge j i) ./false
+         ? (equal k children.at(j).key) ./true
+         | _ j.inc
+     ? dup
+       ; (Throw (* "duplicate-record-key" k))
+       0
+     | _ i.inc
+
+   + make
+     \ key=any matrix=geom/matrix clip=maybe[geom/rect]
+       drw=medium/drawing children=row[clim_records/record]
+       layout=geom/rect hit=maybe[geom/rect]
+       annotations=row[clim_records/annotation]
+     ^ clim_records/record
+     ; (clim_records/check_unique_keys children)
+     = child_drawings children.map(clim_records/drawing)
+       content        | medium/group (child_drawings.cons(drw))
+       clipped=medium/drawing
+         ? clip
+           > ./none content
+           > {./some r=_} (medium/clip r content)
+       ink | medium/bounds clipped
+     | clim_records/record key matrix clip drw children layout ink hit annotations
+
+   + simple
+     \ key=any drw=medium/drawing children=row[clim_records/record]
+       layout=geom/rect annotations=row[clim_records/annotation]
+     ^ clim_records/record
+     | clim_records/make key geom/identity ./none drw children layout ./none
+       annotations
+
+   + replay
+     \ rec=clim_records/record viewport=geom/rect
+     ^ medium/drawing
+     | medium/clip viewport (clim_records/drawing rec)
+
+   + find_relative
+     \ node=clim_records/record pax=row[any] idx=nat
+     ^ maybe[clim_records/record]
+     ? (ge idx pax.len) (./some node)
+     = want pax.at(idx)
+     % i=nat 0
+     ^ maybe[clim_records/record]
+     ? (ge i node.children.len) ./none
+     = child node.children.at(i)
+     ? (equal child.key want)
+       | clim_records/find_relative child pax idx.inc
+     | _ i.inc
+
+   + find
+     \ root=clim_records/record pax=row[any]
+     ^ maybe[clim_records/record]
+     ? (eq pax.len 0) ./none
+     ? (equal root.key pax.at(0))
+       | clim_records/find_relative root pax 1
+     ./none
+
+   + extract
+     \ root=clim_records/record pax=row[any]
+     ^ maybe[clim_records/record]
+     ? (clim_records/find root pax)
+       > ./none ./none
+       > {./some found=_} (./some (found.set_matrix(geom/identity)))
+
+   + walk_acc
+     \ parent=geom/matrix pax=row[any] node=clim_records/record
+       acc=list[clim_records/traversed]
+     ^ list[clim_records/traversed]
+     = here  | pax.snoc(node.key)
+       world | geom/compose parent node.matrix
+       acc1  | list/cons[clim_records/traversed]
+                 (clim_records/traversed here node world) acc
+     % i=nat 0 out=list[clim_records/traversed] acc1
+     ^ list[clim_records/traversed]
+     ? (ge i node.children.len) out
+     | _ i.inc (clim_records/walk_acc world here node.children.at(i) out)
+
+   + traverse
+     \ root=clim_records/record
+     ^ row[clim_records/traversed]
+     | (clim_records/walk_acc geom/identity row[any]/empty root ./nil).row.rev
+
+   + hits_acc
+     \ parent=geom/matrix pax=row[any] pt=geom/point node=clim_records/record
+       acc=list[clim_records/hit_result]
+     ^ list[clim_records/hit_result]
+     = world | geom/compose parent node.matrix
+     ? (geom/inverse world)
+       > ./none acc
+       > {./some inv=_}
+         = p    | geom/apply inv pt
+           here | pax.snoc(node.key)
+           clipped_out=bool
+             ? node.clip
+               > ./none ./false
+               > {./some cr=_} (not (geom/contains cr p))
+         ? clipped_out acc
+         = after_kids=list[clim_records/hit_result]
+             % i=nat node.children.len out=list[clim_records/hit_result] acc
+             ^ list[clim_records/hit_result]
+             ? (eq i 0) out
+             = idx i.dec
+             | _ idx
+               (clim_records/hits_acc world here pt node.children.at(idx) out)
+           hit_rect=geom/rect
+             ? node.hit
+               > ./none node.layout
+               > {./some hr=_} hr
+         ? (geom/contains hit_rect p)
+           | list/cons[clim_records/hit_result]
+             (clim_records/hit_result here node p) after_kids
+         after_kids
+
+   + hit
+     \ root=clim_records/record pt=geom/point
+     ^ row[clim_records/hit_result]
+     | (clim_records/hits_acc geom/identity row[any]/empty pt root ./nil).row.rev
+
+   ' ---- M1 Authoritative Output Records (doc/clim.md §7.4, §8) ----
+
+   + extent_info
+     & clim_records/extent_info/exact clim_records/extent_info/estimated
+       clim_records/extent_info/unknown clim_records/extent_info/unbounded
+     + exact
+       @ width=geom/scalar height=geom/scalar
+     + estimated
+       @ width=geom/scalar height=geom/scalar
+     + unknown
+       @
+     + unbounded
+       @
+
+   + presentation_ref
+     @ id=str kind=str bounds=geom/rect payload=str
+
+   + output_record
+     @ identity=str content_id=str extent=clim_records/extent_info
+       self_bounds=maybe[geom/rect]
+       self_drawing=maybe[pin[medium/drawing]]
+       drawing_id=nat
+       presentations=row[clim_records/presentation_ref]
+       children=row[clim_records/output_record]
+
+   + positioned_record
+     @ record=clim_records/output_record
+       matrix=geom/matrix
+       clip=maybe[geom/rect]
+
+   + positioned_hit
+     @ path=row[str]
+       record=clim_records/output_record
+       presentation=maybe[clim_records/presentation_ref]
+       local=geom/point
+
+   + drawing_id_of
+     \ drw=maybe[pin[medium/drawing]]
+     ^ nat
+     ? drw
+       > ./none 0
+       > {./some p=_} (PinHash p)
+
+   + pin_drawing
+     \ drw=medium/drawing
+     ^ maybe[pin[medium/drawing]]
+     ? (equal drw medium/empty) ./none
+     | ./some (pin drw)
+
+   + make_output
+     ' O(1) authoritative output record constructor: never traverses children
+     ' and never calls medium/bounds. Finite drawing_id comes from PinHash.
+     \ identity=str content_id=str extent=clim_records/extent_info
+       self_bounds=maybe[geom/rect]
+       self_drawing=maybe[pin[medium/drawing]]
+       presentations=row[clim_records/presentation_ref]
+       children=row[clim_records/output_record]
+     ^ clim_records/output_record
+     | clim_records/output_record identity content_id extent self_bounds
+         self_drawing (clim_records/drawing_id_of self_drawing)
+         presentations children
+
+   + output_record_drawing
+     \ rec=clim_records/output_record
+     ^ medium/drawing
+     = own=medium/drawing
+         ? rec.self_drawing
+           > ./none medium/empty
+           > {./some p=_} (medium/drawing/pinned p)
+     ? (eq rec.children.len 0) own
+     = kids | rec.children.map(clim_records/output_record_drawing)
+     ? rec.self_drawing
+       > ./none (medium/group kids)
+       > {./some _} (medium/group (kids.cons(own)))
+
+   + positioned_drawing
+     \ pr=clim_records/positioned_record
+     ^ medium/drawing
+     = raw | clim_records/output_record_drawing pr.record
+       clipped=medium/drawing
+         ? pr.clip
+           > ./none raw
+           > {./some r=_} (medium/clip r raw)
+     | medium/transform pr.matrix clipped
+
+   + hit_output_acc
+     \ world=geom/matrix pax=row[str] pt=geom/point rec=clim_records/output_record
+       acc=list[clim_records/positioned_hit]
+     ^ list[clim_records/positioned_hit]
+     ? (geom/inverse world)
+       > ./none acc
+       > {./some inv=_}
+         = p    | geom/apply inv pt
+           here | pax.snoc(rec.identity)
+           ' Check children in reverse paint order (topmost first).
+           after_kids=list[clim_records/positioned_hit]
+             % i=nat rec.children.len out=list[clim_records/positioned_hit] acc
+             ^ list[clim_records/positioned_hit]
+             ? (eq i 0) out
+             = idx i.dec
+             | _ idx (clim_records/hit_output_acc world here pt rec.children.at(idx) out)
+           ' Check record's presentations in reverse order (later wins).
+           after_pres=list[clim_records/positioned_hit]
+             % i=nat rec.presentations.len out=list[clim_records/positioned_hit] after_kids
+             ^ list[clim_records/positioned_hit]
+             ? (eq i 0) out
+             = idx i.dec
+               pr  rec.presentations.at(idx)
+             ? (geom/contains pr.bounds p)
+               | _ idx (list/cons[clim_records/positioned_hit]
+                   (clim_records/positioned_hit here rec (./some pr) p) out)
+             | _ idx out
+         ? rec.self_bounds
+           > ./none after_pres
+           > {./some sb=_}
+             ? (geom/contains sb p)
+               | list/cons[clim_records/positioned_hit]
+                   (clim_records/positioned_hit here rec ./none p) after_pres
+             after_pres
+
+   + hit_positioned
+     ' Hit-test authoritative positioned records in reverse paint order,
+     ' honoring transforms, clipping, nested children, and presentation precedence.
+     \ recs=row[clim_records/positioned_record] pt=geom/point
+     ^ row[clim_records/positioned_hit]
+     = hits=list[clim_records/positioned_hit]
+         % i=nat recs.len out=list[clim_records/positioned_hit] ./nil
+         ^ list[clim_records/positioned_hit]
+         ? (eq i 0) out
+         = idx i.dec
+           pr  recs.at(idx)
+         ? (geom/inverse pr.matrix)
+           > ./none (_ idx out)
+           > {./some inv=_}
+             = p | geom/apply inv pt
+               clipped_out=bool
+                 ? pr.clip
+                   > ./none ./false
+                   > {./some cr=_} (not (geom/contains cr p))
+             ? clipped_out (_ idx out)
+             | _ idx (clim_records/hit_output_acc pr.matrix row[str]/empty pt pr.record out)
+     | hits.row.rev
+
+   + hit_positioned_first
+     \ recs=row[clim_records/positioned_record] pt=geom/point
+     ^ maybe[clim_records/positioned_hit]
+     = all | clim_records/hit_positioned recs pt
+     ? (eq all.len 0) ./none
+     | ./some all.at(0)
+
+ + clim_extents
+   ' Persistent compressed extent index: O(1) uniform storage, O(log N) updates.
+   + tree
+     & clim_extents/tree/uniform clim_extents/tree/branch
+     + uniform
+       @ count=nat height=geom/scalar
+     + branch
+       @ count=nat total=geom/scalar
+         left=clim_extents/tree right=clim_extents/tree
+
+   + count
+     \ t=clim_extents/tree
+     ^ nat
+     ? t
+       > {./uniform c=_ _} c
+       > {./branch c=_ _ _ _} c
+
+   + total
+     \ t=clim_extents/tree
+     ^ geom/scalar
+     ? t
+       > {./uniform c=_ h=_} (geom/mul (geom/int c) h)
+       > {./branch _ tot=_ _ _} tot
+
+   + make_uniform
+     \ n=nat height=geom/scalar
+     ^ clim_extents/tree
+     ? height.negative
+       ; (Throw "invalid-extents")
+       | clim_extents/tree/uniform 0 geom/zero
+     | clim_extents/tree/uniform n height
+
+   + make_branch
+     \ left=clim_extents/tree right=clim_extents/tree
+     ^ clim_extents/tree
+     | clim_extents/tree/branch
+       (add (clim_extents/count left) (clim_extents/count right))
+       (geom/add (clim_extents/total left) (clim_extents/total right))
+       left right
+
+   + children
+     \ t=clim_extents/tree
+     ^ {* clim_extents/tree clim_extents/tree}
+     ? t
+       > {./branch _ _ l=_ r=_} (* l r)
+       > {./uniform c=_ h=_}
+         = half | div c 2
+         (* (clim_extents/make_uniform half h)
+            (clim_extents/make_uniform (sub c half) h))
+
+   + prefix
+     \ t=clim_extents/tree n=nat
+     ^ geom/scalar
+     = cnt   | clim_extents/count t
+       index | if (gt n cnt) cnt n
+     ? t
+       > {./uniform _ h=_} (geom/mul (geom/int index) h)
+       > {./branch _ _ l=_ r=_}
+         = lc | clim_extents/count l
+         ? (le index lc) (clim_extents/prefix l index)
+         | geom/add (clim_extents/total l)
+           (clim_extents/prefix r (sub index lc))
+
+   + update
+     \ t=clim_extents/tree index=nat height=geom/scalar
+     ^ clim_extents/tree
+     = cnt | clim_extents/count t
+     ? (ge index cnt)
+       ; (Throw "extent-index-out-of-range")
+       t
+     ? (eq cnt 1) (clim_extents/make_uniform 1 height)
+     = {* l=_ r=_} | clim_extents/children t
+       lc          | clim_extents/count l
+     ? (lt index lc)
+       | clim_extents/make_branch (clim_extents/update l index height) r
+     | clim_extents/make_branch l (clim_extents/update r (sub index lc) height)
+
+   + locate
+     \ t=clim_extents/tree offset=geom/scalar
+     ^ nat
+     ? (geom/lt offset geom/zero) 0
+     ? (geom/le (clim_extents/total t) offset) (clim_extents/count t)
+     ? t
+       > {./uniform _ h=_}
+         = ratio | geom/div offset h
+         | div ratio.magnitude ratio.denominator
+       > {./branch _ _ l=_ r=_}
+         = lt_tot | clim_extents/total l
+         ? (geom/lt offset lt_tot) (clim_extents/locate l offset)
+         | add (clim_extents/count l)
+           (clim_extents/locate r (geom/sub offset lt_tot))
+
+   + nodes
+     \ t=clim_extents/tree
+     ^ nat
+     ? t
+       > {./uniform _ _} 1
+       > {./branch _ _ l=_ r=_}
+         | inc (add (clim_extents/nodes l) (clim_extents/nodes r))
+
+   + provider
+     @ count=nat key_at={\ nat ^ any} range_at={\ nat nat ^ row[any]}
+       extents=clim_extents/tree
+
+   + visible_slice
+     @ first=nat last=nat rows=row[any]
+       keys_offsets=row[{* any geom/scalar}] total=geom/scalar
+
+   + make_provider
+     \ n=nat key_at={\ nat ^ any} range_at={\ nat nat ^ row[any]}
+       extents=clim_extents/tree
+     ^ clim_extents/provider
+     ? (eq n (clim_extents/count extents))
+       | clim_extents/provider n key_at range_at extents
+     ; (Throw "provider-count-mismatch")
+     | clim_extents/provider n key_at range_at extents
+
+   + visible
+     \ prov=clim_extents/provider offset=geom/scalar height=geom/scalar
+       overscan=nat
+     ^ clim_extents/visible_slice
+     = t      prov.extents
+       first  | sub (clim_extents/locate t offset) overscan
+       wanted | add (inc (clim_extents/locate t (geom/add offset height))) overscan
+       last   | if (gt wanted prov.count) prov.count wanted
+       range_fn prov.range_at
+       key_fn   prov.key_at
+       rows   | range_fn first last
+       span   | sub last first
+     ? (not (eq rows.len span))
+       ; (Throw "provider-range-length")
+       | clim_extents/visible_slice first last rows
+         row[{* any geom/scalar}]/empty (clim_extents/total t)
+     = ko=row[{* any geom/scalar}]
+         % i=nat 0 acc=list[{* any geom/scalar}] ./nil
+         ^ row[{* any geom/scalar}]
+         ? (ge i span) acc.row.rev
+         = idx | add first i
+           pair (* (key_fn idx) (clim_extents/prefix t idx))
+         | _ i.inc (list/cons[{* any geom/scalar}] pair acc)
+     | clim_extents/visible_slice first last rows ko (clim_extents/total t)
+
+   + remeasure
+     \ t=clim_extents/tree anchor=nat offset=geom/scalar
+       measurements=row[{* nat geom/scalar}]
+     ^ {* clim_extents/tree geom/scalar}
+     = before | clim_extents/prefix t anchor
+     % i=nat 0 cur=clim_extents/tree t
+     ^ {* clim_extents/tree geom/scalar}
+     ? (ge i measurements.len)
+       = after | clim_extents/prefix cur anchor
+       (* cur (geom/add offset (geom/sub after before)))
+     = {* idx=_ h=_} measurements.at(i)
+     | _ i.inc (clim_extents/update cur idx h)
+
+ + clim_redisplay
+   + change
+     @ path=row[any] old_ink=geom/rect new_ink=geom/rect reason=str
+
+   + diff_result
+     @ changes=row[clim_redisplay/change] visited=nat
+
+   + world_ink
+     \ parent=geom/matrix rec=clim_records/record
+     ^ geom/rect
+     | geom/transform_bounds (geom/compose parent rec.matrix) rec.ink
+
+   + same_meta
+     \ a=clim_records/record b=clim_records/record
+     ^ bool
+     ? (not (equal a.key b.key)) ./false
+     ? (not (equal a.matrix b.matrix)) ./false
+     ? (not (equal a.clip b.clip)) ./false
+     ? (not (equal a.drawing b.drawing)) ./false
+     ? (not (equal a.layout b.layout)) ./false
+     ? (not (equal a.hit b.hit)) ./false
+     | equal a.annotations b.annotations
+
+   + same_child_keys
+     \ a=row[clim_records/record] b=row[clim_records/record]
+     ^ bool
+     ? (not (eq a.len b.len)) ./false
+     % i=nat 0
+     ^ bool
+     ? (ge i a.len) ./true
+     ? (not (equal a.at(i).key b.at(i).key)) ./false
+     | _ i.inc
+
+   + diff_walk
+     \ pax=row[any] old_parent=geom/matrix new_parent=geom/matrix
+       old=clim_records/record new=clim_records/record
+     ^ clim_redisplay/diff_result
+     = here | pax.snoc(new.key)
+     ? (equal old new)
+       | clim_redisplay/diff_result row[clim_redisplay/change]/empty 1
+     = reordered | not (clim_redisplay/same_child_keys old.children new.children)
+     ? (or reordered (not (clim_redisplay/same_meta old new)))
+       = reason=str
+           ? reordered "children-changed"
+           "metadata-changed"
+         chg
+           | clim_redisplay/change here
+             (clim_redisplay/world_ink old_parent old)
+             (clim_redisplay/world_ink new_parent new)
+             reason
+       | clim_redisplay/diff_result [chg] 1
+     = op | geom/compose old_parent old.matrix
+       np | geom/compose new_parent new.matrix
+     % i=nat 0 acc=row[clim_redisplay/change] row[clim_redisplay/change]/empty
+       vis=nat 1
+     ^ clim_redisplay/diff_result
+     ? (ge i new.children.len) (clim_redisplay/diff_result acc vis)
+     = sub | clim_redisplay/diff_walk here op np old.children.at(i) new.children.at(i)
+     | _ i.inc (acc.weld(sub.changes)) (add vis sub.visited)
+
+   + diff
+     \ old=clim_records/record new=clim_records/record
+     ^ clim_redisplay/diff_result
+     | clim_redisplay/diff_walk row[any]/empty geom/identity geom/identity old new
+
+   + damage
+     \ changes=row[clim_redisplay/change] viewport=geom/rect
+     ^ geom/rect
+     % i=nat 0 acc=geom/rect geom/empty
+     ^ geom/rect
+     ? (ge i changes.len) (geom/intersection viewport acc)
+     = c changes.at(i)
+     | _ i.inc (geom/union acc (geom/union c.old_ink c.new_ink))
+
+   + job
+     @ request_id=nat token=any
+
+   + published
+     @ epoch=nat token=any record=clim_records/record
+       hit_index=row[clim_records/traversed]
+
+   + session
+     @ next_id=nat wanted=maybe[clim_redisplay/job]
+       published=maybe[clim_redisplay/published]
+       queued_count=nat stale_count=nat
+
+   + empty_session
+     ^ clim_redisplay/session
+     | clim_redisplay/session 0 ./none ./none 0 0
+
+   + request
+     \ st=clim_redisplay/session token=any
+     ^ clim_redisplay/session
+     = id st.next_id.inc
+     | clim_redisplay/session id (./some (clim_redisplay/job id token))
+       st.published 1 st.stale_count
+
+   + complete
+     \ st=clim_redisplay/session jb=clim_redisplay/job rec=clim_records/record
+     ^ clim_redisplay/session
+     ? st.wanted
+       > ./none (st.set_stale_count(st.stale_count.inc))
+       > {./some want=_}
+         ? (not (equal want jb)) (st.set_stale_count(st.stale_count.inc))
+         = pub | clim_redisplay/published jb.request_id jb.token rec
+                   (clim_records/traverse rec)
+         ; (DeepSeq pub 0)
+         | clim_redisplay/session st.next_id ./none (./some pub) 0 st.stale_count
+
+   + hits
+     \ st=clim_redisplay/session pt=geom/point
+     ^ row[clim_records/hit_result]
+     ? st.published
+       > ./none row[clim_records/hit_result]/empty
+       > {./some pub=_} (clim_records/hit pub.record pt)
+
+   + cache_entry
+     @ key=any value=any bytes=nat age=nat
+
+   + lru_cache
+     @ budget=nat used=nat serial=nat
+       entries=row[clim_redisplay/cache_entry] hits=nat misses=nat
+
+   + make_cache
+     \ budget=nat
+     ^ clim_redisplay/lru_cache
+     | clim_redisplay/lru_cache budget 0 0 row[clim_redisplay/cache_entry]/empty 0 0
+
+   + cache_get
+     \ c=clim_redisplay/lru_cache key=any
+     ^ {* clim_redisplay/lru_cache maybe[any]}
+     % i=nat 0
+     ^ {* clim_redisplay/lru_cache maybe[any]}
+     ? (ge i c.entries.len)
+       (* (c.set_misses(c.misses.inc)) ./none)
+     = e c.entries.at(i)
+     ? (equal e.key key)
+       = next_ser c.serial.inc
+         drop_fn
+           \ item=clim_redisplay/cache_entry
+           ^ bool
+           | not (equal item.key key)
+         reordered
+           | (c.entries.filter(drop_fn)).snoc(e.set_age(next_ser))
+         next_c
+           | clim_redisplay/lru_cache c.budget c.used next_ser
+             reordered c.hits.inc c.misses
+       (* next_c (./some e.value))
+     | _ i.inc
+
+   + cache_put
+     \ c=clim_redisplay/lru_cache key=any value=any bytes=nat
+     ^ clim_redisplay/lru_cache
+     = keep_fn
+         \ item=clim_redisplay/cache_entry
+         ^ bool
+         | not (equal item.key key)
+       retained | c.entries.filter(keep_fn)
+       next_ser c.serial.inc
+       entry    | clim_redisplay/cache_entry key value bytes next_ser
+       entries
+         ? (gt bytes c.budget) retained
+         | retained.snoc(entry)
+       total_used=nat
+         % i=nat 0 s=nat 0
+         ^ nat
+         ? (ge i entries.len) s
+         | _ i.inc (add s entries.at(i).bytes)
+     ' Entries are appended in monotonically increasing age order,
+     ' so oldest entries are already at the front!
+     % es=row[clim_redisplay/cache_entry] entries used=nat total_used
+     ^ clim_redisplay/lru_cache
+     ? (or (le used c.budget) (eq es.len 0))
+       = res | clim_redisplay/lru_cache c.budget used next_ser es c.hits c.misses
+       | DeepSeq res res
+     = drop_bytes es.at(0).bytes
+     | _ (es.drop(1)) (sub used drop_bytes)
+
+   + retained
+     @ key=any value=any generation=nat
+
+   + retain
+     \ prev=maybe[clim_redisplay/retained] key=any build={\ nat ^ any}
+     ^ clim_redisplay/retained
+     ? prev
+       > ./none (clim_redisplay/retained key (build 0) 1)
+       > {./some p=_}
+         ? (equal p.key key) p
+         | clim_redisplay/retained key (build 0) p.generation.inc
