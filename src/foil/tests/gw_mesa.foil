@@ -1,0 +1,507 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/btc_bytes
+-* '/btc_crypto
+-* '/gw_pass
+-* '/gw_provider
+-* '/gw_mesa
+
+ ' Deterministic unit tests for gw_mesa's pure decision kernel AND
+ ' live in-process integration tests for managed %urbtc and custom
+ ' domain worlds over real mesa_wire / MesaAuthority / MesaEngine.
+
+ + gw_mesa_tests
+   ' --- Test helpers ---
+
+   + seed_bar
+     \ label=str
+     ^ nat
+     | btc_crypto/sha256 (btc_bytes/from_str label)
+
+   + id_bundle
+     @ seed=nat pub=nat pass=nat who_bar=nat who_nat=nat
+
+   + mk_urbtc_id
+     \ label=str vout=nat off=nat
+     ^ :/id_bundle
+     = sd   | :/seed_bar label
+       pk   | Ed25519PublicKey sd
+       txid | btc_crypto/sha256 (btc_bytes/from_str label)
+       sont | gw_pass/sont txid vout off
+       dat  | gw_pass/encode_dat sont
+       xtr  | gw_pass/encode_xtr row[gw_pass/custody_entry]/empty
+       p    | gw_pass/pass pk pk gw_pass/domain_tag sont dat xtr
+       pb   p.encode
+     = who_b
+       ? (gw_pass/derive_peer_id pk dat)
+         > {./ok w=_} w
+         > {./err _} (btc_bytes/zeros 16)
+     = who_n | gw_pass/peer_id_bar_to_nat who_b
+     | :/id_bundle sd pk pb who_b who_n
+
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ namespace
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + make_ns
+     \ self=iota writes=row[{* p=path w=writ}]
+     ^ namespace
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+     | :/apply_writes writes blank
+
+   + saga_tree
+     \ target=path ns=namespace
+     ^ axal[saga]
+     | (namespace/page ./y ./none target ns).fall (axal/empty[saga])
+
+   + mk_knock
+     \ pub=nat life=nat host=str port=nat pass=nat
+     ^ myth
+     = k0 | myth/sing '/key (pails/n pub)
+       k1 k0.put('/life pails/n(life)).put('/host pails/t(host))
+     k1.put('/port pails/n(port)).put('/pass pails/n(pass))
+
+   + mk_accept
+     \ tk=nat id=:/id_bundle
+     ^ gw_provider/event
+     = z32 | btc_bytes/zeros 32
+       tip | gw_pass/sont z32 0 0
+     | gw_provider/event/accept tk id.who_bar 1 0 id.pub ./none ./none
+       tip 107 z32 id.pass
+
+   + is_verify_cmd
+     \ act=gw_mesa/action want_tk=nat want_who=nat
+     ^ bool
+     ? act
+       > {./to_provider cmd=_}
+         ? cmd
+           > {gw_provider/msg/verify tk=_ who=_ _ _ _ _}
+             | and (eq tk want_tk) (btc_bytes/eq_bar who want_who)
+           > ./stop ./false
+           > ./get_status ./false
+           > {./cancel _} ./false
+           > {./add_known_public _} ./false
+           > {./ingest_own _ _ _} ./false
+           > {./btc_status_snap _} ./false
+           > {./btc_event _} ./false
+           > {./verify_done _ _ _ _ _} ./false
+           > {./liveness_progress _ _ _ _} ./false
+           > {./block_watch_done _ _ _} ./false
+       > {./write _ _ _} ./false
+       > {./cull _} ./false
+
+   + is_write_to
+     \ act=gw_mesa/action want=path
+     ^ bool
+     ? act
+       > {./write tgt=_ _ _} (equal[path] tgt want)
+       > {./cull _} ./false
+       > {./to_provider _} ./false
+
+   + write_myth
+     \ act=gw_mesa/action
+     ^ myth
+     ? act
+       > {./write _ rec=_ _} rec
+       > {./cull _} myth/new
+       > {./to_provider _} myth/new
+
+   + is_cull_of
+     \ act=gw_mesa/action want=path
+     ^ bool
+     ? act
+       > {./cull tgt=_} (equal[path] tgt want)
+       > {./write _ _ _} ./false
+       > {./to_provider _} ./false
+
+   ' --- Case 1: Pure fief & knock intake ---
+
+   + test_fief
+     \ ignored=unit
+     ^ row[testing/check]
+     = b127            | btc_bytes/u8 127
+       b0              | btc_bytes/u8 0
+       b1              | btc_bytes/u8 1
+       lo4             | btc_bytes/cat_all [b127 b0 b0 b1]
+       f4              | gw_pass/fief/ipv4 lo4 4433
+       {* h4=_ p4=_}   | gw_mesa/fief_endpoint f4
+       lo6             | btc_bytes/cat (btc_bytes/zeros 15) b1
+       f6              | gw_pass/fief/ipv6 lo6 9001
+       {* h6=_ p6=_}   | gw_mesa/fief_endpoint f6
+       {* hk0=_ pk0=_} | gw_mesa/pick_endpoint "10.0.0.2" 5555 f4
+       {* hk1=_ pk1=_} | gw_mesa/pick_endpoint "" 0 f4
+       v6=str          "0000:0000:0000:0000:0000:0000:0000:0001"
+     *
+       | testing/true "ipv4 fief formats dotted quad"
+         (and (equal[str] h4 "127.0.0.1") (eq p4 4433))
+       | testing/true "ipv6 fief formats colon hex"
+         (and (equal[str] h6 v6) (eq p6 9001))
+       | testing/true "knock host/port overrides fief"
+         (and (equal[str] hk0 "10.0.0.2") (eq pk0 5555))
+       | testing/true "empty knock falls back to fief"
+         (and (equal[str] hk1 "127.0.0.1") (eq pk1 4433))
+
+   + test_knocks
+     \ ignored=unit
+     ^ row[testing/check]
+     = id_a    | :/mk_urbtc_id "gw-mesa-a" 0 100
+       id_b    | :/mk_urbtc_id "gw-mesa-b" 1 200
+       sa=iota ($x id_a.who_nat)
+       sb=iota ($x id_b.who_nat)
+       mp=path [sa 'io 'mesa]
+       kp=path [sa 'io 'mesa sb 'knock]
+       kn      | :/mk_knock id_b.pub 1 "127.0.0.1" 39602 id_b.pass
+       w0      (* mp (writ/make myth/new))
+       w1      (* kp (writ/make kn))
+       ns      | :/make_ns sa [w0 w1]
+       tree    | :/saga_tree mp ns
+       c0      | gw_mesa/core_init "urbtc"
+       o1      | gw_mesa/intake_knocks sa tree c0
+       o2      | gw_mesa/intake_knocks sa tree o1.core
+       ok_len  | eq o1.acts.len 1
+       ok_cmd  | :/is_verify_cmd o1.acts.at(0) 1 id_b.who_bar
+     *
+       | testing/true "knock with pass dispatches verify ticket 1"
+         (and ok_len ok_cmd)
+       | testing/nat "duplicate knock is deduped" 0 o2.acts.len
+
+   ' --- Case 2: Event translation (accept, reject, withdraw) ---
+
+   + check_accept_out
+     \ oa=gw_mesa/step_out
+       kp=path
+       cp=path
+       id_b=:/id_bundle
+     ^ bool
+     ? (ne oa.acts.len 2) ./false
+     ? (not (:/is_cull_of oa.acts.at(0) kp)) ./false
+     ? (not (:/is_write_to oa.acts.at(1) cp)) ./false
+     = cm | :/write_myth oa.acts.at(1)
+     ? (ne id_b.pub (cm.nat_at '/key 0)) ./false
+     | eq id_b.pass (cm.nat_at '/pass 0)
+
+   + check_withdraw_out
+     \ ow=gw_mesa/step_out cp=path sp=path
+     ^ bool
+     ? (ne ow.acts.len 2) ./false
+     ? (not (:/is_write_to ow.acts.at(0) cp)) ./false
+     ? (not (:/is_write_to ow.acts.at(1) sp)) ./false
+     = wm | :/write_myth ow.acts.at(0)
+     | eq 1 (wm.nat_at '/withdrawn 0)
+
+   + check_refresh_out
+     \ oref=gw_mesa/step_out mp=path pass=nat
+     ^ bool
+     ? (ne oref.acts.len 2) ./false
+     ? (not (:/is_write_to oref.acts.at(0) mp)) ./false
+     = fm | :/write_myth oref.acts.at(0)
+     | eq pass (fm.nat_at '/pass 0)
+
+   + test_event_lifecycle
+     \ ignored=unit
+     ^ row[testing/check]
+     = id_a    | :/mk_urbtc_id "gw-ev-a" 0 100
+       id_b    | :/mk_urbtc_id "gw-ev-b" 1 200
+       sa=iota ($x id_a.who_nat)
+       sb=iota ($x id_b.who_nat)
+       mp=path [sa 'io 'mesa]
+       kp=path [sa 'io 'mesa sb 'knock]
+       cp=path [sa 'io 'mesa sb]
+       sp=path [sa 'io 'mesa sb 'stand]
+       kn      | :/mk_knock id_b.pub 1 "127.0.0.1" 39612 id_b.pass
+       w0      (* mp (writ/make myth/new))
+       w1      (* kp (writ/make kn))
+       ns      | :/make_ns sa [w0 w1]
+       tree    | :/saga_tree mp ns
+       c0      | gw_mesa/core_init "urbtc"
+       o1      | gw_mesa/intake_knocks sa tree c0
+       unav    | gw_provider/event/unavailable 1 id_b.who_bar "unsynced"
+       ou      | gw_mesa/on_event sa unav o1.core
+       rdy     | gw_provider/event/ready ./true 107 (btc_bytes/zeros 32)
+       ordy    | gw_mesa/on_event sa rdy ou.core
+       o2      | gw_mesa/intake_knocks sa tree ordy.core
+       ost     | gw_mesa/on_event sa (:/mk_accept 99 id_b) o2.core
+       oa      | gw_mesa/on_event sa (:/mk_accept 2 id_b) ost.core
+     | :/event_checks sa mp kp cp sp id_a id_b ou ordy o2 ost oa
+
+   + event_checks
+     \ sa=iota
+       mp=path
+       kp=path
+       cp=path
+       sp=path
+       id_a=:/id_bundle
+       id_b=:/id_bundle
+       ou=gw_mesa/step_out
+       ordy=gw_mesa/step_out
+       o2=gw_mesa/step_out
+       ost=gw_mesa/step_out
+       oa=gw_mesa/step_out
+     ^ row[testing/check]
+     = wd | gw_provider/event/withdraw id_b.who_bar "tip-spent"
+       ow | gw_mesa/on_event sa wd oa.core
+     = ref
+       | gw_provider/event/refresh_evidence id_a.who_bar id_a.pass 2 0
+         id_a.pub
+     = oref | gw_mesa/on_event sa ref ow.core
+       rm   | :/write_myth ordy.acts.at(0)
+       u_ok | and (eq ou.acts.len 1) (:/is_write_to ou.acts.at(0) sp)
+       r_ht | :/is_write_to ordy.acts.at(0) mp
+       r_ok | and r_ht (eq 1 (rm.nat_at '/ready 0))
+       v_ht | :/is_verify_cmd o2.acts.at(0) 2 id_b.who_bar
+       v_ok | and (eq o2.acts.len 1) v_ht
+     *
+       | testing/true "unavailable writes stand without card" u_ok
+       | testing/true "ready(true) pokes /ready=1 on /io/mesa" r_ok
+       | testing/true "ready(true) retries unavailable knock" v_ok
+       | testing/nat "stale ticket accept is fenced" 0 ost.acts.len
+       | testing/true "accept culls knock and upserts peer card"
+         (:/check_accept_out oa kp cp id_b)
+       | testing/true "withdraw pokes /withdrawn=1 on card and stand"
+         (:/check_withdraw_out ow cp sp)
+       | testing/true "refresh_evidence pokes /pass onto /io/mesa"
+         (:/check_refresh_out oref mp id_a.pass)
+
+   + check_reject_out
+     \ orj=gw_mesa/step_out kp=path sp=path
+     ^ bool
+     ? (ne orj.acts.len 2) ./false
+     ? (not (:/is_cull_of orj.acts.at(0) kp)) ./false
+     ? (not (:/is_write_to orj.acts.at(1) sp)) ./false
+     = rm | :/write_myth orj.acts.at(1)
+     ? (ne 1 (rm.nat_at '/barred 0)) ./false
+     | equal[str] "bad-commit" (rm.txt_at '/cause)
+
+   + test_reject_and_control
+     \ ignored=unit
+     ^ row[testing/check]
+     = id_a     | :/mk_urbtc_id "gw-rej-a" 0 100
+       id_b     | :/mk_urbtc_id "gw-rej-b" 1 200
+       id_sp    | :/mk_urbtc_id "gw-rej-sp" 2 300
+       sa=iota  ($x id_a.who_nat)
+       sb=iota  ($x id_b.who_nat)
+       ssp=iota ($x id_sp.who_nat)
+       kp=path  [sa 'io 'mesa sb 'knock]
+       sp=path  [sa 'io 'mesa sb 'stand]
+       mp=path  [sa 'io 'mesa]
+       gwp=path [sa 'io 'groundwire]
+       knp=path [sa 'io 'groundwire 'known ssp]
+       vp=path  [sa 'io 'groundwire 'verify sb]
+       kn       | :/mk_knock id_b.pub 1 "127.0.0.1" 39622 id_b.pass
+       w0       (* mp (writ/make myth/new))
+       w1       (* kp (writ/make kn))
+       w2       (* gwp (writ/make myth/new))
+       w3       (* knp (writ/make (myth/sing '/known (pails/n 1))))
+       m_pass   | myth/sing '/pass (pails/n id_b.pass)
+       w4       (* vp (writ/make m_pass))
+       ns       | :/make_ns sa [w0 w1 w2 w3 w4]
+       mtree    | :/saga_tree mp ns
+       gwtree   | :/saga_tree gwp ns
+       c0       | gw_mesa/core_init "urbtc"
+       oc       | gw_mesa/intake_control sa gwtree c0
+       o1       | gw_mesa/intake_knocks sa mtree c0
+       rej      | gw_provider/event/reject 1 id_b.who_bar "bad-commit"
+       orj      | gw_mesa/on_event sa rej o1.core
+     *
+       | testing/nat "control intake emits sponsor + manual verify"
+         2 oc.acts.len
+       | testing/true "reject culls knock and bars stand without card"
+         (:/check_reject_out orj kp sp)
+
+   ' --- Case 3: Live managed %urbtc & custom domain over Mesa UDP ---
+
+   + serve_world
+     \ state=namespace
+     ^ nat
+     = home=path [state.self 'io 'mesa]
+       ;server   | Spawn (helm/run state)
+       ;seated   | mesa_wire/seat server state.self
+       reg       | helm/startup/register home mesa_wire/run
+     ; (SendCaps server reg [0])
+     = ;{* _ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     server
+
+   + submit_w
+     \ server=nat target=path change=writ
+     ^ bool
+     = cmds=row[foot_command] [(task/vine target change)]
+       qry                    | feet/query/commit ./none cmds
+       req                    | feet/request '/gwtest/write qry
+     ; (SendCaps server req [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     | mesa_wire/accepted reply
+
+   + read_val
+     \ server=nat target=path
+     ^ nat
+     = qry | feet/query/peek ./y ./none target
+       req | feet/request '/gwtest/peek qry
+     ; (SendCaps server req [0])
+     = ;{* ans=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > {feet/result/page _ result=_} ans.body 0
+     > {./known tree=_} result 0
+     > {./some ver=_} tree.fil 0
+     (unpin ver.myth).nat_at('/value 0)
+
+   + await_val
+     \ server=nat target=path want=nat secs=nat
+     ^ bool
+     % left=nat secs
+     ^ bool
+     = ;now | :/read_val server target
+     ? (eq now want) ./true
+     ? (eq left 0) ./false
+     ; (Sleep 1)
+     | _ left.dec
+
+   + boot_world
+     \ label=str
+       dom=str
+       port=nat
+       my_id=:/id_bundle
+       other_id=:/id_bundle
+       other_port=nat
+     ^ nat
+     = self=iota  ($x my_id.who_nat)
+       other=iota ($x other_id.who_nat)
+       ring       | str/cat_all ["gw_mesa_ring_" label]
+       mark       | str/cat_all ["gw_mesa_mark_" label]
+       home=path  [self 'io 'mesa]
+       card=path  [self 'io 'mesa other]
+       o0         | myth/sing '/port (pails/n port)
+       o1         o0.put('/ring pails/t(ring)).put('/mark pails/t(mark))
+       o2         o1.put('/domain pails/t(dom))
+       o3         o2.put('/managed pails/n(1)).put('/ready pails/n(0))
+       own        o3.put('/pass pails/n(my_id.pass))
+       p0         | myth/sing '/key (pails/n other_id.pub)
+       p1         p0.put('/life pails/n(1)).put('/rift pails/n(0))
+       p2         p1.put('/host pails/t("127.0.0.1"))
+       p3         p2.put('/port pails/n(other_port))
+       p4         p3.put('/pass pails/n(other_id.pass))
+       peer       p4.put('/withdrawn pails/n(0))
+       w0         (* home (writ/make own))
+       w1         (* card (writ/make peer))
+     = wr=row[{* p=path w=writ}] [w0 w1]
+       ns                        | :/make_ns self wr
+       ;done                     | WriteFile ring my_id.seed
+     | :/serve_world ns
+
+   + poke_nat
+     \ server=nat target=path slot=path val=nat
+     ^ bool
+     = w | writ/poke (myth/sing slot (pails/n val))
+     | :/submit_w server target w
+
+   + make_nat
+     \ server=nat target=path slot=path val=nat
+     ^ bool
+     = w | writ/make (myth/sing slot (pails/n val))
+     | :/submit_w server target w
+
+   + run_urbtc_phases
+     \ sa=nat sb=nat na=iota nb=iota
+     ^ row[testing/check]
+     = ma=path     [na 'io 'mesa]
+       mb=path     [nb 'io 'mesa]
+       card_b=path [na 'io 'mesa nb]
+       root_a=path [na 'our nb]
+       doc_a=path  [na 'our nb 'doc]
+     ; (Sleep 1)
+     = ;r1   | :/poke_nat sa ma '/ready 1
+       ;r2   | :/poke_nat sb mb '/ready 1
+       ;mk_r | :/make_nat sa root_a '/value 1
+       ;w1   | :/make_nat sa doc_a '/value 42
+       ;got1 | :/await_val sb doc_a 42 15
+       ;wd1  | :/poke_nat sa card_b '/withdrawn 1
+     ; (Sleep 2)
+     = ;w2      | :/poke_nat sa doc_a '/value 99
+       ;blocked | :/await_val sb doc_a 99 3
+       ;re1     | :/poke_nat sa card_b '/withdrawn 0
+       ;got2    | :/await_val sb doc_a 99 20
+       ;q0      | :/poke_nat sa ma '/ready 0
+     ; (Sleep 2)
+     = ;w3     | :/poke_nat sa doc_a '/value 123
+       ;quar   | :/await_val sb doc_a 123 3
+       ;q1     | :/poke_nat sa ma '/ready 1
+       ;got3   | :/await_val sb doc_a 123 20
+       ;stop_a | :/poke_nat sa ma '/stop 1
+       ;stop_b | :/poke_nat sb mb '/stop 1
+     *
+       | testing/true "managed urbtc worlds exchange records once ready"
+         (and (and r1 r2) (and (and mk_r w1) got1))
+       | testing/true "provider /withdrawn=1 fences traffic immediately"
+         (and (and wd1 w2) (not blocked))
+       | testing/true "same-life re-admission resumes live traffic"
+         (and re1 got2)
+       | testing/true "ready=0 quarantines domain peers via MesaReady"
+         (and (and q0 w3) (not quar))
+       | testing/true "ready=1 unquarantines and resumes live traffic"
+         (and q1 got3)
+       | testing/true "managed feet stop cleanly" (and stop_a stop_b)
+
+   + test_managed_mesa_live
+     \ ignored=unit
+     ^ row[testing/check]
+     = id_a    | :/mk_urbtc_id "live-urbtc-a" 0 500
+       id_b    | :/mk_urbtc_id "live-urbtc-b" 1 600
+       ;sa     | :/boot_world "a" "urbtc" 39781 id_a id_b 39782
+       ;sb     | :/boot_world "b" "urbtc" 39782 id_b id_a 39781
+       na=iota ($x id_a.who_nat)
+       nb=iota ($x id_b.who_nat)
+       ;res    | :/run_urbtc_phases sa sb na nb
+     ; (Sleep 3)
+     ; (CloseHandle sa)
+     ; (CloseHandle sb)
+     res
+
+   + test_custom_domain_live
+     \ ignored=unit
+     ^ row[testing/check]
+     = id_c        | :/mk_urbtc_id "live-altpk-c" 2 700
+       id_d        | :/mk_urbtc_id "live-altpk-d" 3 800
+       ;sc         | :/boot_world "c" "altpk" 39783 id_c id_d 39784
+       ;sd         | :/boot_world "d" "altpk" 39784 id_d id_c 39783
+       nc=iota     ($x id_c.who_nat)
+       nd=iota     ($x id_d.who_nat)
+       mc=path     [nc 'io 'mesa]
+       md=path     [nd 'io 'mesa]
+       root_c=path [nc 'our nd]
+       doc_c=path  [nc 'our nd 'doc]
+     ; (Sleep 1)
+     = ;r1   | :/poke_nat sc mc '/ready 1
+       ;r2   | :/poke_nat sd md '/ready 1
+       ;mk_r | :/make_nat sc root_c '/value 1
+       ;w1   | :/make_nat sc doc_c '/value 77
+       ;got  | :/await_val sd doc_c 77 15
+       ;st_c | :/poke_nat sc mc '/stop 1
+       ;st_d | :/poke_nat sd md '/stop 1
+     ; (Sleep 3)
+     ; (CloseHandle sc)
+     ; (CloseHandle sd)
+     *
+       | testing/true "custom domain (altpk) worlds talk over mesa_wire"
+         (and (and r1 r2) (and (and mk_r w1) got))
+       | testing/true "custom domain feet stop cleanly" (and st_c st_d)
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "gw_mesa fief formatting" gw_mesa_tests/test_fief
+     | testing/case "gw_mesa knock intake" gw_mesa_tests/test_knocks
+     | testing/case "gw_mesa provider event lifecycle"
+       gw_mesa_tests/test_event_lifecycle
+     | testing/case "gw_mesa rejection and control intake"
+       gw_mesa_tests/test_reject_and_control
+     | testing/case "managed urbtc worlds live over mesa_wire UDP"
+       gw_mesa_tests/test_managed_mesa_live
+     | testing/case "custom domain worlds live over mesa_wire UDP"
+       gw_mesa_tests/test_custom_domain_live

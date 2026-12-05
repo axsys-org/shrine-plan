@@ -1,0 +1,594 @@
+;;;; Verification suite for Foil TypeWorld -> Shrine v5.1 SCC Contract Compiler.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind ca (#module cairn))
+(#bind rex (#module rex))
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind fixture (#module foil-test-context))
+(#bind subject (#module foil-subject))
+(#bind nt (#module foil-new-types))
+(#bind sc (#module shrine-contract))
+(#bind fc (#module foil-contract))
+(#bind brand (#module shrine-brand))
+
+(define empty driver:empty-foil-cache)
+(define (tree text) (rex:ParseRexNormFile text))
+(define (compile cache name text)
+  (driver:compile-rex (fixture:tree cache name (tree text)) cache name (tree text)))
+(define (val-of path res) (driver:get-perc path (_1 res)))
+(define (ty-of path res)
+  (nt:type-ref (subject:canon-path path (driver:perc-subject (_1 res)))))
+(define (world-of res) (driver:perc-world (_1 res)))
+
+;;; 1. Real Foil shapes: products, nullaries, sums, rows, pins, recursion ;;;;;
+
+(define dq 34)
+(define shapes-src (strcat ["
++ unit_rec
+  :
++ point
+  : x=nat y=nat
++ tagged
+  : label=str count=nat
++ shape
+  & shape/circle shape/empty shape/rect
+  + empty
+    :
+  + circle
+    : r=nat
+  + rect
+    : w=nat h=nat
++ node
+  : val=nat next=maybe[node]
++ even_n
+  : v=nat next=odd_n
++ odd_n
+  : next=maybe[even_n]
++ tree_n
+  : v=nat kids=row[tree_n]
++ pinned_pt
+  : held=pin[point]
++ mk_unit (unit_rec)
++ mk_pt (point 10 20)
++ mk_tagged (tagged " dq "hi" dq " 3)
++ mk_circle
+  ^ shape
+  (shape/circle 7)
++ mk_empty
+  ^ shape
+  .empty
++ mk_chain
+  ^ node
+  (node 1 (maybe/some[node] (node 2 .none)))
++ mk_mutual
+  ^ even_n
+  (even_n 10 (odd_n (maybe/some[even_n] (even_n 20 (odd_n .none)))))
++ mk_tree
+  ^ tree_n
+  (tree_n 1 [(tree_n 2 []) (tree_n 3 [])])
++ mk_pinned
+  ^ pinned_pt
+  (pinned_pt (pin (point 4 5)))
+"]))
+
+(define shapes (compile empty "fc_shapes" shapes-src))
+(define w0 (world-of shapes))
+
+(define (check-foil-record res world path v)
+  (define r (fc:compile-type world res (ty-of path shapes)))
+  (define res1 (_1 r))
+  (define c (_3 r))
+  (define p (sc:box-typed c v))
+  (define vp (sc:validate-pail res1 2000 ca:empty-ax p))
+  (define ar (sc:as-typed res1 c 2000 ca:empty-ax p))
+  (And (Eq "ok" (_0 vp))
+    (And (Eq "ok" (_0 ar))
+      (And (Equal v (_1 ar))
+        (Equal p (sc:box-typed c (_1 ar)))))))
+
+assert(check-foil-record sc:default-resolver w0 ["unit_rec"] (val-of ["mk_unit"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["point"] (val-of ["mk_pt"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["tagged"] (val-of ["mk_tagged"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["node"] (val-of ["mk_chain"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["even_n"] (val-of ["mk_mutual"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["tree_n"] (val-of ["mk_tree"] shapes))
+assert(check-foil-record sc:default-resolver w0 ["pinned_pt"] (val-of ["mk_pinned"] shapes))
+
+;; Closed sum round-trip via arm contracts (lexicographic order: circle, empty, rect).
+(define shape-cr (fc:compile-type w0 sc:default-resolver (ty-of ["shape"] shapes)))
+(define shape-res (_1 shape-cr))
+(define shape-arms (Ix 4 shape-cr))
+assert(Eq 3 (Sz shape-arms))
+(define p-circ (sc:box-sum shape-arms (val-of ["mk_circle"] shapes)))
+(define p-mt (sc:box-sum shape-arms (val-of ["mk_empty"] shapes)))
+(define u-circ (sc:as-sum shape-res shape-arms 2000 ca:empty-ax p-circ))
+(define u-mt (sc:as-sum shape-res shape-arms 2000 ca:empty-ax p-mt))
+assert(Eq "ok" (_0 u-circ))
+assert(Equal (val-of ["mk_circle"] shapes) (_1 u-circ))
+assert(Eq "ok" (_0 u-mt))
+assert(Equal (val-of ["mk_empty"] shapes) (_1 u-mt))
+
+;; Distinct aura fields (str vs nat) produce distinct contracts!
+(define pt-cr (fc:compile-type w0 sc:default-resolver (ty-of ["point"] shapes)))
+(define tg-cr (fc:compile-type w0 sc:default-resolver (ty-of ["tagged"] shapes)))
+assert(Ne (sc:canonical-brand (_3 pt-cr)) (sc:canonical-brand (_3 tg-cr)))
+
+;; Brand size comparison: v5.1 contract brands are <= 33 bytes (vs ~120+ byte SHRINE-BRAND).
+(define b-node (sc:canonical-brand (_3 (fc:compile-type w0 sc:default-resolver (ty-of ["node"] shapes)))))
+(define old-b-node (brand:encode (Weld (fixture:root "fc_shapes") [["ts" "node"]]) 1))
+assert(Le (Bytes b-node) 33)
+assert(Gt (Bytes old-b-node) 100)
+
+
+;;; 2. Cross-world determinism (independent modules & declaration order) ;;;;;;
+
+(define world-a (compile empty "fc_world_alpha" "
++ node
+  : val=nat next=maybe[node]
++ even_n
+  : v=nat next=odd_n
++ odd_n
+  : next=maybe[even_n]
++ point
+  : x=nat y=nat
+"))
+
+;; Completely different module name/root AND reversed declaration order!
+(define world-b (compile empty "fc_world_beta" "
++ point
+  : x=nat y=nat
++ odd_n
+  : next=maybe[even_n]
++ even_n
+  : v=nat next=odd_n
++ node
+  : val=nat next=maybe[node]
+"))
+
+(define (brand-of mod path)
+  (_2 (fc:compile-brand (world-of mod) sc:default-resolver (ty-of path mod))))
+
+assert(Eq (brand-of world-a ["point"]) (brand-of world-b ["point"]))
+assert(Eq (brand-of world-a ["node"]) (brand-of world-b ["node"]))
+assert(Eq (brand-of world-a ["even_n"]) (brand-of world-b ["even_n"]))
+assert(Eq (brand-of world-a ["odd_n"]) (brand-of world-b ["odd_n"]))
+
+;; Even compiling an SCC starting from `odd_n` vs starting from `even_n` yields
+;; the exact same contract PinHash for `even_n`!
+(define from-even (fc:compile-type (world-of world-a) sc:default-resolver (ty-of ["even_n"] world-a)))
+(define from-odd (fc:compile-type (world-of world-a) sc:default-resolver (ty-of ["odd_n"] world-a)))
+(define b-even-1 (sc:canonical-brand (_3 from-even)))
+;; Verify `odd_n`'s resolver already contains `b-even-1` with identical contract!
+assert(Equal [(_3 from-even)] (sc:resolve-brand (_1 from-odd) b-even-1))
+
+
+;;; 3. Sum extension stability & overlapping sums ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define sum-v1 (compile empty "fc_sum_v1" "
++ choice
+  & choice/alpha choice/beta
+  + alpha
+    :
+  + beta
+    : n=nat
+"))
+
+(define sum-v2 (compile empty "fc_sum_v2" "
++ choice
+  & choice/alpha choice/beta choice/gamma
+  + alpha
+    :
+  + beta
+    : n=nat
+  + gamma
+    : s=str
+"))
+
+(define arms-v1 (Ix 4 (fc:compile-type (world-of sum-v1) sc:default-resolver (ty-of ["choice"] sum-v1))))
+(define arms-v2 (Ix 4 (fc:compile-type (world-of sum-v2) sc:default-resolver (ty-of ["choice"] sum-v2))))
+assert(Eq 2 (Sz arms-v1))
+assert(Eq 3 (Sz arms-v2))
+;; Extending `& alpha beta` to `& alpha beta gamma` keeps B(alpha) and B(beta) 100% unchanged!
+assert(Eq (sc:canonical-brand (_0 arms-v1)) (sc:canonical-brand (_0 arms-v2)))
+assert(Eq (sc:canonical-brand (_1 arms-v1)) (sc:canonical-brand (_1 arms-v2)))
+
+
+;;; 4. Explicit nominal salts & unguarded recursion rejection ;;;;;;;;;;;;;;;;;
+
+(define same-shape (compile empty "fc_salts" "
++ tag_a
+  : n=nat
++ tag_b
+  : n=nat
+"))
+(define b-ta (brand-of same-shape ["tag_a"]))
+(define b-tb (brand-of same-shape ["tag_b"]))
+assert(Ne b-ta b-tb)
+
+(define salted-r
+  (fc:compile-type-with (ca:putax ["tag_a"] 42 ca:empty-ax)
+    (world-of same-shape) sc:default-resolver (ty-of ["tag_a"] same-shape)))
+assert(Ne b-ta (sc:canonical-brand (_3 salted-r)))
+
+;; Unguarded sum cycle in Foil is rejected!
+(define unguarded (compile empty "fc_unguarded" "
++ cyc_a
+  & cyc_b
++ cyc_b
+  & cyc_a
+"))
+assert(Eq 1 (Hd (Try (lambda (_)
+  (fc:compile-type (world-of unguarded) sc:default-resolver (ty-of ["cyc_a"] unguarded))) 0)))
+
+
+;;; 5. Structural containers, non-data rejection & real Shrine stdlib types ;;;
+
+;; Top-level row[point] and pin[point] contracts round-trip cleanly.
+(define pt-ty (ty-of ["point"] shapes))
+(define row-pt-cr (fc:compile-type w0 sc:default-resolver (nt:tarr pt-ty)))
+(define row-pt-v [[1 2] [3 4]])
+(define row-pt-p (sc:box-typed (_3 row-pt-cr) row-pt-v))
+(define row-pt-back (sc:as-typed (_1 row-pt-cr) (_3 row-pt-cr) 2000 ca:empty-ax row-pt-p))
+assert(Eq "ok" (_0 row-pt-back))
+assert(Equal row-pt-v (_1 row-pt-back))
+;; Empty row[point] boxes uniformly to (B(row[point]) 0) and unboxes to 0.
+(define row-mt-p (sc:box-typed (_3 row-pt-cr) 0))
+assert(Equal ((sc:canonical-brand (_3 row-pt-cr)) 0) row-mt-p)
+assert(Eq "ok" (_0 (sc:as-typed (_1 row-pt-cr) (_3 row-pt-cr) 2000 ca:empty-ax row-mt-p)))
+assert(Eq 0 (_1 (sc:as-typed (_1 row-pt-cr) (_3 row-pt-cr) 2000 ca:empty-ax row-mt-p)))
+
+(define pin-pt-cr (fc:compile-type w0 sc:default-resolver (nt:tpin pt-ty)))
+(define pin-pt-v (Pin [7 8]))
+(define pin-pt-p (sc:box-typed (_3 pin-pt-cr) pin-pt-v))
+(define pin-pt-back (sc:as-typed (_1 pin-pt-cr) (_3 pin-pt-cr) 2000 ca:empty-ax pin-pt-p))
+assert(Eq "ok" (_0 pin-pt-back))
+assert(Equal pin-pt-v (_1 pin-pt-back))
+
+;; Builtin recursive/generic structural sums: either[str nat] and list[nat].
+(define either-cr (fc:compile-type w0 sc:default-resolver
+  (nt:type-app ["either"] [(nt:type-arg (nt:type-ref ["str"])) (nt:type-arg (nt:tnat 0))])))
+assert(Eq 2 (Sz (Ix 4 either-cr)))
+(define list-cr (fc:compile-type w0 sc:default-resolver
+  (nt:type-app ["list"] [(nt:type-arg (nt:tnat 0))])))
+assert(Eq 2 (Sz (Ix 4 list-cr)))
+
+;; Non-data function types are strictly rejected (no code-in-data contracts).
+assert(Eq 1 (Hd (Try (lambda (_)
+  (fc:compile-type w0 sc:default-resolver (nt:tfun [(nt:tnat 0)] (nt:tnat 0)))) 0)))
+
+;; Real production Foil `types` module:
+;; compile contracts for `res[nat]`, `dep`, `uon[nat]`, `writ`, `axal[myth]`!
+(define types-perc
+  (_1 (source:compile (fixture:files empty ["types"]) empty "types")))
+(define tw (driver:perc-world types-perc))
+(define tsut (driver:perc-subject types-perc))
+(define (types-ty path) (nt:type-ref (subject:canon-path path tsut)))
+
+;; Polymorphic Shrine sum `res[nat]`: arms in lex order: known(0), null(1), unknown(2).
+(define res-cr (fc:compile-type tw sc:default-resolver
+  (nt:type-app (subject:canon-path ["res"] tsut) [(nt:type-arg (nt:tnat 0))])))
+(define res-arms (Ix 4 res-cr))
+assert(Eq 3 (Sz res-arms))
+(define p-res-known (sc:box-sum res-arms (0 42)))
+(define u-res-known (sc:as-sum (_1 res-cr) res-arms 5000 ca:empty-ax p-res-known))
+assert(Eq "ok" (_0 u-res-known))
+assert(Equal (0 42) (_1 u-res-known))
+(define p-res-null (sc:box-sum res-arms 1))
+(define u-res-null (sc:as-sum (_1 res-cr) res-arms 5000 ca:empty-ax p-res-null))
+assert(Eq "ok" (_0 u-res-null))
+assert(Eq 1 (_1 u-res-null))
+(define p-res-unk (sc:box-sum res-arms 2))
+(define u-res-unk (sc:as-sum (_1 res-cr) res-arms 5000 ca:empty-ax p-res-unk))
+assert(Eq "ok" (_0 u-res-unk))
+assert(Eq 2 (_1 u-res-unk))
+assert(Le (Bytes (sc:canonical-brand (_0 res-arms))) 33)
+
+(define dep-cr (fc:compile-type tw sc:default-resolver (types-ty ["dep"])))
+assert(sc:canonical-brand? (sc:canonical-brand (_3 dep-cr)))
+assert(Le (Bytes (sc:canonical-brand (_3 dep-cr))) 33)
+
+(define uon-cr (fc:compile-type tw sc:default-resolver
+  (nt:type-app (subject:canon-path ["uon"] tsut) [(nt:type-arg (nt:tnat 0))])))
+assert(Eq 2 (Sz (Ix 4 uon-cr)))
+assert(sc:canonical-brand? (sc:canonical-brand (_0 (Ix 4 uon-cr))))
+assert(sc:canonical-brand? (sc:canonical-brand (_1 (Ix 4 uon-cr))))
+
+(define writ-cr (fc:compile-type tw sc:default-resolver (types-ty ["writ"])))
+(define writ-arms (Ix 4 writ-cr))
+assert(Eq 4 (Sz writ-arms))
+;; writ arms in lex order: cull(0), make(1), poke(2), warp(3).
+(define p-writ-cull (sc:box-sum writ-arms 0))
+(define u-writ-cull (sc:as-sum (_1 writ-cr) writ-arms 5000 ca:empty-ax p-writ-cull))
+assert(Eq "ok" (_0 u-writ-cull))
+assert(Eq 0 (_1 u-writ-cull))
+assert(all (lambda (c) (And (sc:canonical-brand? (sc:canonical-brand c))
+                         (Le (Bytes (sc:canonical-brand c)) 33))) writ-arms)
+
+(define axal-myth-cr (fc:compile-type tw sc:default-resolver
+  (nt:type-app (subject:canon-path ["axal"] tsut)
+    [(nt:type-arg (types-ty ["myth"]))])))
+assert(sc:canonical-brand? (sc:canonical-brand (_3 axal-myth-cr)))
+assert(Le (Bytes (sc:canonical-brand (_3 axal-myth-cr))) 33)
+
+
+;;; 6. Review regressions: nested canon, function coercion, overlapping sums ;;;
+
+(define reg-mod (compile empty "fc_regressions" "
++ pt
+  : x=nat y=nat
+
++ shape
+  & shape/circle shape/dot shape/rect
+  + circle : r=nat
+  + dot :
+  + rect : w=nat h=nat
+
++ box_rect
+  : r=shape/rect d=shape/dot
+
++ ov_a : v=nat
++ ov_b : v=nat
++ ov_c : v=nat
++ ov_s1 & ov_a ov_b
++ ov_s2 & ov_a ov_c
+
++ mk_rect_row
+  ^ pail
+  (pail/box[row[shape/rect]] [(shape/rect 3 4) (shape/rect 5 6)])
+
++ rt_rect_row
+  \ p=pail
+  ^ nat
+  ? (pail/as[row[shape/rect]] p)
+   > (./some rs)
+     = r0 rs.at(0)
+     = r1 rs.at(1)
+     (add (add r0.w r0.h) (add r1.w r1.h))
+   > .none 0
+
++ mk_dot_row
+  ^ pail
+  (pail/box[row[shape/dot]] [shape/dot shape/dot])
+
++ rt_dot_row
+  \ p=pail
+  ^ nat
+  ? (pail/as[row[shape/dot]] p)
+   > (./some ds)
+     = d0 ds.at(0)
+     (add ds.len (shape_tag d0))
+   > .none 0
+
++ shape_tag
+  \ s=shape
+  ^ nat
+  ? s
+   > (shape/circle _) 10
+   > shape/dot 20
+   > (shape/rect w h) (add w h)
+
++ mk_box_rect_explicit
+  ^ pail
+  (pail/box[box_rect] (box_rect (shape/rect 7 8) shape/dot))
+
++ mk_box_rect_implicit
+  ^ pail
+  (box_rect (shape/rect 7 8) shape/dot)
+
++ rt_box_rect_as
+  \ p=pail
+  ^ nat
+  ? (pail/as[box_rect] p)
+   > (./some b) (add (shape_tag b.r) (shape_tag b.d))
+   > .none 0
+
++ rt_box_rect_try
+  \ p=pail
+  ^ nat
+  ? (box_rect/try_from_pail p)
+   > (./some b) (add (shape_tag b.r) (shape_tag b.d))
+   > .none 0
+
++ rt_box_rect_match
+  \ p=pail
+  ^ nat
+  ? p
+   > b=box_rect (add (shape_tag b.r) (shape_tag b.d))
+  0
+
++ mk_rect_list
+  ^ pail
+  (pail/box[list[shape/rect]]
+    (./cons (shape/rect 2 3) (./cons (shape/rect 4 5) .nil)))
+
++ sum_rect_list
+  \ xs=list[shape/rect]
+  ^ nat
+  ? xs
+   > .nil 0
+   > (./cons r tl) (add (shape_tag r) (sum_rect_list tl))
+
++ rt_rect_list
+  \ p=pail
+  ^ nat
+  ? (pail/as[list[shape/rect]] p)
+   > (./some xs) (sum_rect_list xs)
+   > .none 0
+
++ mk_rect_pin
+  ^ pail
+  (pail/box[pin[shape/rect]] (pin (shape/rect 9 11)))
+
++ rt_rect_pin
+  \ p=pail
+  ^ nat
+  ? (pail/as[pin[shape/rect]] p)
+   > (./some rp) (shape_tag (unpin rp))
+   > .none 0
+
++ read_pail_pt
+  \ p=pail
+  ^ nat
+  ? (pail/as[pt] p)
+   > (./some q) (add q.x q.y)
+   > .none 999
+
++ apply_pt_fn
+  \ f={\ pt}nat q=pt
+  ^ nat
+  (f q)
+
++ test_fun_contra
+  ^ nat
+  (apply_pt_fn read_pail_pt (pt 13 29))
+
++ make_pt_fn
+  \ n=nat
+  ^ pt
+  (pt n (add n 1))
+
++ apply_to_pail_fn
+  \ f={\ nat}pail n=nat
+  ^ pail
+  (f n)
+
++ test_fun_cov
+  ^ pail
+  (apply_to_pail_fn make_pt_fn 10)
+
++ both_fn
+  \ p=pail k=nat
+  ^ pt
+  ? (pail/as[pt] p)
+   > (./some q) (pt (add q.x k) (add q.y k))
+   > .none (pt 0 0)
+
++ apply_both
+  \ f={\ pt nat}pail q=pt k=nat
+  ^ pail
+  (f q k)
+
++ test_fun_both
+  ^ nat
+  (read_pail_pt (apply_both both_fn (pt 4 5) 10))
+
++ read_pail_box_rect
+  \ p=pail
+  ^ nat
+  ? (pail/as[box_rect] p)
+   > (./some b) (add (shape_tag b.r) (shape_tag b.d))
+   > .none 999
+
++ apply_box_rect_fn
+  \ f={\ box_rect}nat b=box_rect
+  ^ nat
+  (f b)
+
++ test_fun_contra_nested
+  ^ nat
+  (apply_box_rect_fn read_pail_box_rect (box_rect (shape/rect 6 7) shape/dot))
+
++ ov_s1_val
+  \ s=ov_s1
+  ^ nat
+  ? s
+   > (ov_a v) (add 100 v)
+   > (ov_b v) (add 200 v)
+
++ mk_ov_s1_a
+  ^ pail
+  (pail/box[ov_s1] (ov_a 7))
+
++ mk_ov_s1_b
+  ^ pail
+  (pail/box[ov_s1] (ov_b 9))
+
++ rt_ov_s1
+  \ p=pail
+  ^ nat
+  ? (pail/as[ov_s1] p)
+   > (./some s) (ov_s1_val s)
+   > .none 0
+
++ mk_ov_s1_row
+  ^ pail
+  (pail/box[row[ov_s1]] [(ov_a 3) (ov_b 5)])
+
++ rt_ov_s1_row
+  \ p=pail
+  ^ nat
+  ? (pail/as[row[ov_s1]] p)
+   > (./some rs) (add (ov_s1_val rs.at(0)) (ov_s1_val rs.at(1)))
+   > .none 0
+"))
+
+(define reg-w (world-of reg-mod))
+(define (reg-val nm) (val-of [nm] reg-mod))
+(define (reg-ty p) (ty-of p reg-mod))
+
+;; Verify Finding 1: every boxed container passes shrine-contract validation AND round-trips!
+(define rect-ty (reg-ty ["shape" "rect"]))
+(define dot-ty (reg-ty ["shape" "dot"]))
+(define br-ty (reg-ty ["box_rect"]))
+(define row-rect-cr (fc:compile-type reg-w sc:default-resolver (nt:tarr rect-ty)))
+(define row-dot-cr (fc:compile-type reg-w sc:default-resolver (nt:tarr dot-ty)))
+(define br-cr (fc:compile-type reg-w sc:default-resolver br-ty))
+(define list-rect-cr (fc:compile-type reg-w sc:default-resolver
+  (nt:type-app ["list"] [(nt:type-arg rect-ty)])))
+(define pin-rect-cr (fc:compile-type reg-w sc:default-resolver (nt:tpin rect-ty)))
+
+(define p-rect-row (reg-val "mk_rect_row"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 row-rect-cr) 5000 ca:empty-ax p-rect-row)))
+assert(Eq 18 ((reg-val "rt_rect_row") p-rect-row))
+
+(define p-dot-row (reg-val "mk_dot_row"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 row-dot-cr) 5000 ca:empty-ax p-dot-row)))
+assert(Eq 22 ((reg-val "rt_dot_row") p-dot-row))
+
+(define p-br-exp (reg-val "mk_box_rect_explicit"))
+(define p-br-imp (reg-val "mk_box_rect_implicit"))
+assert(Equal p-br-exp p-br-imp)
+assert(Eq "ok" (_0 (sc:validate-pail (_1 br-cr) 5000 ca:empty-ax p-br-exp)))
+assert(Eq 35 ((reg-val "rt_box_rect_as") p-br-exp))
+assert(Eq 35 ((reg-val "rt_box_rect_try") p-br-exp))
+assert(Eq 35 ((reg-val "rt_box_rect_match") p-br-exp))
+
+(define p-rect-list (reg-val "mk_rect_list"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 list-rect-cr) 5000 ca:empty-ax p-rect-list)))
+assert(Eq 14 ((reg-val "rt_rect_list") p-rect-list))
+
+(define p-rect-pin (reg-val "mk_rect_pin"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 pin-rect-cr) 5000 ca:empty-ax p-rect-pin)))
+assert(Eq 20 ((reg-val "rt_rect_pin") p-rect-pin))
+
+;; Verify Finding 2: contravariant & covariant function adaptation!
+assert(Eq 42 (reg-val "test_fun_contra"))
+(define pt-reg-cr (fc:compile-type reg-w sc:default-resolver (reg-ty ["pt"])))
+(define p-fun-cov (reg-val "test_fun_cov"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 pt-reg-cr) 5000 ca:empty-ax p-fun-cov)))
+assert(Eq 21 ((reg-val "read_pail_pt") p-fun-cov))
+assert(Eq 29 (reg-val "test_fun_both"))
+assert(Eq 33 (reg-val "test_fun_contra_nested"))
+
+;; Verify Finding 3: overlapping nominal sums keep global typed heads & round-trip cleanly!
+(define ov-a-tk (_1 (nt:typed-key reg-w (reg-ty ["ov_a"]))))
+(define ov-b-tk (_1 (nt:typed-key reg-w (reg-ty ["ov_b"]))))
+assert(Gt (_0 ov-a-tk) 255)
+assert(Gt (_0 ov-b-tk) 255)
+(define ov-s1-cr (fc:compile-type reg-w sc:default-resolver (reg-ty ["ov_s1"])))
+(define p-ov-a (reg-val "mk_ov_s1_a"))
+(define p-ov-b (reg-val "mk_ov_s1_b"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 ov-s1-cr) 5000 ca:empty-ax p-ov-a)))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 ov-s1-cr) 5000 ca:empty-ax p-ov-b)))
+assert(Eq 107 ((reg-val "rt_ov_s1") p-ov-a))
+assert(Eq 209 ((reg-val "rt_ov_s1") p-ov-b))
+
+(define row-ov-s1-cr (fc:compile-type reg-w sc:default-resolver (nt:tarr (reg-ty ["ov_s1"]))))
+(define p-ov-row (reg-val "mk_ov_s1_row"))
+assert(Eq "ok" (_0 (sc:validate-pail (_1 row-ov-s1-cr) 5000 ca:empty-ax p-ov-row)))
+assert(Eq 308 ((reg-val "rt_ov_s1_row") p-ov-row))
+
+(print "foil-contract tests passed")

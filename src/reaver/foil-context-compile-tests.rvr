@@ -1,4 +1,5 @@
 (#bind std (#module std))
+(#bind quip (#module quip))
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
@@ -6,12 +7,14 @@
 (#bind driver (#module foil-new-env))
 (#bind context (#module foil-context))
 (#bind brand (#module shrine-brand))
+(#bind sc (#module shrine-contract))
+(#bind abi (#module foil-abi))
 (#bind subject (#module foil-subject))
 (#bind core (#module foil-type-core))
 (define native-selection
   (Pin (map (lambda (name)
-    [(Weld [("ts" "sys") ("ts" "types")]
-       (map (lambda (part) ("ts" part)) name)) 1]) core:system-names)))
+    [(Weld [(quip:IOTA-TS "sys") (quip:IOTA-TS "types")]
+       (map (lambda (part) (quip:IOTA-TS part)) name)) 1]) core:system-names)))
 
 ;; A system revision changes native constructors independently of the
 ;; publishing module's own definitions and cached source.
@@ -47,12 +50,12 @@ assert(Equal driver:empty-foil-cache
   (driver:remove-foil-cache "native-use" retained))
 (define first-option ((driver:get-perc ["parsed"] (_1 native-first)) "42"))
 (define second-option ((driver:get-perc ["parsed"] (_1 native-second)) "42"))
-assert(Nil (Equal (Hd first-option) (Hd second-option)))
+assert(Equal 1 (Hd first-option))
+assert(Equal 1 (Hd second-option))
 assert(Equal 42 (_0 second-option))
 assert(Equal (Hd second-option)
   (Hd (driver:get-perc ["present"] (_1 native-second))))
-assert(Equal [[[["ts" "sys"] ["ts" "types"] ["ts" "maybe"] ["ts" "none"]] 2]]
-  (brand:decode (driver:get-perc ["absent"] (_1 native-second))))
+assert(Equal 0 (driver:get-perc ["absent"] (_1 native-second)))
 (define native-description (driver:get-perc ["descriptor"] (_1 native-second)))
 assert(Equal
   ("sum" (map (lambda (name)
@@ -62,16 +65,21 @@ assert(Equal
     ["some" "none"]))
   native-description)
 (define code "+ token (: value=nat)
-+ boxed (token 9)
++ typed (token 9)
++ boxed
+  ^ pail
+  (token 9)
 + empty (:)
 + choice
   & empty token
-+ bare
++ bare_typed
   ^ choice
   .empty
-+ decoded (brand_decode (nominal_brand boxed))
-+ decoded_empty (brand_decode (nominal_brand bare))
++ bare
+  ^ pail
+  (empty)
 + encoded (brand_encode [($x 1) 'lib 'token] 1)
++ decoded (brand_decode encoded)
 ")
 (define root [["x" 1] ["ts" "lib"]])
 (define (ctx revision)
@@ -84,19 +92,21 @@ assert(Equal
 (define b (driver:compile-context (ctx 2) read (_0 a) "test"))
 (define av (driver:get-perc ["boxed"] (_1 a)))
 (define bv (driver:get-perc ["boxed"] (_1 b)))
-assert(Equal [[(snoc ["ts" "token"] root) 1]] (brand:decode (Hd av)))
-assert(Equal [[(snoc ["ts" "token"] root) 2]] (brand:decode (Hd bv)))
-assert(Eq 9 (_0 av))
-assert(Eq (Hd av) (driver:get-perc ["encoded"] (_1 a)))
-assert(Equal (_0 (brand:decode-path (Hd av)))
+(define bare-a (driver:get-perc ["bare"] (_1 a)))
+(define token-brand (abi:pail-constructor (_1 a) ["token"]))
+(define empty-brand (abi:pail-constructor (_1 a) ["empty"]))
+assert(Equal (1 9) (driver:get-perc ["typed"] (_1 a)))
+assert(Equal 0 (driver:get-perc ["bare_typed"] (_1 a)))
+assert(Eq token-brand (Hd av))
+assert(Eq token-brand (sc:pail-brand-of av))
+assert(Equal [9] (_0 av))
+assert(Eq (Hd av) (Hd bv))
+assert(Equal (brand:encode (snoc ["ts" "token"] root) 1)
+  (driver:get-perc ["encoded"] (_1 a)))
+assert(Equal (_0 (brand:decode-path (driver:get-perc ["encoded"] (_1 a))))
   (_0 (driver:get-perc ["decoded"] (_1 a))))
-assert(Equal (_0 (brand:decode-path (driver:get-perc ["bare"] (_1 a))))
-  (_0 (driver:get-perc ["decoded_empty"] (_1 a))))
-
-assert(Nil (Eq (Hd av) (Hd bv)))
-assert(IsNat (driver:get-perc ["bare"] (_1 a)))
-assert(Equal [[(snoc ["ts" "empty"] root) 1]]
-  (brand:decode (driver:get-perc ["bare"] (_1 a))))
+assert(Equal (empty-brand 0) bare-a)
+assert(Eq empty-brand (sc:pail-brand-of bare-a))
 (define warm (driver:compile-context (ctx 1)
   (lambda (name) (error "unexpected-source-read")) (_0 b) "test"))
 assert(Equal (_1 a) (_1 warm))
@@ -114,13 +124,15 @@ assert(Equal (_1 a) (_1 warm))
   (If (Equal name "consumer")
     (rex:ParseRexNormFile "- installed
 + alias token
-+ boxed (alias 17)
++ boxed
+  ^ pail
+  (alias 17)
 ") (error "source-free import attempted a source read")))
 (define consumer (driver:compile-context imported-context consumer-source
   driver:empty-foil-cache "consumer"))
 (define relocated (driver:get-perc ["boxed"] (_1 consumer)))
 assert(Eq (Hd av) (Hd relocated))
-assert(Eq 17 (_0 relocated))
+assert(Equal [17] (_0 relocated))
 
 ;; An artifact from another data case must not satisfy the resolver.
 (define stale-context
@@ -144,13 +156,19 @@ assert(Eq 1 (Hd (Try (lambda (z) (force
     [["old" (Pin (_1 a))] ["new" (Pin (_1 b))]]))
 (define both-source "- old [at=left]
 - new [at=right]
-+ one (left/token 1)
-+ two (right/token 2)
++ one
+  ^ pail
+  (left/token 1)
++ two
+  ^ pail
+  (right/token 2)
 + convert
   \ value=left/token
   ^ right/token
   (right/token value.value)
-+ converted (convert one)
++ converted
+  ^ pail
+  (convert (left/token 1))
 ")
 (define both (driver:compile-context (both-context both-source)
   (lambda (name) (rex:ParseRexNormFile both-source))
@@ -158,7 +176,7 @@ assert(Eq 1 (Hd (Try (lambda (z) (force
 assert(Eq (Hd av) (Hd (driver:get-perc ["one"] (_1 both))))
 assert(Eq (Hd bv) (Hd (driver:get-perc ["two"] (_1 both))))
 assert(Eq (Hd bv) (Hd (driver:get-perc ["converted"] (_1 both))))
-assert(Eq 1 (_0 (driver:get-perc ["converted"] (_1 both))))
+assert(Equal [1] (_0 (driver:get-perc ["converted"] (_1 both))))
 ;; Public identity lookup finds both revisions without knowing either mount.
 (define both-subject (driver:perc-subject (_1 both)))
 (define token-path (snoc ["ts" "token"] root))
@@ -211,6 +229,12 @@ assert(Eq 1 (Hd (Try (lambda (z) (force
   : value=t
 + number (box[nat] 7)
 + symbol (box[sym] 'seven)
++ number_pail
+  ^ pail
+  (box[nat] 7)
++ symbol_pail
+  ^ pail
+  (box[sym] 'seven)
 ")
 (define (generic-context source)
   (context:create native-selection (Pin "compiler") (Pin source)
@@ -222,9 +246,16 @@ assert(Eq 1 (Hd (Try (lambda (z) (force
     driver:empty-foil-cache "generic"))
 (define number-box (driver:get-perc ["number"] (_1 generic)))
 (define symbol-box (driver:get-perc ["symbol"] (_1 generic)))
-assert(Eq (Hd number-box) (Hd symbol-box))
-assert(Equal [[(snoc ["ts" "box"] root) 3]]
-  (brand:decode (Hd number-box)))
+(define number-pail (driver:get-perc ["number_pail"] (_1 generic)))
+(define symbol-pail (driver:get-perc ["symbol_pail"] (_1 generic)))
+assert(Eq 0 (Hd number-box))
+assert(Eq 0 (Hd symbol-box))
+;; Content-addressed pail brands distinguish distinct specializations (nat vs sym).
+assert(Ne (Hd number-pail) (Hd symbol-pail))
+assert(Eq (Hd number-pail) (sc:pail-brand-of number-pail))
+assert(Eq (Hd symbol-pail) (sc:pail-brand-of symbol-pail))
+assert(Equal [7] (_0 number-pail))
+assert(Equal ["seven"] (_0 symbol-pail))
 (define generic-mismatch
   (strWeld generic-source "+ take
   \ value=box[sym]
