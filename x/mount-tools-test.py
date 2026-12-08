@@ -114,12 +114,12 @@ class Tests(unittest.TestCase):
     def test_reload_orders_dependents_and_preserves_failed_save(self):
         create(self.root, 'child', 'foil', ['clockwork'])
         events = []
-        epochs = {'clockwork': 1, 'child': 1}
         def live(name, rescan):
-            if rescan:
+            # The world follows a folder itself. A reload asks nothing of it and reads how each mount stands.
+            self.assertFalse(rescan)
+            if name not in events:
                 events.append(name)
-                epochs[name] += 1
-            return {'epoch': epochs[name], 'ready': name != 'child', 'publication': 1, 'message': ''}
+            return {'epoch': 1, 'head': 1, 'current': True, 'ready': name != 'child', 'publication': 1, 'message': ''}
         service = MountWire(CompilerStub(), select(self.root, ['child']), live)
         result = service.request({'op': 'mount/reload', 'mount': 'clockwork'})
         self.assertEqual(events, ['clockwork', 'child'])

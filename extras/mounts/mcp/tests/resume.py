@@ -82,8 +82,10 @@ class World:
             time.sleep(.25)
         for name in ('mcp', 'probe'):
             while True:
+                # A mount is settled when it is built from the version of its folder that the world holds.
                 props = self.read('/io/fs/' + name)['properties']
-                if props.get('/sys/fs/source/epoch') == props.get('/sys/epoch'):
+                held = self.read('/io/files/' + name)['properties'].get('/head')
+                if held and props.get('/sys/fs/source/epoch') == held:
                     break
                 if time.monotonic() > deadline:
                     raise RuntimeError(f'{name} startup scan did not finish: {props}')
@@ -162,13 +164,13 @@ def check(port, directory, timeout, count=20, node='0x11'):
         expect('the launcher says this world is kept', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         expect('a cell counts the folder before the stop', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '121')
         mount_before = world.read('/io/fs/mcp')['properties']
-        scanned = int(mount_before.get('/sys/epoch') or 0)
+        held = world.read('/io/files/mcp')['properties'].get('/head')
         world.stop()
         print('stopped', flush=True)
         resume = world.boot()
         print(f'resume: {resume:.1f} s', flush=True)
         expect('the records are back after the reboot', world.read('/user/keep/r3')['properties'].get('/n'), '3')
-        expect('the resume scanned the mounts again', int(world.read('/io/fs/mcp')['properties'].get('/sys/epoch') or 0), scanned + 1)
+        expect('a resume lands nothing when the folder did not change', world.read('/io/files/mcp')['properties'].get('/head'), held)
         expect('the batch is back', world.read('/user/keep/b99')['properties'].get('/n'), '99')
         expect('the cell still counts every record', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '121')
         expect('the world record is written again on resume', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')

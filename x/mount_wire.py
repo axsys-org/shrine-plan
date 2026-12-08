@@ -54,12 +54,12 @@ class MountWire:
                 return dict(error, reloaded=results)
             if mount.name in self.scans:
                 self.scans[mount.name]()
-            before = self.live(mount.name, False)
-            self.live(mount.name, True)
+            # The world follows the folder itself. Wait until it holds the folder as it is on disk now, and
+            # the publication made from that version has settled.
             deadline = time.monotonic() + self.timeout
             while True:
                 status = self.live(mount.name, False)
-                if status['epoch'] > before['epoch']:
+                if status['current'] and status['epoch'] >= status['head']:
                     results.append(dict(mount=mount.name, **status))
                     if not status['ready']:
                         return {'ok': False, 'mount': name, 'reloaded': results,

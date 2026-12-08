@@ -78,7 +78,8 @@ def main():
                 # Publishing the parent also replaces its Foil artifacts; consumers
                 # must follow those identities even when only Grove text changed.
                 assert saved['reloaded'][1]['publication'] != child['status']['publication'], saved
-                assert saved['reloaded'][1]['epoch'] > child['status']['epoch'], saved
+                # The consumer's own folder did not change: it is rebuilt from the same version of it.
+                assert saved['reloaded'][1]['epoch'] == child['status']['epoch'], saved
                 # Rebuild the unchanged consumer against changed Foil definitions too.
                 foil = folder / 'main.foil'
                 code = success(request('mount/save', file='main.foil',
