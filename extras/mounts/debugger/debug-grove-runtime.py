@@ -9,7 +9,8 @@ All artifacts are retained. No HTTP requests are made by this controller.
 from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
-from eden_mounts import select, prepare, host_arguments, runtime_literal
+from eden_mounts import select, runtime_literal
+from eden_host import prepare
 import hashlib
 import json
 import os
@@ -138,10 +139,10 @@ def launch_with(args, cleanup):
     selected = select(EXTRAS, names)
     prepared = prepare(selected, work, False, cleanup,
                        {'node': node, 'timeout': args.startup_timeout})
-    specs = host_arguments(prepared)
+    specs = [[mount.name, arguments] for mount, arguments, _ in prepared]
     # The runtime here has one file root: each mount's folder is copied under it.
-    for mount, folder, _, _ in prepared:
-        shutil.copytree(folder, source / 'mounts' / mount.name)
+    for mount, _, _ in prepared:
+        shutil.copytree(mount.root, source / 'mounts' / mount.name)
     snapshot = work / 'snap'
     snapshot.mkdir()
     shutil.copyfile(template / 'arena.dat', snapshot / 'arena.dat')

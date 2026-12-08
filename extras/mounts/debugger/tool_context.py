@@ -12,7 +12,8 @@ EXTRAS = BAG.parents[1]
 CORE = Path(os.environ.get('SHRINE_CORE_ROOT', EXTRAS.parent)).resolve()
 sys.path.insert(0, str(CORE / 'x'))
 sys.path.insert(0, str(EXTRAS / 'x'))
-from eden_mounts import Mount, prepare, select, host_arguments, runtime_literal
+from eden_mounts import Mount, select, runtime_literal
+from eden_host import prepare
 
 
 def fixture_repository(declarations=False):
@@ -29,15 +30,13 @@ def fixture_repository(declarations=False):
     with ExitStack() as cleanup:
         prepared = prepare(select(EXTRAS, names), root / 'hosts', False, cleanup,
                            {'node': '0x11', 'timeout': 1800})
-        for mount, built, arguments, _ in prepared:
+        for mount, _, _ in prepared:
             folder = root / 'bags' / mount.name
             folder.mkdir(parents=True)
-            for inputs in dict.fromkeys((mount.root, built)):
-                for path in inputs.iterdir():
-                    if path.is_file():
-                        shutil.copyfile(path, folder / path.name)
-            captured.append((Mount(mount.name, folder, mount.manifest), folder,
-                             arguments, None))
+            for path in mount.root.iterdir():
+                if path.is_file():
+                    shutil.copyfile(path, folder / path.name)
+            captured.append(Mount(mount.name, folder, mount.manifest))
     folder = root / 'bags' / 'debugger-tests'
     folder.mkdir()
     modules = {
@@ -67,10 +66,10 @@ def fixture_repository(declarations=False):
         manifest['grove'] = [dict(root=['test', 'debugger'], files=['checks.grove'],
                                  prelude='tests/grove_debugger')]
     (folder / 'mount.json').write_text(json.dumps(manifest))
-    captured.append((Mount('debugger-tests', folder, manifest), folder, [], None))
-    specs = host_arguments(captured)
-    for mount, folder, _, _ in captured:
-        shutil.copytree(folder, source / 'mounts' / mount.name, dirs_exist_ok=True)
+    captured.append(Mount('debugger-tests', folder, manifest))
+    specs = [mount.name for mount in captured]
+    for mount in captured:
+        shutil.copytree(mount.root, source / 'mounts' / mount.name, dirs_exist_ok=True)
     (source / 'reaver/debugger-fixture-specs.rvr').write_text(
         '(#bind std (#module std))\n(#import std)\n'
         + '(define specs ' + runtime_literal(specs) + ')\n(#export specs)\n')

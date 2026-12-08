@@ -27,11 +27,11 @@
    ' Bootstrap holds the helm capability. Feet hold a fixed gateway
    ' accepting data-only snapshot, commit, and bounded read requests.
    + startup
-     + request
-       & helm/startup/register helm/startup/register_scan
+     + message
+       ' The two messages of enrollment. A record in two unions keeps
+       ' its global brand, and a match on `any` needs that brand.
+       & helm/startup/register helm/startup/ack
      + register
-       @ pax=path entry={\ feet/init nat ^ nat}
-     + register_scan
        @ pax=path entry={\ feet/init nat ^ nat}
      + ack
        @ err=maybe[pail]
@@ -44,8 +44,8 @@
      @ pax=path actor=nat binding=axal[saga] endpoint=nat
    + control
      & runtime_reload/request foot_service/request foot_service/call
-       fs_scan/deliver fs_scan/request feet/request source_control/request
-       helm/startup/register helm/startup/register_scan helm/startup/ack
+       feet/request source_control/request
+       helm/startup/register helm/startup/ack
 
    + bar
      \ text=nat
@@ -112,7 +112,6 @@
        version={\ s ^ nat}
        permit={\ path s ^ bool}
        revision={\ s ^ feet/revision}
-       scan={\ path fs_scan/request s ^ {* s feet/reply}}
        rescan={\ source_control/request s ^ {* s feet/reply}}
 
    + local_access
@@ -127,7 +126,7 @@
        \ target=path state=namespace
        | namespace/permitted target state
      | helm/access[namespace] namespace/page helm/handle ver ok
-       feet/revision_of fs_scan/submit source_control/handle
+       feet/revision_of source_control/handle
 
    + close_caps
      \ caps=row[nat]
@@ -147,10 +146,10 @@
      ' enrollment.
      \ pax=path self=nat
      ^ nat
-     | helm/gateway pax ./false self
+     | helm/gateway pax self
 
    + gateway
-     \ pax=path scanner=bool self=nat
+     \ pax=path self=nat
      ^ nat
      = ;{* initial=_ caps=_} | Recv[nat] 0
        server                caps.at(0)
@@ -168,13 +167,6 @@
          ; (helm/close_caps extra)
          | _ 0
      ; (helm/close_caps extra)
-     ? scanner
-       ? message
-         > query=fs_scan/request
-           ? (not (feet/literal query 128 1048576)) (_ 0)
-           ; (SendCaps server (fs_scan/deliver pax query) [foot])
-           | _ 0
-       | _ 0
      > {./some query=_} (feet/request/accept message) (_ 0)
      ? (not (feet/request/admitted query)) (_ 0)
      ; (SendCaps server query [foot])
@@ -213,7 +205,7 @@
    + enroll_with
      ! s
      ' Validate once, then spawn and transfer the bound endpoint.
-     \ access=helm/access[s] req=helm/startup/register scanner=bool
+     \ access=helm/access[s] req=helm/startup/register
        state=s members=row[helm/member]
      ^ {* row[helm/member] helm/startup/ack}
      ? (not access..permit(req.pax state))
@@ -223,7 +215,7 @@
      > {./known binding=_} access..page(./y ./none req.pax state)
        (* members (helm/startup/denied 'foot_binding_absent))
      = ;foot     | Spawn (helm/start_foot req.entry)
-       ;endpoint | Spawn (helm/gateway req.pax scanner)
+       ;endpoint | Spawn (helm/gateway req.pax)
      ; (SendCaps endpoint 0 [0 foot])
      ; (SendCaps foot (feet/init binding 0 req.pax) [endpoint])
      = member | helm/member req.pax foot binding endpoint
@@ -290,18 +282,10 @@
      ? message
        > ignored=runtime_reload/request
          (* state members (helm/startup/denied 'invalid_reload))
-       > req=helm/startup/register_scan
-         = reg | helm/startup/register req.pax req.entry
-         = ;{* roster=_ ack=_}
-           | helm/enroll_with[s] access reg ./true state members
-         (* state roster ack)
        > req=helm/startup/register
          = ;{* roster=_ ack=_}
-           | helm/enroll_with[s] access req ./false state members
+           | helm/enroll_with[s] access req state members
          (* state roster ack)
-       > req=fs_scan/deliver
-         = {* next=_ ans=_} access..scan(req.home req.query state)
-         (* next members ans)
        > req=source_control/request
          = {* next=_ ans=_} access..rescan(req state)
          (* next members ans)
@@ -622,73 +606,6 @@
      + peek
        @ car=care cas=maybe[nat] pax=path
 
- + fs_scan
-   ' A scanner can report a batch or a failure for one configured mount.
-   ' It cannot supply writes, destinations, compiler code, or
-   ' publication effects.
-   + result
-     & fs/batch fs/failure
-   + request
-     @ wire=path mount=iota result=fs_scan/result
-   + deliver
-     ' Constructed only by the fixed scan gateway.
-     @ home=path query=fs_scan/request
-   + registered
-     \ home=path state=namespace
-     ^ bool
-     = base=path [state.self 'io 'fs]
-     ? (not (and (eq home.len 4) (pith_prefix base home))) ./false
-     > {./some card=_} sovereign_peek_value(home state).fil ./false
-     = s_spec | system_vocabulary/source_slot 'spec
-     ? (not card.has_at(s_spec)) ./false
-     | equal (fs/destination card) (maybe/some[path] home.snoc('source))
-   + guard
-     ' Only this mount's ingestion records may change in ordinary
-     ' dispatch. Publication effects have their own registered-hand
-     ' authorization.
-     \ home=path before=namespace after=namespace
-     ^ bool
-     = roots | feet/protected before
-     | roots.all
-     \ root=path
-     ? (pith_prefix home root) ./true
-     = old | sovereign_care_value ./z root before
-       new | sovereign_care_value ./z root after
-     ? (pith_prefix root home)
-       = rel home.drop(root.len)
-       | equal old.lop(rel) new.lop(rel)
-     | equal old new
-   + execute
-     \ home=path command=task state=namespace
-     ^ either[iota namespace]
-     | feet/run_guarded command (fs_scan/guard home) state
-   + answer
-     \ wire=path result=either[iota namespace] before=namespace
-     ^ {* namespace feet/reply}
-     | helm/commit_reply wire result before
-   + submit
-     \ root=path query=fs_scan/request state=namespace
-     ^ {* namespace feet/reply}
-     = run
-       \ ignored=nat
-       ^ either[iota namespace]
-       ? (not (feet/literal query 128 1048576))
-         | ./err 'executable_payload
-       = want=path [state.self 'io 'fs]
-       ? (not (equal[path] root want)) (./err 'invalid_scan_grant)
-       = home root.snoc(query.mount)
-       ? (not (fs_scan/registered home state))
-         | ./err 'unregistered_scan
-       = payload=pail
-         ? query.result
-           > batch=fs/batch batch
-           > failure=fs/failure failure
-       = cmd | task/vine home (writ/poke (myth/sing bond/res payload))
-       | fs_scan/execute home cmd state
-     = fail=either[iota namespace] (./err 'invalid_scan_result)
-       result                      (Try run 0).fall(fail)
-     | fs_scan/answer query.wire result state
-
  + source_control
    ' The editor can read the world as it stands for one mount. This
    ' capability cannot submit source bytes or arbitrary mutations. A
@@ -713,7 +630,7 @@
        ? (not (source_control/mounted query.home state))
          | ./err 'unregistered_scan
        | ./ok state
-     | fs_scan/answer query.wire result state
+     | helm/commit_reply query.wire result state
    + gateway
      \ self=nat
      ^ nat
