@@ -1,0 +1,331 @@
+;;;; Verification suite for Shrine v5.1 1-level contracts & global brand space.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind ca (#module cairn))
+(#bind sc (#module shrine-contract))
+(#bind brand (#module shrine-brand))
+
+;;; 1. Global brand space boundaries & escape encoding ;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Local range [0, 2^8) is never a canonical pail brand.
+assert(sc:local-brand? 0)
+assert(sc:local-brand? 1)
+assert(sc:local-brand? 255)
+assert(Nil (sc:local-brand? 256))
+assert(Nil (sc:canonical-brand? 0))
+assert(Nil (sc:canonical-brand? 42))
+assert(Nil (sc:canonical-brand? 255))
+
+;; System brand range [2^8, 2^32): all 14 iota auras + core contracts.
+assert(Eq 14 (Sz sc:iota-aura-tags))
+assert(all (lambda (aura)
+  (define b (sc:aura-to-system-brand aura))
+  (And (sc:system-brand? b)
+    (And (sc:canonical-brand? b)
+      (And (Eq aura (sc:system-brand-to-aura b))
+        (Eq b (sc:canonical-brand (sc:system-contract b)))))))
+  sc:iota-aura-tags)
+
+;; Unassigned IDs in [2^8, 2^32) are not valid system brands.
+assert(sc:system-brand-range? 99999)
+assert(Nil (sc:system-brand? 99999))
+assert(Nil (sc:canonical-brand? 99999))
+
+;; Escape-encoding round-trip and strict rejection of noncanonical escapes.
+assert(Eq (Add sc:HASH-MOD 0) (sc:digest-to-hash-brand 0))
+assert(Eq (Add sc:HASH-MOD 42) (sc:digest-to-hash-brand 42))
+assert(Eq (Add sc:HASH-MOD (Dec sc:SYS-BRAND-LIMIT))
+  (sc:digest-to-hash-brand (Dec sc:SYS-BRAND-LIMIT)))
+assert(Eq sc:SYS-BRAND-LIMIT (sc:digest-to-hash-brand sc:SYS-BRAND-LIMIT))
+assert(Eq (Dec sc:HASH-MOD) (sc:digest-to-hash-brand (Dec sc:HASH-MOD)))
+
+assert(Equal [0] (sc:hash-brand-to-digest (Add sc:HASH-MOD 0)))
+assert(Equal [42] (sc:hash-brand-to-digest (Add sc:HASH-MOD 42)))
+assert(Equal [(Dec sc:SYS-BRAND-LIMIT)]
+  (sc:hash-brand-to-digest (Add sc:HASH-MOD (Dec sc:SYS-BRAND-LIMIT))))
+assert(Equal [sc:SYS-BRAND-LIMIT] (sc:hash-brand-to-digest sc:SYS-BRAND-LIMIT))
+assert(Equal [(Dec sc:HASH-MOD)] (sc:hash-brand-to-digest (Dec sc:HASH-MOD)))
+
+;; Invalid escape encodings: >= 2^256 + 2^32 MUST be rejected!
+assert(Nil (sc:hash-brand-to-digest sc:HASH-ESCAPE-LIMIT))
+assert(Nil (sc:hash-brand-to-digest (Add sc:HASH-MOD sc:SYS-BRAND-LIMIT)))
+assert(Nil (sc:hash-brand-to-digest (Add sc:HASH-MOD (Mul 2 sc:SYS-BRAND-LIMIT))))
+assert(Nil (sc:canonical-brand? sc:HASH-ESCAPE-LIMIT))
+;; Legacy SHRINE-BRAND atoms (~160 bytes) are cleanly outside v5.1 brand space.
+assert(Nil (sc:canonical-brand? (brand:encode [["ts" "sys"] ["ts" "types"] ["ts" "nat"]] 1)))
+
+;; Noncanonical full-hash spellings of system-aliased contracts MUST be rejected!
+(define u-brand (sc:aura-to-system-brand "u"))
+(define u-contract (sc:system-contract u-brand))
+(define u-raw-hash (sc:digest-to-hash-brand (sc:pin-digest u-contract)))
+assert(sc:hash-brand-range? u-raw-hash)
+assert(Nil (sc:canonical-brand? u-raw-hash))
+assert(Eq 1 (Hd (Try (lambda (_)
+  (sc:register-contract-checked sc:default-resolver u-raw-hash u-contract)) 0)))
+;; Validating a pail carrying the noncanonical full-hash of a system brand fails!
+(define bad-sys-pail (sc:validate-pail sc:default-resolver 1000 ca:empty-ax (u-raw-hash 42)))
+assert(Eq "fail" (_0 bad-sys-pail))
+assert(Eq "noncanonical-system-hash" (_0 (_1 bad-sys-pail)))
+
+
+;;; 2. 1-level compositional contracts & round-trips across all shapes ;;;;;;;;
+
+(define u-spec ["ext" u-contract])
+(define tu-contract (sc:system-contract (sc:aura-to-system-brand "tu")))
+(define tu-spec ["ext" tu-contract])
+
+;; Nullary record: 0 <-> B(unit_rec)
+(define unit-rec (sc:record-contract "unit_rec" 0 []))
+(define b-unit (sc:canonical-brand unit-rec))
+assert(sc:canonical-brand? b-unit)
+assert(sc:hash-brand-range? b-unit)
+assert(Le (Bytes b-unit) 33)
+
+;; Product record: (0 10 20) <-> (B(point) 10 20)
+(define point-rec (sc:record-contract "point" 0 [u-spec u-spec]))
+(define b-point (sc:canonical-brand point-rec))
+assert(sc:canonical-brand? b-point)
+assert(Ne b-unit b-point)
+
+;; Scoped names and explicit nominal salts distinguish same-shape records.
+(define writ-make (sc:record-contract "writ/make" 0 [u-spec]))
+(define note-make (sc:record-contract "note/make" 0 [u-spec]))
+(define note-make-v2 (sc:record-contract "note/make" 1 [u-spec]))
+assert(Ne (sc:canonical-brand writ-make) (sc:canonical-brand note-make))
+assert(Ne (sc:canonical-brand note-make) (sc:canonical-brand note-make-v2))
+
+;; Row contract: 0 <-> B(row[nat]), (0 1 2 3) <-> (B(row[nat]) 1 2 3)
+(define row-nat (sc:row-contract u-spec))
+(define b-row-nat (sc:canonical-brand row-nat))
+
+;; Pin contract: (Pin (0 10 20)) <-> (B(pin[point]) (Pin (0 10 20)))
+(define pin-point (sc:pin-contract ["ext" point-rec]))
+(define b-pin-point (sc:canonical-brand pin-point))
+
+;; Record holding a pail field (nested pail!).
+(define box-pail (sc:record-contract "box_pail" 0 [["prim" "pail"]]))
+(define b-box-pail (sc:canonical-brand box-pail))
+
+(define res0
+  (sc:register-contracts sc:default-resolver
+    [unit-rec point-rec writ-make note-make note-make-v2 row-nat pin-point box-pail]))
+
+;; Round-trip helper for any 1-level contract.
+(define (check-roundtrip res c typed)
+  (define p (sc:box-typed c typed))
+  (define vp (sc:validate-pail res 1000 ca:empty-ax p))
+  (define ar (sc:as-typed res c 1000 ca:empty-ax p))
+  (And (Eq "ok" (_0 vp))
+    (And (Eq "ok" (_0 ar))
+      (And (Equal typed (_1 ar))
+           (Equal p (sc:box-typed c (_1 ar)))))))
+
+assert(check-roundtrip res0 unit-rec 0)
+assert(Equal (b-unit 0) (sc:box-typed unit-rec 0))
+assert(check-roundtrip res0 point-rec [10 20])
+assert(Equal (b-point [10 20]) (sc:box-typed point-rec [10 20]))
+assert(check-roundtrip res0 row-nat 0)
+assert(Equal (b-row-nat 0) (sc:box-typed row-nat 0))
+assert(check-roundtrip res0 row-nat [1 2 3])
+assert(Equal (b-row-nat [1 2 3]) (sc:box-typed row-nat [1 2 3]))
+assert(check-roundtrip res0 pin-point (Pin [10 20]))
+assert(check-roundtrip res0 u-contract 42)
+assert(check-roundtrip res0 tu-contract "hello")
+
+;; Nested pail inside a record: inner pail keeps its global brand, outer boxes cleanly.
+(define inner-p (sc:box-typed point-rec [3 4]))
+assert(check-roundtrip res0 box-pail [inner-p])
+;; Pail identity: box[pail](q) == q, as[pail](q) == ok(q) (no B(pail) wrapper!).
+assert(Equal inner-p (sc:box-typed sc:core-pail-contract inner-p))
+(define as-p (sc:as-typed res0 sc:core-pail-contract 1000 ca:empty-ax inner-p))
+assert(Eq "ok" (_0 as-p))
+assert(Equal inner-p (_1 as-p))
+;; Wrapping in SYS-PAIL-BRAND is explicitly rejected as non-concrete.
+assert(Eq "fail" (_0 (sc:validate-pail res0 1000 ca:empty-ax (sc:SYS-PAIL-BRAND inner-p))))
+
+;; Iota auras are already canonical pails!
+(define iq-u (sc:make-iota "u" 42))
+(define iq-ts (sc:make-iota "ts" "foo"))
+assert(Eq u-brand (Hd iq-u))
+assert(Equal iq-u (sc:box-iota iq-u))
+assert(Eq "ok" (_0 (sc:validate-pail res0 1000 ca:empty-ax iq-u)))
+assert(Eq "ok" (_0 (sc:validate-pail res0 1000 ca:empty-ax iq-ts)))
+(define as-iq (sc:as-iota res0 1000 ca:empty-ax iq-ts))
+assert(Eq "ok" (_0 as-iq))
+assert(Equal iq-ts (_1 as-iq))
+assert(Eq "fail" (_0 (sc:as-iota res0 1000 ca:empty-ax inner-p)))
+;; Cross-aura rejection: u is not tu!
+assert(Eq "fail" (_0 (sc:as-typed res0 tu-contract 1000 ca:empty-ax iq-u)))
+
+
+;;; 3. Closed sums as unions, extension stability & overlap ;;;;;;;;;;;;;;;;;;;
+
+(define arm-a (sc:record-contract "shape/a" 0 []))
+(define arm-b (sc:record-contract "shape/b" 0 [u-spec]))
+(define arm-c (sc:record-contract "shape/c" 0 [u-spec u-spec]))
+(define res1 (sc:register-contracts res0 [arm-a arm-b arm-c]))
+
+(define sum-ab [arm-a arm-b])
+(define sum-abc [arm-a arm-b arm-c])
+(define sum-bc [arm-b arm-c])
+
+;; Sum round-trips: local tags 0, 1, 2 <-> uniform (B(arm) tier0_inner).
+(define p-a (sc:box-sum sum-ab 0))
+(define p-b (sc:box-sum sum-ab (1 77)))
+assert(Equal ((sc:canonical-brand arm-a) 0) p-a)
+assert(Equal ((sc:canonical-brand arm-b) [77]) p-b)
+
+;; Sum extension stability: adding arm C leaves B(a) and B(b) bit-for-bit identical,
+;; so pails boxed under `& a b` unbox cleanly under `& a b c`!
+assert(Equal p-a (sc:box-sum sum-abc 0))
+assert(Equal p-b (sc:box-sum sum-abc (1 77)))
+(define ua-abc (sc:as-sum res1 sum-abc 1000 ca:empty-ax p-a))
+(define ub-abc (sc:as-sum res1 sum-abc 1000 ca:empty-ax p-b))
+assert(Eq "ok" (_0 ua-abc))
+assert(Equal 0 (_1 ua-abc))
+assert(Eq "ok" (_0 ub-abc))
+assert(Equal (1 77) (_1 ub-abc))
+
+;; Overlapping sums (`& a b` and `& b c`) share B(b) natively and remap local tags!
+;; In sum-bc, arm-b is at local index 0 (not 1)!
+(define ub-bc (sc:as-sum res1 sum-bc 1000 ca:empty-ax p-b))
+assert(Eq "ok" (_0 ub-bc))
+assert(Equal (0 77) (_1 ub-bc))
+assert(Equal p-b (sc:box-sum sum-bc (_1 ub-bc)))
+;; Arm C is rejected by `& a b`.
+(define p-c (sc:box-sum sum-abc (2 5 6)))
+assert(Eq "fail" (_0 (sc:as-sum res1 sum-ab 1000 ca:empty-ax p-c)))
+
+
+;;; 4. Recursive groups & unguarded recursion rejection ;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Self-recursive generic-like group: node = @ val=nat next=maybe[node]
+;;   member 0: rec("maybe/some", 0, [loc(2)])
+;;   member 1: sum([ext(maybe/none), loc(0)])
+;;   member 2: rec("node", 0, [ext(u), loc(1)])
+(define maybe-none (sc:record-contract "maybe/none" 0 []))
+(define node-group
+  (sc:group-contracts
+    [["rec" "maybe/some" 0 [["loc" 2]]]
+     ["sum" [["ext" maybe-none] ["loc" 0]]]
+     ["rec" "node" 0 [u-spec ["loc" 1]]]]))
+(define c-some-node (Ix 0 (_1 node-group)))
+(define c-node (Ix 2 (_1 node-group)))
+(define res2 (sc:register-contracts res1 [maybe-none c-some-node c-node]))
+
+;; Valid 3-node chain: (0 1 (1 (0 2 (1 (0 3 0)))))
+(define chain [1 (1 [2 (1 [3 0])])])
+assert(check-roundtrip res2 c-node chain)
+;; Invalid deep node (bad tail tag 99): rejected!
+(define bad-chain [1 (1 [2 (99 [3 0])])])
+assert(Eq "fail" (_0 (sc:validate-typed res2 c-node 1000 ca:empty-ax bad-chain)))
+
+;; Mutual recursion: even = @ v=nat next=odd, odd = @ next=maybe[even]
+(define mutual-group
+  (sc:group-contracts
+    [["rec" "even" 0 [u-spec ["loc" 2]]]
+     ["rec" "maybe/some" 0 [["loc" 0]]]
+     ["rec" "odd" 0 [["sum-specs" [["ext" maybe-none] ["loc" 1]]]]]]))
+(define c-even (Ix 0 (_1 mutual-group)))
+(define res3 (sc:register-contracts res2 (_1 mutual-group)))
+assert(check-roundtrip res3 c-even [10 [(1 [20 [0]])]])
+assert(Eq "fail" (_0 (sc:validate-typed res3 c-even 1000 ca:empty-ax [10 [(1 [[999] [0]])]])))
+
+;; Strict rejection of malformed groups: empty, out-of-bounds loc, unguarded recursion!
+assert(Eq 1 (Hd (Try (lambda (_) (sc:group-contracts [])) 0)))
+assert(Eq 1 (Hd (Try (lambda (_)
+  (sc:group-contracts [["rec" "bad" 0 [["loc" 5]]]])) 0)))
+assert(Eq 1 (Hd (Try (lambda (_)
+  (sc:group-contracts [["sum" [["loc" 1]]] ["sum" [["loc" 0]]]])) 0)))
+assert(Eq 1 (Hd (Try (lambda (_)
+  (sc:group-contracts [["sum" [["loc" 0]]]])) 0)))
+
+
+;;; 5. Malformed payloads, forged hashes & data admissibility ;;;;;;;;;;;;;;;;;
+
+;; Wrong arity, non-natural head, unknown brand.
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax (b-point [10]))))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax (b-point 10 20))))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax b-point)))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax ([1 2] [10 20]))))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax (0 [10 20]))))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax (Pin [10 20]))))
+assert(Eq "unresolved" (_0 (sc:validate-pail sc:default-resolver 1000 ca:empty-ax (b-point [10 20]))))
+
+;; Forged contract hash rejected by register-contract-checked!
+assert(Eq 1 (Hd (Try (lambda (_)
+  (sc:register-contract-checked res0 b-unit point-rec)) 0)))
+;; Even if a corrupted resolver stores a mismatched contract directly, validate-pail catches "forged"!
+(define forged-res
+  [(ca:putax [b-unit] point-rec (_0 res0)) (_1 res0) (_2 res0) (_3 res0) (Ix 4 res0)])
+assert(Eq "forged" (_0 (sc:validate-pail forged-res 1000 ca:empty-ax (b-unit 0))))
+
+;; Data admissibility rejects Laws directly, inside Apps, and inside Pins.
+(define a-law (Unpin Inc))
+assert(Eq "ok" (_0 (sc:data-admissible? 100 [1 2 (Pin [3 4])])))
+assert(Eq "fail" (_0 (sc:data-admissible? 100 a-law)))
+assert(Eq "fail" (_0 (sc:data-admissible? 100 [1 a-law])))
+assert(Eq "fail" (_0 (sc:data-admissible? 100 (Pin [1 a-law]))))
+assert(Eq "budget_exhausted" (_0 (sc:data-admissible? 1 [1 2 3 4])))
+
+
+;;; 6. Admission & cache isolation (budget, unresolved, policy) ;;;;;;;;;;;;;;;
+
+;; A pin holding a boxed point inside box_pail -> exercises pin cache + nested pail!
+(define pin-box-pail (sc:pin-contract ["ext" box-pail]))
+(define res-pin (sc:register-contract res0 pin-box-pail))
+(define good-pin (Pin [(sc:box-typed point-rec [5 6])]))
+
+;; (a) Budget exhaustion NEVER poisons the cache.
+(define r-low (sc:validate-typed res-pin pin-box-pail 2 ca:empty-ax good-pin))
+assert(Eq "budget_exhausted" (_0 r-low))
+(define cache-after-low (_2 r-low))
+(define r-ok (sc:validate-typed res-pin pin-box-pail 1000 cache-after-low good-pin))
+assert(Eq "ok" (_0 r-ok))
+
+;; (b) Unresolved nested contract NEVER poisons the cache.
+(define res-no-point (sc:register-contracts sc:default-resolver [box-pail pin-box-pail]))
+(define r-unres (sc:validate-typed res-no-point pin-box-pail 1000 ca:empty-ax good-pin))
+assert(Eq "unresolved" (_0 r-unres))
+(define cache-after-unres (_2 r-unres))
+(define r-resolved (sc:validate-typed res-pin pin-box-pail 1000 cache-after-unres good-pin))
+assert(Eq "ok" (_0 r-resolved))
+(define warm-cache (_2 r-resolved))
+
+;; (c) Cache hits NEVER skip policy checks!
+;; Using `warm-cache` (where `good-pin` IS cached valid!), switch policy to deny `b-point`:
+(define deny-point-res
+  (sc:resolver-with-policy (lambda (b c) (Ne b b-point)) res-pin))
+(define r-denied (sc:validate-typed deny-point-res pin-box-pail 1000 warm-cache good-pin))
+assert(Eq "not_admitted" (_0 r-denied))
+assert(Eq b-point (_1 r-denied))
+
+;; And switching back to allow-all with the cache from `r-denied` still hits cleanly (not poisoned!).
+(define r-reallowed (sc:validate-typed res-pin pin-box-pail 1000 (_2 r-denied) good-pin))
+assert(Eq "ok" (_0 r-reallowed))
+;; Verify it actually used the cache (cost <= 3 steps instead of walking deep).
+assert(Ge (_3 r-reallowed) 995)
+
+;; Nested pail inside system core/row_pail and core/pin_pail + bad inner field rejection!
+(define rp-val [(sc:box-typed point-rec [1 2]) (sc:make-iota "tu" "ok")])
+(define rp-pail (sc:box-typed sc:core-row-pail-contract rp-val))
+assert(Eq sc:SYS-ROW-PAIL-BRAND (Hd rp-pail))
+assert(Eq "ok" (_0 (sc:validate-pail res1 1000 ca:empty-ax rp-pail)))
+assert(Equal rp-val (_1 (sc:as-typed res1 sc:core-row-pail-contract 1000 ca:empty-ax rp-pail)))
+;; Corrupted inner pail inside row[pail] is rejected by both validate-pail and as-typed!
+(define bad-rp-pail (sc:box-typed sc:core-row-pail-contract [(b-point 1)]))
+assert(Eq "fail" (_0 (sc:validate-pail res1 1000 ca:empty-ax bad-rp-pail)))
+assert(Eq "fail" (_0 (sc:as-typed res1 sc:core-row-pail-contract 1000 ca:empty-ax bad-rp-pail)))
+
+(define pp-val (Pin (sc:box-typed point-rec [3 4])))
+(define pp-pail (sc:box-typed sc:core-pin-pail-contract pp-val))
+assert(Eq sc:SYS-PIN-PAIL-BRAND (Hd pp-pail))
+assert(Eq "ok" (_0 (sc:validate-pail res1 1000 ca:empty-ax pp-pail)))
+assert(Equal pp-val (_1 (sc:as-typed res1 sc:core-pin-pail-contract 1000 ca:empty-ax pp-pail)))
+;; Corrupted inner field in as-typed & as-sum (right outer brand, non-nat field)!
+assert(Eq "fail" (_0 (sc:as-typed res1 point-rec 1000 ca:empty-ax (b-point [[1] 2]))))
+assert(Eq "fail" (_0 (sc:as-sum res1 sum-ab 1000 ca:empty-ax ((sc:canonical-brand arm-b) [[99]]))))
+
+(print "shrine-contract tests passed")

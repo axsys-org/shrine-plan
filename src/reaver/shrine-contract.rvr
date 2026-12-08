@@ -1,0 +1,967 @@
+;;;; Shrine v5.1 Universal 1-Level Type Contracts & Global Brand Space.
+;;;;
+;;;; Global brand space:
+;;;;   [0, 2^8)                                   Local/reserved (never a pail brand)
+;;;;   [2^8, 2^32)                                Frozen immutable system brands
+;;;;   [2^32, 2^256) U [2^256, 2^256 + 2^32)      Escape-encoded PinHash brands
+;;;;
+;;;; Every concrete record, sum arm, row, or primitive has a 1-level contract:
+;;;;   type_contract = Pin([validate_typed, representation])
+;;;; Closed sums are unions of arm contracts (no parent wrapper contract).
+;;;; Recursive instantiated monotypes compile into pinned SCC groups.
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind ca (#module cairn))
+(#bind crypto (#module crypto))
+
+
+;;; 1. Global brand space constants and arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define LOCAL-BRAND-LIMIT 256)              ;; 2^8
+(define SYS-BRAND-LIMIT (Bex 32))           ;; 2^32
+(define HASH-MOD (Bex 256))                 ;; 2^256
+(define HASH-ESCAPE-LIMIT (Add HASH-MOD SYS-BRAND-LIMIT)) ;; 2^256 + 2^32
+
+(define SYSTEM-TABLE-VERSION "shrine-system-brands/v1")
+(define VALIDATOR-VERSION "shrine-validator/v1")
+(define VALIDATION-PROC-ID [SYSTEM-TABLE-VERSION VALIDATOR-VERSION])
+
+;; Extract the 256-bit digest natural from crypto:PinHash's 33-byte bar.
+;; PinHash returns little-endian 32 digest bytes followed by 0x01 at byte 32,
+;; i.e. value = 2^256 + digest.
+(define (pin-digest value)
+  (Sub (crypto:PinHash value) HASH-MOD))
+
+;; Map a 256-bit digest natural into the canonical hash-brand range:
+;;   digest >= 2^32  -> digest
+;;   digest <  2^32  -> 2^256 + digest
+(define (digest-to-hash-brand digest)
+  (If (Ge digest SYS-BRAND-LIMIT)
+    digest
+    (Add HASH-MOD digest)))
+
+;; Decode a canonical hash brand back to [digest], or 0 if not a valid hash brand.
+;; Rejects local range [0, 2^8), system range [2^8, 2^32), and noncanonical
+;; escape encodings >= 2^256 + 2^32 (i.e. 2^256 + d with d >= 2^32).
+(define (hash-brand-to-digest brand)
+  (If (Nil (IsNat brand))
+    0
+    (cond
+      ((Lt brand SYS-BRAND-LIMIT) 0)
+      ((Lt brand HASH-MOD) [brand])
+      ((Lt brand HASH-ESCAPE-LIMIT) [(Sub brand HASH-MOD)])
+      (else 0))))
+
+(define (local-brand? brand)
+  (And (IsNat brand) (Lt brand LOCAL-BRAND-LIMIT)))
+
+(define (system-brand-range? brand)
+  (And (IsNat brand)
+    (And (Ge brand LOCAL-BRAND-LIMIT) (Lt brand SYS-BRAND-LIMIT))))
+
+(define (hash-brand-range? brand)
+  (Truth (hash-brand-to-digest brand)))
+
+;; Extract the head brand of a canonical uniform pail noun `(brand inner_val)`:
+;; every canonical pail is a 1-arg App whose head is a natural brand.
+(define (pail-head value)
+  (If (And (IsApp value) (And (Eq 1 (Sz value)) (IsNat (Hd value))))
+    (Hd value)
+    0))
+
+
+;;; 2. Validation state, budget, cache, and status helpers ;;;;;;;;;;;;;;;;;;;;
+
+;; State = [resolver budget cache checked-brands]
+;;   resolver       = [contracts-ax policy-fn proc-id sys-by-id sys-by-digest]
+;;   budget         = nat (remaining validation steps)
+;;   cache          = cairn AX: [contract-digest child-pin-digest proc-id] -> [0|1 needed-brands]
+;;   checked-brands = row of [brand contract] checked during current validation (for pin cache policy replay)
+;;
+;; Outcome = [status detail state]
+;;   status ∈ {"ok", "fail", "unresolved", "budget_exhausted", "not_admitted", "forged"}
+
+(define (ok-out state) ["ok" 0 state])
+(define (fail-out detail state) ["fail" detail state])
+(define (status-out status detail state) [status detail state])
+(define (out-status o) (_0 o))
+(define (out-detail o) (_1 o))
+(define (out-state o) (_2 o))
+(define (out-ok? o) (Eq "ok" (_0 o)))
+
+(define (state-resolver st) (_0 st))
+(define (state-budget st) (_1 st))
+(define (state-cache st) (_2 st))
+(define (state-checked st) (_3 st))
+(define (state-with-budget b st) [(_0 st) b (_2 st) (_3 st)])
+(define (state-with-cache c st) [(_0 st) (_1 st) c (_3 st)])
+(define (state-with-checked chk st) [(_0 st) (_1 st) (_2 st) chk])
+(define (state-record-brand b c st)
+  (define chk (state-checked st))
+  (If (find (lambda (pair) (Eq b (_0 pair))) chk)
+    st
+    (state-with-checked (snoc [b c] chk) st)))
+
+(define (spend-step state)
+  (define b (state-budget state))
+  (Ifz b
+    [0 (status-out "budget_exhausted" 0 state)]
+    [1 (state-with-budget (Dec b) state)]))
+
+;; Representation descriptor = [shape arity encode decode]
+(define (rep-shape rep) (_0 rep))
+(define (rep-arity rep) (_1 rep))
+(define (rep-encode rep) (_2 rep))
+(define (rep-decode rep) (_3 rep))
+
+(define (contract-parts contract)
+  (If (Nil (IsPin contract))
+    0
+    (let ((inner (Unpin contract)))
+      (If (And (IsApp inner) (Eq 2 (Sz inner))) inner 0))))
+
+(define (contract-validator contract) (_0 (Unpin contract)))
+(define (contract-rep contract) (_1 (Unpin contract)))
+
+;; Data admissibility check: rejects PLAN Laws anywhere (including inside Pins)
+;; under a step budget. Separate from typed structural validation.
+(define (data-admissible-go budget value)
+  (Ifz budget
+    ["budget_exhausted" 0 0]
+    (let ((b1 (Dec budget)))
+      (cond
+        ((IsNat value) ["ok" 0 b1])
+        ((IsLaw value) ["fail" "non_data_law" b1])
+        ((IsPin value) (data-admissible-go b1 (Unpin value)))
+        ((IsApp value)
+          (let ((hr (data-admissible-go b1 (Hd value))))
+            (If (Ne "ok" (_0 hr))
+              hr
+              (let ((n (Sz value)))
+                (letrec ((walk (lambda (i rem)
+                  (If (Ge i n)
+                    ["ok" 0 rem]
+                    (let ((ir (data-admissible-go rem (Ix i value))))
+                      (If (Ne "ok" (_0 ir)) ir (walk (Inc i) (_2 ir))))))))
+                  (walk 0 (_2 hr)))))))
+        (else ["fail" "unknown_plan_value" b1])))))
+
+(define (data-admissible? budget value)
+  (data-admissible-go budget value))
+
+
+;;; 3. Frozen representation helpers (pinned pure laws) ;;;;;;;;;;;;;;;;;;;;;;;
+;;;
+;;; Uniform boxing: EVERY concrete pail is a 1-arg PLAN App `(brand inner_val)`.
+;;;   box[T](x) = (B(T) x)
+;;;   as[T](p)  = brand-check(p, B(T)) -> (Ix 0 p)
+
+(define (enc-wrapper brand val) (brand val))
+(define (dec-wrapper brand val)
+  (If (And (IsApp val)
+        (And (IsNat (Hd val))
+          (And (Eq brand (Hd val)) (Eq 1 (Sz val)))))
+    [(Ix 0 val)]
+    0))
+
+(define (enc-identity brand val) val)
+(define (dec-identity brand val) [val])
+
+(define (enc-uninhabited brand val) (error "cannot-encode-uninhabited"))
+(define (dec-uninhabited brand val) 0)
+
+;; In PLAN, only a bare Law can be wrapped in Pin and still be applied directly;
+;; Pin(Pin(x)) and Pin(App) are non-callable. Top-level Reaver functions are
+;; already compiled into immutable pinned laws (or closures over pinned laws).
+(define (freeze-fn f)
+  (If (IsLaw f) (Pin f) f))
+
+(define wrapper-enc (freeze-fn enc-wrapper))
+(define wrapper-dec (freeze-fn dec-wrapper))
+
+(define (make-record-rep arity)
+  (Ifz arity
+    ["wrapper-nullary" 0 wrapper-enc wrapper-dec]
+    ["wrapper-record" arity wrapper-enc wrapper-dec]))
+
+(define row-rep-val ["wrapper" 1 wrapper-enc wrapper-dec])
+(define wrapper-rep-val ["wrapper" 1 wrapper-enc wrapper-dec])
+(define identity-rep-val ["identity" 0 (freeze-fn enc-identity) (freeze-fn dec-identity)])
+(define uninhabited-rep-val ["uninhabited" 0 (freeze-fn enc-uninhabited) (freeze-fn dec-uninhabited)])
+
+
+;;; 4. Core spec validator & pinned producer laws ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Canonical Spec DSL used inside pinned contracts:
+;;   ["prim" "nat"] | ["prim" "any"] | ["prim" "pail"] | ["prim" "bot"]
+;;   ["const" nat]
+;;   ["iota" aura-tag]        ;; specific iota aura (wrapper (B(aura) nat))
+;;   ["iota-any"]             ;; full iota sum (any of the 14 aura system brands)
+;;   ["ext" contract-pin]     ;; acyclic external 1-level contract
+;;   ["sum-ext" [arm-pin ...]];; acyclic closed sum of external arm contracts (lex order)
+;;   ["sum-specs" [spec ...]] ;; closed sum of inline/local/external arm specs (lex order)
+;;   ["anon-row" [spec ...]]  ;; zero-headed structural tuple
+;;   ["row" elem-spec]        ;; variable-arity row[T]
+;;   ["pin" inner-spec]       ;; pin[T]
+;;   ["loc" idx]              ;; recursive member idx inside an SCC group
+;;
+;; Forward-declared mutual recursion via explicit dispatch on resolver + group.
+
+(define iota-aura-tags
+  ["dm" "dr" "ds" "f" "r" "rd" "rs" "s" "ta" "ts" "tu" "u" "w" "x"])
+
+(define IOTA-BRAND-BASE 256)
+
+(define (aura-to-system-brand tag)
+  (define n (Sz iota-aura-tags))
+  (define (go i)
+    (If (Ge i n) 0
+      (If (Eq tag (Ix i iota-aura-tags))
+        (Add IOTA-BRAND-BASE i)
+        (go (Inc i)))))
+  (go 0))
+
+(define (system-brand-to-aura brand)
+  (If (And (IsNat brand)
+        (And (Ge brand IOTA-BRAND-BASE)
+          (Lt brand (Add IOTA-BRAND-BASE (Sz iota-aura-tags)))))
+    (Ix (Sub brand IOTA-BRAND-BASE) iota-aura-tags)
+    0))
+
+;; Check a single head-matched record with expected head `head-val` and field specs.
+(define (validate-fields-with validate-spec group fields state val)
+  (define n (Sz fields))
+  (define (walk i st)
+    (If (Ge i n)
+      (ok-out st)
+      (let ((r (validate-spec group (Ix i fields) st (Ix i val))))
+        (If (out-ok? r) (walk (Inc i) (out-state r)) r))))
+  (walk 0 state))
+
+(define (validate-record-shape validate-spec group expected-hd fields state val)
+  (define n (Sz fields))
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let ((st (_1 sp)))
+      (Ifz n
+        (If (And (IsNat val) (Eq expected-hd val))
+          (ok-out st)
+          (fail-out ["expected-nullary" expected-hd] st))
+        (If (And (IsApp val)
+              (And (IsNat (Hd val))
+                (And (Eq expected-hd (Hd val)) (Eq n (Sz val)))))
+          (validate-fields-with validate-spec group fields st val)
+          (fail-out ["expected-record" expected-hd n] st))))))
+
+;; Resolve and validate a canonical pail value using the resolver in `state`.
+;; Forward hook `resolve-and-check` is stored inside the resolver tuple so
+;; frozen producer laws never close over mutable tables.
+;; Resolver layout: [contracts-ax policy-fn proc-id sys-by-id sys-by-digest]
+(define (resolver-contracts r) (_0 r))
+(define (resolver-policy r) (_1 r))
+(define (resolver-proc-id r) (_2 r))
+(define (resolver-sys-by-id r) (_3 r))
+(define (resolver-sys-by-digest r) (_4 r))
+
+;; Authenticate a contract pin's canonical brand using the resolver's system table.
+(define (canonical-brand-with sys-by-digest contract)
+  (define d (pin-digest contract))
+  (define sys (ca:getax [d] sys-by-digest))
+  (If sys (_0 sys) (digest-to-hash-brand d)))
+
+(define (validate-pail-with-contract state brand contract val)
+  (define res (state-resolver state))
+  (define policy (resolver-policy res))
+  (Ifz (policy brand contract)
+    (status-out "not_admitted" brand state)
+    (let* ((st1 (state-record-brand brand contract state))
+           (rep (contract-rep contract))
+           (shape (rep-shape rep)))
+      (If (Eq "identity" shape)
+        ;; Never loop on identity (core/pail): a pail's outer brand must be concrete.
+        (fail-out ["non-concrete-pail-brand" brand] st1)
+        (let ((decoded ((rep-decode rep) brand val)))
+          (Ifz decoded
+            (fail-out ["pail-shape-mismatch" brand shape] st1)
+            ((contract-validator contract) st1 (_0 decoded))))))))
+
+;; Validate a canonical pail noun:
+;;   1. Extract head brand; reject local range (< 2^8) and invalid escape (>= 2^256+2^32).
+;;   2. Reject noncanonical full-hash spellings of system-aliased contracts.
+;;   3. Resolve contract from system table or resolver; authenticate PinHash.
+;;   4. Check local admission policy (never skipped by cache).
+;;   5. Decode via contract representation and validate decoded typed payload.
+(define (validate-pail-go state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let* ((st (_1 sp))
+           (res (state-resolver st))
+           (b (pail-head val)))
+      (cond
+        ((local-brand? b) (fail-out ["local-head-in-pail" b] st))
+        ((system-brand-range? b)
+          (let ((hit (ca:getax [b] (resolver-sys-by-id res))))
+            (Ifz hit
+              (status-out "unresolved" ["unknown-system-brand" b] st)
+              (validate-pail-with-contract st b (_0 hit) val))))
+        ((hash-brand-range? b)
+          (let* ((d (_0 (hash-brand-to-digest b)))
+                 (sys-alias (ca:getax [d] (resolver-sys-by-digest res))))
+            (If sys-alias
+              ;; Noncanonical full-hash spelling of a system brand MUST be rejected.
+              (fail-out ["noncanonical-system-hash" b (_0 sys-alias)] st)
+              (let ((hit (ca:getax [b] (resolver-contracts res))))
+                (Ifz hit
+                  (status-out "unresolved" ["unknown-brand" b] st)
+                  (let ((contract (_0 hit)))
+                    (If (Nil (contract-parts contract))
+                      (status-out "forged" ["malformed-contract" b] st)
+                      (let ((actual (canonical-brand-with (resolver-sys-by-digest res) contract)))
+                        (If (Ne actual b)
+                          (status-out "forged" ["brand-hash-mismatch" b actual] st)
+                          (validate-pail-with-contract st b contract val))))))))))
+        (else (fail-out ["invalid-brand-range" b] st))))))
+
+;; Validate a pin[T] value using memoization keyed by (contract-digest, pin-digest, proc-id).
+;; Every cached entry records the [brand contract] pairs whose policy was checked;
+;; cache hits ALWAYS re-check admission policy against the current resolver!
+;; Unresolved / budget_exhausted / not_admitted / forged NEVER poison the cache.
+(define (validate-pin-cached validate-inner cache-owner-digest state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let ((st (_1 sp)))
+      (If (Nil (IsPin val))
+        (fail-out "expected-pin" st)
+        (let* ((res (state-resolver st))
+               (policy (resolver-policy res))
+               (pdig (pin-digest val))
+               (ckey [cache-owner-digest pdig (resolver-proc-id res)])
+               (hit (ca:getax ckey (state-cache st))))
+          (If hit
+            (let* ((entry (_0 hit))
+                   (verdict (_0 entry))
+                   (needed (_1 entry))
+                   (denied (find (lambda (pair) (Nil (policy (_0 pair) (_1 pair)))) needed)))
+              (If denied
+                (status-out "not_admitted" (_0 (_0 denied)) st)
+                (let ((st-merged (foldl (lambda (s pair) (state-record-brand (_0 pair) (_1 pair) s))
+                                   st needed)))
+                  (If verdict (ok-out st-merged) (fail-out "cached-invalid-pin" st-merged)))))
+            (let* ((inner-st (state-with-checked [] st))
+                   (r (validate-inner inner-st (Unpin val)))
+                   (status (out-status r))
+                   (st1 (out-state r))
+                   (inner-brands (state-checked st1))
+                   (merged-st (foldl (lambda (s pair) (state-record-brand (_0 pair) (_1 pair) s))
+                                (state-with-checked (state-checked st) st1)
+                                inner-brands)))
+              (cond
+                ((Eq "ok" status)
+                  (ok-out (state-with-cache
+                            (ca:putax ckey [1 inner-brands] (state-cache merged-st))
+                            merged-st)))
+                ((Eq "fail" status)
+                  (fail-out (out-detail r)
+                    (state-with-cache
+                      (ca:putax ckey [0 inner-brands] (state-cache merged-st))
+                      merged-st)))
+                ;; Never cache unresolved / budget_exhausted / not_admitted / forged!
+                (else (status-out status (out-detail r) merged-st))))))))))
+
+;; Validate a typed value against an arm of a closed sum at local tag `idx`.
+;; Handles both external 1-level arm contracts and recursive group members.
+(define (validate-sum-arm-with validate-spec group arm-spec idx state val)
+  (define tag (_0 arm-spec))
+  (cond
+    ((Eq "ext" tag)
+      (let* ((c (_1 arm-spec))
+             (res (state-resolver state))
+             (b (canonical-brand-with (resolver-sys-by-digest res) c)))
+        (Ifz ((resolver-policy res) b c)
+          (status-out "not_admitted" b state)
+          (let* ((st1 (state-record-brand b c state))
+                 (rep (contract-rep c))
+                 (shape (rep-shape rep))
+                 (arity (rep-arity rep)))
+            (cond
+              ((Eq "wrapper-nullary" shape)
+                (If (And (IsNat val) (Eq idx val))
+                  ((contract-validator c) st1 0)
+                  (fail-out ["sum-arm-mismatch" idx] st1)))
+              ((Eq "wrapper-record" shape)
+                (If (And (IsApp val)
+                      (And (IsNat (Hd val))
+                        (And (Eq idx (Hd val)) (Eq arity (Sz val)))))
+                  ((contract-validator c) st1 (Coup 0 val))
+                  (fail-out ["sum-arm-mismatch" idx] st1)))
+              (else (fail-out ["invalid-sum-arm-shape" shape] st1)))))))
+    ((Eq "loc" tag)
+      (let* ((mem (Ix (_1 arm-spec) (Unpin group)))
+             (mtag (_0 mem)))
+        (If (Eq "rec" mtag)
+          (validate-record-shape validate-spec group idx (_3 mem) state val)
+          (fail-out ["invalid-local-sum-arm" mtag] state))))
+    (else (fail-out ["unsupported-sum-arm-spec" tag] state))))
+
+;; Dispatch a closed sum over its lexicographically ordered arm specs [arm_0 ... arm_{k-1}].
+(define (validate-sum-specs-go validate-spec group arms state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let* ((st (_1 sp))
+           (k (Sz arms))
+           (tag (cond
+                  ((IsNat val) val)
+                  ((And (IsApp val) (IsNat (Hd val))) (Hd val))
+                  (else k))))
+      (If (Ge tag k)
+        (fail-out ["sum-tag-out-of-range" tag k] st)
+        (validate-sum-arm-with validate-spec group (Ix tag arms) tag st val)))))
+
+;; Dispatch a structural closed sum with explicit typed head tags [[hd arm-spec] ...].
+;; Used for Foil's builtin structural sums (maybe, either, list, rex, type) whose
+;; typed heads are fixed cord tags while their pail contracts remain 1-level PinHashes.
+(define (validate-sum-tagged-go validate-spec group tagged-arms state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let* ((st (_1 sp))
+           (hd (cond
+                 ((IsNat val) val)
+                 ((And (IsApp val) (IsNat (Hd val))) (Hd val))
+                 (else 0)))
+           (hit (If (Or (IsNat val) (And (IsApp val) (IsNat (Hd val))))
+                  (find (lambda (pair) (Eq hd (_0 pair))) tagged-arms)
+                  0)))
+      (Ifz hit
+        (fail-out ["sum-tag-not-found" hd] st)
+        (validate-sum-arm-with validate-spec group (_1 (_0 hit)) hd st val)))))
+
+(define (validate-group-member-with validate-spec group idx state val)
+  (define mem (Ix idx (Unpin group)))
+  (define tag (_0 mem))
+  (cond
+    ((Eq "rec" tag)
+      (validate-record-shape validate-spec group 0 (_3 mem) state val))
+    ((Eq "sum" tag)
+      (validate-sum-specs-go validate-spec group (_1 mem) state val))
+    ((Eq "sum-tagged" tag)
+      (validate-sum-tagged-go validate-spec group (_1 mem) state val))
+    ((Eq "row" tag)
+      (validate-spec group mem state val))
+    ((Eq "pin" tag)
+      (validate-pin-cached
+        (lambda (st0 v0) (validate-spec group (_1 mem) st0 v0))
+        (pin-digest (Pin ["group-pin" group idx])) state val))
+    ((Eq "anon-row" tag)
+      (validate-record-shape validate-spec group 0 (_1 mem) state val))
+    ((Eq "fun" tag)
+      (fail-out "non-data-function" state))
+    (else (fail-out ["unknown-group-member" tag] state))))
+
+;; Validate a typed value against any canonical Spec node.
+(define (validate-spec-go group spec state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp)
+    (_1 sp)
+    (let ((st (_1 sp))
+          (tag (_0 spec)))
+      (cond
+        ((Eq "prim" tag)
+          (let ((k (_1 spec)))
+            (cond
+              ((Eq "nat" k)
+                (If (IsNat val) (ok-out st) (fail-out "expected-nat" st)))
+              ((Eq "any" k)
+                ;; `any` is representation-opaque; structural validation passes.
+                ;; Use `data-admissible?` when no-code-in-data is required.
+                (ok-out st))
+              ((Eq "pail" k) (validate-pail-go st val))
+              ((Eq "bot" k) (fail-out "uninhabited-bot" st))
+              (else (fail-out ["unknown-prim" k] st)))))
+        ((Eq "const" tag)
+          (If (And (IsNat val) (Eq (_1 spec) val))
+            (ok-out st)
+            (fail-out ["expected-const" (_1 spec)] st)))
+        ((Eq "iota" tag)
+          (let ((b (aura-to-system-brand (_1 spec))))
+            (If (And b
+                  (And (IsApp val)
+                    (And (IsNat (Hd val))
+                      (And (Eq b (Hd val))
+                        (And (Eq 1 (Sz val)) (IsNat (Ix 0 val)))))))
+              (ok-out st)
+              (fail-out ["expected-iota" (_1 spec)] st))))
+        ((Eq "iota-any" tag)
+          (If (And (IsApp val)
+                (And (IsNat (Hd val))
+                  (And (Truth (system-brand-to-aura (Hd val)))
+                    (And (Eq 1 (Sz val)) (IsNat (Ix 0 val))))))
+            (ok-out st)
+            (fail-out "expected-iota-any" st)))
+        ((Eq "ext" tag)
+          (let* ((c (_1 spec))
+                 (res (state-resolver st))
+                 (b (canonical-brand-with (resolver-sys-by-digest res) c)))
+            (Ifz ((resolver-policy res) b c)
+              (status-out "not_admitted" b st)
+              ((contract-validator c) (state-record-brand b c st) val))))
+        ((Eq "sum-ext" tag)
+          (validate-sum-specs-go validate-spec-go group
+            (map (lambda (c) ["ext" c]) (_1 spec)) st val))
+        ((Eq "sum-specs" tag)
+          (validate-sum-specs-go validate-spec-go group (_1 spec) st val))
+        ((Eq "sum-tagged" tag)
+          (validate-sum-tagged-go validate-spec-go group (_1 spec) st val))
+        ((Eq "anon-row" tag)
+          (validate-record-shape validate-spec-go group 0 (_1 spec) st val))
+        ((Eq "row" tag)
+          (let ((elem (_1 spec)))
+            (cond
+              ((And (IsNat val) (Eq 0 val)) (ok-out st))
+              ((And (IsApp val) (And (IsNat (Hd val)) (Eq 0 (Hd val))))
+                (let ((n (Sz val)))
+                  (letrec ((walk (lambda (i st0)
+                    (If (Ge i n)
+                      (ok-out st0)
+                      (let ((r (validate-spec-go group elem st0 (Ix i val))))
+                        (If (out-ok? r) (walk (Inc i) (out-state r)) r))))))
+                    (walk 0 st))))
+              (else (fail-out "expected-row" st)))))
+        ((Eq "pin" tag)
+          (let* ((inner (_1 spec))
+                 (cdig (pin-digest (Pin ["pin-spec" group inner]))))
+            (validate-pin-cached
+              (lambda (st0 v0) (validate-spec-go group inner st0 v0))
+              cdig st val)))
+        ((Eq "loc" tag)
+          (validate-group-member-with validate-spec-go group (_1 spec) st val))
+        ((Eq "fun" tag)
+          (fail-out "non-data-function" st))
+        (else (fail-out ["unknown-spec" tag] st))))))
+
+(define (validate-group-member-go group idx state val)
+  (validate-group-member-with validate-spec-go group idx state val))
+
+
+;;; 5. Frozen pinned producer laws (compositional contract constructors) ;;;;;;
+
+(define (validate-prim-law tag state val)
+  (validate-spec-go 0 ["prim" tag] state val))
+
+(define (validate-iota-aura-law aura state val)
+  (define sp (spend-step state))
+  (Ifz (_0 sp) (_1 sp)
+    (If (IsNat val) (ok-out (_1 sp)) (fail-out ["expected-aura-nat" aura] (_1 sp)))))
+
+(define (validate-record-law scoped-name salt fields state val)
+  (validate-record-shape validate-spec-go 0 0 fields state val))
+
+(define (validate-row-law elem-spec state val)
+  (validate-spec-go 0 ["row" elem-spec] state val))
+
+(define (validate-pin-law inner-spec state val)
+  (validate-pin-cached
+    (lambda (st0 v0) (validate-spec-go 0 inner-spec st0 v0))
+    (pin-digest (Pin ["pin-contract" inner-spec])) state val))
+
+(define (validate-group-law group idx state val)
+  (validate-group-member-go group idx state val))
+
+(define (rep-group-for group idx)
+  (define mem (Ix idx (Unpin group)))
+  (define tag (_0 mem))
+  (cond
+    ((Eq "rec" tag) (make-record-rep (Sz (_3 mem))))
+    ((Eq "row" tag) row-rep-val)
+    ((Eq "pin" tag) wrapper-rep-val)
+    ((Eq "anon-row" tag) (make-record-rep (Sz (_1 mem))))
+    ((Eq "sum" tag) uninhabited-rep-val)
+    ((Eq "sum-tagged" tag) uninhabited-rep-val)
+    ((Eq "fun" tag) uninhabited-rep-val)
+    (else (error ["invalid-group-member-rep" tag]))))
+
+(define VPRIM (freeze-fn validate-prim-law))
+(define VIOTA (freeze-fn validate-iota-aura-law))
+(define VREC (freeze-fn validate-record-law))
+(define VROW (freeze-fn validate-row-law))
+(define VPIN (freeze-fn validate-pin-law))
+(define VGRP (freeze-fn validate-group-law))
+
+;; Compositional 1-level contract builders.
+;; Every contract is Pin([validate_typed, representation]).
+;; Reflection metadata and Shrine provenance live outside type_contract.
+(define (record-contract scoped-name salt field-specs)
+  (Pin [(VREC scoped-name salt field-specs)
+        (make-record-rep (Sz field-specs))]))
+
+(define (row-contract elem-spec)
+  (Pin [(VROW elem-spec) row-rep-val]))
+
+(define (pin-contract inner-spec)
+  (Pin [(VPIN inner-spec) wrapper-rep-val]))
+
+(define (iota-aura-contract aura)
+  (Ifz (aura-to-system-brand aura)
+    (error ["unknown-iota-aura" aura])
+    (Pin [(VIOTA aura) wrapper-rep-val])))
+
+;; Validate a recursive group descriptor before pinning:
+;;   - non-empty row of valid members
+;;   - every ["loc" j] in bounds (0 <= j < m)
+;;   - NO unguarded recursion cycles (sum/alias cycles without rec/row/pin)
+(define (check-group-well-formed! members)
+  (define m (Sz members))
+  (Ifz m (error "empty-recursive-group") 0)
+  (define (check-spec spec)
+    (define tag (_0 spec))
+    (cond
+      ((Eq "loc" tag)
+        (If (And (IsNat (_1 spec)) (Lt (_1 spec) m)) 1
+          (error ["group-local-out-of-bounds" (_1 spec) m])))
+      ((Eq "ext" tag)
+        (If (contract-parts (_1 spec)) 1
+          (error ["invalid-external-contract" (_1 spec)])))
+      ((Eq "sum-ext" tag)
+        (DeepSeq (map (lambda (c)
+          (If (contract-parts c) 1 (error ["invalid-sum-arm-contract" c]))) (_1 spec)) 1))
+      ((Eq "sum-specs" tag) (DeepSeq (map check-spec (_1 spec)) 1))
+      ((Eq "sum-tagged" tag) (DeepSeq (map (lambda (p) (check-spec (_1 p))) (_1 spec)) 1))
+      ((Eq "anon-row" tag) (DeepSeq (map check-spec (_1 spec)) 1))
+      ((Eq "row" tag) (check-spec (_1 spec)))
+      ((Eq "pin" tag) (check-spec (_1 spec)))
+      ((Eq "fun" tag) (Seq (DeepSeq (map check-spec (_1 spec)) 0) (check-spec (_2 spec))))
+      ((Or (Eq "prim" tag) (Or (Eq "const" tag) (Or (Eq "iota" tag) (Eq "iota-any" tag)))) 1)
+      (else (error ["unknown-group-spec" spec]))))
+  (define (check-member mem)
+    (define tag (_0 mem))
+    (cond
+      ((Eq "rec" tag) (DeepSeq (map check-spec (_3 mem)) 1))
+      ((Eq "sum" tag) (DeepSeq (map check-spec (_1 mem)) 1))
+      ((Eq "sum-tagged" tag) (DeepSeq (map (lambda (p) (check-spec (_1 p))) (_1 mem)) 1))
+      ((Eq "row" tag) (check-spec (_1 mem)))
+      ((Eq "pin" tag) (check-spec (_1 mem)))
+      ((Eq "anon-row" tag) (DeepSeq (map check-spec (_1 mem)) 1))
+      ((Eq "fun" tag) (Seq (DeepSeq (map check-spec (_1 mem)) 0) (check-spec (_2 mem))))
+      (else (error ["unknown-group-member" mem]))))
+  (DeepSeq (map check-member members) 0)
+  ;; Unguarded edges: only `sum` / `sum-tagged` arms directly targeting `loc`.
+  (define (unguarded-targets-spec spec)
+    (cond
+      ((Eq "loc" (_0 spec)) [(_1 spec)])
+      ((Eq "sum-specs" (_0 spec)) (cat (map unguarded-targets-spec (_1 spec))))
+      ((Eq "sum-tagged" (_0 spec)) (cat (map (lambda (p) (unguarded-targets-spec (_1 p))) (_1 spec))))
+      (else [])))
+  (define (unguarded-edges i)
+    (define mem (Ix i members))
+    (cond
+      ((Eq "sum" (_0 mem)) (cat (map unguarded-targets-spec (_1 mem))))
+      ((Eq "sum-tagged" (_0 mem)) (cat (map (lambda (p) (unguarded-targets-spec (_1 p))) (_1 mem))))
+      (else [])))
+  (define (dfs i colors)
+    (define c (Ix i colors))
+    (cond
+      ((Eq 1 c) (error ["unguarded-recursive-contract" i]))
+      ((Eq 2 c) colors)
+      (else
+        (let* ((c1 (Up i 1 colors))
+               (c2 (foldl (lambda (acc nxt) (dfs nxt acc)) c1 (unguarded-edges i))))
+          (Up i 2 c2)))))
+  (DeepSeq
+    (foldl (lambda (colors i) (dfs i colors))
+      (gen m (lambda (_) 0))
+      (gen m (lambda (i) i)))
+    1))
+
+;; Build contracts for every member of an SCC group.
+;; Returns [group-pin [contract_0 ... contract_{m-1}]].
+(define (group-contracts members)
+  (Seq (check-group-well-formed! members)
+    (let ((gpin (Pin members)))
+      [gpin
+       (gen (Sz members) (lambda (i)
+         (Pin [(VGRP gpin i) (rep-group-for gpin i)])))])))
+
+
+;;; 6. Frozen System Brand Table ([2^8, 2^32)) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define core-nat-contract (Pin [(VPRIM "nat") wrapper-rep-val]))
+(define core-any-contract (Pin [(VPRIM "any") uninhabited-rep-val]))
+(define core-pail-contract (Pin [(VPRIM "pail") identity-rep-val]))
+(define core-bot-contract (Pin [(VPRIM "bot") uninhabited-rep-val]))
+(define core-row-pail-contract (row-contract ["prim" "pail"]))
+(define core-pin-pail-contract (pin-contract ["prim" "pail"]))
+
+(define SYS-NAT-BRAND 272)
+(define SYS-ANY-BRAND 273)
+(define SYS-PAIL-BRAND 274)
+(define SYS-BOT-BRAND 275)
+(define SYS-ROW-PAIL-BRAND 276)
+(define SYS-PIN-PAIL-BRAND 277)
+
+;; Frozen immutable protocol table: [[system-id contract-pin name] ...]
+(define system-brand-entries
+  (Weld
+    (imap (lambda (i aura)
+      [(Add IOTA-BRAND-BASE i) (iota-aura-contract aura) (strWeld "iota/" aura)])
+      iota-aura-tags)
+    [[SYS-NAT-BRAND core-nat-contract "core/nat"]
+     [SYS-ANY-BRAND core-any-contract "core/any"]
+     [SYS-PAIL-BRAND core-pail-contract "core/pail"]
+     [SYS-BOT-BRAND core-bot-contract "core/bot"]
+     [SYS-ROW-PAIL-BRAND core-row-pail-contract "core/row_pail"]
+     [SYS-PIN-PAIL-BRAND core-pin-pail-contract "core/pin_pail"]]))
+
+(define system-by-id
+  (foldl (lambda (ax entry) (ca:putax [(_0 entry)] (_1 entry) ax))
+    ca:empty-ax system-brand-entries))
+
+(define system-by-digest
+  (foldl (lambda (ax entry)
+    (ca:putax [(pin-digest (_1 entry))] (_0 entry) ax))
+    ca:empty-ax system-brand-entries))
+
+;; Canonical brand of any contract Pin:
+;;   - returns its frozen system ID in [2^8, 2^32) if it is a system contract
+;;   - otherwise returns its escape-encoded PinHash in [2^32, 2^256 + 2^32)
+(define (canonical-brand contract)
+  (If (Nil (contract-parts contract))
+    (error ["invalid-contract-pin" contract])
+    (canonical-brand-with system-by-digest contract)))
+
+;; Check whether a natural is syntactically admissible as a canonical pail brand
+;; (rejecting local [0, 2^8), unknown system IDs, invalid escapes, and
+;; noncanonical full-hash spellings of system-aliased contracts).
+(define (canonical-brand? brand)
+  (cond
+    ((local-brand? brand) 0)
+    ((system-brand-range? brand) (Truth (ca:getax [brand] system-by-id)))
+    ((hash-brand-range? brand)
+      (Nil (ca:getax [(_0 (hash-brand-to-digest brand))] system-by-digest)))
+    (else 0)))
+
+(define (system-brand? brand)
+  (And (system-brand-range? brand) (Truth (ca:getax [brand] system-by-id))))
+
+(define (system-contract brand)
+  (define hit (ca:getax [brand] system-by-id))
+  (If hit (_0 hit) 0))
+
+
+;;; 7. Resolver, admission, boxing, unboxing & sum union operations ;;;;;;;;;;;
+
+(define (allow-all-policy brand contract) 1)
+
+(define (make-resolver policy)
+  [ca:empty-ax (If policy policy allow-all-policy) VALIDATION-PROC-ID
+   system-by-id system-by-digest])
+
+(define default-resolver (make-resolver allow-all-policy))
+
+(define (resolver-with-policy policy resolver)
+  [(_0 resolver) policy (_2 resolver) (_3 resolver) (_4 resolver)])
+
+;; Register a contract under its authenticated canonical brand.
+(define (register-contract resolver contract)
+  (define b (canonical-brand contract))
+  (If (system-brand-range? b)
+    resolver
+    [(ca:putax [b] contract (_0 resolver))
+     (_1 resolver) (_2 resolver) (_3 resolver) (_4 resolver)]))
+
+;; Register a contract under an explicit claimed brand, strictly authenticating
+;; canonical range, non-alias rule, and exact PinHash match.
+(define (register-contract-checked resolver claimed-brand contract)
+  (If (Nil (canonical-brand? claimed-brand))
+    (error ["invalid-or-noncanonical-brand" claimed-brand])
+    (let ((actual (canonical-brand contract)))
+      (If (Ne claimed-brand actual)
+        (error ["forged-contract-brand" claimed-brand actual])
+        (register-contract resolver contract)))))
+
+(define (register-contracts resolver contracts)
+  (foldl register-contract resolver contracts))
+
+;; Resolve a brand -> [contract] or 0 (rejecting invalid/noncanonical/forged).
+(define (resolve-brand resolver brand)
+  (cond
+    ((Nil (canonical-brand? brand)) 0)
+    ((system-brand-range? brand)
+      (let ((hit (ca:getax [brand] (resolver-sys-by-id resolver))))
+        (If hit [(_0 hit)] 0)))
+    (else
+      (let ((hit (ca:getax [brand] (resolver-contracts resolver))))
+        (Ifz hit 0
+          (let ((c (_0 hit)))
+            (If (And (contract-parts c) (Eq brand (canonical-brand c)))
+              [c]
+              0)))))))
+
+;; Box a typed value into its canonical pail noun using its 1-level contract.
+(define (box-typed contract val)
+  (define b (canonical-brand contract))
+  ((rep-encode (contract-rep contract)) b val))
+
+;; Shallow-unbox a canonical pail noun into [typed_val] or 0 (no deep validation).
+(define (unbox-shallow contract pail-val)
+  (define b (canonical-brand contract))
+  ((rep-decode (contract-rep contract)) b pail-val))
+
+;; Validate a typed value against a contract with budget + cache.
+;; Returns [status detail cache1 budget1].
+(define (validate-typed resolver contract budget cache val)
+  (define b (canonical-brand contract))
+  (Ifz ((resolver-policy resolver) b contract)
+    ["not_admitted" b cache budget]
+    (let ((r ((contract-validator contract) [resolver budget cache [[b contract]]] val)))
+      [(out-status r) (out-detail r) (state-cache (out-state r)) (state-budget (out-state r))])))
+
+;; Validate a canonical pail noun with resolver + policy + budget + cache.
+;; Returns [status detail cache1 budget1].
+(define (validate-pail resolver budget cache pail-val)
+  (define r (validate-pail-go [resolver budget cache []] pail-val))
+  [(out-status r) (out-detail r) (state-cache (out-state r)) (state-budget (out-state r))])
+
+;; Full authenticated & validated `as[T](p)` for a 1-level contract:
+;; returns ["ok" typed-val cache1 budget1] or [status detail cache1 budget1].
+(define (as-typed resolver contract budget cache pail-val)
+  (define b (canonical-brand contract))
+  (Ifz ((resolver-policy resolver) b contract)
+    ["not_admitted" b cache budget]
+    (let ((rep (contract-rep contract)))
+      (If (Eq "identity" (rep-shape rep))
+        ;; as[pail](p) = some(p) after validating p is a valid pail!
+        (let ((vr (validate-pail resolver budget cache pail-val)))
+          (If (Eq "ok" (_0 vr))
+            ["ok" pail-val (_2 vr) (_3 vr)]
+            vr))
+        (let ((decoded ((rep-decode rep) b pail-val)))
+          (Ifz decoded
+            ["fail" ["brand-or-shape-mismatch" b] cache budget]
+            (let ((vr (validate-typed resolver contract budget cache (_0 decoded))))
+              (If (Eq "ok" (_0 vr))
+                ["ok" (_0 decoded) (_2 vr) (_3 vr)]
+                vr))))))))
+
+;; Return the canonical global brand of a uniform pail `(brand inner_val)`, or 0.
+(define (pail-brand-of value)
+  (define hd (pail-head value))
+  (If (And hd (canonical-brand? hd)) hd 0))
+
+;; Closed sum union operations (§4):
+;; A sum S = & A_0 ... A_{k-1} (arms in canonical lexicographic order) has NO
+;; wrapper contract — each case A_i has its own unique brand B(A_i) and boxes
+;; uniformly as `(B(A_i) tier0_inner)`.
+(define (box-sum arm-contracts val)
+  (define k (Sz arm-contracts))
+  (define tag
+    (cond
+      ((IsNat val) val)
+      ((And (IsApp val) (IsNat (Hd val))) (Hd val))
+      (else (error ["box-sum-invalid-value" val]))))
+  (If (Ge tag k)
+    (error ["box-sum-tag-out-of-range" tag k])
+    (let* ((c (Ix tag arm-contracts))
+           (b (canonical-brand c))
+           (rep (contract-rep c))
+           (shape (rep-shape rep)))
+      (cond
+        ((Eq "wrapper-nullary" shape) (b 0))
+        ((Eq "wrapper-record" shape) (b (Ifz tag val (Coup 0 val))))
+        (else (error ["box-sum-invalid-arm-shape" shape]))))))
+
+(define (unbox-sum-shallow arm-contracts pail-val)
+  (define hd (pail-head pail-val))
+  (define k (Sz arm-contracts))
+  (define (walk i)
+    (If (Ge i k)
+      0
+      (let* ((c (Ix i arm-contracts))
+             (b (canonical-brand c)))
+        (If (Ne b hd)
+          (walk (Inc i))
+          (let* ((rep (contract-rep c))
+                 (shape (rep-shape rep))
+                 (dec ((rep-decode rep) b pail-val)))
+            (Ifz dec 0
+              [(If (Eq "wrapper-nullary" shape) i
+                 (Ifz i (_0 dec) (Coup i (_0 dec))))]))))))
+  (walk 0))
+
+(define (as-sum resolver arm-contracts budget cache pail-val)
+  (define hd (pail-head pail-val))
+  (define k (Sz arm-contracts))
+  (define (walk i)
+    (If (Ge i k)
+      ["fail" ["sum-no-matching-arm" hd] cache budget]
+      (let* ((c (Ix i arm-contracts))
+             (b (canonical-brand c)))
+        (If (Ne b hd)
+          (walk (Inc i))
+          (let ((ar (as-typed resolver c budget cache pail-val)))
+            (If (Ne "ok" (_0 ar))
+              ar
+              (let ((shape (rep-shape (contract-rep c))))
+                ["ok"
+                 (If (Eq "wrapper-nullary" shape) i
+                   (Ifz i (_1 ar) (Coup i (_1 ar))))
+                 (_2 ar) (_3 ar)])))))))
+  (walk 0))
+
+;; Box/unbox full `iota` (the 14 system-branded auras):
+;; Every canonical iota (B(aura) nat) is ALREADY a canonical pail!
+(define (make-iota aura payload)
+  (define b (aura-to-system-brand aura))
+  (If (And b (IsNat payload))
+    (b payload)
+    (error ["invalid-iota" aura payload])))
+
+(define (box-iota val) val)
+
+(define (as-iota resolver budget cache pail-val)
+  (define b (pail-head pail-val))
+  (define aura (system-brand-to-aura b))
+  (Ifz aura
+    ["fail" ["not-an-iota-brand" b] cache budget]
+    (let ((c (system-contract b)))
+      (Ifz ((resolver-policy resolver) b c)
+        ["not_admitted" b cache budget]
+        (let ((vr (as-typed resolver c budget cache pail-val)))
+          (If (Eq "ok" (_0 vr))
+            ["ok" pail-val (_2 vr) (_3 vr)]
+            vr))))))
+
+
+(#export
+  ;; Brand space constants & predicates
+  LOCAL-BRAND-LIMIT SYS-BRAND-LIMIT HASH-MOD HASH-ESCAPE-LIMIT
+  SYSTEM-TABLE-VERSION VALIDATOR-VERSION VALIDATION-PROC-ID
+  IOTA-BRAND-BASE iota-aura-tags
+  SYS-NAT-BRAND SYS-ANY-BRAND SYS-PAIL-BRAND SYS-BOT-BRAND
+  SYS-ROW-PAIL-BRAND SYS-PIN-PAIL-BRAND
+  pin-digest digest-to-hash-brand hash-brand-to-digest
+  local-brand? system-brand-range? hash-brand-range?
+  canonical-brand canonical-brand? system-brand? system-contract
+  aura-to-system-brand system-brand-to-aura pail-head pail-brand-of
+  ;; System contracts
+  core-nat-contract core-any-contract core-pail-contract core-bot-contract
+  core-row-pail-contract core-pin-pail-contract system-brand-entries
+  ;; Compositional 1-level contract constructors
+  record-contract row-contract pin-contract iota-aura-contract
+  group-contracts check-group-well-formed!
+  contract-parts contract-validator contract-rep
+  rep-shape rep-arity rep-encode rep-decode
+  ;; Resolver, admission, validation & data admissibility
+  allow-all-policy make-resolver default-resolver resolver-with-policy
+  register-contract register-contract-checked register-contracts resolve-brand
+  validate-typed validate-pail data-admissible?
+  ;; Boxing / unboxing (records, sums, iota)
+  box-typed unbox-shallow as-typed
+  box-sum unbox-sum-shallow as-sum
+  make-iota box-iota as-iota)

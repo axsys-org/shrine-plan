@@ -1,0 +1,279 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/btc_bytes
+-* '/gw_pass
+-* '/gw_probe
+-* '/gw_mesa
+-* '/tests/net [at=shared]
+
+ ' Live TCP control harness booting real Shrine worlds (helm +
+ ' mesa_wire + gw_mesa + gw_provider + btc_foot) against a local
+ ' bitcoind -regtest node for x/check-gw-mesa.
+
+ + gw_mesa_probe
+   + world_ref
+     @ label=str self=iota server=nat
+
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ namespace
+     ? (shared/net_tests/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + submit_w
+     \ server=nat target=path change=writ
+     ^ bool
+     = cmds=row[foot_command] [(task/vine target change)]
+       qry                    | feet/query/commit ./none cmds
+       req                    | feet/request '/gwprobe/write qry
+     ; (SendCaps server req [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     | mesa_wire/accepted reply
+
+   + peek_myth
+     \ server=nat target=path
+     ^ maybe[myth]
+     = qry | feet/query/peek ./y ./none target
+       req | feet/request '/gwprobe/peek qry
+     ; (SendCaps server req [0])
+     = ;{* ans=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > {feet/result/page _ result=_} ans.body ./none
+     > {./known tree=_} result ./none
+     > {./some ver=_} tree.fil ./none
+     | ./some (unpin ver.myth)
+
+   + register_foot
+     \ server=nat home=path entry={\ feet/init nat ^ nat}
+     ^ bool
+     = reg | helm/startup/register home entry
+     ; (SendCaps server reg [0])
+     = ;{* ack=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     | mesa_wire/accepted ack
+
+   + find_world
+     \ label=str ws=row[gw_mesa_probe/world_ref]
+     ^ maybe[gw_mesa_probe/world_ref]
+     = hits ws.keep(\ w=:/world_ref equal[str](w.label label))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + hex_bar
+     \ h=str
+     ^ either[str nat]
+     | btc_bytes/from_hex h
+
+   + boot_world
+     \ label=str
+       who_hex=str
+       seed_hex=str
+       pass_hex=str
+       mesa_port=nat
+       btc_port=nat
+     ^ either[str :/world_ref]
+     < who_b=_ (:/hex_bar who_hex)
+     < seed_b=_ (:/hex_bar seed_hex)
+     < pass_b=_ (:/hex_bar pass_hex)
+     = who_n      | gw_pass/peer_id_bar_to_nat who_b
+       self=iota  ($x who_n)
+       ps         | nat/show mesa_port
+       ring       | str/cat_all ["gw_live_ring_" label "_" ps]
+       mark       | str/cat_all ["gw_live_mark_" label "_" ps]
+       mp=path    [self 'io 'mesa]
+       gwp=path   [self 'io 'groundwire]
+       m0         | myth/sing '/port (pails/n mesa_port)
+       m1         m0.put('/ring pails/t(ring)).put('/mark pails/t(mark))
+       m2         m1.put('/domain pails/t("urbtc"))
+       m3         m2.put('/managed pails/n(1)).put('/ready pails/n(0))
+       mesa_rec   m3.put('/pass pails/n(pass_b))
+       g0         | myth/sing '/network (pails/t "regtest")
+       g1         g0.put('/btc_host pails/t("127.0.0.1"))
+       g2         g1.put('/btc_port pails/n(btc_port))
+       gw_rec     g2.put('/domain pails/t("urbtc"))
+       w0         (* mp (writ/make mesa_rec))
+       w1         (* gwp (writ/make gw_rec))
+       fx         fixture/namespace_tests/initial
+       blank      | namespace self sov/new fx.system mop/empty
+       ns         | :/apply_writes [w0 w1] blank
+       ;wr        | WriteFile ring seed_b
+       ;server    | Spawn (helm/run ns)
+       ;seated    | mesa_wire/seat server self
+       ;reg_m     | :/register_foot server mp mesa_wire/run
+       ;reg_g     | :/register_foot server gwp gw_mesa/run
+     ? (not (and reg_m reg_g)) (./err "foot registration failed")
+     | ./ok (:/world_ref label self server)
+
+   + cmd_boot
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ {* reply=str ws=row[gw_mesa_probe/world_ref]}
+     ? (lt parts.len 7) (* "ERR boot args" ws)
+     > {./some mp=_} (nat/parse parts.at(5)) (* "ERR mesa_port" ws)
+     > {./some bp=_} (nat/parse parts.at(6)) (* "ERR btc_port" ws)
+     = res
+       | :/boot_world parts.at(1) parts.at(2) parts.at(3) parts.at(4)
+         mp bp
+     ? res
+       > {./err why=_} (* (str/cat_all ["ERR " why]) ws)
+       > {./ok w=_} (* "OK" ws.snoc(w))
+
+   + cmd_knock
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ str
+     ? (lt parts.len 8) "ERR knock args"
+     > {./some w=_} (:/find_world parts.at(1) ws) "ERR unknown world"
+     > {./ok who_b=_} (:/hex_bar parts.at(2)) "ERR who hex"
+     > {./ok key_b=_} (:/hex_bar parts.at(3)) "ERR key hex"
+     > {./some life=_} (nat/parse parts.at(4)) "ERR life"
+     > {./some port=_} (nat/parse parts.at(6)) "ERR port"
+     > {./ok pass_b=_} (:/hex_bar parts.at(7)) "ERR pass hex"
+     = peer=iota ($x (gw_pass/peer_id_bar_to_nat who_b))
+       kp=path   [w.self 'io 'mesa peer 'knock]
+       k0        | myth/sing '/key (pails/n key_b)
+       k1        k0.put('/life pails/n(life))
+       k2        k1.put('/host pails/t(parts.at(5)))
+       k3        k2.put('/port pails/n(port))
+       rec       k3.put('/pass pails/n(pass_b))
+       ;ok1      | :/submit_w w.server kp (writ/poke rec)
+     ? ok1 "OK"
+     = ;ok2 | :/submit_w w.server kp (writ/make rec)
+     ? ok2 "OK"
+     "ERR knock write failed"
+
+   + cmd_peek_mesa
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ str
+     ? (lt parts.len 2) "ERR peek_mesa args"
+     > {./some w=_} (:/find_world parts.at(1) ws) "ERR unknown world"
+     = mp=path [w.self 'io 'mesa]
+       ;mm     | :/peek_myth w.server mp
+     > {./some rec=_} mm "ERR no mesa rec"
+     = rdy | nat/show (rec.nat_at '/ready 0)
+       bh  | nat/show (rec.nat_at '/btc_height 0)
+     | str/cat_all ["OK ready=" rdy " height=" bh]
+
+   + cmd_peek_card
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ str
+     ? (lt parts.len 3) "ERR peek_card args"
+     > {./some w=_} (:/find_world parts.at(1) ws) "ERR unknown world"
+     > {./ok who_b=_} (:/hex_bar parts.at(2)) "ERR who hex"
+     = peer=iota ($x (gw_pass/peer_id_bar_to_nat who_b))
+       cp=path   [w.self 'io 'mesa peer]
+       kp=path   [w.self 'io 'mesa peer 'knock]
+       sp=path   [w.self 'io 'mesa peer 'stand]
+       ;mc       | :/peek_myth w.server cp
+       ;mk       | :/peek_myth w.server kp
+       ;ms       | :/peek_myth w.server sp
+       ex=str    (? mc.is_some "1" "0")
+       kn=str    (? mk.is_some "1" "0")
+       cr        mc.fall(myth/new)
+       sr        ms.fall(myth/new)
+       lf        | nat/show (cr.nat_at '/life 0)
+       wd        | nat/show (cr.nat_at '/withdrawn 0)
+       br        | nat/show (sr.nat_at '/barred 0)
+       cs        sr.txt_at('/cause)
+       p1        | str/cat_all ["OK exists=" ex " life=" lf]
+       p2        | str/cat_all [" withdrawn=" wd " knock=" kn]
+     | str/cat_all [p1 p2 " barred=" br " cause=" cs]
+
+   + cmd_write_doc
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ str
+     ? (lt parts.len 4) "ERR write_doc args"
+     > {./some w=_} (:/find_world parts.at(1) ws) "ERR unknown world"
+     > {./ok who_b=_} (:/hex_bar parts.at(2)) "ERR who hex"
+     > {./some val=_} (nat/parse parts.at(3)) "ERR val"
+     = peer=iota ($x (gw_pass/peer_id_bar_to_nat who_b))
+       rp=path   [w.self 'our peer]
+       dp=path   [w.self 'our peer 'doc]
+     = ;r1 | :/submit_w w.server rp (writ/poke myth/new)
+     = ;r2
+       ? r1 ./true
+       | :/submit_w w.server rp (writ/make myth/new)
+     = rec | myth/sing '/value (pails/n val)
+       ;d1 | :/submit_w w.server dp (writ/poke rec)
+     = ;d2
+       ? d1 ./true
+       | :/submit_w w.server dp (writ/make rec)
+     ? (and r2 d2) "OK"
+     "ERR doc write failed"
+
+   + cmd_read_doc
+     \ parts=row[str] ws=row[gw_mesa_probe/world_ref]
+     ^ str
+     ? (lt parts.len 4) "ERR read_doc args"
+     > {./some w=_} (:/find_world parts.at(1) ws) "ERR unknown world"
+     > {./ok pub_b=_} (:/hex_bar parts.at(2)) "ERR pub hex"
+     > {./ok peer_b=_} (:/hex_bar parts.at(3)) "ERR peer hex"
+     = pub=iota  ($x (gw_pass/peer_id_bar_to_nat pub_b))
+       peer=iota ($x (gw_pass/peer_id_bar_to_nat peer_b))
+       dp=path   [pub 'our peer 'doc]
+       ;md       | :/peek_myth w.server dp
+     > {./some rec=_} md "OK 0"
+     | str/cat_all ["OK " (nat/show (rec.nat_at '/value 0))]
+
+   + stop_world
+     \ w=:/world_ref
+     ^ nat
+     = mp=path  [w.self 'io 'mesa]
+       gwp=path [w.self 'io 'groundwire]
+       st       | writ/poke (myth/sing '/stop (pails/n 1))
+     ; (:/submit_w w.server gwp st)
+     ; (:/submit_w w.server mp st)
+     0
+
+   + handle_line
+     \ line=str ws=row[gw_mesa_probe/world_ref]
+     ^ {* reply=str ws=row[gw_mesa_probe/world_ref] quit=bool}
+     = parts | str/split_byte 32 line
+     ? (eq parts.len 0) (* "OK" ws ./false)
+     = op parts.at(0)
+     ? (equal[str] op "QUIT") (* "OK" ws ./true)
+     ? (equal[str] op "BOOT")
+       = {* r=_ ws2=_} | :/cmd_boot parts ws
+       * r ws2 ./false
+     ? (equal[str] op "KNOCK") (* (:/cmd_knock parts ws) ws ./false)
+     ? (equal[str] op "PEEK_MESA")
+       * (:/cmd_peek_mesa parts ws) ws ./false
+     ? (equal[str] op "PEEK_CARD")
+       * (:/cmd_peek_card parts ws) ws ./false
+     ? (equal[str] op "WRITE_DOC")
+       * (:/cmd_write_doc parts ws) ws ./false
+     ? (equal[str] op "READ_DOC")
+       * (:/cmd_read_doc parts ws) ws ./false
+     * (str/cat_all ["ERR unknown " op]) ws ./false
+
+   + run
+     \ ctrl_port=nat
+     ^ nat
+     = ;listener | Listen ctrl_port
+     ; (Print "GW-MESA-PROBE-READY")
+     = ;conn   | Accept listener
+       empty_w row[gw_mesa_probe/world_ref]/empty
+     % buf=str "" ws=row[gw_mesa_probe/world_ref] empty_w
+     ^ nat
+     = {* mline=_ rest=_} | gw_probe/read_line conn buf
+     ? mline
+       > ./none
+         ; (CloseFd conn)
+         ; (CloseFd listener)
+         0
+       > {./some line=_}
+         = {* reply=_ ws2=_ quit=_} | :/handle_line line ws
+         ; (gw_probe/write_line conn reply)
+         ? quit
+           = stop_fn (\ a=nat w=:/world_ref (:/stop_world w))
+             cls_fn  (\ a=nat w=:/world_ref (CloseHandle w.server))
+           ; (ws2.fold 0 stop_fn)
+           ; (Sleep 3)
+           ; (ws2.fold 0 cls_fn)
+           ; (CloseFd conn)
+           ; (CloseFd listener)
+           ; (Print "GW-MESA-PROBE-DONE")
+           0
+         | _ rest ws2

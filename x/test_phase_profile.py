@@ -71,7 +71,7 @@ def instrument(source):
     text = path.read_text()
     for expression, name, scope, deps in [
         ('''(incremental:prepare-fresh source:read-module inventory
-      fixture:system fixture:compiler ("x" 17) fixture:root
+      fixture:system fixture:compiler (quip:IOTA-X 17) fixture:root
       fixture:system-images installed targets)''', 'prepare', '"incremental"', '[installed targets]'),
         ('(publication:compile plan foil:empty-foil-cache)', 'compile', '"incremental"', '[plan]'),
     ]:

@@ -70,6 +70,7 @@
   [body tany]
   [runtime-brand (tnat 0)]
   [runtime-arity (tnat 0)]
+  [typed-head (tnat 0)]
   [source tany])
 
 (declare-cstr TypeWorld FOIL_NEW_TYPE_ROOT
@@ -114,6 +115,8 @@
 (define type-entry-scheme TypeEntry.scheme)
 (define type-entry-body TypeEntry.body)
 (define type-entry-runtime-brand TypeEntry.runtime-brand)
+(define type-entry-runtime-arity TypeEntry.runtime-arity)
+(define type-entry-typed-head TypeEntry.typed-head)
 (define row-items Row.items)
 (define row-cstr Row.cstr)
 (define row-item-face RowItem.face)
@@ -242,13 +245,16 @@
       (If over over (cairn:getax path (TypeWorld.namespace world))))
     (cairn:getax path (TypeWorld.namespace world))))
 
-(define (make-type-entry path scm runtime-brand runtime-arity source)
+(define (make-type-entry-with-head path scm runtime-brand runtime-arity typed-head source)
   (need-path "bad type-entry path" path)
   (guard (scheme? scm)
     (type-error "bad type-entry scheme" scm))
   ($TypeEntry path path [] scm
     (Ifz (Sz (Scheme.parameters scm)) (Scheme.body scm) 0)
-    runtime-brand runtime-arity source))
+    runtime-brand runtime-arity typed-head source))
+
+(define (make-type-entry path scm runtime-brand runtime-arity source)
+  (make-type-entry-with-head path scm runtime-brand runtime-arity runtime-brand source))
 
 (define (insert-type-entry world entry)
   (define path (TypeEntry.path entry))
@@ -344,13 +350,132 @@
   (If (world-find-direct world path) 1
     (And (ty-ap-path? path) (ground-application-path? path))))
 
-;; declare-types :: TypeWorld -> Row [path scm brand arity source] -> TypeWorld
-;;
-;; declare-type over a batch, first declaration winning: a path the world
-;; already binds is skipped, as a fold of type-bound? and declare-type would.
-;; The world record is rebuilt once for the batch, not three times an entry —
-;; deriving a world replays every declaration in a module's import closure.
-(define (declare-types world rows)
+;; Lexicographic byte-order comparison on cord nats (shorter prefix first).
+(define (cmp-cord-lex a b)
+  (define na (Bytes a))
+  (define nb (Bytes b))
+  (define n (If (Lt na nb) na nb))
+  (define (go i)
+    (If (Ge i n)
+      (Cmp na nb)
+      (let ((ca (Load8 i a)) (cb (Load8 i b)))
+        (If (Eq ca cb) (go (Inc i)) (Cmp ca cb)))))
+  (go 0))
+
+(define (path-last-seg-cord path)
+  (define seg (Ix (Dec (Sz path)) path))
+  (If (IsNat seg) seg
+    (If (And (IsApp seg) (And (Eq 2 (Sz seg)) (IsNat (_1 seg)))) (_1 seg) 0)))
+
+(define (cmp-arm-path a b)
+  (define c (cmp-cord-lex (path-last-seg-cord a) (path-last-seg-cord b)))
+  (If (Eq 1 c) (cmp-total a b) c))
+
+;; Assign canonical typed heads for one compilation layer's type rows:
+;;   - Exclusive closed-sum arms (every arm is a nominal record declared in
+;;     this layer and appears in only this sum) get dense heads 0..k-1 in
+;;     lexicographic arm-name order (Tier 1).
+;;   - Standalone nominal records not in any sum of this layer get head 0
+;;     (Tier 0).
+;;   - Nominal records appearing in overlapping, polymorphic, or cross-layer
+;;     sums in this layer keep their global pail brand as typed head (Tier 2).
+;; Input rows:  [[path scm brand arity source] ...]
+;; Output rows: [[path scm brand arity typed-head source] ...]
+(define (assign-layer-typed-heads rows)
+  (define (row-base-ref t)
+    (cond
+      ((type-ref? t)
+        (let ((p (Path.p t))) (If (ty-ap-path? p) (ty-ap-base p) p)))
+      ((type-app? t) (TyApp.base t))
+      (else 0)))
+  (define nominal-records
+    (foldl
+      (lambda (ax row)
+        (define body (Scheme.body (_1 row)))
+        (If (And (row-type? body) (Ifz (Row.cstr body) 0 1))
+          (cairn:putax (_0 row) row ax)
+          ax))
+      cairn:empty-ax rows))
+  (define local-aliases
+    (foldl
+      (lambda (ax row)
+        (define body (Scheme.body (_1 row)))
+        (define target (row-base-ref body))
+        (If target (cairn:putax (_0 row) target ax) ax))
+      cairn:empty-ax rows))
+  (define (resolve-local-record p depth)
+    (cond
+      ((cairn:getax p nominal-records) p)
+      ((Lt depth 8)
+        (let ((hit (cairn:getax p local-aliases)))
+          (If hit (resolve-local-record (_0 hit) (Inc depth)) 0)))
+      (else 0)))
+  (define sum-infos
+    (foldl
+      (lambda (acc row)
+        (define body (Scheme.body (_1 row)))
+        (If (Nil (sum-type? body))
+          acc
+          (let* ((opts (Sum.options body))
+                 (resolved
+                   (map (lambda (opt)
+                          (let ((b (row-base-ref opt)))
+                            (If b (resolve-local-record b 0) 0)))
+                     opts))
+                 (all-local?
+                   (And (Sz opts) (all (lambda (x) x) resolved)))
+                 (uniq-arms
+                   (If all-local? (uniq (sort cmp-arm-path resolved)) []))
+                 (distinct? (And all-local? (Eq (Sz uniq-arms) (Sz opts)))))
+            (snoc [resolved distinct? uniq-arms] acc))))
+      [] rows))
+  ;; Count in how many sums of this layer each local nominal record appears.
+  (define sum-counts
+    (foldl
+      (lambda (counts info)
+        (define arms (uniq (sort cmp-total (filter (lambda (x) x) (_0 info)))))
+        (foldl
+          (lambda (ax p)
+            (let ((old (cairn:getax p ax)))
+              (cairn:putax p (If old (Inc (_0 old)) 1) ax)))
+          counts arms))
+      cairn:empty-ax sum-infos))
+  ;; Assign 0..k-1 to arms of exclusive closed sums.
+  (define assigned
+    (foldl
+      (lambda (ax info)
+        (define distinct? (_1 info))
+        (define sorted-arms (_2 info))
+        (define exclusive?
+          (And distinct?
+            (all (lambda (p)
+                   (let ((c (cairn:getax p sum-counts)))
+                     (And c (Eq 1 (_0 c)))))
+              sorted-arms)))
+        (If exclusive?
+          (ifoldl (lambda (a i p) (cairn:putax p i a)) ax sorted-arms)
+          ax))
+      cairn:empty-ax sum-infos))
+  (map
+    (lambda (row)
+      (define path (_0 row))
+      (define scm (_1 row))
+      (define brand (_2 row))
+      (define arity (_3 row))
+      (define src (_4 row))
+      (define typed-hd
+        (Ifz (cairn:getax path nominal-records)
+          brand
+          (let ((hit (cairn:getax path assigned)))
+            (If hit
+              (_0 hit)
+              (let ((cnt (cairn:getax path sum-counts)))
+                (If cnt brand 0))))))
+      [path scm brand arity typed-hd src])
+    rows))
+
+;; declare-types-with-heads :: TypeWorld -> Row [path scm brand arity typed-head source] -> TypeWorld
+(define (declare-types-with-heads world rows)
   (define overlays (TypeWorld.overlays world))
   (define (bound? namespace path)
     (If (cairn:getax path overlays) 1
@@ -361,7 +486,8 @@
       (define path (_0 row))
       (If (bound? (_0 state) path) state
         [(cairn:putax path
-           (make-type-entry path (_1 row) (_2 row) (_3 row) (_4 row)) (_0 state))
+           (make-type-entry-with-head path (_1 row) (_2 row) (_3 row) (_4 row) (Ix 5 row))
+           (_0 state))
          (Inc (_1 state))]))
       [(TypeWorld.namespace world) 0] rows))
   (Ifz (_1 result) world
@@ -370,6 +496,38 @@
       (TypeWorld.=namespace-revision
         (Add (_1 result) (TypeWorld.namespace-revision world)))
       world-clear-caches)))
+
+;; replace-typed-heads :: TypeWorld -> Row [path typed-head] -> TypeWorld
+(define (replace-typed-heads world updates)
+  (define result
+    (foldl (lambda (state pair)
+      (define path (_0 pair))
+      (define hd (_1 pair))
+      (define hit (cairn:getax path (_0 state)))
+      (Ifz hit state
+        (let ((entry (_0 hit)))
+          (If (Eq hd (TypeEntry.typed-head entry))
+            state
+            [(cairn:putax path (TypeEntry.=typed-head hd entry) (_0 state))
+             (Inc (_1 state))]))))
+      [(TypeWorld.namespace world) 0] updates))
+  (Ifz (_1 result) world
+    (pipe world
+      (TypeWorld.=namespace (_0 result))
+      (TypeWorld.=overlays cairn:empty-ax)
+      (TypeWorld.=namespace-revision
+        (Add (_1 result) (TypeWorld.namespace-revision world)))
+      world-clear-caches)))
+
+;; declare-types :: TypeWorld -> Row [path scm brand arity source] -> TypeWorld
+;;
+;; declare-type over a batch, first declaration winning: a path the world
+;; already binds is skipped, as a fold of type-bound? and declare-type would.
+;; The world record is rebuilt once for the batch, not three times an entry —
+;; deriving a world replays every declaration in a module's import closure.
+(define (declare-types world rows)
+  (declare-types-with-heads world
+    (map (lambda (r) [(_0 r) (_1 r) (_2 r) (_3 r) (_2 r) (_4 r)]) rows)))
 
 (define (arguments-match-parameters? params arguments)
   (And (Eq (Sz params) (Sz arguments))
@@ -759,6 +917,7 @@
            ($TypeEntry path base args (mono (type-ref path)) (type-ref path)
              (TypeEntry.runtime-brand generic)
              (TypeEntry.runtime-arity generic)
+             (TypeEntry.typed-head generic)
              (TypeEntry.source generic)))
          (world-tied
            (world-with-overlays (_0 decoded)
@@ -774,6 +933,7 @@
              ($TypeEntry path base args (mono body) body
                (TypeEntry.runtime-brand generic)
                (TypeEntry.runtime-arity generic)
+               (TypeEntry.typed-head generic)
                (TypeEntry.source generic)))
            (world2
              (world-with-overlays (_0 body-result)
@@ -863,32 +1023,40 @@
              body]))))
     (else [world typ])))
 
-(define (runtime-key world typ)
+(define (entry-key-go use-typed? world typ)
+  (define (from-entry w entry)
+    (define brand (TypeEntry.runtime-brand entry))
+    (define arity (TypeEntry.runtime-arity entry))
+    (define hd (If use-typed? (TypeEntry.typed-head entry) brand))
+    (define body (TypeEntry.body entry))
+    (define sbody (Scheme.body (TypeEntry.scheme entry)))
+    (define target (If body body sbody))
+    (cond
+      ;; An alias entry (body itself a reference or application) with no
+      ;; brand/arity of its own forwards its target's key.
+      ((And (Ifz brand 1 0)
+         (And (Ifz arity 1 0)
+           (Or (type-ref? target) (type-app? target))))
+        (entry-key-go use-typed? w target))
+      ((row-type? sbody) [w [hd arity]])
+      ((Ifz brand 0 1) [w [hd arity]])
+      (else [w 0])))
   (cond
     ((type-ref? typ)
-      (let* ((r (lookup-type-entry world (Path.p typ)))
-             (entry (_1 r))
-             (brand (TypeEntry.runtime-brand entry))
-             (arity (TypeEntry.runtime-arity entry))
-             (body (TypeEntry.body entry)))
-        ;; An alias entry (body itself a reference or application) with
-        ;; no key of its own forwards its target's runtime key, so
-        ;; matching through the alias dispatches on the real brand.
-        (If (And (Ifz brand 1 0)
-              (And (Ifz arity 1 0)
-                (Or (type-ref? body) (type-app? body))))
-          (runtime-key (_0 r) body)
-          [(_0 r) [brand arity]])))
+      (let ((r (lookup-type-entry world (Path.p typ))))
+        (from-entry (_0 r) (_1 r))))
     ;; Type arguments erase at runtime, so a template application keys
     ;; exactly as its base.
     ((type-app? typ)
       (let ((r (lookup-type-entry world (TyApp.base typ))))
-        [(_0 r)
-         [(TypeEntry.runtime-brand (_1 r))
-          (TypeEntry.runtime-arity (_1 r))]]))
+        (from-entry (_0 r) (_1 r))))
     ((type-is-tag? trow-pax typ)
       [world [(Row.cstr typ) (Sz (Row.items typ))]])
     (else [world 0])))
+
+(define (typed-key world typ) (entry-key-go 1 world typ))
+(define (pail-key world typ) (entry-key-go 0 world typ))
+(define (runtime-key world typ) (typed-key world typ))
 
 (define (check-sum-runtime-keys world options)
   (define n (Sz options))

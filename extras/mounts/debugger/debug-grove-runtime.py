@@ -50,15 +50,16 @@ def startup_source(entry, port, node_number, specs=()):
     if not isinstance(node_number, int) or node_number <= 0:
         raise ValueError('A nonzero node identity is required')
     return f'''(#bind eden (#module eden))
+(#bind quip (#module quip))
 (#bind bootstrap (#module foil-bootstrap))
 (#bind source (#module foil-source))
 (#bind std (#module std))
 (#import std)
 (define (launch ignored)
   (define (resolve name) (Weld [["x" {node_number}] ["ts" "lib"]] (source:module-segments name)))
-  (define slot [("x" {node_number}) ("ts" "compiler") ("ts" "artifact")])
+  (define slot [(quip:IOTA-X {node_number}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
   (define system (bootstrap:build-system (Pin eden:start) resolve slot))
-  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} (lambda (ignored) 0)))
+  (eden:start (quip:IOTA-X {node_number}) system resolve slot {port} {literal(specs)} (lambda (ignored) 0)))
 (print ("GROVE-LAUNCH-RETURNED" (Try launch 0)))
 '''
 
