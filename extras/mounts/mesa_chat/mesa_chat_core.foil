@@ -1,0 +1,671 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+
+ ' Pure data model, namespace snapshot encoder, and atomic command
+ ' planners for Shrine-over-Mesa chat (/mesa-chat).
+ '
+ ' Replicated namespace layout (pure data pails only):
+ '   /<self>/our/<peer>/chat/m/<id>   -> /body, /ts, /seq, /reply
+ '   /<self>/our/public/chat/profile  -> /name, /bio, /updated
+ ' Local private metadata (not replicated):
+ '   /<self>/app/mesa_chat/peers/<peer> -> /alias, /last_read
+
+ + mesa_chat
+   ' --- JSON object helpers ---
+
+   + parse_obj
+     \ text=str
+     ^ maybe[row[jkv]]
+     > {jres/ok doc=_ rest=_} (json_mod/parse text) ./none
+     > {json/obj kvs=_} doc ./none
+     | ./some kvs
+
+   + field_of
+     \ key=str kvs=row[jkv]
+     ^ maybe[json]
+     % i=nat 0
+     ^ maybe[json]
+     ? (eq i kvs.len) ./none
+     = kv kvs.at(i)
+     ? (equal[str] kv.k key) (./some kv.v)
+     | _ i.inc
+
+   + jstr
+     \ key=str kvs=row[jkv]
+     ^ str
+     > {./some v=_} (:/field_of key kvs) ""
+     > {json/str s=_} v ""
+     s
+
+   + jnat
+     \ key=str fallback=nat kvs=row[jkv]
+     ^ nat
+     > {./some v=_} (:/field_of key kvs) fallback
+     ? v
+       > {json/num neg=_ n=_} (? neg fallback n)
+       > {json/str s=_} (nat/parse s).fall(fallback)
+     fallback
+
+   + jbool
+     \ key=str fallback=bool kvs=row[jkv]
+     ^ bool
+     > {./some v=_} (:/field_of key kvs) fallback
+     > {json/boo b=_} v fallback
+     b
+
+   + kv_s
+     \ k=str v=str
+     ^ jkv
+     | jkv k (json/str v)
+
+   + kv_n
+     \ k=str v=nat
+     ^ jkv
+     | jkv k (json/num ./false v)
+
+   + kv_b
+     \ k=str v=bool
+     ^ jkv
+     | jkv k (json/boo v)
+
+   ' --- Identity, key, and bar helpers ---
+
+   + show_iota
+     \ q=iota
+     ^ str
+     = p | path_show [q]
+     ? (le p.len 1) ""
+     | p.slice 1 (sub p.len 1)
+
+   + parse_peer
+     ' Parse a canonical 0x... Shrine node ID or bare hex PeerId.
+     \ raw=str
+     ^ maybe[iota]
+     = clean raw.trim_ascii.ascii_lower
+       has0x | and (ge clean.len 2) (equal[str] clean.slice(0 2) "0x")
+       hex_s (? has0x clean.slice(2 sub(clean.len 2)) clean)
+     ? (or (eq hex_s.len 0) (gt hex_s.len 64)) ./none
+     > {./ok b=_} (bar/from_hex hex_s) ./none
+     = n | bar/raw b
+     ? (eq n 0) ./none
+     | ./some ($x n)
+
+   + parse_key
+     ' Parse a 32-byte key bar from 64-char hex (optional 0x) or dec.
+     \ raw=str
+     ^ maybe[nat]
+     = clean raw.trim_ascii
+     ? (eq clean.len 0) ./none
+     = low   clean.ascii_lower
+       has0x | and (ge low.len 2) (equal[str] low.slice(0 2) "0x")
+       hex_s (? has0x low.slice(2 sub(low.len 2)) low)
+     ? (eq hex_s.len 64)
+       > {./ok b=_} (bar/from_hex hex_s) ./none
+       | ./some b
+     > {./some n=_} (nat/parse clean) ./none
+     ? (and (bar/is_bar n) (eq (bar/len n) 32)) (./some n)
+     ./none
+
+   + parse_pass
+     ' Parse a Kelvin-8 pass bar from hex (optional 0x prefix).
+     \ raw=str
+     ^ maybe[nat]
+     = clean raw.trim_ascii.ascii_lower
+     ? (eq clean.len 0) ./none
+     = has0x | and (ge clean.len 2) (equal[str] clean.slice(0 2) "0x")
+       hex_s (? has0x clean.slice(2 sub(clean.len 2)) clean)
+     ? (eq hex_s.len 0) ./none
+     > {./ok b=_} (bar/from_hex hex_s) ./none
+     | ./some b
+
+   + bar_hex
+     \ b=nat
+     ^ str
+     ? (not (bar/is_bar b)) ""
+     | bar/to_hex b
+
+   + parse_seg
+     \ name=str
+     ^ maybe[iota]
+     > {./some p=_} (path_parse (str/cat_all ["/" name])) ./none
+     ? (ne p.len 1) ./none
+     | ./some p.at(0)
+
+   + is_world_seg
+     \ q=iota
+     ^ bool
+     > {$x n=_} q ./false
+     | gt n 0
+
+   + same_seg
+     \ a=iota b=iota
+     ^ bool
+     | equal[str] (:/show_iota a) (:/show_iota b)
+
+   ' --- Namespace reading helpers ---
+
+   + rec_at
+     \ p=path state=namespace
+     ^ maybe[myth]
+     (sovereign_care_value ./x p state).fil
+
+   + is_live
+     \ p=path state=namespace
+     ^ bool
+     (:/rec_at p state).is_some
+
+   + tree_at
+     \ p=path state=namespace
+     ^ axal[myth]
+     | sovereign_peek_value p state
+
+   + upsert_cmd
+     \ p=path rec=myth live=bool
+     ^ foot_command
+     = wr (? live (writ/poke rec) (writ/make rec))
+     | task/vine p wr
+
+   + ensure_cmd
+     \ p=path live=bool acc=row[foot_command]
+     ^ row[foot_command]
+     ? live acc
+     acc.snoc(task/vine(p writ/make(myth/new)))
+
+   ' --- Message model & sorting ---
+
+   + chat_msg
+     @ id=str
+       from=str
+       mine=bool
+       ts=nat
+       seq=nat
+       body=str
+       reply=str
+
+   + msg_less
+     \ a=:/chat_msg b=:/chat_msg
+     ^ bool
+     ? (lt a.ts b.ts) ./true
+     ? (gt a.ts b.ts) ./false
+     ? (lt a.seq b.seq) ./true
+     ? (gt a.seq b.seq) ./false
+     | lt (str/to_atom a.id) (str/to_atom b.id)
+
+   + insert_msg
+     \ m=:/chat_msg sorted=row[mesa_chat/chat_msg]
+     ^ row[mesa_chat/chat_msg]
+     % i=nat 0
+       out=list[mesa_chat/chat_msg] ./nil
+       placed=bool ./false
+     ^ row[mesa_chat/chat_msg]
+     ? (eq i sorted.len)
+       = fin (? placed out out.cons(m))
+       fin.row.rev
+     = cur sorted.at(i)
+     ? (and (not placed) (:/msg_less m cur))
+       | _ i.inc out.cons(m).cons(cur) ./true
+     | _ i.inc out.cons(cur) placed
+
+   + sort_msgs
+     \ items=row[mesa_chat/chat_msg]
+     ^ row[mesa_chat/chat_msg]
+     | items.fold row[mesa_chat/chat_msg]/empty
+     \ acc=row[mesa_chat/chat_msg] m=:/chat_msg
+     ^ row[mesa_chat/chat_msg]
+     | :/insert_msg m acc
+
+   + read_dir_msgs
+     \ dir=path from=str mine=bool state=namespace
+     ^ row[mesa_chat/chat_msg]
+     = tree | :/tree_at dir state
+     | tree.kid_tap.fold row[mesa_chat/chat_msg]/empty
+     \ out=row[mesa_chat/chat_msg] {* key=_ child=_}
+     ^ row[mesa_chat/chat_msg]
+     > {./some rec=_} child.fil out
+     = body rec.txt_at('/body)
+     ? (eq body.len 0) out
+     = id    | :/show_iota key
+       ts    rec.nat_at('/ts 0)
+       seq   rec.nat_at('/seq 0)
+       reply rec.txt_at('/reply)
+     out.snoc(:/chat_msg(id from mine ts seq body reply))
+
+   + thread_msgs
+     \ peer=iota state=namespace
+     ^ row[mesa_chat/chat_msg]
+     = self        state.self
+       me_s        | :/show_iota self
+       peer_s      | :/show_iota peer
+       out_p=path  [self 'our peer 'chat 'm]
+       in_p=path   [peer 'our self 'chat 'm]
+       mine        | :/read_dir_msgs out_p me_s ./true state
+       theirs      | :/read_dir_msgs in_p peer_s ./false state
+       all         | :/sort_msgs mine.weld(theirs)
+     ? (gt all.len 250) (all.drop (sub all.len 250))
+     all
+
+   + msg_to_json
+     \ m=:/chat_msg
+     ^ json
+     | json/obj
+       [(:/kv_s "id" m.id) (:/kv_s "from" m.from)
+        (:/kv_b "mine" m.mine) (:/kv_n "ts" m.ts)
+        (:/kv_n "seq" m.seq) (:/kv_s "body" m.body)
+        (:/kv_s "reply" m.reply)]
+
+   ' --- State snapshot JSON builder ---
+
+   + self_json
+     \ mesa_rec=myth state=namespace
+     ^ json
+     = self        state.self
+       prof_p=path [self 'our 'public 'chat 'profile]
+       prof        (:/rec_at prof_p state).fall(myth/new)
+       key_b       mesa_rec.nat_at('/key 0)
+       pass_b      mesa_rec.nat_at('/pass 0)
+       dom_raw     mesa_rec.txt_at('/domain)
+       dom=str     (? (eq dom_raw.len 0) "urbtc" dom_raw)
+     | json/obj
+       [(:/kv_s "id" (:/show_iota self))
+        (:/kv_s "key_hex" (:/bar_hex key_b))
+        (:/kv_s "key_dec" (nat/show key_b))
+        (:/kv_s "host" mesa_rec.txt_at('/host))
+        (:/kv_n "port" (mesa_rec.nat_at '/port 0))
+        (:/kv_s "domain" dom)
+        (:/kv_b "managed" (gt (mesa_rec.nat_at '/managed 0) 0))
+        (:/kv_b "ready" (gt (mesa_rec.nat_at '/ready 0) 0))
+        (:/kv_n "btc_height" (mesa_rec.nat_at '/btc_height 0))
+        (:/kv_s "pass_hex" (:/bar_hex pass_b))
+        (:/kv_s "name" prof.txt_at('/name))
+        (:/kv_s "bio" prof.txt_at('/bio))]
+
+   + count_unread
+     \ msgs=row[mesa_chat/chat_msg] last_read=nat
+     ^ nat
+     | msgs.fold 0
+     \ n=nat m=:/chat_msg
+     ^ nat
+     ? (and (not m.mine) (gt m.ts last_read)) n.inc
+     n
+
+   + peer_info
+     @ entry=json msg_kv=jkv head=nat
+
+   + peer_entry_json
+     \ pid=str card=myth stand=myth meta=myth rp=myth
+       msgs=row[mesa_chat/chat_msg]
+     ^ json
+     = lr         meta.nat_at('/last_read 0)
+       unread     | :/count_unread msgs lr
+       has_m      | gt msgs.len 0
+       last_t     (? has_m msgs.at(msgs.len.dec).ts 0)
+       last_p=str (? has_m msgs.at(msgs.len.dec).body "")
+       key_b      card.nat_at('/key 0)
+       head       stand.nat_at('/head 0)
+     | json/obj
+       [(:/kv_s "id" pid)
+        (:/kv_s "alias" meta.txt_at('/alias))
+        (:/kv_s "remote_name" rp.txt_at('/name))
+        (:/kv_s "remote_bio" rp.txt_at('/bio))
+        (:/kv_s "key_hex" (:/bar_hex key_b))
+        (:/kv_s "host" card.txt_at('/host))
+        (:/kv_n "port" (card.nat_at '/port 0))
+        (:/kv_n "life" (card.nat_at '/life 1))
+        (:/kv_n "rift" (card.nat_at '/rift 0))
+        (:/kv_b "withdrawn" (gt (card.nat_at '/withdrawn 0) 0))
+        (:/kv_b "barred" (gt (stand.nat_at '/barred 0) 0))
+        (:/kv_s "status" stand.txt_at('/status))
+        (:/kv_s "cause" stand.txt_at('/cause))
+        (:/kv_n "head" head)
+        (:/kv_n "tip_height" (card.nat_at '/tip_height 0))
+        (:/kv_n "last_read" lr)
+        (:/kv_n "unread" unread)
+        (:/kv_n "last_ts" last_t)
+        (:/kv_s "last_preview" last_p)
+        (:/kv_n "msg_count" msgs.len)]
+
+   + build_peer_info
+     \ peer=iota child=axal[myth] state=namespace
+     ^ :/peer_info
+     = self         state.self
+       pid          | :/show_iota peer
+       card         child.fil.fall(myth/new)
+       stand        child.dip('/stand).fil.fall(myth/new)
+       meta_p=path  [self 'app 'mesa_chat 'peers peer]
+       rprof_p=path [peer 'our 'public 'chat 'profile]
+       meta         (:/rec_at meta_p state).fall(myth/new)
+       rp           (:/rec_at rprof_p state).fall(myth/new)
+       msgs         | :/thread_msgs peer state
+       head         stand.nat_at('/head 0)
+       m_arr        | json/arr (msgs.map :/msg_to_json)
+       e            | :/peer_entry_json pid card stand meta rp msgs
+     | :/peer_info e (jkv pid m_arr) head
+
+   + knock_json
+     \ peer=iota krec=myth
+     ^ json
+     = key_b  krec.nat_at('/key 0)
+       pass_b krec.nat_at('/pass 0)
+     | json/obj
+       [(:/kv_s "id" (:/show_iota peer))
+        (:/kv_s "key_hex" (:/bar_hex key_b))
+        (:/kv_s "key_dec" (nat/show key_b))
+        (:/kv_s "host" krec.txt_at('/host))
+        (:/kv_n "port" (krec.nat_at '/port 0))
+        (:/kv_n "life" (krec.nat_at '/life 1))
+        (:/kv_s "pass_hex" (:/bar_hex pass_b))]
+
+   + scan_acc
+     @ peers=row[json]
+       knocks=row[json]
+       msgs=row[jkv]
+       head_sum=nat
+
+   + scan_mesa_child
+     \ self=iota state=namespace acc=:/scan_acc key=iota
+       child=axal[myth]
+     ^ :/scan_acc
+     ? (not (:/is_world_seg key)) acc
+     ? (:/same_seg key self) acc
+     = mk child.dip('/knock).fil
+     = knocks
+       ? mk
+         > {./some kr=_} acc.knocks.snoc(:/knock_json(key kr))
+         > ./none acc.knocks
+     = has_card child.fil.is_some
+     ? (not has_card) acc.set_knocks(knocks)
+     = pi | :/build_peer_info key child state
+     | :/scan_acc
+       acc.peers.snoc(pi.entry)
+       knocks
+       acc.msgs.snoc(pi.msg_kv)
+       (add acc.head_sum pi.head)
+
+   + state_json
+     \ state=namespace
+     ^ str
+     = self    state.self
+       mp=path [self 'io 'mesa]
+       mesa_t  | :/tree_at mp state
+       mesa_r  mesa_t.fil.fall(myth/new)
+       empty_j row[json]/empty
+       empty_k row[jkv]/empty
+       acc0    | :/scan_acc empty_j empty_j empty_k 0
+     = scanned
+       | mesa_t.kid_tap.fold acc0
+       \ acc=:/scan_acc {* key=_ child=_}
+       ^ :/scan_acc
+       | :/scan_mesa_child self state acc key child
+     = ep_a    | nat/show state.local.top
+       ep_b    | nat/show scanned.head_sum
+       epoch   | str/cat_all [ep_a ":" ep_b]
+     = doc
+       | json/obj
+         [(:/kv_s "epoch" epoch)
+          (jkv "self" (:/self_json mesa_r state))
+          (jkv "peers" (json/arr scanned.peers))
+          (jkv "knocks" (json/arr scanned.knocks))
+          (jkv "messages" (json/obj scanned.msgs))]
+     | json_mod/show doc
+
+   ' --- Record builders & pure command planners ---
+
+   + msg_record
+     \ body=str ts=nat seq=nat reply=str
+     ^ myth
+     = m0 | myth/sing '/body (pails/t body)
+       m1 m0.put('/ts pails/n(ts)).put('/seq pails/n(seq))
+     ? (gt reply.len 0) m1.put('/reply pails/t(reply))
+     m1
+
+   + next_seq_in
+     \ dir=path state=namespace
+     ^ nat
+     = tree | :/tree_at dir state
+     = mx
+       | tree.kid_tap.fold 0
+       \ best=nat {* _ child=_}
+       ^ nat
+       > {./some rec=_} child.fil best
+       = s rec.nat_at('/seq 0)
+       ? (gt s best) s
+       best
+     mx.inc
+
+   + send_plan
+     @ cmds=row[foot_command] id=str ts=nat seq=nat
+
+   + build_send_cmds
+     \ self=iota peer=iota body=str reply=str now=nat seq=nat
+       lr=bool lc=bool lm=bool
+     ^ either[str :/send_plan]
+     = id_s | str/cat_all ["m_" (nat/show now) "_" (nat/show seq)]
+     > {./some seg=_} (:/parse_seg id_s) (./err "bad message id")
+     = root_p=path [self 'our peer]
+       chat_p=path [self 'our peer 'chat]
+       m_p=path    [self 'our peer 'chat 'm]
+       msg_p=path  [self 'our peer 'chat 'm seg]
+       rec         | :/msg_record body now seq reply
+       c0          row[foot_command]/empty
+       c1          | :/ensure_cmd root_p lr c0
+       c2          | :/ensure_cmd chat_p lc c1
+       c3          | :/ensure_cmd m_p lm c2
+       c4          c3.snoc(task/vine(msg_p writ/make(rec)))
+     | ./ok (:/send_plan c4 id_s now seq)
+
+   + plan_send
+     \ self=iota peer=iota body=str reply=str now=nat state=namespace
+     ^ either[str :/send_plan]
+     ? (or (eq body.len 0) (gt body.len 4096))
+       | ./err "message body must be 1..4096 bytes"
+     ? (gt reply.len 128) (./err "reply id too long")
+     = root_p=path [self 'our peer]
+       chat_p=path [self 'our peer 'chat]
+       m_p=path    [self 'our peer 'chat 'm]
+       seq         | :/next_seq_in m_p state
+       lr          | :/is_live root_p state
+       lc          | :/is_live chat_p state
+       lm          | :/is_live m_p state
+     | :/build_send_cmds self peer body reply now seq lr lc lm
+
+   + card_record
+     \ key=nat host=str port=nat life=nat rift=nat pass=nat
+     ^ myth
+     = m0 | myth/sing '/key (pails/n key)
+       m1 m0.put('/host pails/t(host)).put('/port pails/n(port))
+       m2 m1.put('/life pails/n(life)).put('/rift pails/n(rift))
+       m3 m2.put('/withdrawn pails/n(0))
+     ? (gt pass 0) m3.put('/pass pails/n(pass))
+     m3
+
+   + verify_record
+     \ pass=nat host=str port=nat
+     ^ myth
+     = m0 | myth/sing '/pass (pails/n pass)
+       m1 (? (gt host.len 0) m0.put('/host pails/t(host)) m0)
+     ? (gt port 0) m1.put('/port pails/n(port))
+     m1
+
+   + add_peer_req
+     @ peer=iota
+       key=nat
+       host=str
+       port=nat
+       life=nat
+       rift=nat
+       pass=nat
+       alias=str
+       verify_only=bool
+
+   + parse_add_peer
+     \ kvs=row[jkv]
+     ^ either[str :/add_peer_req]
+     > {./some peer=_} (:/parse_peer (:/jstr "peer" kvs))
+       | ./err "valid peer id required (0x... or hex)"
+     = key_s  | :/jstr "key" kvs
+       pass_s | :/jstr "pass" kvs
+       host   (:/jstr "host" kvs).trim_ascii
+       port   | :/jnat "port" 0 kvs
+       life   | :/jnat "life" 1 kvs
+       rift   | :/jnat "rift" 0 kvs
+       alias  (:/jstr "alias" kvs).trim_ascii
+       vonly  | :/jbool "verify_only" ./false kvs
+       key_m  | :/parse_key key_s
+       pass_m | :/parse_pass pass_s
+       key_n  key_m.fall(0)
+       pass_n pass_m.fall(0)
+       use_v  | or vonly (and (eq key_n 0) (gt pass_n 0))
+     ? (and use_v (eq pass_n 0))
+       | ./err "groundwire verify requires a valid hex pass"
+     ? (and (not use_v) (eq key_n 0))
+       | ./err "valid 32-byte key (hex or bar decimal) required"
+     ? (and (not use_v) (or (eq host.len 0) (eq port 0)))
+       | ./err "host and port required for direct peer card"
+     ? (gt alias.len 64) (./err "alias exceeds 64 bytes")
+     | ./ok (:/add_peer_req peer key_n host port life rift pass_n
+             alias use_v)
+
+   + append_alias_flag
+     \ self=iota peer=iota alias=str live_m=bool
+       cmds=row[foot_command]
+     ^ row[foot_command]
+     ? (eq alias.len 0) cmds
+     = mp=path [self 'app 'mesa_chat 'peers peer]
+       rec     | myth/sing '/alias (pails/t alias)
+     cmds.snoc(:/upsert_cmd(mp rec live_m))
+
+   + build_add_peer_cmds
+     \ self=iota req=:/add_peer_req lv=bool lc=bool lr=bool lm=bool
+     ^ row[foot_command]
+     = c0      row[foot_command]/empty
+       rp=path [self 'our req.peer]
+     ? req.verify_only
+       = vp=path [self 'io 'groundwire 'verify req.peer]
+         vrec    | :/verify_record req.pass req.host req.port
+         c1      c0.snoc(:/upsert_cmd(vp vrec lv))
+         c2      | :/ensure_cmd rp lr c1
+       | :/append_alias_flag self req.peer req.alias lm c2
+     = cp=path [self 'io 'mesa req.peer]
+     = crec
+       | :/card_record req.key req.host req.port req.life req.rift
+         req.pass
+     = c1 c0.snoc(:/upsert_cmd(cp crec lc))
+       c2 | :/ensure_cmd rp lr c1
+     | :/append_alias_flag self req.peer req.alias lm c2
+
+   + plan_add_peer
+     \ req=:/add_peer_req state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (:/same_seg self req.peer)
+       | ./err "cannot add self as a peer"
+     = vp=path [self 'io 'groundwire 'verify req.peer]
+       cp=path [self 'io 'mesa req.peer]
+       rp=path [self 'our req.peer]
+       mp=path [self 'app 'mesa_chat 'peers req.peer]
+       lv      | :/is_live vp state
+       lc      | :/is_live cp state
+       lr      | :/is_live rp state
+       lm      | :/is_live mp state
+     | ./ok (:/build_add_peer_cmds self req lv lc lr lm)
+
+   + build_accept_knock_cmds
+     \ self=iota peer=iota key=nat host=str port=nat life=nat
+       pass=nat alias=str lc=bool lr=bool lm=bool
+     ^ row[foot_command]
+     = kp=path [self 'io 'mesa peer 'knock]
+       cp=path [self 'io 'mesa peer]
+       rp=path [self 'our peer]
+       crec    | :/card_record key host port life 0 pass
+       c0      [(task/vine kp ./cull) (:/upsert_cmd cp crec lc)]
+       c1      | :/ensure_cmd rp lr c0
+     | :/append_alias_flag self peer alias lm c1
+
+   + plan_accept_knock
+     \ peer=iota alias=str state=namespace
+     ^ either[str row[foot_command]]
+     = self    state.self
+       kp=path [self 'io 'mesa peer 'knock]
+     > {./some kr=_} (:/rec_at kp state) (./err "no pending knock")
+     = key  kr.nat_at('/key 0)
+       host kr.txt_at('/host)
+       port kr.nat_at('/port 0)
+       life kr.nat_at('/life 1)
+       pass kr.nat_at('/pass 0)
+     ? (or (eq key 0) (or (eq host.len 0) (eq port 0)))
+       | ./err "incomplete knock record"
+     = cp=path [self 'io 'mesa peer]
+       rp=path [self 'our peer]
+       mp=path [self 'app 'mesa_chat 'peers peer]
+       lc      | :/is_live cp state
+       lr      | :/is_live rp state
+       lm      | :/is_live mp state
+     | ./ok (:/build_accept_knock_cmds self peer key host port
+             life pass alias lc lr lm)
+
+   + plan_dismiss_knock
+     \ peer=iota state=namespace
+     ^ either[str row[foot_command]]
+     = kp=path [state.self 'io 'mesa peer 'knock]
+     ? (not (:/is_live kp state)) (./err "no pending knock")
+     | ./ok [(task/vine kp ./cull)]
+
+   + plan_remove_peer
+     \ peer=iota state=namespace
+     ^ either[str row[foot_command]]
+     = cp=path [state.self 'io 'mesa peer]
+     ? (not (:/is_live cp state)) (./err "peer card not found")
+     | ./ok [(task/vine cp ./cull)]
+
+   + build_peer_meta_cmds
+     \ self=iota peer=iota has_alias=bool alias=str has_read=bool
+       ts=nat lm=bool
+     ^ either[str row[foot_command]]
+     ? (gt alias.len 64) (./err "alias exceeds 64 bytes")
+     = mp=path [self 'app 'mesa_chat 'peers peer]
+       m0      myth/new
+       m1      (? has_alias m0.put('/alias pails/t(alias)) m0)
+       m2      (? has_read m1.put('/last_read pails/n(ts)) m1)
+     ? (eq m2.keys.len 0) (./err "nothing to update")
+     | ./ok [(:/upsert_cmd mp m2 lm)]
+
+   + plan_peer_meta
+     \ peer=iota has_alias=bool alias=str has_read=bool ts=nat
+       state=namespace
+     ^ either[str row[foot_command]]
+     = self    state.self
+       mp=path [self 'app 'mesa_chat 'peers peer]
+       lm      | :/is_live mp state
+     | :/build_peer_meta_cmds self peer has_alias alias has_read
+       ts lm
+
+   + build_profile_cmds
+     \ self=iota name=str bio=str now=nat lp=bool lc=bool lf=bool
+     ^ either[str row[foot_command]]
+     ? (gt name.len 64) (./err "display name exceeds 64 bytes")
+     ? (gt bio.len 200) (./err "bio exceeds 200 bytes")
+     = pub_p=path  [self 'our 'public]
+       chat_p=path [self 'our 'public 'chat]
+       prof_p=path [self 'our 'public 'chat 'profile]
+       p0          | myth/sing '/name (pails/t name)
+       p1          p0.put('/bio pails/t(bio))
+       p2          p1.put('/updated pails/n(now))
+       c0          row[foot_command]/empty
+       c1          | :/ensure_cmd pub_p lp c0
+       c2          | :/ensure_cmd chat_p lc c1
+       c3          c2.snoc(:/upsert_cmd(prof_p p2 lf))
+     | ./ok c3
+
+   + plan_set_profile
+     \ name=str bio=str now=nat state=namespace
+     ^ either[str row[foot_command]]
+     = self        state.self
+       pub_p=path  [self 'our 'public]
+       chat_p=path [self 'our 'public 'chat]
+       prof_p=path [self 'our 'public 'chat 'profile]
+       lp          | :/is_live pub_p state
+       lc          | :/is_live chat_p state
+       lf          | :/is_live prof_p state
+     | :/build_profile_cmds self name bio now lp lc lf
