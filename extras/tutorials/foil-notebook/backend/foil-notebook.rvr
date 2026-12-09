@@ -1,0 +1,290 @@
+;;;; Pre-compiled Foil tutorial notebook backend for wisp.wasm.
+;;;;
+;;;; Pre-compiles sys/* + types + stdlib/rex + stdlib/base ONCE at build time
+;;;; via foil-publication, then compiles only the active user notebook cell at
+;;;; runtime against those frozen artifacts — zero stdlib recompilation in the
+;;;; browser.
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind publication (#module foil-publication))
+(#bind context (#module foil-context))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind subject (#module foil-subject))
+(#bind render (#module foil-render))
+(#bind sast-next (#module foil-sast-next))
+(#bind elab (#module foil-new-elab))
+(#bind lower (#module foil-lower))
+(#bind cgen (#module codegen))
+(#bind lore (#module foil-lore))
+(#bind json (#module wire-json))
+(#bind rex (#module rex))
+
+;; Pre-compile system modules + notebook stdlib/base ONCE at build time.
+(define compiler (Pin driver:compile-with))
+(define pre-system-plan
+  (publication:prepare-system compiler source:read-module bootstrap:system-roots))
+(define pre-system
+  (publication:compile pre-system-plan driver:empty-foil-cache))
+(define pre-pub-key
+  (context:publication-key (publication:compilation-context pre-system-plan)))
+(define (nb-root images mod)
+  (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
+  (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+    (Weld [["x" 17] ["ts" "notebook"]] (source:module-segments mod))))
+(define pre-base-plan
+  (source:prepare-publication
+    pre-pub-key compiler (nb-root (_2 pre-system)) (_2 pre-system) (lambda (p) 0) ["stdlib/base"]))
+(define pre-base-code
+  (publication:compile pre-base-plan driver:empty-foil-cache))
+(define pre-all-images
+  (DeepSeq pre-base-code (Weld (_2 pre-system) (_2 pre-base-code))))
+(define pre-wire-state pre-all-images)
+(define pre-wire-report "ok")
+
+;; --- Request parser (reads mounted virtual file nb_req.txt at runtime) ---
+
+(define (find-nl s off)
+  (define n (Bytes s))
+  (define (go i)
+    (If (Ge i n) n
+      (If (Eq 10 (Load8 i s)) i (go (Inc i)))))
+  (go off))
+
+(define (parse-req raw)
+  (define n (Bytes raw))
+  (define nl1 (find-nl raw 0))
+  (define op (LoadVar 0 nl1 raw))
+  (define p1 (If (Lt nl1 n) (Inc nl1) n))
+  (define nl2 (find-nl raw p1))
+  (define arg1 (LoadVar p1 (Sub nl2 p1) raw))
+  (define p2 (If (Lt nl2 n) (Inc nl2) n))
+  (define payload (LoadVar p2 (Sub n p2) raw))
+  [op arg1 payload])
+
+;; --- Diagnostics ---
+
+(define (error-module fallback problem)
+  (define tag (render:diag-tag problem))
+  (cond
+    ((Equal tag "foil-in-module") (error-module (Ix 1 problem) (Ix 2 problem)))
+    ((Equal tag "foil-publication-inputs") (error-module fallback (Ix 2 problem)))
+    (else fallback)))
+
+(define (error-inner problem)
+  (If (Equal "foil-publication-inputs" (render:diag-tag problem))
+    (error-inner (Ix 2 problem)) problem))
+
+(define (failure mod problem)
+  (json:jobj
+    [["ok" "false"]
+     ["error" (json:jq (render:diag-text (error-inner problem)))]
+     ["diags" (json:jarr (map (lambda (row)
+       (json:jobj
+         [["module" (json:jq (error-module mod problem))]
+          ["line" (showNat (_0 row))]
+          ["col" (showNat (_1 row))]
+          ["msg" (json:jq (_2 row))]])) (render:diag-rows (error-inner problem))))]]))
+
+;; --- Fast single-cell compilation against pre-compiled stdlib ---
+
+(define (compile-cell mod-name)
+  (define plan
+    (source:prepare-publication
+      pre-pub-key compiler (nb-root pre-all-images) pre-all-images (lambda (p) 0) [mod-name]))
+  (define code (publication:compile plan driver:empty-foil-cache))
+  (define found (find (lambda (p) (Equal mod-name (_0 p))) (_2 code)))
+  (If found (Unpin (_1 (_0 found))) (error ["module not compiled" mod-name])))
+
+;; --- Foil 1.0 (~~ next) expression & doctest evaluator ---
+
+(define (parse-next-rex txt)
+  (rex:NormalizeRex (rex:ParseRexFileWith "haskell" txt)))
+
+(define (eval-rex-next sut world rexn)
+  (define ast (sast-next:parse-val-sast rexn))
+  (define tc (_1 (elab:elab-value (elab:compiler-for-with world sut) ast)))
+  (define ir (lower:lower-tc sut tc))
+  (define val (cgen:compile-expr ir))
+  (DeepSeq val [val (subject:tc-ty tc)]))
+
+(define (eval-text-next sut world txt)
+  (define parsed (Try parse-next-rex txt))
+  (If (Eq 1 (Hd parsed))
+    (1 ["rex-parse-failed" (_0 parsed)])
+    (Try (eval-rex-next sut world) (_0 parsed))))
+
+(define (strip-dt-prefix line)
+  (define n (Bytes line))
+  (define (skip-sp i)
+    (If (And (Lt i n) (Eq 32 (Load8 i line))) (skip-sp (Inc i)) i))
+  (define start (skip-sp 2))
+  (LoadVar start (Sub n start) line))
+
+(define (run-doctest-next sut world dt)
+  (define line (Ix 1 dt))
+  (define parsed (Try parse-next-rex (strip-dt-prefix line)))
+  (If (Eq 1 (Hd parsed))
+    ["broken" line 0 0]
+    (let ((node (_0 parsed)))
+      (If (And (And (IsApp node) (Eq "nest" (Hd node))) (Eq 2 (Sz (_3 node))))
+        (let* ((kids (_3 node))
+               (got (Try (eval-rex-next sut world) (_0 kids)))
+               (want (Try (eval-rex-next sut world) (_1 kids))))
+          (cond
+            ((Eq 1 (Hd got))  ["error" line (_0 got) 0])
+            ((Eq 1 (Hd want)) ["error" line (_0 want) 0])
+            ((Equal (_0 (_0 got)) (_0 (_0 want)))
+              ["pass" line (_0 (_0 got)) (_0 (_0 want))])
+            (else ["fail" line (_0 (_0 got)) (_0 (_0 want))])))
+        ["broken" line 0 0]))))
+
+;; --- Foil cell ops ---
+
+(define (run-tests-on-perc perc)
+  (define sut (driver:perc-subject perc))
+  (define cases (driver:source-entry-val ["tests"] sut))
+  (define all-checks
+    (foldl (lambda (acc tc)
+      (define cname (Ix 0 tc))
+      (define cfn (Ix 1 tc))
+      (define checks (cfn 0))
+      (Weld acc (map (lambda (c)
+        (json:jobj
+          [["case" (json:jq cname)]
+           ["name" (json:jq (Ix 0 c))]
+           ["pass" (If (Ix 1 c) "true" "false")]
+           ["want" (json:jq (Ix 2 c))]
+           ["got" (json:jq (Ix 3 c))]])) checks))) [] cases))
+  (json:jobj [["ok" "true"] ["checks" (json:jarr all-checks)]]))
+
+(define (run-doctests-on-perc perc sut world)
+  (define results
+    (foldl (lambda (out lrec)
+      (define dts (lore:lore-tests lrec))
+      (Weld out (map (lambda (dt)
+        (define r (run-doctest-next sut world dt))
+        (define st (_0 r))
+        (define line (Ix 1 r))
+        (define got-s
+          (cond
+            ((Equal st "error") (render:diag-text (Ix 2 r)))
+            ((Equal st "broken") "malformed doctest")
+            (else (render:dt-val (Ix 2 r)))))
+        (define want-s
+          (If (Or (Equal st "pass") (Equal st "fail"))
+            (render:dt-val (Ix 3 r))
+            ""))
+        [st line got-s want-s]) dts))) [] (driver:perc-lore perc)))
+  (define passed (Sz (filter (lambda (r) (Equal "pass" (_0 r))) results)))
+  (define failed (Sub (Sz results) passed))
+  (json:jobj
+    [["ok" "true"]
+     ["passed" (showNat passed)]
+     ["failed" (showNat failed)]
+     ["cases" (json:jarr (map (lambda (r)
+       (json:jobj
+         [["status" (json:jq (_0 r))]
+          ["expr" (json:jq (Ix 1 r))]
+          ["got" (json:jq (Ix 2 r))]
+          ["want" (json:jq (Ix 3 r))]])) results))]]))
+
+(define (run-eval-on-perc mod-name sut world expr)
+  (define res (eval-text-next sut world expr))
+  (If (Eq 1 (Hd res))
+    (failure mod-name (_0 res))
+    (let ((val (_0 (_0 res))) (ty (_1 (_0 res))))
+      (json:jobj
+        [["ok" "true"]
+         ["value" (json:jq (render:dt-val val))]
+         ["type" (json:jq (render:ty-text ty))]]))))
+
+(define (run-foil-op op mod-name payload)
+  (define perc (compile-cell mod-name))
+  (define sut (driver:perc-subject perc))
+  (define world (driver:perc-world perc))
+  (cond
+    ((Equal op "compile")
+      (json:jobj [["ok" "true"] ["report" (json:jq (strcat ["Compiled " mod-name]))]]))
+    ((Equal op "eval")
+      (run-eval-on-perc mod-name sut world payload))
+    ((Equal op "doctest")
+      (run-doctests-on-perc perc sut world))
+    ((Equal op "tests")
+      (run-tests-on-perc perc))
+    ((Equal op "run")
+      (let* ((dt (run-doctests-on-perc perc sut world))
+             (ev (If (Eq 0 (Bytes payload)) "null"
+                   (run-eval-on-perc mod-name sut world payload)))
+             (has-tests (Try (lambda (z)
+                          (define out (run-tests-on-perc perc))
+                          (DeepSeq out out)) 0))
+             (tests-json (If (Eq 1 (Hd has-tests)) "null" (_0 has-tests))))
+        (json:jobj
+          [["ok" "true"]
+           ["doctest" dt]
+           ["eval" ev]
+           ["tests" tests-json]])))
+    (else (error ["unknown-op" op]))))
+
+;; --- Rex tree inspection for Act IV ---
+
+(define (rex-shape-json sh)
+  (If (IsNat sh)
+    (json:jq sh)
+    (If (And (IsApp sh) (Eq "bad" (Hd sh)))
+      (json:jobj [["bad" (json:jq (_0 sh))]])
+      (json:jq "unknown"))))
+
+(define (rex-to-json r)
+  (define tag (Hd r))
+  (cond
+    ((Eq tag "leaf")
+      (json:jobj [["tag" (json:jq "leaf")]
+                  ["shape" (rex-shape-json (_1 r))]
+                  ["text" (json:jq (_2 r))]]))
+    ((Eq tag "nest")
+      (json:jobj [["tag" (json:jq "nest")]
+                  ["color" (json:jq (_1 r))]
+                  ["rune" (json:jq (_2 r))]
+                  ["kids" (json:jarr (map rex-to-json (_3 r)))]]))
+    ((Eq tag "juxt")
+      (json:jobj [["tag" (json:jq "juxt")]
+                  ["kids" (json:jarr (map rex-to-json (_1 r)))]]))
+    (else (json:jobj [["tag" (json:jq "other")]]))))
+
+(define (run-rex-op mode src)
+  (define tree (rex:ParseRexFileWith mode src))
+  (define norm (rex:NormalizeRex tree))
+  (json:jobj
+    [["ok" "true"]
+     ["mode" (json:jq mode)]
+     ["tree" (rex-to-json norm)]
+     ["printed" (json:jq (rex:PrintRex tree))]]))
+
+;; --- Entrypoint ---
+
+(define (main args)
+  (define raw (read-text-file "nb_req.txt"))
+  (define req (parse-req raw))
+  (define op (_0 req))
+  (define arg1 (_1 req))
+  (define payload (_2 req))
+  (define res
+    (Try (lambda (z)
+      (define out
+        (If (Equal op "rex")
+          (run-rex-op arg1 payload)
+          (run-foil-op op arg1 payload)))
+      (DeepSeq out out)) 0))
+  (define body
+    (If (Eq 1 (Hd res))
+      (failure arg1 (_0 res))
+      (_0 res)))
+  (Seq (Output (text-to-bignat body)) 0))
+
+(#export main pre-wire-state pre-wire-report)

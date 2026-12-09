@@ -1,0 +1,375 @@
+#!/usr/bin/env node
+/**
+ * Build the static Foil Tutorial Live Notebook website into dist/.
+ *
+ * Steps:
+ *   1. Locate native `wisp` and `enki-wasm` browser assets (via env or nix).
+ *   2. Compile backend/foil-notebook.rvr + backend/nb-base.foil once with
+ *      `wisp --text-hash` and collect the reachable .plan pin closure into
+ *      dist/foil-notebook-bundle.json.gz (~1.6 MB).
+ *   3. Bundle the minimal Foil stdlib/sys sources into dist/foil-sources.json.
+ *   4. Parse extras/tutorials/foil.md into dist/tutorial.json (attaching live
+ *      Foil cells and Act IV Rex inspector cells).
+ *   5. Copy wisp.wasm, jplan-host.mjs, and web/ assets into dist/.
+ */
+
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { gzipSync } from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { FOIL_CELL_CONFIGS, REX_INSPECTOR_CELLS } from "./cell-meta.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, "../../..");
+const REAVER_SRC = join(REPO_ROOT, "src");
+const TUTORIAL_MD = join(REPO_ROOT, "extras/tutorials/foil.md");
+const DIST = join(HERE, "dist");
+
+function execChecked(cmd, args, opts = {}) {
+  const res = spawnSync(cmd, args, {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    ...opts,
+  });
+  if (res.error) throw res.error;
+  return res;
+}
+
+function resolveNixStoreOut(attr) {
+  const res = execChecked("nix", ["build", `${REPO_ROOT}#${attr}`, "--no-link", "--print-out-paths"]);
+  if (res.status !== 0) {
+    throw new Error(`nix build .#${attr} failed:\n${res.stderr}`);
+  }
+  return res.stdout.trim().split("\n").pop();
+}
+
+async function resolveBinaries() {
+  let nativeWisp = process.env.WISP;
+  if (!nativeWisp) {
+    const out = resolveNixStoreOut("runtime");
+    nativeWisp = join(out, "bin", "wisp");
+  }
+  let wasmShareDir = process.env.ENKI_WASM_DIR;
+  if (!wasmShareDir) {
+    const out = resolveNixStoreOut("runtime-wasm");
+    wasmShareDir = join(out, "share", "enki", "browser");
+  }
+  // Verify both exist
+  await stat(nativeWisp);
+  await stat(join(wasmShareDir, "wisp.wasm"));
+  await stat(join(wasmShareDir, "jplan-host.mjs"));
+  return { nativeWisp, wasmShareDir };
+}
+
+async function buildPlanBundle(nativeWisp) {
+  const temp = await mkdtemp(join(tmpdir(), "foil-nb-build-"));
+  const work = join(temp, "src");
+  try {
+    await mkdir(work, { recursive: true });
+    for (const sub of ["plan", "reaver"]) {
+      await cp(join(REAVER_SRC, sub), join(work, sub), { recursive: true });
+    }
+    await cp(join(REAVER_SRC, "foil", "sys"), join(work, "foil", "sys"), { recursive: true });
+    await mkdir(join(work, "foil", "stdlib"), { recursive: true });
+    await cp(join(REAVER_SRC, "foil", "types.foil"), join(work, "foil", "types.foil"));
+    await cp(join(REAVER_SRC, "foil", "stdlib", "rex.foil"), join(work, "foil", "stdlib", "rex.foil"));
+    await cp(join(HERE, "backend", "nb-base.foil"), join(work, "foil", "stdlib", "base.foil"));
+    await cp(join(HERE, "backend", "foil-notebook.rvr"), join(work, "reaver", "foil-notebook.rvr"));
+    await mkdir(join(work, "snap"), { recursive: true });
+
+    // Strip (Install compile) in the temporary copy so --text-hash snapshots
+    // remain portable across native and wasm32 (mirrors enki's compile-jplan-demo.mjs).
+    const reaverPlanPath = join(work, "plan", "reaver.plan");
+    let reaverPlan = await readFile(reaverPlanPath, "utf8");
+    reaverPlan = reaverPlan
+      .replace("(bplan (Install compiler))", "")
+      .replace('((#pin "B") ("Install" compile))', "")
+      .replace("(Seq (Install compile)\n", "(Seq 0\n");
+    await writeFile(reaverPlanPath, reaverPlan, "utf8");
+
+    const t0 = Date.now();
+    const boot = execChecked(nativeWisp, ["--text-hash", "--file-root", work, join(work, "plan"), "reaver", "main"], {
+      cwd: work,
+    });
+    if (boot.status !== 0) {
+      throw new Error(`Reaver boot failed:\n${boot.stderr}`);
+    }
+    console.log(`[build] Native Reaver boot: ${Date.now() - t0}ms`);
+
+    const t1 = Date.now();
+    const compileInput = `(#bind std (#module std))
+(#import std)
+(#bind nb (#module foil-notebook))
+(Seq (print nb:pre-wire-report) (Seq (DeepSeq nb:pre-wire-state (Save (Pin nb:main))) (Recv 0)))
+`;
+    const comp = execChecked(nativeWisp, ["--text-hash", "--file-root", work, "snap", "root", "_"], {
+      cwd: work,
+      input: compileInput,
+    });
+    if (!comp.stderr.includes("deadlock")) {
+      throw new Error(`Notebook compile failed:\n${comp.stderr.slice(-2000)}`);
+    }
+    console.log(`[build] Pre-compiled Foil backend + stdlib: ${Date.now() - t1}ms`);
+
+    const rootLines = (await readFile(join(work, "snap", "root.plan"), "utf8")).trim().split("\n");
+    const mainHash = rootLines.at(-1).match(/^@([1-9A-HJ-NP-Za-km-z]+)$/)?.[1];
+    if (!mainHash) throw new Error(`Missing root pin hash in snap/root.plan: ${rootLines.at(-1)}`);
+
+    const pins = {};
+    const pending = [mainHash];
+    let rawBytes = 0;
+    while (pending.length > 0) {
+      const h = pending.pop();
+      if (h in pins) continue;
+      const txt = await readFile(join(work, "snap", `${h}.plan`), "utf8");
+      pins[h] = txt;
+      rawBytes += Buffer.byteLength(txt);
+      for (const m of txt.matchAll(/^@([1-9A-HJ-NP-Za-km-z]+)(?:\s|$)/gm)) {
+        pending.push(m[1]);
+      }
+    }
+
+    // Collect minimal Foil source files needed for foil-publication's file-cache checks.
+    const foilSources = {};
+    async function collectFoil(dir, prefix) {
+      for (const e of await readdir(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) await collectFoil(p, `${prefix}/${e.name}`);
+        else if (e.isFile()) foilSources[`${prefix}/${e.name}`] = await readFile(p, "utf8");
+      }
+    }
+    await collectFoil(join(work, "foil"), "reaver/src/foil");
+
+    console.log(
+      `[build] Closure: ${Object.keys(pins).length} pins (${(rawBytes / 1024 / 1024).toFixed(2)} MB raw)`,
+    );
+    return { bundle: { root: mainHash, pins }, foilSources };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+function slugify(text) {
+  return text
+    .toLowerCase()
+    .replace(/`/g, "")
+    .replace(/[^a-z0-9\s-]/g, "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+function findFoilCellConfig(code) {
+  const trimmed = code.trimStart();
+  for (const cfg of FOIL_CELL_CONFIGS) {
+    if (trimmed.startsWith(cfg.match)) return cfg;
+  }
+  return null;
+}
+
+/**
+ * Parse extras/tutorials/foil.md into an ordered sequence of notebook blocks:
+ *   - { type: "markdown", text }
+ *   - { type: "foil-cell", id, title, code, preamble, preambleLabel, defaultExpr, hasTests, hint, inBlockquote }
+ *   - { type: "rex-cell", id, title, defaultMode, defaultSource, presets }
+ * Plus a structured table of contents derived from ## / ### headings.
+ */
+function parseTutorialMarkdown(md) {
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const blocks = [];
+  const toc = [];
+  const rexByHeading = new Map(REX_INSPECTOR_CELLS.map((c) => [c.afterHeading, c]));
+  const insertedRex = new Set();
+
+  let mdBuf = [];
+  let inContentsSection = false;
+  let currentSubheading = null;
+
+  const flushMd = () => {
+    const text = mdBuf.join("\n").trim();
+    if (text) blocks.push({ type: "markdown", text });
+    mdBuf = [];
+  };
+
+  const maybeInsertRexForHeading = (headingText) => {
+    if (!headingText) return;
+    const cfg = rexByHeading.get(headingText);
+    if (cfg && !insertedRex.has(cfg.id)) {
+      flushMd();
+      blocks.push({ type: "rex-cell", ...cfg });
+      insertedRex.add(cfg.id);
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Skip the static Markdown "## Contents" list because the notebook provides a live sidebar TOC.
+    if (/^##\s+Contents\s*$/.test(line)) {
+      flushMd();
+      inContentsSection = true;
+      i++;
+      continue;
+    }
+    if (inContentsSection) {
+      if (/^---\s*$/.test(line)) {
+        inContentsSection = false;
+        i++;
+        continue;
+      }
+      if (/^##\s+/.test(line)) {
+        inContentsSection = false;
+        // fall through to process heading
+      } else {
+        i++;
+        continue;
+      }
+    }
+
+    // Track headings for TOC and Act IV Rex inspector injection.
+    const hm = line.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) {
+      const level = hm[1].length;
+      const title = hm[2].trim();
+      // Before starting a new heading at level <= 4, if the previous heading has a Rex inspector, insert it at the end of that section!
+      if (currentSubheading) {
+        maybeInsertRexForHeading(currentSubheading);
+        currentSubheading = null;
+      }
+      if (level === 2 || level === 3) {
+        toc.push({ level, title, id: slugify(title) });
+      }
+      if (rexByHeading.has(title)) {
+        currentSubheading = title;
+      }
+      mdBuf.push(line);
+      i++;
+      continue;
+    }
+
+    // Detect fenced code blocks (including indented or blockquoted ```foil blocks).
+    const fenceMatch = line.match(/^(\s*(?:>\s*)?)```(\w*)\s*$/);
+    if (fenceMatch) {
+      const prefix = fenceMatch[1];
+      const lang = fenceMatch[2];
+      const isBq = prefix.includes(">");
+      const codeLines = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const l = lines[j];
+        const stripped = isBq ? l.replace(/^\s*>\s?/, "") : l;
+        if (/^\s*```\s*$/.test(stripped)) break;
+        codeLines.push(stripped);
+        j++;
+      }
+      if (j < lines.length && lang === "foil") {
+        // Dedent list-indented foil blocks (e.g. 3 spaces under "1. ...") while preserving relative Foil column layout
+        // Notice: top-level Foil declarations start with 1 leading space (` + name`) or 0 (`~~ next`).
+        const rawCode = codeLines.join("\n");
+        const cfg = findFoilCellConfig(rawCode);
+        if (cfg && !cfg.staticOnly) {
+          // Normalize uniform outer markdown list indentation (e.g. 3 spaces in Ch 5 / Ch 7 / Ch 8)
+          const nonEmpty = codeLines.filter((l) => l.trim().length > 0);
+          let minIndent = Math.min(...nonEmpty.map((l) => l.match(/^ */)[0].length));
+          // Keep 1 space if the block starts with `+` (Foil style), or 3 spaces if it's a body snippet (`= first` / `? s`)
+          const keepIndent =
+            cfg.match.startsWith("= ") || cfg.match.startsWith("? ")
+              ? 3
+              : cfg.match.startsWith("~~")
+                ? 0
+                : 1;
+          const strip = Math.max(0, minIndent - keepIndent);
+          const cleanCode = codeLines.map((l) => (l.length >= strip ? l.slice(strip) : l)).join("\n");
+
+          flushMd();
+          blocks.push({
+            type: "foil-cell",
+            id: cfg.id,
+            title: cfg.title,
+            code: cleanCode,
+            preamble: cfg.preamble,
+            preambleLabel: cfg.preambleLabel,
+            defaultExpr: cfg.defaultExpr ?? "",
+            quickExprs: cfg.quickExprs ?? [],
+            hasTests: Boolean(cfg.hasTests),
+            hint: cfg.hint ?? "",
+            inBlockquote: isBq,
+          });
+          i = j + 1;
+          continue;
+        }
+      }
+      // Keep non-runnable / text / sh code blocks in markdown
+      for (let k = i; k <= Math.min(j, lines.length - 1); k++) {
+        mdBuf.push(lines[k]);
+      }
+      i = j + 1;
+      continue;
+    }
+
+    mdBuf.push(line);
+    i++;
+  }
+
+  if (currentSubheading) {
+    maybeInsertRexForHeading(currentSubheading);
+  }
+  flushMd();
+
+  const foilCount = blocks.filter((b) => b.type === "foil-cell").length;
+  const rexCount = blocks.filter((b) => b.type === "rex-cell").length;
+  console.log(`[build] Parsed foil.md -> ${blocks.length} blocks (${foilCount} Foil cells, ${rexCount} Rex cells, ${toc.length} TOC entries)`);
+  if (insertedRex.size !== REX_INSPECTOR_CELLS.length) {
+    const missing = REX_INSPECTOR_CELLS.filter((c) => !insertedRex.has(c.id)).map((c) => c.id);
+    throw new Error(`Unmatched Rex inspector cells: ${missing.join(", ")}`);
+  }
+  return { toc, blocks };
+}
+
+async function main() {
+  const skipPlan = process.argv.includes("--frontend-only");
+  await mkdir(DIST, { recursive: true });
+
+  const { nativeWisp, wasmShareDir } = await resolveBinaries();
+  console.log(`[build] native wisp: ${nativeWisp}`);
+  console.log(`[build] wasm share:  ${wasmShareDir}`);
+
+  if (!skipPlan) {
+    const { bundle, foilSources } = await buildPlanBundle(nativeWisp);
+    const jsonBuf = Buffer.from(JSON.stringify(bundle), "utf8");
+    const gzBuf = gzipSync(jsonBuf, { level: 9 });
+    await writeFile(join(DIST, "foil-notebook-bundle.json.gz"), gzBuf);
+    await writeFile(join(DIST, "foil-sources.json"), JSON.stringify(foilSources), "utf8");
+    console.log(
+      `[build] Wrote dist/foil-notebook-bundle.json.gz (${(gzBuf.length / 1024 / 1024).toFixed(2)} MB)`,
+    );
+  } else {
+    console.log("[build] --frontend-only: keeping existing PLAN bundle");
+  }
+
+  // Copy WASM runtime assets from enki-wasm
+  await cp(join(wasmShareDir, "wisp.wasm"), join(DIST, "wisp.wasm"));
+  await cp(join(wasmShareDir, "jplan-host.mjs"), join(DIST, "jplan-host.mjs"));
+  await cp(join(wasmShareDir, "wormhole-table.mjs"), join(DIST, "wormhole-table.mjs"));
+  await cp(join(wasmShareDir, "silo-storage.mjs"), join(DIST, "silo-storage.mjs"));
+
+  // Generate tutorial.json from extras/tutorials/foil.md
+  const md = await readFile(TUTORIAL_MD, "utf8");
+  const tutorial = parseTutorialMarkdown(md);
+  await writeFile(join(DIST, "tutorial.json"), JSON.stringify(tutorial), "utf8");
+
+  // Copy static frontend assets
+  const webDir = join(HERE, "web");
+  for (const name of await readdir(webDir)) {
+    await cp(join(webDir, name), join(DIST, name), { recursive: true });
+  }
+
+  console.log(`[build] Static site ready in ${DIST}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

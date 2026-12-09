@@ -4,11 +4,9 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
-  # capabilities, libmesa is in the runtime as opset-83 operations) and the warm-up and huge
-  # pages of a fast start (enki PR #70).
+  # enki's wasm-compat branch (native runtime + enki-wasm browser runtime).
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/wasm-compat";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
@@ -22,8 +20,12 @@
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
+      wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
     in {
-      packages = forAllSystems (system: { runtime = runtimeFor system; });
+      packages = forAllSystems (system: {
+        runtime = runtimeFor system;
+        runtime-wasm = wasmRuntimeFor system;
+      });
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
