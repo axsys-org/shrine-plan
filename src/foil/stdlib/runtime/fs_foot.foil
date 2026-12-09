@@ -153,19 +153,87 @@
          | ./ok (foot_command/land source made.base made.diffs made.writes)
 
    + tick
-     ' The ticker wakes the foot with this.
-     @ count=nat
+     ' The watcher wakes the foot with this. look says a folder may
+     ' have changed. The foot answers every tick with the folders that
+     ' it follows. watcher is the watcher that the ticker waits on.
+     @ count=nat look=bool watcher=nat
+
+   + watched
+     ' A watcher of some folders. whole says the runtime watches every
+     ' one of them.
+     @ handle=nat whole=bool
+
+   + watcher
+     ' Makes a watcher of these folders. A folder that is not there
+     ' cannot be watched.
+     \ folders=row[str]
+     ^ files/watched
+     = ;handle | Watch 0
+     | files/watched handle (files/add handle folders)
+
+   + add
+     ' Adds these folders to a watcher. Says whether the runtime
+     ' watches every one of them.
+     \ handle=nat folders=row[str]
+     ^ bool
+     % idx=nat 0 whole=bool ./true
+     ^ bool
+     ? (eq idx folders.len) whole
+     = ;added | WatchAdd handle folders.at(idx)
+     | _ idx.inc (and whole (eq added 1))
+
+   + same
+     ' Whether two rows name the same folders.
+     \ one=row[str] two=row[str]
+     ^ bool
+     ? (not (eq one.len two.len)) ./false
+     % idx=nat 0
+     ^ bool
+     ? (eq idx one.len) ./true
+     ? (not (equal[str] one.at(idx) two.at(idx))) ./false
+     | _ idx.inc
+
+   + folders
+     ' The folders that the foot follows.
+     \ cards=axal[saga]
+     ^ row[str]
+     | cards.kid_tap.fold row[str]/empty
+     \ out=row[str] {* key=_ tree=_}
+     ^ row[str]
+     = folder (fs_foot/get_root tree).txt_at(['folder])
+     ? (equal[str] folder "") out
+     out.snoc(folder)
 
    + ticker
-     ' Wakes the foot twenty times a second.
+     ' Wakes the foot when a folder may have changed.
+     '
+     ' The watcher is in place before the foot looks, so a change
+     ' after the look is kept for the wait. A watcher does not follow a
+     ' folder that was removed and made again, so each report makes a
+     ' new watcher. While a folder cannot be watched, the foot looks
+     ' twenty times a second. With nothing to report, the ticker asks
+     ' the foot once a second which folders it follows. The foot adds
+     ' a folder that it starts to follow to the watcher itself, so the
+     ' folder is watched at once.
      \ self=nat
      ^ nat
      = ;{* hello=_ caps=_} | Recv[nat] 0
        foot                caps.at(0)
-     % count=nat 0
-     ; (Nap 50)
-     ; (Send foot (files/tick count))
-     | _ count.inc
+       ;first              | files/watcher row[str]/empty
+     % count=nat 0 watcher=nat first.handle whole=bool ./true
+       held=row[str] row[str]/empty look=bool ./true
+     ; (Send foot (files/tick count look watcher))
+     = ;{* told=_ ends=_} | Recv[row[str]] 0
+     ; (helm/close_caps ends)
+     ? (not (files/same told held))
+       ; (CloseFd watcher)
+       = ;next | files/watcher told
+       | _ count.inc next.handle next.whole told ./true
+     = ;moved | WatchWait watcher (? whole 1000 50)
+     ? (and whole (eq moved 0)) (_ count.inc watcher whole held ./false)
+     ; (CloseFd watcher)
+     = ;next | files/watcher held
+     | _ count.inc next.handle next.whole held ./true
 
    + source
      ' One folder as the foot last saw it. dirty says the world may
@@ -380,19 +448,39 @@
        count.inc
      out.snoc(item.set_dirty(./true))
 
+   + paced
+     ' What the foot saw of its folders, and whether it waits for the
+     ' world's state.
+     @ seen=row[files/source] asked=bool
+
+   + pace
+     ' Looks at the folders when look says so. Asks for the world's
+     ' state when a folder is dirty or an ask waits, unless the foot
+     ' waits for the state already.
+     \ parent=nat cards=axal[saga] seen=row[files/source]
+       asked=bool waits=bool look=bool
+     ^ files/paced
+     = now   | div (Now 0) 1000000000
+       ;next (? look (files/look cards seen now) seen)
+       dirty next.any(\ s=files/source s.dirty)
+     ? (or asked (not (or dirty waits))) (files/paced next asked)
+     ; (Send parent (feet/request '/files/look ./snapshot))
+     | files/paced next ./true
+
    + run
      \ init=feet/init self=nat
      ^ nat
      = ;clock | Spawn files/ticker
      ; (SendCaps clock 1 [0])
-     ; (CloseHandle clock)
-     | files/continue init.parent init.ax self
+     | files/continue init.parent clock init.ax self
 
    + continue
      ' asked says the foot waits for the world's state. tide is the
      ' count of asks that the foot's record shows, and done the count
-     ' that the foot has answered.
-     \ parent=nat first=axal[saga] self=nat
+     ' that the foot has answered. eye is the ticker's watcher. The
+     ' foot looks at its folders when the ticker says so and when its
+     ' own records change.
+     \ parent=nat clock=nat first=axal[saga] self=nat
      ^ nat
      = start (fs_foot/get_root first).nat_at(['tide] 0)
      % cards=axal[saga] first
@@ -400,29 +488,28 @@
        asked=bool ./false
        tide=nat start
        done=nat start.inc
+       eye=nat 0
      = ;{* msg=_ caps=_} (Recv[feet/message[files/tick]] 0)
      ; (helm/close_caps caps)
      ? msg
        > beat=files/tick
-         = now   | div (Now 0) 1000000000
-           ;next | files/look cards seen now
-           dirty next.any(\ s=files/source s.dirty)
-           want  (or dirty (not (eq tide done)))
-         ? (or asked (not want)) (_ cards next asked tide done)
-         ; (Send parent (feet/request '/files/look ./snapshot))
-         | _ cards next ./true tide done
+         = ;step | files/pace parent cards seen asked (not (eq tide done)) beat.look
+         ; (Send clock (files/folders cards))
+         | _ cards step.seen step.asked tide done beat.watcher
        > reply=feet/reply
          > snap=feet/result/snapshot reply.body
-           > result=feet/result/committed reply.body (_ cards seen asked tide done)
-           > {./some err=_} result.err (_ cards seen asked tide done)
+           > result=feet/result/committed reply.body (_ cards seen asked tide done eye)
+           > {./some err=_} result.err (_ cards seen asked tide done eye)
            ; (Trace (* "folder foot: a write was refused" err) 0)
-           | _ cards seen asked tide done
+           | _ cards seen asked tide done eye
          = now     | div (Now 0) 1000000000
            told    | files/tide snap.state
            ;served | files/answer parent seen told done snap.state
            ;next   | files/publish parent served snap.state now
-         | _ cards next ./false tide told
+         | _ cards next ./false tide told eye
        > {./fact revision=_ ax=_}
          = heard (fs_foot/get_root ax).nat_at(['tide] 0)
-         | _ ax seen asked heard done
-     | _ cards seen asked tide done
+           ;whole | files/add eye (files/folders ax)
+           ;step  | files/pace parent ax seen asked (not (eq heard done)) ./true
+         | _ ax step.seen step.asked heard done eye
+     | _ cards seen asked tide done eye

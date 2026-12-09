@@ -6,9 +6,10 @@
   };
   # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
   # capabilities, libmesa is in the runtime as opset-83 operations) and the warm-up and huge
-  # pages of a fast start (enki PR #70).
+  # pages of a fast start (enki PR #70). The branch adds the folder watcher (Watch, WatchAdd,
+  # WatchWait) to the host boundary of enki PR #79.
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/ic-watch";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
