@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Check mounts against a disposable world.
+
+Starts a world that has the named mounts (x/eden) and runs each mount's checks against it. A mount names its
+checks in mount.json (`host`): a Python file in the mount's folder with `check(url, node, timeout)`. It may also
+have `validate(manifest)`, for what is checked before the world starts, and `stand_in(cleanup, node, timeout)`,
+which starts what stands in for the mount's companion process and answers the host arguments of the mount's
+service. x/check runs one mount's checks as the suite mount:NAME.
+"""
+import argparse
+from contextlib import ExitStack
+import importlib.util
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from eden_mounts import select
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def checks(mount):
+    """The module that holds a mount's checks, or None."""
+    name = mount.manifest.get('host')
+    if not name:
+        return None
+    if Path(name).name != name:
+        raise ValueError(f"{mount.name}: the host file must be in the mount's own folder")
+    spec = importlib.util.spec_from_file_location('mount_checks_' + mount.name.replace('-', '_'), mount.root / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--mount', action='append', default=[], metavar='NAME')
+    parser.add_argument('--extras-root', type=Path, help='Mount source directory (default: this checkout’s extras/)')
+    parser.add_argument('--node', default='0x11')
+    parser.add_argument('--port', type=int, help='HTTP port (default: a free one)')
+    parser.add_argument('--compiler', default='P6')
+    parser.add_argument('--startup-timeout', type=int, default=2400)
+    parser.add_argument('--request-timeout', type=int, default=120)
+    args = parser.parse_args()
+    extras = (args.extras_root or ROOT / 'extras').resolve()
+    try:
+        mounts = [(mount, checks(mount)) for mount in select(extras, list(dict.fromkeys(args.mount)))]
+        for mount, module in mounts:
+            if module and hasattr(module, 'validate'):
+                module.validate(mount.manifest)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    port = args.port
+    if not port:
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+    world = Path(tempfile.mkdtemp(prefix='shrine-check-'))
+    url = f'http://127.0.0.1:{port}'
+    cleanup = ExitStack()
+    given = [part for mount, module in mounts if module and hasattr(module, 'stand_in')
+             for text in module.stand_in(cleanup, args.node, args.startup_timeout)
+             for part in ('--arg', f'{mount.name}={text}')]
+    child = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'), '--extras-root', str(extras), '--world', str(world),
+                              '--node', args.node, '--port', str(port), '--compiler', args.compiler,
+                              '--startup-timeout', str(args.startup_timeout),
+                              *(part for mount, _ in mounts for part in ('--mount', mount.name)), *given])
+    try:
+        # The world says in its own folder that it serves.
+        while not (world / 'io/eden/ready').exists():
+            if child.poll() is not None:
+                raise RuntimeError('The world did not start')
+            time.sleep(.25)
+        try:
+            urllib.request.urlopen(url + '/__eden_unregistered__', timeout=args.request_timeout)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            raise RuntimeError('Unregistered route did not return 404')
+        for mount, module in mounts:
+            if module and hasattr(module, 'check'):
+                print(f'Checking mount: {mount.name}', flush=True)
+                try:
+                    module.check(url, args.node, args.request_timeout)
+                except urllib.error.HTTPError as error:
+                    raise RuntimeError(f'{mount.name}: {error.code} at {error.url}: '
+                                       f'{error.read().decode(errors="replace")[:1200]}') from error
+    except BaseException:
+        print(f'The world is kept in {world}', file=sys.stderr, flush=True)
+        world = None
+        raise
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        cleanup.close()
+        if world:
+            shutil.rmtree(world, ignore_errors=True)
+    print('Eden checks passed.', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

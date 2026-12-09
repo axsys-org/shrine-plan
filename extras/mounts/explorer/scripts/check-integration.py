@@ -69,10 +69,10 @@ def main():
                 probe.bind(('127.0.0.1', 0))
                 port = probe.getsockname()[1]
             url = f'http://127.0.0.1:{port}'
-            env = dict(os.environ, WISP=wisp, _EDEN_NIX_ROOT=str(ROOT))
+            env = dict(os.environ, WISP=wisp)
             log = (output / 'eden.log').open('w')
             hosted = [] if args.panes_only else ['--mount', 'goo-inspector']
-            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'), '--mount', 'panes', *hosted,
+            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'), '--mount', 'panes', *hosted,
                                         '--extras-root', str(extras), '--port', str(port),
                                         '--startup-timeout', str(args.startup_timeout)],
                                        cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,

@@ -37,13 +37,13 @@ def main():
         http_port, port = free_port(), free_port()
         while port == http_port:
             port = free_port()
-        env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
+        env = dict(os.environ)
         log_path = root / 'launcher.log'
         with log_path.open('w') as log:
-            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'),
+            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
                 '--extras-root', str(extras), '--mount', 'wire-child',
                 '--port', str(http_port), '--wire-port', str(port),
-                '--startup-timeout', '900', '--request-timeout', '120'],
+                '--startup-timeout', '900'],
                 env=env, stdout=log, stderr=log, start_new_session=True)
             try:
                 deadline = time.monotonic() + 900

@@ -241,13 +241,13 @@ def main():
     http_port, wire_port = port(), port()
     while http_port == wire_port:
         wire_port = port()
-    env = dict(os.environ, _EDEN_NIX_ROOT=str(checkout))
+    env = dict(os.environ)
     log_path = work / 'launcher.log'
     print(f'Live reload validation: {work}', flush=True)
     with log_path.open('w') as log:
-        child = subprocess.Popen([sys.executable, str(checkout / 'x/eden-host'), '--mount', 'probe',
+        child = subprocess.Popen([sys.executable, str(checkout / 'x/eden'), '--mount', 'probe',
             '--port', str(http_port), '--wire-port', str(wire_port), '--compiler', args.compiler,
-            '--startup-timeout', '1800', '--request-timeout', '1800'],
+            '--startup-timeout', '1800'],
             env=env, stdout=log, stderr=log, start_new_session=True)
         try:
             deadline = time.monotonic() + 1800

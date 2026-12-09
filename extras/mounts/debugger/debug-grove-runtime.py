@@ -10,7 +10,6 @@ from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
 from eden_mounts import select, runtime_literal
-from eden_host import prepare
 import hashlib
 import json
 import os
@@ -137,11 +136,10 @@ def launch_with(args, cleanup):
     names = {'start-srs': ['srs'], 'start-debug': ['debugger'],
              'start-debug-srs': ['debugger', 'srs']}[args.entry]
     selected = select(EXTRAS, names)
-    prepared = prepare(selected, work, False, cleanup,
-                       {'node': node, 'timeout': args.startup_timeout})
-    specs = [[mount.name, arguments, f'mounts/{mount.name}'] for mount, arguments, _ in prepared]
+    subprocess.run([str(EXTRAS / 'x/bundles')], check=True)
+    specs = [[mount.name, [], f'mounts/{mount.name}'] for mount in selected]
     # The runtime here has one file root: each mount's folder is copied under it.
-    for mount, _, _ in prepared:
+    for mount in selected:
         shutil.copytree(mount.root, source / 'mounts' / mount.name)
     snapshot = work / 'snap'
     snapshot.mkdir()

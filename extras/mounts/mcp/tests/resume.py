@@ -1,9 +1,9 @@
-"""Boot, write, stop, boot, read: a world kept with `x/eden-host --world DIR` resumes with its records.
+"""Boot, write, stop, boot, read: a world kept with `x/eden --world DIR` resumes with its records.
 
 Unlike the other tests here this one boots its own worlds (two of them, one after the other, never two at
 once), so it needs the checkout and a runtime, not a running world:
 
-    WISP=<runtime> _EDEN_NIX_ROOT=$PWD python3 -I extras/mounts/mcp/tests/resume.py --port 8450
+    WISP=<runtime> python3 -I extras/mounts/mcp/tests/resume.py --port 8450
 
 It prints the save cost it measured: single-record write latency, pack growth per event, and the resume time.
 """
@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parents[4]
 
@@ -35,18 +36,26 @@ class World:
         self.process = None
         self.seq = 0
         self.lines = []
+        # The fixture mounts (extras given): the probe's service takes a marker, and its source can be broken.
+        self.fixture, self.good = extras is not None, None
 
     def boot(self, fail_start=False, fail_compile=False):
-        command = [sys.executable, str(ROOT / 'x/eden-host'), '--mount', 'mcp', '--mount', 'probe',
+        command = [sys.executable, str(ROOT / 'x/eden'), '--mount', 'mcp', '--mount', 'probe',
                    '--extras-root', str(self.extras), '--port', str(self.port), '--world', str(self.directory)]
-        env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
-        if fail_start:
-            env['EDEN_TEST_START_FAIL'] = '1'
+        env = dict(os.environ)
+        if self.fixture:
+            marker = 'fail' if fail_start else uuid.uuid4().hex
+            self.directory.mkdir(parents=True, exist_ok=True)
+            (self.directory / 'restart-marker').write_text(marker)
+            command += ['--arg', 'probe=' + marker]
         if fail_compile:
-            # The host hook breaks the mount's source before the launcher runs. A world that compiles its own
-            # library meets the broken source at publication, through the compiler hand; staging a shared
-            # library would stop on it first.
-            env.update(EDEN_TEST_BOOT_FAIL='1', EDEN_LIBRARY='world')
+            # The world reads the mount where it is: break the source there for this launch. A world that
+            # compiles its own library meets the broken source at publication, through the compiler hand;
+            # staging a shared library would stop on it first.
+            source = self.extras / 'mounts/probe/probe.foil'
+            self.good = source.read_text()
+            source.write_text(self.good + '\n+ broken_boot\n  ^ missing_type\n  0\n')
+            env['EDEN_LIBRARY'] = 'world'
         t0 = time.perf_counter()
         log_start = Path(self.log.name).stat().st_size
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env, text=True)
@@ -101,6 +110,9 @@ class World:
                 self.process.kill()
                 self.process.wait()
         self.process = None
+        if self.good is not None:
+            (self.extras / 'mounts/probe/probe.foil').write_text(self.good)
+            self.good = None
 
     def tool(self, name, **arguments):
         self.seq += 1
@@ -161,7 +173,6 @@ def check(port, directory, timeout, count=20, node='0x11'):
         cell = world.write([{'path': '/user/views/kept', 'slots': {'sys/weft': weft, 'sys/tack': tack}}])
         epoch_before = cell['epoch']
         expect('writes before the stop land', world.read('/user/keep/r3')['properties'].get('/n'), '3')
-        expect('the launcher says this world is kept', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         expect('a cell counts the folder before the stop', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '121')
         mount_before = world.read('/io/fs/mcp')['properties']
         held = world.read('/io/files/mcp')['properties'].get('/head')
@@ -173,7 +184,6 @@ def check(port, directory, timeout, count=20, node='0x11'):
         expect('a resume lands nothing when the folder did not change', world.read('/io/files/mcp')['properties'].get('/head'), held)
         expect('the batch is back', world.read('/user/keep/b99')['properties'].get('/n'), '99')
         expect('the cell still counts every record', world.read(f'/x/{node}/user/views/kept', 'x')['properties'].get('/count'), '121')
-        expect('the world record is written again on resume', world.read('/agent/launcher/world')['properties'].get('/kept'), 'true')
         history = world.tool('history', after=epoch_before - 1)
         expect('history continues from the saved epoch', history['events'][0]['epoch'], epoch_before)
         # Rescans update ingestion/status records, retaining published code and
@@ -224,23 +234,7 @@ def check(port, directory, timeout, count=20, node='0x11'):
     manifest = json.loads((probe / 'mount.json').read_text())
     manifest['start'] = {'module': 'probe_mount', 'entry': ['resume_probe', 'start']}
     manifest['activate'] = {'module': 'probe_mount', 'entry': ['resume_probe', 'install']}
-    manifest['host'] = 'host.py'
     (probe / 'mount.json').write_text(json.dumps(manifest))
-    (probe / 'host.py').write_text("""from pathlib import Path
-import uuid
-import os
-import shutil
-def prepare(root, work, check, cleanup, context):
-    marker = 'fail' if os.environ.get('EDEN_TEST_START_FAIL') else uuid.uuid4().hex
-    (Path(context['world']) / 'restart-marker').write_text(marker)
-    if os.environ.get('EDEN_TEST_BOOT_FAIL'):
-        # The world reads the mount where it is: break the source there for this launch.
-        source = root / 'probe.foil'
-        good = source.read_text()
-        source.write_text(good + '\\n+ broken_boot\\n  ^ missing_type\\n  0\\n')
-        cleanup.callback(source.write_text, good)
-    return root, [marker]
-""")
     fixture = Path(__file__).with_name('restart.foil').read_text()
     source = probe / 'probe.foil'
     source.write_text(source.read_text() + '\n' + fixture)
@@ -262,7 +256,7 @@ def prepare(root, work, check, cleanup, context):
             world.boot(fail_start=True)
             raise AssertionError('Expected the fixture service to refuse startup')
         except RuntimeError:
-            expect('service startup failed before the launcher wrote its world record',
+            expect('the service refused the start',
                    'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
         finally:
             world.stop()

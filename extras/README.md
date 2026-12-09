@@ -17,9 +17,10 @@ Optional applications shipped in the core repository. Each directory under
 these live sources by default:
 
 ```sh
-x/eden-host --mount explorer
-x/eden-host --mount debugger --mount srs --mount codex --check
-x/eden-host --extras-root /path/to/other/extras --mount explorer
+extras/x/bundles
+x/eden --mount explorer
+x/check-mounts --mount debugger --mount srs --mount codex
+x/eden --extras-root /path/to/other/extras --mount explorer
 ```
 
 `web` owns shared browser routes, page composition and stylesheet.
@@ -61,16 +62,14 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `start`: `{module, entry}`; helm handle and host argument strings to
   registration result. Runs on fresh boot and saved-world resume, with fresh
   host arguments; it registers actors without reinstalling application records.
-- `host`: Python file for work on the host that the world cannot do. `x/eden`
-  never reads it; `x/eden-host` runs its hooks around `x/eden`. The hooks, all
-  optional: `validate(manifest)` for application-specific descriptor checks,
-  `prepare(root, work, check, cleanup, context)` returning the mount's folder
-  and the host arguments of the mount's service, `scan(root, folder)` for a
-  build step before each wire reload, `ready(url, context)` once the world
-  serves, and `check(url, node, timeout)` for integration checks. A hook that
-  builds files writes them into the mount's folder: the runtime reads that
-  folder where it is. `context['io']` is the world's own folder, which the
-  runtime sees as `/io`. Register companion cleanup on the supplied `ExitStack`.
+- `host`: Python file with the mount's checks. `x/eden` never reads it;
+  `x/check-mounts` runs it against a disposable world, and `x/check` runs it as
+  the suite `mount:NAME`. All optional: `validate(manifest)` for
+  application-specific descriptor checks before the world starts,
+  `stand_in(cleanup, node, timeout)` to start what stands in for the mount's
+  companion process and answer the host arguments of the mount's service, and
+  `check(url, node, timeout)` for integration checks. Files that a mount serves
+  and that are built (JS bundles) come from `extras/x/bundles`.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 

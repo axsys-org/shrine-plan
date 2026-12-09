@@ -1,40 +1,32 @@
+import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def enter_environment(script, argv):
-    """Run script again inside the checkout's Nix environment, unless this process is already in it."""
-    if os.environ.pop('_EDEN_NIX_ROOT', None) == str(ROOT):
-        return
-    nix = shutil.which('nix')
-    if not nix:
-        raise RuntimeError('x/eden requires Nix on PATH to prepare its tools.')
-    print('Preparing Eden’s Nix environment…', file=sys.stderr, flush=True)
-    # --profile keeps a garbage-collector root in the checkout, so a nix-collect-garbage between boots does not
-    # take the environment with it and turn a seconds-long resume into a rebuild.
-    (ROOT / '.check').mkdir(exist_ok=True)
-    profile = ROOT / '.check/eden-env'
-    inputs = [ROOT / 'flake.nix', ROOT / 'flake.lock', *(ROOT / 'nix').glob('*')]
-    # A flake reference copies the whole checkout into the Nix store, .check and its snapshots included, each time
-    # anything in it changed. So the flake is read only when what it is built from is newer than the saved
-    # environment, and every start enters the saved environment.
-    # path:, not git: a worktree or a shallow clone has no revCount for a git input.
-    develop = [nix, '--extra-experimental-features', 'nix-command flakes', 'develop']
-    if not (profile.is_symlink() and all(path.stat().st_mtime <= profile.lstat().st_mtime for path in inputs)):
-        subprocess.run([*develop, '--no-update-lock-file', '--profile', str(profile), f'path:{ROOT}#eden',
-                        '--command', 'true'], check=True)
-        os.utime(profile, follow_symlinks=False)
-    os.execvpe(nix, [*develop, str(profile), '--command', 'env', f'_EDEN_NIX_ROOT={ROOT}',
-                    f'TMPDIR={tempfile.gettempdir()}', 'python3', str(script), *argv], os.environ)
+def pinned_runtime():
+    """The runtime that flake.lock pins: `wisp`, built by Nix (nix/eden.nix). A link in .check, named by what
+    the build reads, keeps the result from the garbage collector. Nix is asked only when there is no link."""
+    files = [ROOT / 'flake.lock', ROOT / 'nix/eden.nix']
+    link = ROOT / '.check' / ('eden-runtime-' + hashlib.sha256(b''.join(f.read_bytes() for f in files)).hexdigest()[:16])
+    if not link.exists():
+        nix = shutil.which('nix')
+        if not nix:
+            raise RuntimeError('x/eden requires Nix on PATH to build its runtime, or WISP set to a runtime.')
+        print('Building Eden’s runtime with Nix…', file=sys.stderr, flush=True)
+        link.parent.mkdir(exist_ok=True)
+        subprocess.run([nix, '--extra-experimental-features', 'nix-command flakes', 'build',
+                        '--file', str(ROOT / 'nix/eden.nix'), '--out-link', str(link)], check=True)
+        for old in link.parent.glob('eden-runtime-*'):
+            if old != link:
+                old.unlink(missing_ok=True)
+    return str(link.resolve() / 'bin/wisp')
 
 
 def terminal_exit_status(returncode, result_path, log_path):

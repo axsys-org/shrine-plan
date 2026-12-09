@@ -9,15 +9,17 @@ helpers, Python app-server bridge, and regression tests.
 From the core checkout:
 
 ```sh
-x/eden --mount codex
-x/eden --mount codex --mount srs --check
+python3 extras/mounts/codex/bridge.py          # prints the bridge's port and token
+x/eden --mount codex --arg codex=PORT --arg codex=TOKEN --arg codex=/0x11/io/codex
+x/check mount:codex
 ```
 
 Source records live at `/<node>/io/fs/codex/source`, published definitions
 retain their logical module identities, and the driver runs at
 `/<node>/io/codex`. `mount.json` declares module mappings, dependencies,
-activation and the host companion. Set `CODEX_BIN` to select the executable.
-`--check` uses the fake server. The host entrypoint owns bridge cleanup.
+and activation. The bridge is the companion process: it runs the Codex
+executable (`--codex` selects it), and the mount's service takes its port, its
+token and the driver's path as host arguments. The check uses the fake server.
 Rescans publish source changes; replacing the live driver requires a restart.
 
 For manual embedding, use the bridge and driver entrypoints below.

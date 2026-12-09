@@ -3,7 +3,7 @@
 
 The world reads its mounts where they are and says in its own folder what it is (io/eden/world) and that it serves
 (io/eden/ready). This launcher stages the first snapshot, gives the runtime its file table, starts the process and
-waits on it. It does nothing for a mount on the host: x/eden-host does that, around this launcher.
+waits on it. It does nothing for a mount on the host. With --wire-port it also serves the Foil editor wire.
 """
 import argparse
 from contextlib import ExitStack, redirect_stdout
@@ -18,9 +18,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from eden_mounts import select, file_mounts, runtime_literal, held_world
-from eden_runtime import enter_environment, terminal_exit_status, runtime_exit_status, runtime_failed
+from eden_runtime import pinned_runtime, terminal_exit_status, runtime_exit_status, runtime_failed
 from namespace_identity import parse_node_identity
 from test_runner import stage, stage_modules, stage_library, copy_snapshot
 
@@ -57,6 +58,8 @@ def main():
                         help='select a mount and run its terminal entrypoint with stdin/stdout')
     parser.add_argument('terminal_args', nargs=argparse.REMAINDER,
                         help='arguments for the terminal entrypoint, after --')
+    parser.add_argument('--wire-port', type=int, metavar='PORT',
+                        help='serve Foil editor requests and live mount save and reload on this loopback port')
     parser.add_argument('--startup-timeout', type=int, default=2400)
     parser.add_argument('--compiler', default='P6', metavar='TIER',
                         help='plangrm compiler tier to Install for the session '
@@ -123,22 +126,22 @@ def main():
                 and not next(m for m in selected if m.name == args.terminal).manifest.get('terminal'):
             raise ValueError(f'{args.terminal}: no terminal entrypoint in mount.json')
         console = sys.stderr if terminal_mode else sys.stdout
-        enter_environment(ROOT / 'x/eden', sys.argv[1:])
-        runtime = os.environ.get('WISP') or shutil.which('wisp')
-        if not runtime or not os.access(runtime, os.X_OK):
+        # The editor wire drives the world over a control connection that the launch program opens. Such a world
+        # compiles its own kernel: live core reload republishes the local kernel, and a shared /sys library is
+        # immutable.
+        wired = args.wire_port is not None
+        if wired and kept:
+            raise ValueError('A saved world opens no editor wire; --wire-port needs a new world')
+        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and not wired
+        # WISP, or a wisp on the path, is another runtime than the one flake.lock pins.
+        runtime = os.environ.get('WISP') or shutil.which('wisp') or pinned_runtime()
+        if not os.access(runtime, os.X_OK):
             raise ValueError('Set WISP to a working runtime executable')
         if world:
             world.mkdir(parents=True, exist_ok=True)
             work = world
         else:
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
-        # A tool that drives the world over a control connection names it here as PORT:TOKEN (x/eden-host, for the
-        # editor wire). The launch program opens it. Such a world compiles its own kernel: live core reload
-        # republishes the local kernel, and a shared /sys library is immutable.
-        control = os.environ.get('EDEN_CONTROL', '').split(':') if os.environ.get('EDEN_CONTROL') else []
-        if control and (kept or len(control) != 2 or not control[0].isdigit()):
-            raise ValueError('EDEN_CONTROL is PORT:TOKEN, for a new world')
-        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and not control
         if not kept:
             with redirect_stdout(console):
                 template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
@@ -214,7 +217,11 @@ def main():
             # was half of a first start. A runtime without the warm-up reads nothing from this and
             # compiles on first entry.
             runtime_environment = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP))
-            runtime_environment.pop('EDEN_CONTROL', None)
+            bridge = None
+            if wired:
+                from mount_wire import MountWire, EdenMountBridge
+                from foil_wire import Compiler, Server
+                bridge = cleanup.enter_context(EdenMountBridge(args.startup_timeout))
             def spawn(arguments, script=None):
                 # A saved world's root is a program applied to the argument
                 # row (eden/resume); the boot repl takes its script on stdin.
@@ -248,7 +255,7 @@ def main():
                 print(f'Compiling Eden. Log: {log_path}', file=console, flush=True)
                 # The launch program is the world's (src/reaver/eden-launch.rvr). These are the facts of this start.
                 facts = [number, port, args.compiler, hosted, args.terminal or '', int(args.repl),
-                         terminal_args, [int(control[0]), control[1]] if control else []]
+                         terminal_args, [bridge.port, bridge.token] if bridge else []]
                 script = ('(#bind launch (#module eden-launch))\n'
                           f'(#run (launch:main {"staged_library" if library else 0} {runtime_literal(facts)}))\n')
                 if terminal_mode:
@@ -273,6 +280,16 @@ def main():
                 time.sleep(.25)
             print(f'Eden: http://127.0.0.1:{port}; mounts: {", ".join((held_world(work) or dict(mounts=mounts))["mounts"]) or "none"}'
                   + (f'; world: {work}' if world else ''), file=console, flush=True)
+            if bridge:
+                with redirect_stdout(console):
+                    compiler = Compiler(runtime, ROOT / 'src', selected, args.startup_timeout, args.compiler)
+                cleanup.callback(compiler.close)
+                server = cleanup.enter_context(Server(args.wire_port, MountWire(compiler, selected, bridge,
+                                                                               args.startup_timeout)))
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                cleanup.callback(server.shutdown)
+                print(f'Foil editor wire: 127.0.0.1:{args.wire_port} (isolated compiler, live mount controls); '
+                      f'log: {compiler.work}/out.log', file=console, flush=True)
             if terminal_mode:
                 # The helm and its feet outlive the terminal function.
                 # Once it returns, cleanup stops them; EOF must not leave an

@@ -12,8 +12,7 @@ from mount_tools import atomic_write, leaf_name
 
 
 class MountWire:
-    def __init__(self, compiler, mounts, live=None, timeout=600, scans=None):
-        self.scans = scans or {}
+    def __init__(self, compiler, mounts, live=None, timeout=600):
         self.compiler = compiler
         self.mounts = {m.name: m for m in mounts}
         self.live = live
@@ -41,7 +40,7 @@ class MountWire:
 
     def reload(self, name):
         if not self.live:
-            return {'ok': False, 'mount': name, 'error': 'Live reload requires x/eden-host --wire-port. Use --no-reload to save with x/repl.'}
+            return {'ok': False, 'mount': name, 'error': 'Live reload requires x/eden --wire-port. Use --no-reload to save with x/repl.'}
         # Selected mounts are in dependency order. Refresh consumers after their
         # dependencies so they compile against the new published definitions.
         touched, results = {name}, []
@@ -52,8 +51,6 @@ class MountWire:
             _, error = self.checked(mount.name)
             if error:
                 return dict(error, reloaded=results)
-            if mount.name in self.scans:
-                self.scans[mount.name]()
             # The world follows the folder itself. Wait until it holds the folder as it is on disk now, and
             # the publication made from that version has settled.
             deadline = time.monotonic() + self.timeout
@@ -81,8 +78,6 @@ class MountWire:
                     if error:
                         return error
                 try:
-                    for scan in self.scans.values():
-                        scan()
                     return self.live('@core', True)
                 except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
                     return {'ok': False, 'error': str(error)}

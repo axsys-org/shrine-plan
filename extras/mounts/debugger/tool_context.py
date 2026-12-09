@@ -1,9 +1,9 @@
 """Locate core tools and capture ordinary mounts for native debugger fixtures."""
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -13,11 +13,10 @@ CORE = Path(os.environ.get('SHRINE_CORE_ROOT', EXTRAS.parent)).resolve()
 sys.path.insert(0, str(CORE / 'x'))
 sys.path.insert(0, str(EXTRAS / 'x'))
 from eden_mounts import Mount, select, runtime_literal
-from eden_host import prepare
 
 
 def fixture_repository(declarations=False):
-    """Capture production host preparation, then run Eden over those mount bags.
+    """Build the bundles as a launch expects them, then run Eden over those mount bags.
 
     Test code is one dependent mount. Seeds, scans, publication, activation,
     assets, and route registration use the same path as a real launch.
@@ -27,16 +26,14 @@ def fixture_repository(declarations=False):
     shutil.copytree(CORE / 'src', source)
     names = ['debugger', 'srs'] if declarations else ['debugger']
     captured = []
-    with ExitStack() as cleanup:
-        prepared = prepare(select(EXTRAS, names), root / 'hosts', False, cleanup,
-                           {'node': '0x11', 'timeout': 1800})
-        for mount, _, _ in prepared:
-            folder = root / 'bags' / mount.name
-            folder.mkdir(parents=True)
-            for path in mount.root.iterdir():
-                if path.is_file():
-                    shutil.copyfile(path, folder / path.name)
-            captured.append(Mount(mount.name, folder, mount.manifest))
+    subprocess.run([str(EXTRAS / 'x/bundles')], check=True)
+    for mount in select(EXTRAS, names):
+        folder = root / 'bags' / mount.name
+        folder.mkdir(parents=True)
+        for path in mount.root.iterdir():
+            if path.is_file():
+                shutil.copyfile(path, folder / path.name)
+        captured.append(Mount(mount.name, folder, mount.manifest))
     folder = root / 'bags' / 'debugger-tests'
     folder.mkdir()
     modules = {
