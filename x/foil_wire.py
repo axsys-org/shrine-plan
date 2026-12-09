@@ -41,11 +41,12 @@ def validate(request):
 
 
 class Compiler:
-    def __init__(self, wisp, source_root=ROOT / 'src', mounts=(), timeout=1800, compiler='P6'):
+    def __init__(self, wisp, source_root=ROOT / 'src', mounts=(), timeout=1800, compiler='P6', overlays=None):
         self.timeout = timeout
         self.lock = threading.Lock()
         self.source_root = Path(source_root).resolve()
         self.mounts = mounts
+        self.overlays = overlays or {}
         self.work = Path(tempfile.mkdtemp(prefix='foil-wire-'))
         self.process = None
         self.log = None
@@ -112,7 +113,7 @@ class Compiler:
                     if not MODULE.fullmatch(mod):
                         raise ValueError(f'invalid mounted module: {mod}')
                     leaf = mod + '.foil'
-                    folder = Path(mount.root).resolve()
+                    folder = Path(self.overlays.get(mount.name, mount.root)).resolve()
                     if not (folder / rel).is_file():
                         folder = mount.root.resolve()
                     path = (folder / rel).resolve()

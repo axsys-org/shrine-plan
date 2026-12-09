@@ -59,7 +59,7 @@ def main():
         termios.tcsetattr(slave, termios.TCSANOW, mode)
         log_path = root / 'launcher.log'
         with log_path.open('w') as log:
-            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'),
+            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
                 '--extras-root', str(extras), '--terminal', 'terminal-check',
                 '--port', str(http_port), '--wire-port', str(port),
                 '--startup-timeout', '900', '--request-timeout', '120', '--', 'ARG '],

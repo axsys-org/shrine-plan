@@ -991,7 +991,7 @@ was written retries from scratch; a world with the file resumes. Editor rescans 
 Privileged runtime replacement uses the separate `runtime_reload` capability.
 
 Run `x/check foil:tests/helm foil:tests/http_foot` and
-`x/eden-host --check` for the actual HTTP path. See the runtime component map in
+`x/eden --check` for the actual HTTP path. See the runtime component map in
 `src/foil/README.md`.
 
 ### Shared builtin type core
@@ -1183,6 +1183,6 @@ live state; `eden_srs/publish` publishes them and `eden_srs/boot` combines
 Eden boot with publication. No instance data is installed at `/gov/srs`.
 Open `/ns/gov/srs`, enter an instance root, and click **Install instance**.
 The UI can create multiple instances using the same published template.
-`x/eden-host --srs --check` verifies definition publication, two HTTP installs,
+`x/eden --srs --check` verifies definition publication, two HTTP installs,
 stale/conflicting rejection, and the instance card and queue.
 The default launcher remains base Eden. See `doc/eden-boot.md`.

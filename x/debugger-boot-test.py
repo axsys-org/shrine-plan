@@ -14,7 +14,7 @@ def main():
         reservation.bind(('127.0.0.1', 0))
         port = reservation.getsockname()[1]
     subprocess.run([
-        sys.executable, str(ROOT / 'x/eden-host'), '--mount', 'debugger',
+        sys.executable, str(ROOT / 'x/eden'), '--mount', 'debugger',
         '--port', str(port), '--compiler', 'none', '--check',
         '--startup-timeout', '1800',
     ], cwd=ROOT, env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), check=True)

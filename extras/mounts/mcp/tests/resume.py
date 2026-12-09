@@ -1,4 +1,4 @@
-"""Boot, write, stop, boot, read: a world kept with `x/eden-host --world DIR` resumes with its records.
+"""Boot, write, stop, boot, read: a world kept with `x/eden --world DIR` resumes with its records.
 
 Unlike the other tests here this one boots its own worlds (two of them, one after the other, never two at
 once), so it needs the checkout and a runtime, not a running world:
@@ -37,16 +37,13 @@ class World:
         self.lines = []
 
     def boot(self, fail_start=False, fail_compile=False):
-        command = [sys.executable, str(ROOT / 'x/eden-host'), '--mount', 'mcp', '--mount', 'probe',
+        command = [sys.executable, str(ROOT / 'x/eden'), '--mount', 'mcp', '--mount', 'probe',
                    '--extras-root', str(self.extras), '--port', str(self.port), '--world', str(self.directory)]
         env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
         if fail_start:
             env['EDEN_TEST_START_FAIL'] = '1'
         if fail_compile:
-            # The host hook breaks the mount's source before the launcher runs. A world that compiles its own
-            # library meets the broken source at publication, through the compiler hand; staging a shared
-            # library would stop on it first.
-            env.update(EDEN_TEST_BOOT_FAIL='1', EDEN_LIBRARY='world')
+            env['EDEN_TEST_BOOT_FAIL'] = '1'
         t0 = time.perf_counter()
         log_start = Path(self.log.name).stat().st_size
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, env=env, text=True)

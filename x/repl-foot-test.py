@@ -101,7 +101,7 @@ def cli(wisp, run):
         wire = port()
     log_path = run / 'cli.log'
     with log_path.open('w') as log:
-        process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'), '--repl',
+        process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'), '--repl',
             '--port', str(http), '--wire-port', str(wire), '--startup-timeout', '900'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
             env=dict(os.environ, WISP=wisp, _EDEN_NIX_ROOT=str(ROOT)), start_new_session=True)

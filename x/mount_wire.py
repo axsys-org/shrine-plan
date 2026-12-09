@@ -41,7 +41,7 @@ class MountWire:
 
     def reload(self, name):
         if not self.live:
-            return {'ok': False, 'mount': name, 'error': 'Live reload requires x/eden-host --wire-port. Use --no-reload to save with x/repl.'}
+            return {'ok': False, 'mount': name, 'error': 'Live reload requires x/eden --wire-port. Use --no-reload to save with x/repl.'}
         # Selected mounts are in dependency order. Refresh consumers after their
         # dependencies so they compile against the new published definitions.
         touched, results = {name}, []

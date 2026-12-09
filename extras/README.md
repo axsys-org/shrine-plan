@@ -17,9 +17,9 @@ Optional applications shipped in the core repository. Each directory under
 these live sources by default:
 
 ```sh
-x/eden-host --mount explorer
-x/eden-host --mount debugger --mount srs --mount codex --check
-x/eden-host --extras-root /path/to/other/extras --mount explorer
+x/eden --mount explorer
+x/eden --mount debugger --mount srs --mount codex --check
+x/eden --extras-root /path/to/other/extras --mount explorer
 ```
 
 `web` owns shared browser routes, page composition and stylesheet.
@@ -61,16 +61,14 @@ legacy declarative source bags; they had no Eden startup entrypoint.
 - `start`: `{module, entry}`; helm handle and host argument strings to
   registration result. Runs on fresh boot and saved-world resume, with fresh
   host arguments; it registers actors without reinstalling application records.
-- `host`: Python file for work on the host that the world cannot do. `x/eden`
-  never reads it; `x/eden-host` runs its hooks around `x/eden`. The hooks, all
-  optional: `validate(manifest)` for application-specific descriptor checks,
-  `prepare(root, work, check, cleanup, context)` returning the mount's folder
-  and the host arguments of the mount's service, `scan(root, folder)` for a
-  build step before each wire reload, `ready(url, context)` once the world
-  serves, and `check(url, node, timeout)` for integration checks. A hook that
-  builds files writes them into the mount's folder: the runtime reads that
-  folder where it is. `context['io']` is the world's own folder, which the
-  runtime sees as `/io`. Register companion cleanup on the supplied `ExitStack`.
+- `host`: Python file with optional `validate(manifest)` for application-specific
+  descriptor checks during selection, and `prepare(root, work, check, cleanup, context)`
+  returning the folder the world reads and string arguments, `scan(root, folder)`
+  for a build step before each wire reload, `ready(url, context)` once the world
+  serves, and `check(url, node, timeout)` for integration checks. A hook that builds files writes them into the mount's
+  folder: the runtime reads that folder where it is. `context['io']` is the
+  world's own folder, which the runtime sees as `/io`. Register companion
+  cleanup on the supplied `ExitStack`.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 
