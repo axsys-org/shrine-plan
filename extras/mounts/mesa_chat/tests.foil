@@ -1,0 +1,224 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/mesa_chat_core
+
+ ' Deterministic unit tests for mesa_chat_core: identity/key parsing,
+ ' root-before-children message planning, knock admission, Groundwire
+ ' verify mode, profile publishing, and JSON state snapshots.
+
+ + mesa_chat_tests
+   + apply_cmds
+     \ cmds=row[foot_command] state=namespace
+     ^ namespace
+     = writes
+       | cmds.sift
+       \ cmd=foot_command
+       ^ maybe[{* p=path w=writ}]
+       > {./vine p=_ w=_} cmd ./none
+       | ./some (* p w)
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + make_ns
+     \ self=iota cmds=row[foot_command]
+     ^ namespace
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+     | :/apply_cmds cmds blank
+
+   + cmds_or_empty
+     \ res=either[str row[foot_command]]
+     ^ row[foot_command]
+     ? res
+       > {./ok cs=_} cs
+       > {./err _} row[foot_command]/empty
+
+   + send_cmds_or_empty
+     \ res=either[str mesa_chat/send_plan]
+     ^ row[foot_command]
+     ? res
+       > {./ok p=_} p.cmds
+       > {./err _} row[foot_command]/empty
+
+   + add_peer_cmds
+     \ kvs=row[jkv] ns=namespace
+     ^ row[foot_command]
+     ? (mesa_chat/parse_add_peer kvs)
+       > {./ok req=_} (:/cmds_or_empty (mesa_chat/plan_add_peer req ns))
+       > {./err _} row[foot_command]/empty
+
+   + sample_key
+     ^ nat
+     = h0=str "c1a15a626afe84e7a8464ba664aa180b"
+       h1=str "7c4cf246dd4f938d5c9a8f5be500845a"
+     > {./ok b=_} (bar/from_hex h0.cat(h1)) (bar/zeros 32)
+     b
+
+   + test_parsing
+     \ ignored=unit
+     ^ row[testing/check]
+     = p1   | mesa_chat/parse_peer "0xe86d2ba06050b3b34cb5ecda14e41909"
+       p2   | mesa_chat/parse_peer "e86d2ba06050b3b34cb5ecda14e41909"
+       p3   | mesa_chat/parse_peer "not-hex"
+       p4   | mesa_chat/parse_peer "0x00"
+       s1   | mesa_chat/show_iota p1.fall(($x 1))
+       s2   | mesa_chat/show_iota p2.fall(($x 2))
+       k    :/sample_key
+       kh   | bar/to_hex k
+       k1   | mesa_chat/parse_key kh
+       k2   | mesa_chat/parse_key (str/cat_all ["0x" kh])
+       k3   | mesa_chat/parse_key (nat/show k)
+       k4   | mesa_chat/parse_key "deadbeef"
+       ps1  | mesa_chat/parse_pass "0x01020304"
+       ps2  | mesa_chat/parse_pass ""
+     *
+       | testing/true "parse_peer accepts canonical 0x..." p1.is_some
+       | testing/true "parse_peer accepts bare hex" p2.is_some
+       | testing/true "parse_peer matches 0x and bare"
+         (equal[str] s1 s2)
+       | testing/true "parse_peer rejects invalid hex" p3.is_none
+       | testing/true "parse_peer rejects zero id" p4.is_none
+       | testing/true "parse_key accepts 64-char hex"
+         (eq k1.fall(0) k)
+       | testing/true "parse_key accepts 0x hex" (eq k2.fall(0) k)
+       | testing/true "parse_key accepts bar decimal"
+         (eq k3.fall(0) k)
+       | testing/true "parse_key rejects short hex" k4.is_none
+       | testing/true "parse_pass parses hex" ps1.is_some
+       | testing/true "parse_pass rejects empty" ps2.is_none
+
+   + test_send_and_roots
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       ns0       | :/make_ns self row[foot_command]/empty
+     = r1 | mesa_chat/plan_send self peer "hello mesa" "" 1700 ns0
+     = c1  | :/send_cmds_or_empty r1
+       ns1 | :/apply_cmds c1 ns0
+     = r2
+       | mesa_chat/plan_send self peer "second" "m_1700_1" 1701 ns1
+     = c2        | :/send_cmds_or_empty r2
+       ns2       | :/apply_cmds c2 ns1
+       msgs      | mesa_chat/thread_msgs peer ns2
+       bad_empty | mesa_chat/plan_send self peer "" "" 1702 ns2
+       rp=path   [self 'our peer]
+     *
+       | testing/true "first send plans cleanly" r1.is_ok
+       | testing/true "first send creates roots + msg (4 cmds)"
+         (eq c1.len 4)
+       | testing/true "second send only writes msg (1 cmd)"
+         (eq c2.len 1)
+       | testing/true "root /our/<peer> exists after send"
+         (mesa_chat/is_live rp ns2)
+       | testing/true "thread has 2 messages in order"
+         (eq msgs.len 2)
+       | testing/true "first message matches"
+         (equal[str] msgs.at(0).body "hello mesa")
+       | testing/true "second message preserves reply id"
+         (equal[str] msgs.at(1).reply "m_1700_1")
+       | testing/true "empty message rejected" bad_empty.is_err
+
+   + test_add_peer_and_gw
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       kh        | bar/to_hex :/sample_key
+       ns0       | :/make_ns self row[foot_command]/empty
+       pid       | mesa_chat/show_iota peer
+       sid       | mesa_chat/show_iota self
+     = d_kvs
+       [(mesa_chat/kv_s "peer" pid) (mesa_chat/kv_s "key" kh)
+        (mesa_chat/kv_s "host" "127.0.0.1")
+        (mesa_chat/kv_n "port" 39882) (mesa_chat/kv_s "alias" "Bob")]
+     = g_kvs
+       [(mesa_chat/kv_s "peer" pid)
+        (mesa_chat/kv_s "pass" "010203040506")
+        (mesa_chat/kv_b "verify_only" ./true)]
+     = s_kvs
+       [(mesa_chat/kv_s "peer" sid) (mesa_chat/kv_s "key" kh)
+        (mesa_chat/kv_s "host" "127.0.0.1")
+        (mesa_chat/kv_n "port" 39881)]
+     = ns1     | :/apply_cmds (:/add_peer_cmds d_kvs ns0) ns0
+       ns2     | :/apply_cmds (:/add_peer_cmds g_kvs ns1) ns1
+       cp=path [self 'io 'mesa peer]
+       rp=path [self 'our peer]
+       mp=path [self 'app 'mesa_chat 'peers peer]
+       vp=path [self 'io 'groundwire 'verify peer]
+       s_err   | eq (:/add_peer_cmds s_kvs ns0).len 0
+     *
+       | testing/true "direct peer card" (mesa_chat/is_live cp ns1)
+       | testing/true "peer /our root" (mesa_chat/is_live rp ns1)
+       | testing/true "local alias saved" (mesa_chat/is_live mp ns1)
+       | testing/true "gw verify written" (mesa_chat/is_live vp ns2)
+       | testing/true "adding self rejected" s_err
+
+   + seed_knock_ns
+     \ self=iota peer=iota
+     ^ namespace
+     = k       :/sample_key
+       m0      | myth/sing '/key (pails/n k)
+       m1      m0.put('/host pails/t("127.0.0.1"))
+       m_rec   m1.put('/port pails/n(39881))
+       k0      | myth/sing '/key (pails/n k)
+       k1      k0.put('/host pails/t("127.0.0.1"))
+       k2      k1.put('/port pails/n(39882))
+       k_rec   k2.put('/life pails/n(1))
+       mp=path [self 'io 'mesa]
+       kp=path [self 'io 'mesa peer 'knock]
+     = init_c
+       [(task/vine mp (writ/make m_rec))
+        (task/vine kp (writ/make k_rec))]
+     | :/make_ns self init_c
+
+   + test_knocks_profile_and_json
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       kp=path   [self 'io 'mesa peer 'knock]
+       cp=path   [self 'io 'mesa peer]
+       rp=path   [self 'our peer]
+       pp=path   [self 'our 'public 'chat 'profile]
+       ns0       | :/seed_knock_ns self peer
+       j0        | mesa_chat/state_json ns0
+     = ac
+       | :/cmds_or_empty (mesa_chat/plan_accept_knock peer "Alice" ns0)
+     = ns1 | :/apply_cmds ac ns0
+     = pr  | mesa_chat/plan_set_profile "Bob" "online" 1800 ns1
+       pc  | :/cmds_or_empty pr
+     = ns2 | :/apply_cmds pc ns1
+       j2  | mesa_chat/state_json ns2
+     *
+       | testing/true "initial state JSON parses"
+         (mesa_chat/parse_obj j0).is_some
+       | testing/true "accept_knock culls knock"
+         (not (mesa_chat/is_live kp ns1))
+       | testing/true "accept_knock creates peer card"
+         (mesa_chat/is_live cp ns1)
+       | testing/true "accept_knock ensures /our/<peer>"
+         (mesa_chat/is_live rp ns1)
+       | testing/true "profile published under /our/public"
+         (mesa_chat/is_live pp ns2)
+       | testing/true "final state JSON parses"
+         (mesa_chat/parse_obj j2).is_some
+       | testing/true "state JSON includes peer alias"
+         (str/find "Alice" j2).is_some
+       | testing/true "state JSON includes own profile"
+         (str/find "Bob" j2).is_some
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "mesa_chat identity, key, and pass parsing"
+       mesa_chat_tests/test_parsing
+     | testing/case "mesa_chat send planning and root-before-children"
+       mesa_chat_tests/test_send_and_roots
+     | testing/case "mesa_chat direct and groundwire peer admission"
+       mesa_chat_tests/test_add_peer_and_gw
+     | testing/case "mesa_chat knock accept, profile, and state JSON"
+       mesa_chat_tests/test_knocks_profile_and_json

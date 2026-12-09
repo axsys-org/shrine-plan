@@ -1,0 +1,403 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+-* '/mesa_chat_core
+
+ ' HTTP mount for Shrine-over-Mesa Chat (/mesa-chat).
+ ' Serves static UI assets and JSON endpoints backed directly by the
+ ' live Shrine namespace and Mesa replication layer.
+
+ + mesa_chat_mount
+   + json_resp
+     \ status=nat body=str
+     ^ http_response
+     | http_response status (str/to_atom body)
+       "application/json; charset=utf-8"
+
+   + err_resp
+     \ status=nat msg=str
+     ^ http_response
+     = kvs [(mesa_chat/kv_b "ok" ./false) (mesa_chat/kv_s "error" msg)]
+     | :/json_resp status (json_mod/show (json/obj kvs))
+
+   + json_err
+     \ status=nat msg=str
+     ^ http_foot/action
+     | ./reply (:/err_resp status msg)
+
+   + json_ok
+     \ extra=row[jkv]
+     ^ http_foot/action
+     = kvs [(mesa_chat/kv_b "ok" ./true)].weld(extra)
+     | ./reply (:/json_resp 200 (json_mod/show (json/obj kvs)))
+
+   + commit_finish
+     \ extra=row[jkv] reply=feet/result/committed
+     ^ http_foot/action
+     ? reply.err
+       > {./some why=_} (:/json_err 409 (http_foot/reason why))
+       > ./none (:/json_ok extra)
+
+   + snap_json
+     \ kvs=row[jkv]
+     ^ http_foot/answer
+     | :/json_resp 200 (json_mod/show (json/obj kvs))
+
+   + answer_kvs
+     \ ans=http_foot/answer
+     ^ either[http_foot/action row[jkv]]
+     > resp=http_response ans (./err (:/json_err 500 "snapshot error"))
+     ? (ne resp.status 200) (./err (./reply resp))
+     > {./some kvs=_} (mesa_chat/parse_obj (str/from_atom resp.body))
+       | ./err (:/json_err 500 "bad snapshot payload")
+     | ./ok kvs
+
+   ' --- POST /mesa-chat/api/send ---
+
+   + send_probe
+     \ self=iota peer=iota st=namespace
+     ^ http_foot/answer
+     = rp=path [self 'our peer]
+       cp=path [self 'our peer 'chat]
+       mp=path [self 'our peer 'chat 'm]
+       seq     | mesa_chat/next_seq_in mp st
+     | :/snap_json
+       [(mesa_chat/kv_b "lr" (mesa_chat/is_live rp st))
+        (mesa_chat/kv_b "lc" (mesa_chat/is_live cp st))
+        (mesa_chat/kv_b "lm" (mesa_chat/is_live mp st))
+        (mesa_chat/kv_n "seq" seq)]
+
+   + req_peer
+     \ kvs=row[jkv]
+     ^ maybe[iota]
+     | mesa_chat/parse_peer (mesa_chat/jstr "peer" kvs)
+
+   + handle_send
+     \ self=iota req_body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     > {./some peer=_} (:/req_peer kvs)
+       | :/json_err 400 "valid peer id required"
+     = body  | mesa_chat/jstr "body" kvs
+       reply | mesa_chat/jstr "reply" kvs
+     ? (or (eq body.len 0) (gt body.len 4096))
+       | :/json_err 400 "message body must be 1..4096 bytes"
+     ? (gt reply.len 128) (:/json_err 400 "reply id too long")
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       > {./ok sk=_} (:/answer_kvs ans) (:/json_err 500 "plan failed")
+       = lr  | mesa_chat/jbool "lr" ./false sk
+         lc  | mesa_chat/jbool "lc" ./false sk
+         lm  | mesa_chat/jbool "lm" ./false sk
+         seq | mesa_chat/jnat "seq" 1 sk
+       = built
+         | mesa_chat/build_send_cmds self peer body reply now seq
+           lr lc lm
+       ? built
+         > {./err why=_} (:/json_err 400 why)
+         > {./ok plan=_}
+           = ex
+             [(mesa_chat/kv_s "id" plan.id)
+              (mesa_chat/kv_n "ts" plan.ts)
+              (mesa_chat/kv_n "seq" plan.seq)]
+           | ./commit ./none plan.cmds (:/commit_finish ex)
+     | ./after (./snapshot (:/send_probe self peer)) next
+
+   ' --- POST /mesa-chat/api/peer/add ---
+
+   + add_peer_probe
+     \ self=iota peer=iota st=namespace
+     ^ http_foot/answer
+     = vp=path [self 'io 'groundwire 'verify peer]
+       cp=path [self 'io 'mesa peer]
+       rp=path [self 'our peer]
+       mp=path [self 'app 'mesa_chat 'peers peer]
+     | :/snap_json
+       [(mesa_chat/kv_b "lv" (mesa_chat/is_live vp st))
+        (mesa_chat/kv_b "lc" (mesa_chat/is_live cp st))
+        (mesa_chat/kv_b "lr" (mesa_chat/is_live rp st))
+        (mesa_chat/kv_b "lm" (mesa_chat/is_live mp st))]
+
+   + handle_add_peer
+     \ self=iota req_body=str
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     ? (mesa_chat/parse_add_peer kvs)
+       > {./err why=_} (:/json_err 400 why)
+       > {./ok req=_}
+         ? (mesa_chat/same_seg self req.peer)
+           | :/json_err 400 "cannot add self as a peer"
+         = next
+           \ ans=http_foot/answer
+           ^ http_foot/action
+           > {./ok sk=_} (:/answer_kvs ans)
+             | :/json_err 500 "plan failed"
+           = lv   | mesa_chat/jbool "lv" ./false sk
+             lc   | mesa_chat/jbool "lc" ./false sk
+             lr   | mesa_chat/jbool "lr" ./false sk
+             lm   | mesa_chat/jbool "lm" ./false sk
+             cmds | mesa_chat/build_add_peer_cmds self req lv lc lr lm
+             pid  | mesa_chat/show_iota req.peer
+             k1   | mesa_chat/kv_s "peer" pid
+             k2   | mesa_chat/kv_b "verify_only" req.verify_only
+           | ./commit ./none cmds (:/commit_finish [k1 k2])
+         | ./after (./snapshot (:/add_peer_probe self req.peer)) next
+
+   ' --- POST /mesa-chat/api/peer/accept-knock ---
+
+   + accept_knock_probe
+     \ self=iota peer=iota st=namespace
+     ^ http_foot/answer
+     = kp=path [self 'io 'mesa peer 'knock]
+     > {./some kr=_} (mesa_chat/rec_at kp st)
+       | :/err_resp 404 "no pending knock"
+     = key  kr.nat_at('/key 0)
+       host kr.txt_at('/host)
+       port kr.nat_at('/port 0)
+       life kr.nat_at('/life 1)
+       pass kr.nat_at('/pass 0)
+     ? (or (eq key 0) (or (eq host.len 0) (eq port 0)))
+       | :/err_resp 400 "incomplete knock"
+     = cp=path [self 'io 'mesa peer]
+       rp=path [self 'our peer]
+       mp=path [self 'app 'mesa_chat 'peers peer]
+     | :/snap_json
+       [(mesa_chat/kv_s "key" (nat/show key))
+        (mesa_chat/kv_s "host" host)
+        (mesa_chat/kv_n "port" port)
+        (mesa_chat/kv_n "life" life)
+        (mesa_chat/kv_s "pass" (mesa_chat/bar_hex pass))
+        (mesa_chat/kv_b "lc" (mesa_chat/is_live cp st))
+        (mesa_chat/kv_b "lr" (mesa_chat/is_live rp st))
+        (mesa_chat/kv_b "lm" (mesa_chat/is_live mp st))]
+
+   + handle_accept_knock
+     \ self=iota req_body=str
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     > {./some peer=_} (:/req_peer kvs)
+       | :/json_err 400 "valid peer id required"
+     = alias (mesa_chat/jstr "alias" kvs).trim_ascii
+     ? (gt alias.len 64) (:/json_err 400 "alias exceeds 64 bytes")
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (:/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = key    (nat/parse (mesa_chat/jstr "key" sk)).fall(0)
+             host   | mesa_chat/jstr "host" sk
+             port   | mesa_chat/jnat "port" 0 sk
+             life   | mesa_chat/jnat "life" 1 sk
+             pass_s | mesa_chat/jstr "pass" sk
+             pass   (mesa_chat/parse_pass pass_s).fall(0)
+             lc     | mesa_chat/jbool "lc" ./false sk
+             lr     | mesa_chat/jbool "lr" ./false sk
+             lm     | mesa_chat/jbool "lm" ./false sk
+           = cmds
+             | mesa_chat/build_accept_knock_cmds self peer key host
+               port life pass alias lc lr lm
+           = ex [(mesa_chat/kv_s "peer" (mesa_chat/show_iota peer))]
+           | ./commit ./none cmds (:/commit_finish ex)
+     | ./after (./snapshot (:/accept_knock_probe self peer)) next
+
+   ' --- POST dismiss-knock & remove ---
+
+   + handle_cull_target
+     \ target=path missing_err=str
+     ^ http_foot/action
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (not (mesa_chat/is_live target st))
+         | :/err_resp 404 missing_err
+       | :/snap_json [(mesa_chat/kv_b "live" ./true)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (:/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok _}
+           = cmds [(task/vine target ./cull)]
+           | ./commit ./none cmds (:/commit_finish row[jkv]/empty)
+     | ./after (./snapshot probe) next
+
+   + handle_dismiss_knock
+     \ self=iota req_body=str
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     > {./some peer=_} (:/req_peer kvs)
+       | :/json_err 400 "valid peer id required"
+     = kp=path [self 'io 'mesa peer 'knock]
+     | :/handle_cull_target kp "no pending knock"
+
+   + handle_remove_peer
+     \ self=iota req_body=str
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     > {./some peer=_} (:/req_peer kvs)
+       | :/json_err 400 "valid peer id required"
+     = cp=path [self 'io 'mesa peer]
+     | :/handle_cull_target cp "peer not found"
+
+   ' --- POST /mesa-chat/api/peer/meta & /profile ---
+
+   + handle_peer_meta
+     \ self=iota req_body=str
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     > {./some peer=_} (:/req_peer kvs)
+       | :/json_err 400 "valid peer id required"
+     = has_a (mesa_chat/field_of "alias" kvs).is_some
+       alias (mesa_chat/jstr "alias" kvs).trim_ascii
+       has_r (mesa_chat/field_of "last_read" kvs).is_some
+       ts    | mesa_chat/jnat "last_read" 0 kvs
+     ? (gt alias.len 64) (:/json_err 400 "alias exceeds 64 bytes")
+     ? (not (or has_a has_r)) (:/json_err 400 "nothing to update")
+     = mp=path [self 'app 'mesa_chat 'peers peer]
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       | :/snap_json [(mesa_chat/kv_b "lm" (mesa_chat/is_live mp st))]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       > {./ok sk=_} (:/answer_kvs ans) (:/json_err 500 "plan failed")
+       = lm | mesa_chat/jbool "lm" ./false sk
+       = built
+         | mesa_chat/build_peer_meta_cmds self peer has_a alias has_r
+           ts lm
+       ? built
+         > {./err why=_} (:/json_err 400 why)
+         > {./ok cmds=_}
+           | ./commit ./none cmds (:/commit_finish row[jkv]/empty)
+     | ./after (./snapshot probe) next
+
+   + handle_profile
+     \ self=iota req_body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (mesa_chat/parse_obj req_body)
+       | :/json_err 400 "expected JSON object"
+     = name (mesa_chat/jstr "name" kvs).trim_ascii
+       bio  (mesa_chat/jstr "bio" kvs).trim_ascii
+     ? (gt name.len 64) (:/json_err 400 "name exceeds 64 bytes")
+     ? (gt bio.len 200) (:/json_err 400 "bio exceeds 200 bytes")
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       = pp=path [self 'our 'public]
+         cp=path [self 'our 'public 'chat]
+         fp=path [self 'our 'public 'chat 'profile]
+       | :/snap_json
+         [(mesa_chat/kv_b "lp" (mesa_chat/is_live pp st))
+          (mesa_chat/kv_b "lc" (mesa_chat/is_live cp st))
+          (mesa_chat/kv_b "lf" (mesa_chat/is_live fp st))]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       > {./ok sk=_} (:/answer_kvs ans) (:/json_err 500 "plan failed")
+       = lp | mesa_chat/jbool "lp" ./false sk
+         lc | mesa_chat/jbool "lc" ./false sk
+         lf | mesa_chat/jbool "lf" ./false sk
+       ? (mesa_chat/build_profile_cmds self name bio now lp lc lf)
+         > {./err why=_} (:/json_err 400 why)
+         > {./ok cmds=_}
+           | ./commit ./none cmds (:/commit_finish row[jkv]/empty)
+     | ./after (./snapshot probe) next
+
+   ' --- Static assets & routing ---
+
+   + file_fallback
+     \ files=row[{* str nat}] leaf=str
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (eq i files.len) ./none
+     = {* k=_ b=_} files.at(i)
+     ? (equal[str] k leaf) (./some b)
+     | _ i.inc
+
+   + serve_asset
+     \ self=iota files=row[{* str nat}] leaf=str mime=nat
+     ^ http_foot/action
+     = home=path [self 'io 'fs 'mesa_chat]
+     = read
+       \ st=namespace
+       ^ http_foot/answer
+       ? (mount_assets/read home leaf st)
+         > {./some b=_} (http_foot/action/bytes 200 b mime)
+         > ./none
+           ? (:/file_fallback files leaf)
+             > {./some b=_} (http_foot/action/bytes 200 b mime)
+             > ./none (http_driver/response 404 "Asset not found")
+     | ./snapshot read
+
+   + dispatch_post
+     \ self=iota url=str body=str now=nat
+     ^ http_foot/action
+     ? (equal[str] url "/mesa-chat/api/send")
+       | :/handle_send self body now
+     ? (equal[str] url "/mesa-chat/api/peer/add")
+       | :/handle_add_peer self body
+     ? (equal[str] url "/mesa-chat/api/peer/accept-knock")
+       | :/handle_accept_knock self body
+     ? (equal[str] url "/mesa-chat/api/peer/dismiss-knock")
+       | :/handle_dismiss_knock self body
+     ? (equal[str] url "/mesa-chat/api/peer/remove")
+       | :/handle_remove_peer self body
+     ? (equal[str] url "/mesa-chat/api/peer/meta")
+       | :/handle_peer_meta self body
+     ? (equal[str] url "/mesa-chat/api/profile")
+       | :/handle_profile self body now
+     | :/json_err 404 "Unknown API route"
+
+   + is_index_url
+     \ url=str
+     ^ bool
+     ? (equal[str] url "/mesa-chat") ./true
+     ? (equal[str] url "/mesa-chat/") ./true
+     | equal[str] url "/mesa-chat/index.html"
+
+   + dispatch_get
+     \ self=iota files=row[{* str nat}] url=str
+     ^ http_foot/action
+     ? (equal[str] url "/mesa-chat/api/state")
+       = snap
+         \ st=namespace
+         ^ {* nat str}
+         (* 200 (mesa_chat/state_json st))
+       | http_foot/json_snapshot snap
+     ? (:/is_index_url url)
+       | :/serve_asset self files "index.html"
+         "text/html; charset=utf-8"
+     ? (equal[str] url "/mesa-chat/style.css")
+       | :/serve_asset self files "style.css"
+         "text/css; charset=utf-8"
+     ? (equal[str] url "/mesa-chat/app.js")
+       | :/serve_asset self files "app.js"
+         "text/javascript; charset=utf-8"
+     | ./reply (http_driver/response 404 "Not found")
+
+   + http
+     \ files=row[{* str nat}] state=namespace
+     ^ http_foot/config
+     = self state.self
+     = plan
+       \ req=http_foot/request now=nat
+       ^ http_foot/action
+       = url (str/split_byte 63 req.target).at(0)
+       ? (equal[str] req.method "GET")
+         | :/dispatch_get self files url
+       ? (equal[str] req.method "POST")
+         | :/dispatch_post self url req.body now
+       | ./reply (http_driver/response 405 "GET or POST required")
+     | http_foot/add_routes [(http_foot/route "/mesa-chat" plan)]
+       http_foot/empty
