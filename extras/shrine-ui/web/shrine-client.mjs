@@ -1,0 +1,440 @@
+/**
+ * Shrine Reactive Client Engine (`shrine-client.mjs`).
+ *
+ * Bridges Foil 1.0's declarative VDOM JSON (`ui/node`) into our React-equivalent
+ * `vdom.mjs` reconciler, automatically managing:
+ *   - Shared Web Worker pool (`wisp.wasm`)
+ *   - Zero-boilerplate tab-local client slots (`ui-bind`, `ui-set`, `ui-fields`, `ui-clear`)
+ *   - 0ms optimistic local WASM execution (`is_server: 0`)
+ *   - Authoritative server commits (`POST /api/app/:id/act`)
+ *   - Automatic rollback on server rejection (HTTP 400 -> restore canonical state + inline error)
+ *   - Live multi-client SSE synchronization (`GET /api/app/:id/stream`)
+ */
+
+import { h, Fragment, useEffect, useRef, useState } from "./vdom.mjs";
+import { parseActionSpec, parseSetSpec } from "./protocol.mjs";
+
+// ── Shared WASM Worker Bridge ──────────────────────────────────────────
+
+class WasmRuntime {
+  constructor() {
+    this.worker = null;
+    this.readyPromise = null;
+    this.reqId = 0;
+    this.pending = new Map();
+    this.bootInfo = null;
+  }
+
+  ensureBoot() {
+    if (this.readyPromise) return this.readyPromise;
+    this.worker = new Worker("./shrine-worker.mjs", { type: "module" });
+    this.readyPromise = new Promise((resolve, reject) => {
+      this.worker.onmessage = (ev) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "ready") {
+          this.bootInfo = msg;
+          resolve(msg);
+          return;
+        }
+        if (msg.type === "boot-error") {
+          reject(new Error(msg.error));
+          return;
+        }
+        if (msg.type === "result") {
+          const entry = this.pending.get(msg.id);
+          if (entry) {
+            this.pending.delete(msg.id);
+            entry.resolve({ ok: msg.ok, elapsedMs: msg.elapsedMs, data: msg.data });
+          }
+        }
+      };
+      this.worker.onerror = (e) => reject(new Error(e.message || "Worker error"));
+      this.worker.postMessage({ type: "boot" });
+    });
+    return this.readyPromise;
+  }
+
+  async render(payload) {
+    await this.ensureBoot();
+    const id = ++this.reqId;
+    return new Promise((resolve) => {
+      this.pending.set(id, { resolve });
+      this.worker.postMessage({ type: "render", id, payload });
+    });
+  }
+}
+
+export const wasmRuntime = new WasmRuntime();
+
+// ── Foil VDOM JSON -> vdom.mjs VNode Translator ────────────────────────
+
+function parseSelector(sel) {
+  const s = String(sel || "div");
+  const parts = s.match(/([.#]?[^.#]+)/g) || ["div"];
+  let tag = "div";
+  let id = "";
+  const classes = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.startsWith("#")) id = p.slice(1);
+    else if (p.startsWith(".")) classes.push(p.slice(1));
+    else if (i === 0) tag = p;
+  }
+  return { tag, id, className: classes.join(" ") };
+}
+
+function foilNodeToVNode(node, ctx) {
+  if (!node) return null;
+  if (node.t === "txt") return node.s;
+  if (node.t === "frag") {
+    return h(Fragment, null, ...(node.k || []).map((c) => foilNodeToVNode(c, ctx)));
+  }
+  if (node.t !== "el") return null;
+
+  const { tag, id, className } = parseSelector(node.s);
+  const props = {};
+  if (id) props.id = id;
+  if (className) props.className = className;
+
+  const rawProps = Object.fromEntries(node.p || []);
+
+  // Pass standard HTML/SVG attributes + key
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (
+      k === "on-click" ||
+      k === "on-change" ||
+      k === "on-submit" ||
+      k === "ui-bind" ||
+      k === "ui-set" ||
+      k === "ui-fields" ||
+      k === "ui-clear"
+    ) {
+      continue;
+    }
+    if (k === "key") {
+      props.key = v;
+    } else if (k === "disabled" || k === "checked") {
+      props[k] = v === "1" || v === "true";
+    } else {
+      props[k] = v;
+    }
+  }
+
+  // Zero-boilerplate client-bound input/textarea/search
+  if ("ui-bind" in rawProps) {
+    const slot = rawProps["ui-bind"];
+    props.value = ctx.getSlot(slot, rawProps.value ?? "");
+    props.onInput = (e) => {
+      ctx.setSlot(slot, e.target.value);
+    };
+  }
+
+  // Local client-only slot click mutation (0ms, zero network)
+  if ("ui-set" in rawProps && !("on-submit" in rawProps)) {
+    const pairs = parseSetSpec(rawProps["ui-set"]);
+    props.onClick = (e) => {
+      e.preventDefault();
+      ctx.setSlots(pairs);
+    };
+  }
+
+  // Shared authoritative action on click (0ms optimistic WASM -> server commit/rollback)
+  if ("on-click" in rawProps) {
+    const spec = parseActionSpec(rawProps["on-click"]);
+    props.onClick = (e) => {
+      e.preventDefault();
+      ctx.dispatch(spec.op, spec.arg, []);
+    };
+  }
+
+  // Shared authoritative action on checkbox change
+  if ("on-change" in rawProps) {
+    const spec = parseActionSpec(rawProps["on-change"]);
+    props.onChange = () => {
+      ctx.dispatch(spec.op, spec.arg, []);
+    };
+  }
+
+  // Form collecting named client slots -> shared authoritative action
+  if ("on-submit" in rawProps) {
+    const spec = parseActionSpec(rawProps["on-submit"]);
+    const fields = (rawProps["ui-fields"] || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const shouldClear = rawProps["ui-clear"] === "1";
+    const afterSet = rawProps["ui-set"] ? parseSetSpec(rawProps["ui-set"]) : null;
+
+    props.onSubmit = (e) => {
+      e.preventDefault();
+      const args = fields.map((slot) => ctx.readFieldValue(slot));
+      const postLocal = [];
+      if (shouldClear) {
+        // Clear draft slots (keep persistent author slot like "who" if multi-field!)
+        if (fields.length === 1) {
+          postLocal.push([fields[0], ""]);
+        } else {
+          // Clear the last field (e.g. "draft" in ["who", "draft"])
+          postLocal.push([fields[fields.length - 1], ""]);
+        }
+      }
+      if (afterSet) postLocal.push(...afterSet);
+      ctx.dispatch(spec.op, spec.arg, args, postLocal);
+    };
+  }
+
+  const kids = (node.k || []).map((c) => foilNodeToVNode(c, ctx));
+  return h(tag, props, ...kids);
+}
+
+// ── Live Reactive Shrine App Component ─────────────────────────────────
+
+export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, onLog, apiRef }) {
+  const [vdom, setVdom] = useState(null);
+  const [meta, setMeta] = useState({ version: 0, pending: 0, wasmMs: 0, connected: false, error: "" });
+
+  const stateRef = useRef({
+    serverVersion: 0,
+    serverActions: [],
+    optimistic: [], // [{ id, action }]
+    slots: {},
+    err: "",
+    renderSeq: 0,
+    unmounted: false,
+  });
+
+  const delayRef = useRef(delayMs);
+  delayRef.current = delayMs;
+  const logRef = useRef(onLog);
+  logRef.current = onLog;
+
+  function log(kind, text) {
+    logRef.current?.({
+      ts: new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      client: clientLabel,
+      appId,
+      kind,
+      text,
+    });
+  }
+
+  async function rerenderWasm(reason = "local") {
+    const st = stateRef.current;
+    const seq = ++st.renderSeq;
+    const allActions = [...st.serverActions, ...st.optimistic.map((o) => o.action)];
+    const res = await wasmRuntime.render({
+      appId,
+      mode: "render",
+      pending: st.optimistic.length > 0,
+      err: st.err,
+      slots: st.slots,
+      actions: allActions,
+    });
+    if (st.unmounted || seq !== st.renderSeq) return res;
+    if (res.ok && res.data?.vdom) {
+      setVdom(res.data.vdom);
+      setMeta((m) => ({
+        ...m,
+        version: st.serverVersion,
+        pending: st.optimistic.length,
+        wasmMs: res.elapsedMs,
+        error: res.data.err || st.err,
+      }));
+      if (reason !== "typing") {
+        log("wasm", `wisp.wasm rendered ${appId} (${reason}) in ${res.elapsedMs}ms`);
+      }
+    } else {
+      setMeta((m) => ({ ...m, error: res.data?.error || "WASM render failed" }));
+    }
+    return res;
+  }
+
+  async function dispatch(op, arg = "", args = [], postLocalSlots = []) {
+    const st = stateRef.current;
+    const prevSlots = { ...st.slots };
+    const tempId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const optAction = {
+      now: Math.floor(Date.now() / 1000),
+      is_server: 0,
+      op,
+      arg: String(arg ?? ""),
+      args: (args || []).map(String),
+    };
+
+    // 1. Apply local UI transitions & optimistic action at 0ms in wisp.wasm!
+    st.err = "";
+    for (const [k, v] of postLocalSlots) st.slots[k] = v;
+    st.optimistic = [...st.optimistic, { id: tempId, action: optAction }];
+    log("optimistic", `0ms optimistic "${op}"${arg ? ` (${arg})` : ""} — running Foil in wisp.wasm`);
+    const optRes = await rerenderWasm(`optimistic:${op}`);
+
+    // If even client-side Foil validation rejected it (e.g. empty input), don't bother server
+    if (optRes?.data?.err) {
+      st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
+      st.slots = prevSlots;
+      st.err = optRes.data.err;
+      log("client-reject", `Client Foil guard rejected "${op}": ${optRes.data.err}`);
+      await rerenderWasm("client-guard");
+      return;
+    }
+
+    // 2. Send authoritative action to native Wisp server
+    try {
+      const resp = await fetch(`/api/app/${encodeURIComponent(appId)}/act`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          op,
+          arg: String(arg ?? ""),
+          args: (args || []).map(String),
+          delayMs: delayRef.current,
+        }),
+      });
+      const data = await resp.json();
+      if (st.unmounted) return;
+
+      st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
+
+      if (!resp.ok || !data.ok) {
+        // AUTOMATIC ROLLBACK! Restore canonical server state + surface server error!
+        st.serverVersion = data.version ?? st.serverVersion;
+        if (Array.isArray(data.actions)) st.serverActions = data.actions;
+        st.err = data.error || "Server rejected action";
+        log("rollback", `SERVER REJECTED "${op}" (${data.serverMs ?? 0}ms) → rolled back automatically: "${st.err}"`);
+        await rerenderWasm("rollback");
+        return;
+      }
+
+      if (data.version >= st.serverVersion) {
+        st.serverVersion = data.version;
+        st.serverActions = data.actions;
+      }
+      st.err = "";
+      log("commit", `Server committed "${op}" → v${data.version} (native wisp ${data.serverMs}ms)`);
+      await rerenderWasm(`commit:v${data.version}`);
+    } catch (err) {
+      if (st.unmounted) return;
+      st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
+      st.err = `Network error: ${err.message}`;
+      log("rollback", `Network failure → rolled back "${op}"`);
+      await rerenderWasm("net-err");
+    }
+  }
+
+  // Expose imperative handle for Studio demo buttons (e.g. rollback test)
+  useEffect(() => {
+    if (apiRef) {
+      apiRef.current = { dispatch, rerenderWasm };
+    }
+    return () => {
+      if (apiRef) apiRef.current = null;
+    };
+  });
+
+  // Subscribe to SSE live sync stream whenever appId changes
+  useEffect(() => {
+    const st = stateRef.current;
+    st.unmounted = false;
+    st.serverVersion = 0;
+    st.serverActions = [];
+    st.optimistic = [];
+    st.slots = {};
+    st.err = "";
+    setVdom(null);
+
+    let es = null;
+    let cancelled = false;
+
+    async function connect() {
+      await wasmRuntime.ensureBoot();
+      if (cancelled) return;
+      es = new EventSource(`/api/app/${encodeURIComponent(appId)}/stream`);
+      es.addEventListener("sync", (ev) => {
+        if (cancelled) return;
+        const msg = JSON.parse(ev.data);
+        if (msg.version >= st.serverVersion || msg.reset || msg.init) {
+          const changed = msg.version !== st.serverVersion || msg.init || msg.reset;
+          st.serverVersion = msg.version;
+          st.serverActions = msg.actions || [];
+          if (msg.reset) {
+            st.optimistic = [];
+            st.err = "";
+          }
+          setMeta((m) => ({ ...m, connected: true, version: msg.version }));
+          if (changed) {
+            const label = msg.init ? `SSE connected (v${msg.version})` : msg.reset ? `SSE reset (v${msg.version})` : `SSE sync v${msg.version} (${msg.lastOp || "update"})`;
+            log("sse", label);
+            rerenderWasm(msg.init ? "init" : "sse-sync");
+          }
+        }
+      });
+      es.onerror = () => {
+        if (!cancelled) setMeta((m) => ({ ...m, connected: false }));
+      };
+    }
+
+    connect().catch((err) => {
+      if (!cancelled) setMeta((m) => ({ ...m, error: err.message }));
+    });
+
+    return () => {
+      cancelled = true;
+      st.unmounted = true;
+      if (es) es.close();
+    };
+  }, [appId]);
+
+  const ctx = {
+    getSlot(slot, fallback) {
+      const st = stateRef.current;
+      return slot in st.slots ? st.slots[slot] : fallback;
+    },
+    readFieldValue(slot) {
+      const st = stateRef.current;
+      if (slot in st.slots) return st.slots[slot];
+      // Default seeded values (e.g. "who" defaults to "bob" if untouched)
+      if (slot === "who") return "bob";
+      return "";
+    },
+    setSlot(slot, val) {
+      const st = stateRef.current;
+      st.slots[slot] = val;
+      if (st.err) st.err = "";
+      rerenderWasm("typing");
+    },
+    setSlots(pairs) {
+      const st = stateRef.current;
+      for (const [k, v] of pairs) st.slots[k] = v;
+      if (st.err) st.err = "";
+      rerenderWasm("local-ui");
+    },
+    dispatch,
+  };
+
+  return h(
+    "div",
+    { className: "client-pane", "data-client": clientLabel },
+    h(
+      "div",
+      { className: "client-pane-bar" },
+      h("span", { className: "client-pane-name" }, clientLabel),
+      h(
+        "div",
+        { className: "client-pane-pills" },
+        h(
+          "span",
+          { className: meta.connected ? "pill pill-ok" : "pill pill-warn" },
+          meta.connected ? `SSE live · v${meta.version}` : "Connecting…",
+        ),
+        meta.pending > 0
+          ? h("span", { className: "pill pill-opt" }, `Optimistic (${meta.pending} in flight)`)
+          : null,
+        h("span", { className: "pill pill-dim" }, `WASM ${meta.wasmMs}ms`),
+      ),
+    ),
+    vdom
+      ? foilNodeToVNode(vdom, ctx)
+      : h("div", { className: "app-card loading-card" }, "Booting wisp.wasm & syncing state…"),
+  );
+}

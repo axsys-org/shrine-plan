@@ -1,0 +1,173 @@
+;;;; Universal Multi-App Shrine Reactive UI Host (Reaver -> one tiny portable .plan closure).
+;;;;
+;;;; Compiles ALL Foil 1.0 `ui/app` modules listed in `target_apps.txt` ONCE at
+;;;; build time (sharing pre-system + ui.foil!) and pins ONLY each app's
+;;;; [id title init step view] plus `ui/to_json` and `ui/to_html`, dropping the
+;;;; entire Foil compiler from the output closure!
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind publication (#module foil-publication))
+(#bind context (#module foil-context))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind subject (#module foil-subject))
+(#bind json (#module wire-json))
+
+(define (split-byte sep s)
+  (define n (Bytes s))
+  (define (go start i acc)
+    (If (Ge i n)
+      (snoc (LoadVar start (Sub i start) s) acc)
+      (If (Eq sep (Load8 i s))
+        (go (Inc i) (Inc i) (snoc (LoadVar start (Sub i start) s) acc))
+        (go start (Inc i) acc))))
+  (If (Eq n 0) [] (go 0 0 [])))
+
+(define target-mods
+  (filter (lambda (s) (Gt (Bytes s) 0))
+    (split-byte 10 (read-text-file "target_apps.txt"))))
+
+(define compiler (Pin driver:compile-with))
+(define pre-system-plan
+  (publication:prepare-system compiler source:read-module bootstrap:system-roots))
+(define pre-system
+  (publication:compile pre-system-plan driver:empty-foil-cache))
+(define pre-pub-key
+  (context:publication-key (publication:compilation-context pre-system-plan)))
+
+(define (app-root images mod)
+  (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
+  (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+    (Weld [["x" 17] ["ts" "shrine-ui"]] (source:module-segments mod))))
+
+(define app-plan
+  (source:prepare-publication
+    pre-pub-key compiler (app-root (_2 pre-system)) (_2 pre-system) (lambda (p) 0) target-mods))
+(define app-code
+  (publication:compile app-plan driver:empty-foil-cache))
+
+(define (extract-app mod)
+  (define pair (find (lambda (p) (Equal mod (_0 p))) (_2 app-code)))
+  (define perc (Unpin (_1 (_0 pair))))
+  (define sut (driver:perc-subject perc))
+  (define val (DeepSeq perc (driver:source-entry-val ["app"] sut)))
+  [mod (Ix 0 val) (Ix 1 val) (Ix 2 val) (Ix 3 val)])
+
+(define compiled-apps (Pin (map extract-app target-mods)))
+
+(define ui-perc
+  (Unpin (_1 (_0 (find (lambda (p) (Equal "ui" (_0 p))) (_2 app-code))))))
+(define ui-sut (driver:perc-subject ui-perc))
+(define ui-to-json (Pin (DeepSeq ui-perc (driver:source-entry-val ["ui" "to_json"] ui-sut))))
+(define ui-to-html (Pin (DeepSeq ui-perc (driver:source-entry-val ["ui" "to_html"] ui-sut))))
+
+;; --- Lightweight runtime request parser & action replay ---
+
+(define (unescape-nl s)
+  (define parts (split-byte 30 s))
+  (define (go i acc)
+    (If (Ge i (Sz parts)) acc
+      (go (Inc i) (strWeld (strWeld acc 10) (Ix i parts)))))
+  (If (Le (Sz parts) 1) s (go 1 (Ix 0 parts))))
+
+(define (parse-nat-str s)
+  (define n (Bytes s))
+  (define (go i acc)
+    (If (Ge i n) acc
+      (let ((c (Load8 i s)))
+        (If (And (Ge c 48) (Le c 57))
+          (go (Inc i) (Add (Mul acc 10) (Sub c 48)))
+          acc))))
+  (go 0 0))
+
+(define (replay-actions step init-state action-lines)
+  (define (go i st err acc)
+    (If (Ge i (Sz action-lines))
+      [st err acc]
+      (let* ((parts (split-byte 9 (Ix i action-lines)))
+             (now-n (parse-nat-str (If (Gt (Sz parts) 0) (Ix 0 parts) "0")))
+             (is-srv (If (And (Gt (Sz parts) 1) (Equal "1" (Ix 1 parts))) 1 0))
+             (op (If (Gt (Sz parts) 2) (Ix 2 parts) ""))
+             (arg (unescape-nl (If (Gt (Sz parts) 3) (Ix 3 parts) "")))
+             (args-raw (If (Gt (Sz parts) 4) (Ix 4 parts) ""))
+             (args (If (Eq 0 (Bytes args-raw)) [] (map unescape-nl (split-byte 31 args-raw))))
+             (ev [op arg args now-n is-srv])
+             (res (step ev st)))
+        (If (And (IsApp res) (Eq "ok" (Hd res)))
+          (go (Inc i) (_0 res) "" (Inc acc))
+          (go (Inc i) st (If (IsApp res) (_0 res) "action failed") acc)))))
+  (go 0 init-state "" 0))
+
+(define (parse-bag-slots lines start count)
+  (define (go i acc)
+    (If (Ge i count) acc
+      (let* ((line (Ix (Add start i) lines))
+             (parts (split-byte 9 line))
+             (k (If (Gt (Sz parts) 0) (Ix 0 parts) ""))
+             (v (unescape-nl (If (Gt (Sz parts) 1) (Ix 1 parts) ""))))
+        (go (Inc i) (snoc [k v] acc)))))
+  (go 0 []))
+
+(define (find-app id apps)
+  (define (go i)
+    (If (Ge i (Sz apps)) 0
+      (let ((a (Ix i apps)))
+        (If (Equal id (Ix 0 a)) a (go (Inc i))))))
+  (go 0))
+
+(define (main args)
+  (define raw (read-text-file "ui_req.txt"))
+  (define lines (split-byte 10 raw))
+  (define app-id (If (Gt (Sz lines) 0) (Ix 0 lines) ""))
+  (define mode (If (Gt (Sz lines) 1) (Ix 1 lines) "render"))
+  (define flag-parts (split-byte 9 (If (Gt (Sz lines) 2) (Ix 2 lines) "")))
+  (define pending (If (And (Gt (Sz flag-parts) 1) (Equal "1" (Ix 1 flag-parts))) 1 0))
+  (define init-err (unescape-nl (If (Gt (Sz flag-parts) 2) (Ix 2 flag-parts) "")))
+  (define n-slots (parse-nat-str (If (Gt (Sz lines) 3) (Ix 3 lines) "0")))
+  (define slots (parse-bag-slots lines 4 n-slots))
+  (define act-hdr (Add 4 n-slots))
+  (define n-acts (parse-nat-str (If (Gt (Sz lines) act-hdr) (Ix act-hdr lines) "0")))
+  (define act-lines (Slice (Inc act-hdr) n-acts lines))
+
+  (define entry (find-app app-id (Unpin compiled-apps)))
+  (define body
+    (If (IsNat entry)
+      (json:jobj [["ok" "false"] ["error" (json:jq (strWeld "Unknown app: " app-id))]])
+      (let* ((title (Ix 1 entry))
+             (app-init (Ix 2 entry))
+             (app-step (Ix 3 entry))
+             (app-view (Ix 4 entry))
+             (replayed (replay-actions app-step app-init act-lines))
+             (final-st (Ix 0 replayed))
+             (step-err (Ix 1 replayed))
+             (accepted (Ix 2 replayed))
+             (eff-err (If (Gt (Bytes step-err) 0) step-err init-err))
+             (bag [slots eff-err pending]))
+        (If (Equal mode "validate")
+          (json:jobj
+            [["ok" (If (Eq 0 (Bytes step-err)) "true" "false")]
+             ["error" (json:jq step-err)]
+             ["accepted" (showNat accepted)]])
+          (let* ((tree (app-view final-st bag))
+                 (vdom-s ((Unpin ui-to-json) tree)))
+            (If (Equal mode "ssr")
+              (json:jobj
+                [["ok" "true"]
+                 ["title" (json:jq title)]
+                 ["err" (json:jq eff-err)]
+                 ["accepted" (showNat accepted)]
+                 ["html" (json:jq ((Unpin ui-to-html) tree))]
+                 ["vdom" vdom-s]])
+              (json:jobj
+                [["ok" "true"]
+                 ["title" (json:jq title)]
+                 ["err" (json:jq eff-err)]
+                 ["accepted" (showNat accepted)]
+                 ["vdom" vdom-s]])))))))
+  (Seq (Output (text-to-bignat body)) 0))
+
+(#export main compiled-apps ui-to-json ui-to-html)
