@@ -289,12 +289,7 @@ def prepare(root, work, check, cleanup, context):
         expect('all services restart with fresh host arguments', wait_marker() != first_marker, True)
         expect('source changes are published through the saved compiler hand',
                int(world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']) > publication, True)
-        # The start scans the mounts again and publishes the changed source. The routes follow the
-        # publication: the new answer is served without another start.
-        deadline = time.monotonic() + timeout
-        while world.get(f'/probe/ok?path=/{node}') != 'ok again' and time.monotonic() < deadline:
-            time.sleep(.1)
-        expect('a publication is served without another start', world.get(f'/probe/ok?path=/{node}'), 'ok again')
+        expect('the routes of this start serve until the next start', world.get(f'/probe/ok?path=/{node}'), 'ok')
         expect('resume does not run the old remount path', 'Remounted' in (changed / 'out.log').read_text(), False)
         expect('over the records as they were saved', world.read('/user/keep/one')['properties'].get('/n'), '1')
         publication = world.read('/io/fs/probe')['properties']['/sys/fs/source/publication']
