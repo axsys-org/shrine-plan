@@ -126,7 +126,7 @@ def create(extras, name, kind='grove', dependencies=(), terminal=False):
             (staged / 'cli.foil').write_text(terminal_template())
         (staged / 'mount.json').write_text(json.dumps(data, indent=2) + '\n')
         (staged / 'README.md').write_text(f'# {name}\n\nStart from the core checkout:\n\n'
-            f'```sh\nx/eden-host --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
+            f'```sh\nx/eden --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
             f'After editing registered source files: `x/reload-mount {name}`.\n'
             'Manifest registration changes require an Eden restart.\n')
         staged.rename(folder)

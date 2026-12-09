@@ -3,7 +3,7 @@
 local M = {}
 
 M.config = {
-  wire_enabled = false, -- opt in after starting x/repl or x/eden-host --wire-port
+  wire_enabled = false, -- opt in after starting x/repl or x/eden --wire-port
   host = "127.0.0.1",
   port = 8679,
   timeout = 120000,       -- milliseconds; first compilation can be slow

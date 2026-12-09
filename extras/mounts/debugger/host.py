@@ -1,50 +1,9 @@
-"""Build the debugger's assets beside their sources: the world reads this folder where it is."""
+"""Checks of the debugger mount against a running world. extras/x/bundles builds its assets."""
 import hashlib
 import json
-import os
 from pathlib import Path
-import subprocess
 import urllib.request
 import urllib.error
-
-
-def prepare(root, work, check, cleanup, context):
-    root = root.resolve()
-    scan(root, root)
-    return root, []
-
-
-BUILT = ('build.json', 'debug.js', 'debug.css', 'mash.js', 'components.css')
-_generations = {}
-_expected_assets = {}
-
-def scan(root, bag):
-    root = root.resolve()
-    global _expected_assets
-    key = str(bag.resolve())
-    digest = hashlib.sha256()
-    for path in sorted(root.iterdir()):
-        if path.is_file() and path.suffix in ('.js', '.css', '.mjs') and path.name not in BUILT:
-            digest.update(path.name.encode())
-            digest.update(path.read_bytes())
-    generation = digest.hexdigest()
-    if _generations.get(key) == generation:
-        return
-    env = dict(os.environ, DEBUG_OUTPUT_ROOT=str(bag))
-    env.pop('MASH_ROOT', None)
-    command = ['nix', '--extra-experimental-features', 'nix-command flakes',
-               'develop', '--no-update-lock-file', f'path:{root.parent.parent}#debugger',
-               '--command', 'node', str(root / 'build-debug.mjs')]
-    subprocess.run(command, env=env, check=True)
-    manifest = json.loads((bag / 'build.json').read_text())
-    expected = {'debug.js', 'debug.css', 'mash.js', 'components.css'}
-    if set(manifest['assets']) != expected:
-        raise RuntimeError('Incomplete debugger asset bundle')
-    for name, digest in manifest['assets'].items():
-        if hashlib.sha256((bag / name).read_bytes()).hexdigest() != digest:
-            raise RuntimeError('Invalid debugger asset: ' + name)
-    _generations[key] = generation
-    _expected_assets = manifest['assets']
 
 
 def check(url, node, timeout):
@@ -53,6 +12,7 @@ def check(url, node, timeout):
         with urllib.request.urlopen(url + '/debug-read/physical?pathKey=' + key + '&collection=children&limit=1', timeout=timeout) as response:
             value = json.load(response)
             return value['epoch'], value['total']
+    built = json.loads((Path(__file__).resolve().parent / 'build.json').read_text())['assets']
     before = checkpoint()
     with urllib.request.urlopen(url + '/debug/' + node + '/app/debug', timeout=timeout) as response:
         assert 'data-grove-contract="debugger/v1"' in response.read().decode()
@@ -60,7 +20,7 @@ def check(url, node, timeout):
                           ('debug-mash.js', 'mash.js'), ('debug-components.css', 'components.css')]:
         with urllib.request.urlopen(url + '/' + asset, timeout=timeout) as response:
             assert response.status == 200
-            assert hashlib.sha256(response.read()).hexdigest() == _expected_assets[source]
+            assert hashlib.sha256(response.read()).hexdigest() == built[source]
     for path in ('/debug/' + node, '/debug/' + node + '/log?limit=2',
                  *('/debug/' + node + '?scope=' + scope
                    for scope in ('workspace', 'outline', 'preview'))):

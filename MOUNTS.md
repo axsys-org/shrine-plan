@@ -12,15 +12,17 @@ transport. It only starts a world: it does not install a browser application,
 build browser assets, run a companion process, or check anything. Unregistered
 HTTP routes return 404.
 
-`x/eden-host` takes the same arguments and does the host work a mount needs
-around `x/eden`: the hooks of its `host` file (builds, companion processes,
-checks), `--check` and the editor wire (`--wire-port`).
+`extras/x/bundles` builds the JS and CSS that the debugger and Explorer mounts
+serve (a Nix build) and puts them beside their sources. Run it before a world
+has these mounts, and after you change their JS or CSS sources. `x/check-mounts`
+runs the checks of a mount's `host` file against a disposable world.
 
 ```sh
 x/eden
 x/list-mounts
-x/eden-host --mount debugger --mount srs
-x/eden-host --extras-root ../shrine-extras --mount explorer --mount codex
+extras/x/bundles
+x/eden --mount debugger --mount srs
+x/eden --extras-root ../shrine-extras --mount explorer
 ```
 
 Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
@@ -32,7 +34,7 @@ start.
 The namespace, history, cells and executable definitions are committed together
 through native `Save` before a write is acknowledged. Restarts reconnect I/O
 services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. `x/eden-host --check` uses a disposable world.
+replay completed work. `x/check-mounts` uses a disposable world.
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -129,7 +131,7 @@ x/add-file clockwork tests.foil --kind test
 x/add-file clockwork style.css --kind asset --url /clockwork/style.css
 x/list-mounts
 x/show-mount clockwork
-x/eden-host --mount clockwork --wire-port 8679
+x/eden --mount clockwork --wire-port 8679
 ```
 
 `create-mount` writes a manifest, a Foil module, a small Grove tree, and a README.
@@ -171,11 +173,10 @@ publication, and leaves the edited source on disk for repair. The response's
 reload in progress; inspect live status before retrying. Reload republishes
 definitions and assets; it does not rerun activation or migrate existing
 application instances. A changed `mount.json` is taken at the next start; a
-reload under a changed descriptor fails and keeps the last publication. A host
-`scan` hook (a build step) runs before each reload.
+reload under a changed descriptor fails and keeps the last publication.
 
 The standalone `x/repl --mount clockwork` server supports status and
-`save-mount --no-reload`; live reload requires `x/eden-host --wire-port`. The wire is a
+`save-mount --no-reload`; live reload requires `x/eden --wire-port`. The wire is a
 trusted local development interface, bound to `127.0.0.1`.
 
 For editor clients, requests are newline-terminated JSON, one per TCP connection:
@@ -198,7 +199,7 @@ Create a mount with a Foil terminal entrypoint and run it directly:
 
 ```sh
 x/create-mount clockwork --terminal
-x/eden-host --terminal clockwork --wire-port 8679
+x/eden --terminal clockwork --wire-port 8679
 ```
 
 The generated `cli.foil` is an echo loop using `(Input 4096)` and `Output`.
@@ -207,7 +208,7 @@ selects that mount and its dependencies automatically; `--mount` can select
 additional mounts. Arguments after `--` are passed as a `row[str]`:
 
 ```sh
-x/eden-host --terminal clockwork --wire-port 8679 -- campaign-one
+x/eden --terminal clockwork --wire-port 8679 -- campaign-one
 printf 'look\n' | x/eden --terminal clockwork
 ```
 
@@ -436,8 +437,8 @@ python3 x/eden-mounts-test.py
 python3 x/test_runner_tests.py
 x/check eden-mounts-tests eden-add-mount
 x/check foil:tests/source_mount foil:tests/files foil:tests/http_foot foil:tests/inspect_read
-x/eden-host --check
-x/eden-host --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check
+x/check mount:srs mount:mcp
+x/check-mounts --extras-root ../shrine-extras --mount debugger --mount srs --mount codex
 ```
 
 Application suites live in extras. Core Grove compiler tests use independent
@@ -540,7 +541,7 @@ HTML and attaches local selection/follow behavior. Its layout lives in
 for the namespace source.
 
 ```sh
-WISP=/path/to/wisp python3 x/eden-host --compiler none --mount goo-inspector --mount srs --port 8176
+WISP=/path/to/wisp python3 x/eden --compiler none --mount goo-inspector --mount srs --port 8176
 ```
 
 Open `/goo-inspector?path=/0x11/app/srs/cards` and select a child. Address changes,
@@ -561,7 +562,7 @@ for the matching Mash build, launch command, supported authoring model, and chec
 
 ### Goo moodboard
 
-`python3 x/eden-host --mount goo-moodboard --port 8135` serves `/goo-moodboard`:
+`python3 x/eden --mount goo-moodboard --port 8135` serves `/goo-moodboard`:
 notes, image references, and real live Goo subject presentations on the existing
 patch canvas. Positions and card content are typed namespace data, with ordinary
 Goo create/edit/delete forms and bound movement receipts. The default seed includes

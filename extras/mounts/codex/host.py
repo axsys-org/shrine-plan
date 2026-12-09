@@ -1,7 +1,6 @@
-"""Own the Codex companion lifetime; mounting source alone never runs it."""
+"""Checks of the Codex mount against a running world, with a fake app-server behind the bridge."""
 import importlib.util
-import os
-import shutil
+from pathlib import Path
 import sys
 import urllib.request
 import urllib.parse
@@ -9,21 +8,16 @@ import re
 import time
 
 
-def prepare(root, work, check, cleanup, context):
-    work.mkdir(parents=True)
+def stand_in(cleanup, node, timeout):
+    """Start the bridge over the fake Codex app-server. Answers the host arguments of the mount's service."""
+    root = Path(__file__).resolve().parent
     spec = importlib.util.spec_from_file_location('shrine_codex_bridge', root / 'codex_bridge.py')
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    executable = os.environ.get('CODEX_BIN', 'codex')
-    if not check and not shutil.which(executable):
-        raise RuntimeError('Codex executable missing; set CODEX_BIN')
-    command = ([sys.executable, str(root / 'codex_fake_server.py'), 'normal'] if check else
-               [executable, 'app-server', '--listen', 'stdio://'])
-    stderr = cleanup.enter_context((work / 'companion.log').open('w'))
-    bridge = module.Bridge(command, stderr=stderr, auth_timeout=context['timeout']).start()
+    bridge = module.Bridge([sys.executable, str(root / 'codex_fake_server.py'), 'normal'], auth_timeout=timeout).start()
     cleanup.callback(bridge.close)
-    return root, [str(bridge.port), bridge.token, '/' + context['node'] + '/io/codex']
+    return [str(bridge.port), bridge.token, '/' + node + '/io/codex']
 
 
 def check(url, node, timeout):
