@@ -1,4 +1,4 @@
-"""Build immutable assets beside links to the editable flat source bag."""
+"""Build the debugger's assets beside their sources: the world reads this folder where it is."""
 import hashlib
 import json
 import os
@@ -10,16 +10,11 @@ import urllib.error
 
 def prepare(root, work, check, cleanup, context):
     root = root.resolve()
-    work.mkdir(parents=True)
-    bag = work / 'bag'
-    bag.mkdir()
-    for source in root.iterdir():
-        if source.is_file() and source.name not in ('build.json', 'debug.js', 'debug.css', 'mash.js', 'components.css'):
-            (bag / source.name).symlink_to(source)
-    scan(root, bag)
-    return bag, []
+    scan(root, root)
+    return root, []
 
 
+BUILT = ('build.json', 'debug.js', 'debug.css', 'mash.js', 'components.css')
 _generations = {}
 _expected_assets = {}
 
@@ -29,7 +24,7 @@ def scan(root, bag):
     key = str(bag.resolve())
     digest = hashlib.sha256()
     for path in sorted(root.iterdir()):
-        if path.is_file() and path.suffix in ('.js', '.css', '.mjs'):
+        if path.is_file() and path.suffix in ('.js', '.css', '.mjs') and path.name not in BUILT:
             digest.update(path.name.encode())
             digest.update(path.read_bytes())
     generation = digest.hexdigest()

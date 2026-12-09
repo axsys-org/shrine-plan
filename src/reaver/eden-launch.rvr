@@ -1,0 +1,105 @@
+;;;; What the process of a new world runs. The launcher gives the facts of this
+;;;; start as one row and writes no program text. The world says how the start
+;;;; went in its own folder: io/eden/world once it is saved, io/eden/ready when
+;;;; it serves.
+;;;;
+;;;; The helm is a handle. The runtime lets a program sequence on a handle
+;;;; (SeqHost) and pass it on. It refuses a program that tries a handle, prints
+;;;; it, or binds it at the top level.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
+(#bind optimizer (#module plangrm))
+(#bind eden (#module eden))
+(#bind quip (#module quip))
+(define RunningWorld eden:RunningWorld)
+(#bind bootstrap (#module foil-bootstrap))
+(#bind source (#module foil-source))
+(#bind driver (#module foil-new-env))
+(#bind wire (#module eden-wire))
+(#bind terminal (#module eden-terminal))
+
+;; The facts of one start.
+;; - mounts: for each mount its name and the host arguments of this process.
+;; - terminal: the mount whose terminal entry runs, or "".
+;; - console: 1 runs the repl console on stdin and stdout.
+;; - arguments: what the terminal entry is given.
+;; - wire: the port and the token of the launcher's control connection, or [].
+(declare-row Launch
+  [node (tnat 0)]
+  [port (tnat 0)]
+  [tier tstr]
+  [mounts (tarr tany)]
+  [terminal tstr]
+  [console (tnat 0)]
+  [arguments (tarr tstr)]
+  [wire (tarr tany)])
+
+(define (install tier)
+  (cond
+    ((Equal tier "none") 0)
+    ((Equal tier "P1") (Install optimizer:compileP1))
+    ((Equal tier "P2") (Install optimizer:compileP2))
+    ((Equal tier "P3") (Install optimizer:compileP3))
+    ((Equal tier "P4") (Install optimizer:compileP4))
+    ((Equal tier "P5") (Install optimizer:compileP5))
+    ((Equal tier "P6") (Install optimizer:compileP6))
+    (else (error ["invalid-compiler-tier" tier]))))
+
+;; system is the staged library, or 0 for a world that compiles its own kernel.
+(define (serve system facts)
+  (define node (Launch.node facts))
+  (define self (quip:IOTA-X node))
+  (define port (Launch.port facts))
+  ;; The saved world keeps setup. It must hold the tier and nothing else of
+  ;; this start: host arguments are not saved.
+  (define tier (Launch.tier facts))
+  (define (setup ignored) (install tier))
+  (define (resolve name)
+    (Weld [["x" node] ["ts" "lib"]] (source:module-segments name)))
+  (define slot [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
+  (define built
+    (If system system (bootstrap:build-system (Pin eden:start) resolve slot)))
+  (define started
+    (If (Launch.terminal facts)
+      (eden:start-terminal self built resolve slot port (Launch.mounts facts)
+        setup (Launch.terminal facts))
+      (eden:start-session self built resolve slot port (Launch.mounts facts)
+        setup)))
+  (define helm (RunningWorld.helm started))
+  (define images (RunningWorld.images started))
+  (define (core ignored) (eden:module images "stdlib/runtime"))
+  (define (finish result)
+    (Seq (write-text-file "io/eden/terminal-result.json" result)
+      (write-text-file "io/eden/terminal-finished" "done")))
+  (define (talk entry)
+    (finish (terminal:run entry helm (Launch.arguments facts)
+      (driver:get-perc ["helm" "endpoint"] (core 0)))))
+  (define (after ignored)
+    (cond
+      ((Launch.console facts)
+        (SeqHost ((driver:get-perc ["repl_foot" "install_console"] (core 0)) helm self 16)
+          (talk (lambda (parent arguments)
+            ((driver:get-perc ["repl_foot" "start_console"] (core 0)) parent self)))))
+      ((Launch.terminal facts) (talk (RunningWorld.terminal started)))
+      (else (eden:wait-stop 0))))
+  (define control (Launch.wire facts))
+  (Seq tier
+    (Seq (install tier)
+      (SeqHost helm
+        (Seq (write-text-file "io/eden/ready" "ready")
+          (If (Sz control)
+            (SeqHost (wire:start built helm self (_0 control) (_1 control) images
+                       port (Launch.mounts facts))
+              (after 0))
+            (after 0)))))))
+
+;; A start that fails is not tried here. The runtime does not let a program
+;; try a computation that holds the helm's handle: it would report its own
+;; error in place of the failure. The failure goes to the top level, which
+;; prints it, and the launcher reads it there.
+(define (main system facts) (serve system facts))
+(#export main Launch)

@@ -193,7 +193,7 @@ def main():
     | http_foot/add_routes [(http_foot/route "/probe" route)] http_foot/empty
 ''')
     types = checkout / 'src/foil/types.foil'
-    types.write_text(types.read_text() + '\n+ reload_fixture\n  : value=nat\n')
+    types.write_text(types.read_text() + '\n + reload_fixture\n   @ value=nat\n')
     split = args.split_stdlib
     split_runtime = args.split_runtime
     foil = checkout / 'src/foil'
@@ -373,8 +373,8 @@ def main():
             core.write_text(original)
             types = checkout / 'src/foil/types.foil'
             before = types.read_text()
-            types.write_text(before.replace('+ reload_fixture\n  : value=nat',
-                '+ reload_fixture\n  : value=nat extra=nat'))
+            types.write_text(before.replace('+ reload_fixture\n   @ value=nat',
+                '+ reload_fixture\n   @ value=nat extra=nat'))
             reload(False)
             retained()
             types.write_text(before)

@@ -14,10 +14,9 @@ def prepare(root, work, check, cleanup, context):
         if not (parsed.scheme == 'http' and parsed.hostname == '127.0.0.1'
                 and os.environ.get('SHUIN_AGENT_TEST') == '1'):
             raise ValueError('Only the OpenRouter endpoint or an explicit loopback test server is allowed')
-    # The native file effect is restricted to the generated source root. Supply
-    # only a relative filename to the actor; the key never enters namespace data.
-    secret = Path(work).parent / 'src' / '.openrouter-key'
-    secret.parent.mkdir(parents=True, exist_ok=True)
+    # The actor reads the key from the world's own folder, which the runtime
+    # shows it as /io. The key never enters namespace data.
+    secret = Path(context['io']) / 'openrouter-key'
     credential = os.environ.get('OPENROUTER_API_KEY', '').strip()
     fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, 'w') as stream:
@@ -28,4 +27,4 @@ def prepare(root, work, check, cleanup, context):
     else:
         print('OpenRouter credential: OPENROUTER_API_KEY is missing or empty in the Shrine process environment. '
               'Export it before launching; sourcing an assignment without export is insufficient.', flush=True)
-    return root, [str(port), '/' + context['node'] + '/app/shuin_wallet', endpoint, '.openrouter-key']
+    return root, [str(port), '/' + context['node'] + '/app/shuin_wallet', endpoint, 'io/openrouter-key']
