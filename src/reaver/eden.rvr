@@ -5,15 +5,12 @@
 ;;;; Namespace chunks supply fresh-world data; eden/boot adds executable
 ;;;; bindings and commits them together. Resume and reload do not reapply seeds.
 ;;;;
-;;;; A mount is a record of the world. The record holds the mount's descriptor
-;;;; text and its files. This module reads every field of a descriptor from
-;;;; that text (describe). The launcher only names mounts. open reads each
-;;;; named mount's descriptor from its folder, takes the mounts that it
-;;;; depends on (order), and refuses mounts that do not fit together (fit).
-;;;; It registers a new mount, publishes it and activates it, and it
-;;;; publishes a mount again when its descriptor changed. Then it assembles
-;;;; the routes and the services from the records. A fresh world, a resumed
-;;;; world and a core reload all go through open.
+;;;; A mount is a record of the world, and its folder is a publisher. The
+;;;; world takes the mount's descriptor from the folder's landed files, reads
+;;;; every field from that text (describe), and publishes the mount when the
+;;;; mounts it needs are held (order) and it fits with the others (fit). A
+;;;; start names mounts; open gives each a record and lands its folder. A
+;;;; fresh world, a resumed world and a core reload all go through open.
 ;;;;
 ;;;; The compiler closures built here remain installed in the compiler hand.
 ;;;; They compile captured namespace inputs when feet submit new scan data;
@@ -220,19 +217,23 @@
     (hook "activate") (hook "http") (hook "start")
     (hook "publish") (hook "terminal") (hook "install")))
 
-;; Whether mounts fit together. spec-of answers a mount's descriptor, core
-;; names the kernel's own modules, and names are the mounts in order.
+;; Whether one mount fits with the others that a world holds. spec-of answers
+;; a mount's descriptor, and core names the kernel's own modules.
 ;; - A module belongs to one mount and never to the kernel.
 ;; - No publication root is inside another.
 ;; - A route belongs to one mount.
 ;; - A hook is in a module of its mount or of a mount that it depends on.
-(define (fit spec-of core names)
+;; The others are not judged among themselves: a record has one owner, and
+;; the mount that comes second is the one that is refused.
+(define (fit spec-of core others name)
+  (define strict? (Equal name))
   (define (modules-of name) (map _0 (MountSpec.modules (spec-of name))))
   (define (inside? short long)
     (And (Le (Sz short) (Sz long)) (Equal short (take (Sz short) long))))
   (define (claim kind clash? owner held key)
     (define other (find (lambda (pair) (clash? (_0 pair) key)) held))
-    (If other (error [kind key (_1 (_0 other)) owner]) (snoc [key owner] held)))
+    (If (And other (strict? owner)) (error [kind key (_1 (_0 other)) owner])
+      (snoc [key owner] held)))
   (define (admit held name)
     (define spec (spec-of name))
     (define own (modules-of name))
@@ -245,10 +246,10 @@
         (filter Sz [(MountSpec.activate spec) (MountSpec.http spec)
                     (MountSpec.start spec) (MountSpec.publish spec)
                     (MountSpec.terminal spec) (MountSpec.install spec)])))
-    (If (Sz strays)
+    (If (And (Sz strays) (strict? name))
       (error ["mount-hook-outside-its-dependencies" name (MountHook.module (_0 strays))])
       0)
-    (If (find (lambda (module) (includes (Equal module) core)) own)
+    (If (And (find (lambda (module) (includes (Equal module) core)) own) (strict? name))
       (error ["mount-module-belongs-to-the-kernel" name])
       0)
     [(foldl (claim "mount-module-owned-twice" Equal name) (_0 held) own)
@@ -259,7 +260,7 @@
          (map (lambda (unit) (GroveUnit.root unit)) (MountSpec.grove spec))))
      (foldl (claim "duplicate-http-route" Equal name) (_2 held)
        (MountSpec.routes spec))])
-  (DeepSeq (foldl admit [[] [] []] names) 0))
+  (DeepSeq (foldl admit [[] [] []] (snoc name others)) 0))
 
 ;; Reuse installed modules only when their sources, identities, versions and
 ;; dependency pins still match. Publish the dirty closure into a candidate;
@@ -331,6 +332,26 @@
       (lambda (name) (json:schema-value codec (parse-json (text-of name)))) name))
   (define (spec-at state name)
     (described (lambda (name) (manifest-at (home name) state)) name))
+  (define name-of (tool ["source_mount" "name_of"]))
+  (define (needs-of text)
+    (Ifz (Bytes text) []
+      (texts (json:jget "dependencies" (json:schema-value codec (parse-json text))))))
+  ;; The mounts of a state that can be published: the world holds a
+  ;; declaration of each and of every mount it needs. A needed mount comes
+  ;; before the mount that needs it.
+  (define (mounts-in state)
+    (define table
+      (filter (lambda (row) (Bytes (_1 row)))
+        (map (lambda (name) [name (manifest-at (home name) state)])
+          ((tool ["source_mount" "held"]) state))))
+    (define (needs name)
+      (define found (find (lambda (row) (Equal name (_0 row))) table))
+      (If found (needs-of (_1 (_0 found))) []))
+    (define (settled known)
+      (define kept (filter (lambda (name)
+        (all (lambda (need) (includes (Equal need) known)) (needs name))) known))
+      (If (Eq (Sz kept) (Sz known)) known (settled kept)))
+    (order needs (settled (map _0 table))))
   ;; A mount's descriptor as it is in the mount's folder now.
   (define (folder-text name)
     (define text (read-text-file (strcat ["mounts/" name "/mount.json"])))
@@ -342,9 +363,9 @@
       (foldl (lambda (out name)
         (merge-images out (images-at (home name) state))) [] names)
       core-images))
-  (define (hook names state binding)
+  (define (hook state binding)
     (driver:get-perc (MountHook.entry binding)
-      (module (images names state) (MountHook.module binding))))
+      (module (images (mounts-in state) state) (MountHook.module binding))))
   ;; Resolved once: `previous` runs per definition path, and the constructor
   ;; lookup derives the core module's whole TypeWorld (driver:perc-world).
   (define case (tool ["namespace" "case"]))
@@ -356,13 +377,46 @@
   (define http (module core-images "stdlib/runtime"))
   (define draft-pin (module-pin core-images "stdlib/runtime"))
   (define (draft-tool name) (driver:get-perc ["grove_draft" name] (Unpin draft-pin)))
-  ;; The compiler for a set of mounts, named in dependency order. It answers
-  ;; the publication ports, what the compiler hand watches, what it runs, and
-  ;; the draft reconciliation.
-  (define (compiler names)
-    (define homes (map home names))
-    (define (name-at path)
-      (need (find (lambda (name) (Equal path (home name))) names)))
+  ;; The compiler for the mounts that a state holds. It answers the
+  ;; publication ports, what the compiler hand watches, what it runs, and the
+  ;; draft reconciliation. It holds no list of mounts: a mount is a record.
+  (define (compiler ignored)
+    (define name-at name-of)
+    ;; A declaration is well formed, and its needs make no circle. A needed
+    ;; mount that the world does not hold yet is no fault.
+    (define (check-declaration state name text)
+      (define (text-of other)
+        (If (Equal other name) text (manifest-at (home other) state)))
+      (define (document other)
+        (define held (text-of other))
+        (json:schema-value codec (parse-json (If (Bytes held) held "{}"))))
+      (Seq (DeepSeq (order (lambda (other) (needs-of (text-of other))) [name]) 0)
+        (describe text-of document name)))
+    (define (file-text path state leaf)
+      (define found (find (lambda (pair) (Equal leaf (_0 pair)))
+        ((tool ["source_mount" "snapshot"]) path state)))
+      (If found (bignat-to-text (_1 (_0 found))) ""))
+    ;; Take the declaration that each mount's folder holds now. A declaration
+    ;; that is not well formed is not taken, and the mount says why.
+    (define (adopt state)
+      (foldl (lambda (out name)
+        (define target (home name))
+        (define text (file-text target out "mount.json"))
+        (If (Or (Nil (Bytes text)) (Equal text (manifest-at target out))) out
+          (let ((checked (Try (lambda (ignored) (force (check-declaration out name text))) 0)))
+            (If (Eq 1 (Hd checked))
+              (Seq (print ["Mount declaration refused" name (_0 checked)])
+                ((tool ["source_mount" "refuse"]) target
+                  "The mount's declaration is not well formed" out))
+              ((tool ["source_mount" "restate"]) name text out)))))
+        state ((tool ["source_mount" "held"]) state)))
+    ;; A mount that needs a mount the world does not hold waits, and says so.
+    (define (wait ready state)
+      (foldl (lambda (out name)
+        (If (Or (includes (Equal name) ready) (Nil (Bytes (manifest-at (home name) out)))) out
+          ((tool ["source_mount" "refuse"]) (home name)
+            "The mount needs a mount that the world does not hold" out)))
+        state ((tool ["source_mount" "held"]) state)))
     (define (mount-imports path state)
       (foldl (lambda (out dependency)
         (merge-images out (images-at (home dependency) state)))
@@ -374,11 +428,15 @@
         (define found (find (lambda (pair) (Equal leaf (_0 pair))) files))
         (If found (bignat-to-text (_1 (_0 found)))
           (error ["missing-mount-input" (MountSpec.name spec) leaf])))
-      ;; The world publishes under the descriptor it holds. A start takes a
-      ;; changed descriptor; a scan does not.
+      ;; The world publishes under the declaration that the folder holds.
       (Seq (If (Equal (read-file "mount.json") (MountSpec.manifest spec)) 0
-        (error ["mount-descriptor-changed" (MountSpec.name spec)
-                "Restart Eden to take the new descriptor"])) 0)
+        (error ["mount-declaration-not-taken" (MountSpec.name spec)])) 0)
+      ;; A record has one owner: a module, a publication root or a route that
+      ;; another mount holds refuses this publication.
+      (define ready (mounts-in state))
+      (Seq (fit (spec-at state) (map _0 owners)
+        (filter (lambda (other) (Nil (Equal other (MountSpec.name spec)))) ready)
+        (MountSpec.name spec)) 0)
       (DeepSeq (map read-file (MountSpec.required-assets spec)) 0)
       (Seq (print ["Publishing mount" (MountSpec.name spec)]) 0)
       (define own (MountSpec.modules spec))
@@ -435,7 +493,7 @@
       ;; the mounts the world holds.
       (define (hook-here binding)
         (driver:get-perc (MountHook.entry binding)
-          (module (merge-images all-images (images names registered))
+          (module (merge-images all-images (images ready registered))
             (MountHook.module binding))))
       ;; A mount is activated with its first publication: its starting data
       ;; is made before its routes are, because a route may read that data.
@@ -480,7 +538,7 @@
     ;; The registration supplies the prelude, never the HTTP request or scene.
     (define (build-candidate root text prelude state)
       (define cc (Unpin core-code))
-      (define complete ((Hd cc) (_0 cc) (_1 cc) (images names state)))
+      (define complete ((Hd cc) (_0 cc) (_1 cc) (images (mounts-in state) state)))
       (define prepared (backend:prepare-with complete prelude))
       (define policy (_1 prepared))
       (define (lookup requested)
@@ -510,54 +568,51 @@
     (define (settle-drafts state) ((draft-tool "reconcile") draft-ports state))
     ;; The same compiler hand settles initial scans and ongoing source updates.
     (define (publish-inputs state)
-      (settle-drafts ((tool ["source_mount" "reconcile"]) ports homes state)))
-    ;; The hand hears a mount's own record and the card of its folder. A
-    ;; landing of the folder moves the card, so the hand publishes again.
-    (define cards (map (lambda (name)
-      [self (quip:IOTA-TS "io") (quip:IOTA-TS "files") (mount-key name)]) names))
+      (define adopted (adopt state))
+      (define ready (mounts-in adopted))
+      ;; A mount whose new declaration was refused keeps its last publication.
+      (define taken (filter (lambda (name)
+        (Equal (manifest-at (home name) adopted)
+          (file-text (home name) adopted "mount.json"))) ready))
+      (settle-drafts ((tool ["source_mount" "reconcile"]) ports (map home taken)
+        (wait ready adopted))))
+    ;; The hand hears a mount that is added or removed, each mount's own
+    ;; record and the card of its folder (source_mount/watch).
     (define (watch-inputs state)
-      ((draft-tool "dependencies") (Weld homes cards) state))
+      (Weld ((tool ["source_mount" "watch"]) state)
+        ((draft-tool "dependencies") [] state)))
     [ports watch-inputs publish-inputs settle-drafts])
   (define (bind made state)
     (need-ok ((tool ["publication_hand" "install"])
       (quip:IOTA-TS "compiler") (_1 made) (_2 made) state)))
   (define read-files (tool ["fs_read" "read"]))
-  ;; Open mounts in a state, and answer what this start serves: the state, the
-  ;; HTTP routes and the services. The world reads each descriptor from the
-  ;; mount's folder, takes the mounts that the named ones depend on, puts a
-  ;; dependency before its consumer, and refuses mounts that do not fit together.
-  ;; - A mount the state does not hold is registered, published and activated.
-  ;; - A mount whose descriptor changed is published again under the new one.
-  ;; - A mount the state holds unchanged is left as it is.
+  ;; Open mounts in a state, and answer the state. named are the mounts that
+  ;; this start names. Each one, and each mount that its folder's declaration
+  ;; needs, gets a record if the world holds none. Then the folder of each is
+  ;; landed, and the compiler hand publishes what moved, as it does for a
+  ;; change at any later time.
   ;; renew says that the core was replaced. Then every mount is published
   ;; again, and none is activated.
   (define (open renew named state)
     (define names
-      (order (lambda (name)
-        (texts (json:jget "dependencies"
-          (json:schema-value codec (parse-json (folder-text name)))))) named))
-    (fit (described folder-text) (map _0 owners) names)
-    (define given (map (lambda (name) [name (folder-text name)]) names))
-    (define made (compiler names))
+      (order (lambda (name) (needs-of (folder-text name))) named))
+    (define made (compiler 0))
     (define (held name) (manifest-at (home name) state))
     (define touched
-      (filter (lambda (mount)
-        (Or renew (Nil (Equal (held (_0 mount)) (_1 mount))))) given))
+      (filter (lambda (name)
+        (Or renew (Nil (Equal (held name) (folder-text name))))) names))
     (define stated
-      (foldl (lambda (out mount)
-        (cond
-          ((Nil (held (_0 mount)))
-            ((tool ["source_mount" "register"])
-              (_0 mount) (strWeld "mounts/" (_0 mount)) (_1 mount) out))
-          ((Equal (held (_0 mount)) (_1 mount)) out)
-          (else ((tool ["source_mount" "restate"]) (_0 mount) (_1 mount) out))))
-        state given))
-    ;; A replaced core leaves the compiler hand absent and reconciles each
-    ;; mount itself. Otherwise the hand, bound to these mounts, settles the scans.
+      (foldl (lambda (out name)
+        (If ((tool ["source_mount" "known"]) (home name) out) out
+          ((tool ["source_mount" "register"])
+            name (strWeld "mounts/" name) "" out)))
+        state names))
+    ;; A replaced core leaves the compiler hand absent and publishes each
+    ;; mount itself. Otherwise the hand settles the landings.
     (define bound (If (And (Nil renew) (Sz touched)) (bind made stated) stated))
     (define loaded
-      (foldl (lambda (out mount)
-        (define target (home (_0 mount)))
+      (foldl (lambda (out name)
+        (define target (home name))
         ;; Core replacement invalidates publication reuse even when files match.
         (define pending
           (If renew
@@ -567,9 +622,7 @@
                 ((abi:pail-constructor core ["pails" "t"]) [""])) out)
             out))
         (define scanned ((tool ["source_mount" "scan"]) read-files target pending))
-        (define published
-          (If renew ((tool ["source_mount" "reconcile_one"]) (_0 made) target scanned)
-            scanned))
+        (define published (If renew ((_2 made) scanned) scanned))
         ((tool ["source_mount" "require_ready"]) [target] published))
         bound touched))
     ;; A publication activated and installed its mount. Bind the completed
@@ -600,7 +653,7 @@
   (define opened (open (If prior 1 0) named capable))
   (define terminal-hook
     (If terminal
-      (hook (_1 opened) (_0 opened)
+      (hook (_0 opened)
         (MountSpec.terminal (spec-at (_0 opened) terminal)))
       0))
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"])

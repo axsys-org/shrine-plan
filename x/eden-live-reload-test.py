@@ -1,4 +1,4 @@
-"""An edited mount file is served without a restart: the world watches its mounts' folders.
+"""An edited mount file is served without a restart: the world follows its mounts' folders.
 
 Set WISP and run this file. It keeps one disposable world, edits a handler and an asset of the probe mount on disk,
 and waits for the world to serve each new answer. It prints how long each change took.
@@ -30,14 +30,14 @@ class LiveReloadTest(unittest.TestCase):
             source = extras / 'mounts/probe/probe.foil'
             world = harness.World(Path(temporary) / 'world', harness.free_port(), ('probe', 'mcp'), extras=extras)
 
-            def answer():
-                return world.request('GET', f'/probe/ok?path=/{NODE}')[1]
+            def answer(route='probe'):
+                return world.request('GET', f'/{route}/ok?path=/{NODE}')[1]
 
-            def served(want):
+            def served(want, route='probe'):
                 """Seconds until the world answers want."""
                 started = time.monotonic()
-                while answer() != want:
-                    self.assertLess(time.monotonic() - started, LIMIT, f'the world still answers {answer()!r}')
+                while answer(route) != want:
+                    self.assertLess(time.monotonic() - started, LIMIT, f'the world still answers {answer(route)!r}')
                     time.sleep(.02)
                 return time.monotonic() - started
 
@@ -63,6 +63,26 @@ class LiveReloadTest(unittest.TestCase):
                 self.assertEqual(answer(), text)
                 source.write_text(good.replace(f'"{text}"', '"mended"'))
                 print(f'mended after a broken edit: {served("mended"):.2f} s', flush=True)
+                # A changed declaration is taken like any other file: the mount gets a second route.
+                declaration = extras / 'mounts/probe/mount.json'
+                declared = declaration.read_text()
+                self.assertIn('"/probe"\n', declared)
+                declaration.write_text(declared.replace('"/probe"\n', '"/probe",\n    "/second"\n'))
+                source.write_text(source.read_text()
+                                  .replace('? (equal url "/probe/ok")',
+                                           '? (equal url "/second/ok") (./reply (http_driver/response 200 "second"))\n'
+                                           '        ? (equal url "/probe/ok")')
+                                  .replace('[(http_foot/route "/probe" plan)]',
+                                           '[(http_foot/route "/probe" plan) (http_foot/route "/second" plan)]'))
+                print(f'a route added by the declaration: {served("second", "second"):.2f} s', flush=True)
+                # A declaration that is not well formed is not taken, and the last one keeps serving.
+                good = declaration.read_text()
+                declaration.write_text(good.replace('"version": 1', '"version": 2'))
+                time.sleep(4)
+                self.assertEqual(answer('second'), 'second')
+                declaration.write_text(good)
+                source.write_text(source.read_text().replace('"second"', '"second again"'))
+                print(f'served after a refused declaration: {served("second again", "second"):.2f} s', flush=True)
                 self.assertEqual(world.boots, boots)
                 self.assertIsNone(world.launcher.poll())
             finally:
