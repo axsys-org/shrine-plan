@@ -25,7 +25,7 @@ def main():
     mount = 'shuin-chat-test' if args.test_fixtures else 'shuin-chat'
 
     def command(source):
-        return [sys.executable, str(repo / 'x/eden'), '--extras-root', str(source),
+        return [sys.executable, str(repo / 'x/eden-host'), '--extras-root', str(source),
                 '--mount', mount, *(['--mount', 'mcp'] if args.with_mcp else []),
                 '--port', str(args.port)]
 

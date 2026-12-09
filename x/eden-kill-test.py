@@ -55,7 +55,8 @@ class World:
                  *(['--ring', str(self.ring)] if self.ring else []),
                  '--extras-root', str(self.extras),
                  *[part for mount in self.mounts for part in ('--mount', mount)],
-                 '--port', str(self.port), '--startup-timeout', '1500'], stdout=stream, stderr=stream)
+                 '--port', str(self.port), '--startup-timeout', '1500'],
+                env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), stdout=stream, stderr=stream)
         deadline = started + 1600
         while time.monotonic() < deadline:
             if self.launcher.poll() is not None:
@@ -223,7 +224,7 @@ class KillTest(unittest.TestCase):
             # A world's name comes from its first key: the key is made first, and the world starts under its name.
             ring = Path(temporary) / 'ring'
             node = subprocess.run([sys.executable, str(ROOT / 'x/mint'), str(ring)], capture_output=True, text=True,
-                                  check=True).stdout.strip()
+                                  env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), check=True).stdout.strip()
             world = World(Path(temporary) / 'world', free_port(), ('mcp', 'probe', 'mesa'), node, ring)
             kept = world.directory / 'io' / 'mesa'
             foot = f'/{node}/io/mesa'

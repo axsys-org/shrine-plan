@@ -3,7 +3,7 @@
 
 The world reads its mounts where they are and says in its own folder what it is (io/eden/world) and that it serves
 (io/eden/ready). This launcher stages the first snapshot, gives the runtime its file table, starts the process and
-waits on it. It does nothing for a mount on the host. With --wire-port it also serves the Foil editor wire.
+waits on it. It does nothing for a mount on the host: x/eden-host does that, around this launcher.
 """
 import argparse
 from contextlib import ExitStack, redirect_stdout
@@ -18,10 +18,9 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from eden_mounts import select, file_mounts, runtime_literal, held_world
-from eden_runtime import pinned_runtime, terminal_exit_status, runtime_exit_status, runtime_failed
+from eden_runtime import enter_environment, terminal_exit_status, runtime_exit_status, runtime_failed
 from namespace_identity import parse_node_identity
 from test_runner import stage, stage_modules, stage_library, copy_snapshot
 
@@ -32,10 +31,8 @@ WARMUP = '1000'
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--source', '--mount', dest='source', action='append', default=[], metavar='NAME[=DIR]',
-                        help='a mount the world has. NAME alone is the mount of that name among the mounts of '
-                             'this checkout; NAME=DIR grants the folder DIR. Given to a world kept before, the '
-                             'mount is added to that world')
+    parser.add_argument('--mount', action='append', default=[], metavar='NAME',
+                        help='a mount the world has; given to a world kept before, it is added to that world')
     parser.add_argument('--arg', action='append', default=[], metavar='MOUNT=TEXT',
                         help="one host argument for a mount's service at this start; repeat it for more, in order")
     parser.add_argument('--ring', type=Path, metavar='FILE',
@@ -58,8 +55,6 @@ def main():
                         help='select a mount and run its terminal entrypoint with stdin/stdout')
     parser.add_argument('terminal_args', nargs=argparse.REMAINDER,
                         help='arguments for the terminal entrypoint, after --')
-    parser.add_argument('--wire-port', type=int, metavar='PORT',
-                        help='serve Foil editor requests and live mount save and reload on this loopback port')
     parser.add_argument('--startup-timeout', type=int, default=2400)
     parser.add_argument('--compiler', default='P6', metavar='TIER',
                         help='plangrm compiler tier to Install for the session '
@@ -80,18 +75,11 @@ def main():
                 if given is not None and given != held[flag[2:]]:
                     raise ValueError(f'{flag} differs from the world kept in {world} '
                                      f'({held[flag[2:]]}); omit it or pass the same')
+            # A kept world keeps every mount it has. A mount named now is added to it.
+            mounts = held['mounts'] + [name for name in args.mount if name not in held['mounts']]
             port, node_text = held['port'], held['node']
         else:
-            port, node_text = args.port or 8130, args.node or '0x11'
-        # A source is a folder the host grants, and the mount in it. The world holds its mounts as records and
-        # keeps them: a start names only the mounts it adds or gives arguments to.
-        folders = {}
-        for item in args.source:
-            name, separator, folder = item.partition('=')
-            if not re.fullmatch(r'[a-z][a-z0-9_-]*', name) or (separator and not Path(folder).is_dir()):
-                raise ValueError(f'--source is NAME or NAME=DIR for a folder that exists, not {item!r}')
-            folders[name] = Path(folder).resolve() if separator else None
-        mounts = list(folders)
+            mounts, port, node_text = list(dict.fromkeys(args.mount)), args.port or 8130, args.node or '0x11'
         number, node = parse_node_identity(node_text)
         if args.compiler != 'none' and not re.fullmatch(r'P[1-6]', args.compiler):
             raise ValueError('--compiler must be P1..P6 or none')
@@ -109,39 +97,34 @@ def main():
             terminal_args = terminal_args[1:]
         if args.terminal and args.terminal not in mounts:
             mounts = mounts + [args.terminal]
-        # What the launcher says of each mount at this start: its name, the host arguments of this process, and
-        # where its folder is in the runtime's file table.
+        # What the launcher says of each mount at this start: its name and the host arguments of this process.
         given = {name: [] for name in mounts}
         for item in args.arg:
             name, separator, text = item.partition('=')
-            if not separator or name not in mounts + (held['mounts'] if kept else []):
+            if not separator or name not in given:
                 raise ValueError(f'--arg is MOUNT=TEXT for a mount of this world, not {item!r}')
-            given.setdefault(name, []).append(text)
-        granted = [(name, folder) for name, folder in folders.items() if folder]
-        hosted = [[name, arguments, f'source/{name}' if folders.get(name) else f'mounts/{name}']
-                  for name, arguments in given.items()]
-        # A first start compiles the modules of this checkout's mounts into the staged library.
-        selected = select(extras, [name for name in mounts if not folders.get(name)])
-        if args.terminal and not folders.get(args.terminal) \
-                and not next(m for m in selected if m.name == args.terminal).manifest.get('terminal'):
+            given[name].append(text)
+        hosted = [[name, given[name]] for name in mounts]
+        selected = select(extras, mounts)
+        if args.terminal and not next(m for m in selected if m.name == args.terminal).manifest.get('terminal'):
             raise ValueError(f'{args.terminal}: no terminal entrypoint in mount.json')
         console = sys.stderr if terminal_mode else sys.stdout
-        # The editor wire drives the world over a control connection that the launch program opens. Such a world
-        # compiles its own kernel: live core reload republishes the local kernel, and a shared /sys library is
-        # immutable.
-        wired = args.wire_port is not None
-        if wired and kept:
-            raise ValueError('A saved world opens no editor wire; --wire-port needs a new world')
-        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and not wired
-        # WISP, or a wisp on the path, is another runtime than the one flake.lock pins.
-        runtime = os.environ.get('WISP') or shutil.which('wisp') or pinned_runtime()
-        if not os.access(runtime, os.X_OK):
+        enter_environment(ROOT / 'x/eden', sys.argv[1:])
+        runtime = os.environ.get('WISP') or shutil.which('wisp')
+        if not runtime or not os.access(runtime, os.X_OK):
             raise ValueError('Set WISP to a working runtime executable')
         if world:
             world.mkdir(parents=True, exist_ok=True)
             work = world
         else:
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
+        # A tool that drives the world over a control connection names it here as PORT:TOKEN (x/eden-host, for the
+        # editor wire). The launch program opens it. Such a world compiles its own kernel: live core reload
+        # republishes the local kernel, and a shared /sys library is immutable.
+        control = os.environ.get('EDEN_CONTROL', '').split(':') if os.environ.get('EDEN_CONTROL') else []
+        if control and (kept or len(control) != 2 or not control[0].isdigit()):
+            raise ValueError('EDEN_CONTROL is PORT:TOKEN, for a new world')
+        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and not control
         if not kept:
             with redirect_stdout(console):
                 template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
@@ -194,7 +177,7 @@ def main():
                 handed.write_text(f'{host} {mesa_port}')
             else:
                 handed.unlink(missing_ok=True)
-            runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io, granted), 'snap', 'root', '_']
+            runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io), 'snap', 'root', '_']
             log_path = work / 'out.log'
             log = cleanup.enter_context(log_path.open('w'))
             def stop(process):
@@ -217,11 +200,7 @@ def main():
             # was half of a first start. A runtime without the warm-up reads nothing from this and
             # compiles on first entry.
             runtime_environment = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP))
-            bridge = None
-            if wired:
-                from mount_wire import MountWire, EdenMountBridge
-                from foil_wire import Compiler, Server
-                bridge = cleanup.enter_context(EdenMountBridge(args.startup_timeout))
+            runtime_environment.pop('EDEN_CONTROL', None)
             def spawn(arguments, script=None):
                 # A saved world's root is a program applied to the argument
                 # row (eden/resume); the boot repl takes its script on stdin.
@@ -255,7 +234,7 @@ def main():
                 print(f'Compiling Eden. Log: {log_path}', file=console, flush=True)
                 # The launch program is the world's (src/reaver/eden-launch.rvr). These are the facts of this start.
                 facts = [number, port, args.compiler, hosted, args.terminal or '', int(args.repl),
-                         terminal_args, [bridge.port, bridge.token] if bridge else []]
+                         terminal_args, [int(control[0]), control[1]] if control else []]
                 script = ('(#bind launch (#module eden-launch))\n'
                           f'(#run (launch:main {"staged_library" if library else 0} {runtime_literal(facts)}))\n')
                 if terminal_mode:
@@ -278,18 +257,8 @@ def main():
                 if time.monotonic() > deadline:
                     raise RuntimeError(f'Startup timed out; inspect {log_path}')
                 time.sleep(.25)
-            print(f'Eden: http://127.0.0.1:{port}; mounts: {", ".join((held_world(work) or dict(mounts=mounts))["mounts"]) or "none"}'
+            print(f'Eden: http://127.0.0.1:{port}; mounts: {", ".join(m.name for m in selected) or "none"}'
                   + (f'; world: {work}' if world else ''), file=console, flush=True)
-            if bridge:
-                with redirect_stdout(console):
-                    compiler = Compiler(runtime, ROOT / 'src', selected, args.startup_timeout, args.compiler)
-                cleanup.callback(compiler.close)
-                server = cleanup.enter_context(Server(args.wire_port, MountWire(compiler, selected, bridge,
-                                                                               args.startup_timeout)))
-                threading.Thread(target=server.serve_forever, daemon=True).start()
-                cleanup.callback(server.shutdown)
-                print(f'Foil editor wire: 127.0.0.1:{args.wire_port} (isolated compiler, live mount controls); '
-                      f'log: {compiler.work}/out.log', file=console, flush=True)
             if terminal_mode:
                 # The helm and its feet outlive the terminal function.
                 # Once it returns, cleanup stops them; EOF must not leave an

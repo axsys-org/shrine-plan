@@ -59,11 +59,12 @@ def main():
         termios.tcsetattr(slave, termios.TCSANOW, mode)
         log_path = root / 'launcher.log'
         with log_path.open('w') as log:
-            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
+            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'),
                 '--extras-root', str(extras), '--terminal', 'terminal-check',
                 '--port', str(http_port), '--wire-port', str(port),
-                '--startup-timeout', '900', '--', 'ARG '],
-                stdin=slave, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+                '--startup-timeout', '900', '--request-timeout', '120', '--', 'ARG '],
+                stdin=slave, stdout=subprocess.PIPE, stderr=log,
+                env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)), start_new_session=True)
             os.close(slave)
             output = bytearray()
             def receive(expected, timeout=900):

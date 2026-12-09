@@ -120,7 +120,7 @@ def instrument(source):
         wrap(interface, 'compatibility.interfaces', 'built'),
         wrap('((tool ["namespace" "create"]) self (_1 current) (_2 current))',
              'namespace.validate', '[built core]'),
-        wrap('(DeepSeq [current access requests continue members facts] 0)',
+        wrap('(DeepSeq [current access config requests continue members facts read-files] 0)',
              'bindings.force', '[built core valid]'),
         wrap('(keep current)', 'commit.persist'),
         wrap(dispatch, 'commit.dispatch'),

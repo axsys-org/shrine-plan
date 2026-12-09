@@ -37,13 +37,13 @@ def main():
         http_port, port = free_port(), free_port()
         while port == http_port:
             port = free_port()
-        env = dict(os.environ)
+        env = dict(os.environ, _EDEN_NIX_ROOT=str(ROOT))
         log_path = root / 'launcher.log'
         with log_path.open('w') as log:
-            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
+            process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden-host'),
                 '--extras-root', str(extras), '--mount', 'wire-child',
                 '--port', str(http_port), '--wire-port', str(port),
-                '--startup-timeout', '900'],
+                '--startup-timeout', '900', '--request-timeout', '120'],
                 env=env, stdout=log, stderr=log, start_new_session=True)
             try:
                 deadline = time.monotonic() + 900
@@ -78,8 +78,7 @@ def main():
                 # Publishing the parent also replaces its Foil artifacts; consumers
                 # must follow those identities even when only Grove text changed.
                 assert saved['reloaded'][1]['publication'] != child['status']['publication'], saved
-                # The consumer's own folder did not change: it is rebuilt from the same version of it.
-                assert saved['reloaded'][1]['epoch'] == child['status']['epoch'], saved
+                assert saved['reloaded'][1]['epoch'] > child['status']['epoch'], saved
                 # Rebuild the unchanged consumer against changed Foil definitions too.
                 foil = folder / 'main.foil'
                 code = success(request('mount/save', file='main.foil',

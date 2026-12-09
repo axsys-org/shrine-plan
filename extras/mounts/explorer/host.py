@@ -1,7 +1,24 @@
+import subprocess
+import sys
 import json
 import urllib.request
 import urllib.parse
 from pathlib import Path
+
+
+def prepare(root, work, check, cleanup, context):
+    root = root.resolve()
+    subprocess.run([sys.executable, str(root.parent / 'goo/scripts/sync-mash-profile.py'), '--check'], check=True)
+    # --profile keeps a garbage-collector root for the node toolchain and the workspace in the checkout, so a
+    # nix-collect-garbage between boots does not turn a seconds-long resume into a rebuild of the bundle
+    checkout = root.parent.parent.parent
+    (checkout / '.check').mkdir(exist_ok=True)
+    develop = ['nix', '--extra-experimental-features', 'nix-command flakes', 'develop', '--no-update-lock-file',
+               '--profile', str(checkout / '.check/explorer-env'), f'path:{root.parent.parent}#debugger', '--command']
+    # The bundles are built beside their sources: the world reads this folder where it is.
+    subprocess.run(develop + ['node', str(root / 'build-topoi.mjs'), str(root)], check=True)
+    subprocess.run(develop + ['node', str(root / 'build-patch.mjs'), str(root)], check=True)
+    return root, []
 
 
 def check(url, node, timeout):

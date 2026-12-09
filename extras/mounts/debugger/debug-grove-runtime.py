@@ -9,7 +9,7 @@ All artifacts are retained. No HTTP requests are made by this controller.
 from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
-from eden_mounts import select, runtime_literal
+from eden_mounts import select, prepare, host_arguments, runtime_literal
 import hashlib
 import json
 import os
@@ -136,11 +136,12 @@ def launch_with(args, cleanup):
     names = {'start-srs': ['srs'], 'start-debug': ['debugger'],
              'start-debug-srs': ['debugger', 'srs']}[args.entry]
     selected = select(EXTRAS, names)
-    subprocess.run([str(EXTRAS / 'x/bundles')], check=True)
-    specs = [[mount.name, [], f'mounts/{mount.name}'] for mount in selected]
+    prepared = prepare(selected, work, False, cleanup,
+                       {'node': node, 'timeout': args.startup_timeout})
+    specs = host_arguments(prepared)
     # The runtime here has one file root: each mount's folder is copied under it.
-    for mount in selected:
-        shutil.copytree(mount.root, source / 'mounts' / mount.name)
+    for mount, folder, _, _ in prepared:
+        shutil.copytree(folder, source / 'mounts' / mount.name)
     snapshot = work / 'snap'
     snapshot.mkdir()
     shutil.copyfile(template / 'arena.dat', snapshot / 'arena.dat')

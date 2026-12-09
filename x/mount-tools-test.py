@@ -28,9 +28,9 @@ class Tests(unittest.TestCase):
         def live(name, rescan):
             events.append((name, rescan))
             return {'ok': True}
-        service = MountWire(CompilerStub(), mounts, live)
+        service = MountWire(CompilerStub(), mounts, live, scans={'clockwork': lambda: events.append('built')})
         self.assertTrue(service.request({'op': 'core/reload'})['ok'])
-        self.assertEqual(events, [('@core', True)])
+        self.assertEqual(events, ['built', ('@core', True)])
         add_file(self.root, 'clockwork', 'extra.foil')
         events.clear()
         self.assertTrue(service.request({'op': 'core/reload'})['restart_required'])
@@ -114,12 +114,12 @@ class Tests(unittest.TestCase):
     def test_reload_orders_dependents_and_preserves_failed_save(self):
         create(self.root, 'child', 'foil', ['clockwork'])
         events = []
+        epochs = {'clockwork': 1, 'child': 1}
         def live(name, rescan):
-            # The world follows a folder itself. A reload asks nothing of it and reads how each mount stands.
-            self.assertFalse(rescan)
-            if name not in events:
+            if rescan:
                 events.append(name)
-            return {'epoch': 1, 'head': 1, 'current': True, 'ready': name != 'child', 'publication': 1, 'message': ''}
+                epochs[name] += 1
+            return {'epoch': epochs[name], 'ready': name != 'child', 'publication': 1, 'message': ''}
         service = MountWire(CompilerStub(), select(self.root, ['child']), live)
         result = service.request({'op': 'mount/reload', 'mount': 'clockwork'})
         self.assertEqual(events, ['clockwork', 'child'])

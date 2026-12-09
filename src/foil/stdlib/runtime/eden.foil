@@ -4,7 +4,6 @@
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/http_foot
--* '/stdlib/runtime/source_mount
 
  ' --- eden ---
 
@@ -27,6 +26,7 @@
      *
        (* 'pact pact/form)
        (* 'hserve http/serve_form)
+       (* 'fs fs/form)
        (* 'ward ward/form)
        (* 'fresh fresh/form)
        (* 'command command_hand/form)
@@ -57,11 +57,6 @@
        existing     cards.get(http).fall(myth/new)
        card         | myth/meld config existing
        cards        cards.put(http card)
-     ' The folder foot's own record. Its children are the cards of the
-     ' folders this world follows.
-     = cards        cards.put((files/home self) myth/new)
-     ' The service keeper's own record. Its children are the services.
-     = cards        cards.put((eden/services self) myth/new)
      = edits
        | cards.tap.fold (axal/empty[note])
        \ out=_ {* pax=_ card=_}
@@ -96,196 +91,71 @@
 
    + serve_with
      ' Start a disposable world with local file and namespace access.
-     \ state=namespace
+     \ state=namespace entry={\ feet/init nat ^ nat}
      ^ nat
      ' Disposable worlds do not save a program root, but their pins
      ' still need store residency. Otherwise each collection copies the
      ' growing index and its history. Ice stages immutable pins only.
      = held | pin state
+       foot | pin entry
      ; (Ice held)
+     ; (Ice foot)
      = stage
        \ next=namespace
        ^ nat
        | Ice (pin next)
-     | eden/serve_keeping helm/local_access (unpin held) stage (\ helm=nat helm)
+     | eden/serve_keeping helm/local_access fs_read/read (unpin held)
+       (unpin foot) stage
 
    + serve_keeping
      ' Start the feet; keep sees every admitted state via
-     ' helm/run_keeping. The folder foot follows the folder of every
-     ' mount, and the HTTP foot serves.
-     '
-     ' begin runs before the HTTP foot starts. A start that fails there
-     ' ends the process: the runtime waits for a thread that listens,
-     ' so a failure after the HTTP foot started would not end it.
+     ' helm/run_keeping.
      \ ports=helm/access[namespace]
-       state=namespace keep={\ namespace ^ nat}
-       begin={\ nat ^ nat}
+       read={\ str ^ either[str row[fs_read/file]]}
+       state=namespace entry={\ feet/init nat ^ nat}
+       keep={\ namespace ^ nat}
      ^ nat
      = start
        \ self=nat
        ^ nat
        | helm/run_keeping[namespace] ports keep state self
      = ;helm       | Spawn start
+       fs_pax=path [state.self 'io 'fs]
        ht_pax=path [state.self 'io 'http]
-       fl_pax=path | files/home state.self
-       sv_pax=path | eden/services state.self
-       http_reg    | helm/startup/register ht_pax http_foot/run
-       files_reg   | helm/startup/register fl_pax files/run
-       keep_reg    | helm/startup/register sv_pax eden/keep_services
-     ' A world made before a foot has no record for it.
-     = known       (sovereign_peek_value fl_pax state).fil.is_some
-       kept        (sovereign_peek_value sv_pax state).fil.is_some
-       base=row[helm/startup/register] row[helm/startup/register]/empty
-     = some=row[helm/startup/register]
-       ? known base.snoc(files_reg)
-       base
-     = joins=row[helm/startup/register]
-       ? kept some.snoc(keep_reg)
-       some
-     = join
-       \ reqs=row[helm/startup/register]
-       ^ nat
-       | reqs.fold 0
+       scan_fn     | fs_foot/run_with read
+       scan        | helm/startup/register_scan fs_pax scan_fn
+       http_reg    | helm/startup/register ht_pax entry
+     = joins=row[helm/startup/request] [scan http_reg]
+     = ;done
+       | joins.fold 0
        \ ;ignored=_ req=_
        ; (SendCaps helm req [0])
        = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
        ; (helm/close_caps caps)
        > {./some why=_} reply.err 0
        | error why
-     = ;joined | join joins
-     = ;begun  | begin helm
-     = ;served | join [http_reg]
-     begun
+     ' The watch looks at the mounts' folders and asks for a scan of a
+     ' mount whose files changed. It holds the editor's capability and
+     ' no other.
+     = ;gate | Spawn source_control/gateway
+     ; (SendCaps gate 1 [helm])
+     = ;eye  | Spawn (fs_foot/watch (fs_foot/mounts state))
+     ; (SendCaps eye 1 [gate])
+     ; (CloseHandle eye)
+     ; (CloseHandle gate)
+     helm
 
    + service
      ' A saved entrypoint. Each launch supplies fresh host arguments.
      @ name=str start={\ nat iota row[str] ^ nat}
 
-   + services
-     ' Where the services are: one record for each mount that has one.
-     ' A publication writes the record. The keeper's binding holds it.
-     \ self=iota
-     ^ path
-     [self 'io 'service]
+   + startup
+     @ services=row[eden/service] mounts=row[path]
 
-   + keep_service
-     ' Write the service of one mount, or remove it when the mount
-     ' names none. start holds one entry or none.
-     \ name=str start=row[{\ nat iota row[str] ^ nat}] state=namespace
-     ^ either[str namespace]
-     = root=path | eden/services state.self
-       key=iota  | $ta name
-       home=path root.snoc(key)
-       failed    | either/err[str namespace] "The mount's service was refused"
-     ' A world made before the keeper has no record for it.
-     = based=either[iota namespace]
-       ? (sovereign_peek_value root state).fil.is_some
-         | either/ok[iota namespace] state
-       | grove_install/change root (writ/make myth/new) state
-     > {./ok ready=_} based failed
-     = held (sovereign_peek_value home ready).fil.is_some
-     ? (eq start.len 0)
-       ? (not held) (either/ok[str namespace] ready)
-       = cull=writ ./cull
-       > {./ok next=_} (grove_install/change home cull ready) failed
-       | either/ok[str namespace] next
-     = entry  | eden/service name start.at(0)
-       record | myth/sing '/service entry
-     > {./ok next=_} (grove_install/change home (writ/make record) ready)
-       failed
-     | either/ok[str namespace] next
-
-   + service_records
-     ' The services that a tree of records names.
-     \ held=row[myth]
-     ^ row[eden/service]
-     | held.fold row[eden/service]/empty
-     \ out=row[eden/service] card=myth
-     ^ row[eden/service]
-     = found card.get('/service).then(eden/service/try_from_pail)
-     > {./some entry=_} found out
-     out.snoc(entry)
-
-   + services_of
-     ' The services that a state holds.
-     \ state=namespace
-     ^ row[eden/service]
-     = held | sovereign_care_value ./y (eden/services state.self) state
-     = cards
-       | held.kid_tap.fold row[myth]/empty
-       \ out=row[myth] {* key=_ tree=_}
-       ^ row[myth]
-       > {./some card=_} tree.fil out
-       out.snoc(card)
-     | eden/service_records cards
-
-   + services_in
-     ' The services that the keeper's binding holds.
-     \ binding=axal[saga]
-     ^ row[eden/service]
-     = cards
-       | binding.kid_tap.fold row[myth]/empty
-       \ out=row[myth] {* key=_ tree=_}
-       ^ row[myth]
-       > {./some version=_} tree.fil out
-       out.snoc(unpin(version.myth))
-     | eden/service_records cards
-
-   + starter
-     ' One service starts in an actor of its own, so the start's
-     ' exchange with the supervisor has a mailbox to itself.
-     \ entry=eden/service self=iota me=nat
-     ^ nat
-     = ;{* ignored=_ caps=_} | Recv[nat] 0
-       none                 row[str]/empty
-     | entry..start(caps.at(0) self none)
-
-   + keep_services
-     ' The service keeper. A launch starts the services that the world
-     ' holds, and then gives the keeper the supervisor's handle. The
-     ' keeper starts a service whose record comes later: a mount that
-     ' was added to a running world. A running service keeps its code
-     ' until the next start.
-     \ initial=feet/init self=nat
-     ^ nat
-     = first          | eden/services_in initial.ax
-       held=row[str]  first.map(\ s=eden/service s.name)
-     % started=row[str] held
-       known=row[eden/service] first
-       ready=bool ./false
-       helm=nat 0
-     = ;{* message=_ caps=_} | Recv[any] 0
-     = given=bool
-       ? message
-         > call=foot_service/call (gt caps.len 0)
-       ./false
-     = seen=row[eden/service]
-       ? message
-         > {feet/fact revision=_ binding=_} (eden/services_in binding)
-       known
-     = have=bool (or ready given)
-       hand=nat  (? given caps.at(0) helm)
-     ; (? given 0 (helm/close_caps caps))
-     ? (not have) (_ started seen ./false helm)
-     = fresh=row[eden/service]
-       | seen.keep
-       \ s=eden/service
-       ^ bool
-       = hits
-         | started.keep
-         \ name=str
-         ^ bool
-         | equal[str] name s.name
-       | eq hits.len 0
-     = ;done
-       | fresh.fold 0
-       \ ;ignored=nat s=eden/service
-       ^ nat
-       = ;actor | Spawn (eden/starter s initial.home.at(0))
-       ; (SendCaps actor 0 [hand])
-       | CloseHandle actor
-     = names=row[str] fresh.map(\ s=eden/service s.name)
-     | _ started.weld(names) seen ./true hand
+   + launch
+     ' What one start serves: the state with the named mounts opened in
+     ' it, the HTTP entry, and the services.
+     @ state=namespace entry={\ feet/init nat ^ nat} boot=eden/startup
 
    + host_error
      ! t
@@ -300,92 +170,72 @@
      ^ jres
      | parse text
 
-   + granted
-     ' One mount as a start names it: the host arguments of this
-     ' process, and where the host granted the mount's folder.
-     @ name=str args=row[str] folder=str
-   + release
-     ' Remove the routes and the service of each mount that the world
-     ' holds no more. held names the mounts that the world holds.
-     \ held=row[str] state=namespace
-     ^ either[str namespace]
-     = gone=row[str]
-       | (http_foot/owned state).fold row[str]/empty
-       \ out=row[str] entry=http_foot/served
-       ^ row[str]
-       ? (gt held.keep(\ name=str equal[str](name entry.mount)).len 0) out
-       ? (gt out.keep(\ name=str equal[str](name entry.mount)).len 0) out
-       out.snoc(entry.mount)
-     = idle=row[str]
-       | (eden/services_of state).fold gone
-       \ out=row[str] foot=eden/service
-       ^ row[str]
-       ? (gt held.keep(\ name=str equal[str](name foot.name)).len 0) out
-       ? (gt out.keep(\ name=str equal[str](name foot.name)).len 0) out
-       out.snoc(foot.name)
-     % rest=row[str] idle now=namespace state
-     ^ either[str namespace]
-     ? (eq rest.len 0) (either/ok[str namespace] now)
-     > {./ok freed=_} (http_foot/serve rest.at(0) row[http_foot/route]/empty now)
-       | either/err[str namespace] "A removed mount's routes stay"
-     > {./ok stopped=_} (eden/keep_service rest.at(0) row[{\ nat iota row[str] ^ nat}]/empty freed)
-       | either/err[str namespace] "A removed mount's service stays"
-     | _ rest.drop(1) stopped
    + mount_argument
-     ' What the launcher says of one mount: its name, the host
-     ' arguments of this process, and where the host granted its folder.
+     ' What the launcher says of one mount: its name and the host
+     ' arguments of this process.
      \ item=json
-     ^ eden/granted
-     = bad | eden/granted "" row[str]/empty ""
-     > part=json/arr item (eden/host_error[eden/granted] bad)
-     ? (not (eq part.xs.len 3))
-       | eden/host_error[eden/granted] bad
+     ^ {* str row[str]}
+     = bad={* str row[str]} (* "" row[str]/empty)
+     > part=json/arr item (eden/host_error[{* str row[str]}] bad)
+     ? (not (eq part.xs.len 2))
+       | eden/host_error[{* str row[str]}] bad
      > name=json/str part.xs.at(0)
-       | eden/host_error[eden/granted] bad
+       | eden/host_error[{* str row[str]}] bad
      > args=json/arr part.xs.at(1)
-       | eden/host_error[eden/granted] bad
-     > folder=json/str part.xs.at(2)
-       | eden/host_error[eden/granted] bad
+       | eden/host_error[{* str row[str]}] bad
      = texts
        | args.xs.map
        \ arg=json
        ^ str
        > one=json/str arg (eden/host_error[str] "")
        one.s
-     | eden/granted name.s texts folder.s
+     (* name.s texts)
 
    + mount_arguments
      ' The launcher gives one JSON argument for each mount.
      \ args=row[str]
-     ^ row[eden/granted]
+     ^ row[{* str row[str]}]
      | args.map
      \ text=str
-     ^ eden/granted
-     = bad | eden/granted "" row[str]/empty ""
+     ^ {* str row[str]}
+     = bad={* str row[str]} (* "" row[str]/empty)
      > {./ok value=_ _} (parse text)
-       | eden/host_error[eden/granted] bad
+       | eden/host_error[{* str row[str]}] bad
      | eden/mount_argument value
 
    + start_services
-     ' Start the services that the world holds, each with the host
-     ' arguments of this launch. Then give the keeper the supervisor's
-     ' handle: the keeper starts what is added later.
-     \ helm=nat state=namespace mounts=row[eden/granted]
+     \ helm=nat self=iota boot=eden/startup
+       mounts=row[{* str row[str]}]
      ^ nat
-     = self=iota state.self
-       held      | eden/services_of state
      = ;done
-       | held.fold 0
+       | boot.services.fold 0
        \ ;ignored=_ foot=_
-       = found mounts.keep(\ g=eden/granted equal[str](g.name foot.name))
+       = found mounts.filter(\ {* name=_ args=_} equal(name foot.name))
        ? (gt found.len 1)
          | error (pails/t "Duplicate Eden host arguments")
        ' A mount that the launcher gave nothing has no host argument.
-       = args=row[str] (? (eq found.len 0) row[str]/empty found.at(0).args)
+       = none={* str row[str]} (* "" row[str]/empty)
+       = {* name=_ args=_} (? (eq found.len 0) none found.at(0))
        | foot..start(helm self args)
-     = call | foot_service/request (eden/services self) (pails/n 0)
-     ; (SendCaps helm call [helm])
      helm
+
+   + scan_mounts
+     ' Use the same request/scan/publication path as a running world.
+     \ helm=nat homes=row[path]
+     ^ nat
+     % idx=nat 0
+     ^ nat
+     ? (eq idx homes.len) helm
+     = wire=path ['boot ($u idx)]
+       scan      | source_control/request wire homes.at(idx) ./true
+     ; (SendCaps helm scan [0])
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > reply=feet/result/committed reply.body
+       | error (pails/t "Invalid startup scan reply")
+     ? reply.err.is_some
+       | error (pails/t "Startup scan request rejected")
+     | _ idx.inc
 
    + mark
      ' Write a file in the world's own folder. The launcher reads there
@@ -399,16 +249,15 @@
 
    + world
      ' Write what this world is in its own folder: its name, its HTTP
-     ' port, and the mounts it holds at this start. The world writes
-     ' the file after it has saved, so the file says that the folder
-     ' holds a saved world. The launcher reads it and keeps no copy.
-     \ state=namespace
+     ' port, and the mounts of this start. The world writes the file
+     ' after it has saved, so the file says that the folder holds a
+     ' saved world. The launcher reads it and keeps no copy.
+     \ state=namespace names=row[str]
      ^ nat
      = http=path [state.self 'io 'http]
        self=path [state.self]
        held     | sovereign_peek_value http state
        record   held.fil.fall(myth/new)
-       names    | source_mount/held state
        mounts=row[json] names.map(\ name=str json/str(name))
      = fields=row[jkv]
        *
@@ -420,24 +269,25 @@
    + serve_saved
      ' Save the world before starting actors. Fresh boot and resume
      ' start the same services. The saved root holds no host argument.
-     ' The folder foot lands what changed in the mounts' folders.
+     ' Scans arrive through the ordinary compiler hand.
      \ ports=helm/access[namespace]
-       world={\ row[eden/granted] namespace ^ namespace}
-       setup={\ nat ^ nat} state=namespace
-       mounts=row[eden/granted]
+       world={\ row[str] namespace ^ eden/launch}
+       setup={\ nat ^ nat} plan=eden/launch
+       mounts=row[{* str row[str]}]
      ^ nat
-     = keep  | eden/keeper ports world setup
+     = state plan.state
+       keep  | eden/keeper ports world setup
+       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (keep state)
-     ; (eden/world state)
-     | eden/serve_keeping ports state keep
-     \ helm=nat
-     ^ nat
-     | eden/start_services helm state mounts
+     ; (eden/world state names)
+     = ;helm
+       | eden/serve_keeping ports fs_read/read state plan.entry keep
+     | eden/start_services helm state.self plan.boot mounts
 
    + keeper
      ' The store root is the program that restarts this saved world.
      \ ports=helm/access[namespace]
-       world={\ row[eden/granted] namespace ^ namespace}
+       world={\ row[str] namespace ^ eden/launch}
        setup={\ nat ^ nat}
      ^ {\ namespace ^ nat}
      \ state=namespace
@@ -446,21 +296,24 @@
 
    + resume
      ' Start the saved world again. The launcher gives one JSON argument
-     ' for each mount that this start names: its name, its host
-     ' arguments and its folder. world opens them in the saved state: a
-     ' mount that the world does not hold is added. The world keeps
-     ' every mount it holds, named or not.
+     ' for each mount: its name and its host arguments. world opens the
+     ' named mounts in the saved state. It reads each descriptor from the
+     ' mount's folder. A mount that the world does not hold is added. A
+     ' changed descriptor takes effect.
      \ ports=helm/access[namespace]
-       world={\ row[eden/granted] namespace ^ namespace}
+       world={\ row[str] namespace ^ eden/launch}
        setup={\ nat ^ nat} state=namespace
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
      = mounts | eden/mount_arguments args
+       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (setup 0)
-     = ;opened | world mounts state
+     = ;plan | world names state
      = ;helm
-       | eden/serve_saved ports world setup opened mounts
+       | eden/serve_saved ports world setup plan mounts
+     = boot plan.boot
+     ; (eden/scan_mounts helm boot.mounts)
      ; (eden/mark "io/eden/ready" "ready")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.

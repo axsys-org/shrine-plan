@@ -79,6 +79,7 @@ class NativeWorldTest(unittest.TestCase):
                         '--world', str(world), '--extras-root', str(work / 'extras'),
                         '--mount', 'contract', '--compiler', 'P1', '--port', str(port),
                         '--startup-timeout', '900'],
+                        env=dict(os.environ, _EDEN_NIX_ROOT=str(ROOT)),
                         stdout=stream, stderr=stream)
                 deadline = time.monotonic() + 900
                 last_probe_error = None

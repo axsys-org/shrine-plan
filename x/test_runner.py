@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from eden_mounts import catalog
 
 ROOT = Path(__file__).resolve().parent.parent
 # Print uses doubled quotes and doubled backslashes inside cords.
@@ -157,12 +156,6 @@ def inventory():
         if not (ROOT / command['target']).is_file():
             raise ValueError('missing command target: ' + command['target'])
         suites.append(dict(command, kind='command', group=command['name'], enabled=True))
-    # A mount's own checks, against a disposable world that has the mount (x/check-mounts).
-    for name, mount in catalog(ROOT / 'extras').items():
-        if mount.manifest.get('host'):
-            suites.append(dict(name='mount:' + name, kind='command', target='x/check-mounts', args=['--mount', name],
-                               group='mount-' + name, fast=False, timeout=2400, category='mount', enabled=False,
-                               completion=r'^Eden checks passed\.$', reason='Explicit selection only.'))
     return suites
 
 
@@ -612,8 +605,8 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
         env = dict(os.environ, WISP=wisp, TEST_TEMPLATE=str(template),
                    TEST_SOURCE_ROOT=str(root / 'src'),
                    TEST_RUN_DIR=str(directory), PATH=str(Path(wisp).parent) + os.pathsep + os.environ.get('PATH', ''))
-        code, complete, seconds = run_process([sys.executable, str(ROOT / suites[0]['target']),
-                                               *suites[0].get('args', [])], directory, '', timeout, env)
+        code, complete, seconds = run_process([sys.executable, str(ROOT / suites[0]['target'])],
+                                               directory, '', timeout, env)
         log = (directory / 'out.log').read_text(errors='replace')
         good = bool(code == 0 and complete and not ERROR.search(log)
                     and re.search(suites[0]['completion'], log, re.M))

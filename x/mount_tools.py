@@ -126,7 +126,7 @@ def create(extras, name, kind='grove', dependencies=(), terminal=False):
             (staged / 'cli.foil').write_text(terminal_template())
         (staged / 'mount.json').write_text(json.dumps(data, indent=2) + '\n')
         (staged / 'README.md').write_text(f'# {name}\n\nStart from the core checkout:\n\n'
-            f'```sh\nx/eden --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
+            f'```sh\nx/eden-host --extras-root {shlex.quote(str(extras))} --{"terminal" if terminal else "mount"} {name} --wire-port 8679\n```\n\n'
             f'After editing registered source files: `x/reload-mount {name}`.\n'
             'Manifest registration changes require an Eden restart.\n')
         staged.rename(folder)
@@ -264,7 +264,7 @@ def main(command=None, argv=None):
         elif command == 'add-file':
             content = None if args.source is None else (sys.stdin.buffer.read() if args.source == '-' else Path(args.source).read_bytes())
             print(add_file(extras, args.mount, args.file, args.kind, args.module, args.root, args.url, content))
-            print('A running world takes the changed mount.json when its folder lands.')
+            print('Restart Eden after registration changes; use reload-mount for source edits.')
         elif command == 'list-mounts':
             for name in catalog(extras):
                 print(name)
