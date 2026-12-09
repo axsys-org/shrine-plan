@@ -139,7 +139,7 @@ def launch_with(args, cleanup):
     selected = select(EXTRAS, names)
     prepared = prepare(selected, work, False, cleanup,
                        {'node': node, 'timeout': args.startup_timeout})
-    specs = [[mount.name, arguments] for mount, arguments, _ in prepared]
+    specs = [[mount.name, arguments, f'mounts/{mount.name}'] for mount, arguments, _ in prepared]
     # The runtime here has one file root: each mount's folder is copied under it.
     for mount, _, _ in prepared:
         shutil.copytree(mount.root, source / 'mounts' / mount.name)

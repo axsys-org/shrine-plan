@@ -31,8 +31,10 @@ WARMUP = '1000'
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--mount', action='append', default=[], metavar='NAME',
-                        help='a mount the world has; given to a world kept before, it is added to that world')
+    parser.add_argument('--source', '--mount', dest='source', action='append', default=[], metavar='NAME[=DIR]',
+                        help='a mount the world has. NAME alone is the mount of that name among the mounts of '
+                             'this checkout; NAME=DIR grants the folder DIR. Given to a world kept before, the '
+                             'mount is added to that world')
     parser.add_argument('--arg', action='append', default=[], metavar='MOUNT=TEXT',
                         help="one host argument for a mount's service at this start; repeat it for more, in order")
     parser.add_argument('--ring', type=Path, metavar='FILE',
@@ -75,11 +77,18 @@ def main():
                 if given is not None and given != held[flag[2:]]:
                     raise ValueError(f'{flag} differs from the world kept in {world} '
                                      f'({held[flag[2:]]}); omit it or pass the same')
-            # A kept world keeps every mount it has. A mount named now is added to it.
-            mounts = held['mounts'] + [name for name in args.mount if name not in held['mounts']]
             port, node_text = held['port'], held['node']
         else:
-            mounts, port, node_text = list(dict.fromkeys(args.mount)), args.port or 8130, args.node or '0x11'
+            port, node_text = args.port or 8130, args.node or '0x11'
+        # A source is a folder the host grants, and the mount in it. The world holds its mounts as records and
+        # keeps them: a start names only the mounts it adds or gives arguments to.
+        folders = {}
+        for item in args.source:
+            name, separator, folder = item.partition('=')
+            if not re.fullmatch(r'[a-z][a-z0-9_-]*', name) or (separator and not Path(folder).is_dir()):
+                raise ValueError(f'--source is NAME or NAME=DIR for a folder that exists, not {item!r}')
+            folders[name] = Path(folder).resolve() if separator else None
+        mounts = list(folders)
         number, node = parse_node_identity(node_text)
         if args.compiler != 'none' and not re.fullmatch(r'P[1-6]', args.compiler):
             raise ValueError('--compiler must be P1..P6 or none')
@@ -97,17 +106,19 @@ def main():
             terminal_args = terminal_args[1:]
         if args.terminal and args.terminal not in mounts:
             mounts = mounts + [args.terminal]
-        # What the launcher says of each mount at this start: its name and the host arguments of this process.
+        # What the launcher says of each mount at this start: its name, the host arguments of this process, and
+        # where its folder is in the runtime's file table.
         given = {name: [] for name in mounts}
         for item in args.arg:
             name, separator, text = item.partition('=')
-            if not separator or name not in given:
+            if not separator or name not in mounts + (held['mounts'] if kept else []):
                 raise ValueError(f'--arg is MOUNT=TEXT for a mount of this world, not {item!r}')
-            given[name].append(text)
-        hosted = [[name, given[name]] for name in mounts]
-        selected = select(extras, mounts)
-        if args.terminal and not next(m for m in selected if m.name == args.terminal).manifest.get('terminal'):
-            raise ValueError(f'{args.terminal}: no terminal entrypoint in mount.json')
+            given.setdefault(name, []).append(text)
+        granted = [(name, folder) for name, folder in folders.items() if folder]
+        hosted = [[name, arguments, f'source/{name}' if folders.get(name) else f'mounts/{name}']
+                  for name, arguments in given.items()]
+        # A first start compiles the modules of this checkout's mounts into the staged library.
+        selected = select(extras, [name for name in mounts if not folders.get(name)])
         console = sys.stderr if terminal_mode else sys.stdout
         enter_environment(ROOT / 'x/eden', sys.argv[1:])
         runtime = os.environ.get('WISP') or shutil.which('wisp')
@@ -177,7 +188,7 @@ def main():
                 handed.write_text(f'{host} {mesa_port}')
             else:
                 handed.unlink(missing_ok=True)
-            runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io), 'snap', 'root', '_']
+            runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io, granted), 'snap', 'root', '_']
             log_path = work / 'out.log'
             log = cleanup.enter_context(log_path.open('w'))
             def stop(process):
@@ -257,7 +268,7 @@ def main():
                 if time.monotonic() > deadline:
                     raise RuntimeError(f'Startup timed out; inspect {log_path}')
                 time.sleep(.25)
-            print(f'Eden: http://127.0.0.1:{port}; mounts: {", ".join(m.name for m in selected) or "none"}'
+            print(f'Eden: http://127.0.0.1:{port}; mounts: {", ".join((held_world(work) or dict(mounts=mounts))["mounts"]) or "none"}'
                   + (f'; world: {work}' if world else ''), file=console, flush=True)
             if terminal_mode:
                 # The helm and its feet outlive the terminal function.

@@ -264,7 +264,7 @@ def main(command=None, argv=None):
         elif command == 'add-file':
             content = None if args.source is None else (sys.stdin.buffer.read() if args.source == '-' else Path(args.source).read_bytes())
             print(add_file(extras, args.mount, args.file, args.kind, args.module, args.root, args.url, content))
-            print('Restart Eden after registration changes; use reload-mount for source edits.')
+            print('A running world takes the changed mount.json when its folder lands.')
         elif command == 'list-mounts':
             for name in catalog(extras):
                 print(name)

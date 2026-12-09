@@ -46,14 +46,25 @@ or convert the arena, and an older upstream runtime cannot reopen it. Keep the
 compatible runtime for such a world; independent review of storage optimization
 does not remove this existing format dependency.
 
-A world holds each mount as a record at `/<node>/io/fs/<mount>`, with the text
-of its `mount.json`. At every start the world reads `mount.json` from each named
-mount's folder, orders the mounts by their dependencies, and refuses a
-malformed descriptor or mounts that conflict (a module, a route or a
-publication root claimed twice). A mount the world does not hold yet is added.
-A changed `mount.json` is applied. A mount cannot be removed. The runtime reads
+A world follows a folder through a card at `/<node>/io/files/<mount>`, which
+names the folder. The folder foot lands the folder's files as records, and lands
+each change. A followed folder that holds a `mount.json` is a mount: the world
+keeps it at `/<node>/io/fs/<mount>`, with the text of its `mount.json`. A mount
+is added by writing the card of its folder, and removed by removing the card.
+`x/eden --source NAME` (or `--mount NAME`) writes the card for a mount of this
+checkout, and `--source NAME=DIR` grants another folder. The world follows the
+folder of each mount that a descriptor needs, beside the folder that needs it.
+It refuses a malformed descriptor, and it refuses the publication of a mount
+that claims a module, a route or a publication root that another mount holds.
+A changed `mount.json` is taken when the folder lands it. The runtime reads
 `src/`, the mounts folder and the world's own folder in place; nothing is copied
 into the world.
+
+The world asks a folder for a change with a record at
+`/<node>/our/<mount>/<file name>`: the new content (`text`, or the bytes as a
+file's record holds them) and the content hash of the file that the asker saw
+(`expects`; none for a new file). The folder foot writes the file and removes
+the ask, or says why not on the ask (`why`).
 
 The compiler belongs to the saved world. A saved world resumes its captured
 compiler, transport and persistence code. Editing repository sources does not
@@ -63,7 +74,7 @@ alter that saved program, and restarting does not load a new core runtime.
 | --- | --- | --- |
 | Mounted Foil modules and Grove definitions | The world watches each mount's folder and scans a mount whose files changed; the scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
-| A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
+| A mount's descriptor, a new mount, a removed mount | The compiler hand takes a landed descriptor, and a card that is written or removed | Activation of a mount the world already holds |
 | HTTP route handlers | Each publication of a mount writes its routes as records; the HTTP foot serves the records it holds | Core HTTP transport, supervisor and compiler closures |
 | Background services (`start` hooks) | Each start resolves them from the published mount images | A running service keeps its code until the next start |
 | A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |

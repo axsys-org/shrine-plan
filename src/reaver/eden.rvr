@@ -291,7 +291,8 @@
 
 
 ;; Construct the compiler closures first, then use them to open the mounts.
-;; named are the mounts that the launcher names at this start.
+;; named are the mounts that the launcher names at this start, each with
+;; its folder.
 (define (prepare self system resolve slot port named terminal prior)
   (define local
     (Ifz prior (bootstrap:build-local self system resolve slot ["stdlib/runtime"])
@@ -333,6 +334,9 @@
   (define (spec-at state name)
     (described (lambda (name) (manifest-at (home name) state)) name))
   (define name-of (tool ["source_mount" "name_of"]))
+  ;; What a start says of one mount (eden/granted): name, arguments, folder.
+  (define granted-name _0)
+  (define granted-folder _2)
   (define (needs-of text)
     (Ifz (Bytes text) []
       (texts (json:jget "dependencies" (json:schema-value codec (parse-json text))))))
@@ -352,10 +356,6 @@
         (all (lambda (need) (includes (Equal need) known)) (needs name))) known))
       (If (Eq (Sz kept) (Sz known)) known (settled kept)))
     (order needs (settled (map _0 table))))
-  ;; A mount's descriptor as it is in the mount's folder now.
-  (define (folder-text name)
-    (define text (read-text-file (strcat ["mounts/" name "/mount.json"])))
-    (If text text (error ["unknown-mount" name])))
   ;; What a mount compiled in this world comes before the library's copy of
   ;; the same module: it was compiled here because it reads differently here.
   (define (images names state)
@@ -567,15 +567,32 @@
       ((abi:constructor (Unpin draft-pin) ["change_workbench" "ports"]) build-candidate))
     (define (settle-drafts state) ((draft-tool "reconcile") draft-ports state))
     ;; The same compiler hand settles initial scans and ongoing source updates.
+    ;; The world follows the folder of each mount that a taken declaration
+    ;; needs. The folder is looked for beside the folder of the mount that
+    ;; needs it.
+    (define (enlist state)
+      (foldl (lambda (out name)
+        (foldl (lambda (out need)
+          ((tool ["source_mount" "beside"]) (home name) need out))
+          out (needs-of (manifest-at (home name) out))))
+        state ((tool ["source_mount" "held"]) state)))
     (define (publish-inputs state)
-      (define adopted (adopt state))
+      ;; A followed folder that landed a declaration is a mount. A mount whose
+      ;; card is gone is a mount no more.
+      (define enrolled
+        ((tool ["source_mount" "enroll"])
+          (lambda (target at) (If (Bytes (file-text target at "mount.json")) 1 0)) state))
+      (define adopted (enlist (adopt enrolled)))
       (define ready (mounts-in adopted))
       ;; A mount whose new declaration was refused keeps its last publication.
       (define taken (filter (lambda (name)
         (Equal (manifest-at (home name) adopted)
           (file-text (home name) adopted "mount.json"))) ready))
-      (settle-drafts ((tool ["source_mount" "reconcile"]) ports (map home taken)
-        (wait ready adopted))))
+      ;; The routes and the service of a mount whose record is gone go too.
+      (settle-drafts (need-ok ((tool ["eden" "release"])
+        ((tool ["source_mount" "held"]) adopted)
+        ((tool ["source_mount" "reconcile"]) ports (map home taken)
+          (wait ready adopted))))))
     ;; The hand hears a mount that is added or removed, each mount's own
     ;; record and the card of its folder (source_mount/watch).
     (define (watch-inputs state)
@@ -587,49 +604,55 @@
       (quip:IOTA-TS "compiler") (_1 made) (_2 made) state)))
   (define read-files (tool ["fs_read" "read"]))
   ;; Open mounts in a state, and answer the state. named are the mounts that
-  ;; this start names. Each one, and each mount that its folder's declaration
-  ;; needs, gets a record if the world holds none. Then the folder of each is
-  ;; landed, and the compiler hand publishes what moved, as it does for a
-  ;; change at any later time.
-  ;; renew says that the core was replaced. Then every mount is published
-  ;; again, and none is activated.
+  ;; this start names, each with the folder the host granted. The world
+  ;; follows the folder of each (a card). Then each followed folder that has
+  ;; not landed is landed, and the compiler hand publishes the mount in it, as
+  ;; it does for a change at any later time. The hand follows the folder of
+  ;; each mount that a landed declaration needs, so open lands until none is
+  ;; left.
+  ;; renew says that the core was replaced. Then every mount the world holds
+  ;; is published again, and none is activated.
   (define (open renew named state)
-    (define names
-      (order (lambda (name) (needs-of (folder-text name))) named))
     (define made (compiler 0))
-    (define (held name) (manifest-at (home name) state))
-    (define touched
-      (filter (lambda (name)
-        (Or renew (Nil (Equal (held name) (folder-text name))))) names))
+    (define followed (tool ["source_mount" "followed"]))
+    (define before (followed state))
     (define stated
-      (foldl (lambda (out name)
-        (If ((tool ["source_mount" "known"]) (home name) out) out
-          ((tool ["source_mount" "register"])
-            name (strWeld "mounts/" name) "" out)))
-        state names))
-    ;; A replaced core leaves the compiler hand absent and publishes each
-    ;; mount itself. Otherwise the hand settles the landings.
-    (define bound (If (And (Nil renew) (Sz touched)) (bind made stated) stated))
+      (foldl (lambda (out mount)
+        ((tool ["source_mount" "register"])
+          (granted-name mount) (granted-folder mount) out))
+        state named))
+    (define fresh (Nil (Eq (Sz before) (Sz (followed stated)))))
+    ;; A replaced core leaves the compiler hand absent and publishes the
+    ;; mounts itself. Otherwise the hand settles the landings.
+    (define bound (If (And (Nil renew) fresh) (bind made stated) stated))
+    (define (land-one out name)
+      (define target (home name))
+      ;; Core replacement invalidates publication reuse even when files match.
+      (define pending
+        (If (And renew ((tool ["source_mount" "known"]) target out))
+          ((tool ["source_mount" "write"]) target
+            ((tool ["myth" "sing"])
+              ((tool ["source_mount" "slot"]) (quip:IOTA-TS "snapshot"))
+              ((abi:pail-constructor core ["pails" "t"]) [""])) out)
+          out))
+      (define scanned ((tool ["source_mount" "scan"]) read-files target pending))
+      (If renew ((_2 made) scanned) scanned))
+    (define (land tried out)
+      (define next
+        (filter (lambda (name)
+          (And (Nil (includes (Equal name) tried))
+            (Or renew (Eq 0 ((tool ["source_mount" "head"]) (home name) out)))))
+          (followed out)))
+      (If (Nil (Sz next)) [tried out]
+        (land (Weld tried next) (foldl land-one out next))))
+    (define landed (land [] bound))
     (define loaded
-      (foldl (lambda (out name)
-        (define target (home name))
-        ;; Core replacement invalidates publication reuse even when files match.
-        (define pending
-          (If renew
-            ((tool ["source_mount" "write"]) target
-              ((tool ["myth" "sing"])
-                ((tool ["source_mount" "slot"]) (quip:IOTA-TS "snapshot"))
-                ((abi:pail-constructor core ["pails" "t"]) [""])) out)
-            out))
-        (define scanned ((tool ["source_mount" "scan"]) read-files target pending))
-        (define published (If renew ((_2 made) scanned) scanned))
-        ((tool ["source_mount" "require_ready"]) [target] published))
-        bound touched))
+      ((tool ["source_mount" "require_ready"]) (map home (_0 landed)) (_1 landed)))
     ;; A publication activated and installed its mount. Bind the completed
     ;; world before feet can submit edits.
     (define current
-      (If (Sz touched) (bind made ((_3 made) loaded)) loaded))
-    (force [current names]))
+      (If (Sz (_0 landed)) (bind made ((_3 made) loaded)) loaded))
+    (force [current ((tool ["source_mount" "held"]) current)]))
   ;; What a saved world runs at each start (eden/resume).
   (define (world named state)
     (define opened (open 0 named state))
@@ -653,21 +676,27 @@
   (define opened (open (If prior 1 0) named capable))
   (define terminal-hook
     (If terminal
-      (hook (_0 opened)
-        (MountSpec.terminal (spec-at (_0 opened) terminal)))
+      (let ((entry (MountSpec.terminal (spec-at (_0 opened) terminal))))
+        (If entry (hook (_0 opened) entry)
+          (error ["mount-has-no-terminal-entry" terminal])))
       0))
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"])
     core-images terminal-hook world)))
 
-;; given is what the launcher says of each mount at this start: its name and
-;; the host arguments of this process.
+;; given is what the launcher says of each mount that this start names: its
+;; name, the host arguments of this process, and where the host granted its
+;; folder.
 (define (mounted self system resolve slot port given install terminal)
-  (define built (prepare self system resolve slot port (map _0 given) terminal 0))
+  (define built (prepare self system resolve slot port given terminal 0))
   (define core (module (PreparedWorld.images built) "stdlib/runtime"))
+  (define mounts
+    (map (lambda (mount)
+      ((abi:constructor core ["eden" "granted"]) (_0 mount) (_1 mount) (_2 mount)))
+      given))
   (define server
     ((driver:get-perc ["eden" "serve_saved"] core)
       (PreparedWorld.access built) (PreparedWorld.world built) install
-      (PreparedWorld.state built) given))
+      (PreparedWorld.state built) mounts))
   ;; A plain row: the constructor of a declared row forces its fields, and the
   ;; runtime does not let a program force the helm's handle.
   [server (PreparedWorld.terminal built) (PreparedWorld.images built)])

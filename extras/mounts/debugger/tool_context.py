@@ -67,7 +67,7 @@ def fixture_repository(declarations=False):
                                  prelude='tests/grove_debugger')]
     (folder / 'mount.json').write_text(json.dumps(manifest))
     captured.append(Mount('debugger-tests', folder, manifest))
-    specs = [mount.name for mount in captured]
+    specs = [[mount.name, [], f'mounts/{mount.name}'] for mount in captured]
     for mount in captured:
         shutil.copytree(mount.root, source / 'mounts' / mount.name, dirs_exist_ok=True)
     (source / 'reaver/debugger-fixture-specs.rvr').write_text(

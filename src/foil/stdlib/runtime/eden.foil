@@ -4,6 +4,7 @@
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/http_foot
+-* '/stdlib/runtime/source_mount
 
  ' --- eden ---
 
@@ -289,56 +290,88 @@
      ^ jres
      | parse text
 
+   + granted
+     ' One mount as a start names it: the host arguments of this
+     ' process, and where the host granted the mount's folder.
+     @ name=str args=row[str] folder=str
+   + release
+     ' Remove the routes and the service of each mount that the world
+     ' holds no more. held names the mounts that the world holds.
+     \ held=row[str] state=namespace
+     ^ either[str namespace]
+     = gone=row[str]
+       | (http_foot/owned state).fold row[str]/empty
+       \ out=row[str] entry=http_foot/served
+       ^ row[str]
+       ? (gt held.keep(\ name=str equal[str](name entry.mount)).len 0) out
+       ? (gt out.keep(\ name=str equal[str](name entry.mount)).len 0) out
+       out.snoc(entry.mount)
+     = idle=row[str]
+       | (eden/services_of state).fold gone
+       \ out=row[str] foot=eden/service
+       ^ row[str]
+       ? (gt held.keep(\ name=str equal[str](name foot.name)).len 0) out
+       ? (gt out.keep(\ name=str equal[str](name foot.name)).len 0) out
+       out.snoc(foot.name)
+     % rest=row[str] idle now=namespace state
+     ^ either[str namespace]
+     ? (eq rest.len 0) (either/ok[str namespace] now)
+     > {./ok freed=_} (http_foot/serve rest.at(0) row[http_foot/route]/empty now)
+       | either/err[str namespace] "A removed mount's routes stay"
+     > {./ok stopped=_} (eden/keep_service rest.at(0) row[{\ nat iota row[str] ^ nat}]/empty freed)
+       | either/err[str namespace] "A removed mount's service stays"
+     | _ rest.drop(1) stopped
    + mount_argument
-     ' What the launcher says of one mount: its name and the host
-     ' arguments of this process.
+     ' What the launcher says of one mount: its name, the host
+     ' arguments of this process, and where the host granted its folder.
      \ item=json
-     ^ {* str row[str]}
-     = bad={* str row[str]} (* "" row[str]/empty)
-     > part=json/arr item (eden/host_error[{* str row[str]}] bad)
-     ? (not (eq part.xs.len 2))
-       | eden/host_error[{* str row[str]}] bad
+     ^ eden/granted
+     = bad | eden/granted "" row[str]/empty ""
+     > part=json/arr item (eden/host_error[eden/granted] bad)
+     ? (not (eq part.xs.len 3))
+       | eden/host_error[eden/granted] bad
      > name=json/str part.xs.at(0)
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/granted] bad
      > args=json/arr part.xs.at(1)
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/granted] bad
+     > folder=json/str part.xs.at(2)
+       | eden/host_error[eden/granted] bad
      = texts
        | args.xs.map
        \ arg=json
        ^ str
        > one=json/str arg (eden/host_error[str] "")
        one.s
-     (* name.s texts)
+     | eden/granted name.s texts folder.s
 
    + mount_arguments
      ' The launcher gives one JSON argument for each mount.
      \ args=row[str]
-     ^ row[{* str row[str]}]
+     ^ row[eden/granted]
      | args.map
      \ text=str
-     ^ {* str row[str]}
-     = bad={* str row[str]} (* "" row[str]/empty)
+     ^ eden/granted
+     = bad | eden/granted "" row[str]/empty ""
      > {./ok value=_ _} (parse text)
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/granted] bad
      | eden/mount_argument value
 
    + start_services
      ' Start the services that the world holds, each with the host
      ' arguments of this launch. Then give the keeper the supervisor's
      ' handle: the keeper starts what is added later.
-     \ helm=nat state=namespace mounts=row[{* str row[str]}]
+     \ helm=nat state=namespace mounts=row[eden/granted]
      ^ nat
      = self=iota state.self
        held      | eden/services_of state
      = ;done
        | held.fold 0
        \ ;ignored=_ foot=_
-       = found mounts.filter(\ {* name=_ args=_} equal(name foot.name))
+       = found mounts.keep(\ g=eden/granted equal[str](g.name foot.name))
        ? (gt found.len 1)
          | error (pails/t "Duplicate Eden host arguments")
        ' A mount that the launcher gave nothing has no host argument.
-       = none={* str row[str]} (* "" row[str]/empty)
-       = {* name=_ args=_} (? (eq found.len 0) none found.at(0))
+       = args=row[str] (? (eq found.len 0) row[str]/empty found.at(0).args)
        | foot..start(helm self args)
      = call | foot_service/request (eden/services self) (pails/n 0)
      ; (SendCaps helm call [helm])
@@ -356,15 +389,16 @@
 
    + world
      ' Write what this world is in its own folder: its name, its HTTP
-     ' port, and the mounts of this start. The world writes the file
-     ' after it has saved, so the file says that the folder holds a
-     ' saved world. The launcher reads it and keeps no copy.
-     \ state=namespace names=row[str]
+     ' port, and the mounts it holds at this start. The world writes
+     ' the file after it has saved, so the file says that the folder
+     ' holds a saved world. The launcher reads it and keeps no copy.
+     \ state=namespace
      ^ nat
      = http=path [state.self 'io 'http]
        self=path [state.self]
        held     | sovereign_peek_value http state
        record   held.fil.fall(myth/new)
+       names    | source_mount/held state
        mounts=row[json] names.map(\ name=str json/str(name))
      = fields=row[jkv]
        *
@@ -378,14 +412,13 @@
      ' start the same services. The saved root holds no host argument.
      ' The folder foot lands what changed in the mounts' folders.
      \ ports=helm/access[namespace]
-       world={\ row[str] namespace ^ namespace}
+       world={\ row[eden/granted] namespace ^ namespace}
        setup={\ nat ^ nat} state=namespace
-       mounts=row[{* str row[str]}]
+       mounts=row[eden/granted]
      ^ nat
      = keep  | eden/keeper ports world setup
-       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (keep state)
-     ; (eden/world state names)
+     ; (eden/world state)
      = ;helm
        | eden/serve_keeping ports state keep
      | eden/start_services helm state mounts
@@ -393,7 +426,7 @@
    + keeper
      ' The store root is the program that restarts this saved world.
      \ ports=helm/access[namespace]
-       world={\ row[str] namespace ^ namespace}
+       world={\ row[eden/granted] namespace ^ namespace}
        setup={\ nat ^ nat}
      ^ {\ namespace ^ nat}
      \ state=namespace
@@ -402,20 +435,19 @@
 
    + resume
      ' Start the saved world again. The launcher gives one JSON argument
-     ' for each mount: its name and its host arguments. world opens the
-     ' named mounts in the saved state. It reads each descriptor from the
-     ' mount's folder. A mount that the world does not hold is added. A
-     ' changed descriptor takes effect.
+     ' for each mount that this start names: its name, its host
+     ' arguments and its folder. world opens them in the saved state: a
+     ' mount that the world does not hold is added. The world keeps
+     ' every mount it holds, named or not.
      \ ports=helm/access[namespace]
-       world={\ row[str] namespace ^ namespace}
+       world={\ row[eden/granted] namespace ^ namespace}
        setup={\ nat ^ nat} state=namespace
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
      = mounts | eden/mount_arguments args
-       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (setup 0)
-     = ;opened | world names state
+     = ;opened | world mounts state
      = ;helm
        | eden/serve_saved ports world setup opened mounts
      ; (eden/mark "io/eden/ready" "ready")

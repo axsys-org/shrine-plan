@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from eden_mounts import select, held_world
+from eden_mounts import catalog, select, held_world
 from eden_runtime import ROOT, enter_environment
 
 OWN = {'--check': 0, '--wire-port': 1, '--request-timeout': 1}
@@ -78,7 +78,7 @@ def main():
     parser.add_argument('--wire-port', type=int,
                         help='serve Foil editor requests and live mount save/reload on this loopback port')
     parser.add_argument('--request-timeout', type=int, default=120)
-    parser.add_argument('--mount', action='append', default=[], help=argparse.SUPPRESS)
+    parser.add_argument('--source', '--mount', dest='mount', action='append', default=[], help=argparse.SUPPRESS)
     parser.add_argument('--terminal', help=argparse.SUPPRESS)
     parser.add_argument('--repl', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--world', type=Path, help=argparse.SUPPRESS)
@@ -103,8 +103,10 @@ def main():
         held = held_world(args.world.resolve()) if args.world else None
         if held and args.wire_port is not None:
             raise ValueError('A saved world opens no editor wire; --wire-port needs a new world')
+        # A host hook belongs to a mount of this checkout. A folder granted from elsewhere (NAME=DIR) has none.
         names = (held['mounts'] if held else []) + args.mount + ([args.terminal] if args.terminal else [])
-        selected = select(extras, list(dict.fromkeys(names)))
+        known = catalog(extras)
+        selected = select(extras, [name for name in dict.fromkeys(names) if name in known])
         enter_environment(ROOT / 'x/eden-host', argv)
         # The hooks write in the world's folder, so this tool makes the folder of a world that is kept nowhere.
         world = args.world.resolve() if args.world else Path(tempfile.mkdtemp(prefix='shrine-eden-'))

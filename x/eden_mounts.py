@@ -68,9 +68,10 @@ def held_world(world):
         raise ValueError(f'{path} is not what a world writes of itself ({error})') from error
 
 
-def file_mounts(source, extras, io):
-    """The runtime's file table: the kernel sources, the mounts, and the world's
+def file_mounts(source, extras, io, granted=()):
+    """The runtime's file table: the kernel sources, the mounts, the folders granted by name, and the world's
     own folder. Each is read where it is; nothing is copied."""
     table = [('/' + folder.name, folder) for folder in sorted(Path(source).iterdir()) if folder.is_dir()]
     table += [('/mounts', Path(extras) / 'mounts'), ('/io', io)]
+    table += [('/source/' + name, folder) for name, folder in granted]
     return [part for path, folder in table for part in ('--file-mount', f'{path}={folder}')]
