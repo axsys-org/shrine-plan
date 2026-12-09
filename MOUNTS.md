@@ -64,7 +64,7 @@ alter that saved program, and restarting does not load a new core runtime.
 | Mounted Foil modules and Grove definitions | The world watches each mount's folder and scans a mount whose files changed; the scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
 | A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
-| HTTP route handlers | The HTTP foot takes a mount's routes again after each publication, and at each start | Core HTTP transport, supervisor and compiler closures |
+| HTTP route handlers | Each publication of a mount writes its routes as records; the HTTP foot serves the records it holds | Core HTTP transport, supervisor and compiler closures |
 | Background services (`start` hooks) | Each start resolves them from the published mount images | A running service keeps its code until the next start |
 | A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
 | Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
@@ -424,7 +424,7 @@ slots immediately without retaining per-object cache entries.
 python3 x/eden-mounts-test.py
 python3 x/test_runner_tests.py
 x/check eden-mounts-tests eden-add-mount
-x/check foil:tests/source_mount foil:tests/fs_reconcile foil:tests/http_foot foil:tests/inspect_read
+x/check foil:tests/source_mount foil:tests/files foil:tests/http_foot foil:tests/inspect_read
 x/eden-host --check
 x/eden-host --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check
 ```

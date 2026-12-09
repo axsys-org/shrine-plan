@@ -85,12 +85,9 @@
 (declare-row PreparedWorld
   [state tany]
   [access tany]
-  [http tany]
   [images (tarr tany)]
-  [startup tany]
   [terminal tany]
-  [world tany]
-  [live tany])
+  [world tany])
 
 (declare-row RunningWorld
   [helm (tnat 0)]
@@ -356,6 +353,7 @@
     (define found (case x
       (quip:mk-path path) state))
     (If (Eq 1 (Sz found)) (_0 found) 0))
+  (define http (module core-images "stdlib/runtime"))
   (define draft-pin (module-pin core-images "stdlib/runtime"))
   (define (draft-tool name) (driver:get-perc ["grove_draft" name] (Unpin draft-pin)))
   ;; The compiler for a set of mounts, named in dependency order. It answers
@@ -433,7 +431,42 @@
           (need-ok ((driver:get-perc (MountHook.entry binding)
                       (module all-images (MountHook.module binding)))
                     path (MountSpec.manifest spec) published)) published))
-      ((tool ["source_mount" "save_images"]) path (_2 code) registered))
+      ;; The rest of a publication uses the artifacts of this candidate and of
+      ;; the mounts the world holds.
+      (define (hook-here binding)
+        (driver:get-perc (MountHook.entry binding)
+          (module (merge-images all-images (images names registered))
+            (MountHook.module binding))))
+      ;; A mount is activated with its first publication: its starting data
+      ;; is made before its routes are, because a route may read that data.
+      (define first (Eq 0 (_3 ((tool ["source_mount" "status_at"]) path state))))
+      (define activation (MountSpec.activate spec))
+      (define activated
+        (If (And first (Sz activation))
+          (Seq (print ["Activating mount" (MountSpec.name spec)])
+            (need-ok ((hook-here activation) registered))) registered))
+      (define installation (MountSpec.install spec))
+      (define installed
+        (If (Sz installation) (need-ok ((hook-here installation) path activated)) activated))
+      ;; The routes the mount serves are records of this publication. A
+      ;; failing hook, an undeclared route or a route that another mount
+      ;; holds discards all of it. Declared assets read the published bundle.
+      (define http-binding (MountSpec.http spec))
+      (define routes
+        (Ifz (Sz http-binding) []
+          (_0 ((driver:get-perc ["http_foot" "live_assets"] http) path (MountSpec.manifest spec)
+            ((hook-here http-binding) files installed)))))
+      (Seq (If (And (Eq (Sz routes) (Sz (MountSpec.routes spec)))
+                    (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) routes))
+               0 (error ["undeclared-mount-routes" (MountSpec.name spec)])) 0)
+      (define served
+        (need-ok ((tool ["http_foot" "serve"]) (MountSpec.name spec) routes installed)))
+      ;; The mount's service is a record of this publication too.
+      (define start-binding (MountSpec.start spec))
+      (define kept
+        (need-ok ((tool ["eden" "keep_service"]) (MountSpec.name spec)
+          (If (Sz start-binding) [(hook-here start-binding)] []) served)))
+      ((tool ["source_mount" "save_images"]) path (_2 code) kept))
     (define (attempt path state)
       (define core (Unpin core-pin))
       (define result (Try (lambda (ignored) (force (publish-mount path state))) 0))
@@ -489,8 +522,6 @@
     (need-ok ((tool ["publication_hand" "install"])
       (quip:IOTA-TS "compiler") (_1 made) (_2 made) state)))
   (define read-files (tool ["fs_read" "read"]))
-  (define http (module core-images "stdlib/runtime"))
-  (define empty (driver:get-perc ["http_foot" "empty"] http))
   ;; Open mounts in a state, and answer what this start serves: the state, the
   ;; HTTP routes and the services. The world reads each descriptor from the
   ;; mount's folder, takes the mounts that the named ones depend on, puts a
@@ -541,69 +572,15 @@
             scanned))
         ((tool ["source_mount" "require_ready"]) [target] published))
         bound touched))
-    (define activated
-      (foldl (lambda (out mount)
-        (define binding (MountSpec.activate (spec-at out (_0 mount))))
-        (If (And (Nil renew) (And (Nil (held (_0 mount))) (Sz binding)))
-          (Seq (print ["Activating mount" (_0 mount)])
-            (need-ok ((hook names out binding) out))) out))
-        loaded touched))
-    ;; Refresh runtime bindings after activation without reapplying seed data.
-    (define installed
-      (foldl (lambda (out mount)
-        (define binding (MountSpec.install (spec-at out (_0 mount))))
-        (If (Sz binding)
-          (need-ok ((hook names out binding) (home (_0 mount)) out)) out))
-        activated touched))
-    ;; Activation hooks may register draft inputs after the initial scan hand.
-    ;; Bind the completed world before feet can submit edits.
+    ;; A publication activated and installed its mount. Bind the completed
+    ;; world before feet can submit edits.
     (define current
-      (If (Sz touched) (bind made ((_3 made) installed)) installed))
-    (define specs (map (spec-at current) names))
-    ;; The routes of one mount in a state, from what the mount last published.
-    ;; Mounts compose their own routes. Declared assets read the live bundle.
-    (define (mount-routes state spec)
-      (Ifz (Sz (MountSpec.http spec)) []
-        (let* ((target (home (MountSpec.name spec)))
-               (routes ((hook names state (MountSpec.http spec))
-                         ((tool ["source_mount" "snapshot"]) target state)
-                         state))
-               (extra ((driver:get-perc ["http_foot" "live_assets"] http)
-                         target (MountSpec.manifest spec) routes)))
-          (Seq (If (And (Eq (Sz (_0 extra)) (Sz (MountSpec.routes spec)))
-                        (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) (_0 extra)))
-                   0 (error ["undeclared-mount-routes" (MountSpec.name spec)]))
-            (_0 extra)))))
-    ;; What the HTTP foot serves in a state. held is what this answered
-    ;; before: for each mount its name, its publication and its routes. A
-    ;; mount whose publication did not change keeps its routes, so after a
-    ;; publication only that mount's routes are made again.
-    (define status-at (tool ["source_mount" "status_at"]))
-    (define (serve state held)
-      (define rows (map (lambda (name)
-        (define publication (_3 (status-at (home name) state)))
-        (define kept (find (lambda (row)
-          (And (Equal name (_0 row)) (Eq publication (_1 row)))) held))
-        (If kept (_0 kept)
-          [name publication (mount-routes state (spec-at state name))])) names))
-      (force [rows
-        (foldl (lambda (config row)
-          ((driver:get-perc ["http_foot" "add_routes"] http) (_2 row) config))
-          empty rows)]))
-    (define served (serve current []))
-    (define config (_1 served))
-    (define live ((abi:constructor core ["http_foot" "live"]) serve (_0 served) 0))
-    (define services (map (lambda (spec)
-      ((abi:constructor core ["eden" "service"])
-        (MountSpec.name spec) (hook names current (MountSpec.start spec))))
-      (filter (lambda (spec) (Sz (MountSpec.start spec))) specs)))
-    (define startup ((abi:constructor core ["eden" "startup"]) services (map home names)))
-    (force [current config startup names live]))
+      (If (Sz touched) (bind made ((_3 made) loaded)) loaded))
+    (force [current names]))
   ;; What a saved world runs at each start (eden/resume).
   (define (world named state)
     (define opened (open 0 named state))
-    ((abi:constructor core ["eden" "launch"]) (_0 opened)
-      ((tool ["http_foot" "run_live"]) (Ix 4 opened) (_1 opened)) (_2 opened)))
+    (_0 opened))
   (Seq (force local) (print "Core publication compiled"))
   (define initial
     (If prior (need-ok ((tool ["eden" "refresh"]) (CoreBuild.state local)))
@@ -623,26 +600,21 @@
   (define opened (open (If prior 1 0) named capable))
   (define terminal-hook
     (If terminal
-      (hook (_3 opened) (_0 opened)
+      (hook (_1 opened) (_0 opened)
         (MountSpec.terminal (spec-at (_0 opened) terminal)))
       0))
-  (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"]) (_1 opened)
-    core-images (_2 opened) terminal-hook world (Ix 4 opened))))
+  (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"])
+    core-images terminal-hook world)))
 
 ;; given is what the launcher says of each mount at this start: its name and
 ;; the host arguments of this process.
 (define (mounted self system resolve slot port given install terminal)
   (define built (prepare self system resolve slot port (map _0 given) terminal 0))
   (define core (module (PreparedWorld.images built) "stdlib/runtime"))
-  (define plan
-    ((abi:constructor core ["eden" "launch"]) (PreparedWorld.state built)
-      ((driver:get-perc ["http_foot" "run_live"] core)
-        (PreparedWorld.live built) (PreparedWorld.http built))
-      (PreparedWorld.startup built)))
   (define server
     ((driver:get-perc ["eden" "serve_saved"] core)
       (PreparedWorld.access built) (PreparedWorld.world built) install
-      plan given))
+      (PreparedWorld.state built) given))
   ;; A plain row: the constructor of a declared row forces its fields, and the
   ;; runtime does not let a program force the helm's handle.
   [server (PreparedWorld.terminal built) (PreparedWorld.images built)])

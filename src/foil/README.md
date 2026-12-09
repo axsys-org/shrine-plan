@@ -156,10 +156,9 @@ function registered by bootstrap. Ordinary event writes are validated before
 this effect runs. Publication changes wake dependent hands before the helm
 persists, sends binding updates, and acknowledges the request.
 
-The filesystem foot only reads directories and sends `fs_scan/request`: a mount
-key and a scan batch or failure. Its fixed gateway accepts only this protocol;
-the helm supplies the destination and ingestion command. The scan contains
-no compiler callback or arbitrary write commands. Compilation reads captured
+The folder foot reads a mount's folder and lands what changed, as a publisher
+under the folder's name (`files/epic`, `files/plan`, `foot_command/land`). A
+landing contains no compiler callback or arbitrary write commands. Compilation reads captured
 namespace files, compiled artifacts, and bootstrap-captured core inputs and
 module ownership metadata. A failed compilation retains the last successful publication
 and records diagnostics alongside the newer scan.
