@@ -11,6 +11,8 @@
 (#bind inventory (#module foil-modules))
 (#bind module-graph (#module foil-module-graph))
 (#bind abi (#module foil-abi))
+(#bind ca (#module cairn))
+(#bind foil-sast (#module foil-sast))
 
 (define tag "foil/system-build/v1")
 (define system-roots
@@ -57,7 +59,10 @@
 ;; and publishes under its own name only what does depend on its name (a
 ;; module that reaches runtime_context, whose owner is the compiling world)
 ;; and what it reads differently from the library's source.
-(define library-tag "foil/library-build/v1")
+(define library-tag-v1 "foil/library-build/v1")
+(define grove-library-tag-v1 "foil/library-grove-build/v1")
+(define library-tag "foil/library-build/v2")
+(define grove-library-tag "foil/library-grove-build/v2")
 (define library-slot [("ts" "sys") ("ts" "compiler") ("ts" "artifact")])
 (define named-module "runtime_context")
 (define (library-root name)
@@ -78,7 +83,17 @@
                    (Truth (find (lambda (root) (Equal (_0 pair) (_0 root))) system-roots)))))
           imports))))
   (Seq (print ["Library" "modules" (Sz roots) "left to each world" (Sz named)]) 0)
-  (define prepared (publication:prepare-system compiler source:read-module roots))
+  ;; Capture exact raw source texts once so mount planning can short-circuit
+  ;; unchanged modules by byte equality without re-parsing every .foil file.
+  (define raw-texts
+    (force (foldl (lambda (out pair)
+      (ca:putax [(_0 pair)] (source:read-source (_0 pair)) out))
+      ca:empty-ax roots)))
+  (define (read-from-raw name)
+    (define found (ca:getax [name] raw-texts))
+    (If found (source:new-imports (foil-sast:parse-foil-rex (_0 found)))
+      (source:read-module name)))
+  (define prepared (publication:prepare-system compiler read-from-raw roots))
   (DeepSeq prepared 0)
   (Seq (print ["Library" "prepared"]) 0)
   (define compiled (publication:compile prepared driver:empty-foil-cache))
@@ -94,26 +109,62 @@
   (Seq (print ["Library" "published"]) 0)
   ;; What a world takes is pins: the publication, each module's artifact, the
   ;; plan they were compiled under (pinned and iced as build-system's is, so
-  ;; publisher-code reads both the same way), and the policy. The driver's cache of this
-  ;; compile is left behind: it is keyed by this context, which no world
-  ;; compiles in, and forcing its unpinned subjects costs gigabytes.
+  ;; publisher-code reads both the same way), the policy, and the pinned raw
+  ;; source map. The driver's cache of this compile is left behind: it is keyed
+  ;; by this context, which no world compiles in, and forcing its unpinned
+  ;; subjects costs gigabytes.
   (If (Equal "err" (Hd result))
     (error ["library-publication-failed" (_0 result)])
     (force (library-tag (_0 result) images
       (let ((pinned (Pin ((Hd compiled) (_0 compiled) driver:empty-foil-cache images))))
         (Seq (Ice pinned) pinned))
-      policy))))
+      policy
+      (let ((pinned (Pin raw-texts)))
+        (Seq (Ice pinned) pinned))))))
 
-(define (library? value) (Equal library-tag (Hd value)))
+(define (library? value)
+  (Or (Equal library-tag (Hd value))
+    (Or (Equal grove-library-tag (Hd value))
+      (Or (Equal library-tag-v1 (Hd value))
+        (Equal grove-library-tag-v1 (Hd value))))))
 (define (library-names value) (map _0 (_1 value)))
 
 (define (checked value)
-  (If (And (Or (Equal tag (Hd value)) (Equal library-tag (Hd value))) (Eq 4 (Sz value))) value
+  (define hd (Hd value))
+  (define sz (Sz value))
+  (If (Or (And (Or (Equal tag hd) (Equal library-tag-v1 hd)) (Eq 4 sz))
+        (Or (And (Or (Equal library-tag hd) (Equal grove-library-tag-v1 hd)) (Eq 5 sz))
+          (And (Equal grove-library-tag hd) (Eq 6 sz))))
+    value
     (error "stale-system-build: rebuild system publication")))
 (define (trusted value) (_0 (checked value)))
 (define (system-images value) (_1 (checked value)))
 (define (publisher-code value) (Unpin (_2 (checked value))))
 (define (policy value) (Unpin (_3 (checked value))))
+(define (library-sources-pin value)
+  (define c (checked value))
+  (If (Or (Equal library-tag (Hd c)) (Equal grove-library-tag (Hd c))) (Ix 4 c) 0))
+(define (library-sources value)
+  (define pin (library-sources-pin value))
+  (If pin (Unpin pin) 0))
+(define (grove-cache-pin value)
+  (define c (checked value))
+  (cond
+    ((Equal grove-library-tag (Hd c)) (Ix 5 c))
+    ((Equal grove-library-tag-v1 (Hd c)) (Ix 4 c))
+    (else 0)))
+(define (grove-cache value)
+  (define pin (grove-cache-pin value))
+  (If pin (Unpin pin) 0))
+(define (with-grove-cache value cache)
+  (define c (checked value))
+  (If (Nil (library? c))
+    (error "grove-cache-requires-library-build")
+    (let ((pinned (Pin cache)))
+      (Seq (Ice pinned)
+        (If (Or (Equal library-tag (Hd c)) (Equal grove-library-tag (Hd c)))
+          (force (grove-library-tag (_0 c) (_1 c) (_2 c) (_3 c) (Ix 4 c) pinned))
+          (force (grove-library-tag-v1 (_0 c) (_1 c) (_2 c) (_3 c) pinned)))))))
 
 ;; Publish the compiler/store policy and requested local source graph into
 ;; a fresh local sovereign before an application creates any instances.
@@ -179,4 +230,6 @@
   (force [state code]))
 
 (#export build-system build-local system-roots trusted system-images publisher-code policy
-         build-library library? library-names library-slot)
+         build-library library? library-names library-slot
+         library-sources library-sources-pin
+         grove-cache grove-cache-pin with-grove-cache)

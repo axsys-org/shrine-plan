@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parent.parent / 'src/foil'
-LAYERS = ('sys', 'types', 'base', 'namespace', 'vanes', 'runtime')
+LAYERS = ('sys', 'types', 'base', 'namespace', 'vanes', 'runtime', 'clim')
 NAME = re.compile(r'[a-z_][a-z0-9_]*(?:/[a-z_][a-z0-9_]*)*\Z')
 
 

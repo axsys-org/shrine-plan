@@ -72,6 +72,37 @@
        next  | if (gt next0.len pc.max_entries) (next0.take(pc.max_entries)) next0
      | pc.set_entries(next)
 
+   + pane_key
+     ' Structural cache key for pane layout (zero string formatting on scroll).
+     @ rev=nat hist_v=nat body_w=nat body_h=nat target=path
+       focused_slot=maybe[path] drafts=row[clim_goo_view/draft_entry]
+       view_overrides=row[clim_goo_view/slot_override]
+       pane_selections=row[clim_goo_view/pane_sel_entry]
+       ts_ver=nat ts_target=path
+
+   + explode_state
+     @ is_open=bool selected_layer=maybe[nat] layer_count=nat
+       anim=geom/scalar target_anim=geom/scalar
+       vel=geom/scalar last_tick_ns=nat
+
+   + explode_closed
+     ^ clim_desktop/explode_state
+     | clim_desktop/explode_state ./false ./none 0 geom/zero geom/zero geom/zero 0
+
+   + is_explode_animating
+     \ ex=clim_desktop/explode_state
+     ^ bool
+     ? (not ex.is_open) ./false
+     ? (geom/is_zero ex.target_anim) ./true
+     | or (not (geom/eq_scalar ex.anim ex.target_anim)) (not (geom/is_zero ex.vel))
+
+   + begin_close_explode
+     \ st=clim_desktop/state
+     ^ clim_desktop/state
+     ? (not st.explode.is_open) st
+     = ex1 | st.explode.set_selected_layer(./none).set_target_anim(geom/zero).set_last_tick_ns(0)
+     | st.set_explode(ex1).set_status("Reassembling...").set_dirty(./true)
+
    + state
      @ ns=namespace revision=nat win_w=nat win_h=nat
        safe_top=nat safe_bottom=nat
@@ -88,7 +119,10 @@
        goo_state=clim_goo_view/state
        talmud_drawer=clim_talmud/drawer_state
        talmud_cache=maybe[clim_talmud/cached_layers]
-       active_pane_key=str
+       talmud_lru=row[clim_talmud/cached_layers]
+       talmud_miss_rev=nat
+       talmud_miss_target=path
+       active_pane_key=maybe[clim_desktop/pane_key]
        active_pane=maybe[clim_topos/folio_layout]
        active_pane_has_fonts=bool
        inline_edit=maybe[clim_desktop/inline_editor]
@@ -100,6 +134,21 @@
        scenes=row[clim_desktop/scene_pill]
        status=str
        dirty=bool
+       explode=clim_desktop/explode_state
+
+   + force_state
+     ' Force all mutable state sub-structs to normal form (stops at Pin boundaries,
+     ' skips st.ns) so chained .set_* updates never retain prior frames' windows or caches.
+     \ st=clim_desktop/state
+     ^ nat
+     ; (Seq st.ns (Seq st.revision (Seq st.win_w (Seq st.win_h (Seq st.safe_top (Seq st.safe_bottom 0))))))
+     ; (DeepSeq st.wm (DeepSeq st.context_menu (DeepSeq st.spotlight 0)))
+     ; (DeepSeq st.constellation (DeepSeq st.time_machine (DeepSeq st.epoch_ribbon (DeepSeq st.pulses 0))))
+     ; (DeepSeq st.xray (DeepSeq st.xray_source (DeepSeq st.timesplit (DeepSeq st.goo_state 0))))
+     ; (DeepSeq st.talmud_drawer (DeepSeq st.talmud_cache (DeepSeq st.talmud_lru (DeepSeq st.talmud_miss_rev (DeepSeq st.talmud_miss_target 0)))))
+     ; (DeepSeq st.active_pane_key (DeepSeq st.active_pane (Seq st.active_pane_has_fonts (DeepSeq st.inline_edit (DeepSeq st.pane_lru 0)))))
+     ; (DeepSeq st.clipboard_text (Seq st.invocation_seq (Seq st.show_links (Seq st.mobile_drawer_open (DeepSeq st.scenes (DeepSeq st.status (Seq st.dirty (DeepSeq st.explode 0))))))))
+     0
 
    + default_scenes
      \ state=namespace
@@ -122,6 +171,55 @@
       (clim_desktop/scene_pill "Gov" gov_p "Templates and governance")
       (clim_desktop/scene_pill "Sys" sys_p "System definitions")]
 
+   + desktop_initial_wm
+     ' On wide desktop with live Shuin/Talmud content, opens the 3-window Swiss layout:
+     ' home (top-left), home · info (bottom-left), and Berakhot 2a Talmud (right-main).
+     \ ns=namespace root_p=path rev=nat win_w=nat win_h=nat safe_t=nat safe_b=nat
+     ^ clim_wm/state
+     = wm0 | clim_wm/initial root_p rev win_w win_h
+       wm1 | clim_wm/resize_desktop wm0 win_w win_h safe_t safe_b
+       tal_p=path [ns.self 'app 'talmud 'pages 'berakhot_2a]
+       has_tal | (namespace/case ./x tal_p ns).is_some
+     ? (lt win_w 860) wm1
+     ? (not has_tal)
+       ? (not (equal[path] root_p [ns.self])) wm1
+       ? (clim_world/discover_app_workspace_path ns)
+         > ./none wm1
+         > {./some hit=_}
+           = {* app_p=_ app_t=_} hit
+             top_y   | add clim_wm/header_h 22
+             left_w  236
+             r_nav   | clim_wm/clamp_rect win_w win_h (clim_wm/rect_i 20 top_y left_w 440)
+             main_x  | add left_w 40
+             main_w0 | if (gt win_w (add main_x 24)) (sub win_w (add main_x 24)) 680
+             main_w  | if (gt main_w0 860) 860 main_w0
+             main_h0 | if (gt win_h 140) (sub win_h 124) 520
+             main_h  | if (gt main_h0 640) 640 main_h0
+             r_app   | clim_wm/clamp_rect win_w win_h (clim_wm/rect_i main_x top_y main_w main_h)
+             app_dir=path [ns.self 'app]
+             w_nav   | clim_wm/make_window 1 "children" (clim_wm/target_ref/abs app_dir) r_nav geom/zero 0 "apps"
+             w_app   | clim_wm/make_window 2 "pane" (clim_wm/target_ref/abs app_p) r_app geom/zero 0 app_t
+           | wm1.set_windows([w_nav w_app]).set_next_id(3)
+     = top_y  | add clim_wm/header_h 22
+       bot_y  | if (gt win_h 320) (sub win_h 290) (add top_y 260)
+       left_w 236
+       r_home | clim_wm/clamp_rect win_w win_h (clim_wm/rect_i 20 top_y left_w 236)
+       r_info | clim_wm/clamp_rect win_w win_h (clim_wm/rect_i 20 bot_y left_w 204)
+       main_x | if (gt win_w 1100) 360 (add left_w 48)
+       main_w | if (gt win_w (add main_x 40)) (sub win_w (add main_x 40)) 680
+       main_w1 | if (gt main_w 740) 740 main_w
+       main_h0 | if (gt win_h 240) (sub win_h 220) 480
+       main_h  | if (gt main_h0 520) 520 main_h0
+       r_tal  | clim_wm/clamp_rect win_w win_h (clim_wm/rect_i main_x (add top_y 36) main_w1 main_h)
+       home_p0=path [ns.self 'home]
+       home_p=path
+         ? (namespace/case ./x home_p0 ns).is_some home_p0
+         | [ns.self]
+       w_home | clim_wm/make_window 1 "children" (clim_wm/target_ref/abs home_p) r_home geom/zero 0 "home"
+       w_info | clim_wm/make_window 2 "inspector" (clim_wm/target_ref/abs home_p) r_info geom/zero 0 "home · info"
+       w_tal  | clim_wm/make_window 3 "pane" (clim_wm/target_ref/abs tal_p) r_tal geom/zero 0 "Talmud"
+     | wm1.set_windows([w_home w_info w_tal]).set_next_id(4)
+
    + init_with_insets
      \ ns=namespace initial_path=path win_w=nat win_h=nat safe_t=nat safe_b=nat
      ^ clim_desktop/state
@@ -129,16 +227,15 @@
        root_p=path
          ? (gt initial_path.len 0) initial_path
          | [ns.self]
-       wm0    | clim_wm/initial root_p rev win_w win_h
-       wm1    | clim_wm/resize_desktop wm0 win_w win_h safe_t safe_b
+       wm1    | clim_desktop/desktop_initial_wm ns root_p rev win_w win_h safe_t safe_b
        scns   | clim_desktop/default_scenes ns
        ep0    | clim_magic/epoch_init rev
-       st_msg | str/cat_all ["Shrine Spatial Desktop · Epoch e" rev.show]
+       st_msg | str/cat_all ["Ready · Epoch e" rev.show]
      | clim_desktop/state ns rev win_w win_h safe_t safe_b wm1 clim_context/closed
        clim_spotlight/closed ./none ./none
        ep0 row[clim_magic/pulse]/empty clim_magic/xray_closed ./none ./none
-       clim_goo_view/initial_state clim_talmud/initial_drawer ./none "" ./none ./false ./none clim_desktop/empty_pane_cache "" 1
-       ./true ./false scns st_msg ./true
+       clim_goo_view/initial_state clim_talmud/initial_drawer ./none row[clim_talmud/cached_layers]/empty 0 row[iota]/empty ./none ./none ./false ./none clim_desktop/empty_pane_cache "" 1
+       ./false ./false scns st_msg ./true clim_desktop/explode_closed
 
    + init
      \ ns=namespace initial_path=path win_w=nat win_h=nat
@@ -213,7 +310,7 @@
        wm1 | wm0.set_windows(next_ws)
        gs1 | st.goo_state.set_focused_slot(./none).set_focused_recipe(./none)
        s1  | st.set_wm(wm1).set_talmud_drawer(clim_talmud/initial_drawer)
-       s2  | s1.set_talmud_cache(./none).set_inline_edit(./none).set_goo_state(gs1)
+       s2  | s1.set_talmud_cache(./none).set_talmud_miss_rev(0).set_inline_edit(./none).set_goo_state(gs1)
      s2
 
    + set_context_path
@@ -397,15 +494,26 @@
      \ st=clim_desktop/state
      ^ clim_desktop/state
      ? st.time_machine
-       > {./some _}
-         = s1 | st.set_time_machine(./none)
-           s2 | s1.set_status("Closed Time Machine")
+       > {./some tm=_}
+         ? (clim_time_machine/is_closing tm)
+           = tm1 | clim_time_machine/reopen tm
+             s1  | st.set_time_machine((./some tm1))
+             s2  | s1.set_status("Time Machine Vault (Left/Right to scrub, Esc to close)")
+           | s2.set_dirty(./true)
+         = tm1 | clim_time_machine/begin_close tm
+           s1  | st.set_time_machine((./some tm1))
+           s2  | s1.set_status("Closing Time Machine...")
          | s2.set_dirty(./true)
        > ./none
          = tgt | clim_desktop/active_path st
            cw  | if (gt st.win_w 240) (sub st.win_w 240) 560
            ch  | if (gt st.win_h 200) (sub st.win_h 200) 400
-           tm  | clim_world/read_time_machine st.ns tgt cw ch
+           tm0 | clim_world/read_time_machine st.ns tgt cw ch
+           tm=clim_time_machine/state
+             ? (gt st.wm.windows.len 0)
+               = r st.wm.windows.at(st.wm.windows.len.dec).rect
+               | tm0.set_origin_x(r.x).set_origin_y(r.y).set_origin_w(r.w).set_origin_h(r.h)
+             tm0
            s1  | st.set_time_machine((./some tm))
            s2  | s1.set_status("Time Machine Vault (Left/Right to scrub, Esc to close)")
          | s2.set_dirty(./true)
@@ -598,9 +706,95 @@
               "desktop" ./false
      | st.set_context_menu(cm).set_dirty(./true)
 
+   + toggle_explode
+     \ st=clim_desktop/state
+     ^ clim_desktop/state
+     ? st.explode.is_open
+       ? (geom/is_zero st.explode.target_anim)
+         = ex1 | st.explode.set_target_anim(geom/one).set_last_tick_ns(0)
+           msg | str/cat_all ["Exploded Pane into " ex1.layer_count.show " layers. Click a layer to select it, Esc to reassemble"]
+         | st.set_explode(ex1).set_status(msg).set_dirty(./true)
+       | clim_desktop/begin_close_explode st
+     = is_5=bool
+         ? st.talmud_cache
+           > {./some tc=_} tc.is_desktop
+           > ./none
+             ? (and (ge st.win_w 640) (not st.talmud_drawer.page_mode))
+               = act_p | clim_desktop/active_path st
+               | (clim_world/read_talmud_page st.ns act_p).is_some
+             ./false
+       n_l  | if is_5 5 3
+       kick | geom/make_scalar ./false 1800 1000
+       ex1  | clim_desktop/explode_state ./true ./none n_l geom/zero geom/one kick 0
+       msg  | str/cat_all ["Exploded Pane into " n_l.show " layers. Click a layer to select it, Esc to reassemble"]
+     | st.set_explode(ex1).set_status(msg).set_dirty(./true)
+
+   + select_explode_layer
+     \ st=clim_desktop/state idx=nat label=str
+     ^ clim_desktop/state
+     ? (not st.explode.is_open) st
+     = ex1 | st.explode.set_selected_layer((./some idx))
+       msg | str/cat_all ["Layer " idx.inc.show " of " st.explode.layer_count.show " · " label]
+     | st.set_explode(ex1).set_status(msg).set_dirty(./true)
+
+   + open_dock_item
+     ' Floating bottom dock launcher (Home / Talmud / Chat / Explorer / Wallet).
+     ' Focuses existing window/tab if already open, else spawns a new floating window.
+     \ st=clim_desktop/state idx=nat
+     ^ clim_desktop/state
+     = self_p=path [st.ns.self]
+       tal_p=path  [st.ns.self 'app 'talmud 'pages 'berakhot_2a]
+       chat_p=path [st.ns.self 'app 'shuin_chat 'festival]
+       wal_p0=path [st.ns.self 'app 'shuin_wallet]
+       wal_p=path
+         ? (namespace/case ./x wal_p0 st.ns).is_some wal_p0
+         | [st.ns.self 'app]
+       tal_eff=path
+         ? (namespace/case ./x tal_p st.ns).is_some tal_p
+         self_p
+       chat_eff=path
+         ? (namespace/case ./x chat_p st.ns).is_some chat_p
+         | [st.ns.self 'app]
+       spec={* str str path nat nat}
+         ? (eq idx 0) (* "Home" "children" self_p 260 320)
+         ? (eq idx 1) (* "Talmud" "pane" tal_eff 700 500)
+         ? (eq idx 2) (* "Chat" "pane" chat_eff 460 390)
+         ? (eq idx 3) (* "Explorer" "inspector" self_p 280 260)
+         (* "Wallet" "inspector" wal_p 320 280)
+     = {* title=_ kind=_ tgt=_ ww=_ wh=_} spec
+     = found=maybe[{* nat nat}]
+         % i=nat 0
+         ^ maybe[{* nat nat}]
+         ? (ge i st.wm.windows.len) ./none
+         = w st.wm.windows.at(i)
+           hit_t=maybe[nat]
+             % ti=nat 0
+             ^ maybe[nat]
+             ? (ge ti w.tabs.len) ./none
+             = tb w.tabs.at(ti)
+               tp | clim_wm/resolve_target st.wm.ctx.current tb.target
+             ? (and (equal tb.kind kind) (equal[path] tp tgt)) (./some ti)
+             | _ ti.inc
+         ? hit_t
+           > {./some ti=_} (./some (* w.id ti))
+           > ./none (_ i.inc)
+     ? found
+       > {./some pair=_}
+         = {* wid=_ ti=_} pair
+           wm1 | clim_wm/switch_tab st.wm wid ti
+           msg | str/cat_all [title " is already open"]
+         | st.set_wm(wm1).set_status(msg).set_dirty(./true)
+       > ./none
+         = sp  | clim_wm/spawn st.wm kind (clim_wm/target_ref/abs tgt) 0 ww wh title
+         = {* wm1=_ _} sp
+         = msg | str/cat_all ["Opened " title " · " (clim_world/path_str tgt)]
+         | st.set_wm(wm1).set_status(msg).set_dirty(./true)
+
    + dismiss_overlays
      \ st=clim_desktop/state
      ^ clim_desktop/state
+     ? st.explode.is_open
+       | clim_desktop/begin_close_explode st
      ? st.mobile_drawer_open
        | st.set_mobile_drawer_open(./false).set_dirty(./true)
      ? st.inline_edit.is_some
@@ -608,21 +802,27 @@
      ? st.goo_state.focused_slot.is_some
        | clim_desktop/blur_goo_focus st
      ? (clim_talmud/is_drawer_open st.talmud_drawer)
-       | st.set_talmud_drawer((clim_talmud/close_drawer st.talmud_drawer)).set_dirty(./true)
+       | st.set_talmud_drawer((clim_talmud/close_drawer st.talmud_drawer)).set_status("Closed commentary drawer").set_dirty(./true)
      ? st.context_menu.is_open
        | st.set_context_menu(clim_context/closed).set_dirty(./true)
      ? st.spotlight.is_open
        | st.set_spotlight(clim_spotlight/closed).set_dirty(./true)
-     ? st.time_machine.is_some
-       | st.set_time_machine(./none).set_dirty(./true)
-     ? st.constellation.is_some
-       | st.set_constellation(./none).set_dirty(./true)
-     ? st.timesplit.is_some
-       | st.set_timesplit(./none).set_dirty(./true)
-     ? st.epoch_ribbon.is_open
-       = ep1 | clim_magic/epoch_toggle st.epoch_ribbon st.revision
-       | st.set_epoch_ribbon(ep1).set_dirty(./true)
-     | st.set_xray(clim_magic/xray_closed).set_dirty(./true)
+     ? st.time_machine
+       > {./some tm=_}
+         | st.set_time_machine((./some (clim_time_machine/begin_close tm))).set_status("Closing Time Machine...").set_dirty(./true)
+       > ./none
+         ? st.constellation.is_some
+           | st.set_constellation(./none).set_dirty(./true)
+         ? st.timesplit.is_some
+           | st.set_timesplit(./none).set_dirty(./true)
+         ? st.epoch_ribbon.is_open
+           = ep1 | clim_magic/epoch_toggle st.epoch_ribbon st.revision
+           | st.set_epoch_ribbon(ep1).set_status("Epoch rewind closed. Live").set_dirty(./true)
+         ? (and (gt st.wm.windows.len 0) st.wm.windows.at(st.wm.windows.len.dec).maximized)
+           = top st.wm.windows.at(st.wm.windows.len.dec)
+             wm1 | clim_wm/toggle_maximize st.wm top.id
+           | st.set_wm(wm1).set_status("Left full screen").set_dirty(./true)
+         | st.set_xray(clim_magic/xray_closed).set_dirty(./true)
 
    + open_context_at
      \ st=clim_desktop/state px=nat py=nat
@@ -685,7 +885,7 @@
        ctx1   | st.wm.ctx.set_epoch(rev)
        wm1    | st.wm.set_ctx(ctx1)
        s1     | st.set_ns(new_ns).set_revision(rev).set_wm(wm1).set_epoch_ribbon(ep1)
-       s1b    | if (eq rev st.revision) s1 (s1.set_pane_lru(clim_desktop/empty_pane_cache).set_talmud_cache(./none))
+       s1b    | if (eq rev st.revision) s1 (s1.set_pane_lru(clim_desktop/empty_pane_cache).set_talmud_cache(./none).set_talmud_lru(row[clim_talmud/cached_layers]/empty).set_talmud_miss_rev(0))
        ths    | clim_desktop/collect_window_threads s1b
        pulses2=row[clim_magic/pulse]
          ? (and (gt rev st.revision) (gt ths.len 0))
@@ -742,12 +942,27 @@
            ? (gt nd.label.len 0) nd.label
            ? (gt nd.text.len 0) nd.text
            "Run"
-       | ./some (clim_goo_view/action_hit v.recipe v.target nd.route v.expected_ver lbl)
+       | ./some (clim_goo_view/action_hit v.recipe v.target nd.route v.expected_ver lbl nd.has_invoke nd.become)
      ? (clim_goo_view/is_container_kind nd.kind)
        ? (clim_desktop/find_action_in_nodes v nd.children)
          > {./some ah=_} (./some ah)
          > ./none (_ i.inc)
      | _ i.inc
+
+   + find_pane_action_for_recipe
+     \ lay=clim_topos/folio_layout rec_p=path
+     ^ maybe[clim_goo_view/action_hit]
+     = all_hits | lay.fixed_hits.weld(lay.hits)
+     % i=nat 0
+     ^ maybe[clim_goo_view/action_hit]
+     ? (ge i all_hits.len) ./none
+     = h all_hits.at(i)
+     ? (not (equal h.kind "goo-action")) (_ i.inc)
+     ? (fit[clim_goo_view/action_hit] h.payload)
+       > ./none (_ i.inc)
+       > {./some ah=_}
+         ? (and (equal ah.recipe rec_p) ah.has_invoke) (./some ah)
+         | _ i.inc
 
    + submit_focused_goo_action
      \ st=clim_desktop/state now_sec=nat
@@ -755,28 +970,117 @@
      ? st.goo_state.focused_recipe
        > ./none st
        > {./some rec_p=_}
-         = tgt | clim_desktop/active_path st
-           vs  | clim_world/discover_goo_views st.ns tgt
+         ? st.active_pane
+           > {./some pl=_}
+             ? (clim_desktop/find_pane_action_for_recipe pl rec_p)
+               > {./some ah=_} (clim_desktop/invoke_goo_action st ah now_sec)
+               > ./none
+                 = tgt | clim_desktop/active_path st
+                   vs  | clim_world/discover_goo_views st.ns tgt
+                 % i=nat 0
+                 ^ clim_desktop/state
+                 ? (ge i vs.len) st
+                 = v vs.at(i)
+                 ? (not (equal v.recipe rec_p)) (_ i.inc)
+                 ? (clim_desktop/find_action_in_nodes v v.nodes)
+                   > ./none st
+                   > {./some ah=_} (clim_desktop/invoke_goo_action st ah now_sec)
+           > ./none
+             = tgt | clim_desktop/active_path st
+               vs  | clim_world/discover_goo_views st.ns tgt
+             % i=nat 0
+             ^ clim_desktop/state
+             ? (ge i vs.len) st
+             = v vs.at(i)
+             ? (not (equal v.recipe rec_p)) (_ i.inc)
+             ? (clim_desktop/find_action_in_nodes v v.nodes)
+               > ./none st
+               > {./some ah=_} (clim_desktop/invoke_goo_action st ah now_sec)
+
+   + merge_goo_inputs
+     \ defaults=row[{* path str}] drafts=row[clim_goo_view/draft_entry] recipe=path
+     ^ row[{* str str}]
+     = d_for
+         \ slot=path fallback=str
+         ^ str
          % i=nat 0
-         ^ clim_desktop/state
-         ? (ge i vs.len) st
-         = v vs.at(i)
-         ? (not (equal v.recipe rec_p)) (_ i.inc)
-         ? (clim_desktop/find_action_in_nodes v v.nodes)
-           > ./none st
-           > {./some ah=_} (clim_desktop/invoke_goo_action st ah now_sec)
+         ^ str
+         ? (ge i drafts.len) fallback
+         = d drafts.at(i)
+         ? (and (equal d.recipe recipe) (equal d.slot slot)) d.text
+         | _ i.inc
+       has_key
+         \ xs=list[{* str str}] k=str
+         ^ bool
+         % rest=list[{* str str}] xs
+         ^ bool
+         ? rest.is_nil ./false
+         = {* rk=_ _} rest.head
+         ? (equal rk k) ./true
+         | _ rest.tail
+       acc0=list[{* str str}]
+         % i=nat 0 acc=list[{* str str}] ./nil
+         ^ list[{* str str}]
+         ? (ge i defaults.len) acc
+         = {* sl=_ def_v=_} defaults.at(i)
+           k   | clim_world/path_str sl
+           val | d_for sl def_v
+         ? (has_key acc k) (_ i.inc acc)
+         | _ i.inc (list/cons[{* str str}] (* k val) acc)
+     % i=nat 0 acc=list[{* str str}] acc0
+     ^ row[{* str str}]
+     ? (ge i drafts.len) acc.row.rev
+     = d drafts.at(i)
+     ? (not (equal d.recipe recipe)) (_ i.inc acc)
+     = k | clim_world/path_str d.slot
+     ? (has_key acc k) (_ i.inc acc)
+     | _ i.inc (list/cons[{* str str}] (* k d.text) acc)
+
+   + select_goo_view_tab
+     \ st=clim_desktop/state target=path slot=path label=str
+     ^ clim_desktop/state
+     = gs0 | st.goo_state.set_focused_slot(./none).set_focused_recipe(./none)
+       gs1 | clim_goo_view/set_view_override gs0 target slot
+       msg | str/cat_all ["View · " label]
+     | st.set_goo_state(gs1).set_status(msg).set_dirty(./true)
+
+   + select_goo_pane_item
+     \ st=clim_desktop/state pane_target=path sel_key=path selected=path label=str
+     ^ clim_desktop/state
+     = gs0 | st.goo_state.set_focused_slot(./none).set_focused_recipe(./none)
+       gs1 | clim_goo_view/set_pane_selection gs0 pane_target sel_key selected
+       gs2 | clim_goo_view/clear_view_override gs1 selected
+       msg | str/cat_all ["Selected · " label]
+     | st.set_goo_state(gs2).set_status(msg).set_dirty(./true)
+
+   + select_goo_pane_deck
+     \ st=clim_desktop/state pane_target=path deck_key=path idx=nat label=str
+     ^ clim_desktop/state
+     = tok | $ts (str/to_atom idx.show)
+       gs0 | st.goo_state.set_focused_slot(./none).set_focused_recipe(./none)
+       gs1 | clim_goo_view/set_pane_selection gs0 pane_target deck_key [tok]
+       msg | str/cat_all ["Deck · " label]
+     | st.set_goo_state(gs1).set_status(msg).set_dirty(./true)
 
    + invoke_goo_action
      \ st=clim_desktop/state hit=clim_goo_view/action_hit now_sec=nat
      ^ clim_desktop/state
-     = inputs=row[{* str str}]
-         % i=nat 0 acc=list[{* str str}] ./nil
-         ^ row[{* str str}]
-         ? (ge i st.goo_state.drafts.len) acc.row.rev
-         = d st.goo_state.drafts.at(i)
-         ? (not (equal d.recipe hit.recipe)) (_ i.inc acc)
-         = k | clim_world/path_str d.slot
-         | _ i.inc (list/cons[{* str str}] (* k d.text) acc)
+     ' Pure view transition (become without enclosing action/make group)
+     ? (not hit.has_invoke)
+       ? hit.become
+         > {./some next_slot=_}
+           = gs0 | clim_goo_view/clear_drafts_for st.goo_state hit.recipe
+             gs1 | gs0.set_focused_slot(./none).set_focused_recipe(./none)
+             gs2 | clim_goo_view/set_view_override gs1 hit.target next_slot
+             msg | str/cat_all ["Switched view · " hit.label]
+           | st.set_goo_state(gs2).set_status(msg).set_dirty(./true)
+         > ./none
+           | st.set_status((str/cat_all ["Action · " hit.label])).set_dirty(./true)
+     = defaults=row[{* path str}]
+         ? (clim_world/eval_goo_view st.ns hit.target hit.recipe)
+           > {./ok vs=_} (clim_goo_view/collect_input_defaults vs.nodes)
+           > {./err _}   row[{* path str}]/empty
+       inputs  | clim_desktop/merge_goo_inputs defaults st.goo_state.drafts hit.recipe
        ' Guard chat composers against committing blank / whitespace-only messages
        is_comp | clim_desktop/is_chat_composer_recipe hit.recipe
        content_draft | clim_goo_view/draft_for st.goo_state hit.recipe '/sys/content ""
@@ -790,7 +1094,11 @@
        | s0.set_status(res.message).set_dirty(./true)
      = gs1 | clim_goo_view/clear_drafts_for s0.goo_state hit.recipe
        gs2 | gs1.set_focused_slot(./none).set_focused_recipe(./none)
-       s1  | clim_desktop/sync_namespace (s0.set_goo_state(gs2)) res.state
+       gs3=clim_goo_view/state
+         ? hit.become
+           > {./some next_slot=_} (clim_goo_view/set_view_override gs2 hit.target next_slot)
+           > ./none               gs2
+       s1  | clim_desktop/sync_namespace (s0.set_goo_state(gs3)) res.state
        s2=clim_desktop/state
          ? (and is_comp (gt s1.wm.windows.len 0))
            = top s1.wm.windows.at(s1.wm.windows.len.dec)
@@ -804,8 +1112,56 @@
    + is_animating
      \ st=clim_desktop/state
      ^ bool
-     | or (clim_talmud/is_animating st.talmud_drawer)
-         (or (gt st.pulses.len 0) st.epoch_ribbon.replaying)
+     = ex_anim | clim_desktop/is_explode_animating st.explode
+       tm_anim=bool
+         ? st.time_machine
+           > ./none ./false
+           > {./some tm=_} (clim_time_machine/is_animating tm)
+     | or ex_anim
+         (or tm_anim
+           (or (clim_talmud/is_animating st.talmud_drawer)
+             (or (gt st.pulses.len 0) st.epoch_ribbon.replaying)))
+
+   + is_talmud_miss
+     ' True when (revision, target) was already checked and confirmed non-Talmud.
+     \ st=clim_desktop/state tgt=path
+     ^ bool
+     | and (gt st.talmud_miss_rev 0)
+         (and (eq st.talmud_miss_rev st.revision)
+           (equal[path] st.talmud_miss_target tgt))
+
+   + talmud_entry_matches
+     \ tc=clim_talmud/cached_layers rev=nat avail_w=nat sel_p=nat
+       pmode=bool exg=str has_f=bool tgt=path
+     ^ bool
+     | and (eq tc.rev rev)
+         (and (eq tc.avail_w avail_w)
+           (and (eq tc.selected_passage sel_p)
+             (and (equal tc.page_mode pmode)
+               (and (equal tc.expanded_gloss exg)
+                 (and (or (not has_f) tc.has_fonts) (equal[path] tc.target tgt))))))
+
+   + find_talmud_lru
+     \ lru=row[clim_talmud/cached_layers] rev=nat avail_w=nat sel_p=nat
+       pmode=bool exg=str has_f=bool tgt=path
+     ^ maybe[clim_talmud/cached_layers]
+     % i=nat 0
+     ^ maybe[clim_talmud/cached_layers]
+     ? (ge i lru.len) ./none
+     = tc lru.at(i)
+     ? (clim_desktop/talmud_entry_matches tc rev avail_w sel_p pmode exg has_f tgt) (./some tc)
+     | _ i.inc
+
+   + put_talmud_lru
+     \ lru=row[clim_talmud/cached_layers] lay=clim_talmud/cached_layers
+     ^ row[clim_talmud/cached_layers]
+     % i=nat 0 acc=list[clim_talmud/cached_layers] (list/cons[clim_talmud/cached_layers] lay ./nil) cnt=nat 1
+     ^ row[clim_talmud/cached_layers]
+     ? (or (ge i lru.len) (ge cnt 3)) acc.row.rev
+     = e lru.at(i)
+     ? (clim_desktop/talmud_entry_matches e lay.rev lay.avail_w lay.selected_passage lay.page_mode lay.expanded_gloss lay.has_fonts lay.target)
+       | _ i.inc acc cnt
+     | _ i.inc (list/cons[clim_talmud/cached_layers] e acc) cnt.inc
 
    + ensure_talmud_cache
      \ st=clim_desktop/state fonts=maybe[clim_ui_text/font_set]
@@ -816,36 +1172,86 @@
        tgt    | clim_wm/resolve_target st.wm.ctx.current win.target
        body_r | clim_wm/body_rect win
        sel_p  st.talmud_drawer.selected_passage
+       pmode  st.talmud_drawer.page_mode
+       exg    st.talmud_drawer.expanded_gloss
        has_f  fonts.is_some
        hit=bool
          ? st.talmud_cache
            > ./none ./false
            > {./some tc=_}
-             | and (eq tc.rev st.revision)
-                 (and (eq tc.avail_w body_r.w)
-                   (and (eq tc.selected_passage sel_p)
-                     (and (equal tc.has_fonts has_f) (equal[path] tc.target tgt))))
+             | clim_desktop/talmud_entry_matches tc st.revision body_r.w sel_p pmode exg has_f tgt
      ? hit st
-     ? (clim_world/read_talmud_page st.ns tgt)
-       > ./none st
-       > {./some pg=_}
-         = lay | (clim_talmud/build_layers st.revision pg body_r.w sel_p fonts).set_target(tgt)
-         | st.set_talmud_cache((./some lay))
+     ? (clim_desktop/find_talmud_lru st.talmud_lru st.revision body_r.w sel_p pmode exg has_f tgt)
+       > {./some tc=_}
+         | st.set_talmud_cache((./some tc)).set_talmud_miss_rev(0)
+       > ./none
+         ? (clim_desktop/is_talmud_miss st tgt) st
+         ? (clim_world/read_talmud_page st.ns tgt)
+           > ./none
+             | st.set_talmud_miss_rev(st.revision).set_talmud_miss_target(tgt)
+           > {./some pg=_}
+             = lay  | (clim_talmud/build_layers_mode st.revision pg body_r.w sel_p pmode exg fonts).set_target(tgt)
+               lru1 | clim_desktop/put_talmud_lru st.talmud_lru lay
+             | st.set_talmud_cache((./some lay)).set_talmud_lru(lru1).set_talmud_miss_rev(0)
 
    + tick
      \ st=clim_desktop/state now_ns=nat
      ^ clim_desktop/state
-     = ps1 | clim_magic/tick_pulses st.pulses
+     = ex_anim | clim_desktop/is_explode_animating st.explode
+       tm_anim0=bool
+         ? st.time_machine
+           > ./none ./false
+           > {./some tm=_} (clim_time_machine/is_animating tm)
+     ? (and (not ex_anim)
+         (and (not tm_anim0)
+           (and (eq st.pulses.len 0)
+             (and (not st.epoch_ribbon.replaying)
+               (and (not st.talmud_drawer.dragging)
+                 (and (eq st.talmud_drawer.last_tick_ns 0)
+                   (and (geom/is_zero st.talmud_drawer.vel)
+                     (equal st.talmud_drawer.pos st.talmud_drawer.target))))))))
+       st
+     = ex_res={* clim_desktop/explode_state bool}
+         ? (not ex_anim) (* st.explode ./false)
+         = dt_ms=nat
+             ? (or (eq st.explode.last_tick_ns 0) (le now_ns st.explode.last_tick_ns)) 16
+             = diff_ms | div (sub now_ns st.explode.last_tick_ns) 1000000
+             ? (lt diff_ms 6) 6
+             ? (gt diff_ms 24) 24
+             diff_ms
+           dt | f32_div (f32_from_nat dt_ms) (f32_from_nat 1000)
+           {* p1=_ v1=_ done=_}
+             | clim_time_machine/spring_step st.explode.anim st.explode.target_anim st.explode.vel dt 340 37 4 60 ./true
+         ? (and done (geom/is_zero st.explode.target_anim))
+           (* clim_desktop/explode_closed ./true)
+         = next_ts | if done 0 now_ns
+         (* (st.explode.set_anim(p1).set_vel(v1).set_last_tick_ns(next_ts)) ./false)
+       {* ex1=_ ex_just_closed=_} ex_res
+       ps1 | clim_magic/tick_pulses st.pulses
        ep1 | clim_magic/epoch_tick st.epoch_ribbon now_ns
        td0 st.talmud_drawer
        td1 | clim_talmud/spring_tick td0 now_ns
-       tm1=maybe[clim_time_machine/state]
+       tm_res={* maybe[clim_time_machine/state] bool bool}
          ? st.time_machine
-           > ./none ./none
-           > {./some t=_} (./some (clim_time_machine/tick t now_ns))
+           > ./none (* ./none ./false ./false)
+           > {./some t=_}
+             = t1 | clim_time_machine/tick t now_ns
+             ? (clim_time_machine/is_fully_closed t1)
+               (* ./none ./false ./true)
+             = moved | or (not (geom/eq_scalar t1.enter_t t.enter_t))
+                         (or (not (geom/eq_scalar t1.current_pos t.current_pos))
+                           (not (eq t1.target_idx t.target_idx)))
+             (* (./some t1) (or moved (clim_time_machine/is_animating t1)) ./false)
+       {* tm1=_ tm_anim1=_ tm_just_closed=_} tm_res
        ep_changed | not (eq ep1.view_epoch st.epoch_ribbon.view_epoch)
        td_moved   | not (geom/eq_scalar td1.pos td0.pos)
        td_anim    | or td_moved (clim_talmud/is_animating td1)
-       has_anim   | or td_anim (or (gt st.pulses.len 0) (or (gt ps1.len 0) (or ep_changed ep1.replaying)))
+       ex_still   | or ex_just_closed (or (not (geom/eq_scalar ex1.anim st.explode.anim)) (clim_desktop/is_explode_animating ex1))
+       tm_still   | or tm_just_closed tm_anim1
+       has_anim   | or ex_still (or tm_still (or td_anim (or (gt st.pulses.len 0) (or (gt ps1.len 0) (or ep_changed ep1.replaying)))))
        d1         | or st.dirty has_anim
-     | st.set_pulses(ps1).set_epoch_ribbon(ep1).set_talmud_drawer(td1).set_time_machine(tm1).set_dirty(d1)
+       status1=str
+         ? ex_just_closed "Reassembled"
+         ? tm_just_closed "Closed Time Machine"
+         st.status
+     | st.set_explode(ex1).set_pulses(ps1).set_epoch_ribbon(ep1).set_talmud_drawer(td1).set_time_machine(tm1).set_status(status1).set_dirty(d1)

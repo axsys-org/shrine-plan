@@ -105,9 +105,13 @@ void push_event_locked(si_host* h, QueuedEvent&& qe) {
 
 extern "C" {
 
+extern void ng_set_render_thread(void) __attribute__((weak));
+
 void shrine_ios_set_vm_thread(void) {
   g_vm_thread = pthread_self();
   g_vm_thread_set = true;
+  if (ng_set_render_thread)
+    ng_set_render_thread();
 }
 
 int shrine_ios_is_vm_thread(void) {

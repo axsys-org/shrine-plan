@@ -247,6 +247,106 @@
     | ;/adjustment/reset
   ")))
   assert(Gt (Sz shorthand) 2)
+
+  ;; Shared compiler environments reuse policy/prelude setup across units
+  ;; (including distinct preludes) and freeze each unique artifact once.
+  (define shared0 (backend:env-for code))
+  (define step-a (backend:prepare-in shared0 code "stdlib/runtime"))
+  (define step-b (backend:prepare-in (_0 step-a) code "tests/grove_backend"))
+  (define step-c (backend:prepare-in (_0 step-b) code "stdlib/runtime"))
+  assert(Equal (_1 step-a) (_1 step-c))
+  (define shared-records
+    (success (backend:compile (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified root) (parse fixture))))
+  (define token-art (Ix 4 ((check "module") (record shared-records ["src" "example" "token"]))))
+  (define counter-art (Ix 4 ((check "module") (record shared-records ["src" "example" "counter"]))))
+  assert(IsPin token-art)
+  assert(Equal token-art counter-art)
+  (define other-prelude-records
+    (success (backend:compile (_1 step-b) grove_fixture:previous missing
+      (grove_fixture:qualified (path ["src" "alt_prelude"]))
+      (parse "answer =
+  ! foil
+  ^ pail
+  | grove_backend_checks/constant_at [] myth/new
+"))))
+  assert(Gt (Sz other-prelude-records) 1)
+
+  ;; Compilation cache preserves source, root, prelude, predecessor, and lookup
+  ;; identities, and never caches failures.
+  (define c0 backend:empty-cache)
+  assert(Eq 0 (backend:cache-size c0))
+  (define cached-bad
+    (backend:compile-source-cached c0 (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified root) "bad =\n  @tree\n"))
+  assert(Eq "err" (Hd (_1 cached-bad)))
+  assert(Eq 0 (backend:cache-size (_0 cached-bad)))
+
+  (define c1-run
+    (backend:compile-source-cached c0 (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified root) fixture))
+  (define c1 (_0 c1-run))
+  (define c1-records (success (_1 c1-run)))
+  assert(Eq 1 (backend:cache-size c1))
+  ;; Exact hit: same inputs return the cached records without growing cache.
+  (define c1-hit
+    (backend:compile-source-cached c1 (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified root) fixture))
+  assert(Eq 1 (backend:cache-size (_0 c1-hit)))
+  assert(Equal c1-records (success (_1 c1-hit)))
+  ;; Different root misses and produces distinct nominal identity.
+  (define c2-run
+    (backend:compile-source-cached c1 (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified (path ["src" "example2"])) fixture))
+  assert(Eq 2 (backend:cache-size (_0 c2-run)))
+  assert(Nil (Equal (_1 ((check "module") (record c1-records ["src" "example" "token"])))
+    (_1 ((check "module") (record (success (_1 c2-run)) ["src" "example2" "token"])))))
+  ;; Different prelude misses even for the same root and source.
+  (define c3-run
+    (backend:compile-source-cached (_0 c2-run) (_1 step-b) grove_fixture:previous missing
+      (grove_fixture:qualified root) fixture))
+  assert(Eq 3 (backend:cache-size (_0 c3-run)))
+  ;; Predecessor version change misses and advances nominal moments.
+  (define c4-run
+    (backend:compile-source-cached (_0 c3-run) (_1 step-a) (lambda (p) 1) missing
+      (grove_fixture:qualified root) fixture))
+  (define c4-records (success (_1 c4-run)))
+  assert(Eq 4 (backend:cache-size (_0 c4-run)))
+  assert(Nil (Equal
+    (Hd (((check "export") (path ["make"]) (record c1-records ["src" "example" "counter"])) 1))
+    (Hd (((check "export") (path ["make"]) (record c4-records ["src" "example" "counter"])) 1))))
+  ;; Lookup dependency change invalidates cached consumer compilation.
+  (define lookup-v1 (grove_fixture:lookup local c1-records))
+  (define lookup-v2 (grove_fixture:lookup local c4-records))
+  (define cons-v1-run
+    (backend:compile-source-cached (_0 c4-run) (_1 step-a) grove_fixture:previous lookup-v1
+      (grove_fixture:qualified (path ["src" "cached_consumer"])) consumer))
+  (define cons-v1 (success (_1 cons-v1-run)))
+  (define cons-v1-hit
+    (backend:compile-source-cached (_0 cons-v1-run) (_1 step-a) grove_fixture:previous lookup-v1
+      (grove_fixture:qualified (path ["src" "cached_consumer"])) consumer))
+  assert(Equal cons-v1 (success (_1 cons-v1-hit)))
+  assert(Eq (backend:cache-size (_0 cons-v1-run)) (backend:cache-size (_0 cons-v1-hit)))
+  (define cons-v2-run
+    (backend:compile-source-cached (_0 cons-v1-hit) (_1 step-a) grove_fixture:previous lookup-v2
+      (grove_fixture:qualified (path ["src" "cached_consumer"])) consumer))
+  (define cons-v2 (success (_1 cons-v2-run)))
+  assert(Eq (Inc (backend:cache-size (_0 cons-v1-hit))) (backend:cache-size (_0 cons-v2-run)))
+  assert(Nil (Equal
+    (Hd ((check "export") (path ["value"]) (record cons-v1 ["src" "cached_consumer" "use"])))
+    (Hd ((check "export") (path ["value"]) (record cons-v2 ["src" "cached_consumer" "use"])))))
+  ;; Cache lookup also captures negative lookups (and invalidates if a path appears).
+  (define neg-src "note =
+  @slot
+")
+  (define neg-run1
+    (backend:compile-source-cached backend:empty-cache (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified (path ["src" "neg"])) neg-src))
+  assert(Eq 1 (backend:cache-size (_0 neg-run1)))
+  (define neg-run2
+    (backend:compile-source-cached (_0 neg-run1) (_1 step-a) grove_fixture:previous missing
+      (grove_fixture:qualified (path ["src" "neg"])) neg-src))
+  assert(Eq 1 (backend:cache-size (_0 neg-run2)))
   1)
 
 

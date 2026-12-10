@@ -231,6 +231,11 @@
  + clim_window
    + session
      @ window=nat host=nat surface=nat device=nat pso=nat pool=nat
+       pool2=nat pool3=nat
+       ring0=clim_render/shift_ring_slot
+       ring1=clim_render/shift_ring_slot
+       ring2=clim_render/shift_ring_slot
+       prep_workers=row[nat]
        timeline=nat layer_pso=nat scratch=nat
 
    + open
@@ -251,17 +256,30 @@
        ;dev   | clim_native/resource "GfxCreateDevice" [win] [d_arg]
        ;pso   | clim_render/pipeline_format dev shader 3
        ;pool  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool2 | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool3 | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;ring0 | clim_render/create_shift_ring_slot dev 4096
+       ;ring1 | clim_render/create_shift_ring_slot dev 4096
+       ;ring2 | clim_render/create_shift_ring_slot dev 4096
+       pws=row[nat] row[nat]/empty
        ;tl    | clim_native/resource "GfxCreateTimelineSemaphore" [dev] [0]
        ;lpso  | clim_render/pipeline dev shader
        ;buf   | bytebuffer/create 4096
-     | clim_window/session win host surf dev pso pool tl lpso buf
+     | clim_window/session win host surf dev pso pool pool2 pool3
+         ring0 ring1 ring2 pws tl lpso buf
 
    + close
      \ s=clim_window/session
      ^ nat
+     ; (clim_render/stop_prep_pool s.prep_workers)
      ; (bytebuffer/close s.scratch)
      ; (clim_native/unit "GfxWaitIdle" [s.device] row[any]/empty)
+     ; (clim_render/destroy_shift_ring_slot s.ring0)
+     ; (clim_render/destroy_shift_ring_slot s.ring1)
+     ; (clim_render/destroy_shift_ring_slot s.ring2)
      ; (clim_native/unit "GfxDestroyCommandPool" [s.pool] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [s.pool2] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [s.pool3] row[any]/empty)
      ; (clim_native/unit "GfxDestroyTimelineSemaphore" [s.timeline] row[any]/empty)
      ; (clim_native/unit "GfxDestroyPso" [s.pso] row[any]/empty)
      ; (clim_native/unit "GfxDestroyPso" [s.layer_pso] row[any]/empty)
@@ -309,27 +327,36 @@
        scopes=row[clim_render/gpu_scope] prev=clim_render/gpu_scoped_cache
      ^ {* presented=bool cache=clim_render/gpu_scoped_cache}
      ? (or (eq width 0) (eq height 0)) (* ./false prev)
-     ; (clim_native/unit "GfxResetCommandPool" [s.pool] row[any]/empty)
-     = ;cmds | clim_native/resource "GfxBeginCommands" [s.pool] row[any]/empty
+     = slot     | mod (sub serial 1) 3
+       cur_pool | if (eq slot 0) s.pool (if (eq slot 1) s.pool2 s.pool3)
+       cur_ring | if (eq slot 0) s.ring0 (if (eq slot 1) s.ring1 s.ring2)
+     ; (if (gt serial 3) (clim_native/unit "GfxWaitTimeline" [s.timeline] [(sub serial 3)]) 0)
+     ; (clim_native/unit "GfxResetCommandPool" [cur_pool] row[any]/empty)
+     = ;cmds | clim_native/resource "GfxBeginCommands" [cur_pool] row[any]/empty
        ;acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
        data  | clim_native/as_row acq.value
        ok_r  | clim_native/at_row data 1
      ? (eq (clim_native/at_nat ok_r 0) 0) (* ./false prev)
-     = view  acq.handles.at(0)
+     = wait_prev
+         \ _u=nat
+         ^ nat
+         ? (gt serial 1) (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial.dec])
+         0
+       view  acq.handles.at(0)
        ext   | clim_native/at_row data 0
        ew    | clim_native/at_nat ext 0
        eh    | clim_native/at_nat ext 1
        mat   | clim_window/pixel_matrix width height ew eh
-       paper_clr=row[any] [(f32_from_rat 0 253 255) (f32_from_rat 0 252 255) (f32_from_rat 0 250 255) (f32_from_nat 1)]
-       ;nc   | clim_render/record_gpu_scopes_fast s.device cmds s.pso s.layer_pso ctx view
-                 ew eh mat scopes 1 paper_clr (./some s.scratch) prev
+       paper_clr=row[any] [(f32_from_rat 0 245 255) (f32_from_rat 0 245 255) (f32_from_rat 0 247 255) (f32_from_nat 1)]
+       ;nc   | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
+                 ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
+                 ./none wait_prev prev
      ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
      = c_refs=row[any] [(clim_render/ref_idx 1)]
        waits=row[any] row[any]/empty
        sig=row[any] [1 (clim_render/ref_idx 2) serial]
        sub_desc=row[any] [1 c_refs waits sig]
      ; (clim_native/unit "GfxSubmitAndPresent" [s.device cmds s.timeline] [sub_desc])
-     ; (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial])
      | (* ./true nc)
 
    + present

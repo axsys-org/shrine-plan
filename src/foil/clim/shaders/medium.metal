@@ -128,6 +128,10 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
       float4 xform = *reinterpret_cast<const device float4*>(root.base + scope.shift_offset);
       item_pos = (in.position.xy - xform.zw) / xform.xy;
     }
+    float2 sp = item_pos - float2(scope.affine0.z, scope.affine1.z);
+    float sa = scope.affine0.x, sb = scope.affine0.y, sc = scope.affine1.x, sd = scope.affine1.y;
+    float sdet = sa * sd - sb * sc;
+    if (abs(sdet) > 1e-6f) item_pos = float2(sd * sp.x - sb * sp.y, -sc * sp.x + sa * sp.y) / sdet;
     for (uint i = fixed_clips; i < scope.clip_count; ++i) {
       Clip clip = reinterpret_cast<const device Clip*>(scope_base + 48)[i];
       float2 p = float2(dot(clip.inverse0.xyz, float3(item_pos, 1)),
@@ -156,6 +160,68 @@ fragment float4 medium_fragment(Varyings in [[stage_in]], constant Root& root [[
   if (item.mode == 4) {
     const device float4* params = reinterpret_cast<const device float4*>(base + atlas_offset);
     float2 size = max(item.bounds.zw - item.bounds.xy, float2(.0001f));
+    float theme = params[0].x;
+    if (theme >= 9.5f && theme < 10.5f) {
+      // Theme 10: Architectural dot-grid canvas
+      float2 local = in.uv - item.bounds.xy;
+      float spacing = max(params[0].z, 4.0f);
+      float rad = max(params[0].w, 0.4f);
+      float strength = clamp(params[2].x, 0.0f, 1.0f);
+      float2 cell = fract(local / spacing) - 0.5f;
+      float dist = length(cell * spacing);
+      float aa = max(length(fwidth(local)) * 0.5f, 0.35f);
+      float dot_cov = 1.0f - smoothstep(rad - aa, rad + aa, dist);
+      float3 dot_col = item.color.rgb * (1.0f - strength);
+      float3 rgb = mix(item.color.rgb, dot_col, dot_cov);
+      return float4(rgb * item.color.a, item.color.a);
+    }
+    if (theme >= 10.5f && theme < 11.5f) {
+      // Theme 11: Analytical SDF rounded card / pill / window with soft shadow & 1px border
+      float2 local = in.uv - item.bounds.xy;
+      float rad = max(params[0].z, 0.0f);
+      float bw = max(params[0].w, 0.0f);
+      float pad = max(params[1].w, 0.0f);
+      float sh_blur = max(params[2].x, 0.0f);
+      float sh_op = clamp(params[2].y, 0.0f, 1.0f);
+      float bd_gray = clamp(params[2].z, 0.0f, 1.0f);
+      float bd_alpha = clamp(params[2].w, 0.0f, 1.0f);
+      float sh_y = params[3].x;
+      float2 inner = max(size - float2(pad * 2.0f), float2(1.0f));
+      float2 half_sz = inner * 0.5f;
+      float r = min(rad, min(half_sz.x, half_sz.y));
+      float2 p_rel = local - size * 0.5f;
+      float2 q = abs(p_rel) - half_sz + r;
+      float d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
+      float aa = max(length(fwidth(local)) * 0.55f, 0.5f);
+      float fill_cov = 1.0f - smoothstep(-aa, aa, d);
+      float inner_cov = bw > 0.0f ? (1.0f - smoothstep(-bw - aa, -bw + aa, d)) : fill_cov;
+      float bd_cov = clamp(fill_cov - inner_cov, 0.0f, 1.0f) * bd_alpha;
+      float fill_a = item.color.a * fill_cov;
+      float3 fill_rgb = mix(item.color.rgb, float3(bd_gray), bd_cov);
+      float sh_a = 0.0f;
+      if (sh_blur > 0.01f && sh_op > 0.001f) {
+        float2 ps = p_rel - float2(0.0f, sh_y);
+        float2 qs = abs(ps) - half_sz + r;
+        float ds = length(max(qs, 0.0f)) + min(max(qs.x, qs.y), 0.0f) - r;
+        float dist_out = max(ds, 0.0f);
+        float sigma = max(sh_blur * 0.55f, 1.0f);
+        sh_a = sh_op * exp(-(dist_out * dist_out) / (2.0f * sigma * sigma));
+      }
+      // Composite fill (over) dark shadow (premultiplied linear RGBA)
+      float out_a = fill_a + sh_a * (1.0f - fill_a);
+      float3 out_premul = fill_rgb * fill_a;
+      if (out_a <= 0.0005f) discard_fragment();
+      return float4(out_premul, out_a);
+    }
+    if (theme >= 11.5f && theme < 12.5f) {
+      // Theme 12: Frosted light modal veil with gentle vignette
+      float2 uv = (in.uv - item.bounds.xy) / size;
+      float2 dv = uv - float2(0.5f);
+      float vig = clamp(dot(dv, dv) * 0.25f, 0.0f, 0.12f);
+      float3 rgb = item.color.rgb * (1.0f - vig);
+      float a = clamp(item.color.a + vig * 0.2f, 0.0f, 1.0f);
+      return float4(rgb * a, a);
+    }
     UiMaterial p;
     p.uv = (in.uv-item.bounds.xy)/size; p.local = in.uv-item.bounds.xy;
     p.size = size; p.base = item.color;

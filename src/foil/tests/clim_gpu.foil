@@ -254,6 +254,187 @@
        | testing/true "30-step stream traversal stays within max_resident_drawings <= 8" max_live_bounded
        | testing/true "Zero GPU resource leaks after residency destroy [0 0 0]" (equal stats [0 0 0])
 
+   + parallel_pipeline_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;pool | clim_jobs/start_pool 4
+       work_fn
+         \ x=any
+         ^ any
+         = t0 | clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty
+           empty_rng=row[any] row[any]/empty
+           ta | clim_native/value "TextAnalyze" row[nat]/empty
+                  [(clim_native/bar_str "Hello שלום parallel 123") (clim_native/bar_str "en") 0 empty_rng]
+         | Seq ta (gt t0 0)
+       items=row[any] [1 2 3 4 5 6 7 8]
+       ;batch | clim_jobs/run_batch pool work_fn items
+     ; (clim_jobs/close_pool pool)
+     = all_ok=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i batch.len) ./true
+         ? batch.at(i)
+           > {./err _} ./false
+           > {./ok _} (_ i.inc)
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       ;pws    | clim_render/start_prep_pool 4
+       ;ring0  | clim_render/create_shift_ring_slot dev 4096
+       ;sbuf   | bytebuffer/create 4096
+       red     | medium/color geom/one geom/zero geom/zero geom/one
+       blue    | medium/color geom/zero geom/zero geom/one geom/one
+       green   | medium/color geom/zero geom/one geom/zero geom/one
+       d0      | medium/pinned (medium/fill_rect (geom/box_rect geom/zero geom/zero (geom/int 20) (geom/int 20)) red)
+       d1      | medium/pinned (medium/fill_rect (geom/box_rect (geom/int 24) geom/zero (geom/int 44) (geom/int 20)) blue)
+       d2      | medium/pinned (medium/fill_rect (geom/box_rect (geom/int 48) geom/zero (geom/int 68) (geom/int 20)) green)
+       scs0    | [(clim_render/shifted_scope "s0" d0 geom/zero geom/zero ./none)
+                  (clim_render/shifted_scope "s1" d1 geom/zero geom/zero ./none)
+                  (clim_render/shifted_scope "s2" d2 geom/zero geom/zero ./none)]
+       scs1    | [(clim_render/shifted_scope "s0" d0 (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s1" d1 (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s2" d2 (geom/int 4) (geom/int 6) ./none)]
+       noop_w  (\ _u=nat ^ nat 0)
+       clr=row[any] [0 0 0 0]
+       draw_ser
+         \ cmds=nat view=nat
+         ^ clim_render/gpu_scoped_cache
+         | clim_render/record_gpu_scopes_pipelined dev cmds pso pso fonts.ctx view
+             96 48 geom/identity scs0 1 clr (./some sbuf) ./none ./none noop_w
+             clim_render/empty_gpu_scoped_cache
+       ;c_ser  | clim_render/capture_offscreen dev 96 48 9 draw_ser
+       {* px_ser=_ gc_ser=_} c_ser
+       draw_par
+         \ cmds=nat view=nat
+         ^ clim_render/gpu_scoped_cache
+         | clim_render/record_gpu_scopes_pipelined dev cmds pso pso fonts.ctx view
+             96 48 geom/identity scs0 1 clr (./some sbuf) (./some ring0) (./some pws) noop_w
+             clim_render/empty_gpu_scoped_cache
+       ;c_par  | clim_render/capture_offscreen dev 96 48 9 draw_par
+       {* px_par=_ gc_par=_} c_par
+       draw_ring
+         \ cmds=nat view=nat
+         ^ clim_render/gpu_scoped_cache
+         | clim_render/record_gpu_scopes_pipelined dev cmds pso pso fonts.ctx view
+             96 48 geom/identity scs1 1 clr (./some sbuf) (./some ring0) (./some pws) noop_w
+             gc_par
+       ;c_ring | clim_render/capture_offscreen dev 96 48 9 draw_ring
+       {* px_ring=_ gc_ring=_} c_ring
+     ; (Seq px_ser (Seq px_par (Seq px_ring (Seq gc_ring.heap_reused 0))))
+     ; (clim_render/release_gpu_scoped_cache gc_ser)
+     ; (clim_render/release_gpu_scoped_cache gc_ring)
+     ; (clim_render/stop_prep_pool pws)
+     ; (bytebuffer/close sbuf)
+     ; (clim_render/destroy_shift_ring_slot ring0)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     *
+       | testing/nat  "clim_jobs/run_batch returned all 8 parallel results" 8 batch.len
+       | testing/true "All 8 parallel TextAnalyze + InputNow jobs succeeded" all_ok
+       | testing/true "Parallel 4-worker prep_pool renders pixel-identical output to serial prep" (eq px_ser px_par)
+       | testing/true "3-frame GPU shift staging ring reuses GPU heap with 0 rebuild" gc_ring.heap_reused
+       | testing/true "GPU shift staging ring produces visibly shifted pixels via GfxCopyMemory" (not (eq px_par px_ring))
+       | testing/true "Zero GPU resource leaks after parallel prep_pool + shift ring [0 0 0]" (equal stats [0 0 0])
+
+   + multipool_pipelined_reuse_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       ;pws    | clim_render/start_prep_pool 2
+       ;pool1  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool2  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool3  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;ring0  | clim_render/create_shift_ring_slot dev 4096
+       ;ring1  | clim_render/create_shift_ring_slot dev 4096
+       ;ring2  | clim_render/create_shift_ring_slot dev 4096
+       ;tl     | clim_native/resource "GfxCreateTimelineSemaphore" [dev] [0]
+       ;sbuf   | bytebuffer/create 4096
+       ext=row[any] [96 48 1]
+       tdesc=row[any] [1 1 ext 1 1 9 0 20]
+       ;tneed_r | clim_native/value "GfxGetTextureSizeAlign" [dev] [tdesc]
+       tneed   | clim_native/as_row tneed_r
+       ;theap  | clim_native/resource "GfxCreateTextureHeap" [dev] [(clim_native/at_nat tneed 0)]
+       ;tex    | clim_native/resource "GfxCreateTexture" [dev theap] [tdesc 0]
+       ;view   | clim_native/resource "GfxCreateRenderView" [tex] [clim_render/opt_none]
+       red     | medium/color geom/one geom/zero geom/zero geom/one
+       blue    | medium/color geom/zero geom/zero geom/one geom/one
+       green   | medium/color geom/zero geom/one geom/zero geom/one
+       d0      | medium/pinned (medium/fill_rect (geom/box_rect geom/zero geom/zero (geom/int 20) (geom/int 20)) red)
+       d1      | medium/pinned (medium/fill_rect (geom/box_rect (geom/int 24) geom/zero (geom/int 44) (geom/int 20)) blue)
+       d2      | medium/pinned (medium/fill_rect (geom/box_rect (geom/int 48) geom/zero (geom/int 68) (geom/int 20)) green)
+       d1_alt  | medium/pinned (medium/fill_rect (geom/box_rect (geom/int 26) (geom/int 2) (geom/int 46) (geom/int 22)) red)
+       scs0    | [(clim_render/shifted_scope "s0" d0 geom/zero geom/zero ./none)
+                  (clim_render/shifted_scope "s1" d1 geom/zero geom/zero ./none)
+                  (clim_render/shifted_scope "s2" d2 geom/zero geom/zero ./none)]
+       scs1    | [(clim_render/shifted_scope "s0" d0 (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s1" d1 (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s2" d2 (geom/int 4) (geom/int 6) ./none)]
+       scs2    | [(clim_render/shifted_scope "s0" d0 (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s1" d1_alt (geom/int 4) (geom/int 6) ./none)
+                  (clim_render/shifted_scope "s2" d2 (geom/int 4) (geom/int 6) ./none)]
+       scs3    | [(clim_render/shifted_scope "s0" d0 (geom/int 8) (geom/int 10) ./none)
+                  (clim_render/shifted_scope "s1" d1_alt (geom/int 8) (geom/int 10) ./none)
+                  (clim_render/shifted_scope "s2" d2 (geom/int 8) (geom/int 10) ./none)]
+       clr=row[any] [0 0 0 0]
+       run_frame
+         \ serial=nat pool=nat ring=clim_render/shift_ring_slot
+           scopes=row[clim_render/gpu_scope] init_tex=bool prev=clim_render/gpu_scoped_cache
+         ^ clim_render/gpu_scoped_cache
+         ; (if (gt serial 3) (clim_native/unit "GfxWaitTimeline" [tl] [(sub serial 3)]) 0)
+         ; (clim_native/unit "GfxResetCommandPool" [pool] row[any]/empty)
+         = ;cmds | clim_native/resource "GfxBeginCommands" [pool] row[any]/empty
+         ; (if init_tex (clim_native/unit "GfxInitializeTexture" [cmds tex] row[any]/empty) 0)
+         = wait_prev
+             \ _u=nat
+             ^ nat
+             ? (gt serial 1) (clim_native/unit "GfxWaitTimeline" [tl] [serial.dec])
+             0
+           ;nc | clim_render/record_gpu_scopes_pipelined dev cmds pso pso fonts.ctx view
+                   96 48 geom/identity scopes 1 clr (./some sbuf) (./some ring) (./some pws)
+                   wait_prev prev
+         ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
+         = c_refs=row[any] [(clim_render/ref_idx 1)]
+           waits=row[any] row[any]/empty
+           sig=row[any] [1 (clim_render/ref_idx 2) serial]
+           sub_desc=row[any] [1 c_refs waits sig]
+         ; (clim_native/unit "GfxSubmit" [dev cmds tl] [sub_desc 0])
+         nc
+       ;gc1 | run_frame 1 pool1 ring0 scs0 ./true  clim_render/empty_gpu_scoped_cache
+       ;gc2 | run_frame 2 pool2 ring1 scs1 ./false gc1
+       ;gc3 | run_frame 3 pool3 ring2 scs2 ./false gc2
+       ;gc4 | run_frame 4 pool1 ring0 scs3 ./false gc3
+     ; (clim_native/unit "GfxWaitTimeline" [tl] [4])
+     ; (clim_render/release_gpu_scoped_cache gc4)
+     ; (clim_render/stop_prep_pool pws)
+     ; (bytebuffer/close sbuf)
+     ; (clim_render/destroy_shift_ring_slot ring0)
+     ; (clim_render/destroy_shift_ring_slot ring1)
+     ; (clim_render/destroy_shift_ring_slot ring2)
+     ; (clim_native/unit "GfxDestroyCommandPool" [pool1] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [pool2] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [pool3] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyTimelineSemaphore" [tl] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyRenderView" [view] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyTexture" [tex] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyTextureHeap" [theap] row[any]/empty)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = ;stats | clim_native/as_nats
+                  (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+     *
+       | testing/true "Frame 2 pipelined shift on pool2 reuses GPU heap while pool1 is unreset" gc2.heap_reused
+       | testing/true "Frame 3 structural rebuild on pool3 reuses GPU heap after wait_prev without resetting pool1/pool2" gc3.heap_reused
+       | testing/true "Frame 4 pipelined shift on wrapped pool1 reuses GPU heap cleanly" gc4.heap_reused
+       | testing/true "Zero GPU resource leaks after 4-frame 3-pool pipelined cycle [0 0 0]" (equal stats [0 0 0])
+
  + tests
    ^ row[testing/case]
    *
@@ -265,3 +446,7 @@
        clim_gpu_tests/glyph_atlas_and_cache_checks
      | testing/case "CLIM M3 independent GPU residency, sharing, retirement & bounded traversal"
        clim_gpu_tests/m3_residency_checks
+     | testing/case "CLIM parallel clim_jobs pool, 4-worker prep_pool & GPU shift staging ring"
+       clim_gpu_tests/parallel_pipeline_checks
+     | testing/case "CLIM 3-pool pipelined multi-frame GPU heap reuse across scroll and rebuild"
+       clim_gpu_tests/multipool_pipelined_reuse_checks

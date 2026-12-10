@@ -234,6 +234,9 @@ static void* shrine_vm_thread_main(void* arg) {
     }
 
     pl_val entry = pl_store_load(w->t, root_hash);
+    /* Freeze all loaded bundle spans as immortal terminals so GC2 never
+     * re-traces or sweeps the static bundle image (~1 GB). */
+    pl_store_gc_freeze_loaded(store);
     /* All 9,616 Silo pins from clim-ios.bundle are now loaded & interned in RAM;
      * switch to writable overlay mode so live sov/step / Ice / Save commits succeed! */
     store->format = PL_STORE_FORMAT_LEGACY_V1;

@@ -21,9 +21,22 @@
    + breadcrumb
      @ label=str target=path clickable=bool
 
+   + tab_item
+     @ kind=str target=clim_wm/target_ref title_override=str scroll_y=geom/scalar
+
    + window
      @ id=nat kind=str target=clim_wm/target_ref rect=clim_wm/rect_i
        scroll_y=geom/scalar view_state=any title_override=str
+       tabs=row[clim_wm/tab_item] active_tab=nat
+       maximized=bool restore_rect=maybe[clim_wm/rect_i]
+
+   + make_window
+     \ id=nat kind=str target=clim_wm/target_ref rect=clim_wm/rect_i
+       scroll_y=geom/scalar view_state=any title_override=str
+     ^ clim_wm/window
+     = t0 | clim_wm/tab_item kind target title_override scroll_y
+     | clim_wm/window id kind target rect scroll_y view_state title_override
+         [t0] 0 ./false ./none
 
    + context
      @ current=path back=row[path] forward=row[path] epoch=nat
@@ -66,7 +79,7 @@
 
    + tab_h
      ^ nat
-     24
+     34
 
    + min_w
      ^ nat
@@ -271,6 +284,136 @@
        y        | clim_wm/clamp_nat r.y clim_wm/header_h max_y
      | clim_wm/rect_i x y w h
 
+   + tab_strip_geom
+     ' Computes the header nav buttons, per-tab rects, and maximize button for a window.
+     \ win=clim_wm/window
+     ^ {* nav_b=clim_wm/rect_i nav_f=clim_wm/rect_i nav_u=clim_wm/rect_i
+          max_b=clim_wm/rect_i strip_x=nat strip_w=nat tab_w=nat}
+     = r       win.rect
+       th      clim_wm/tab_h
+       by      | add r.y 6
+       nav_b   | clim_wm/rect_i (add r.x 6) by 20 22
+       nav_f   | clim_wm/rect_i (add r.x 26) by 20 22
+       nav_u   | clim_wm/rect_i (add r.x 46) by 20 22
+       max_b   | clim_wm/rect_i (if (gt (add r.x r.w) 30) (sub (add r.x r.w) 30) r.x) by 24 22
+       sx      | add r.x 70
+       sw0     | if (gt max_b.x (add sx 6)) (sub max_b.x (add sx 6)) 80
+       n       | if (gt win.tabs.len 0) win.tabs.len 1
+       raw_tw  | div sw0 n
+       tw      | if (gt raw_tw 260) 260 (if (lt raw_tw 64) 64 raw_tw)
+     (* nav_b nav_f nav_u max_b sx sw0 tw)
+
+   + tab_close_rect
+     \ tx=nat ty=nat tw=nat
+     ^ clim_wm/rect_i
+     | clim_wm/rect_i (if (gt (add tx tw) 22) (sub (add tx tw) 22) tx) (add ty 6) 18 22
+
+   + sync_active_tab
+     ' Saves current scroll_y/target into active tab slot.
+     \ win=clim_wm/window
+     ^ clim_wm/window
+     ? (ge win.active_tab win.tabs.len) win
+     = cur_t | clim_wm/tab_item win.kind win.target win.title_override win.scroll_y
+       next_ts=row[clim_wm/tab_item]
+         % i=nat 0 acc=list[clim_wm/tab_item] ./nil
+         ^ row[clim_wm/tab_item]
+         ? (ge i win.tabs.len) acc.row.rev
+         = it | if (eq i win.active_tab) cur_t win.tabs.at(i)
+         | _ i.inc (list/cons[clim_wm/tab_item] it acc)
+     | win.set_tabs(next_ts)
+
+   + switch_tab
+     \ wm=clim_wm/state wid=nat tab_idx=nat
+     ^ clim_wm/state
+     = fn
+         \ w0=clim_wm/window
+         ^ clim_wm/window
+         ? (or (ge tab_idx w0.tabs.len) (eq tab_idx w0.active_tab)) w0
+         = w1  | clim_wm/sync_active_tab w0
+           dst w1.tabs.at(tab_idx)
+         | w1.set_active_tab(tab_idx).set_kind(dst.kind).set_target(dst.target).set_title_override(dst.title_override).set_scroll_y(dst.scroll_y)
+     | clim_wm/update_window (clim_wm/raise wm wid) wid fn
+
+   + close_tab
+     \ wm=clim_wm/state wid=nat tab_idx=nat
+     ^ clim_wm/state
+     ? (clim_wm/find_window wm wid)
+       > ./none wm
+       > {./some w0=_}
+         ? (le w0.tabs.len 1) (clim_wm/close_window wm wid)
+         = w1 | clim_wm/sync_active_tab w0
+           rem=row[clim_wm/tab_item]
+             % i=nat 0 acc=list[clim_wm/tab_item] ./nil
+             ^ row[clim_wm/tab_item]
+             ? (ge i w1.tabs.len) acc.row.rev
+             ? (eq i tab_idx) (_ i.inc acc)
+             | _ i.inc (list/cons[clim_wm/tab_item] w1.tabs.at(i) acc)
+           na0 | if (lt tab_idx w1.active_tab) w1.active_tab.dec w1.active_tab
+           na  | if (ge na0 rem.len) rem.len.dec na0
+           dst rem.at(na)
+           fn
+             \ ignored=clim_wm/window
+             ^ clim_wm/window
+             | w1.set_tabs(rem).set_active_tab(na).set_kind(dst.kind).set_target(dst.target).set_title_override(dst.title_override).set_scroll_y(dst.scroll_y)
+         | clim_wm/update_window wm wid fn
+
+   + dock_window_as_tab
+     ' Docks all tabs from src_wid into dst_wid and closes src_wid.
+     \ wm=clim_wm/state src_wid=nat dst_wid=nat
+     ^ clim_wm/state
+     ? (eq src_wid dst_wid) wm
+     ? (clim_wm/find_window wm src_wid)
+       > ./none wm
+       > {./some src0=_}
+         ? (clim_wm/find_window wm dst_wid)
+           > ./none wm
+           > {./some dst0=_}
+             = src  | clim_wm/sync_active_tab src0
+               dst  | clim_wm/sync_active_tab dst0
+               comb | dst.tabs.weld(src.tabs)
+               na   | dst.tabs.len
+               act  comb.at(na)
+               fn
+                 \ ignored=clim_wm/window
+                 ^ clim_wm/window
+                 | dst.set_tabs(comb).set_active_tab(na).set_kind(act.kind).set_target(act.target).set_title_override(act.title_override).set_scroll_y(act.scroll_y)
+               wm1 | clim_wm/update_window wm dst_wid fn
+               wm2 | clim_wm/close_window wm1 src_wid
+             | (clim_wm/raise wm2 dst_wid).set_status("Docked Pane as a tab")
+
+   + dock_target_at
+     ' Finds a background window whose header bar contains (px, py) for drag-to-dock.
+     \ wm=clim_wm/state drag_wid=nat px=nat py=nat
+     ^ maybe[nat]
+     % i=nat wm.windows.len
+     ^ maybe[nat]
+     ? (eq i 0) ./none
+     = idx i.dec
+       w   wm.windows.at(idx)
+     ? (eq w.id drag_wid) (_ idx)
+     = hdr | clim_wm/rect_i w.rect.x w.rect.y w.rect.w (add clim_wm/tab_h 14)
+     ? (clim_wm/pt_in_rect hdr px py) (./some w.id)
+     | _ idx
+
+   + toggle_maximize
+     \ wm=clim_wm/state wid=nat
+     ^ clim_wm/state
+     = dw wm.desktop_w
+       dh wm.desktop_h
+       th clim_wm/tab_h
+       top_y clim_wm/header_h
+       bot_h | add clim_wm/status_h th
+       max_h | if (gt dh (add top_y bot_h)) (sub dh (add top_y bot_h)) 240
+       full_r | clim_wm/rect_i 0 top_y dw max_h
+       fn
+         \ w=clim_wm/window
+         ^ clim_wm/window
+         ? w.maximized
+           = rr | w.restore_rect.fall((clim_wm/clamp_rect dw dh (clim_wm/rect_i 48 (add top_y 16) 720 480)))
+           | w.set_rect(rr).set_maximized(./false).set_restore_rect(./none)
+         | w.set_restore_rect((./some w.rect)).set_rect(full_r).set_maximized(./true)
+     | clim_wm/update_window (clim_wm/raise wm wid) wid fn
+
    + default_windows
      \ dw=nat dh=nat
      ^ row[clim_wm/window]
@@ -281,7 +424,7 @@
          used  | add clim_wm/tab_h bot_r
          mh    | if (gt dh (add used 180)) (sub dh used) 260
          r     | clim_wm/rect_i 0 top_y dw mh
-         w1    | clim_wm/window 1 "inspector" (clim_wm/target_ref/rel row[iota]/empty)
+         w1    | clim_wm/make_window 1 "inspector" (clim_wm/target_ref/rel row[iota]/empty)
                    r geom/zero 0 ""
        [w1]
      = chrome_h | add clim_wm/header_h (add clim_wm/status_h (add clim_wm/tab_h 32))
@@ -294,9 +437,9 @@
        right_w  | if (lt rw_raw clim_wm/min_w) clim_wm/min_w rw_raw
        r1 | clim_wm/clamp_rect dw dh (clim_wm/rect_i 20 (add clim_wm/header_h 14) left_w usable_h)
        r2 | clim_wm/clamp_rect dw dh (clim_wm/rect_i right_x (add clim_wm/header_h 14) right_w usable_h)
-       w1 | clim_wm/window 1 "children" (clim_wm/target_ref/rel row[iota]/empty)
+       w1 | clim_wm/make_window 1 "children" (clim_wm/target_ref/rel row[iota]/empty)
               r1 geom/zero 0 ""
-       w2 | clim_wm/window 2 "inspector" (clim_wm/target_ref/rel row[iota]/empty)
+       w2 | clim_wm/make_window 2 "inspector" (clim_wm/target_ref/rel row[iota]/empty)
               r2 geom/zero 0 ""
      [w1 w2]
 
@@ -327,6 +470,11 @@
                  kb_up  | gt safe_b 100
                  bot_r  | if kb_up safe_b (add safe_b clim_wm/mobile_bar_h)
                  mh     | if (gt dh (add body_y (add bot_r 120))) (sub dh (add body_y bot_r)) 160
+               | clim_wm/rect_i 0 top_y dw mh
+             ? w.maximized
+               = top_y clim_wm/header_h
+                 bot_h | add clim_wm/status_h clim_wm/tab_h
+                 mh    | if (gt dh (add top_y bot_h)) (sub dh (add top_y bot_h)) 240
                | clim_wm/rect_i 0 top_y dw mh
              | clim_wm/clamp_rect dw dh w.rect
          | _ i.inc (list/cons[clim_wm/window] (w.set_rect(nr)) acc)
@@ -450,7 +598,7 @@
        r0   | clim_wm/rect_i (add 48 (mul step 34))
                 (add (add clim_wm/header_h 24) (mul step 28)) w h
        r    | clim_wm/clamp_rect wm.desktop_w wm.desktop_h r0
-       win  | clim_wm/window id kind target r geom/zero view_state title
+       win  | clim_wm/make_window id kind target r geom/zero view_state title
        w1   | wm.set_windows(wm.windows.snoc(win))
        w2   | w1.set_next_id(id.inc)
        nwm  | w2.set_menu_open(./false)
@@ -547,25 +695,50 @@
    + hit_window
      \ ctx_path=path win=clim_wm/window px=nat py=nat
      ^ maybe[clim_wm/hit_part]
-     = tm | clim_wm/get_tab_metrics ctx_path win
+     = r  win.rect
+       th clim_wm/tab_h
        br | clim_wm/body_rect win
        gr | clim_wm/grip_rect win
-     ? (clim_wm/pt_in_rect tm.close_btn px py) (./some (clim_wm/hit_part win.id "close"))
-     ? (clim_wm/pt_in_rect tm.pin_btn px py)   (./some (clim_wm/hit_part win.id "pin"))
-     = hit_lnk=bool
-         ? tm.link_btn
-           > ./none ./false
-           > {./some lr=_} (clim_wm/pt_in_rect lr px py)
-     ? hit_lnk (./some (clim_wm/hit_part win.id "link"))
-     = hit_ctx=bool
-         ? tm.to_ctx
-           > ./none ./false
-           > {./some cr=_} (clim_wm/pt_in_rect cr px py)
-     ? hit_ctx (./some (clim_wm/hit_part win.id "to-ctx"))
-     ? (clim_wm/pt_in_rect tm.tab px py) (./some (clim_wm/hit_part win.id "tab"))
-     ? (clim_wm/pt_in_rect gr px py)     (./some (clim_wm/hit_part win.id "resize"))
-     ? (clim_wm/pt_in_rect br px py)     (./some (clim_wm/hit_part win.id "body"))
+       sg | clim_wm/tab_strip_geom win
+     = {* nav_b=_ nav_f=_ nav_u=_ max_b=_ strip_x=_ _ tab_w=_} sg
+     ? (clim_wm/pt_in_rect max_b px py) (./some (clim_wm/hit_part win.id "max"))
+     ? (clim_wm/pt_in_rect nav_b px py) (./some (clim_wm/hit_part win.id "win-back"))
+     ? (clim_wm/pt_in_rect nav_f px py) (./some (clim_wm/hit_part win.id "win-fwd"))
+     ? (clim_wm/pt_in_rect nav_u px py) (./some (clim_wm/hit_part win.id "win-up"))
+     = hdr_r | clim_wm/rect_i r.x r.y r.w th
+     ? (clim_wm/pt_in_rect hdr_r px py)
+       = tab_hit=maybe[clim_wm/hit_part]
+           % i=nat 0
+           ^ maybe[clim_wm/hit_part]
+           ? (ge i win.tabs.len) ./none
+           = tx | add strip_x (mul i tab_w)
+             tr | clim_wm/rect_i tx r.y tab_w th
+           ? (not (clim_wm/pt_in_rect tr px py)) (_ i.inc)
+           = is_act | eq i win.active_tab
+             cl_r   | clim_wm/tab_close_rect tx r.y tab_w
+           ? (and is_act (clim_wm/pt_in_rect cl_r px py))
+             | ./some (clim_wm/hit_part win.id (str/cat_all ["tab-close:" i.show]))
+           ? (not is_act)
+             | ./some (clim_wm/hit_part win.id (str/cat_all ["tab-sel:" i.show]))
+           | ./some (clim_wm/hit_part win.id "tab")
+       ? tab_hit
+         > {./some hp=_} (./some hp)
+         > ./none (./some (clim_wm/hit_part win.id "tab"))
+     ? (and (not win.maximized) (clim_wm/pt_in_rect gr px py))
+       | ./some (clim_wm/hit_part win.id "resize")
+     ? (clim_wm/pt_in_rect br px py) (./some (clim_wm/hit_part win.id "body"))
      ./none
+
+   + window_at
+     \ wm=clim_wm/state px=nat py=nat
+     ^ maybe[clim_wm/window]
+     % i=nat wm.windows.len
+     ^ maybe[clim_wm/window]
+     ? (eq i 0) ./none
+     = idx i.dec
+       win wm.windows.at(idx)
+     ? (clim_wm/pt_in_rect win.rect px py) (./some win)
+     | _ idx
 
    + hit_test
      \ wm=clim_wm/state px=nat py=nat

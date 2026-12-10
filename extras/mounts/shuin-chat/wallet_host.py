@@ -28,4 +28,5 @@ def prepare(root, work, check, cleanup, context):
     else:
         print('OpenRouter credential: OPENROUTER_API_KEY is missing or empty in the Shrine process environment. '
               'Export it before launching; sourcing an assignment without export is insufficient.', flush=True)
-    return root, [str(port), '/' + context['node'] + '/app/shuin_wallet', endpoint, '.openrouter-key']
+    wallet_enabled = '1' if os.environ.get('SHUIN_ENABLE_WALLET') == '1' else '0'
+    return root, [str(port), '/' + context['node'] + '/app/shuin_wallet', endpoint, '.openrouter-key', wallet_enabled]

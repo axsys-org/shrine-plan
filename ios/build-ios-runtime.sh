@@ -82,10 +82,9 @@ build_target() {
     "$cc" $cflags_base -DPL_AOT -DPL_NOGFX -DPL_STORE_REGION_BYTES='((size_t)1<<31)' -DCN_ARENA_CAP='((size_t)64<<20)' $plan_inc $common_inc -c "$src" -o "$obj_dir/plan/${base}.o" &
     pids+=($!)
   done
-  # bridge.cpp: route pthread_main_np() to shrine_ios_is_vm_thread() and use Apple libicucore unversioned symbols
+  # bridge.cpp: uses explicit ng_set_render_thread() and Apple libicucore unversioned symbols
   "$cxx" $common_arch -std=c++20 -O2 -DNDEBUG -DPL_AOT -DPL_NOGFX -DU_DISABLE_RENAMING=1 \
     -include "$SCRIPT_DIR/src/shrine_uikit_bridge.h" \
-    -Dpthread_main_np=shrine_ios_is_vm_thread \
     -I"$ENKI_DIR/pkg/nogfx/include" $common_inc \
     -c "$ENKI_DIR/pkg/nogfx/src/bridge.cpp" -o "$obj_dir/plan/bridge.o" &
   pids+=($!)
