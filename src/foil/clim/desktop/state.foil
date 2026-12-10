@@ -10,6 +10,7 @@
 -* '/clim/goo/topos
 -* '/clim/goo/view
 -* '/clim/goo/talmud
+-* '/clim/goo/sheet
 -* '/clim/ui/text
 -* '/clim/time_machine
 -* '/clim/constellation
@@ -78,6 +79,7 @@
        focused_slot=maybe[path] drafts=row[clim_goo_view/draft_entry]
        view_overrides=row[clim_goo_view/slot_override]
        pane_selections=row[clim_goo_view/pane_sel_entry]
+       sheet_ui=clim_sheet/ui_state
        ts_ver=nat ts_target=path
 
    + explode_state
@@ -135,6 +137,7 @@
        status=str
        dirty=bool
        explode=clim_desktop/explode_state
+       sheet_state=clim_sheet/ui_state
 
    + force_state
      ' Force all mutable state sub-structs to normal form (stops at Pin boundaries,
@@ -147,7 +150,7 @@
      ; (DeepSeq st.xray (DeepSeq st.xray_source (DeepSeq st.timesplit (DeepSeq st.goo_state 0))))
      ; (DeepSeq st.talmud_drawer (DeepSeq st.talmud_cache (DeepSeq st.talmud_lru (DeepSeq st.talmud_miss_rev (DeepSeq st.talmud_miss_target 0)))))
      ; (DeepSeq st.active_pane_key (DeepSeq st.active_pane (Seq st.active_pane_has_fonts (DeepSeq st.inline_edit (DeepSeq st.pane_lru 0)))))
-     ; (DeepSeq st.clipboard_text (Seq st.invocation_seq (Seq st.show_links (Seq st.mobile_drawer_open (DeepSeq st.scenes (DeepSeq st.status (Seq st.dirty (DeepSeq st.explode 0))))))))
+     ; (DeepSeq st.clipboard_text (Seq st.invocation_seq (Seq st.show_links (Seq st.mobile_drawer_open (DeepSeq st.scenes (DeepSeq st.status (Seq st.dirty (DeepSeq st.explode (DeepSeq st.sheet_state 0)))))))))
      0
 
    + default_scenes
@@ -235,7 +238,7 @@
        clim_spotlight/closed ./none ./none
        ep0 row[clim_magic/pulse]/empty clim_magic/xray_closed ./none ./none
        clim_goo_view/initial_state clim_talmud/initial_drawer ./none row[clim_talmud/cached_layers]/empty 0 row[iota]/empty ./none ./none ./false ./none clim_desktop/empty_pane_cache "" 1
-       ./false ./false scns st_msg ./true clim_desktop/explode_closed
+       ./false ./false scns st_msg ./true clim_desktop/explode_closed clim_sheet/initial_ui
 
    + init
      \ ns=namespace initial_path=path win_w=nat win_h=nat
@@ -250,7 +253,9 @@
    + wants_keyboard
      \ st=clim_desktop/state
      ^ bool
-     | or st.spotlight.is_open (or st.inline_edit.is_some st.goo_state.focused_slot.is_some)
+     | or st.spotlight.is_open
+         (or st.inline_edit.is_some
+           (or st.goo_state.focused_slot.is_some st.sheet_state.editing))
 
    + set_viewport
      \ st=clim_desktop/state w=nat h=nat safe_t=nat safe_b=nat
@@ -413,6 +418,110 @@
        cut bs.at(idx)
      | clim_native/unbar_str (clim_native/slice bar 0 cut)
 
+   + sheet_cancel
+     \ st=clim_desktop/state
+     ^ clim_desktop/state
+     ? (not st.sheet_state.editing) st
+     = ui1 | st.sheet_state.set_editing(./false).set_draft("")
+     | st.set_sheet_state(ui1).set_status("Cell edit cancelled").set_dirty(./true)
+
+   + sheet_start_edit
+     \ st=clim_desktop/state tgt=path
+     ^ clim_desktop/state
+     ? (clim_world/read_sheet st.ns tgt 0)
+       > ./none st
+       > {./some sd=_}
+         = same | equal[path] st.sheet_state.target tgt
+           sc   | if (and same (lt st.sheet_state.sel_col sd.cols)) st.sheet_state.sel_col 0
+           sr   | if (and same (lt st.sheet_state.sel_row sd.rows)) st.sheet_state.sel_row 0
+           raw  | clim_sheet/raw_at sd sc sr
+           ui1  | clim_sheet/ui_state tgt sc sr ./true raw
+           lbl  | clim_sheet/cell_label sc sr
+           msg  | str/cat_all ["Editing " lbl " · Enter to save, Esc to cancel"]
+         | st.set_inline_edit(./none).set_sheet_state(ui1).set_status(msg).set_dirty(./true)
+
+   + sheet_commit
+     \ st=clim_desktop/state dcol=nat drow=nat
+     ^ clim_desktop/state
+     ? (not st.sheet_state.editing) st
+     = ui  st.sheet_state
+       tgt ui.target
+       kp  | clim_sheet/cell_slot_path ui.sel_col ui.sel_row
+       lbl | clim_sheet/cell_label ui.sel_col ui.sel_row
+       ks  | clim_sheet/cell_slot_key ui.sel_col ui.sel_row
+     ? (clim_world/make_slot_command st.ns tgt kp "Text" ui.draft)
+       > {./err msg=_}
+         | st.set_status((str/cat_all ["Cell save failed: " msg])).set_dirty(./true)
+       > {./ok cmd=_}
+         = res | clim_world/apply_local st.ns [cmd]
+         ? (not res.ok)
+           | st.set_status((str/cat_all ["Cell commit rejected: " res.err])).set_dirty(./true)
+         = s1 | clim_desktop/sync_namespace st res.state
+           {* nc=_ nr=_}
+             ? (clim_world/read_sheet s1.ns tgt 0)
+               > ./none (* ui.sel_col ui.sel_row)
+               > {./some sd=_}
+                 = c1 | add ui.sel_col dcol
+                   r1 | add ui.sel_row drow
+                   cc | if (ge c1 sd.cols) sd.cols.dec c1
+                   rr | if (ge r1 sd.rows) sd.rows.dec r1
+                 (* cc rr)
+           ui1 | clim_sheet/ui_state tgt nc nr ./false ""
+           msg | str/cat_all ["Saved " lbl " (" ks ") · Epoch e" res.revision.show]
+         | s1.set_sheet_state(ui1).set_status(msg).set_dirty(./true)
+
+   + sheet_select
+     \ st=clim_desktop/state tgt=path col=nat row=nat
+     ^ clim_desktop/state
+     = s0=clim_desktop/state
+         ? st.sheet_state.editing
+           ? (and (equal[path] st.sheet_state.target tgt)
+               (and (eq st.sheet_state.sel_col col) (eq st.sheet_state.sel_row row)))
+             st
+           | clim_desktop/sheet_commit st 0 0
+         st
+       already | and (equal[path] s0.sheet_state.target tgt)
+                   (and (eq s0.sheet_state.sel_col col) (eq s0.sheet_state.sel_row row))
+     ? (and already (not s0.sheet_state.editing))
+       | clim_desktop/sheet_start_edit s0 tgt
+     = ui1 | clim_sheet/ui_state tgt col row ./false ""
+       lbl | clim_sheet/cell_label col row
+       msg=str
+         ? (clim_world/read_sheet s0.ns tgt 0)
+           > ./none (str/cat_all ["Selected " lbl])
+           > {./some sd=_}
+             = raw | clim_sheet/raw_at sd col row
+               {* disp=_ _ _ is_f=_} | clim_sheet/display_cell sd col row
+             ? is_f (str/cat_all [lbl " = " disp "  (" raw ")"])
+             ? (gt raw.len 0) (str/cat_all [lbl ": " disp])
+             | str/cat_all [lbl " (empty) · type or press Enter to edit"]
+     | s0.set_sheet_state(ui1).set_status(msg).set_dirty(./true)
+
+   + sheet_move
+     \ st=clim_desktop/state tgt=path sd=clim_sheet/sheet_data
+       col_neg=bool dcol=nat row_neg=bool drow=nat
+     ^ clim_desktop/state
+     = same | equal[path] st.sheet_state.target tgt
+       c0   | if (and same (lt st.sheet_state.sel_col sd.cols)) st.sheet_state.sel_col 0
+       r0   | if (and same (lt st.sheet_state.sel_row sd.rows)) st.sheet_state.sel_row 0
+       c1=nat
+         ? col_neg (if (gt c0 dcol) (sub c0 dcol) 0)
+         = cs | add c0 dcol
+         | if (ge cs sd.cols) sd.cols.dec cs
+       r1=nat
+         ? row_neg (if (gt r0 drow) (sub r0 drow) 0)
+         = rs | add r0 drow
+         | if (ge rs sd.rows) sd.rows.dec rs
+       ui1 | clim_sheet/ui_state tgt c1 r1 ./false ""
+       lbl | clim_sheet/cell_label c1 r1
+       raw | clim_sheet/raw_at sd c1 r1
+       {* disp=_ _ _ is_f=_} | clim_sheet/display_cell sd c1 r1
+       msg=str
+         ? is_f (str/cat_all [lbl " = " disp "  (" raw ")"])
+         ? (gt raw.len 0) (str/cat_all [lbl ": " disp])
+         | str/cat_all [lbl " (empty)"]
+     | st.set_sheet_state(ui1).set_status(msg).set_dirty(./true)
+
    + apply_edit_text
      \ st=clim_desktop/state text_bar=nat
      ^ clim_desktop/state
@@ -423,8 +532,11 @@
            ie1 | ie.set_ed(ed1)
          | st.set_inline_edit((./some ie1)).set_dirty(./true)
        > ./none
+         ? st.sheet_state.editing
+           = add_s | clim_native/unbar_str text_bar
+             ui1   | st.sheet_state.set_draft((st.sheet_state.draft.cat(add_s)))
+           | st.set_sheet_state(ui1).set_dirty(./true)
          ? st.goo_state.focused_slot
-           > ./none st
            > {./some slot_p=_}
              ? st.goo_state.focused_recipe
                > ./none st
@@ -434,6 +546,19 @@
                    nxt | cur.cat(add_s)
                    gs1 | clim_goo_view/set_draft st.goo_state rec_p slot_p nxt
                  | st.set_goo_state(gs1).set_dirty(./true)
+           > ./none
+             ' Typing directly on a focused spreadsheet window starts editing the selected cell!
+             = tgt | clim_desktop/active_path st
+             ? (clim_world/read_sheet st.ns tgt 0)
+               > ./none st
+               > {./some sd=_}
+                 = add_s | clim_native/unbar_str text_bar
+                   same  | equal[path] st.sheet_state.target tgt
+                   sc    | if (and same (lt st.sheet_state.sel_col sd.cols)) st.sheet_state.sel_col 0
+                   sr    | if (and same (lt st.sheet_state.sel_row sd.rows)) st.sheet_state.sel_row 0
+                   ui1   | clim_sheet/ui_state tgt sc sr ./true add_s
+                   lbl   | clim_sheet/cell_label sc sr
+                 | st.set_sheet_state(ui1).set_status((str/cat_all ["Editing " lbl " · Enter to save"])).set_dirty(./true)
 
    + apply_edit_backspace
      \ st=clim_desktop/state
@@ -444,6 +569,10 @@
            ie1 | ie.set_ed(ed1)
          | st.set_inline_edit((./some ie1)).set_dirty(./true)
        > ./none
+         ? st.sheet_state.editing
+           = nxt | clim_desktop/utf8_drop_last st.sheet_state.draft
+             ui1 | st.sheet_state.set_draft(nxt)
+           | st.set_sheet_state(ui1).set_dirty(./true)
          ? st.goo_state.focused_slot
            > ./none st
            > {./some slot_p=_}
@@ -749,6 +878,10 @@
        wal_p=path
          ? (namespace/case ./x wal_p0 st.ns).is_some wal_p0
          | [st.ns.self 'app]
+       sh_p0=path [st.ns.self 'app 'sheet]
+       sh_p=path
+         ? (namespace/case ./x sh_p0 st.ns).is_some sh_p0
+         | [st.ns.self 'app]
        tal_eff=path
          ? (namespace/case ./x tal_p st.ns).is_some tal_p
          self_p
@@ -760,7 +893,8 @@
          ? (eq idx 1) (* "Talmud" "pane" tal_eff 700 500)
          ? (eq idx 2) (* "Chat" "pane" chat_eff 460 390)
          ? (eq idx 3) (* "Explorer" "inspector" self_p 280 260)
-         (* "Wallet" "inspector" wal_p 320 280)
+         ? (eq idx 4) (* "Wallet" "inspector" wal_p 320 280)
+         (* "Sheet" "pane" sh_p 640 440)
      = {* title=_ kind=_ tgt=_ ww=_ wh=_} spec
      = found=maybe[{* nat nat}]
          % i=nat 0
@@ -799,6 +933,8 @@
        | st.set_mobile_drawer_open(./false).set_dirty(./true)
      ? st.inline_edit.is_some
        | clim_desktop/cancel_inline_edit st
+     ? st.sheet_state.editing
+       | clim_desktop/sheet_cancel st
      ? st.goo_state.focused_slot.is_some
        | clim_desktop/blur_goo_focus st
      ? (clim_talmud/is_drawer_open st.talmud_drawer)

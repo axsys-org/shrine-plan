@@ -1,0 +1,746 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/ui/theme
+-* '/clim/ui/text
+-* '/clim/wm
+-* '/clim/goo/topos
+
+ ' Native CLIM Spreadsheet Engine & Archival Grid View.
+ ' Evaluates exact 2-decimal fixed-point formulas (=SUM, =AVG, =MIN, =MAX, =COUNT,
+ ' cell refs A1..Z99, range refs A1:B5, arithmetic +, -, *, /, parentheses, cycle guard)
+ ' and renders a crisp Swiss archival grid + sticky formula bar directly via medium/drawing.
+
+ + clim_sheet
+   + num_val
+     ' Signed fixed-point decimal scaled by 100 (e.g. 12.50 -> neg=false, mag=1250).
+     @ neg=bool mag=nat
+
+   + cell_val
+     & clim_sheet/cell_val/empty clim_sheet/cell_val/text
+       clim_sheet/cell_val/num clim_sheet/cell_val/err
+     + empty
+       @
+     + text
+       @ value=str
+     + num
+       @ value=clim_sheet/num_val
+     + err
+       @ msg=str
+
+   + sheet_data
+     @ title=str cols=nat rows=nat cells=row[str]
+
+   + ui_state
+     @ target=path sel_col=nat sel_row=nat editing=bool draft=str
+
+   + cell_hit
+     @ col=nat row=nat
+
+   + bar_hit
+     @ action=str
+
+   + initial_ui
+     ^ clim_sheet/ui_state
+     | clim_sheet/ui_state row[iota]/empty 0 0 ./false ""
+
+   + num_zero
+     ^ clim_sheet/num_val
+     | clim_sheet/num_val ./false 0
+
+   + num_from_int
+     \ n=nat
+     ^ clim_sheet/num_val
+     | clim_sheet/num_val ./false (mul n 100)
+
+   + num_neg
+     \ a=clim_sheet/num_val
+     ^ clim_sheet/num_val
+     ? (eq a.mag 0) clim_sheet/num_zero
+     | clim_sheet/num_val (not a.neg) a.mag
+
+   + num_add
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ clim_sheet/num_val
+     ? (equal a.neg b.neg)
+       = m | add a.mag b.mag
+       | clim_sheet/num_val (if (eq m 0) ./false a.neg) m
+     ? (ge a.mag b.mag)
+       = m | sub a.mag b.mag
+       | clim_sheet/num_val (if (eq m 0) ./false a.neg) m
+     = m | sub b.mag a.mag
+     | clim_sheet/num_val (if (eq m 0) ./false b.neg) m
+
+   + num_sub
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ clim_sheet/num_val
+     | clim_sheet/num_add a (clim_sheet/num_neg b)
+
+   + num_mul
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ clim_sheet/num_val
+     = prod | mul a.mag b.mag
+       m    | div (add prod 50) 100
+       neg  | if (eq m 0) ./false (not (equal a.neg b.neg))
+     | clim_sheet/num_val neg m
+
+   + num_div
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ maybe[clim_sheet/num_val]
+     ? (eq b.mag 0) ./none
+     = num  | mul a.mag 100
+       m    | div (add num (div b.mag 2)) b.mag
+       neg  | if (eq m 0) ./false (not (equal a.neg b.neg))
+     | ./some (clim_sheet/num_val neg m)
+
+   + num_lt
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ bool
+     ? (and a.neg (not b.neg)) (or (gt a.mag 0) (gt b.mag 0))
+     ? (and (not a.neg) b.neg) ./false
+     ? a.neg (gt a.mag b.mag)
+     | lt a.mag b.mag
+
+   + num_gt
+     \ a=clim_sheet/num_val b=clim_sheet/num_val
+     ^ bool
+     | clim_sheet/num_lt b a
+
+   + format_num
+     \ n=clim_sheet/num_val
+     ^ str
+     ? (eq n.mag 0) "0"
+     = sgn=str (? n.neg "-" "")
+       whole | div n.mag 100
+       frac  | mod n.mag 100
+     ? (eq frac 0) (str/cat_all [sgn whole.show])
+     ? (eq (mod frac 10) 0) (str/cat_all [sgn whole.show "." (div frac 10).show])
+     ? (lt frac 10) (str/cat_all [sgn whole.show ".0" frac.show])
+     | str/cat_all [sgn whole.show "." frac.show]
+
+   + col_letter
+     \ col=nat
+     ^ str
+     = alpha=str "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+     ? (lt col alpha.len) (alpha.slice(col 1))
+     | str/cat_all ["C" col.inc.show]
+
+   + col_lower
+     \ col=nat
+     ^ str
+     = alpha=str "abcdefghijklmnopqrstuvwxyz"
+     ? (lt col alpha.len) (alpha.slice(col 1))
+     | str/cat_all ["c" col.inc.show]
+
+   + cell_label
+     \ col=nat row=nat
+     ^ str
+     | str/cat_all [(clim_sheet/col_letter col) row.inc.show]
+
+   + cell_slot_key
+     \ col=nat row=nat
+     ^ str
+     | str/cat_all ["/" (clim_sheet/col_lower col) row.inc.show]
+
+   + cell_slot_path
+     \ col=nat row=nat
+     ^ path
+     = ks | clim_sheet/cell_slot_key col row
+     | (path_parse ks).fall(['a1])
+
+   + raw_at
+     \ sd=clim_sheet/sheet_data col=nat row=nat
+     ^ str
+     ? (or (ge col sd.cols) (ge row sd.rows)) ""
+     = idx | add (mul row sd.cols) col
+     ? (ge idx sd.cells.len) ""
+     sd.cells.at(idx)
+
+   + skip_ws
+     \ s=str pos=nat
+     ^ nat
+     % i=nat pos
+     ^ nat
+     ? (ge i s.len) i
+     = c s.at(i)
+     ? (or (eq c 32) (or (eq c 9) (or (eq c 10) (eq c 13)))) (_ i.inc)
+     i
+
+   + trim_str
+     \ s=str
+     ^ str
+     = st | clim_sheet/skip_ws s 0
+       en=nat
+         % i=nat s.len
+         ^ nat
+         ? (le i st) st
+         = c s.at(i.dec)
+         ? (or (eq c 32) (or (eq c 9) (or (eq c 10) (eq c 13)))) (_ i.dec)
+         i
+     ? (le en st) ""
+     | s.slice(st (sub en st))
+
+   + is_digit
+     \ b=nat
+     ^ bool
+     | and (ge b 48) (le b 57)
+
+   + is_alpha
+     \ b=nat
+     ^ bool
+     | or (and (ge b 65) (le b 90)) (and (ge b 97) (le b 122))
+
+   + upper_byte
+     \ b=nat
+     ^ nat
+     ? (and (ge b 97) (le b 122)) (sub b 32)
+     b
+
+   + parse_num_at
+     ' Parse unsigned decimal literal starting at pos; returns (num, next_pos) if >=1 digit.
+     \ s=str pos=nat
+     ^ maybe[{* clim_sheet/num_val nat}]
+     = {* w_val=_ w_end=_ w_cnt=_}
+         % i=nat pos acc=nat 0 cnt=nat 0
+         ^ {* nat nat nat}
+         ? (ge i s.len) (* acc i cnt)
+         = b s.at(i)
+         ? (not (clim_sheet/is_digit b)) (* acc i cnt)
+         | _ i.inc (add (mul acc 10) (sub b 48)) cnt.inc
+     ? (eq w_cnt 0) ./none
+     ? (and (lt w_end s.len) (eq s.at(w_end) 46))
+       = {* f_val=_ f_end=_ f_cnt=_}
+           % i=nat w_end.inc acc=nat 0 cnt=nat 0
+           ^ {* nat nat nat}
+           ? (ge i s.len) (* acc i cnt)
+           = b s.at(i)
+           ? (not (clim_sheet/is_digit b)) (* acc i cnt)
+           = n_acc=nat
+               ? (eq cnt 0) (mul (sub b 48) 10)
+               ? (eq cnt 1) (add acc (sub b 48))
+               acc
+           | _ i.inc n_acc cnt.inc
+         mag | add (mul w_val 100) f_val
+       | ./some (* (clim_sheet/num_val ./false mag) f_end)
+     | ./some (* (clim_sheet/num_val ./false (mul w_val 100)) w_end)
+
+   + parse_num_exact
+     ' Parse an entire trimmed string as a signed fixed-point number.
+     \ raw=str
+     ^ maybe[clim_sheet/num_val]
+     = s | clim_sheet/trim_str raw
+     ? (eq s.len 0) ./none
+     = neg | eq s.at(0) 45
+       st  | if (or neg (eq s.at(0) 43)) 1 0
+     ? (clim_sheet/parse_num_at s st)
+       > ./none ./none
+       > {./some pr=_}
+         = {* nv=_ end=_} pr
+         ? (not (eq end s.len)) ./none
+         ? (eq nv.mag 0) (./some clim_sheet/num_zero)
+         | ./some (clim_sheet/num_val neg nv.mag)
+
+   + parse_ident_at
+     ' Parse [A-Za-z][A-Za-z0-9]* starting at pos, returning uppercase ident and next_pos.
+     \ s=str pos=nat
+     ^ {* ident=str next=nat}
+     ? (or (ge pos s.len) (not (clim_sheet/is_alpha s.at(pos)))) (* "" pos)
+     = end=nat
+         % i=nat pos.inc
+         ^ nat
+         ? (ge i s.len) i
+         = b s.at(i)
+         ? (or (clim_sheet/is_alpha b) (clim_sheet/is_digit b)) (_ i.inc)
+         i
+     (* (s.slice(pos (sub end pos))) end)
+
+   + parse_cell_ref
+     ' Parse A1..Z99 (case-insensitive) -> (col, row) 0-indexed.
+     \ tok=str
+     ^ maybe[{* nat nat}]
+     ? (lt tok.len 2) ./none
+     = b0 | clim_sheet/upper_byte tok.at(0)
+     ? (or (lt b0 65) (gt b0 90)) ./none
+     = col | sub b0 65
+       {* r_val=_ r_ok=_}
+         % i=nat 1 acc=nat 0
+         ^ {* nat bool}
+         ? (ge i tok.len) (* acc ./true)
+         = b tok.at(i)
+         ? (not (clim_sheet/is_digit b)) (* 0 ./false)
+         | _ i.inc (add (mul acc 10) (sub b 48))
+     ? (or (not r_ok) (eq r_val 0)) ./none
+     | ./some (* col r_val.dec)
+
+   + eq_ci
+     \ a=str b=str
+     ^ bool
+     ? (not (eq a.len b.len)) ./false
+     % i=nat 0
+     ^ bool
+     ? (ge i a.len) ./true
+     ? (not (eq (clim_sheet/upper_byte a.at(i)) (clim_sheet/upper_byte b.at(i)))) ./false
+     | _ i.inc
+
+   + val_as_num
+     \ v=clim_sheet/cell_val
+     ^ maybe[clim_sheet/num_val]
+     ? v
+       > {./num n=_} (./some n)
+       > ./empty     (./some clim_sheet/num_zero)
+       > {./text _}  ./none
+       > {./err _}   ./none
+
+   + eval_cell
+     \ sd=clim_sheet/sheet_data col=nat row=nat depth=nat
+     ^ clim_sheet/cell_val
+     ? (gt depth 12) (clim_sheet/cell_val/err "#CYCLE!")
+     = raw | clim_sheet/trim_str (clim_sheet/raw_at sd col row)
+     ? (eq raw.len 0) (clim_sheet/cell_val/empty)
+     ? (eq raw.at(0) 61)
+       = {* v=_ p=_} | clim_sheet/parse_expr sd raw 1 depth.inc
+         p_end       | clim_sheet/skip_ws raw p
+       ? (not (eq p_end raw.len))
+         ? v
+           > {./err m=_} (clim_sheet/cell_val/err m)
+           > ./empty     (clim_sheet/cell_val/err "#ERR")
+           > {./text _}  (clim_sheet/cell_val/err "#ERR")
+           > {./num _}   (clim_sheet/cell_val/err "#ERR")
+       v
+     ? (clim_sheet/parse_num_exact raw)
+       > {./some n=_} (clim_sheet/cell_val/num n)
+       > ./none       (clim_sheet/cell_val/text raw)
+
+   + collect_range
+     ' Collect evaluated numeric values from A1:B4 inclusive (skipping blank/text cells, propagating errors).
+     \ sd=clim_sheet/sheet_data c0=nat r0=nat c1=nat r1=nat depth=nat
+     ^ either[str row[clim_sheet/num_val]]
+     = clo | if (le c0 c1) c0 c1
+       chi | if (le c0 c1) c1 c0
+       rlo | if (le r0 r1) r0 r1
+       rhi | if (le r0 r1) r1 r0
+     % r=nat rlo acc=list[clim_sheet/num_val] ./nil
+     ^ either[str row[clim_sheet/num_val]]
+     ? (gt r rhi) (./ok acc.row.rev)
+     = row_res=either[str list[clim_sheet/num_val]]
+         % c=nat clo a2=list[clim_sheet/num_val] acc
+         ^ either[str list[clim_sheet/num_val]]
+         ? (gt c chi) (./ok a2)
+         = cv | clim_sheet/eval_cell sd c r depth
+         ? cv
+           > {./err m=_} (./err m)
+           > {./num n=_} (_ c.inc (list/cons[clim_sheet/num_val] n a2))
+           > ./empty     (_ c.inc a2)
+           > {./text _}  (_ c.inc a2)
+     ? row_res
+       > {./err m=_} (./err m)
+       > {./ok a2=_} (_ r.inc a2)
+
+   + parse_func_args
+     \ sd=clim_sheet/sheet_data s=str pos=nat depth=nat
+     ^ {* vals=either[str row[clim_sheet/num_val]] next=nat}
+     = p0 | clim_sheet/skip_ws s pos
+     ? (and (lt p0 s.len) (eq s.at(p0) 41))
+       (* (./ok row[clim_sheet/num_val]/empty) p0.inc)
+     % cur=nat p0 acc=row[clim_sheet/num_val] row[clim_sheet/num_val]/empty
+     ^ {* either[str row[clim_sheet/num_val]] nat}
+     = p1 | clim_sheet/skip_ws s cur
+       {* id1=_ id1_end=_} | clim_sheet/parse_ident_at s p1
+       p_after_id | clim_sheet/skip_ws s id1_end
+       is_range | and (gt id1.len 0) (and (lt p_after_id s.len) (eq s.at(p_after_id) 58))
+       step_pair={* either[str row[clim_sheet/num_val]] nat}
+         ? is_range
+           = p2 | clim_sheet/skip_ws s p_after_id.inc
+             {* id2=_ id2_end=_} | clim_sheet/parse_ident_at s p2
+             ref1 | clim_sheet/parse_cell_ref id1
+             ref2 | clim_sheet/parse_cell_ref id2
+           ? (and ref1.is_some ref2.is_some)
+             = {* c0=_ r0=_} | ref1.fall((* 0 0))
+               {* c1=_ r1=_} | ref2.fall((* 0 0))
+             (* (clim_sheet/collect_range sd c0 r0 c1 r1 depth) id2_end)
+           (* (./err "#REF!") id2_end)
+         = {* ev=_ ep=_} | clim_sheet/parse_expr sd s p1 depth
+         ? ev
+           > {./err m=_} (* (./err m) ep)
+           > {./num n=_} (* (./ok [n]) ep)
+           > ./empty     (* (./ok row[clim_sheet/num_val]/empty) ep)
+           > {./text _}  (* (./ok row[clim_sheet/num_val]/empty) ep)
+       {* step_res=_ next_p=_} step_pair
+     ? step_res
+       > {./err m=_} (* (./err m) next_p)
+       > {./ok vs=_}
+         = acc2 | acc.weld(vs)
+           p_sep | clim_sheet/skip_ws s next_p
+         ? (and (lt p_sep s.len) (eq s.at(p_sep) 44)) (_ p_sep.inc acc2)
+         ? (and (lt p_sep s.len) (eq s.at(p_sep) 41)) (* (./ok acc2) p_sep.inc)
+         (* (./err "#ERR") p_sep)
+
+   + apply_func
+     \ name=str vals=row[clim_sheet/num_val]
+     ^ clim_sheet/cell_val
+     ? (clim_sheet/eq_ci name "COUNT")
+       | clim_sheet/cell_val/num (clim_sheet/num_from_int vals.len)
+     ? (clim_sheet/eq_ci name "SUM")
+       = tot=clim_sheet/num_val
+           % i=nat 0 acc=clim_sheet/num_val clim_sheet/num_zero
+           ^ clim_sheet/num_val
+           ? (ge i vals.len) acc
+           | _ i.inc (clim_sheet/num_add acc vals.at(i))
+       | clim_sheet/cell_val/num tot
+     ? (or (clim_sheet/eq_ci name "AVG") (clim_sheet/eq_ci name "AVERAGE"))
+       ? (eq vals.len 0) (clim_sheet/cell_val/err "#DIV/0!")
+       = tot=clim_sheet/num_val
+           % i=nat 0 acc=clim_sheet/num_val clim_sheet/num_zero
+           ^ clim_sheet/num_val
+           ? (ge i vals.len) acc
+           | _ i.inc (clim_sheet/num_add acc vals.at(i))
+       ? (clim_sheet/num_div tot (clim_sheet/num_from_int vals.len))
+         > ./none       (clim_sheet/cell_val/err "#DIV/0!")
+         > {./some q=_} (clim_sheet/cell_val/num q)
+     ? (clim_sheet/eq_ci name "MIN")
+       ? (eq vals.len 0) (clim_sheet/cell_val/num clim_sheet/num_zero)
+       = best=clim_sheet/num_val
+           % i=nat 1 cur=clim_sheet/num_val vals.at(0)
+           ^ clim_sheet/num_val
+           ? (ge i vals.len) cur
+           = v vals.at(i)
+           | _ i.inc (if (clim_sheet/num_lt v cur) v cur)
+       | clim_sheet/cell_val/num best
+     ? (clim_sheet/eq_ci name "MAX")
+       ? (eq vals.len 0) (clim_sheet/cell_val/num clim_sheet/num_zero)
+       = best=clim_sheet/num_val
+           % i=nat 1 cur=clim_sheet/num_val vals.at(0)
+           ^ clim_sheet/num_val
+           ? (ge i vals.len) cur
+           = v vals.at(i)
+           | _ i.inc (if (clim_sheet/num_gt v cur) v cur)
+       | clim_sheet/cell_val/num best
+     | clim_sheet/cell_val/err "#NAME?"
+
+   + parse_primary
+     \ sd=clim_sheet/sheet_data s=str pos=nat depth=nat
+     ^ {* val=clim_sheet/cell_val next=nat}
+     = p | clim_sheet/skip_ws s pos
+     ? (ge p s.len) (* (clim_sheet/cell_val/err "#ERR") p)
+     = b s.at(p)
+     ' Parenthesized expression
+     ? (eq b 40)
+       = {* ev=_ ep=_} | clim_sheet/parse_expr sd s p.inc depth
+         p2 | clim_sheet/skip_ws s ep
+       ? (and (lt p2 s.len) (eq s.at(p2) 41)) (* ev p2.inc)
+       (* (clim_sheet/cell_val/err "#ERR") p2)
+     ' Number literal
+     ? (clim_sheet/is_digit b)
+       ? (clim_sheet/parse_num_at s p)
+         > ./none (* (clim_sheet/cell_val/err "#ERR") p)
+         > {./some pr=_}
+           = {* nv=_ np=_} pr
+           (* (clim_sheet/cell_val/num nv) np)
+     ' Identifier: function call FUNC(...) or cell reference A1
+     ? (clim_sheet/is_alpha b)
+       = {* id=_ id_end=_} | clim_sheet/parse_ident_at s p
+         p_after | clim_sheet/skip_ws s id_end
+       ? (and (lt p_after s.len) (eq s.at(p_after) 40))
+         = {* ares=_ np=_} | clim_sheet/parse_func_args sd s p_after.inc depth
+         ? ares
+           > {./err m=_}   (* (clim_sheet/cell_val/err m) np)
+           > {./ok vals=_} (* (clim_sheet/apply_func id vals) np)
+       ? (clim_sheet/parse_cell_ref id)
+         > ./none (* (clim_sheet/cell_val/err "#NAME?") id_end)
+         > {./some cr=_}
+           = {* c=_ r=_} cr
+             cv | clim_sheet/eval_cell sd c r depth
+           ? cv
+             > {./err m=_} (* (clim_sheet/cell_val/err m) id_end)
+             > {./num n=_} (* (clim_sheet/cell_val/num n) id_end)
+             > ./empty     (* (clim_sheet/cell_val/num clim_sheet/num_zero) id_end)
+             > {./text _}  (* (clim_sheet/cell_val/err "#VAL!") id_end)
+     (* (clim_sheet/cell_val/err "#ERR") p)
+
+   + parse_unary
+     \ sd=clim_sheet/sheet_data s=str pos=nat depth=nat
+     ^ {* val=clim_sheet/cell_val next=nat}
+     = p | clim_sheet/skip_ws s pos
+     ? (and (lt p s.len) (eq s.at(p) 45))
+       = {* v=_ np=_} | clim_sheet/parse_unary sd s p.inc depth
+       ? v
+         > {./num n=_} (* (clim_sheet/cell_val/num (clim_sheet/num_neg n)) np)
+         > {./err m=_} (* (clim_sheet/cell_val/err m) np)
+         > ./empty     (* (clim_sheet/cell_val/num clim_sheet/num_zero) np)
+         > {./text _}  (* (clim_sheet/cell_val/err "#VAL!") np)
+     ? (and (lt p s.len) (eq s.at(p) 43))
+       | clim_sheet/parse_unary sd s p.inc depth
+     | clim_sheet/parse_primary sd s p depth
+
+   + parse_term
+     \ sd=clim_sheet/sheet_data s=str pos=nat depth=nat
+     ^ {* val=clim_sheet/cell_val next=nat}
+     = {* v0=_ p0=_} | clim_sheet/parse_unary sd s pos depth
+     % lv=clim_sheet/cell_val v0 cur=nat p0
+     ^ {* clim_sheet/cell_val nat}
+     = p | clim_sheet/skip_ws s cur
+     ? (ge p s.len) (* lv p)
+     = op s.at(p)
+     ? (not (or (eq op 42) (eq op 47))) (* lv p)
+     = {* rv=_ np=_} | clim_sheet/parse_unary sd s p.inc depth
+       comb=clim_sheet/cell_val
+         ? lv
+           > {./err m=_} (clim_sheet/cell_val/err m)
+           > {./text _}  (clim_sheet/cell_val/err "#VAL!")
+           > ./empty     (clim_sheet/cell_val/err "#VAL!")
+           > {./num ln=_}
+             ? rv
+               > {./err m=_} (clim_sheet/cell_val/err m)
+               > {./text _}  (clim_sheet/cell_val/err "#VAL!")
+               > ./empty     (clim_sheet/cell_val/err "#VAL!")
+               > {./num rn=_}
+                 ? (eq op 42) (clim_sheet/cell_val/num (clim_sheet/num_mul ln rn))
+                 ? (clim_sheet/num_div ln rn)
+                   > ./none       (clim_sheet/cell_val/err "#DIV/0!")
+                   > {./some q=_} (clim_sheet/cell_val/num q)
+     | _ comb np
+
+   + parse_expr
+     \ sd=clim_sheet/sheet_data s=str pos=nat depth=nat
+     ^ {* val=clim_sheet/cell_val next=nat}
+     = {* v0=_ p0=_} | clim_sheet/parse_term sd s pos depth
+     % lv=clim_sheet/cell_val v0 cur=nat p0
+     ^ {* clim_sheet/cell_val nat}
+     = p | clim_sheet/skip_ws s cur
+     ? (ge p s.len) (* lv p)
+     = op s.at(p)
+     ? (not (or (eq op 43) (eq op 45))) (* lv p)
+     = {* rv=_ np=_} | clim_sheet/parse_term sd s p.inc depth
+       comb=clim_sheet/cell_val
+         ? lv
+           > {./err m=_} (clim_sheet/cell_val/err m)
+           > {./text _}  (clim_sheet/cell_val/err "#VAL!")
+           > ./empty     (clim_sheet/cell_val/err "#VAL!")
+           > {./num ln=_}
+             ? rv
+               > {./err m=_} (clim_sheet/cell_val/err m)
+               > {./text _}  (clim_sheet/cell_val/err "#VAL!")
+               > ./empty     (clim_sheet/cell_val/err "#VAL!")
+               > {./num rn=_}
+                 ? (eq op 43) (clim_sheet/cell_val/num (clim_sheet/num_add ln rn))
+                 | clim_sheet/cell_val/num (clim_sheet/num_sub ln rn)
+     | _ comb np
+
+   + display_cell
+     \ sd=clim_sheet/sheet_data col=nat row=nat
+     ^ {* text=str is_num=bool is_err=bool is_formula=bool}
+     = raw | clim_sheet/trim_str (clim_sheet/raw_at sd col row)
+       is_f | and (gt raw.len 0) (eq raw.at(0) 61)
+       ev   | clim_sheet/eval_cell sd col row 0
+     ? ev
+       > ./empty     (* "" ./false ./false is_f)
+       > {./text t=_} (* t ./false ./false is_f)
+       > {./num n=_}  (* (clim_sheet/format_num n) ./true ./false is_f)
+       > {./err m=_}  (* m ./false ./true is_f)
+
+   ' === Native CLIM Archival Grid & Sticky Formula Bar Layout ===
+
+   + layout_sheet_with_fonts
+     \ sd=clim_sheet/sheet_data target=path avail_w=nat ui=clim_sheet/ui_state
+       fonts=maybe[clim_ui_text/font_set]
+     ^ clim_topos/folio_layout
+     = is_this | equal[path] ui.target target
+       sc      | if (and is_this (lt ui.sel_col sd.cols)) ui.sel_col 0
+       sr      | if (and is_this (lt ui.sel_row sd.rows)) ui.sel_row 0
+       ed_on   | and is_this ui.editing
+       sel_lbl | clim_sheet/cell_label sc sr
+       sel_raw | clim_sheet/raw_at sd sc sr
+       bar_txt=str (? ed_on ui.draft sel_raw)
+       {* eval_txt=_ _ eval_err=_ _} | clim_sheet/display_cell sd sc sr
+       ' 1. Sticky Formula Bar (top_h = 44pt)
+       top_h   44
+       bar_bg  clim_topos/col_sidebar
+       bd_col  | if ed_on clim_topos/col_accent clim_topos/col_rule_strong
+       pill_r  | clim_wm/rect_i 10 9 42 26
+       act_w   66
+       act_x   | if (gt avail_w (add act_w 12)) (sub avail_w (add act_w 12)) 220
+       act_r   | clim_wm/rect_i act_x 9 act_w 26
+       inp_x   76
+       inp_w   | if (gt act_x (add inp_x 10)) (sub act_x (add inp_x 10)) 120
+       inp_r   | clim_wm/rect_i inp_x 8 inp_w 28
+       top_txt=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = p_col | if ed_on clim_topos/col_paper clim_topos/col_ink
+               p_sh  | clim_ui_text/shape_mono fs sel_lbl 11 36 p_col
+               fx_sh | clim_ui_text/shape_mono fs "fx" 11 20 clim_topos/col_ink_soft
+               ph_s=str
+                 ? (gt bar_txt.len 0) bar_txt
+                 ? ed_on ""
+                 "Type value or =SUM(B2:B5)"
+               v_col | if (gt bar_txt.len 0) clim_topos/col_ink clim_topos/col_ink_soft
+               v_sh  | clim_ui_text/shape_mono fs (clim_theme/truncate ph_s 48) 12 (if (gt inp_w 16) (sub inp_w 16) 80) v_col
+               caret=medium/drawing
+                 ? (not ed_on) medium/empty
+                 = cx | add (add inp_r.x 9) (if (gt bar_txt.len 0) v_sh.advance_w 0)
+                 | clim_topos/fill_rect cx (add inp_r.y 6) 2 16 clim_topos/col_accent
+               act_lbl=str
+                 ? ed_on "Save"
+                 ? (gt eval_txt.len 0) (clim_theme/truncate eval_txt 9)
+                 "Edit"
+               act_tc | if ed_on clim_topos/col_paper (if eval_err (clim_topos/rgba8 180 35 24 255) clim_topos/col_ink_muted)
+               a_sh   | clim_ui_text/shape_mono fs act_lbl 10 (sub act_w 8) act_tc
+             | medium/group
+               [(clim_ui_text/center_in pill_r p_sh)
+                (clim_ui_text/center_in (clim_wm/rect_i 54 9 20 26) fx_sh)
+                (clim_ui_text/left_in inp_r 8 v_sh)
+                caret
+                (clim_ui_text/center_in act_r a_sh)]
+       pill_bg | if ed_on clim_topos/col_accent clim_topos/col_paper
+       act_bg  | if ed_on clim_topos/col_accent clim_topos/col_paper
+       top_drw
+         | medium/pinned
+             (medium/group
+               [(clim_topos/fill_rect 0 0 avail_w top_h bar_bg)
+                (clim_topos/fill_rect 0 (sub top_h 1) avail_w 1 clim_topos/col_rule)
+                (clim_topos/pill_sdf pill_r.x pill_r.y pill_r.w pill_r.h 5 pill_bg 84)
+                (clim_topos/fill_rect inp_r.x inp_r.y inp_r.w inp_r.h clim_topos/col_paper)
+                (clim_topos/stroke_rect inp_r.x inp_r.y inp_r.w inp_r.h bd_col)
+                (clim_topos/pill_sdf act_r.x act_r.y act_r.w act_r.h 5 act_bg 84)
+                top_txt])
+       bar_act=str (? ed_on "save" "focus")
+       fixed_hs=row[clim_topos/hit_region]
+         [(clim_topos/hit_region inp_r.x inp_r.y inp_r.w inp_r.h "sheet-bar" (clim_sheet/bar_hit "focus"))
+          (clim_topos/hit_region act_r.x act_r.y act_r.w act_r.h "sheet-bar"
+            (clim_sheet/bar_hit bar_act))]
+       ' 2. Scrollable Grid Geometry
+       pad_x   12
+       pad_y   10
+       title_h 34
+       grid_x  pad_x
+       grid_y  | add pad_y title_h
+       rh_w    34
+       col_h   26
+       row_h   30
+       usable_w | if (gt avail_w (add (mul pad_x 2) rh_w)) (sub avail_w (add (mul pad_x 2) rh_w)) 320
+       col_w0  | if (gt sd.cols 0) (div usable_w sd.cols) 80
+       col_w   | if (lt col_w0 72) 72 col_w0
+       grid_w  | add rh_w (mul col_w sd.cols)
+       grid_h  | add col_h (mul row_h sd.rows)
+       title_d=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = t_sh | clim_ui_text/shape_sans fs sd.title 15 (if (gt avail_w 24) (sub avail_w 24) 160) clim_topos/col_ink
+               sub_s=str "Arrows move · Type or Enter edits · =SUM, =AVG, =MIN, =MAX, =COUNT"
+               s_sh | clim_ui_text/shape_mono fs sub_s 10 (if (gt avail_w 24) (sub avail_w 24) 160) clim_topos/col_ink_soft
+             | medium/group
+               [(clim_ui_text/at pad_x pad_y t_sh)
+                (clim_ui_text/at pad_x (add pad_y 19) s_sh)]
+       ' Column headers A..E
+       col_hdrs=row[medium/drawing]
+         % c=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge c sd.cols) acc.row.rev
+         = cx    | add grid_x (add rh_w (mul c col_w))
+           is_sc | eq c sc
+           bg    | if is_sc clim_topos/col_highlight clim_topos/col_sidebar
+           tc    | if is_sc clim_topos/col_ink clim_topos/col_ink_muted
+           lbl_d=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 = sh | clim_ui_text/shape_mono fs (clim_sheet/col_letter c) 11 (sub col_w 8) tc
+                 | clim_ui_text/center_in (clim_wm/rect_i cx grid_y col_w col_h) sh
+           cd | medium/group
+                  [(clim_topos/fill_rect cx grid_y col_w col_h bg)
+                   (clim_topos/fill_rect cx grid_y 1 col_h clim_topos/col_rule)
+                   lbl_d]
+         | _ c.inc (list/cons[medium/drawing] cd acc)
+       ' Rows & cells + hit regions
+       err_col | clim_topos/rgba8 180 35 24 255
+       hdr_row_bg | clim_topos/rgba8 247 247 249 255
+       {* cell_drws=_ cell_hits=_}
+         % r=nat 0 d_acc=list[medium/drawing] ./nil h_acc=list[clim_topos/hit_region] ./nil
+         ^ {* row[medium/drawing] row[clim_topos/hit_region]}
+         ? (ge r sd.rows) (* d_acc.row.rev h_acc.row.rev)
+         = ry    | add grid_y (add col_h (mul r row_h))
+           is_sr | eq r sr
+           rh_bg | if is_sr clim_topos/col_highlight clim_topos/col_sidebar
+           rh_tc | if is_sr clim_topos/col_ink clim_topos/col_ink_muted
+           rh_txt=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 = sh | clim_ui_text/shape_mono fs r.inc.show 10 (sub rh_w 4) rh_tc
+                 | clim_ui_text/center_in (clim_wm/rect_i grid_x ry rh_w row_h) sh
+           rh_d | medium/group
+                    [(clim_topos/fill_rect grid_x ry rh_w row_h rh_bg)
+                     (clim_topos/fill_rect grid_x ry grid_w 1 clim_topos/col_rule)
+                     rh_txt]
+           {* r_ds=_ r_hs=_}
+             % c=nat 0 cd_a=list[medium/drawing] (list/cons[medium/drawing] rh_d d_acc)
+               ch_a=list[clim_topos/hit_region] h_acc
+             ^ {* list[medium/drawing] list[clim_topos/hit_region]}
+             ? (ge c sd.cols) (* cd_a ch_a)
+             = cx     | add grid_x (add rh_w (mul c col_w))
+               is_sel | and (eq c sc) (eq r sr)
+               {* disp=_ is_num=_ is_err=_ is_f=_} | clim_sheet/display_cell sd c r
+               bg=medium/color
+                 ? is_sel clim_topos/col_highlight
+                 ? (eq r 0) hdr_row_bg
+                 clim_topos/col_paper
+               cell_txt=medium/drawing
+                 ? fonts
+                   > ./none medium/empty
+                   > {./some fs=_}
+                     = show_s=str
+                         ? (and is_sel ed_on) ui.draft
+                         disp
+                       max_ch | if (gt col_w 18) (div (sub col_w 14) 7) 6
+                       tr_s   | clim_theme/truncate show_s max_ch
+                       tw     | if (gt col_w 14) (sub col_w 14) 40
+                       cr     | clim_wm/rect_i cx ry col_w row_h
+                     ? (and is_sel ed_on)
+                       = sh | clim_ui_text/shape_mono fs tr_s 11 tw clim_topos/col_ink
+                         cur_x | add (add cx 8) (if (gt tr_s.len 0) sh.advance_w 0)
+                       | medium/group
+                         [(clim_ui_text/left_in cr 7 sh)
+                          (clim_topos/fill_rect cur_x (add ry 7) 2 16 clim_topos/col_accent)]
+                     ? (eq tr_s.len 0) medium/empty
+                     ? is_err
+                       = sh | clim_ui_text/shape_mono fs tr_s 11 tw err_col
+                       | clim_ui_text/right_in cr 7 sh
+                     ? is_num
+                       = sh | clim_ui_text/shape_mono fs tr_s 11 tw clim_topos/col_ink
+                       | clim_ui_text/right_in cr 7 sh
+                     = tc | if (eq r 0) clim_topos/col_ink clim_topos/col_ink_muted
+                       sh | clim_ui_text/shape_sans fs tr_s (if (eq r 0) 12 11) tw tc
+                     | clim_ui_text/left_in cr 7 sh
+               f_dot=medium/drawing
+                 ? (and is_f (not (and is_sel ed_on)))
+                   | clim_topos/fill_rect (sub (add cx col_w) 6) (add ry 3) 3 3 clim_topos/col_accent_muted
+                 medium/empty
+               cd | medium/group
+                      [(clim_topos/fill_rect cx ry col_w row_h bg)
+                       (clim_topos/fill_rect cx ry 1 row_h clim_topos/col_rule)
+                       f_dot
+                       cell_txt]
+               hr | clim_topos/hit_region cx ry col_w row_h "sheet-cell" (clim_sheet/cell_hit c r)
+             | _ c.inc (list/cons[medium/drawing] cd cd_a) (list/cons[clim_topos/hit_region] hr ch_a)
+         | _ r.inc r_ds r_hs
+       ' Crisp 2px focus frame around selected cell
+       sel_x | add grid_x (add rh_w (mul sc col_w))
+       sel_y | add grid_y (add col_h (mul sr row_h))
+       sel_frame
+         | medium/group
+             [(clim_topos/fill_rect sel_x sel_y col_w 2 clim_topos/col_accent)
+              (clim_topos/fill_rect sel_x (sub (add sel_y row_h) 2) col_w 2 clim_topos/col_accent)
+              (clim_topos/fill_rect sel_x sel_y 2 row_h clim_topos/col_accent)
+              (clim_topos/fill_rect (sub (add sel_x col_w) 2) sel_y 2 row_h clim_topos/col_accent)]
+       corner_d | clim_topos/fill_rect grid_x grid_y rh_w col_h clim_topos/col_sidebar
+       outer_bd | clim_topos/stroke_rect grid_x grid_y grid_w grid_h clim_topos/col_rule_strong
+       body_drw
+         | medium/pinned
+             (medium/group
+               (([title_d corner_d].weld(col_hdrs)).weld(cell_drws).snoc(outer_bd).snoc(sel_frame)))
+       total_h | add (add grid_y grid_h) 24
+     | clim_topos/folio_layout body_drw total_h cell_hits
+         row[clim_topos/card_band]/empty top_drw top_h medium/empty 0 fixed_hs
