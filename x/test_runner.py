@@ -430,9 +430,10 @@ def stage_grove(wisp, base, mounts, timeout, node=17, warmup='1000'):
                   '(#bind reef (#module reef))\n(#import reef)\n'
                   '(#bind library_tier (#module plangrm))\n(Install library_tier:compileP6)\n'
                   '(#bind library_eden (#module eden))\n'
+                  '(#bind library_quip (#module quip))\n'
                   '(#bind library_bootstrap (#module foil-bootstrap))\n'
                   '(#bind library_grove (#module foil-grove-backend))\n'
-                  f'(define staged_grove_cache (library_eden:build-grove-cache ("x" {node}) staged_library [{" ".join(unit_exprs)}]))\n'
+                  f'(define staged_grove_cache (library_eden:build-grove-cache (library_quip:IOTA-X {node}) staged_library [{" ".join(unit_exprs)}]))\n'
                   '(define staged_library (library_bootstrap:with-grove-cache staged_library staged_grove_cache))\n'
                   '(print ["GROVE-STAGED" (library_grove:cache-size staged_grove_cache)])\n'
                   '(print "TEST-RUN-DONE")\n')
