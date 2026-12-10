@@ -270,6 +270,8 @@ these builtins without an additional module import:
 | `Ed25519PublicKey` | `ed25519_public_key` | 32-byte seed bar → 32-byte public-key bar |
 | `Ed25519Sign` | `ed25519_sign` | 32-byte seed bar, message bar → 64-byte signature bar |
 | `Ed25519Verify` | `ed25519_verify` | public-key bar, message bar, signature bar → `bool` |
+| `Ed25519AddScalarPub` | `ed25519_add_scalar_pub` | 32-byte public-key bar, 32-byte scalar bar → 32-byte tweaked public-key bar |
+| `Ed25519AddScalarSec` | `ed25519_add_scalar_sec` | 64-byte expanded secret-key bar, 32-byte scalar bar → 64-byte tweaked secret-key bar |
 | `BatHash` | `bat_hash` | BAT → SHA-256 digest bar |
 | `PinHash` | `pin_hash` | any PLAN value → 32-byte pin hash bar |
 | `PinBytes` | `pin_bytes` | any PLAN value → encoded pin bar |
