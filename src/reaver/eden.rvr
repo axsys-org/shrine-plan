@@ -158,6 +158,10 @@
         (merge-images (_2 (Unpin core-code)) (_2 (bootstrap:publisher-code system))))))
   (define library-images
     (If (bootstrap:library? system) (bootstrap:system-images system) []))
+  ;; Pinned raw library source texts for byte-equality mount reuse (skips Rex re-parsing).
+  (define library-sources-pin (bootstrap:library-sources-pin system))
+  ;; Staged Grove compilation cache pin (tiny hash ref when present; omitted on core reload).
+  (define staged-grove-pin (If prior 0 (bootstrap:grove-cache-pin system)))
   ;; Freeze bootstrap-owned inputs not already provided as artifacts (notably
   ;; runtime_context, whose identity belongs to this world). Mount compilation
   ;; may use these captured sources but never fall through to filesystem reads.
@@ -210,6 +214,10 @@
     ;; contracts bootstrap from source. A refresh imports the contracts that
     ;; exist.
     (define retained (source:pinned-imports (MountSpec.pinned-modules spec) (images-at path state)))
+    (define (read-text name)
+      (define found (find (lambda (binding) (Equal name (_0 binding))) own))
+      (If found (read-file (_1 (_0 found)))
+        (error ["unregistered-mount-input" name])))
     (define (read name)
       (define found (find (lambda (binding) (Equal name (_0 binding))) own))
       (If found (source:parse-source (read-file (_1 (_0 found))))
@@ -218,7 +226,8 @@
     ;; What the mounts this one depends on compiled in this world.
     (define compiled-here (merge-images retained (mount-imports path state)))
     (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
-    (define planned (incremental:prepare-mount read owners
+    (define library-texts (If library-sources-pin (Unpin library-sources-pin) 0))
+    (define planned (incremental:prepare-mount-in read read-text library-texts owners
       (context:publication-key origin) (context:compiler-key origin)
       resolve (previous state) library-images core-images compiled-here (map _0 own)))
     (define prepared (MountPlan.publication planned))
@@ -240,15 +249,27 @@
           (Weld [self] requested)))
       (_0 ((tool ["sovereign_peek_value"]) target state)))
     (define published
-      (foldl (lambda (state unit)
-        (define compiled (backend:prepare-with complete (GroveUnit.prelude unit)))
-        (define policy (_1 compiled))
-        (define document (need-ok ((driver:get-perc ["grove" "parse"] policy)
-          (strcat (map (lambda (leaf) (strcat [(read-file leaf) 10])) (GroveUnit.files unit))))))
-        (define records (need-ok (backend:compile compiled (previous state)
-          (lookup state) (qualify self (GroveUnit.root unit)) document)))
-        (_0 (need-ok (backend:publish compiled records 0 0 state))))
-        candidate (MountSpec.grove spec)))
+      (Ifz (Sz (MountSpec.grove spec)) candidate
+        (let* ((grove-env (backend:env-for complete))
+               (initial-cache
+                 (If staged-grove-pin (Unpin staged-grove-pin) backend:empty-cache)))
+          (_0 (foldl (lambda (acc unit)
+            (define state (_0 acc))
+            (define env (_1 acc))
+            (define cache (_2 acc))
+            (define step (backend:prepare-in env complete (GroveUnit.prelude unit)))
+            (define next-env (_0 step))
+            (define compiled (_1 step))
+            (define source-text
+              (strcat (map (lambda (leaf) (strcat [(read-file leaf) 10])) (GroveUnit.files unit))))
+            (define built
+              (backend:compile-source-cached cache compiled (previous state)
+                (lookup state) (qualify self (GroveUnit.root unit)) source-text))
+            (define next-cache (_0 built))
+            (define records (need-ok (_1 built)))
+            (define next-state (_0 (need-ok (backend:publish compiled records 0 0 state))))
+            [next-state next-env next-cache])
+            [candidate grove-env initial-cache] (MountSpec.grove spec))))))
     ;; Hooks are named by the launch descriptor, never by a foot request.
     ;; Resolve against the candidate's new artifacts. A failing hook discards
     ;; the entire publication, including its definitions and registrations.
@@ -419,8 +440,10 @@
     ((tool ["eden" "serve_saved"])
       (PreparedWorld.access built) reader (PreparedWorld.state built)
       entry install (PreparedWorld.startup built) hosts checkpoint))
-  ($RunningWorld server (PreparedWorld.terminal built)
-    (PreparedWorld.images built)))
+  ;; A live session contains an opaque host capability. The data-only typed
+  ;; constructor demands every field as ordinary PLAN data, so construct this
+  ;; transient row lazily and consume its helm through a host operation.
+  [server (PreparedWorld.terminal built) (PreparedWorld.images built)])
 
 (define (start-session self system resolve slot port specs scan-port scan-token install checkpoint)
   (mounted self system resolve slot port specs scan-port scan-token install "" checkpoint))
@@ -429,8 +452,62 @@
     (start-session self system resolve slot port specs scan-port scan-token install "")))
 (define (start-terminal self system resolve slot port specs scan-port scan-token install name)
   (mounted self system resolve slot port specs scan-port scan-token install name ""))
+;; Precompile stable Grove units for a staged library at one node identity.
+;; Every cached entry records its policy, publication, compiler, prelude, root,
+;; source, predecessor and lookup observations, and is verified before reuse.
+(define (build-grove-cache self system units)
+  (define core-images (bootstrap:system-images system))
+  (define core-pin (module-pin core-images "stdlib/runtime"))
+  (define core (Unpin core-pin))
+  (define (tool path) (driver:get-perc path core))
+  (define initial
+    (need-ok ((driver:get-perc ["eden" "boot"] core)
+      self (bootstrap:trusted system) (tool ["sov" "new"]) 8130
+      (seed:load core core-images [self]
+        ["namespace/eden.seed.rex" "namespace/stdlib.seed.rex"
+         "namespace/graph.seed.rex"]))))
+  (define case (tool ["namespace" "case"]))
+  (define x (abi:constructor core ["care" "x"]))
+  (define (previous state path)
+    (define found (case x (quip:mk-path path) state))
+    (If (Eq 1 (Sz found)) (_0 found) 0))
+  (define (lookup state requested)
+    (define target
+      (If (Or (Equal (quip:IOTA-TS "sys") (_0 requested))
+              (Eq quip:IOTA-X (Hd (_0 requested)))) requested
+        (Weld [self] requested)))
+    (_0 ((tool ["sovereign_peek_value"]) target state)))
+  (define pub-code (bootstrap:publisher-code system))
+  (define complete ((Hd pub-code) (_0 pub-code) (_1 pub-code) core-images))
+  (define grove-env (backend:env-for complete))
+  (define (has-module name)
+    (Truth (find (lambda (pair) (Equal name (_0 pair))) core-images)))
+  (define result
+    (foldl (lambda (acc unit)
+      (define state (_0 acc))
+      (define env (_1 acc))
+      (define cache (_2 acc))
+      (define root (_0 unit))
+      (define prelude (_1 unit))
+      (define source-text (_2 unit))
+      (Ifz (has-module prelude) acc
+        (let* ((step (backend:prepare-in env complete prelude))
+               (next-env (_0 step))
+               (compiled (_1 step))
+               (built (backend:compile-source-cached cache compiled
+                 (previous state) (lookup state)
+                 (qualify self root) source-text)))
+          (If (Equal "ok" (Hd (_1 built)))
+            (let ((published (backend:publish compiled (_0 (_1 built)) 0 0 state)))
+              (If (Equal "ok" (Hd published))
+                [(_0 (_0 published)) next-env (_0 built)]
+                acc))
+            acc))))
+      [initial grove-env backend:empty-cache] units))
+  (force (_2 result)))
+
 ;; Fresh HTTP launch owns the root process after the REPL's #run handoff.
 (define (wait-stop ignored)
   (If (Le (Input 65536) 1) 0 (wait-stop 0)))
-(#export start start-session start-terminal prepare module wait-stop
+(#export start start-session start-terminal prepare build-grove-cache module wait-stop
          MountHook GroveUnit MountSpec ReloadBase PreparedWorld RunningWorld)

@@ -42,10 +42,18 @@
 
    + member
      @ pax=path actor=nat binding=axal[saga] endpoint=nat
+       subscribed=bool notified=bool
+
+   + watch
+     ' Only the fixed gateway supplies home; a foot cannot name another
+     ' member.
+     @ home=path wire=path enabled=bool after=nat
+
    + control
      & runtime_reload/request foot_service/request foot_service/call
        fs_scan/deliver fs_scan/request feet/request source_control/request
        helm/startup/register helm/startup/register_scan helm/startup/ack
+       helm/watch
 
    + bar
      \ text=nat
@@ -100,6 +108,10 @@
          > {./peek car=_ cas=_ target=_}
            = pg | namespace/page car cas target state
            | feet/result/page target pg
+         > {./subscribe enabled=_ after=_}
+           = why (feet/rejection 'subscription_requires_gateway)
+             rej (maybe/some[feet/rejection] why)
+           | feet/result/committed rej (feet/revision_of state) state
      ? result
        > committed=feet/result/committed
          (* committed.state (feet/reply wire result))
@@ -177,6 +189,11 @@
        | _ 0
      > {./some query=_} (feet/request/accept message) (_ 0)
      ? (not (feet/request/admitted query)) (_ 0)
+     ? query.body
+       > sub=feet/query/subscribe
+         = w | helm/watch pax query.wire sub.enabled sub.after
+         ; (SendCaps server w [foot])
+         | _ 0
      ; (SendCaps server query [foot])
      | _ 0
 
@@ -202,10 +219,16 @@
        | members.fold list/nil[helm/member]
        \ ;out=list[helm/member] member=helm/member
        ^ list[helm/member]
-       = pg      access..page(./y ./none member.pax state)
+       ' A lightweight invalidation for every admitted revision. The
+       ' subscriber captures a snapshot when ready and can coalesce a
+       ' burst of invalidations.
+       = deliver | and member.subscribed (not member.notified)
+         rev     access..revision(state)
+       ; (? deliver (Send member.actor (feet/changed rev)) 0)
+       = member  | ? deliver member.set_notified(./true) member
+         pg      access..page(./y ./none member.pax state)
          binding pg.fall(axal/empty[saga])
        ? (equal binding member.binding) out.cons(member)
-       = rev access..revision(state)
        ; (Send member.actor (feet/fact rev binding))
        | out.cons member.set_binding(binding)
      out.row.rev
@@ -226,7 +249,7 @@
        ;endpoint | Spawn (helm/gateway req.pax scanner)
      ; (SendCaps endpoint 0 [0 foot])
      ; (SendCaps foot (feet/init binding 0 req.pax) [endpoint])
-     = member | helm/member req.pax foot binding endpoint
+     = member | helm/member req.pax foot binding endpoint ./false ./false
      (* members.snoc(member) (helm/startup/ack ./none))
 
    + run_keeping
@@ -244,17 +267,25 @@
        members=row[helm/member] self=nat swap=runtime_reload/request
        caps=row[nat]
      ^ maybe[{\ nat ^ nat}]
-     = args    (* access keep state members self)
-       tried   | Try swap.prepare args
-       msg=str "Reload preparation failed"
-       fail    (either/err[str runtime_reload/prepared] msg)
+     = checkpoint=any (* access keep state members self)
+       ' Preparation is normalized by Try. Host capabilities stay in the
+       ' live checkpoint and are supplied only when applying the prepared
+       ' program.
+       erase
+         \ m=helm/member
+         m.set_actor(0).set_endpoint(0)
+       data_members members.map(erase)
+       args         (* access keep state data_members 0)
+       tried        | Try swap.prepare args
+       msg=str      "Reload preparation failed"
+       fail         (either/err[str runtime_reload/prepared] msg)
      ? tried.fall(fail)
        > {./err why=_}
          ; (Send caps.at(0) (runtime_reload/failed why))
          ; (helm/close_caps caps)
          ./none
        > {./ok ready=_}
-         ? (Try ready.commit 0)
+         ? (Try ready.commit checkpoint)
            > {./err _}
              = msg | runtime_reload/failed "Reload commit failed"
              ; (Send caps.at(0) msg)
@@ -262,7 +293,8 @@
              ./none
          ; (Send caps.at(0) (runtime_reload/done ready.data))
          ; (helm/close_caps caps)
-         | ./some ready.resume
+         = go (\ ignored=nat ready..resume(checkpoint))
+         | ./some go
 
    + handle_service
      \ members=row[helm/member] call=foot_service/request caps=row[nat]
@@ -330,6 +362,20 @@
        > call=foot_service/request
          ; (helm/handle_service members call caps)
          | _ state members
+       > req=helm/watch
+         = pending | and req.enabled (gt access..version(state) req.after)
+           rev     access..revision(state)
+           upd
+             \ m=helm/member
+             ? (equal m.pax req.home)
+               m.set_subscribed(req.enabled).set_notified(pending)
+             m
+           roster  members.map(upd)
+           res     | feet/result/subscribed req.enabled rev
+         ; (? pending (Send caps.at(0) (feet/changed rev)) 0)
+         ; (Send caps.at(0) (feet/reply req.wire res))
+         ; (helm/close_caps caps)
+         | _ state roster
      = ;{* next=_ joined=_ answer=_}
        | helm/step_message[s] access state members message
      = same | eq access..version(next) access..version(state)
@@ -565,13 +611,18 @@
      ' Facts are unsolicited. Every solicited result echoes its
      ' caller's wire.
      ! t
-     & feet/reply feet/fact feet/init runtime_reload/foot t
+     & feet/reply feet/fact feet/changed feet/init runtime_reload/foot t
+   + changed
+     @ revision=feet/revision
    + fact
      @ revision=feet/revision ax=axal[saga]
    + reply
      @ wire=path body=feet/result
    + result
      & feet/result/page feet/result/snapshot feet/result/committed
+       feet/result/subscribed
+     + subscribed
+       @ enabled=bool revision=feet/revision
      + snapshot
        @ revision=feet/revision state=namespace
      + committed
@@ -601,6 +652,7 @@
          > value=feet/query/commit (./some query)
          > value=feet/query/snapshot (./some query)
          > value=feet/query/peek (./some query)
+         > value=feet/query/subscribe (./some query)
        ./none
      + admitted
        ' Helm validates commit payloads and returns a correlated
@@ -613,6 +665,12 @@
        | feet/literal query.body 128 1048576
    + query
      & feet/query/commit feet/query/snapshot feet/query/peek
+       feet/query/subscribe
+     + subscribe
+       ' Re-arm after consuming a snapshot. At most one invalidation is
+       ' queued; if that snapshot is already behind, notify before
+       ' acknowledging.
+       @ enabled=bool after=nat
      + commit
        @ expected=maybe[feet/revision] commands=row[foot_command]
      + snapshot
@@ -720,9 +778,15 @@
    ' A separate lifecycle capability, never available through data/scan
    ' ports.
    + request
+     ' Prepare receives [access keep state data_members 0], with host
+     ' handles erased. Its result must be ordinary data, including
+     ' closed callbacks.
      @ prepare={\ any ^ either[str runtime_reload/prepared]}
    + prepared
-     @ commit={\ nat ^ nat} resume={\ nat ^ nat} data=any
+     ' Commit and resume receive the live [access keep state members
+     ' self]. They consume its host handles without returning them
+     ' through Try.
+     @ commit={\ any ^ nat} resume={\ any ^ nat} data=any
    + done
      @ data=any
    + failed

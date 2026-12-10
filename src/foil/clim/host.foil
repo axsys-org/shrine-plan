@@ -1,0 +1,369 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/native
+-* '/clim/bytebuffer
+-* '/clim/input
+-* '/clim/render
+
+ ' Native window/input host adapter and event loop runner.
+ ' Translates shrine/input.h native events into typed clim_input/event values
+ ' and manages the Metal swapchain window lifecycle.
+
+ + clim_host
+   + key_payload
+     @ physical=nat logical=nat phase=str is_repeat=bool utf8=nat
+
+   + point_from_raw
+     \ raw=row[any]
+     ^ geom/point
+     | geom/point
+       (clim_native/from_f32 (clim_native/at_nat raw 0))
+       (clim_native/from_f32 (clim_native/at_nat raw 1))
+
+   + key_code
+     \ p=clim_host/key_payload
+     ^ nat
+     = page | rsh p.physical 16
+       code | mod p.physical 65536
+     ? (or (eq page 0) (eq page 7)) code
+     0
+
+   + pointer_phase_of
+     \ code=nat
+     ^ clim_input/pointer_phase
+     ? (eq code 3) (clim_input/pointer_phase/down)
+     ? (eq code 4) (clim_input/pointer_phase/move)
+     ? (eq code 5) (clim_input/pointer_phase/up)
+     (clim_input/pointer_phase/cancel)
+
+   + key_phase_of
+     \ code=nat
+     ^ str
+     ? (eq code 1) "Down"
+     ? (eq code 2) "Up"
+     ? (eq code 3) "Repeat"
+     "Unknown"
+
+   + text_kind_of
+     \ code=nat
+     ^ str
+     ? (eq code 1) "Commit"
+     ? (eq code 2) "Select"
+     ? (eq code 3) "Composition"
+     ? (eq code 4) "Unmark"
+     ? (eq code 5) "Cancel"
+     ? (eq code 6) "Action"
+     "Unknown"
+
+   + normalize
+     \ raw=any
+     ^ clim_input/event
+     = ev      | clim_native/as_row raw
+       surface | clim_native/at_nat ev 1
+       time    | clim_native/at_nat ev 2
+       seq_no  | clim_native/at_nat ev 3
+       kind    | clim_native/at_nat ev 4
+       p       | clim_native/at_row ev 5
+     ? (eq kind 1)
+       = pid   | clim_native/at_nat p 1
+         dev   | clim_native/at_nat p 2
+         ph    | clim_host/pointer_phase_of (clim_native/at_nat p 3)
+         btns  | clim_native/at_nat p 4
+         mods  | clim_native/at_nat p 6
+         flags | clim_native/at_nat p 7
+         pt    | clim_host/point_from_raw (clim_native/at_row p 8)
+         pres=maybe[geom/scalar]
+           ? (eq (mod flags 2) 1)
+             | ./some (clim_native/from_f32 (clim_native/at_nat p 9))
+           ./none
+         tilt=maybe[geom/point]
+           ? (eq (mod (div flags 2) 2) 1)
+             | ./some (clim_host/point_from_raw (clim_native/at_row p 10))
+           ./none
+         pp | clim_input/pointer_payload pid ph pt btns pres tilt
+       | clim_input/event time surface dev mods (clim_input/event_body/pointer pp)
+     ? (eq kind 2)
+       = phys | clim_native/at_nat p 1
+         logi | clim_native/at_nat p 2
+         ph_c | clim_native/at_nat p 3
+         mods | clim_native/at_nat p 4
+         utf  | clim_native/at_nat p 5
+         kp   | clim_host/key_payload phys logi (clim_host/key_phase_of ph_c)
+                  (eq ph_c 3) utf
+       | clim_input/event time surface 0 mods (clim_input/event_body/key kp)
+     ? (eq kind 3)
+       = pt   | clim_host/point_from_raw (clim_native/at_row p 1)
+         dlt  | clim_host/point_from_raw (clim_native/at_row p 2)
+         unit | clim_native/at_nat p 3
+         ph   | clim_native/at_nat p 4
+         mom  | clim_native/at_nat p 5
+         mods | clim_native/at_nat p 6
+         sp   | clim_input/scroll_payload pt dlt unit ph mom
+       | clim_input/event time surface 0 mods (clim_input/event_body/scroll sp)
+     ? (eq kind 4)
+       = dev  | clim_native/at_nat p 1
+         mods | clim_native/at_nat p 4
+         pt   | clim_host/point_from_raw (clim_native/at_row p 5)
+         dlt  | clim_host/point_from_raw (clim_native/at_row p 6)
+         sc   | clim_native/from_f32 (clim_native/at_nat p 7)
+         gp   | clim_input/gesture_payload pt dlt sc
+       | clim_input/event time surface dev mods (clim_input/event_body/gesture gp)
+     ? (eq kind 5)
+       = sess  | clim_native/at_nat p 1
+         epoch | clim_native/at_nat p 2
+         bef   | clim_native/at_nat p 3
+         aft   | clim_native/at_nat p 4
+         tk    | clim_host/text_kind_of (clim_native/at_nat p 5)
+         mods  | clim_native/at_nat p 7
+         r_raw | clim_native/at_row p 8
+         rng   (* (clim_native/at_nat r_raw 0) (clim_native/at_nat r_raw 1))
+         utf   | clim_native/at_nat p 9
+         s_raw | clim_native/at_row p 10
+         sel   (* (clim_native/at_nat s_raw 0) (clim_native/at_nat s_raw 1))
+         tp    | clim_input/text_payload tk sess epoch bef aft rng utf sel
+                   (./some seq_no)
+       | clim_input/event time surface 0 mods (clim_input/event_body/text tp)
+     ? (eq kind 6)
+       = sk | clim_native/at_nat p 1
+       ? (eq sk 1)
+         = rw  | f32_to_nat (clim_native/at_nat p 3)
+           rh  | f32_to_nat (clim_native/at_nat p 4)
+           ist | f32_to_nat (clim_native/at_nat p 6)
+           isb | f32_to_nat (clim_native/at_nat p 8)
+           rp  | clim_input/resize_payload rw rh ist isb
+         | clim_input/event time surface 0 0 (clim_input/event_body/resize rp)
+       ? (or (eq sk 3) (eq sk 6))
+         | clim_input/event time surface 0 0 (clim_input/event_body/surface_lost)
+       ? (and (eq sk 2) (eq (clim_native/at_nat p 2) 0))
+         | clim_input/event time surface 0 0 (clim_input/event_body/focus_lost)
+       | clim_input/event time surface 0 0 (clim_input/event_body/tick)
+     | clim_input/event time surface 0 0 (clim_input/event_body/tick)
+
+   + poll
+     \ host=nat q=clim_input/queue timeout_ms=nat
+     ^ clim_input/queue
+     ; (if (gt timeout_ms 0) (clim_native/value "InputWait" [host] [timeout_ms]) 0)
+     = ;batch | clim_native/as_row
+                  (clim_native/value "InputPoll" [host] row[any]/empty)
+       token  | clim_native/at_nat batch 0
+       raws   | clim_native/at_row batch 1
+       {* next_q=_ consumed=_}
+         % i=nat 0 cur_q=clim_input/queue q cnt=nat 0
+         ^ {* clim_input/queue nat}
+         ? (ge i raws.len) (* cur_q cnt)
+         = ev | clim_host/normalize raws.at(i)
+           {* q1=_ ok=_} | clim_input/enqueue cur_q ev
+         ? (not ok) (* q1 cnt)
+         | _ i.inc q1 cnt.inc
+     ; (clim_native/unit "InputConsume" [host] [token consumed])
+     next_q
+
+   + apply_actions
+     \ host=nat surface=nat acts=row[clim_input/action]
+     ^ nat
+     % i=nat 0
+     ^ nat
+     ? (ge i acts.len) 0
+     = _step=nat
+         ? acts.at(i)
+           > {./capture _ pid=_ active=_}
+             | clim_native/unit "InputCapture" [host]
+               [surface pid (if active 1 0)]
+           > {./cancel _ pid=_ _}
+             | clim_native/unit "InputCapture" [host] [surface pid 0]
+           > {./text_close sess=_}
+             | clim_native/unit "InputTextClose" [host] [surface sess]
+           > {./text_ack sess=_ ep=_ rev=_}
+             | clim_native/unit "InputTextAck" [host] [surface sess ep rev]
+           > {./pointer _ _ _}  0
+           > {./focus_lost _ _} 0
+           > {./text _ _}       0
+           > {./stale_text _ _ _} 0
+           > {./key _ _}        0
+           > {./scroll _ _}     0
+           > {./gesture _ _}    0
+           > {./wrong_surface _} 0
+     ; (Seq _step 0)
+     | _ i.inc
+
+   + is_shift
+     \ ev=clim_input/event
+     ^ bool
+     | eq (mod ev.modifiers 2) 1
+
+   + is_ctrl
+     \ ev=clim_input/event
+     ^ bool
+     | eq (mod (div ev.modifiers 2) 2) 1
+
+   + is_alt
+     \ ev=clim_input/event
+     ^ bool
+     | eq (mod (div ev.modifiers 4) 2) 1
+
+   + is_super
+     \ ev=clim_input/event
+     ^ bool
+     | eq (mod (div ev.modifiers 8) 2) 1
+
+   + is_command_mod
+     \ ev=clim_input/event
+     ^ bool
+     | or (clim_host/is_ctrl ev) (clim_host/is_super ev)
+
+   + text_open
+     \ host=nat surface=nat st=row[any]
+     ^ nat
+     | clim_native/unit "InputTextOpen" [host] [surface st]
+
+   + text_layout
+     \ host=nat surface=nat geometry=row[any]
+     ^ nat
+     | clim_native/unit "InputTextLayout" [host] [surface geometry]
+
+   + text_close
+     \ host=nat surface=nat sess=nat
+     ^ nat
+     | clim_native/unit "InputTextClose" [host] [surface sess]
+
+ + clim_window
+   + session
+     @ window=nat host=nat surface=nat device=nat pso=nat pool=nat
+       pool2=nat pool3=nat
+       ring0=clim_render/shift_ring_slot
+       ring1=clim_render/shift_ring_slot
+       ring2=clim_render/shift_ring_slot
+       prep_workers=row[nat]
+       timeline=nat layer_pso=nat scratch=nat
+
+   + open
+     \ title=str width=nat height=nat shader=nat
+     ^ clim_window/session
+     = ;win   | clim_native/resource "InputOpenWindow" row[nat]/empty
+                  [(clim_native/bar_str title) width height 8224]
+       ;host  | clim_native/resource "InputSdlCreate" row[nat]/empty [1]
+       ;surf  | clim_native/value_nat "InputSdlAttach" [host win] row[any]/empty
+     ; (Seq surf 0)
+     = ;defs  | clim_native/as_row
+                  (clim_native/value "GfxDefaultDeviceDesc"
+                    row[nat]/empty row[any]/empty)
+       mode=row[any] [1 0]
+       d1     | clim_render/row_set defs 1 mode
+       d2     | clim_render/row_set d1 2 3
+       d_arg=row[any] [1 d2]
+       ;dev   | clim_native/resource "GfxCreateDevice" [win] [d_arg]
+       ;pso   | clim_render/pipeline_format dev shader 3
+       ;pool  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool2 | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;pool3 | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;ring0 | clim_render/create_shift_ring_slot dev 4096
+       ;ring1 | clim_render/create_shift_ring_slot dev 4096
+       ;ring2 | clim_render/create_shift_ring_slot dev 4096
+       pws=row[nat] row[nat]/empty
+       ;tl    | clim_native/resource "GfxCreateTimelineSemaphore" [dev] [0]
+       ;lpso  | clim_render/pipeline dev shader
+       ;buf   | bytebuffer/create 4096
+     | clim_window/session win host surf dev pso pool pool2 pool3
+         ring0 ring1 ring2 pws tl lpso buf
+
+   + close
+     \ s=clim_window/session
+     ^ nat
+     ; (clim_render/stop_prep_pool s.prep_workers)
+     ; (bytebuffer/close s.scratch)
+     ; (clim_native/unit "GfxWaitIdle" [s.device] row[any]/empty)
+     ; (clim_render/destroy_shift_ring_slot s.ring0)
+     ; (clim_render/destroy_shift_ring_slot s.ring1)
+     ; (clim_render/destroy_shift_ring_slot s.ring2)
+     ; (clim_native/unit "GfxDestroyCommandPool" [s.pool] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [s.pool2] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [s.pool3] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyTimelineSemaphore" [s.timeline] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyPso" [s.pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyPso" [s.layer_pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [s.device] row[any]/empty)
+     ; (clim_native/unit "InputSdlDetach" [s.host] [s.surface])
+     ; (clim_native/unit "InputSdlDestroy" [s.host] row[any]/empty)
+     | clim_native/unit "InputCloseWindow" [s.window] row[any]/empty
+
+   + pixel_matrix
+     \ width=nat height=nat ext_w=nat ext_h=nat
+     ^ geom/matrix
+     | geom/scale
+       (geom/div (geom/int ext_w) (geom/int width))
+       (geom/div (geom/int ext_h) (geom/int height))
+
+   + present_cached
+     \ s=clim_window/session serial=nat ctx=nat width=nat height=nat
+       drw=medium/drawing prev=clim_render/frame_cache
+     ^ {* presented=bool cache=clim_render/frame_cache}
+     ? (or (eq width 0) (eq height 0)) (* ./false prev)
+     ; (clim_native/unit "GfxResetCommandPool" [s.pool] row[any]/empty)
+     = ;cmds | clim_native/resource "GfxBeginCommands" [s.pool] row[any]/empty
+       ;acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
+       data  | clim_native/as_row acq.value
+       ok_r  | clim_native/at_row data 1
+     ? (eq (clim_native/at_nat ok_r 0) 0) (* ./false prev)
+     = view  acq.handles.at(0)
+       ext   | clim_native/at_row data 0
+       ew    | clim_native/at_nat ext 0
+       eh    | clim_native/at_nat ext 1
+       mat   | clim_window/pixel_matrix width height ew eh
+       ;nc   | clim_render/record_drawing_cached s.device cmds s.pso s.layer_pso ctx view
+                 ew eh mat drw 1 prev
+     ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
+     = c_refs=row[any] [(clim_render/ref_idx 1)]
+       waits=row[any] row[any]/empty
+       sig=row[any] [1 (clim_render/ref_idx 2) serial]
+       sub_desc=row[any] [1 c_refs waits sig]
+     ; (clim_native/unit "GfxSubmitAndPresent" [s.device cmds s.timeline] [sub_desc])
+     ; (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial])
+     | (* ./true nc)
+
+   + present_gpu_scopes
+     \ s=clim_window/session serial=nat ctx=nat width=nat height=nat
+       scopes=row[clim_render/gpu_scope] prev=clim_render/gpu_scoped_cache
+     ^ {* presented=bool cache=clim_render/gpu_scoped_cache}
+     ? (or (eq width 0) (eq height 0)) (* ./false prev)
+     = slot     | mod (sub serial 1) 3
+       cur_pool | if (eq slot 0) s.pool (if (eq slot 1) s.pool2 s.pool3)
+       cur_ring | if (eq slot 0) s.ring0 (if (eq slot 1) s.ring1 s.ring2)
+     ; (if (gt serial 3) (clim_native/unit "GfxWaitTimeline" [s.timeline] [(sub serial 3)]) 0)
+     ; (clim_native/unit "GfxResetCommandPool" [cur_pool] row[any]/empty)
+     = ;cmds | clim_native/resource "GfxBeginCommands" [cur_pool] row[any]/empty
+       ;acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
+       data  | clim_native/as_row acq.value
+       ok_r  | clim_native/at_row data 1
+     ? (eq (clim_native/at_nat ok_r 0) 0) (* ./false prev)
+     = wait_prev
+         \ _u=nat
+         ^ nat
+         ? (gt serial 1) (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial.dec])
+         0
+       view  acq.handles.at(0)
+       ext   | clim_native/at_row data 0
+       ew    | clim_native/at_nat ext 0
+       eh    | clim_native/at_nat ext 1
+       mat   | clim_window/pixel_matrix width height ew eh
+       paper_clr=row[any] [(f32_from_rat 0 245 255) (f32_from_rat 0 245 255) (f32_from_rat 0 247 255) (f32_from_nat 1)]
+       ;nc   | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
+                 ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
+                 ./none wait_prev prev
+     ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
+     = c_refs=row[any] [(clim_render/ref_idx 1)]
+       waits=row[any] row[any]/empty
+       sig=row[any] [1 (clim_render/ref_idx 2) serial]
+       sub_desc=row[any] [1 c_refs waits sig]
+     ; (clim_native/unit "GfxSubmitAndPresent" [s.device cmds s.timeline] [sub_desc])
+     | (* ./true nc)
+
+   + present
+     \ s=clim_window/session serial=nat ctx=nat width=nat height=nat
+       drw=medium/drawing
+     ^ bool
+     = ;res | clim_window/present_cached s serial ctx width height drw clim_render/empty_cache
+     = {* ok=_ nc=_} res
+     ; (clim_render/release_cache nc)
+     ok

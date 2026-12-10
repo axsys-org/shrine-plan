@@ -1,0 +1,276 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/records
+-* '/clim/stream
+
+ ' CLIM Spatial Embeddings, Independent 3D Camera Projection, Nested Frames,
+ ' and Geometry-Consistent 3D Hit-Testing (doc/clim.md §6, M6).
+ ' Strictly GPU-free: changing embedding or camera never refits intrinsic layout
+ ' or reconstructs unchanged output records / drawing pins.
+
+ + clim_spatial
+   + vec3
+     @ x=geom/scalar y=geom/scalar z=geom/scalar
+
+   + frame3
+     @ origin=clim_spatial/vec3
+       scale_x=geom/scalar scale_y=geom/scalar
+       rot_z=geom/scalar
+
+   + embedding
+     @ id=str
+       locate_fn={\ geom/scalar geom/scalar ^ clim_spatial/vec3}
+       orient_fn={\ geom/scalar geom/scalar ^ clim_spatial/frame3}
+
+   + camera
+     @ eye=clim_spatial/vec3
+       focal=geom/scalar
+       vp_cx=geom/scalar vp_cy=geom/scalar
+       near_z=geom/scalar
+
+   + projected_record
+     @ record=clim_records/output_record
+       screen_x=geom/scalar screen_y=geom/scalar
+       scale_x=geom/scalar scale_y=geom/scalar
+       depth=geom/scalar
+       visible=bool
+       clip=maybe[geom/rect]
+
+   + spatial_hit
+     @ record=clim_records/output_record
+       local=geom/point
+       depth=geom/scalar
+
+   + vec3_add
+     \ a=clim_spatial/vec3 b=clim_spatial/vec3
+     ^ clim_spatial/vec3
+     | clim_spatial/vec3 (geom/add a.x b.x) (geom/add a.y b.y) (geom/add a.z b.z)
+
+   + quantize_f32
+     ' Quantize an f32 value to a bounded-denominator geom/scalar (denom 1000).
+     \ v=nat
+     ^ geom/scalar
+     = is_neg | f32_lt v (f32_from_nat 0)
+       av     | if is_neg (f32_neg v) v
+       scaled | f32_mul av (f32_from_nat 1000)
+       mag    | f32_to_nat (f32_round scaled)
+     | geom/make_scalar is_neg mag 1000
+
+   + scalar_to_f32
+     \ s=geom/scalar
+     ^ nat
+     = raw | f32_div (f32_from_nat s.magnitude) (f32_from_nat s.denominator)
+     ? s.negative (f32_neg raw)
+     raw
+
+   + sin_cos_rad_f32
+     ' Range-reduced degree-5/4 Taylor sin & cos in hardware f32 (accurate < 1e-4).
+     \ rad_f=nat
+     ^ {* sin_s=geom/scalar cos_s=geom/scalar}
+     = pi2  | f32_div (f32_from_nat 6283185) (f32_from_nat 1000000)
+       pi   | f32_div (f32_from_nat 3141593) (f32_from_nat 1000000)
+       ' Wrap angle into [-pi, pi]
+       a0=nat
+         % cur=nat rad_f steps=nat 0
+         ^ nat
+         ? (ge steps 64) cur
+         ? (f32_lt pi cur) (_ (f32_sub cur pi2) steps.inc)
+         ? (f32_lt cur (f32_neg pi)) (_ (f32_add cur pi2) steps.inc)
+         cur
+       ' Fold into [-pi/2, pi/2] tracking cos sign
+       half_pi | f32_div pi (f32_from_nat 2)
+       folded={* nat bool}
+         ? (f32_lt half_pi a0) (* (f32_sub pi a0) ./true)
+         ? (f32_lt a0 (f32_neg half_pi)) (* (f32_sub (f32_neg pi) a0) ./true)
+         (* a0 ./false)
+       {* a=_ cos_neg=_} folded
+       a2  | f32_mul a a
+       a3  | f32_mul a2 a
+       a4  | f32_mul a2 a2
+       a5  | f32_mul a4 a
+       s_f | f32_add (f32_sub a (f32_div a3 (f32_from_nat 6))) (f32_div a5 (f32_from_nat 120))
+       c0  | f32_add (f32_sub (f32_from_nat 1) (f32_div a2 (f32_from_nat 2))) (f32_div a4 (f32_from_nat 24))
+       c_f | if cos_neg (f32_neg c0) c0
+     (* (clim_spatial/quantize_f32 s_f) (clim_spatial/quantize_f32 c_f))
+
+   + locate
+     \ emb=clim_spatial/embedding x=geom/scalar y=geom/scalar
+     ^ clim_spatial/vec3
+     = fn emb.locate_fn
+     | fn x y
+
+   + orient
+     \ emb=clim_spatial/embedding x=geom/scalar y=geom/scalar
+     ^ clim_spatial/frame3
+     = fn emb.orient_fn
+     | fn x y
+
+   + planar
+     ' Flat 2D planar embedding at depth oz.
+     \ ox=geom/scalar oy=geom/scalar oz=geom/scalar
+     ^ clim_spatial/embedding
+     = loc
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/vec3
+         | clim_spatial/vec3 (geom/add ox x) (geom/add oy y) oz
+       ori
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/frame3
+         | clim_spatial/frame3 (loc x y) geom/one geom/one geom/zero
+     | clim_spatial/embedding "planar" loc ori
+
+   + radial
+     ' Curved/radial embedding: maps longitudinal cursor y to angle around (cx, cy) at radius.
+     \ cx=geom/scalar cy=geom/scalar cz=geom/scalar radius=geom/scalar
+       rad_per_px=geom/scalar
+     ^ clim_spatial/embedding
+     = loc
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/vec3
+         = ang_s | geom/mul y rad_per_px
+           sc    | clim_spatial/sin_cos_rad_f32 (clim_spatial/scalar_to_f32 ang_s)
+           {* sin_s=_ cos_s=_} sc
+           r_eff | geom/add radius x
+           wx    | geom/add cx (geom/mul r_eff cos_s)
+           wy    | geom/add cy (geom/mul r_eff sin_s)
+         | clim_spatial/vec3 wx wy cz
+       ori
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/frame3
+         = ang_s | geom/mul y rad_per_px
+         | clim_spatial/frame3 (loc x y) geom/one geom/one ang_s
+     | clim_spatial/embedding "radial" loc ori
+
+   + helix
+     ' 1D/2D stream embedded along a 3D helix advancing in Z (doc/clim.md §4.3, §6).
+     \ cx=geom/scalar cy=geom/scalar z0=geom/scalar radius=geom/scalar
+       rad_per_px=geom/scalar z_per_px=geom/scalar
+     ^ clim_spatial/embedding
+     = loc
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/vec3
+         = ang_s | geom/mul y rad_per_px
+           sc    | clim_spatial/sin_cos_rad_f32 (clim_spatial/scalar_to_f32 ang_s)
+           {* sin_s=_ cos_s=_} sc
+           r_eff | geom/add radius x
+           wx    | geom/add cx (geom/mul r_eff cos_s)
+           wy    | geom/add cy (geom/mul r_eff sin_s)
+           wz    | geom/add z0 (geom/mul y z_per_px)
+         | clim_spatial/vec3 wx wy wz
+       ori
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/frame3
+         = ang_s | geom/mul y rad_per_px
+         | clim_spatial/frame3 (loc x y) geom/one geom/one ang_s
+     | clim_spatial/embedding "helix" loc ori
+
+   + vault_stack
+     ' Receding 3D stack along +Z (Time-Machine style perspective vault).
+     \ base_x=geom/scalar base_y=geom/scalar z0=geom/scalar
+       z_per_px=geom/scalar y_lift_per_px=geom/scalar
+     ^ clim_spatial/embedding
+     = loc
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/vec3
+         = wx | geom/add base_x x
+           wy | geom/sub base_y (geom/mul y y_lift_per_px)
+           wz | geom/add z0 (geom/mul y z_per_px)
+         | clim_spatial/vec3 wx wy wz
+       ori
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/frame3
+         | clim_spatial/frame3 (loc x y) geom/one geom/one geom/zero
+     | clim_spatial/embedding "vault-stack" loc ori
+
+   + nested_frame
+     ' Compose a child embedding inside a parent 3D frame offset.
+     \ parent_origin=clim_spatial/vec3 child=clim_spatial/embedding
+     ^ clim_spatial/embedding
+     = loc
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/vec3
+         | clim_spatial/vec3_add parent_origin (clim_spatial/locate child x y)
+       ori
+         \ x=geom/scalar y=geom/scalar
+         ^ clim_spatial/frame3
+         = cf | clim_spatial/orient child x y
+         | cf.set_origin((clim_spatial/vec3_add parent_origin cf.origin))
+     | clim_spatial/embedding (str/cat_all ["nested:" child.id]) loc ori
+
+   + insert_depth_desc
+     ' Insert into back-to-front paint order (largest depth first, nearest last).
+     \ sorted=row[clim_spatial/projected_record] item=clim_spatial/projected_record
+     ^ row[clim_spatial/projected_record]
+     % i=nat 0 placed=bool ./false acc=list[clim_spatial/projected_record] ./nil
+     ^ row[clim_spatial/projected_record]
+     ? (ge i sorted.len)
+       ? placed acc.row.rev
+       | (list/cons[clim_spatial/projected_record] item acc).row.rev
+     = cur sorted.at(i)
+     ? (and (not placed) (geom/ge item.depth cur.depth))
+       | _ i.inc ./true
+           (list/cons[clim_spatial/projected_record] cur
+             (list/cons[clim_spatial/projected_record] item acc))
+     | _ i.inc placed (list/cons[clim_spatial/projected_record] cur acc)
+
+   + project_one
+     \ emb=clim_spatial/embedding cam=clim_spatial/camera
+       pb=clim_stream/positioned_block clip=maybe[geom/rect]
+     ^ clim_spatial/projected_record
+     = fr  | clim_spatial/orient emb pb.block.origin_x pb.y
+       wp  fr.origin
+       dz  | geom/sub wp.z cam.eye.z
+     ? (geom/le dz cam.near_z)
+       | clim_spatial/projected_record pb.block.record geom/zero geom/zero
+           geom/zero geom/zero dz ./false clip
+     = dz_f  | clim_spatial/scalar_to_f32 dz
+       foc_f | clim_spatial/scalar_to_f32 cam.focal
+       p_f   | f32_div foc_f dz_f
+       persp | clim_spatial/quantize_f32 p_f
+       rx    | geom/sub wp.x cam.eye.x
+       ry    | geom/sub wp.y cam.eye.y
+       sx    | geom/add cam.vp_cx (geom/mul rx persp)
+       sy    | geom/add cam.vp_cy (geom/mul ry persp)
+       scx   | geom/mul fr.scale_x persp
+       scy   | geom/mul fr.scale_y persp
+     | clim_spatial/projected_record pb.block.record sx sy scx scy dz ./true clip
+
+   + project_blocks
+     ' Project already-fitted intrinsic blocks through an embedding and camera
+     ' into back-to-front painter order WITHOUT refitting or reconstructing drawings!
+     \ emb=clim_spatial/embedding cam=clim_spatial/camera
+       blocks=row[clim_stream/positioned_block]
+       clip=maybe[geom/rect]
+     ^ row[clim_spatial/projected_record]
+     % i=nat 0 acc=row[clim_spatial/projected_record] row[clim_spatial/projected_record]/empty
+     ^ row[clim_spatial/projected_record]
+     ? (ge i blocks.len) acc
+     = pr | clim_spatial/project_one emb cam blocks.at(i) clip
+     | _ i.inc (clim_spatial/insert_depth_desc acc pr)
+
+   + hit_projected
+     ' Geometry-consistent 3D hit-testing: inspects projected records front-to-back
+     ' (reverse paint order, nearest depth wins), honors clip and projected scale.
+     \ proj=row[clim_spatial/projected_record] pt=geom/point
+     ^ maybe[clim_spatial/spatial_hit]
+     % i=nat proj.len
+     ^ maybe[clim_spatial/spatial_hit]
+     ? (eq i 0) ./none
+     = pr proj.at(i.dec)
+     ? (or (not pr.visible) (or (geom/le pr.scale_x geom/zero) (geom/le pr.scale_y geom/zero)))
+       | _ i.dec
+     = clipped_out=bool
+         ? pr.clip
+           > ./none ./false
+           > {./some cr=_} (not (geom/contains cr pt))
+     ? clipped_out (_ i.dec)
+     = lx | geom/div (geom/sub pt.x pr.screen_x) pr.scale_x
+       ly | geom/div (geom/sub pt.y pr.screen_y) pr.scale_y
+       lp | geom/point lx ly
+     ? pr.record.self_bounds
+       > ./none (_ i.dec)
+       > {./some sb=_}
+         ? (geom/contains sb lp) (./some (clim_spatial/spatial_hit pr.record lp pr.depth))
+         | _ i.dec

@@ -383,6 +383,76 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
     return template
 
 
+def stage_grove(wisp, base, mounts, timeout, node=17, warmup='1000'):
+    """Extend a staged library template with precompiled Grove unit cache entries.
+
+    `mounts` are (name, [(root_segments, prelude_name, [file_path, ...]), ...]) pairs
+    in mount dependency order. Keyed by the base library template, node identity,
+    namespace seed files, and every Grove unit's root, prelude and exact source bytes.
+    Each cached entry is still verified at world boot against policy, publication,
+    compiler, prelude, root, source, predecessor and lookup identities.
+    """
+    units = [(mount_name, root, prelude, [Path(p) for p in files])
+             for mount_name, grove_units in mounts
+             for root, prelude, files in grove_units]
+    if not units:
+        return base
+    cache = ROOT / '.check'
+    seeds = [ROOT / 'src/namespace' / name
+             for name in ('eden.seed.rex', 'stdlib.seed.rex', 'graph.seed.rex')]
+    described = hashlib.sha256()
+    described.update(((base / 'ready').read_text() + '\n' + str(node) + '\n'
+                      + digest(seeds) + '\n').encode())
+    for mount_name, root, prelude, files in units:
+        described.update(mount_name.encode() + b'\0' + '/'.join(root).encode()
+                         + b'\0' + prelude.encode() + b'\0')
+        for path in files:
+            described.update(path.name.encode() + b'\0' + path.read_bytes() + b'\0')
+    key = described.hexdigest()[:16]
+    template = cache / ('template-grove-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        directory = Path(tempfile.mkdtemp(prefix='stage-grove-', dir=cache))
+        print(f'Staging grove cache {key}: {directory}', flush=True)
+        shutil.copytree(ROOT / 'src', directory / 'src')
+        stage_dir = directory / 'src/grove_stage'
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        unit_exprs = []
+        for idx, (_, root, prelude, files) in enumerate(units):
+            leaf = f'grove_stage/unit_{idx}.grove'
+            (directory / 'src' / leaf).write_bytes(b''.join(p.read_bytes() + b'\n' for p in files))
+            root_lit = '[' + ' '.join(rvr_string(seg) for seg in root) + ']'
+            unit_exprs.append(f'[{root_lit} {rvr_string(prelude)} (read-text-file {rvr_string(leaf)})]')
+        copy_snapshot(base, directory / 'snap')
+        source = ('(#bind std (#module std))\n(#import std)\n'
+                  '(#bind reef (#module reef))\n(#import reef)\n'
+                  '(#bind library_tier (#module plangrm))\n(Install library_tier:compileP6)\n'
+                  '(#bind library_eden (#module eden))\n'
+                  '(#bind library_quip (#module quip))\n'
+                  '(#bind library_bootstrap (#module foil-bootstrap))\n'
+                  '(#bind library_grove (#module foil-grove-backend))\n'
+                  f'(define staged_grove_cache (library_eden:build-grove-cache (library_quip:IOTA-X {node}) staged_library [{" ".join(unit_exprs)}]))\n'
+                  '(define staged_library (library_bootstrap:with-grove-cache staged_library staged_grove_cache))\n'
+                  '(print ["GROVE-STAGED" (library_grove:cache-size staged_grove_cache)])\n'
+                  '(print "TEST-RUN-DONE")\n')
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
+            dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', warmup)))
+        log = (directory / 'out.log').read_text(errors='replace')
+        if not verdict(log, code, complete)[0] or not re.search(r'^\((?:0\s+)?"GROVE-STAGED"', log, re.M):
+            raise RuntimeError(f'staging grove cache failed: {directory}/out.log')
+        print(f'Grove cache staged in {seconds:.1f} s', flush=True)
+        prepared = directory / 'snap'
+        (prepared / 'ready').write_text(key)
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+        shutil.rmtree(directory, ignore_errors=True)
+    return template
+
+
 def rvr_string(value):
     # CLI selections are resolved through the inventory, never raw code.
     return '"' + value.replace('\\', '\\\\').replace('"', '""') + '"'

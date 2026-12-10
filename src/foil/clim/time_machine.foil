@@ -1,0 +1,434 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/ui/theme
+-* '/clim/ui/text
+-* '/clim/wm
+-* '/clim/goo/topos
+
+ ' Apple Time Machine-style chronological browser for Talmud & versioned panes.
+ ' Maps historical rabbinic commentary eras, computes receding perspective
+ ' transforms, manages animated replay, and renders the twilight vault stack.
+
+ + clim_time_machine
+   + era_info
+     @ sort_key=nat era_label=str short_title=str subtitle=str is_personal=bool
+
+   + folio_card
+     @ idx=nat era=clim_time_machine/era_info drawing=medium/drawing
+       width=nat height=nat
+
+   + state
+     @ is_open=bool cards=row[clim_time_machine/folio_card]
+       target_idx=nat current_pos=geom/scalar pos_vel=geom/scalar
+       replaying=bool last_tick_ns=nat replay_tick_ns=nat
+       hover_tick=maybe[nat]
+       enter_t=geom/scalar target_enter=geom/scalar enter_vel=geom/scalar
+       origin_x=nat origin_y=nat origin_w=nat origin_h=nat
+
+   + card_xform
+     @ sx=geom/scalar sy=geom/scalar tx=geom/scalar ty=geom/scalar visible=bool
+
+   + s_to_f32
+     \ s=geom/scalar
+     ^ nat
+     ? (eq s.magnitude 0) 0
+     | f32_from_rat (if s.negative 1 0) s.magnitude s.denominator
+
+   + f32_to_s
+     \ f=nat
+     ^ geom/scalar
+     = is_neg | eq (rsh f 31) 1
+       af     | f32_abs f
+       m      | f32_to_nat (f32_round (f32_mul af (f32_from_nat 1000)))
+     ? (eq m 0) geom/zero
+     | geom/make_scalar is_neg m 1000
+
+   + f32_to_s_fine
+     \ f=nat
+     ^ geom/scalar
+     = is_neg | eq (rsh f 31) 1
+       af     | f32_abs f
+       m      | f32_to_nat (f32_round (f32_mul af (f32_from_nat 100000)))
+     ? (eq m 0) geom/zero
+     | geom/make_scalar is_neg m 100000
+
+   + spring_step
+     \ pos=geom/scalar tgt=geom/scalar vel=geom/scalar dt=nat
+       stiff=nat damp=nat eps_num=nat veps_num=nat clamp01=bool
+     ^ {* pos=geom/scalar vel=geom/scalar done=bool}
+     = pf   | clim_time_machine/s_to_f32 pos
+       tf   | clim_time_machine/s_to_f32 tgt
+       vf   | clim_time_machine/s_to_f32 vel
+       err  | f32_sub tf pf
+       acc  | f32_sub (f32_mul (f32_from_nat stiff) err) (f32_mul (f32_from_nat damp) vf)
+       v1   | f32_fma acc dt vf
+       p1_0 | f32_fma v1 dt pf
+       p1   | if clamp01 (f32_max 0 (f32_min p1_0 1065353216)) p1_0
+       rem  | f32_abs (f32_sub tf p1)
+       eps  | f32_from_rat 0 eps_num 1000
+       veps | f32_from_rat 0 veps_num 1000
+     ? (and (eq (f32_le rem eps) 1) (eq (f32_le (f32_abs v1) veps) 1))
+       (* tgt geom/zero ./true)
+     (* (clim_time_machine/f32_to_s p1) (clim_time_machine/f32_to_s v1) ./false)
+
+   + action
+     & clim_time_machine/action/none clim_time_machine/action/close
+       clim_time_machine/action/restore
+     + none
+       @
+     + close
+       @
+     + restore
+       @ idx=nat
+
+   + layer_chronology
+     \ title=str desc=str idx=nat
+     ^ clim_time_machine/era_info
+     ? (clim_theme/contains_ci title "rashi")
+       | clim_time_machine/era_info 1080 "c. 1080 CE" "+ Rashi"
+         "Rabbi Shlomo Yitzchaki · Troyes" ./false
+     ? (clim_theme/contains_ci title "rif")
+       | clim_time_machine/era_info 1090 "c. 1090 CE" "+ Rif"
+         "Rabbi Isaac Alfasi · Fez & Lucena" ./false
+     ? (clim_theme/contains_ci title "rashbam")
+       | clim_time_machine/era_info 1150 "c. 1150 CE" "+ Rashbam"
+         "Rabbi Samuel ben Meir · Northern France" ./false
+     ? (clim_theme/contains_ci title "rambam")
+       | clim_time_machine/era_info 1180 "c. 1180 CE" "+ Rambam"
+         "Maimonides · Fustat" ./false
+     ? (clim_theme/contains_ci title "tosafot")
+       | clim_time_machine/era_info 1200 "c. 1200 CE" "+ Tosafot"
+         "The Tosafists · Northern France & Rhineland" ./false
+     ? (clim_theme/contains_ci title "ramban")
+       | clim_time_machine/era_info 1250 "c. 1250 CE" "+ Ramban"
+         "Nachmanides · Girona" ./false
+     ? (clim_theme/contains_ci title "rosh")
+       | clim_time_machine/era_info 1310 "c. 1310 CE" "+ Rosh"
+         "Rabbi Asher ben Jehiel · Ashkenaz & Toledo" ./false
+     ? (clim_theme/contains_ci title "maharsha")
+       | clim_time_machine/era_info 1600 "c. 1600 CE" "+ Maharsha"
+         "Rabbi Samuel Edels · Ostroh" ./false
+     ? (or (clim_theme/contains_ci title "my notes")
+         (clim_theme/contains_ci title "personal"))
+       | clim_time_machine/era_info 9999 "Present" "+ My Notes"
+         "Your live personal glosses in this namespace" ./true
+     = sub=str
+         ? (gt desc.len 0) desc
+         "Namespace commentary layer"
+     | clim_time_machine/era_info (add 2000 idx)
+       (str/cat_all ["Layer " idx.inc.show])
+       (str/cat_all ["+ " title]) sub ./false
+
+   + init_from_rect
+     \ cards=row[clim_time_machine/folio_card] ox=nat oy=nat ow=nat oh=nat
+     ^ clim_time_machine/state
+     = last | if (gt cards.len 0) cards.len.dec 0
+       kick | geom/make_scalar ./false 1600 1000
+     | clim_time_machine/state ./true cards last (geom/int last) geom/zero
+         ./false 0 0 ./none geom/zero geom/one kick ox oy ow oh
+
+   + init
+     \ cards=row[clim_time_machine/folio_card]
+     ^ clim_time_machine/state
+     | clim_time_machine/init_from_rect cards 0 0 0 0
+
+   + is_closing
+     \ st=clim_time_machine/state
+     ^ bool
+     | and st.is_open (geom/is_zero st.target_enter)
+
+   + is_fully_closed
+     \ st=clim_time_machine/state
+     ^ bool
+     | and (geom/is_zero st.target_enter)
+         (and (geom/is_zero st.enter_t) (geom/is_zero st.enter_vel))
+
+   + is_animating
+     \ st=clim_time_machine/state
+     ^ bool
+     ? (not st.is_open) ./false
+     ? (clim_time_machine/is_closing st) ./true
+     ? st.replaying ./true
+     ? (or (not (geom/eq_scalar st.enter_t st.target_enter)) (not (geom/is_zero st.enter_vel))) ./true
+     | or (not (geom/eq_scalar st.current_pos (geom/int st.target_idx))) (not (geom/is_zero st.pos_vel))
+
+   + begin_close
+     \ st=clim_time_machine/state
+     ^ clim_time_machine/state
+     | st.set_target_enter(geom/zero).set_replaying(./false).set_last_tick_ns(0)
+
+   + reopen
+     \ st=clim_time_machine/state
+     ^ clim_time_machine/state
+     | st.set_target_enter(geom/one).set_last_tick_ns(0)
+
+   + step_to
+     \ st=clim_time_machine/state idx=nat
+     ^ clim_time_machine/state
+     ? (eq st.cards.len 0) st
+     = lim     st.cards.len.dec
+       clamped | if (gt idx lim) lim idx
+     | st.set_target_idx(clamped).set_replaying(./false).set_last_tick_ns(0)
+
+   + toggle_replay
+     \ st=clim_time_machine/state
+     ^ clim_time_machine/state
+     ? (eq st.cards.len 0) st
+     ? st.replaying (st.set_replaying(./false))
+     = s1 | if (eq st.target_idx st.cards.len.dec)
+              (st.set_target_idx(0).set_current_pos(geom/zero).set_pos_vel(geom/zero))
+            st
+     | s1.set_replaying(./true).set_replay_tick_ns(0).set_last_tick_ns(0)
+
+   + tick
+     \ st=clim_time_machine/state now_ns=nat
+     ^ clim_time_machine/state
+     ? (or (not st.is_open) (eq st.cards.len 0)) st
+     = dt_ms=nat
+         ? (or (eq st.last_tick_ns 0) (le now_ns st.last_tick_ns)) 16
+         = diff_ms | div (sub now_ns st.last_tick_ns) 1000000
+         ? (lt diff_ms 6) 6
+         ? (gt diff_ms 24) 24
+         diff_ms
+       dt | f32_div (f32_from_nat dt_ms) (f32_from_nat 1000)
+       {* ent1=_ ev1=_ ent_done=_}
+         | clim_time_machine/spring_step st.enter_t st.target_enter st.enter_vel dt 300 35 4 60 ./true
+       target_s | geom/int st.target_idx
+       {* pos1=_ pv1=_ pos_done=_}
+         | clim_time_machine/spring_step st.current_pos target_s st.pos_vel dt 380 39 6 80 ./false
+       closing  | clim_time_machine/is_closing st
+       still    | or (not ent_done) (or (not pos_done) st.replaying)
+       next_ts  | if still now_ns 0
+       s1       | st.set_enter_t(ent1).set_enter_vel(ev1).set_current_pos(pos1).set_pos_vel(pv1).set_last_tick_ns(next_ts)
+     ? (or closing (not st.replaying)) s1
+     ? (eq st.replay_tick_ns 0) (s1.set_replay_tick_ns(now_ns))
+     = elapsed | if (gt now_ns st.replay_tick_ns) (sub now_ns st.replay_tick_ns) 0
+     ? (lt elapsed 900000000) s1
+     ? (lt st.target_idx st.cards.len.dec)
+       | s1.set_target_idx(st.target_idx.inc).set_replay_tick_ns(now_ns)
+     | s1.set_replaying(./false).set_replay_tick_ns(0)
+
+   + reduce_key
+     \ st=clim_time_machine/state code=nat
+     ^ {* clim_time_machine/state clim_time_machine/action}
+     ? (not st.is_open) (* st (clim_time_machine/action/none))
+     ? (eq code 41) (* (clim_time_machine/begin_close st) (clim_time_machine/action/close))
+     ? (clim_time_machine/is_closing st) (* st (clim_time_machine/action/none))
+     ? (or (eq code 80) (eq code 82))
+       = prev | if (gt st.target_idx 0) st.target_idx.dec 0
+       (* (clim_time_machine/step_to st prev) (clim_time_machine/action/none))
+     ? (or (eq code 79) (eq code 81))
+       = lim | if (gt st.cards.len 0) st.cards.len.dec 0
+         nxt | if (lt st.target_idx lim) st.target_idx.inc lim
+       (* (clim_time_machine/step_to st nxt) (clim_time_machine/action/none))
+     ? (eq code 44)
+       (* (clim_time_machine/toggle_replay st) (clim_time_machine/action/none))
+     ? (eq code 40)
+       (* st (clim_time_machine/action/restore st.target_idx))
+     (* st (clim_time_machine/action/none))
+
+   + card_scope_xform
+     ' Continuous GPU-patchable transform for card i:
+     ' At enter_t=0: front card matches origin window rect (ox,oy,ow,oh) while historical
+     ' cards tuck directly behind it. As enter_t->1: front glides to center and historical
+     ' cards fan backward in depth perspective. Negative depth glides forward past viewer.
+     \ st=clim_time_machine/state win_w=nat win_h=nat idx=nat
+     ^ clim_time_machine/card_xform
+     ? (ge idx st.cards.len)
+       | clim_time_machine/card_xform geom/one geom/one (geom/neg_int 100000) geom/zero ./false
+     = c      st.cards.at(idx)
+       cw     | if (gt c.width 0) c.width 560
+       ch     | if (gt c.height 0) c.height 400
+       cwf    | f32_from_nat cw
+       chf    | f32_from_nat ch
+       wwf    | f32_from_nat win_w
+       pos_f  | clim_time_machine/s_to_f32 st.current_pos
+       df     | f32_sub pos_f (f32_from_nat idx)
+       neg_lim | f32_neg (f32_from_rat 0 85 100)
+       pos_lim | f32_from_nat 6
+     ? (or (eq (f32_lt df neg_lim) 1) (eq (f32_lt pos_lim df) 1))
+       | clim_time_machine/card_xform geom/one geom/one (geom/neg_int 100000) geom/zero ./false
+     = one_f  1065353216
+       et0    | clim_time_machine/s_to_f32 st.enter_t
+       et     | f32_max 0 (f32_min et0 one_f)
+       inv_et | f32_sub one_f et
+       base_y | if (gt win_h (add ch 80)) (div (sub win_h ch) 2) 72
+       byf    | f32_from_nat base_y
+       has_or | and (gt st.origin_w 0) (gt st.origin_h 0)
+       ox_f   | if has_or (f32_from_nat st.origin_x) (f32_div (f32_sub wwf cwf) (f32_from_nat 2))
+       oy_f   | if has_or (f32_from_nat st.origin_y) byf
+       ow_f   | if has_or (f32_from_nat st.origin_w) cwf
+       oh_f   | if has_or (f32_from_nat st.origin_h) chf
+       sx0    | f32_div ow_f cwf
+       sy0    | f32_div oh_f chf
+       is_neg | eq (rsh df 31) 1
+       {* sc_v=_ tx_v=_ ty_v=_}
+         ? is_neg
+           = fwd  | f32_mul (f32_neg df) et
+             sc   | f32_fma fwd (f32_from_rat 0 14 100) one_f
+             sw   | f32_mul cwf sc
+             tx   | f32_div (f32_sub wwf sw) (f32_from_nat 2)
+             ty   | f32_fma fwd (f32_mul chf (f32_from_rat 0 55 100)) byf
+           (* sc tx ty)
+         = eff_d | f32_mul df et
+           denom | f32_fma eff_d (f32_from_rat 0 20 100) one_f
+           sc    | f32_div one_f denom
+           sw    | f32_mul cwf sc
+           tx    | f32_div (f32_sub wwf sw) (f32_from_nat 2)
+           ty    | f32_sub byf (f32_mul eff_d (f32_from_nat 44))
+         (* sc tx ty)
+       sxf | f32_add (f32_mul sx0 inv_et) (f32_mul sc_v et)
+       syf | f32_add (f32_mul sy0 inv_et) (f32_mul sc_v et)
+       txf | f32_add (f32_mul ox_f inv_et) (f32_mul tx_v et)
+       tyf | f32_add (f32_mul oy_f inv_et) (f32_mul ty_v et)
+     | clim_time_machine/card_xform
+         (clim_time_machine/f32_to_s_fine sxf)
+         (clim_time_machine/f32_to_s_fine syf)
+         (clim_time_machine/f32_to_s_fine txf)
+         (clim_time_machine/f32_to_s_fine tyf)
+         ./true
+
+   + card_transform
+     ' Perspective scale and vertical recession for depth >= 0 behind front card.
+     \ win_w=nat win_h=nat card_w=nat card_h=nat depth=geom/scalar
+     ^ geom/matrix
+     = denom | geom/add geom/one (geom/mul depth (geom/make_scalar ./false 1 5))
+       sc    | geom/div geom/one denom
+       sw    | geom/mul (geom/int card_w) sc
+       tx    | geom/div (geom/sub (geom/int win_w) sw) geom/two
+       base_y | geom/int (if (gt win_h (add card_h 80)) (div (sub win_h card_h) 2) 72)
+       ty    | geom/sub base_y (geom/mul depth (geom/int 44))
+     | geom/matrix sc geom/zero geom/zero sc tx ty
+
+   + hit_tick
+     \ st=clim_time_machine/state win_w=nat win_h=nat px=nat py=nat
+     ^ maybe[nat]
+     ? (eq st.cards.len 0) ./none
+     = rail_w 108
+       rail_x | if (gt win_w (add rail_w 16)) (sub win_w (add rail_w 16)) 0
+       row_h  22
+       tot_h  | mul st.cards.len row_h
+       rail_y | if (gt win_h tot_h) (div (sub win_h tot_h) 2) 80
+     ? (not (clim_wm/pt_in_rect (clim_wm/rect_i rail_x rail_y rail_w tot_h) px py)) ./none
+     = rel | sub py rail_y
+       idx | div rel row_h
+     | ./some (clim_wm/clamp_nat idx 0 st.cards.len.dec)
+
+   + scrub_pointer
+     \ st=clim_time_machine/state win_w=nat win_h=nat phase=str px=nat py=nat
+     ^ clim_time_machine/state
+     ? (not st.is_open) st
+     ? (clim_time_machine/hit_tick st win_w win_h px py)
+       > ./none (st.set_hover_tick(./none))
+       > {./some idx=_}
+         ? (equal phase "down")
+           | (clim_time_machine/step_to st idx).set_hover_tick((./some idx))
+         | st.set_hover_tick((./some idx))
+
+   + build_card_drawing
+     ' Builds one cached local-space folio card drawing (0..c.width, 0..c.height).
+     \ c=clim_time_machine/folio_card is_front=bool fonts=maybe[clim_ui_text/font_set]
+     ^ medium/drawing
+     = ink_blk   clim_topos/col_ink
+       ink_dim   clim_topos/col_ink_soft
+       sh_op     | if is_front 18 12
+       hdr_h     30
+       era_hdr=medium/drawing
+         ? fonts
+           > ./none medium/empty
+           > {./some fs=_}
+             = el | clim_ui_text/shape_mono fs c.era.era_label 10 110 ink_dim
+               tl | clim_ui_text/shape_sans fs c.era.short_title 12 (if (gt c.width 132) (sub c.width 132) 100) ink_blk
+             | medium/group
+               [(clim_ui_text/left_in (clim_wm/rect_i 14 0 110 hdr_h) 0 el)
+                (clim_ui_text/left_in (clim_wm/rect_i 116 0 (if (gt c.width 132) (sub c.width 132) 100) hdr_h) 0 tl)]
+       body_clip | clim_theme/rect_i 0 hdr_h c.width (if (gt c.height hdr_h) (sub c.height hdr_h) c.height)
+     | medium/pinned
+         (medium/group
+           [(clim_topos/card_sdf 0 0 c.width c.height 10 1 16 sh_op 84 6 clim_topos/col_paper)
+            (clim_topos/fill_rect 0 hdr_h c.width 1 clim_topos/col_rule)
+            era_hdr
+            (medium/clip body_clip (clim_topos/at 0 hdr_h c.drawing))])
+
+   + render_rail_with_fonts
+     ' Minimalist right-edge era label + dash rail (cached independently of card motion).
+     \ st=clim_time_machine/state win_w=nat win_h=nat fonts=maybe[clim_ui_text/font_set]
+     ^ medium/drawing
+     = ink_blk clim_topos/col_ink
+       ink_dim clim_topos/col_ink_soft
+       rail_w  108
+       rail_x  | if (gt win_w (add rail_w 16)) (sub win_w (add rail_w 16)) 0
+       row_h   22
+       tot_h   | mul st.cards.len row_h
+       rail_y  | if (gt win_h tot_h) (div (sub win_h tot_h) 2) 80
+       ticks=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i st.cards.len) acc.row.rev
+         = c     st.cards.at(i)
+           ty    | add rail_y (mul i row_h)
+           act   | eq i st.target_idx
+           hov=bool
+             ? st.hover_tick
+               > ./none ./false
+               > {./some hi=_} (eq hi i)
+           line_w | if act 22 10
+           line_h | if act 2 1
+           lc     | if (or act hov) ink_blk ink_dim
+           lx_l   | sub (add rail_x rail_w) line_w
+           lbl_d=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 = sh | clim_ui_text/shape_mono fs c.era.era_label 10 (sub rail_w 28) lc
+                 | clim_ui_text/right_in (clim_wm/rect_i rail_x ty (sub rail_w 28) row_h) 0 sh
+           td | medium/group
+                  [lbl_d
+                   (clim_topos/fill_rect lx_l (add ty 10) line_w line_h lc)]
+         | _ i.inc (list/cons[medium/drawing] td acc)
+     | medium/pinned (medium/group ticks)
+
+   + render_title_with_fonts
+     \ st=clim_time_machine/state win_w=nat fonts=maybe[clim_ui_text/font_set]
+     ^ medium/drawing
+     ? fonts
+       > ./none medium/empty
+       > {./some fs=_}
+         = active_title=str
+             ? (lt st.target_idx st.cards.len)
+               = e st.cards.at(st.target_idx).era
+               | str/cat_all [e.era_label "  ·  " e.short_title]
+             "Time Machine"
+           t_sh | clim_ui_text/shape_mono fs active_title 11 (if (gt win_w 40) (sub win_w 40) 200) clim_topos/col_ink_muted
+         | medium/pinned (clim_ui_text/center_in (clim_wm/rect_i 0 14 win_w 24) t_sh)
+
+   + render_vault_with_fonts
+     \ st=clim_time_machine/state win_w=nat win_h=nat fonts=maybe[clim_ui_text/font_set]
+     ^ medium/drawing
+     = et0   | clim_time_machine/s_to_f32 st.enter_t
+       et    | f32_max 0 (f32_min et0 1065353216)
+       bg_a  | f32_to_nat (f32_round (f32_mul et (f32_from_nat 255)))
+       bg_studio | clim_topos/rgba8 228 228 231 (if (gt bg_a 255) 255 bg_a)
+       vault_bg=row[medium/drawing]
+         [(clim_topos/fill_rect 0 0 win_w win_h bg_studio)]
+       card_drws=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i st.cards.len) acc.row.rev
+         = xf | clim_time_machine/card_scope_xform st win_w win_h i
+         ? (not xf.visible) (_ i.inc acc)
+         = c     st.cards.at(i)
+           frame | clim_time_machine/build_card_drawing c (eq i st.target_idx) fonts
+           mat   | geom/matrix xf.sx geom/zero geom/zero xf.sy xf.tx xf.ty
+           tr    | medium/transform mat frame
+         | _ i.inc (list/cons[medium/drawing] tr acc)
+       rail_d | clim_time_machine/render_rail_with_fonts st win_w win_h fonts
+       hud    | clim_time_machine/render_title_with_fonts st win_w fonts
+     | medium/group (vault_bg.weld(card_drws).snoc(rail_d).snoc(hud))
+
+   + render_vault
+     \ st=clim_time_machine/state win_w=nat win_h=nat
+     ^ medium/drawing
+     | clim_time_machine/render_vault_with_fonts st win_w win_h ./none
