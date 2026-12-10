@@ -77,6 +77,7 @@ async function compileAllApps(nativeWisp, onlyIds = null) {
     for (const app of APPS) {
       await cp(join(HERE, "apps", `${app.id}.foil`), join(work, "foil", `${app.id}.foil`));
     }
+    await cp(join(HERE, "backend", "pug-dsl.rvr"), join(work, "reaver", "pug-dsl.rvr"));
     await cp(join(HERE, "backend", "shrine-app-host.rvr"), join(work, "reaver", "shrine-app-host.rvr"));
     await writeFile(join(work, "target_apps.txt"), targetApps.map((a) => a.id).join("\n"));
     await mkdir(join(work, "snap"), { recursive: true });
@@ -203,6 +204,16 @@ async function main() {
       iter: 3,
       label: "Iter 3 — Polymorphic ui/tbl[a] entity table",
       changes: "Added polymorphic auto-ID entity table ui/tbl[a] (.of, .add, .upd, .del, .keep, .filter, .count, .any, .sum, .find_or), eliminating manual next_id/state boilerplate across all 5 CRUD apps.",
+      foilSloc: 240,
+      foilTokens: 2353,
+      foilChars: 6410,
+      beatClientCount: 6,
+      beatFullCount: 6,
+    },
+    {
+      iter: 4,
+      label: "Iter 4 — ~| pug_html Rex DSL (snake -> camel)",
+      changes: "Replaced pure-Foil VDOM constructor soup with a real ~| pug_html Rex-to-Rex macro (pug-dsl.rvr) that writes explicit HTML/SVG in snake_case and lowers to camelCase (appCard, viewBox, onClick) with full Foil 1.0 typechecking.",
       foilSloc: bench.totals.foil.sloc,
       foilTokens: bench.totals.foil.tokens,
       foilChars: bench.totals.foil.chars,

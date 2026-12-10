@@ -164,10 +164,12 @@ async function main() {
     for (const app of APPS) {
       const html = await (await fetch(`${base}/app/${app.id}`)).text();
       assert.ok(html.includes("Real Native Wisp SSR"), `SSR banner missing for ${app.id}`);
-      assert.ok(html.includes('class="app-card"'), `SSR card missing for ${app.id}`);
+      assert.ok(html.includes('class="appCard"') || html.includes('class="app-card"'), `SSR card missing for ${app.id}`);
     }
     const pollHtml = await (await fetch(`${base}/app/poll`)).text();
-    assert.ok(pollHtml.includes('<svg class="ui-bars"'), "Poll SSR must include inline SVG bar chart");
+    assert.ok(pollHtml.includes('<svg class="uiBars"') || pollHtml.includes('<svg class="ui-bars"'), "Poll SSR must include inline SVG bar chart");
+    assert.ok(pollHtml.includes('viewBox="0 0 420 '), "Poll SVG must push snake_case view_box -> camelCase viewBox!");
+    assert.ok(pollHtml.includes('<rect class="barFill"'), "Poll SVG must render barFill rects inside <g>!");
     console.log("  PASS: All 6 real native-Wisp SSR routes (/app/:id) returned valid HTML + SVG.");
 
     // Counter: inc +5, undo, redo

@@ -98,20 +98,16 @@ function foilNodeToVNode(node, ctx) {
   if (className) props.className = className;
 
   const rawProps = Object.fromEntries(node.p || []);
+  const getDir = (camel, kebab) => (camel in rawProps ? rawProps[camel] : rawProps[kebab]);
+  const hasDir = (camel, kebab) => camel in rawProps || kebab in rawProps;
 
   // Pass standard HTML/SVG attributes + key
+  const DIRECTIVES = new Set([
+    "on-click", "onClick", "on-change", "onChange", "on-submit", "onSubmit",
+    "ui-bind", "uiBind", "ui-set", "uiSet", "ui-fields", "uiFields", "ui-clear", "uiClear",
+  ]);
   for (const [k, v] of Object.entries(rawProps)) {
-    if (
-      k === "on-click" ||
-      k === "on-change" ||
-      k === "on-submit" ||
-      k === "ui-bind" ||
-      k === "ui-set" ||
-      k === "ui-fields" ||
-      k === "ui-clear"
-    ) {
-      continue;
-    }
+    if (DIRECTIVES.has(k)) continue;
     if (k === "key") {
       props.key = v;
     } else if (k === "disabled" || k === "checked") {
@@ -122,8 +118,8 @@ function foilNodeToVNode(node, ctx) {
   }
 
   // Zero-boilerplate client-bound input/textarea/search
-  if ("ui-bind" in rawProps) {
-    const slot = rawProps["ui-bind"];
+  if (hasDir("uiBind", "ui-bind")) {
+    const slot = getDir("uiBind", "ui-bind");
     props.value = ctx.getSlot(slot, rawProps.value ?? "");
     props.onInput = (e) => {
       ctx.setSlot(slot, e.target.value);
@@ -131,8 +127,8 @@ function foilNodeToVNode(node, ctx) {
   }
 
   // Local client-only slot click mutation (0ms, zero network)
-  if ("ui-set" in rawProps && !("on-submit" in rawProps)) {
-    const pairs = parseSetSpec(rawProps["ui-set"]);
+  if (hasDir("uiSet", "ui-set") && !hasDir("onSubmit", "on-submit")) {
+    const pairs = parseSetSpec(getDir("uiSet", "ui-set"));
     props.onClick = (e) => {
       e.preventDefault();
       ctx.setSlots(pairs);
@@ -140,8 +136,8 @@ function foilNodeToVNode(node, ctx) {
   }
 
   // Shared authoritative action on click (0ms optimistic WASM -> server commit/rollback)
-  if ("on-click" in rawProps) {
-    const spec = parseActionSpec(rawProps["on-click"]);
+  if (hasDir("onClick", "on-click")) {
+    const spec = parseActionSpec(getDir("onClick", "on-click"));
     props.onClick = (e) => {
       e.preventDefault();
       ctx.dispatch(spec.op, spec.arg, []);
@@ -149,22 +145,23 @@ function foilNodeToVNode(node, ctx) {
   }
 
   // Shared authoritative action on checkbox change
-  if ("on-change" in rawProps) {
-    const spec = parseActionSpec(rawProps["on-change"]);
+  if (hasDir("onChange", "on-change")) {
+    const spec = parseActionSpec(getDir("onChange", "on-change"));
     props.onChange = () => {
       ctx.dispatch(spec.op, spec.arg, []);
     };
   }
 
   // Form collecting named client slots -> shared authoritative action
-  if ("on-submit" in rawProps) {
-    const spec = parseActionSpec(rawProps["on-submit"]);
-    const fields = (rawProps["ui-fields"] || "")
+  if (hasDir("onSubmit", "on-submit")) {
+    const spec = parseActionSpec(getDir("onSubmit", "on-submit"));
+    const fields = (getDir("uiFields", "ui-fields") || "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const shouldClear = rawProps["ui-clear"] === "1";
-    const afterSet = rawProps["ui-set"] ? parseSetSpec(rawProps["ui-set"]) : null;
+    const shouldClear = getDir("uiClear", "ui-clear") === "1";
+    const afterSetRaw = getDir("uiSet", "ui-set");
+    const afterSet = afterSetRaw ? parseSetSpec(afterSetRaw) : null;
 
     props.onSubmit = (e) => {
       e.preventDefault();

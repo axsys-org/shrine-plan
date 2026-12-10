@@ -1,0 +1,423 @@
+;;;; ~| pug_html — Indented Pug-style HTML/SVG Rex-to-Rex DSL Macro for Foil 1.0.
+;;;;
+;;;; Embeds seamlessly inside Foil 1.0 via the `~|` DSL-switch rune:
+;;;;
+;;;;   ~| pug_html
+;;;;     div.app_card:
+;;;;       div.app_head:
+;;;;         h2 "Todos"
+;;;;         span.ui_badge.info (ui/cnt left "remaining")
+;;;;       if (gt u.err.len 0):
+;;;;         div.ui_err u.err
+;;;;       for r in vis:
+;;;;         li.todo_row(key_n=r.id, class_if=(r.v.done, "done")):
+;;;;           span.todo_txt r.v.text
+;;;;
+;;;; Automatically converts all snake_case class segments and attribute names
+;;;; into camelCase (`app_card` -> `appCard`, `view_box` -> `viewBox`,
+;;;; `on_click` -> `onClick`, `ui_bind` -> `uiBind`) and lowers directly into
+;;;; type-checked Foil 1.0 `ui/*` Rex AST nodes!
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind rx (#module foil-rex))
+
+;; --- snake_case -> camelCase conversion ---
+
+(define (ascii-upper c)
+  (If (And (Ge c 97) (Le c 122)) (Sub c 32) c))
+
+(define (byte-to-str b) b)
+
+(define (snake-to-camel s)
+  (define n (Bytes s))
+  (define (go i up? acc)
+    (If (Ge i n) acc
+      (let ((c (Load8 i s)))
+        (If (Eq c 95) ;; '_'
+          (go (Inc i) 1 acc)
+          (let ((out (If (And up? (Gt (Bytes acc) 0)) (ascii-upper c) c)))
+            (go (Inc i) 0 (strWeld acc (byte-to-str out))))))))
+  (go 0 0 ""))
+
+;; --- Rex AST builder helpers ---
+
+(define (mk-word sp s) (rx:rx-leaf sp "word" s))
+(define (mk-cord sp s) (rx:rx-leaf sp "cord" s))
+(define (mk-call sp fn args) (rx:rx-nest sp "paren" "" (Weld [fn] args)))
+(define (mk-row sp elems) (rx:rx-nest sp "brack" "" elems))
+(define (mk-path sp a b) (rx:rx-nest sp "clear" "/" [(mk-word sp a) (mk-word sp b)]))
+(define (mk-dot sp obj meth)
+  (If (rx:rx-rune? "." obj)
+    (rx:rx-nest sp "clear" "." (snoc (mk-word sp meth) (rx:rx-rune-kids obj)))
+    (rx:rx-nest sp "clear" "." [obj (mk-word sp meth)])))
+(define (mk-eq sp lhs rhs) (rx:rx-nest sp "clear" "=" [lhs rhs]))
+(define (mk-if sp cond yes no) (rx:rx-nest sp "paren" "?" [cond yes no]))
+(define (mk-lam sp var-name body)
+  ;; (\ var=_ body)
+  (rx:rx-nest sp "paren" 92 [(mk-eq sp (mk-word sp var-name) (mk-word sp "_")) body]))
+
+(define (mk-ui sp name) (mk-path sp "ui" name))
+(define (mk-ui-call sp name args) (mk-call sp (mk-ui sp name) args))
+
+;; --- Selector + inline props extraction ---
+;; Handles:
+;;   div                       -> ["div" []]
+;;   div.app_card.ui_active    -> ["div.appCard.uiActive" []]
+;;   button.ui_btn(on_click=x) -> ["button.uiBtn" [props-node]]
+;;   input(type="text")        -> ["input" [props-node]]
+
+(define (join-with sep xs)
+  (define (go i acc)
+    (If (Ge i (Sz xs)) acc
+      (go (Inc i) (strcat [acc sep (Ix i xs)]))))
+  (Ifz (Sz xs) "" (go 1 (_0 xs))))
+
+(define (extract-head node)
+  (cond
+    ((rx:rx-word? node)
+      [(snake-to-camel (rx:rx-leaf-str node)) []])
+    ((rx:rx-juxt? node)
+      (let* ((ks (rx:rx-juxt-kids node))
+             (head (extract-head (_0 ks)))
+             (tail (drop 1 ks)))
+        [(_0 head) (Weld (_1 head) tail)]))
+    ((rx:rx-rune? "." node)
+      (let* ((ks (rx:rx-rune-kids node))
+             (parts (map extract-head ks))
+             (sels (map _0 parts))
+             (parens (foldl (lambda (acc p) (Weld acc (_1 p))) [] parts)))
+        [(join-with "." sels) parens]))
+    ((rx:rx-rune? "#" node)
+      (let* ((ks (rx:rx-rune-kids node))
+             (parts (map extract-head ks))
+             (sels (map _0 parts))
+             (parens (foldl (lambda (acc p) (Weld acc (_1 p))) [] parts)))
+        [(join-with "#" sels) parens]))
+    (else ["" []])))
+
+;; --- Attribute parsing inside (...) ---
+;; Each item in (a=1, b=2, clear) is either `k=v` (clear "=" nest) or bare word `k`.
+
+(define (unpack-paren-items pnode)
+  (cond
+    ((rx:rx-nest-is? "paren" "," pnode) (rx:rx-nest-kids pnode))
+    ((rx:rx-nest-is? "paren" "=" pnode)
+      ;; Single k=v inside parens gets its "=" rune absorbed into the paren nest!
+      [(rx:rx-nest (rx:rx-span pnode) "clear" "=" (rx:rx-nest-kids pnode))])
+    ((rx:rx-plain? "paren" pnode) (rx:rx-nest-kids pnode))
+    (else [pnode])))
+
+(define (as-expr node)
+  ;; Rex groups multi-token infix operands (like `eq r.id cur_id` before `,`)
+  ;; as `Nest "clear" "" [...]`; wrap those as a Foil call `Nest "paren" "" [...]`.
+  (If (And (rx:rx-plain? "clear" node) (Gt (Sz (rx:rx-nest-kids node)) 1))
+    (rx:rx-nest (rx:rx-span node) "paren" "" (rx:rx-nest-kids node))
+    node))
+
+(define (unpack-pair-args vnode)
+  ;; Unpack (a, b) or (a b) tuple/paren into [a b]
+  (cond
+    ((rx:rx-nest-is? "paren" "," vnode) (map as-expr (rx:rx-nest-kids vnode)))
+    ((rx:rx-plain? "paren" vnode) (map as-expr (rx:rx-nest-kids vnode)))
+    (else [(as-expr vnode)])))
+
+(define (word-is? s node)
+  (And (rx:rx-word? node) (Equal s (rx:rx-leaf-str node))))
+
+(define (bool-word-to-cord sp node)
+  (cond
+    ((word-is? "true" node) (mk-cord sp "1"))
+    ((word-is? "false" node) (mk-cord sp "0"))
+    (else node)))
+
+;; Returns [props-list  extra-sel-expr-or-0  empty-msg-node-or-0]
+(define (compile-attrs sp base-sel paren-nodes expand-fn)
+  (define raw-items
+    (foldl (lambda (acc p) (Weld acc (unpack-paren-items p))) [] paren-nodes))
+
+  (define (step st item)
+    (define props (_0 st))
+    (define sel-ex (_1 st))
+    (define empty-ex (_2 st))
+    (define kv
+      (If (rx:rx-rune? "=" item)
+        (let ((ks (rx:rx-rune-kids item)))
+          [(rx:rx-leaf-str (_0 ks)) (expand-fn (_1 ks))])
+        (If (rx:rx-word? item)
+          [(rx:rx-leaf-str item) (mk-word sp "true")]
+          ["" item])))
+    (define raw-k (_0 kv))
+    (define v (_1 kv))
+    (define ck (snake-to-camel raw-k))
+    (cond
+      ((Equal raw-k "") st)
+      ;; empty="No matching todos."
+      ((Equal raw-k "empty")
+        [props sel-ex v])
+      ;; class_if=(cond, "done") -> dynamically appends .done (camelCased!) to selector
+      ((Equal raw-k "class_if")
+        (let* ((ab (unpack-pair-args v))
+               (cond-ex (_0 ab))
+               (cls-raw (If (And (Gt (Sz ab) 1) (rx:rx-literal? (_1 ab)))
+                          (snake-to-camel (rx:rx-leaf-str (_1 ab)))
+                          "active"))
+               (yes-s (strcat [base-sel "." cls-raw]))
+               (dyn (mk-ui-call sp "cls_if" [cond-ex (mk-cord sp yes-s) (mk-cord sp base-sel)])))
+          [props dyn empty-ex]))
+      ;; key_n=r.id -> (ui/prop "key" (nat/show r.id))
+      ((Equal raw-k "key_n")
+        [(snoc (mk-ui-call sp "prop" [(mk-cord sp "key") (mk-call sp (mk-path sp "nat" "show") [v])]) props)
+         sel-ex empty-ex])
+      ;; bind="draft" -> uiBind="draft" + value=(u.get "draft")
+      ((Equal raw-k "bind")
+        [(Weld props
+           [(mk-ui-call sp "prop" [(mk-cord sp "uiBind") v])
+            (mk-ui-call sp "prop" [(mk-cord sp "value") (mk-call sp (mk-dot sp (mk-word sp "u") "get") [v])])])
+         sel-ex empty-ex])
+      ;; bind_seed=("who", "bob") -> uiBind="who" + value=(u.get_or "who" "bob")
+      ((Equal raw-k "bind_seed")
+        (let* ((ab (unpack-pair-args v))
+               (slot-ex (_0 ab))
+               (fb-ex (_1 ab)))
+          [(Weld props
+             [(mk-ui-call sp "prop" [(mk-cord sp "uiBind") slot-ex])
+              (mk-ui-call sp "prop" [(mk-cord sp "value") (mk-call sp (mk-dot sp (mk-word sp "u") "get_or") [slot-ex fb-ex])])])
+           sel-ex empty-ex]))
+      ;; fields=["draft"] -> uiFields=(str/join "," ["draft"])
+      ((Equal raw-k "fields")
+        [(snoc (mk-ui-call sp "prop" [(mk-cord sp "uiFields") (mk-call sp (mk-path sp "str" "join") [(mk-cord sp ",") v])]) props)
+         sel-ex empty-ex])
+      ;; clear=true -> uiClear="1"
+      ((Equal raw-k "clear")
+        [(snoc (mk-ui-call sp "prop" [(mk-cord sp "uiClear") (bool-word-to-cord sp v)]) props)
+         sel-ex empty-ex])
+      ;; set=[(ui/kv ...)] -> uiSet=(ui/encode_sets [...])
+      ((Equal raw-k "set")
+        [(snoc (mk-ui-call sp "prop" [(mk-cord sp "uiSet") (mk-ui-call sp "encode_sets" [v])]) props)
+         sel-ex empty-ex])
+      ;; checked=<bool> / disabled=<bool> -> (ui/prop_bool "checked" <bool>)
+      ((Or (Equal raw-k "checked") (Equal raw-k "disabled"))
+        [(snoc (mk-ui-call sp "prop_bool" [(mk-cord sp ck) v]) props)
+         sel-ex empty-ex])
+      ;; General attribute: snake_case -> camelCase (e.g. view_box -> viewBox, on_click -> onClick)
+      (else
+        [(snoc (mk-ui-call sp "prop" [(mk-cord sp ck) (bool-word-to-cord sp v)]) props)
+         sel-ex empty-ex])))
+
+  (foldl step [[] 0 0] raw-items))
+
+;; --- Line grouping & indentation block tree builder ---
+
+(define (tok-line tok) (rx:span-line (rx:rx-span tok)))
+(define (tok-col tok) (rx:span-col (rx:rx-span tok)))
+
+(define (flatten-colon-toks toks)
+  ;; When a short tag like `g:` or `ul:` puts `:` to the left of its indented
+  ;; children, Rex's OPEN ":" absorbs those children inside the `:` nest.
+  ;; Splice them back out after a 0-kid `:` marker so line/col grouping is uniform!
+  (foldl
+    (lambda (acc t)
+      (If (And (rx:rx-rune? ":" t) (Gt (Sz (rx:rx-rune-kids t)) 0))
+        (Weld acc
+          (Weld [(rx:rx-nest (rx:rx-span t) "clear" ":" [])]
+            (flatten-colon-toks (rx:rx-rune-kids t))))
+        (snoc t acc)))
+    [] toks))
+
+(define (group-by-line raw-toks)
+  (define toks (flatten-colon-toks raw-toks))
+  (define (go i cur-line cur-col cur-toks acc)
+    (If (Ge i (Sz toks))
+      (Ifz (Sz cur-toks) acc (snoc [cur-line cur-col cur-toks] acc))
+      (let* ((t (Ix i toks))
+             (ln (tok-line t))
+             (cl (tok-col t)))
+        (If (And (Gt (Sz cur-toks) 0) (Eq ln cur-line))
+          (go (Inc i) cur-line cur-col (snoc t cur-toks) acc)
+          (go (Inc i) ln cl [t]
+            (Ifz (Sz cur-toks) acc (snoc [cur-line cur-col cur-toks] acc)))))))
+  (go 0 0 0 [] []))
+
+(define (ends-with-colon? line-toks)
+  (And (Gt (Sz line-toks) 0)
+    (rx:rx-rune? ":" (Ix (Dec (Sz line-toks)) line-toks))))
+
+(define (strip-colon line-toks)
+  (If (ends-with-colon? line-toks)
+    (Slice 0 (Dec (Sz line-toks)) line-toks)
+    line-toks))
+
+;; Build tree of [sp col header-toks child-stmts] from flat lines.
+(define (build-stmts lines start min-col)
+  (define (go i acc)
+    (If (Ge i (Sz lines)) [acc i]
+      (let* ((ln (Ix i lines))
+             (col (_1 ln))
+             (toks (_2 ln)))
+        (If (Lt col min-col)
+          [acc i]
+          (let* ((sp (rx:rx-span (_0 toks)))
+                 (has-blk (ends-with-colon? toks))
+                 (hdr (strip-colon toks)))
+            (If has-blk
+              (let ((sub (build-stmts lines (Inc i) (Inc col))))
+                (go (_1 sub) (snoc [sp col hdr (_0 sub)] acc)))
+              (go (Inc i) (snoc [sp col hdr []] acc))))))))
+  (go start []))
+
+;; --- Statement compiler -> Foil ui/node Rex AST ---
+
+(define (wrap-nodes sp nodes)
+  (cond
+    ((Eq (Sz nodes) 0) (mk-ui sp "none"))
+    ((Eq (Sz nodes) 1) (_0 nodes))
+    (else (mk-ui-call sp "frag" [(mk-row sp nodes)]))))
+
+(define (inline-txt-node sp tok expand-fn)
+  (mk-ui-call sp "txt" [(expand-fn tok)]))
+
+(define (is-for-stmt? stmt)
+  (let ((hdr (_2 stmt)))
+    (And (Ge (Sz hdr) 4)
+      (And (word-is? "for" (_0 hdr))
+        (word-is? "in" (_2 hdr))))))
+
+(define (is-if-stmt? stmt)
+  (let ((hdr (_2 stmt)))
+    (And (Ge (Sz hdr) 2) (word-is? "if" (_0 hdr)))))
+
+(define (is-else-stmt? stmt)
+  (let ((hdr (_2 stmt)))
+    (And (Eq (Sz hdr) 1) (word-is? "else" (_0 hdr)))))
+
+(define (is-use-stmt? stmt)
+  (let ((hdr (_2 stmt)))
+    (And (Ge (Sz hdr) 2) (word-is? "use" (_0 hdr)))))
+
+(define (compile-stmt-list root-stmts expand-fn)
+  (define (compile-for-row rec stmt)
+    (define sp (_0 stmt))
+    (define hdr (_2 stmt))
+    (define kids (_3 stmt))
+    (define var-name (rx:rx-leaf-str (_1 hdr)))
+    (define coll-toks (drop 3 hdr))
+    (define coll-ex
+      (If (Eq (Sz coll-toks) 1)
+        (expand-fn (_0 coll-toks))
+        (mk-call sp (expand-fn (_0 coll-toks)) (map expand-fn (drop 1 coll-toks)))))
+    (define body-ex (wrap-nodes sp (rec kids)))
+    (mk-call sp (mk-dot sp coll-ex "map") [(mk-lam sp var-name body-ex)]))
+
+  (define (compile-elem rec stmt)
+    (define sp (_0 stmt))
+    (define hdr (_2 stmt))
+    (define block-kids (_3 stmt))
+    (define head-info (extract-head (_0 hdr)))
+    (define base-sel (_0 head-info))
+    (define paren-nodes (_1 head-info))
+    (define inline-toks (drop 1 hdr))
+    (define attr-info (compile-attrs sp base-sel paren-nodes expand-fn))
+    (define props (_0 attr-info))
+    (define dyn-sel (_1 attr-info))
+    (define empty-msg (_2 attr-info))
+    (define sel-ex (Ifz dyn-sel (mk-cord sp base-sel) dyn-sel))
+    (define props-ex (Ifz (Sz props) (mk-ui sp "no_props") (mk-row sp props)))
+
+    (define direct-for?
+      (And (Eq (Sz inline-toks) 0)
+        (And (Eq (Sz block-kids) 1) (is-for-stmt? (_0 block-kids)))))
+
+    (define kids-ex
+      (If direct-for?
+        (compile-for-row rec (_0 block-kids))
+        (let* ((in-nodes (map (lambda (t) (inline-txt-node sp t expand-fn)) inline-toks))
+               (blk-nodes (rec block-kids))
+               (all-nodes (Weld in-nodes blk-nodes)))
+          (Ifz (Sz all-nodes) (mk-ui sp "no_kids") (mk-row sp all-nodes)))))
+
+    (If (Nil empty-msg)
+      (mk-ui-call sp "vp" [sel-ex props-ex kids-ex])
+      (mk-ui-call sp "vp_or" [sel-ex props-ex empty-msg kids-ex])))
+
+  (define (go-list stmts)
+    (define (go i acc)
+      (If (Ge i (Sz stmts)) acc
+        (let ((st (Ix i stmts)))
+          (cond
+            ((is-if-stmt? st)
+              (let* ((sp (_0 st))
+                     (hdr (_2 st))
+                     (cond-toks (drop 1 hdr))
+                     (cond-ex
+                       (If (Eq (Sz cond-toks) 1)
+                         (expand-fn (_0 cond-toks))
+                         (mk-call sp (expand-fn (_0 cond-toks)) (map expand-fn (drop 1 cond-toks)))))
+                     (then-ex (wrap-nodes sp (go-list (_3 st))))
+                     (has-else (And (Lt (Inc i) (Sz stmts)) (is-else-stmt? (Ix (Inc i) stmts)))))
+                (If has-else
+                  (let* ((el-st (Ix (Inc i) stmts))
+                         (else-ex (wrap-nodes (_0 el-st) (go-list (_3 el-st)))))
+                    (go (Add i 2) (snoc (mk-ui-call sp "pick_node" [cond-ex then-ex else-ex]) acc)))
+                  (go (Inc i) (snoc (mk-ui-call sp "when" [cond-ex then-ex]) acc)))))
+            ((is-for-stmt? st)
+              (let ((sp (_0 st)))
+                (go (Inc i) (snoc (mk-ui-call sp "frag" [(compile-for-row go-list st)]) acc))))
+            ((is-use-stmt? st)
+              (let* ((sp (_0 st))
+                     (args (drop 1 (_2 st)))
+                     (ex (If (Eq (Sz args) 1)
+                           (expand-fn (_0 args))
+                           (mk-call sp (expand-fn (_0 args)) (map expand-fn (drop 1 args))))))
+                (go (Inc i) (snoc ex acc))))
+            (else
+              (go (Inc i) (snoc (compile-elem go-list st) acc)))))))
+    (go 0 []))
+
+  (go-list root-stmts))
+
+;; --- Top-level Rex tree walker ---
+
+(define (expand-pug sp body-toks expand-fn)
+  (define lines (group-by-line body-toks))
+  (define built (build-stmts lines 0 0))
+  (define nodes (compile-stmt-list (_0 built) expand-fn))
+  (wrap-nodes sp nodes))
+
+(define (is-pug-node? node)
+  (And (rx:rx-rune? "~|" node)
+    (let ((ks (rx:rx-rune-kids node)))
+      (And (Ge (Sz ks) 2) (word-is? "pug_html" (_0 ks))))))
+
+(define (expand node)
+  (cond
+    ;; ~| pug_html <indented pug tree>
+    ((is-pug-node? node)
+      (expand-pug (rx:rx-span node) (drop 1 (rx:rx-rune-kids node)) expand))
+    ;; A 2-char free rune (~|) at the same column as a 1-char Foil rune (=, >, ^, \)
+    ;; cannot heir-chain by rune width and lands as the trailing kid of that rune.
+    ;; Split it back out into a vertical group [rune-head, expanded-pug] just like a normal heir!
+    ((And (rx:rx-nest? node)
+       (And (Equal "clear" (rx:rx-nest-color node))
+         (let ((r (rx:rx-nest-rune node))
+               (ks (rx:rx-nest-kids node)))
+           (And (Gt (Sz ks) 1)
+             (And (Or (Equal "=" r) (Or (Equal ">" r) (Or (Equal "^" r) (Equal 92 r))))
+               (is-pug-node? (Ix (Dec (Sz ks)) ks)))))))
+      (let* ((sp (rx:rx-span node))
+             (r (rx:rx-nest-rune node))
+             (ks (rx:rx-nest-kids node))
+             (n (Dec (Sz ks)))
+             (head (rx:rx-nest sp "clear" r (map expand (Slice 0 n ks))))
+             (tail (expand (Ix n ks))))
+        (rx:rx-nest sp "clear" "" [head tail])))
+    ((rx:rx-nest? node)
+      (rx:rx-nest (rx:rx-span node) (rx:rx-nest-color node) (rx:rx-nest-rune node)
+        (map expand (rx:rx-nest-kids node))))
+    ((rx:rx-juxt? node)
+      (rx:rx-juxt (rx:rx-span node) (map expand (rx:rx-juxt-kids node))))
+    (else node)))
+
+(#export expand snake-to-camel)
