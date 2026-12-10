@@ -112,64 +112,32 @@ async function renderNotebookUi(payload) {
   });
 }
 
-// ── Hybrid Cell Compiler Bridge (Native /api/nb fast path + wisp.wasm) ──
+// ── Cell Compiler Worker Bridge (pure browser wisp.wasm + binary Silo) ──
 
 function createWorkerBridge(onEvent) {
-  let useNative = false;
-  let wasmWorker = null;
   const pendingCalls = new Map();
   let reqSeq = 1;
 
-  function bootWasm() {
-    wasmWorker = new Worker("./notebook-worker.mjs", { type: "module" });
-    wasmWorker.onmessage = (event) => {
-      const msg = event.data;
-      if (!msg) return;
-      if (msg.type === "result") {
-        const resolve = pendingCalls.get(msg.id);
-        if (resolve) {
-          pendingCalls.delete(msg.id);
-          resolve(msg);
-        }
-        onEvent(msg);
-      } else {
-        onEvent(msg);
+  const wasmWorker = new Worker("./notebook-worker.mjs", { type: "module" });
+  wasmWorker.onmessage = (event) => {
+    const msg = event.data;
+    if (!msg) return;
+    if (msg.type === "result") {
+      const resolve = pendingCalls.get(msg.id);
+      if (resolve) {
+        pendingCalls.delete(msg.id);
+        resolve(msg);
       }
-    };
-    wasmWorker.postMessage({ type: "boot" });
-  }
+      onEvent(msg);
+    } else {
+      onEvent(msg);
+    }
+  };
+  wasmWorker.postMessage({ type: "boot" });
 
-  fetch("/api/nb/status")
-    .then((r) => (r.ok ? r.json() : null))
-    .then((info) => {
-      if (info && info.native) {
-        useNative = true;
-        onEvent({ type: "ready", backend: "Native Wisp", pinCount: 4719, bootMs: 0 });
-      } else {
-        bootWasm();
-      }
-    })
-    .catch(() => bootWasm());
-
-  return async (payload) => {
+  return (payload) => {
     const id = reqSeq++;
     onEvent({ type: "dispatch-start" });
-    if (useNative) {
-      try {
-        const resp = await fetch("/api/nb", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const msg = await resp.json();
-        onEvent({ type: "result", id, ...msg });
-        return msg;
-      } catch (err) {
-        const msg = { ok: false, elapsedMs: 0, data: { ok: false, error: String(err), diags: [] } };
-        onEvent({ type: "result", id, ...msg });
-        return msg;
-      }
-    }
     return new Promise((resolve) => {
       pendingCalls.set(id, resolve);
       wasmWorker.postMessage({ ...payload, id });
@@ -909,10 +877,10 @@ function App() {
         setRuntime((r) => ({
           ...r,
           ready: true,
-          backend: msg.backend || "wisp.wasm",
+          backend: "wisp.wasm",
           pinCount: msg.pinCount,
           bootMs: msg.bootMs,
-          statusText: msg.backend === "Native Wisp" ? "ready (fast)" : `ready (${msg.bootMs}ms boot)`,
+          statusText: `ready (${msg.bootMs}ms boot)`,
         }));
       } else if (msg.type === "boot-error") {
         setRuntime((r) => ({ ...r, error: msg.error, statusText: "boot failed" }));

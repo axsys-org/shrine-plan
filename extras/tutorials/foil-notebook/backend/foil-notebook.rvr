@@ -1,9 +1,13 @@
 ;;;; Pre-compiled Foil tutorial notebook backend for wisp.wasm.
 ;;;;
-;;;; Pre-compiles sys/* + types + stdlib/rex + stdlib/base ONCE at build time
-;;;; via foil-publication, then compiles only the active user notebook cell at
-;;;; runtime against those frozen artifacts — zero stdlib recompilation in the
-;;;; browser.
+;;;; Pre-compiles sys/* + types + stdlib/rex + stdlib/base AND pre-builds the
+;;;; pinned base Subject, Mounts, and NewCompiler (including the 900-entry
+;;;; TypeWorld + import-finder) ONCE at build time.
+;;;;
+;;;; At runtime in wisp.wasm, standard tutorial cells bypass publication
+;;;; preparation, 900-entry mark-mounts, and 900-entry world-from-subject
+;;;; completely — marking, elaborating, and lowering ONLY the cell's own
+;;;; declarations and reusing the elaborated NewCompiler for doctests & eval.
 
 (#bind std (#module std))
 (#import std)
@@ -19,7 +23,9 @@
 (#bind host (#module foil-builtins))
 (#bind ca (#module cairn))
 (#bind render (#module foil-render))
+(#bind sast (#module foil-sast))
 (#bind sast-next (#module foil-sast-next))
+(#bind surf (#module foil-surface))
 (#bind elab (#module foil-new-elab))
 (#bind lower (#module foil-lower))
 (#bind cgen (#module codegen))
@@ -27,7 +33,8 @@
 (#bind json (#module wire-json))
 (#bind rex (#module rex))
 
-;; Pre-compile system modules + notebook stdlib/base ONCE at build time.
+;; --- Build-time pre-compilation of sys/* + stdlib/base ---
+
 (define compiler (Pin driver:compile-with))
 (define pre-system-plan
   (publication:prepare-system compiler source:read-module bootstrap:system-roots))
@@ -35,10 +42,12 @@
   (publication:compile pre-system-plan driver:empty-foil-cache))
 (define pre-pub-key
   (context:publication-key (publication:compilation-context pre-system-plan)))
+
 (define (nb-root images mod)
   (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
   (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
     (Weld [["x" 17] ["ts" "notebook"]] (source:module-segments mod))))
+
 (define pre-base-plan
   (source:prepare-publication
     pre-pub-key compiler (nb-root (_2 pre-system)) (_2 pre-system) (lambda (p) 0) ["stdlib/base"]))
@@ -46,13 +55,69 @@
   (publication:compile pre-base-plan driver:empty-foil-cache))
 (define pre-all-images
   (DeepSeq pre-base-code (Weld (_2 pre-system) (_2 pre-base-code))))
-;; Pre-compute & pin the full TypeWorld for sys/* + stdlib/base ONCE at build time
-;; so runtime cell eval only folds the user cell's single layer (O(cell) vs O(900))!
+
+;; Build a canonical compilation context + module unit for notebook cells ("cell")
+;; so pre-built visibility marks and compilers match the exact cell storage root.
+(define pre-cell-empty-rex
+  (sast:parse-foil-rex (strcat ["~~ next" 10 "-* '/stdlib/base" 10])))
+(define pre-cell-plan
+  (publication:prepare
+    pre-pub-key compiler
+    (lambda (name) pre-cell-empty-rex)
+    (snoc ["cell" (nb-root pre-all-images "cell")]
+      (map (lambda (pair)
+        [(_0 pair) (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 pair)))))])
+        pre-all-images))
+    pre-all-images
+    (lambda (p) 0)))
+(define pre-cell-ctx (publication:compilation-context pre-cell-plan))
+(define pre-cell-unit (context:module pre-cell-ctx "cell"))
+(define pre-cell-root (_0 pre-cell-unit))
+(define pre-cell-base (host:for-context (context:require-context pre-cell-ctx)))
+
+(define (find-pre-image mod)
+  (define found (find (lambda (p) (Equal mod (_0 p))) pre-all-images))
+  (If found (_1 (_0 found)) 0))
+
+;; Pre-build & pin [head-pin mounts-pin comp-pin] for a bare import list.
+(define (build-pre-profile imp-names)
+  (define imp-pins
+    (foldl (lambda (acc name)
+      (define img-pin (find-pre-image name))
+      (define lay-pin (driver:perc-layer-pin (Unpin img-pin)))
+      (Weld [lay-pin] acc))
+      [] imp-names))
+  (define prev-pins (snoc (Pin pre-cell-base) imp-pins))
+  (define layers
+    (map (lambda (name)
+      [(driver:perc-subject (Unpin (find-pre-image name))) []])
+      imp-names))
+  (define headed
+    (driver:make-head-mounts pre-cell-ctx "cell" pre-cell-base prev-pins layers []))
+  (define head (_0 headed))
+  (define mounts (_1 headed))
+  (define comp (elab:compiler-for-mounts mounts head))
+  (DeepSeq head
+    (DeepSeq mounts
+      (DeepSeq comp
+        [(Pin head) (Pin mounts) (Pin comp)]))))
+
+;; Pre-pinned compiler environments for standard notebook cell import profiles:
+;;   1. -* '/stdlib/base  (used by virtually every tutorial cell)
+;;   2. no imports        (scratch cells without stdlib)
+;;   3. -* '/sys/types    (minimal types-only cells)
+(define pre-profile-base  (build-pre-profile ["stdlib/base"]))
+(define pre-profile-empty (build-pre-profile []))
+(define pre-profile-types (build-pre-profile ["sys/types"]))
+
+;; Also keep pre-world-base pinned for the general fallback path.
 (define pre-base-perc
   (Unpin (_1 (_0 (find (lambda (p) (Equal "stdlib/base" (_0 p))) pre-all-images)))))
 (define pre-world-base
   (Pin (DeepSeq pre-base-perc (core:world-from-subject (driver:perc-subject pre-base-perc)))))
-(define pre-wire-state [pre-all-images pre-world-base])
+
+(define pre-wire-state
+  [pre-all-images pre-cell-unit pre-profile-base pre-profile-empty pre-profile-types pre-world-base])
 (define pre-wire-report "ok")
 
 ;; --- Request parser (reads mounted virtual file nb_req.txt at runtime) ---
@@ -99,17 +164,67 @@
           ["col" (showNat (_1 row))]
           ["msg" (json:jq (_2 row))]])) (render:diag-rows (error-inner problem))))]]))
 
-;; --- Fast single-cell compilation against pre-compiled stdlib ---
+;; --- Fast O(cell) compiler path using pre-pinned base profiles ---
 
-(define (compile-cell mod-name)
+(define (bare-import? imp)
+  (define at0 (surf:surf-import-at imp))
+  (define ord (surf:surf-import-order imp))
+  (And (Ifz at0 1 (Eq 0 (Sz at0))) (Ifz ord 1 0)))
+
+(define (select-pre-profile imps)
+  (define n (Sz imps))
+  (cond
+    ((Eq 0 n) pre-profile-empty)
+    ((And (Eq 1 n) (bare-import? (_0 imps)))
+      (let ((name (surf:surf-import-modname (_0 imps))))
+        (cond
+          ((Equal name "stdlib/base") pre-profile-base)
+          ((Equal name "sys/types")   pre-profile-types)
+          (else 0))))
+    (else 0)))
+
+(define (cell-assignments decls)
+  (foldl (lambda (ax decl)
+    (ca:putax (Weld pre-cell-root (map (lambda (part) ["ts" part]) (_1 decl))) 1 ax))
+    ca:empty-ax (filter driver:mod-decl? decls)))
+
+;; Fast single-cell compile: returns [lowered-sut eval-comp lore-recs]
+(define (compile-cell-fast mod-name rexn sast-nodes imps decls profile)
+  (driver:check-declarations decls)
+  (define head-pin (_0 profile))
+  (define mounts-pin (_1 profile))
+  (define comp-pin (_2 profile))
+  (define unit (Up 1 (cell-assignments decls) pre-cell-unit))
+  (define sut0
+    (driver:mark-own-visible decls
+      (subject:set-sut-context unit (Unpin head-pin))))
+  (DeepSeq sut0 0)
+  (define aliases [(subject:mount-aliases (Unpin mounts-pin) (subject:sut-visible sut0))])
+  (define comp0 (Up 0 sut0 (Up 3 aliases (Unpin comp-pin))))
+  (define comp1 (elab:elab-mod comp0 decls))
+  (define mod-sut (elab:compiler-subject comp1))
+  (define final (lower:materialize-consts mod-sut))
+  (define declared
+    (map (lambda (d) (subject:root-path final (Ix 1 d)))
+      (filter driver:mod-decl? decls)))
+  (define delta (subject:subject-entry-delta sut0 final))
+  (define own-keys
+    (driver:canonical-path-set (Weld declared (map (Ix 0) delta))))
+  (define lowered (force (lower:lower-tc-unit sut0 final own-keys)))
+  ;; Reuse comp1 (which already carries the updated TypeWorld + aliases + brand-cache)
+  ;; with its subject pointed at the lowered cell subject!
+  (define eval-comp (Up 0 lowered comp1))
+  [lowered eval-comp (lore:capture-lore rexn)])
+
+;; --- General fallback compilation path (for custom imports / at= prefixes) ---
+
+(define (compile-cell-full mod-name)
   (define plan
     (source:prepare-publication
       pre-pub-key compiler (nb-root pre-all-images) pre-all-images (lambda (p) 0) [mod-name]))
   (define code (publication:compile plan driver:empty-foil-cache))
   (define found (find (lambda (p) (Equal mod-name (_0 p))) (_2 code)))
   (If found (Unpin (_1 (_0 found))) (error ["module not compiled" mod-name])))
-
-;; --- Fast O(imports) compiler builder (avoids O(N^2) vis-aliases!) ---
 
 (define (nb-import-mounts root base layers)
   (define (level todo seen ranked)
@@ -151,11 +266,20 @@
   (define mounts (nb-import-mounts root base direct-layers))
   (map (lambda (pair) [(subject:sut-root (_0 pair)) (_1 pair)]) mounts))
 
-(define (make-cell-compiler perc)
-  (define sut (driver:perc-subject perc))
-  (define mounts (mounts-for-perc perc))
-  (define world (core:world-from-layer (Unpin pre-world-base) sut))
-  (Up 1 world (elab:compiler-for-mounts mounts sut)))
+(define (compile-cell-any mod-name)
+  (define src (read-text-file (strcat ["foil/" mod-name ".foil"])))
+  (define rexn (source:new-imports (sast:parse-foil-rex src)))
+  (define sast-nodes (sast:parse-module-sast 0 rexn))
+  (define imps (filter driver:mod-import? sast-nodes))
+  (define decls (filter (lambda (r) (Nil (driver:mod-import? r))) sast-nodes))
+  (define profile (select-pre-profile imps))
+  (If profile
+    (compile-cell-fast mod-name rexn sast-nodes imps decls profile)
+    (let* ((perc (compile-cell-full mod-name))
+           (sut (driver:perc-subject perc))
+           (mounts (mounts-for-perc perc))
+           (comp (elab:compiler-for-mounts mounts sut)))
+      [sut comp (driver:perc-lore perc)])))
 
 ;; --- Foil 1.0 (~~ next) expression & doctest evaluator ---
 
@@ -202,8 +326,7 @@
 
 ;; --- Foil cell ops ---
 
-(define (run-tests-on-perc perc)
-  (define sut (driver:perc-subject perc))
+(define (run-tests-on-sut sut)
   (define cases (driver:source-entry-val ["tests"] sut))
   (define all-checks
     (foldl (lambda (acc tc)
@@ -219,7 +342,7 @@
            ["got" (json:jq (Ix 3 c))]])) checks))) [] cases))
   (json:jobj [["ok" "true"] ["checks" (json:jarr all-checks)]]))
 
-(define (run-doctests-on-perc perc sut comp)
+(define (run-doctests-on-sut lore-recs sut comp)
   (define results
     (foldl (lambda (out lrec)
       (define dts (lore:lore-tests lrec))
@@ -236,7 +359,7 @@
           (If (Or (Equal st "pass") (Equal st "fail"))
             (render:dt-val (Ix 3 r))
             ""))
-        [st line got-s want-s]) dts))) [] (driver:perc-lore perc)))
+        [st line got-s want-s]) dts))) [] lore-recs))
   (define passed (Sz (filter (lambda (r) (Equal "pass" (_0 r))) results)))
   (define failed (Sub (Sz results) passed))
   (json:jobj
@@ -250,7 +373,7 @@
           ["got" (json:jq (Ix 2 r))]
           ["want" (json:jq (Ix 3 r))]])) results))]]))
 
-(define (run-eval-on-perc mod-name sut comp expr)
+(define (run-eval-on-sut mod-name sut comp expr)
   (define res (eval-text-next sut comp expr))
   (If (Eq 1 (Hd res))
     (failure mod-name (_0 res))
@@ -261,24 +384,25 @@
          ["type" (json:jq (render:ty-text ty))]]))))
 
 (define (run-foil-op op mod-name payload)
-  (define perc (compile-cell mod-name))
-  (define sut (driver:perc-subject perc))
+  (define compiled (compile-cell-any mod-name))
+  (define sut (_0 compiled))
+  (define comp (_1 compiled))
+  (define lore-recs (_2 compiled))
   (cond
     ((Equal op "compile")
       (json:jobj [["ok" "true"] ["report" (json:jq (strcat ["Compiled " mod-name]))]]))
     ((Equal op "eval")
-      (run-eval-on-perc mod-name sut (make-cell-compiler perc) payload))
+      (run-eval-on-sut mod-name sut comp payload))
     ((Equal op "doctest")
-      (run-doctests-on-perc perc sut (make-cell-compiler perc)))
+      (run-doctests-on-sut lore-recs sut comp))
     ((Equal op "tests")
-      (run-tests-on-perc perc))
+      (run-tests-on-sut sut))
     ((Equal op "run")
-      (let* ((comp (make-cell-compiler perc))
-             (dt (run-doctests-on-perc perc sut comp))
+      (let* ((dt (run-doctests-on-sut lore-recs sut comp))
              (ev (If (Eq 0 (Bytes payload)) "null"
-                   (run-eval-on-perc mod-name sut comp payload)))
+                   (run-eval-on-sut mod-name sut comp payload)))
              (has-tests (Try (lambda (z)
-                          (define out (run-tests-on-perc perc))
+                          (define out (run-tests-on-sut sut))
                           (DeepSeq out out)) 0))
              (tests-json (If (Eq 1 (Hd has-tests)) "null" (_0 has-tests))))
         (json:jobj
@@ -325,7 +449,7 @@
 
 ;; --- Entrypoint ---
 
-(define (main args)
+(define (main-body args)
   (define raw (read-text-file "nb_req.txt"))
   (define req (parse-req raw))
   (define op (_0 req))
@@ -343,5 +467,12 @@
       (failure arg1 (_0 res))
       (_0 res)))
   (Seq (Output (text-to-bignat body)) 0))
+
+;; Keep the outer entry pin minimal (no >31-bit nats) and disable the native P6
+;; compiler immediately before entering main-body, so binary Silo loads in
+;; wisp.wasm always execute on the 64-bit-safe reference evaluator.
+(define main-body-pin (Pin main-body))
+(define (main args)
+  (Seq (Install 0) ((Unpin main-body-pin) args)))
 
 (#export main pre-wire-state pre-wire-report)

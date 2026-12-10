@@ -1,14 +1,19 @@
 /**
  * Web Worker hosting enki's wisp.wasm + pre-compiled Foil/Rex notebook backend.
- * Runs all compilation and evaluation off the main thread.
+ *
+ * Uses wisp.wasm's binary Silo store (`wisp_set_persistent_store(1)`) backed by
+ * MemorySilo so compiler pins are cached in binary pack format and loaded via
+ * `snap/root` without re-parsing thousands of ASCII `.plan` files on each run.
  */
 
 import { JPlanHost } from "./jplan-host.mjs";
+import { MemorySilo } from "./memory-silo.mjs";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let instance = null;
+let silo = null;
 let ready = false;
 let pinCount = 0;
 
@@ -45,20 +50,23 @@ function mount(path, data) {
   }
 }
 
-async function fetchGzipJson(url) {
+async function fetchGzipBytes(url) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Failed to fetch ${url}: ${resp.status}`);
   if (typeof DecompressionStream === "function" && resp.body) {
     const ds = new DecompressionStream("gzip");
-    const decompressed = new Response(resp.body.pipeThrough(ds));
-    return decompressed.json();
+    const ab = await new Response(resp.body.pipeThrough(ds)).arrayBuffer();
+    return new Uint8Array(ab);
   }
   throw new Error("Browser does not support DecompressionStream('gzip')");
 }
 
-function makeWasi(jplanHost) {
+function makeWasi(jplanHost, memSilo) {
   return {
-    enki: jplanHost.imports(),
+    enki: {
+      ...jplanHost.imports(),
+      ...memSilo.imports(),
+    },
     wasi_snapshot_preview1: {
       args_get: () => 0,
       args_sizes_get: (a, b) => {
@@ -124,7 +132,7 @@ function runBackend(reqText) {
   instance.exports.wisp_set_emit_top_level(0);
   instance.exports.wisp_set_now(BigInt(Math.floor(Date.now() / 1000)));
 
-  const strs = ["snap", "nb", "_"];
+  const strs = ["snap", "root", "_"];
   const ptrs = strs.map((s) => alloc(encoder.encode(s), true));
   const argv = instance.exports.wisp_alloc(4);
   try {
@@ -150,14 +158,14 @@ function runBackend(reqText) {
 
 async function boot() {
   const t0 = performance.now();
-  self.postMessage({ type: "status", message: "Fetching WASM runtime & Foil compiler bundle…" });
+  self.postMessage({ type: "status", message: "Fetching wisp.wasm & cached Silo pin pack…" });
 
-  const [wasmBytes, bundle, foilSources] = await Promise.all([
+  const [wasmBytes, siloBytes, foilSources] = await Promise.all([
     fetch("./wisp.wasm").then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch wisp.wasm: ${r.status}`);
       return r.arrayBuffer();
     }),
-    fetchGzipJson("./foil-notebook-bundle.json.gz"),
+    fetchGzipBytes("./foil-notebook-silo.bin.gz"),
     fetch("./foil-sources.json").then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch foil-sources.json: ${r.status}`);
       return r.json();
@@ -166,18 +174,13 @@ async function boot() {
 
   self.postMessage({ type: "status", message: "Instantiating wisp.wasm…" });
   const jplanHost = new JPlanHost(() => instance.exports.memory);
-  const { instance: inst } = await WebAssembly.instantiate(wasmBytes, makeWasi(jplanHost));
-  instance = inst;
+  silo = new MemorySilo(() => instance.exports.memory);
+  pinCount = silo.loadBinary(siloBytes);
 
-  self.postMessage({ type: "status", message: "Mounting pre-compiled Foil compiler closure…" });
-  // Disable native P6 compiler on wasm32 (plangrm_native.c uses 32-bit uintptr_t for nv,
-  // which truncates direct nats > 31 bits). The reference evaluator runs cleanly at full 64-bit precision.
-  mount("snap/nb.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n`);
-  const entries = Object.entries(bundle.pins);
-  pinCount = entries.length;
-  for (const [hash, text] of entries) {
-    mount(`snap/${hash}.plan`, text);
-  }
+  const { instance: inst } = await WebAssembly.instantiate(wasmBytes, makeWasi(jplanHost, silo));
+  instance = inst;
+  instance.exports.wisp_set_persistent_store(1);
+
   for (const [path, text] of Object.entries(foilSources)) {
     mount(path, text);
   }

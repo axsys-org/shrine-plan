@@ -18,8 +18,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { FOIL_CELL_CONFIGS, REX_INSPECTOR_CELLS } from "./cell-meta.mjs";
+import { MemorySilo } from "./web/memory-silo.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../../..");
@@ -433,6 +434,124 @@ async function buildNotebookUiBundle(nativeWisp, tutorial) {
   }
 }
 
+async function packClosureToSiloBinary(bundle, wasmShareDir) {
+  const t0 = Date.now();
+  const wasmBytes = await readFile(join(wasmShareDir, "wisp.wasm"));
+  const { JPlanHost } = await import(pathToFileURL(join(wasmShareDir, "jplan-host.mjs")).href);
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let instance = null;
+  const jplanHost = new JPlanHost(() => instance.exports.memory);
+  const silo = new MemorySilo(() => instance.exports.memory);
+  const u8 = () => new Uint8Array(instance.exports.memory.buffer);
+  const dv = () => new DataView(instance.exports.memory.buffer);
+
+  const { instance: inst } = await WebAssembly.instantiate(wasmBytes, {
+    enki: { ...jplanHost.imports(), ...silo.imports() },
+    wasi_snapshot_preview1: {
+      args_get: () => 0,
+      args_sizes_get: (a, b) => {
+        dv().setUint32(a, 0, true);
+        dv().setUint32(b, 0, true);
+        return 0;
+      },
+      environ_get: () => 0,
+      environ_sizes_get: (a, b) => {
+        dv().setUint32(a, 0, true);
+        dv().setUint32(b, 0, true);
+        return 0;
+      },
+      clock_time_get: (_i, _p, out) => {
+        dv().setBigUint64(out, BigInt(Date.now()) * 1000000n, true);
+        return 0;
+      },
+      fd_close: () => 0,
+      fd_fdstat_get: () => 8,
+      fd_fdstat_set_flags: () => 0,
+      fd_filestat_get: () => 8,
+      fd_prestat_get: () => 8,
+      fd_prestat_dir_name: () => 8,
+      fd_read: () => 8,
+      fd_seek: () => 8,
+      fd_sync: () => 0,
+      fd_write: (_f, iovs, len, nw) => {
+        let tot = 0;
+        for (let i = 0; i < len; i++) tot += dv().getUint32(iovs + i * 8 + 4, true);
+        dv().setUint32(nw, tot, true);
+        return 0;
+      },
+      proc_exit: (c) => {
+        throw new Error(`wisp proc_exit(${c})`);
+      },
+      poll_oneoff: () => 52,
+      random_get: (p, l) => {
+        crypto.getRandomValues(u8().subarray(p, p + l));
+        return 0;
+      },
+      path_create_directory: () => 8,
+      path_filestat_get: () => 8,
+      path_open: () => 8,
+      path_readlink: () => 8,
+      path_remove_directory: () => 8,
+      path_rename: () => 8,
+      path_symlink: () => 8,
+      path_unlink_file: () => 8,
+    },
+  });
+  instance = inst;
+
+  const alloc = (bytes, nul = false) => {
+    const p = instance.exports.wisp_alloc(bytes.length + (nul ? 1 : 0));
+    u8().set(bytes, p);
+    if (nul) u8()[p + bytes.length] = 0;
+    return p;
+  };
+  const free = (p, n) => instance.exports.wisp_free(p, n);
+  const mount = (path, text) => {
+    const pb = encoder.encode(path);
+    const db = encoder.encode(text);
+    const pp = alloc(pb);
+    const dp = alloc(db);
+    try {
+      const rc = instance.exports.wisp_mount_file(pp, pb.length, dp, db.length, 1n);
+      if (rc !== 0) throw new Error(`wisp_mount_file failed for ${path}`);
+    } finally {
+      free(pp, pb.length);
+      free(dp, db.length);
+    }
+  };
+
+  mount("snap/seed.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n((#pin 66) ("Save" _))\n`);
+  for (const [h, txt] of Object.entries(bundle.pins)) {
+    mount(`snap/${h}.plan`, txt);
+  }
+  instance.exports.wisp_set_persistent_store(1);
+  instance.exports.wisp_set_input(0, 0);
+  instance.exports.wisp_set_emit_top_level(0);
+  const strs = ["snap", "seed", ""];
+  const ptrs = strs.map((s) => alloc(encoder.encode(s), true));
+  const argv = instance.exports.wisp_alloc(4);
+  try {
+    const rc = instance.exports.wisp_run(ptrs[0], ptrs[1], ptrs[2], 0, argv);
+    if (rc !== 0) {
+      const errPtr = instance.exports.wisp_error_ptr();
+      const errLen = instance.exports.wisp_error_len();
+      const err = decoder.decode(u8().slice(errPtr, errPtr + errLen));
+      throw new Error(`Binary Silo seed failed (rc=${rc}): ${err}`);
+    }
+  } finally {
+    ptrs.forEach((p, i) => free(p, encoder.encode(strs[i]).length + 1));
+    free(argv, 4);
+  }
+
+  const bin = silo.encodeBinary();
+  console.log(
+    `[build] Packed binary Silo cache: ${silo.objects.size} pins (${(bin.byteLength / 1024 / 1024).toFixed(2)} MB raw, ${Date.now() - t0}ms)`,
+  );
+  return bin;
+}
+
 async function main() {
   const skipPlan = process.argv.includes("--frontend-only");
   await mkdir(DIST, { recursive: true });
@@ -448,19 +567,15 @@ async function main() {
 
   if (!skipPlan) {
     const { bundle, foilSources } = await buildPlanBundle(nativeWisp);
-    const jsonBuf = Buffer.from(JSON.stringify(bundle), "utf8");
-    const gzBuf = gzipSync(jsonBuf, { level: 9 });
-    await writeFile(join(DIST, "foil-notebook-bundle.json.gz"), gzBuf);
+    const siloBin = await packClosureToSiloBinary(bundle, wasmShareDir);
+    const siloGz = gzipSync(siloBin, { level: 9 });
+    await writeFile(join(DIST, "foil-notebook-silo.bin.gz"), siloGz);
     await writeFile(join(DIST, "foil-sources.json"), JSON.stringify(foilSources), "utf8");
-    const snapsDir = join(DIST, "snaps");
-    await rm(snapsDir, { recursive: true, force: true });
-    await mkdir(snapsDir, { recursive: true });
-    for (const [h, txt] of Object.entries(bundle.pins)) {
-      await writeFile(join(snapsDir, `${h}.plan`), txt);
-    }
-    await writeFile(join(snapsDir, "nb.plan"), `((#pin 66) ("Install" 0))\n@${bundle.root}\n`);
+    // Clean up obsolete text-hash bundle and native snaps dir if present
+    await rm(join(DIST, "foil-notebook-bundle.json.gz"), { force: true });
+    await rm(join(DIST, "snaps"), { recursive: true, force: true });
     console.log(
-      `[build] Wrote dist/foil-notebook-bundle.json.gz (${(gzBuf.length / 1024 / 1024).toFixed(2)} MB) + dist/snaps/`,
+      `[build] Wrote dist/foil-notebook-silo.bin.gz (${(siloGz.length / 1024 / 1024).toFixed(2)} MB gzipped)`,
     );
 
     const uiBundle = await buildNotebookUiBundle(nativeWisp, tutorial);
