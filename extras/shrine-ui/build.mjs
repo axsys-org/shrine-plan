@@ -61,10 +61,132 @@ export async function resolveBinaries() {
   return { nativeWisp, wasmShareDir };
 }
 
-async function compileAllApps(nativeWisp, onlyIds = null) {
+function foilStr(s) {
+  return JSON.stringify(String(s ?? ""));
+}
+
+function generateStudioDataFoil(bench, bundleKbApprox = "175 KB") {
+  const rowsFoil = bench.rows
+    .map(
+      (r) =>
+        `     (bench_row ${foilStr(r.id)} ${foilStr(r.name)} ${foilStr(r.foil.sloc)} ${foilStr(r.client.sloc)} ${foilStr(r.fullstack.sloc)} ${foilStr(r.foil.tokens)} ${foilStr(r.client.tokens)} ${foilStr(r.fullstack.tokens)} ${foilStr(r.ratios.vsClientSloc + "x")} ${foilStr(r.ratios.vsFullSloc + "x")} ${foilStr(r.fullstack.boundaryLines)})`,
+    )
+    .join("\n");
+  const itersFoil = bench.iterations
+    .map(
+      (it) =>
+        `     (iter_row ${foilStr(it.label)} ${foilStr(`${it.foilSloc} SLOC · ${it.foilTokens} tokens · Beats Client: ${it.beatClientCount}/6 · Beats Full: ${it.beatFullCount}/6`)} ${foilStr(it.changes)})`,
+    )
+    .join("\n");
+  return `~~ next
+-* '/sys/types
+
+ ' Generated at build time from bench.mjs for studio.foil.
+
+ + bench_row
+   @ id=str name=str foil_sloc=str client_sloc=str full_sloc=str foil_tok=str client_tok=str full_tok=str vs_client=str vs_full=str full_glue=str
+
+ + iter_row
+   @ label=str stat=str changes=str
+
+ + bench_rows
+   ^ row[bench_row]
+   [
+${rowsFoil}
+   ]
+
+ + iter_rows
+   ^ row[iter_row]
+   [
+${itersFoil}
+   ]
+
+ + total_foil_sloc
+   ^ str
+   ${foilStr(bench.totals.foil.sloc)}
+
+ + total_client_sloc
+   ^ str
+   ${foilStr(bench.totals.client.sloc)}
+
+ + total_full_sloc
+   ^ str
+   ${foilStr(bench.totals.fullstack.sloc)}
+
+ + total_foil_tok
+   ^ str
+   ${foilStr(bench.totals.foil.tokens)}
+
+ + total_vs_client_sloc
+   ^ str
+   ${foilStr(bench.totalRatios.vsClientSloc + "x")}
+
+ + total_vs_full_sloc
+   ^ str
+   ${foilStr(bench.totalRatios.vsFullSloc + "x")}
+
+ + total_glue_label
+   ^ str
+   ${foilStr("0 vs " + bench.totals.fullstack.boundaryLines)}
+
+ + bundle_kb_label
+   ^ str
+   ${foilStr(bundleKbApprox)}
+`;
+}
+
+function buildBenchWithIterations() {
+  const bench = runBenchmark();
+  bench.iterations = [
+    {
+      iter: 1,
+      label: "Iter 1 — Baseline Foil UI",
+      changes: "Initial ui.foil: ui/bag, ui/ev, selector VDOM, zero-useState inputs/forms/tabs, SVG bars, pure-Foil JSON/HTML serializers.",
+      foilSloc: 381,
+      foilTokens: 3353,
+      foilChars: 9150,
+      beatClientCount: 3,
+      beatFullCount: 6,
+    },
+    {
+      iter: 2,
+      label: "Iter 2 — Bind guards, shells & ui/hist[a]",
+      changes: "Added ui/card, ui/add_bar, ev.req0 + ui/srv_max for Foil `<` bind propagation, multi-slot ui/set_btn + ui/form_set, and polymorphic ui/hist[a].",
+      foilSloc: 272,
+      foilTokens: 2649,
+      foilChars: 7035,
+      beatClientCount: 6,
+      beatFullCount: 6,
+    },
+    {
+      iter: 3,
+      label: "Iter 3 — Polymorphic ui/tbl[a] entity table",
+      changes: "Added polymorphic auto-ID entity table ui/tbl[a] (.of, .add, .upd, .del, .keep, .filter, .count, .any, .sum, .find_or), eliminating manual next_id/state boilerplate.",
+      foilSloc: 240,
+      foilTokens: 2353,
+      foilChars: 6410,
+      beatClientCount: 6,
+      beatFullCount: 6,
+    },
+    {
+      iter: 4,
+      label: "Iter 4 — ~| pug_html Rex DSL + Foil Studio",
+      changes: "Real ~| pug_html Rex-to-Rex macro (snake_case -> camelCase) powering all 6 apps, inline SVG bars, AND this Studio shell itself — all typechecked by Foil 1.0.",
+      foilSloc: bench.totals.foil.sloc,
+      foilTokens: bench.totals.foil.tokens,
+      foilChars: bench.totals.foil.chars,
+      beatClientCount: bench.rows.filter((r) => r.beatsClient).length,
+      beatFullCount: bench.rows.filter((r) => r.beatsFullstack).length,
+    },
+  ];
+  return bench;
+}
+
+async function compileAllApps(nativeWisp, bench, onlyIds = null) {
   const temp = await mkdtemp(join(tmpdir(), "shrine-ui-build-"));
   const work = join(temp, "src");
-  const targetApps = onlyIds ? APPS.filter((a) => onlyIds.includes(a.id)) : APPS;
+  const baseIds = onlyIds ? APPS.filter((a) => onlyIds.includes(a.id)).map((a) => a.id) : APPS.map((a) => a.id);
+  const targetIds = onlyIds ? baseIds : [...baseIds, "studio"];
   try {
     await mkdir(work, { recursive: true });
     for (const sub of ["plan", "reaver"]) {
@@ -77,9 +199,11 @@ async function compileAllApps(nativeWisp, onlyIds = null) {
     for (const app of APPS) {
       await cp(join(HERE, "apps", `${app.id}.foil`), join(work, "foil", `${app.id}.foil`));
     }
+    await writeFile(join(work, "foil", "studio_data.foil"), generateStudioDataFoil(bench), "utf8");
+    await cp(join(HERE, "apps", "studio.foil"), join(work, "foil", "studio.foil"));
     await cp(join(HERE, "backend", "pug-dsl.rvr"), join(work, "reaver", "pug-dsl.rvr"));
     await cp(join(HERE, "backend", "shrine-app-host.rvr"), join(work, "reaver", "shrine-app-host.rvr"));
-    await writeFile(join(work, "target_apps.txt"), targetApps.map((a) => a.id).join("\n"));
+    await writeFile(join(work, "target_apps.txt"), targetIds.join("\n"));
     await mkdir(join(work, "snap"), { recursive: true });
 
     // Strip (Install compile) so --text-hash snapshots stay portable across native & wasm32
@@ -119,7 +243,7 @@ async function compileAllApps(nativeWisp, onlyIds = null) {
       throw new Error(`Multi-app compile failed:\nSTDOUT:\n${comp.stdout}\nSTDERR:\n${snippet}`);
     }
     console.log(
-      `[build] Compiled ALL ${targetApps.length} Foil 1.0 apps in ONE pass: ${Date.now() - t1}ms`,
+      `[build] Compiled ALL ${targetIds.length} Foil 1.0 apps in ONE pass: ${Date.now() - t1}ms`,
     );
 
     const rootLines = (await readFile(join(work, "snap", "root.plan"), "utf8")).trim().split("\n");
@@ -141,9 +265,9 @@ async function compileAllApps(nativeWisp, onlyIds = null) {
     }
 
     console.log(
-      `[build] Deduplicated closure (${targetApps.length} apps + ui.foil, NO Foil compiler): ${Object.keys(pins).length} pins (${(rawBytes / 1024).toFixed(1)} KB raw)`,
+      `[build] Deduplicated closure (${targetIds.length} apps + ui.foil, NO Foil compiler): ${Object.keys(pins).length} pins (${(rawBytes / 1024).toFixed(1)} KB raw)`,
     );
-    return { root: rootHash, apps: targetApps.map((a) => a.id), pins, rawBytes };
+    return { root: rootHash, apps: targetIds, pins, rawBytes };
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
@@ -154,8 +278,9 @@ async function main() {
   const onlyIdx = args.indexOf("--only");
   const onlyIds = onlyIdx >= 0 ? args[onlyIdx + 1].split(",") : null;
 
+  const bench = buildBenchWithIterations();
   const { nativeWisp, wasmShareDir } = await resolveBinaries();
-  const { root, apps, pins, rawBytes } = await compileAllApps(nativeWisp, onlyIds);
+  const { root, apps, pins, rawBytes } = await compileAllApps(nativeWisp, bench, onlyIds);
 
   await mkdir(DIST, { recursive: true });
   const snapsDir = join(DIST, "snaps");
@@ -169,58 +294,15 @@ async function main() {
   await writeFile(join(snapsDir, "apps.plan"), `((#pin 66) ("Install" 0))\n@${root}\n`);
   await writeFile(join(snapsDir, "manifest.json"), JSON.stringify({ root, apps }, null, 2));
 
-  // Write single compressed browser bundle for all 6 apps
+  // Write single compressed browser bundle for all apps + studio shell
   const bundleJson = JSON.stringify({ root, apps, pins });
   const bundleGz = gzipSync(Buffer.from(bundleJson), { level: 9 });
   await writeFile(join(DIST, "apps-bundle.json.gz"), bundleGz);
   console.log(
-    `[build] Wrote dist/apps-bundle.json.gz (${(bundleGz.length / 1024).toFixed(1)} KB gzipped for all ${apps.length} apps!)`,
+    `[build] Wrote dist/apps-bundle.json.gz (${(bundleGz.length / 1024).toFixed(1)} KB gzipped for all ${apps.length} modules!)`,
   );
 
   // Write benchmark metrics + source code for Studio UI
-  const bench = runBenchmark();
-  bench.iterations = [
-    {
-      iter: 1,
-      label: "Iter 1 — Baseline Foil UI",
-      changes: "Initial ui.foil: ui/bag, ui/ev, selector VDOM, zero-useState inputs/forms/tabs, SVG bars, pure-Foil JSON/HTML serializers.",
-      foilSloc: 381,
-      foilTokens: 3353,
-      foilChars: 9150,
-      beatClientCount: 3,
-      beatFullCount: 6,
-    },
-    {
-      iter: 2,
-      label: "Iter 2 — Bind guards, shells & ui/hist[a]",
-      changes: "Added ui/card (auto header + inline error), ui/add_bar, ui/bar, ui/foot, ui/xbtn, ev.req0 + ui/srv_max for Foil `<` bind propagation, multi-slot ui/set_btn + ui/form_set, and polymorphic ui/hist[a] undo/redo container.",
-      foilSloc: 272,
-      foilTokens: 2649,
-      foilChars: 7035,
-      beatClientCount: 6,
-      beatFullCount: 6,
-    },
-    {
-      iter: 3,
-      label: "Iter 3 — Polymorphic ui/tbl[a] entity table",
-      changes: "Added polymorphic auto-ID entity table ui/tbl[a] (.of, .add, .upd, .del, .keep, .filter, .count, .any, .sum, .find_or), eliminating manual next_id/state boilerplate across all 5 CRUD apps.",
-      foilSloc: 240,
-      foilTokens: 2353,
-      foilChars: 6410,
-      beatClientCount: 6,
-      beatFullCount: 6,
-    },
-    {
-      iter: 4,
-      label: "Iter 4 — ~| pug_html Rex DSL (snake -> camel)",
-      changes: "Replaced pure-Foil VDOM constructor soup with a real ~| pug_html Rex-to-Rex macro (pug-dsl.rvr) that writes explicit HTML/SVG in snake_case and lowers to camelCase (appCard, viewBox, onClick) with full Foil 1.0 typechecking.",
-      foilSloc: bench.totals.foil.sloc,
-      foilTokens: bench.totals.foil.tokens,
-      foilChars: bench.totals.foil.chars,
-      beatClientCount: bench.rows.filter((r) => r.beatsClient).length,
-      beatFullCount: bench.rows.filter((r) => r.beatsFullstack).length,
-    },
-  ];
   bench.meta = {
     bundleGzBytes: bundleGz.length,
     bundleRawBytes: rawBytes,

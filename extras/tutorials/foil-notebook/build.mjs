@@ -24,6 +24,7 @@ import { FOIL_CELL_CONFIGS, REX_INSPECTOR_CELLS } from "./cell-meta.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../../..");
 const REAVER_SRC = join(REPO_ROOT, "src");
+const SHRINE_UI = join(REPO_ROOT, "extras/shrine-ui");
 const TUTORIAL_MD = join(REPO_ROOT, "extras/tutorials/foil.md");
 const DIST = join(HERE, "dist");
 
@@ -328,6 +329,110 @@ function parseTutorialMarkdown(md) {
   return { toc, blocks };
 }
 
+function foilStr(s) {
+  return JSON.stringify(String(s ?? ""));
+}
+
+function generateNbDataFoil(tutorial) {
+  const foilCells = tutorial.blocks.filter((b) => b.type === "foil-cell");
+  const allCells = tutorial.blocks.filter((b) => b.type === "foil-cell" || b.type === "rex-cell");
+  const tocLines = tutorial.toc
+    .map((t) => `     (toc_item ${foilStr(t.id)} ${foilStr(t.title)})`)
+    .join("\n");
+  const cellIds = allCells.map((c) => foilStr(c.id)).join(" ");
+  return `~~ next
+-* '/sys/types
+
+ ' Generated at build time from tutorial.json for notebook_ui.foil.
+
+ + toc_item
+   @ id=str title=str
+
+ + toc_items
+   ^ row[toc_item]
+   [
+${tocLines}
+   ]
+
+ + cell_ids
+   ^ row[str]
+   [${cellIds}]
+
+ + total_foil_cells
+   ^ str
+   ${foilStr(foilCells.length)}
+`;
+}
+
+async function buildNotebookUiBundle(nativeWisp, tutorial) {
+  const temp = await mkdtemp(join(tmpdir(), "foil-nb-ui-build-"));
+  const work = join(temp, "src");
+  try {
+    await mkdir(work, { recursive: true });
+    for (const sub of ["plan", "reaver"]) {
+      await cp(join(REAVER_SRC, sub), join(work, sub), { recursive: true });
+    }
+    await cp(join(REAVER_SRC, "foil", "sys"), join(work, "foil", "sys"), { recursive: true });
+    await mkdir(join(work, "foil", "stdlib"), { recursive: true });
+    await cp(join(REAVER_SRC, "foil", "types.foil"), join(work, "foil", "types.foil"));
+    await cp(join(SHRINE_UI, "foil", "ui.foil"), join(work, "foil", "ui.foil"));
+    await writeFile(join(work, "foil", "nb_data.foil"), generateNbDataFoil(tutorial), "utf8");
+    await cp(join(HERE, "foil", "notebook_ui.foil"), join(work, "foil", "notebook_ui.foil"));
+    await cp(join(SHRINE_UI, "backend", "pug-dsl.rvr"), join(work, "reaver", "pug-dsl.rvr"));
+    await cp(join(SHRINE_UI, "backend", "shrine-app-host.rvr"), join(work, "reaver", "shrine-app-host.rvr"));
+    await writeFile(join(work, "target_apps.txt"), "notebook_ui");
+    await mkdir(join(work, "snap"), { recursive: true });
+
+    const reaverPlanPath = join(work, "plan", "reaver.plan");
+    let reaverPlan = await readFile(reaverPlanPath, "utf8");
+    reaverPlan = reaverPlan
+      .replace("(bplan (Install compiler))", "")
+      .replace('((#pin "B") ("Install" compile))', "")
+      .replace("(Seq (Install compile)\n", "(Seq 0\n");
+    await writeFile(reaverPlanPath, reaverPlan, "utf8");
+
+    const boot = execChecked(nativeWisp, ["--text-hash", "--file-root", work, join(work, "plan"), "reaver", "main"], {
+      cwd: work,
+    });
+    if (boot.status !== 0) throw new Error(`UI Reaver boot failed:\n${boot.stderr}`);
+
+    const t1 = Date.now();
+    const compileInput = `(#bind std (#module std))
+(#import std)
+(#bind h (#module shrine-app-host))
+(Seq (DeepSeq h:compiled-apps (DeepSeq h:ui-to-json (DeepSeq h:ui-to-html (Save (Pin h:main))))) (Recv 0))
+`;
+    const comp = execChecked(nativeWisp, ["--text-hash", "--file-root", work, "snap", "root", "_"], {
+      cwd: work,
+      input: compileInput,
+    });
+    if (!comp.stderr.includes("deadlock")) {
+      const diagMatches = [...comp.stderr.matchAll(/\(0 "in-decl"[\s\S]{0,600}/g)].map((m) => m[0]);
+      const snippet = diagMatches.length > 0 ? diagMatches.join("\n---\n").slice(0, 3500) : comp.stderr.slice(-2500);
+      throw new Error(`notebook_ui.foil compile failed:\n${snippet}`);
+    }
+    const rootLines = (await readFile(join(work, "snap", "root.plan"), "utf8")).trim().split("\n");
+    const rootHash = rootLines.at(-1).match(/^@([1-9A-HJ-NP-Za-km-z]+)$/)?.[1];
+    const pins = {};
+    const pending = [rootHash];
+    let rawBytes = 0;
+    while (pending.length > 0) {
+      const h = pending.pop();
+      if (h in pins) continue;
+      const txt = await readFile(join(work, "snap", `${h}.plan`), "utf8");
+      pins[h] = txt;
+      rawBytes += Buffer.byteLength(txt);
+      for (const m of txt.matchAll(/^@([1-9A-HJ-NP-Za-km-z]+)(?:\s|$)/gm)) pending.push(m[1]);
+    }
+    console.log(
+      `[build] Compiled Foil notebook_ui.foil (~| pug_html): ${Object.keys(pins).length} pins (${(rawBytes / 1024).toFixed(1)} KB raw, ${Date.now() - t1}ms)`,
+    );
+    return { root: rootHash, apps: ["notebook_ui"], pins };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const skipPlan = process.argv.includes("--frontend-only");
   await mkdir(DIST, { recursive: true });
@@ -336,29 +441,42 @@ async function main() {
   console.log(`[build] native wisp: ${nativeWisp}`);
   console.log(`[build] wasm share:  ${wasmShareDir}`);
 
+  // Generate tutorial.json from extras/tutorials/foil.md first (needed by nb_data.foil)
+  const md = await readFile(TUTORIAL_MD, "utf8");
+  const tutorial = parseTutorialMarkdown(md);
+  await writeFile(join(DIST, "tutorial.json"), JSON.stringify(tutorial), "utf8");
+
   if (!skipPlan) {
     const { bundle, foilSources } = await buildPlanBundle(nativeWisp);
     const jsonBuf = Buffer.from(JSON.stringify(bundle), "utf8");
     const gzBuf = gzipSync(jsonBuf, { level: 9 });
     await writeFile(join(DIST, "foil-notebook-bundle.json.gz"), gzBuf);
     await writeFile(join(DIST, "foil-sources.json"), JSON.stringify(foilSources), "utf8");
+    const snapsDir = join(DIST, "snaps");
+    await rm(snapsDir, { recursive: true, force: true });
+    await mkdir(snapsDir, { recursive: true });
+    for (const [h, txt] of Object.entries(bundle.pins)) {
+      await writeFile(join(snapsDir, `${h}.plan`), txt);
+    }
+    await writeFile(join(snapsDir, "nb.plan"), `((#pin 66) ("Install" 0))\n@${bundle.root}\n`);
     console.log(
-      `[build] Wrote dist/foil-notebook-bundle.json.gz (${(gzBuf.length / 1024 / 1024).toFixed(2)} MB)`,
+      `[build] Wrote dist/foil-notebook-bundle.json.gz (${(gzBuf.length / 1024 / 1024).toFixed(2)} MB) + dist/snaps/`,
     );
+
+    const uiBundle = await buildNotebookUiBundle(nativeWisp, tutorial);
+    const uiGz = gzipSync(Buffer.from(JSON.stringify(uiBundle), "utf8"), { level: 9 });
+    await writeFile(join(DIST, "notebook-ui-bundle.json.gz"), uiGz);
+    console.log(`[build] Wrote dist/notebook-ui-bundle.json.gz (${(uiGz.length / 1024).toFixed(1)} KB gzipped)`);
   } else {
-    console.log("[build] --frontend-only: keeping existing PLAN bundle");
+    console.log("[build] --frontend-only: keeping existing PLAN bundles");
   }
 
-  // Copy WASM runtime assets from enki-wasm
+  // Copy WASM runtime assets from enki-wasm + shared protocol.mjs
   await cp(join(wasmShareDir, "wisp.wasm"), join(DIST, "wisp.wasm"));
   await cp(join(wasmShareDir, "jplan-host.mjs"), join(DIST, "jplan-host.mjs"));
   await cp(join(wasmShareDir, "wormhole-table.mjs"), join(DIST, "wormhole-table.mjs"));
   await cp(join(wasmShareDir, "silo-storage.mjs"), join(DIST, "silo-storage.mjs"));
-
-  // Generate tutorial.json from extras/tutorials/foil.md
-  const md = await readFile(TUTORIAL_MD, "utf8");
-  const tutorial = parseTutorialMarkdown(md);
-  await writeFile(join(DIST, "tutorial.json"), JSON.stringify(tutorial), "utf8");
+  await cp(join(SHRINE_UI, "protocol.mjs"), join(DIST, "protocol.mjs"));
 
   // Copy static frontend assets
   const webDir = join(HERE, "web");

@@ -15,6 +15,9 @@
 (#bind context (#module foil-context))
 (#bind bootstrap (#module foil-bootstrap))
 (#bind subject (#module foil-subject))
+(#bind core (#module foil-type-core))
+(#bind host (#module foil-builtins))
+(#bind ca (#module cairn))
 (#bind render (#module foil-render))
 (#bind sast-next (#module foil-sast-next))
 (#bind elab (#module foil-new-elab))
@@ -43,7 +46,13 @@
   (publication:compile pre-base-plan driver:empty-foil-cache))
 (define pre-all-images
   (DeepSeq pre-base-code (Weld (_2 pre-system) (_2 pre-base-code))))
-(define pre-wire-state pre-all-images)
+;; Pre-compute & pin the full TypeWorld for sys/* + stdlib/base ONCE at build time
+;; so runtime cell eval only folds the user cell's single layer (O(cell) vs O(900))!
+(define pre-base-perc
+  (Unpin (_1 (_0 (find (lambda (p) (Equal "stdlib/base" (_0 p))) pre-all-images)))))
+(define pre-world-base
+  (Pin (DeepSeq pre-base-perc (core:world-from-subject (driver:perc-subject pre-base-perc)))))
+(define pre-wire-state [pre-all-images pre-world-base])
 (define pre-wire-report "ok")
 
 ;; --- Request parser (reads mounted virtual file nb_req.txt at runtime) ---
@@ -100,23 +109,71 @@
   (define found (find (lambda (p) (Equal mod-name (_0 p))) (_2 code)))
   (If found (Unpin (_1 (_0 found))) (error ["module not compiled" mod-name])))
 
+;; --- Fast O(imports) compiler builder (avoids O(N^2) vis-aliases!) ---
+
+(define (nb-import-mounts root base layers)
+  (define (level todo seen ranked)
+    (Ifz (Sz todo) ranked
+      (let ((step
+              (foldl
+                (lambda (st pair)
+                  (define lay (_0 pair))
+                  (define spell (_1 pair))
+                  (define key [spell (subject:sut-root lay)])
+                  (If (ca:getax key (_0 st)) st
+                    [(ca:putax key 1 (_0 st))
+                     (Weld (_1 st)
+                       (map (lambda (p) [(Unpin p) root])
+                         (subject:sut-prevs lay)))
+                     (Weld [pair] (_2 st))]))
+                [seen [] ranked] todo)))
+        (level (_1 step) (_0 step) (_2 step)))))
+  (define ranked
+    (level
+      (map (lambda (pair) [(_0 pair) (Weld root (_1 pair))]) (rev layers))
+      (ca:putax [root (subject:sut-root base)] 1 ca:empty-ax)
+      []))
+  (Weld [[base root]] ranked))
+
+(define (mounts-for-perc perc)
+  (define sut (driver:perc-subject perc))
+  (define root (subject:sut-root sut))
+  (define unit (subject:sut-context sut))
+  (define base (host:for-context (context:module-context unit)))
+  (define (find-img mod)
+    (define found (find (lambda (p) (Equal mod (_0 p))) pre-all-images))
+    (If found (driver:perc-subject (Unpin (_1 (_0 found)))) 0))
+  (define direct-layers
+    (foldl (lambda (acc imp)
+      (define lay (find-img (driver:import-module imp)))
+      (Ifz lay acc (snoc [lay (driver:import-prefix imp)] acc)))
+      [] (driver:perc-imports perc)))
+  (define mounts (nb-import-mounts root base direct-layers))
+  (map (lambda (pair) [(subject:sut-root (_0 pair)) (_1 pair)]) mounts))
+
+(define (make-cell-compiler perc)
+  (define sut (driver:perc-subject perc))
+  (define mounts (mounts-for-perc perc))
+  (define world (core:world-from-layer (Unpin pre-world-base) sut))
+  (Up 1 world (elab:compiler-for-mounts mounts sut)))
+
 ;; --- Foil 1.0 (~~ next) expression & doctest evaluator ---
 
 (define (parse-next-rex txt)
   (rex:NormalizeRex (rex:ParseRexFileWith "haskell" txt)))
 
-(define (eval-rex-next sut world rexn)
+(define (eval-rex-next sut comp rexn)
   (define ast (sast-next:parse-val-sast rexn))
-  (define tc (_1 (elab:elab-value (elab:compiler-for-with world sut) ast)))
+  (define tc (_1 (elab:elab-value comp ast)))
   (define ir (lower:lower-tc sut tc))
   (define val (cgen:compile-expr ir))
   (DeepSeq val [val (subject:tc-ty tc)]))
 
-(define (eval-text-next sut world txt)
+(define (eval-text-next sut comp txt)
   (define parsed (Try parse-next-rex txt))
   (If (Eq 1 (Hd parsed))
     (1 ["rex-parse-failed" (_0 parsed)])
-    (Try (eval-rex-next sut world) (_0 parsed))))
+    (Try (eval-rex-next sut comp) (_0 parsed))))
 
 (define (strip-dt-prefix line)
   (define n (Bytes line))
@@ -125,7 +182,7 @@
   (define start (skip-sp 2))
   (LoadVar start (Sub n start) line))
 
-(define (run-doctest-next sut world dt)
+(define (run-doctest-next sut comp dt)
   (define line (Ix 1 dt))
   (define parsed (Try parse-next-rex (strip-dt-prefix line)))
   (If (Eq 1 (Hd parsed))
@@ -133,8 +190,8 @@
     (let ((node (_0 parsed)))
       (If (And (And (IsApp node) (Eq "nest" (Hd node))) (Eq 2 (Sz (_3 node))))
         (let* ((kids (_3 node))
-               (got (Try (eval-rex-next sut world) (_0 kids)))
-               (want (Try (eval-rex-next sut world) (_1 kids))))
+               (got (Try (eval-rex-next sut comp) (_0 kids)))
+               (want (Try (eval-rex-next sut comp) (_1 kids))))
           (cond
             ((Eq 1 (Hd got))  ["error" line (_0 got) 0])
             ((Eq 1 (Hd want)) ["error" line (_0 want) 0])
@@ -162,12 +219,12 @@
            ["got" (json:jq (Ix 3 c))]])) checks))) [] cases))
   (json:jobj [["ok" "true"] ["checks" (json:jarr all-checks)]]))
 
-(define (run-doctests-on-perc perc sut world)
+(define (run-doctests-on-perc perc sut comp)
   (define results
     (foldl (lambda (out lrec)
       (define dts (lore:lore-tests lrec))
       (Weld out (map (lambda (dt)
-        (define r (run-doctest-next sut world dt))
+        (define r (run-doctest-next sut comp dt))
         (define st (_0 r))
         (define line (Ix 1 r))
         (define got-s
@@ -193,8 +250,8 @@
           ["got" (json:jq (Ix 2 r))]
           ["want" (json:jq (Ix 3 r))]])) results))]]))
 
-(define (run-eval-on-perc mod-name sut world expr)
-  (define res (eval-text-next sut world expr))
+(define (run-eval-on-perc mod-name sut comp expr)
+  (define res (eval-text-next sut comp expr))
   (If (Eq 1 (Hd res))
     (failure mod-name (_0 res))
     (let ((val (_0 (_0 res))) (ty (_1 (_0 res))))
@@ -206,20 +263,20 @@
 (define (run-foil-op op mod-name payload)
   (define perc (compile-cell mod-name))
   (define sut (driver:perc-subject perc))
-  (define world (driver:perc-world perc))
   (cond
     ((Equal op "compile")
       (json:jobj [["ok" "true"] ["report" (json:jq (strcat ["Compiled " mod-name]))]]))
     ((Equal op "eval")
-      (run-eval-on-perc mod-name sut world payload))
+      (run-eval-on-perc mod-name sut (make-cell-compiler perc) payload))
     ((Equal op "doctest")
-      (run-doctests-on-perc perc sut world))
+      (run-doctests-on-perc perc sut (make-cell-compiler perc)))
     ((Equal op "tests")
       (run-tests-on-perc perc))
     ((Equal op "run")
-      (let* ((dt (run-doctests-on-perc perc sut world))
+      (let* ((comp (make-cell-compiler perc))
+             (dt (run-doctests-on-perc perc sut comp))
              (ev (If (Eq 0 (Bytes payload)) "null"
-                   (run-eval-on-perc mod-name sut world payload)))
+                   (run-eval-on-perc mod-name sut comp payload)))
              (has-tests (Try (lambda (z)
                           (define out (run-tests-on-perc perc))
                           (DeepSeq out out)) 0))

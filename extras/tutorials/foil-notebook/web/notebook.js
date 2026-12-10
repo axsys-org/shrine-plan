@@ -23,37 +23,158 @@ import { highlightCodeHtml } from "./highlight.mjs";
 import { CodeEditor } from "./editor.mjs";
 import { MarkdownBlock } from "./markdown.mjs";
 import { ValueVisualizer, RexTreeNode, RexCompareView, rexShorthand } from "./renderers.mjs";
+import { parseActionSpec, parseSetSpec } from "./protocol.mjs";
 
-// ── Worker RPC Client ───────────────────────────────────────────────────
+// ── Foil UI VDOM Bridge (for notebook_ui.foil ~| pug_html shell) ────────
 
-const worker = new Worker("./notebook-worker.mjs", { type: "module" });
-const pendingCalls = new Map();
-let reqSeq = 1;
+function parseSelector(sel) {
+  const s = String(sel || "div");
+  const parts = s.match(/([.#]?[^.#]+)/g) || ["div"];
+  let tag = "div";
+  let id = "";
+  const classes = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.startsWith("#")) id = p.slice(1);
+    else if (p.startsWith(".")) classes.push(p.slice(1));
+    else if (i === 0) tag = p;
+  }
+  return { tag, id, className: classes.join(" ") };
+}
 
-function createWorkerBridge(onEvent) {
-  worker.onmessage = (event) => {
-    const msg = event.data;
+function foilNodeToVNode(node, ctx) {
+  if (!node) return null;
+  if (node.t === "txt") return node.s;
+  if (node.t === "frag") return h(Fragment, null, ...(node.k || []).map((c) => foilNodeToVNode(c, ctx)));
+  if (node.t !== "el") return null;
+
+  const { tag, id, className } = parseSelector(node.s);
+  const rawProps = Object.fromEntries(node.p || []);
+  if ("portal" in rawProps && ctx.portals?.[rawProps.portal]) {
+    return ctx.portals[rawProps.portal]({ id, className, rawProps });
+  }
+  const props = {};
+  if (id) props.id = id;
+  if (className) props.className = className;
+
+  const DIRECTIVES = new Set(["onClick", "on-click", "uiSet", "ui-set", "portal"]);
+  for (const [k, v] of Object.entries(rawProps)) {
+    if (DIRECTIVES.has(k)) continue;
+    if (k === "key") props.key = v;
+    else if (k === "disabled" || k === "checked") props[k] = v === "1" || v === "true";
+    else props[k] = v;
+  }
+  const uiSet = rawProps.uiSet ?? rawProps["ui-set"];
+  if (uiSet) {
+    const pairs = parseSetSpec(uiSet);
+    props.onClick = (e) => {
+      if (tag !== "a") e.preventDefault();
+      ctx.setSlots(pairs);
+    };
+  }
+  const onClick = rawProps.onClick ?? rawProps["on-click"];
+  if (onClick) {
+    const spec = parseActionSpec(onClick);
+    props.onClick = (e) => {
+      e.preventDefault();
+      ctx.dispatch(spec.op, spec.arg);
+    };
+  }
+  return h(tag, props, ...(node.k || []).map((c) => foilNodeToVNode(c, ctx)));
+}
+
+const uiWorker = new Worker("./notebook-ui-worker.mjs", { type: "module" });
+let uiReqId = 0;
+const uiPending = new Map();
+const uiReadyPromise = new Promise((resolve, reject) => {
+  uiWorker.onmessage = (ev) => {
+    const msg = ev.data;
     if (!msg) return;
-    if (msg.type === "result") {
-      const resolve = pendingCalls.get(msg.id);
-      if (resolve) {
-        pendingCalls.delete(msg.id);
-        resolve(msg);
+    if (msg.type === "ready") resolve(msg);
+    else if (msg.type === "boot-error") reject(new Error(msg.error));
+    else if (msg.type === "result") {
+      const p = uiPending.get(msg.id);
+      if (p) {
+        uiPending.delete(msg.id);
+        p(msg);
       }
-      onEvent(msg);
-    } else {
-      onEvent(msg);
     }
   };
-  worker.postMessage({ type: "boot" });
+  uiWorker.postMessage({ type: "boot" });
+});
 
-  return (payload) =>
-    new Promise((resolve) => {
-      const id = reqSeq++;
+async function renderNotebookUi(payload) {
+  await uiReadyPromise;
+  const id = ++uiReqId;
+  return new Promise((resolve) => {
+    uiPending.set(id, resolve);
+    uiWorker.postMessage({ type: "render", id, payload });
+  });
+}
+
+// ── Hybrid Cell Compiler Bridge (Native /api/nb fast path + wisp.wasm) ──
+
+function createWorkerBridge(onEvent) {
+  let useNative = false;
+  let wasmWorker = null;
+  const pendingCalls = new Map();
+  let reqSeq = 1;
+
+  function bootWasm() {
+    wasmWorker = new Worker("./notebook-worker.mjs", { type: "module" });
+    wasmWorker.onmessage = (event) => {
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.type === "result") {
+        const resolve = pendingCalls.get(msg.id);
+        if (resolve) {
+          pendingCalls.delete(msg.id);
+          resolve(msg);
+        }
+        onEvent(msg);
+      } else {
+        onEvent(msg);
+      }
+    };
+    wasmWorker.postMessage({ type: "boot" });
+  }
+
+  fetch("/api/nb/status")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((info) => {
+      if (info && info.native) {
+        useNative = true;
+        onEvent({ type: "ready", backend: "Native Wisp", pinCount: 4719, bootMs: 0 });
+      } else {
+        bootWasm();
+      }
+    })
+    .catch(() => bootWasm());
+
+  return async (payload) => {
+    const id = reqSeq++;
+    onEvent({ type: "dispatch-start" });
+    if (useNative) {
+      try {
+        const resp = await fetch("/api/nb", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const msg = await resp.json();
+        onEvent({ type: "result", id, ...msg });
+        return msg;
+      } catch (err) {
+        const msg = { ok: false, elapsedMs: 0, data: { ok: false, error: String(err), diags: [] } };
+        onEvent({ type: "result", id, ...msg });
+        return msg;
+      }
+    }
+    return new Promise((resolve) => {
       pendingCalls.set(id, resolve);
-      onEvent({ type: "dispatch-start" });
-      worker.postMessage({ ...payload, id });
+      wasmWorker.postMessage({ ...payload, id });
     });
+  };
 }
 
 // ── Context ─────────────────────────────────────────────────────────────
@@ -712,187 +833,6 @@ const RexCell = memo(function RexCell({ block }) {
 
 // ── TopBar & Sidebar Components ─────────────────────────────────────────
 
-function TopBar({ onToggleToc, onRunAll, onCancelRunAll, batchProgress, totalCells, passCount }) {
-  const { runtime, theme, toggleTheme } = useContext(NotebookCtx);
-
-  const pillState = runtime.error
-    ? "error"
-    : !runtime.ready
-      ? "loading"
-      : runtime.busyCount > 0
-        ? "busy"
-        : "ready";
-
-  const pillText = runtime.error
-    ? "WASM boot failed"
-    : !runtime.ready
-      ? runtime.statusText
-      : runtime.busyCount > 0
-        ? `Running in wisp.wasm (${runtime.busyCount})…`
-        : `WASM ready · ${runtime.pinCount.toLocaleString()} pins`;
-
-  return h(
-    "header",
-    { className: "topbar" },
-    h(
-      "div",
-      { className: "topbar-left" },
-      h(
-        "button",
-        {
-          type: "button",
-          className: "icon-btn mobile-toc-btn",
-          onClick: onToggleToc,
-          title: "Toggle table of contents",
-          "aria-label": "Toggle table of contents",
-        },
-        "☰",
-      ),
-      h(
-        "a",
-        { className: "brand", href: "#the-foil-tutorial" },
-        h("span", { className: "brand-mark" }, "foil"),
-        h("span", { className: "brand-title" }, "Interactive Notebook"),
-      ),
-      h(
-        "span",
-        { className: "runtime-pill", id: "runtimeStatus", "data-state": pillState },
-        h("span", { className: "status-dot" }),
-        h("span", { id: "runtimeStatusText" }, pillText),
-      ),
-    ),
-    h(
-      "div",
-      { className: "topbar-actions" },
-      batchProgress
-        ? h(
-            "button",
-            { type: "button", className: "btn btn-warn", onClick: onCancelRunAll },
-            `Cancel (${batchProgress.done}/${batchProgress.total})`,
-          )
-        : h(
-            "button",
-            {
-              type: "button",
-              className: "btn btn-subtle",
-              id: "runVisibleBtn",
-              disabled: !runtime.ready,
-              onClick: onRunAll,
-            },
-            `Run All (${passCount}/${totalCells})`,
-          ),
-      h("a", { className: "btn btn-subtle", href: "#scratchpad" }, "Scratchpad"),
-      h(
-        "button",
-        {
-          type: "button",
-          className: "icon-btn",
-          id: "themeToggle",
-          onClick: toggleTheme,
-          title: `Switch to ${theme === "dark" ? "light" : "dark"} theme`,
-          "aria-label": "Toggle light / dark theme",
-        },
-        theme === "dark" ? "☀" : "☾",
-      ),
-    ),
-  );
-}
-
-function Sidebar({ toc, cells, open, onClose, activeHeading, passCount, totalCells }) {
-  const { cellStates } = useContext(NotebookCtx);
-  const [query, setQuery] = useState("");
-  const searchRef = useRef(null);
-
-  useEffect(() => {
-    const onKey = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
-  const q = query.trim().toLowerCase();
-  const fullToc = useMemo(() => [...toc, { level: 2, title: "Scratchpad", id: "scratchpad" }], [toc]);
-
-  const filteredCells = useMemo(() => {
-    if (!q) return [];
-    return cells.filter(
-      (c) =>
-        (c.title || "").toLowerCase().includes(q) ||
-        (c.code || c.defaultSource || "").toLowerCase().includes(q) ||
-        (c.id || "").toLowerCase().includes(q),
-    );
-  }, [cells, q]);
-
-  const filteredToc = useMemo(() => {
-    if (!q) return fullToc;
-    return fullToc.filter((t) => t.title.toLowerCase().includes(q));
-  }, [fullToc, q]);
-
-  return h(
-    "aside",
-    { className: `sidebar ${open ? "open" : ""}`, id: "sidebar", "aria-label": "Table of contents" },
-    h(
-      "div",
-      { className: "sidebar-header" },
-      h("span", { className: "sidebar-kicker" }, "Contents"),
-      h("span", { className: "sidebar-progress", id: "progressSummary" }, `${passCount} / ${totalCells} pass`),
-    ),
-    h(
-      "div",
-      { className: "sidebar-search-wrap" },
-      h("input", {
-        ref: searchRef,
-        type: "search",
-        className: "sidebar-search",
-        value: query,
-        placeholder: "Filter chapters & cells… (⌘K)",
-        onInput: (e) => setQuery(e.target.value),
-      }),
-    ),
-    q && filteredCells.length > 0
-      ? h(
-          "div",
-          { className: "sidebar-matches" },
-          h("div", { className: "sidebar-kicker", style: { padding: "6px 6px 4px" } }, `Matching cells (${filteredCells.length})`),
-          ...filteredCells.map((c) => {
-            const st = cellStates[c.id] || "idle";
-            return h(
-              "a",
-              {
-                key: c.id,
-                className: "toc-link toc-cell-match",
-                href: `#cell-${c.id}`,
-                onClick: onClose,
-              },
-              h("span", { className: `toc-dot state-${st}` }),
-              h("span", null, c.title),
-            );
-          }),
-        )
-      : null,
-    h(
-      "nav",
-      { className: "toc", id: "tocNav" },
-      ...filteredToc.map((item) =>
-        h(
-          "a",
-          {
-            key: item.id,
-            className: `toc-link level-${item.level}${activeHeading === item.id ? " active" : ""}`,
-            href: `#${item.id}`,
-            onClick: onClose,
-          },
-          item.title.replace(/`/g, ""),
-        ),
-      ),
-    ),
-  );
-}
-
 // ── Scratchpad ──────────────────────────────────────────────────────────
 
 const SCRATCHPAD_FOIL = {
@@ -950,12 +890,15 @@ function App() {
 
   const [runtime, setRuntime] = useState({
     ready: false,
+    backend: "wisp.wasm",
     pinCount: 0,
     bootMs: 0,
     busyCount: 0,
-    statusText: "Booting wisp.wasm…",
+    statusText: "Booting Foil runtime…",
     error: null,
   });
+  const [shellVdom, setShellVdom] = useState(null);
+  const shellSeqRef = useRef(0);
 
   const callWorkerRef = useRef(null);
   if (!callWorkerRef.current) {
@@ -966,12 +909,13 @@ function App() {
         setRuntime((r) => ({
           ...r,
           ready: true,
+          backend: msg.backend || "wisp.wasm",
           pinCount: msg.pinCount,
           bootMs: msg.bootMs,
-          statusText: "WASM ready",
+          statusText: msg.backend === "Native Wisp" ? "ready (fast)" : `ready (${msg.bootMs}ms boot)`,
         }));
       } else if (msg.type === "boot-error") {
-        setRuntime((r) => ({ ...r, error: msg.error, statusText: "WASM boot failed" }));
+        setRuntime((r) => ({ ...r, error: msg.error, statusText: "boot failed" }));
       } else if (msg.type === "dispatch-start") {
         setRuntime((r) => ({ ...r, busyCount: r.busyCount + 1 }));
       } else if (msg.type === "result") {
@@ -1071,97 +1015,88 @@ function App() {
     [runtime, cellStates, reportCellState, registerRunner, theme, toggleTheme],
   );
 
+  // Render the outer notebook shell via Foil 1.0 + ~| pug_html (`notebook_ui.foil`)
+  useEffect(() => {
+    const seq = ++shellSeqRef.current;
+    const actions = Object.entries(cellStates).map(([id, st]) => ({
+      now: 0,
+      is_server: 0,
+      op: "set_cell",
+      arg: "",
+      args: [id, st],
+    }));
+    const slots = {
+      theme,
+      toc_open: tocOpen ? "1" : "0",
+      ready: runtime.ready ? "1" : "0",
+      busy: runtime.busyCount > 0 ? "1" : "0",
+      rt_err: runtime.error ? String(runtime.error) : "",
+      rt_status: runtime.busyCount > 0 ? `running (${runtime.busyCount})…` : runtime.statusText,
+      backend: runtime.backend,
+      active_hd: activeHeading,
+      pass_count: String(passCount),
+      batch_done: batchProgress ? String(batchProgress.done) : "",
+      batch_tot: batchProgress ? String(batchProgress.total) : "",
+      batch_pct: batchProgress ? String(Math.round((batchProgress.done / batchProgress.total) * 100)) : "0",
+    };
+    renderNotebookUi({ appId: "notebook_ui", mode: "render", slots, actions }).then((res) => {
+      if (seq === shellSeqRef.current && res.ok && res.data?.vdom) {
+        setShellVdom(res.data.vdom);
+      }
+    });
+  }, [theme, tocOpen, runtime, activeHeading, passCount, batchProgress, cellStates]);
+
+  const articleNode = loadError
+    ? h("div", { className: "diag-box" }, loadError)
+    : tutorial
+      ? h(
+          "article",
+          { className: "notebook-article", id: "notebookRoot" },
+          ...tutorial.blocks.map((block, idx) => {
+            if (block.type === "markdown") return h(MarkdownBlock, { key: `md-${idx}`, text: block.text });
+            if (block.type === "foil-cell") return h(FoilCell, { key: block.id, block });
+            if (block.type === "rex-cell") return h(RexCell, { key: block.id, block });
+            return null;
+          }),
+          h(
+            "section",
+            { className: "scratchpad-section", id: "scratchpad" },
+            h("h2", null, "Interactive Scratchpad"),
+            h(
+              "p",
+              null,
+              "Experiment freely with your own Foil modules and Rex trees directly in ",
+              h("code", null, runtime.backend),
+              ".",
+            ),
+            h(FoilCell, { key: SCRATCHPAD_FOIL.id, block: SCRATCHPAD_FOIL }),
+            h(RexCell, { key: SCRATCHPAD_REX.id, block: SCRATCHPAD_REX }),
+          ),
+        )
+      : null;
+
+  const shellCtx = {
+    setSlots(pairs) {
+      for (const [k, v] of pairs) {
+        if (k === "theme") setTheme(v);
+        else if (k === "toc_open") setTocOpen(v === "1");
+      }
+    },
+    dispatch(op) {
+      if (op === "host:run_all") handleRunAll();
+      else if (op === "host:cancel_all") handleCancelRunAll();
+    },
+    portals: {
+      article: () => articleNode,
+    },
+  };
+
   return h(
     NotebookCtx.Provider,
     { value: ctxValue },
-    h(TopBar, {
-      onToggleToc: () => setTocOpen((v) => !v),
-      onRunAll: handleRunAll,
-      onCancelRunAll: handleCancelRunAll,
-      batchProgress,
-      totalCells: foilCells.length,
-      passCount,
-    }),
-    batchProgress
-      ? h(
-          "div",
-          { className: "batch-progress-bar" },
-          h("div", {
-            className: "batch-progress-fill",
-            style: { width: `${Math.round((batchProgress.done / batchProgress.total) * 100)}%` },
-          }),
-        )
-      : null,
-    h(
-      "div",
-      { className: "layout" },
-      h(Sidebar, {
-        toc: tutorial?.toc || [],
-        cells: allInteractiveCells,
-        open: tocOpen,
-        onClose: () => setTocOpen(false),
-        activeHeading,
-        passCount,
-        totalCells: foilCells.length,
-      }),
-      h(
-        "main",
-        { className: "main", id: "notebookMain" },
-        !runtime.ready || runtime.error
-          ? h(
-              "div",
-              { className: "loading-banner", id: "loadingBanner" },
-              runtime.error
-                ? h("div", { className: "diag-box" }, `Failed to initialize wisp.wasm:\n${runtime.error}`)
-                : h(
-                    Fragment,
-                    null,
-                    h("div", { className: "spinner" }),
-                    h(
-                      "div",
-                      null,
-                      h("strong", null, "Initializing browser Foil compiler"),
-                      h("div", { className: "loading-sub", id: "loadingDetail" }, runtime.statusText),
-                    ),
-                  ),
-            )
-          : null,
-        loadError
-          ? h("div", { className: "diag-box" }, loadError)
-          : tutorial
-            ? h(
-                "article",
-                { className: "notebook-article", id: "notebookRoot" },
-                ...tutorial.blocks.map((block, idx) => {
-                  if (block.type === "markdown") {
-                    return h(MarkdownBlock, { key: `md-${idx}`, text: block.text });
-                  }
-                  if (block.type === "foil-cell") {
-                    return h(FoilCell, { key: block.id, block });
-                  }
-                  if (block.type === "rex-cell") {
-                    return h(RexCell, { key: block.id, block });
-                  }
-                  return null;
-                }),
-                h(
-                  "section",
-                  { className: "scratchpad-section", id: "scratchpad" },
-                  h("h2", null, "Interactive Scratchpad"),
-                  h(
-                    "p",
-                    null,
-                    "Experiment freely with your own Foil modules and Rex trees directly in ",
-                    h("code", null, "wisp.wasm"),
-                    ".",
-                  ),
-                  h(FoilCell, { key: SCRATCHPAD_FOIL.id, block: SCRATCHPAD_FOIL }),
-                  h(RexCell, { key: SCRATCHPAD_REX.id, block: SCRATCHPAD_REX }),
-                ),
-              )
-            : null,
-      ),
-    ),
+    shellVdom
+      ? foilNodeToVNode(shellVdom, shellCtx)
+      : h("div", { className: "loading-banner" }, "Booting Foil 1.0 Notebook UI…"),
   );
 }
 

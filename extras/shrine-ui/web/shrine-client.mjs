@@ -13,6 +13,47 @@
 
 import { h, Fragment, useEffect, useRef, useState } from "./vdom.mjs";
 import { parseActionSpec, parseSetSpec } from "./protocol.mjs";
+import { escapeHtml, highlightCodeHtml } from "./highlight.mjs";
+
+const TS_KW = new Set([
+  "import", "from", "export", "function", "const", "let", "var", "return", "if", "else",
+  "interface", "type", "async", "await", "try", "catch", "new", "true", "false", "null", "void",
+]);
+
+export function highlightTsHtml(source) {
+  return String(source ?? "")
+    .split("\n")
+    .map((line) => {
+      const cIdx = line.indexOf("//");
+      const codePart = cIdx >= 0 ? line.slice(0, cIdx) : line;
+      const commentPart = cIdx >= 0 ? line.slice(cIdx) : "";
+      const re = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|<\/?[A-Za-z][A-Za-z0-9]*|\b\d+\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+      let out = "";
+      let last = 0;
+      for (const m of codePart.matchAll(re)) {
+        out += escapeHtml(codePart.slice(last, m.index));
+        const tok = m[0];
+        if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
+          out += `<span class="hl-string">${escapeHtml(tok)}</span>`;
+        } else if (tok.startsWith("<")) {
+          out += `<span class="hl-jsx">${escapeHtml(tok)}</span>`;
+        } else if (/^\d+$/.test(tok)) {
+          out += `<span class="hl-number">${escapeHtml(tok)}</span>`;
+        } else if (TS_KW.has(tok)) {
+          out += `<span class="hl-kw">${escapeHtml(tok)}</span>`;
+        } else if (/^[A-Z]/.test(tok)) {
+          out += `<span class="hl-type">${escapeHtml(tok)}</span>`;
+        } else {
+          out += escapeHtml(tok);
+        }
+        last = m.index + tok.length;
+      }
+      out += escapeHtml(codePart.slice(last));
+      if (commentPart) out += `<span class="hl-comment">${escapeHtml(commentPart)}</span>`;
+      return out || "&#8203;";
+    })
+    .join("\n");
+}
 
 // ── Shared WASM Worker Bridge ──────────────────────────────────────────
 
@@ -84,7 +125,7 @@ function parseSelector(sel) {
   return { tag, id, className: classes.join(" ") };
 }
 
-function foilNodeToVNode(node, ctx) {
+export function foilNodeToVNode(node, ctx) {
   if (!node) return null;
   if (node.t === "txt") return node.s;
   if (node.t === "frag") {
@@ -101,10 +142,16 @@ function foilNodeToVNode(node, ctx) {
   const getDir = (camel, kebab) => (camel in rawProps ? rawProps[camel] : rawProps[kebab]);
   const hasDir = (camel, kebab) => camel in rawProps || kebab in rawProps;
 
+  // Embedded host portal (e.g. live WASM client panes or code editor overlays)
+  if ("portal" in rawProps && ctx.portals && ctx.portals[rawProps.portal]) {
+    return ctx.portals[rawProps.portal]({ id, className, rawProps });
+  }
+
   // Pass standard HTML/SVG attributes + key
   const DIRECTIVES = new Set([
     "on-click", "onClick", "on-change", "onChange", "on-submit", "onSubmit",
     "ui-bind", "uiBind", "ui-set", "uiSet", "ui-fields", "uiFields", "ui-clear", "uiClear",
+    "portal", "hl",
   ]);
   for (const [k, v] of Object.entries(rawProps)) {
     if (DIRECTIVES.has(k)) continue;
@@ -115,6 +162,21 @@ function foilNodeToVNode(node, ctx) {
     } else {
       props[k] = v;
     }
+  }
+
+  // Declarative syntax-highlighted <pre hl="foil"|"ts">
+  if ("hl" in rawProps) {
+    const rawText = (node.k || [])
+      .map((c) => (c && c.t === "txt" ? c.s : ""))
+      .join("");
+    const html =
+      rawProps.hl === "foil"
+        ? highlightCodeHtml(rawText, { mode: "foil" })
+        : rawProps.hl === "ts"
+          ? highlightTsHtml(rawText)
+          : escapeHtml(rawText);
+    props.dangerouslySetInnerHTML = { __html: html };
+    return h(tag, props);
   }
 
   // Zero-boilerplate client-bound input/textarea/search
