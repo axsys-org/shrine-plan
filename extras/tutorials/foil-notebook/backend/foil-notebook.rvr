@@ -1,13 +1,16 @@
-;;;; Pre-compiled Foil tutorial notebook backend for wisp.wasm.
+;;;; Thin Reaver compiler bridge for the Foil 1.0 Live Notebook backend.
 ;;;;
-;;;; Pre-compiles sys/* + types + stdlib/rex + stdlib/base AND pre-builds the
-;;;; pinned base Subject, Mounts, and NewCompiler (including the 900-entry
-;;;; TypeWorld + import-finder) ONCE at build time.
+;;;; All notebook application logic — wire I/O (ReadFile / Output), request
+;;;; parsing, JSON encoding (/stdlib/json), Act IV Rex inspection, doctest
+;;;; execution, native test-suite execution, and op routing — lives in Foil 1.0
+;;;; (`extras/tutorials/foil-notebook/foil/nb_backend.foil`).
 ;;;;
-;;;; At runtime in wisp.wasm, standard tutorial cells bypass publication
-;;;; preparation, 900-entry mark-mounts, and 900-entry world-from-subject
-;;;; completely — marking, elaborating, and lowering ONLY the cell's own
-;;;; declarations and reusing the elaborated NewCompiler for doctests & eval.
+;;;; This Reaver module ONLY:
+;;;;   1. Pre-compiles sys/*, stdlib/base, stdlib/json, and nb_backend.foil at
+;;;;      build time, plus pre-pins base Subject/Mounts/NewCompiler profiles.
+;;;;   2. Exposes the 4 internal Foil-compiler callbacks (`compiler_ops`) that
+;;;;      Foil cannot yet call directly (compile_cell, eval_rex, render_error,
+;;;;      render_diag) and invokes `nb/main`.
 
 (#bind std (#module std))
 (#import std)
@@ -19,7 +22,6 @@
 (#bind context (#module foil-context))
 (#bind bootstrap (#module foil-bootstrap))
 (#bind subject (#module foil-subject))
-(#bind core (#module foil-type-core))
 (#bind host (#module foil-builtins))
 (#bind ca (#module cairn))
 (#bind render (#module foil-render))
@@ -30,10 +32,8 @@
 (#bind lower (#module foil-lower))
 (#bind cgen (#module codegen))
 (#bind lore (#module foil-lore))
-(#bind json (#module wire-json))
-(#bind rex (#module rex))
 
-;; --- Build-time pre-compilation of sys/* + stdlib/base ---
+;; --- Build-time pre-compilation of sys/* + stdlib/base + nb_backend.foil ---
 
 (define compiler (Pin driver:compile-with))
 (define pre-system-plan
@@ -55,6 +55,19 @@
   (publication:compile pre-base-plan driver:empty-foil-cache))
 (define pre-all-images
   (DeepSeq pre-base-code (Weld (_2 pre-system) (_2 pre-base-code))))
+
+;; Compile our pure Foil 1.0 notebook backend (`nb_backend.foil`) once at build
+;; time against the pre-compiled stdlib images and pin its `nb/main` entry.
+(define pre-backend-plan
+  (source:prepare-publication
+    pre-pub-key compiler (nb-root pre-all-images) pre-all-images (lambda (p) 0) ["nb_backend"]))
+(define pre-backend-code
+  (publication:compile pre-backend-plan driver:empty-foil-cache))
+(define pre-backend-perc
+  (Unpin (_1 (_0 (find (lambda (p) (Equal "nb_backend" (_0 p))) (_2 pre-backend-code))))))
+(define nb-backend-main-pin
+  (Pin (DeepSeq pre-backend-perc
+    (driver:source-entry-val ["main"] (driver:perc-subject pre-backend-perc)))))
 
 ;; Build a canonical compilation context + module unit for notebook cells ("cell")
 ;; so pre-built visibility marks and compilers match the exact cell storage root.
@@ -83,8 +96,7 @@
 (define (build-pre-profile imp-names)
   (define imp-pins
     (foldl (lambda (acc name)
-      (define img-pin (find-pre-image name))
-      (define lay-pin (driver:perc-layer-pin (Unpin img-pin)))
+      (define lay-pin (driver:perc-layer-pin (Unpin (find-pre-image name))))
       (Weld [lay-pin] acc))
       [] imp-names))
   (define prev-pins (snoc (Pin pre-cell-base) imp-pins))
@@ -102,69 +114,15 @@
       (DeepSeq comp
         [(Pin head) (Pin mounts) (Pin comp)]))))
 
-;; Pre-pinned compiler environments for standard notebook cell import profiles:
-;;   1. -* '/stdlib/base  (used by virtually every tutorial cell)
-;;   2. no imports        (scratch cells without stdlib)
-;;   3. -* '/sys/types    (minimal types-only cells)
 (define pre-profile-base  (build-pre-profile ["stdlib/base"]))
 (define pre-profile-empty (build-pre-profile []))
 (define pre-profile-types (build-pre-profile ["sys/types"]))
 
-;; Also keep pre-world-base pinned for the general fallback path.
-(define pre-base-perc
-  (Unpin (_1 (_0 (find (lambda (p) (Equal "stdlib/base" (_0 p))) pre-all-images)))))
-(define pre-world-base
-  (Pin (DeepSeq pre-base-perc (core:world-from-subject (driver:perc-subject pre-base-perc)))))
-
 (define pre-wire-state
-  [pre-all-images pre-cell-unit pre-profile-base pre-profile-empty pre-profile-types pre-world-base])
+  [pre-all-images pre-cell-unit pre-profile-base pre-profile-empty pre-profile-types nb-backend-main-pin])
 (define pre-wire-report "ok")
 
-;; --- Request parser (reads mounted virtual file nb_req.txt at runtime) ---
-
-(define (find-nl s off)
-  (define n (Bytes s))
-  (define (go i)
-    (If (Ge i n) n
-      (If (Eq 10 (Load8 i s)) i (go (Inc i)))))
-  (go off))
-
-(define (parse-req raw)
-  (define n (Bytes raw))
-  (define nl1 (find-nl raw 0))
-  (define op (LoadVar 0 nl1 raw))
-  (define p1 (If (Lt nl1 n) (Inc nl1) n))
-  (define nl2 (find-nl raw p1))
-  (define arg1 (LoadVar p1 (Sub nl2 p1) raw))
-  (define p2 (If (Lt nl2 n) (Inc nl2) n))
-  (define payload (LoadVar p2 (Sub n p2) raw))
-  [op arg1 payload])
-
-;; --- Diagnostics ---
-
-(define (error-module fallback problem)
-  (define tag (render:diag-tag problem))
-  (cond
-    ((Equal tag "foil-in-module") (error-module (Ix 1 problem) (Ix 2 problem)))
-    ((Equal tag "foil-publication-inputs") (error-module fallback (Ix 2 problem)))
-    (else fallback)))
-
-(define (error-inner problem)
-  (If (Equal "foil-publication-inputs" (render:diag-tag problem))
-    (error-inner (Ix 2 problem)) problem))
-
-(define (failure mod problem)
-  (json:jobj
-    [["ok" "false"]
-     ["error" (json:jq (render:diag-text (error-inner problem)))]
-     ["diags" (json:jarr (map (lambda (row)
-       (json:jobj
-         [["module" (json:jq (error-module mod problem))]
-          ["line" (showNat (_0 row))]
-          ["col" (showNat (_1 row))]
-          ["msg" (json:jq (_2 row))]])) (render:diag-rows (error-inner problem))))]]))
-
-;; --- Fast O(cell) compiler path using pre-pinned base profiles ---
+;; --- Fast O(cell) compiler path + general fallback ---
 
 (define (bare-import? imp)
   (define at0 (surf:surf-import-at imp))
@@ -188,35 +146,25 @@
     (ca:putax (Weld pre-cell-root (map (lambda (part) ["ts" part]) (_1 decl))) 1 ax))
     ca:empty-ax (filter driver:mod-decl? decls)))
 
-;; Fast single-cell compile: returns [lowered-sut eval-comp lore-recs]
-(define (compile-cell-fast mod-name rexn sast-nodes imps decls profile)
+(define (compile-cell-fast rexn decls profile)
   (driver:check-declarations decls)
-  (define head-pin (_0 profile))
-  (define mounts-pin (_1 profile))
-  (define comp-pin (_2 profile))
   (define unit (Up 1 (cell-assignments decls) pre-cell-unit))
   (define sut0
     (driver:mark-own-visible decls
-      (subject:set-sut-context unit (Unpin head-pin))))
+      (subject:set-sut-context unit (Unpin (_0 profile)))))
   (DeepSeq sut0 0)
-  (define aliases [(subject:mount-aliases (Unpin mounts-pin) (subject:sut-visible sut0))])
-  (define comp0 (Up 0 sut0 (Up 3 aliases (Unpin comp-pin))))
+  (define aliases [(subject:mount-aliases (Unpin (_1 profile)) (subject:sut-visible sut0))])
+  (define comp0 (Up 0 sut0 (Up 3 aliases (Unpin (_2 profile)))))
   (define comp1 (elab:elab-mod comp0 decls))
   (define mod-sut (elab:compiler-subject comp1))
   (define final (lower:materialize-consts mod-sut))
   (define declared
     (map (lambda (d) (subject:root-path final (Ix 1 d)))
       (filter driver:mod-decl? decls)))
-  (define delta (subject:subject-entry-delta sut0 final))
   (define own-keys
-    (driver:canonical-path-set (Weld declared (map (Ix 0) delta))))
+    (driver:canonical-path-set (Weld declared (map (Ix 0) (subject:subject-entry-delta sut0 final)))))
   (define lowered (force (lower:lower-tc-unit sut0 final own-keys)))
-  ;; Reuse comp1 (which already carries the updated TypeWorld + aliases + brand-cache)
-  ;; with its subject pointed at the lowered cell subject!
-  (define eval-comp (Up 0 lowered comp1))
-  [lowered eval-comp (lore:capture-lore rexn)])
-
-;; --- General fallback compilation path (for custom imports / at= prefixes) ---
+  [lowered (Up 0 lowered comp1) (lore:capture-lore rexn)])
 
 (define (compile-cell-full mod-name)
   (define plan
@@ -226,35 +174,10 @@
   (define found (find (lambda (p) (Equal mod-name (_0 p))) (_2 code)))
   (If found (Unpin (_1 (_0 found))) (error ["module not compiled" mod-name])))
 
-(define (nb-import-mounts root base layers)
-  (define (level todo seen ranked)
-    (Ifz (Sz todo) ranked
-      (let ((step
-              (foldl
-                (lambda (st pair)
-                  (define lay (_0 pair))
-                  (define spell (_1 pair))
-                  (define key [spell (subject:sut-root lay)])
-                  (If (ca:getax key (_0 st)) st
-                    [(ca:putax key 1 (_0 st))
-                     (Weld (_1 st)
-                       (map (lambda (p) [(Unpin p) root])
-                         (subject:sut-prevs lay)))
-                     (Weld [pair] (_2 st))]))
-                [seen [] ranked] todo)))
-        (level (_1 step) (_0 step) (_2 step)))))
-  (define ranked
-    (level
-      (map (lambda (pair) [(_0 pair) (Weld root (_1 pair))]) (rev layers))
-      (ca:putax [root (subject:sut-root base)] 1 ca:empty-ax)
-      []))
-  (Weld [[base root]] ranked))
-
 (define (mounts-for-perc perc)
   (define sut (driver:perc-subject perc))
   (define root (subject:sut-root sut))
-  (define unit (subject:sut-context sut))
-  (define base (host:for-context (context:module-context unit)))
+  (define base (host:for-context (context:module-context (subject:sut-context sut))))
   (define (find-img mod)
     (define found (find (lambda (p) (Equal mod (_0 p))) pre-all-images))
     (If found (driver:perc-subject (Unpin (_1 (_0 found)))) 0))
@@ -263,216 +186,86 @@
       (define lay (find-img (driver:import-module imp)))
       (Ifz lay acc (snoc [lay (driver:import-prefix imp)] acc)))
       [] (driver:perc-imports perc)))
-  (define mounts (nb-import-mounts root base direct-layers))
+  (define mounts (driver:import-mounts root base direct-layers))
   (map (lambda (pair) [(subject:sut-root (_0 pair)) (_1 pair)]) mounts))
 
-(define (compile-cell-any mod-name)
+(define (has-source-entry? path sut)
+  (define key (subject:resolve-source-path path sut))
+  (If (Equal key ["/foil-env/unbound"]) 0
+    (If (subject:get-const key sut) 1 0)))
+
+(define (extract-doctest-lines lore-recs)
+  (foldl (lambda (out lrec)
+    (Weld out (map (lambda (dt) (Ix 1 dt)) (lore:lore-tests lrec))))
+    [] lore-recs))
+
+;; --- The 4 internal compiler callbacks injected into Foil `nb/main` ---
+
+;; 1. compile_cell : str -> nb/compiled_cell
+(define (op-compile-cell mod-name)
   (define src (read-text-file (strcat ["foil/" mod-name ".foil"])))
   (define rexn (source:new-imports (sast:parse-foil-rex src)))
   (define sast-nodes (sast:parse-module-sast 0 rexn))
   (define imps (filter driver:mod-import? sast-nodes))
   (define decls (filter (lambda (r) (Nil (driver:mod-import? r))) sast-nodes))
   (define profile (select-pre-profile imps))
-  (If profile
-    (compile-cell-fast mod-name rexn sast-nodes imps decls profile)
-    (let* ((perc (compile-cell-full mod-name))
-           (sut (driver:perc-subject perc))
-           (mounts (mounts-for-perc perc))
-           (comp (elab:compiler-for-mounts mounts sut)))
-      [sut comp (driver:perc-lore perc)])))
-
-;; --- Foil 1.0 (~~ next) expression & doctest evaluator ---
-
-(define (parse-next-rex txt)
-  (rex:NormalizeRex (rex:ParseRexFileWith "haskell" txt)))
-
-(define (eval-rex-next sut comp rexn)
-  (define ast (sast-next:parse-val-sast rexn))
-  (define tc (_1 (elab:elab-value comp ast)))
-  (define ir (lower:lower-tc sut tc))
-  (define val (cgen:compile-expr ir))
-  (DeepSeq val [val (subject:tc-ty tc)]))
-
-(define (eval-text-next sut comp txt)
-  (define parsed (Try parse-next-rex txt))
-  (If (Eq 1 (Hd parsed))
-    (1 ["rex-parse-failed" (_0 parsed)])
-    (Try (eval-rex-next sut comp) (_0 parsed))))
-
-(define (strip-dt-prefix line)
-  (define n (Bytes line))
-  (define (skip-sp i)
-    (If (And (Lt i n) (Eq 32 (Load8 i line))) (skip-sp (Inc i)) i))
-  (define start (skip-sp 2))
-  (LoadVar start (Sub n start) line))
-
-(define (run-doctest-next sut comp dt)
-  (define line (Ix 1 dt))
-  (define parsed (Try parse-next-rex (strip-dt-prefix line)))
-  (If (Eq 1 (Hd parsed))
-    ["broken" line 0 0]
-    (let ((node (_0 parsed)))
-      (If (And (And (IsApp node) (Eq "nest" (Hd node))) (Eq 2 (Sz (_3 node))))
-        (let* ((kids (_3 node))
-               (got (Try (eval-rex-next sut comp) (_0 kids)))
-               (want (Try (eval-rex-next sut comp) (_1 kids))))
-          (cond
-            ((Eq 1 (Hd got))  ["error" line (_0 got) 0])
-            ((Eq 1 (Hd want)) ["error" line (_0 want) 0])
-            ((Equal (_0 (_0 got)) (_0 (_0 want)))
-              ["pass" line (_0 (_0 got)) (_0 (_0 want))])
-            (else ["fail" line (_0 (_0 got)) (_0 (_0 want))])))
-        ["broken" line 0 0]))))
-
-;; --- Foil cell ops ---
-
-(define (run-tests-on-sut sut)
-  (define cases (driver:source-entry-val ["tests"] sut))
-  (define all-checks
-    (foldl (lambda (acc tc)
-      (define cname (Ix 0 tc))
-      (define cfn (Ix 1 tc))
-      (define checks (cfn 0))
-      (Weld acc (map (lambda (c)
-        (json:jobj
-          [["case" (json:jq cname)]
-           ["name" (json:jq (Ix 0 c))]
-           ["pass" (If (Ix 1 c) "true" "false")]
-           ["want" (json:jq (Ix 2 c))]
-           ["got" (json:jq (Ix 3 c))]])) checks))) [] cases))
-  (json:jobj [["ok" "true"] ["checks" (json:jarr all-checks)]]))
-
-(define (run-doctests-on-sut lore-recs sut comp)
-  (define results
-    (foldl (lambda (out lrec)
-      (define dts (lore:lore-tests lrec))
-      (Weld out (map (lambda (dt)
-        (define r (run-doctest-next sut comp dt))
-        (define st (_0 r))
-        (define line (Ix 1 r))
-        (define got-s
-          (cond
-            ((Equal st "error") (render:diag-text (Ix 2 r)))
-            ((Equal st "broken") "malformed doctest")
-            (else (render:dt-val (Ix 2 r)))))
-        (define want-s
-          (If (Or (Equal st "pass") (Equal st "fail"))
-            (render:dt-val (Ix 3 r))
-            ""))
-        [st line got-s want-s]) dts))) [] lore-recs))
-  (define passed (Sz (filter (lambda (r) (Equal "pass" (_0 r))) results)))
-  (define failed (Sub (Sz results) passed))
-  (json:jobj
-    [["ok" "true"]
-     ["passed" (showNat passed)]
-     ["failed" (showNat failed)]
-     ["cases" (json:jarr (map (lambda (r)
-       (json:jobj
-         [["status" (json:jq (_0 r))]
-          ["expr" (json:jq (Ix 1 r))]
-          ["got" (json:jq (Ix 2 r))]
-          ["want" (json:jq (Ix 3 r))]])) results))]]))
-
-(define (run-eval-on-sut mod-name sut comp expr)
-  (define res (eval-text-next sut comp expr))
-  (If (Eq 1 (Hd res))
-    (failure mod-name (_0 res))
-    (let ((val (_0 (_0 res))) (ty (_1 (_0 res))))
-      (json:jobj
-        [["ok" "true"]
-         ["value" (json:jq (render:dt-val val))]
-         ["type" (json:jq (render:ty-text ty))]]))))
-
-(define (run-foil-op op mod-name payload)
-  (define compiled (compile-cell-any mod-name))
+  (define compiled
+    (If profile
+      (compile-cell-fast rexn decls profile)
+      (let* ((perc (compile-cell-full mod-name))
+             (sut (driver:perc-subject perc)))
+        [sut (elab:compiler-for-mounts (mounts-for-perc perc) sut) (driver:perc-lore perc)])))
   (define sut (_0 compiled))
   (define comp (_1 compiled))
-  (define lore-recs (_2 compiled))
+  (define dt-lines (extract-doctest-lines (_2 compiled)))
+  (define has-tests (has-source-entry? ["tests"] sut))
+  (define cases (If has-tests (driver:source-entry-val ["tests"] sut) []))
+  [[sut comp] dt-lines has-tests cases])
+
+;; 2. eval_rex : any -> rex -> either[any nb/eval_ok]
+(define (op-eval-rex handle rexn)
+  (define sut (_0 handle))
+  (define comp (_1 handle))
+  (define ran
+    (Try (lambda (node)
+      (define ast (sast-next:parse-val-sast node))
+      (define tc (_1 (elab:elab-value comp ast)))
+      (define ir (lower:lower-tc sut tc))
+      (define val (cgen:compile-expr ir))
+      (DeepSeq val [val (render:dt-val val) (render:ty-text (subject:tc-ty tc))]))
+      rexn))
+  (If (Eq 1 (Hd ran))
+    (host:either-err (_0 ran))
+    (host:either-ok (_0 ran))))
+
+;; 3. render_error : str -> any -> nb/err_info
+(define (error-module fallback problem)
+  (define tag (render:diag-tag problem))
   (cond
-    ((Equal op "compile")
-      (json:jobj [["ok" "true"] ["report" (json:jq (strcat ["Compiled " mod-name]))]]))
-    ((Equal op "eval")
-      (run-eval-on-sut mod-name sut comp payload))
-    ((Equal op "doctest")
-      (run-doctests-on-sut lore-recs sut comp))
-    ((Equal op "tests")
-      (run-tests-on-sut sut))
-    ((Equal op "run")
-      (let* ((dt (run-doctests-on-sut lore-recs sut comp))
-             (ev (If (Eq 0 (Bytes payload)) "null"
-                   (run-eval-on-sut mod-name sut comp payload)))
-             (has-tests (Try (lambda (z)
-                          (define out (run-tests-on-sut sut))
-                          (DeepSeq out out)) 0))
-             (tests-json (If (Eq 1 (Hd has-tests)) "null" (_0 has-tests))))
-        (json:jobj
-          [["ok" "true"]
-           ["doctest" dt]
-           ["eval" ev]
-           ["tests" tests-json]])))
-    (else (error ["unknown-op" op]))))
+    ((Equal tag "foil-in-module") (error-module (Ix 1 problem) (Ix 2 problem)))
+    ((Equal tag "foil-publication-inputs") (error-module fallback (Ix 2 problem)))
+    (else fallback)))
 
-;; --- Rex tree inspection for Act IV ---
+(define (error-inner problem)
+  (If (Equal "foil-publication-inputs" (render:diag-tag problem))
+    (error-inner (Ix 2 problem)) problem))
 
-(define (rex-shape-json sh)
-  (If (IsNat sh)
-    (json:jq sh)
-    (If (And (IsApp sh) (Eq "bad" (Hd sh)))
-      (json:jobj [["bad" (json:jq (_0 sh))]])
-      (json:jq "unknown"))))
+(define (op-render-error mod problem)
+  (define inner (error-inner problem))
+  [(error-module mod problem)
+   (render:diag-text inner)
+   (render:diag-rows inner)])
 
-(define (rex-to-json r)
-  (define tag (Hd r))
-  (cond
-    ((Eq tag "leaf")
-      (json:jobj [["tag" (json:jq "leaf")]
-                  ["shape" (rex-shape-json (_1 r))]
-                  ["text" (json:jq (_2 r))]]))
-    ((Eq tag "nest")
-      (json:jobj [["tag" (json:jq "nest")]
-                  ["color" (json:jq (_1 r))]
-                  ["rune" (json:jq (_2 r))]
-                  ["kids" (json:jarr (map rex-to-json (_3 r)))]]))
-    ((Eq tag "juxt")
-      (json:jobj [["tag" (json:jq "juxt")]
-                  ["kids" (json:jarr (map rex-to-json (_1 r)))]]))
-    (else (json:jobj [["tag" (json:jq "other")]]))))
+;; 4. render_diag : any -> str
+(define (op-render-diag problem)
+  (render:diag-text (error-inner problem)))
 
-(define (run-rex-op mode src)
-  (define tree (rex:ParseRexFileWith mode src))
-  (define norm (rex:NormalizeRex tree))
-  (json:jobj
-    [["ok" "true"]
-     ["mode" (json:jq mode)]
-     ["tree" (rex-to-json norm)]
-     ["printed" (json:jq (rex:PrintRex tree))]]))
+(define compiler-ops-pin
+  (Pin [op-compile-cell op-eval-rex op-render-error op-render-diag]))
 
-;; --- Entrypoint ---
-
-(define (main-body args)
-  (define raw (read-text-file "nb_req.txt"))
-  (define req (parse-req raw))
-  (define op (_0 req))
-  (define arg1 (_1 req))
-  (define payload (_2 req))
-  (define res
-    (Try (lambda (z)
-      (define out
-        (If (Equal op "rex")
-          (run-rex-op arg1 payload)
-          (run-foil-op op arg1 payload)))
-      (DeepSeq out out)) 0))
-  (define body
-    (If (Eq 1 (Hd res))
-      (failure arg1 (_0 res))
-      (_0 res)))
-  (Seq (Output (text-to-bignat body)) 0))
-
-;; Keep the outer entry pin minimal (no >31-bit nats) and disable the native P6
-;; compiler immediately before entering main-body, so binary Silo loads in
-;; wisp.wasm always execute on the 64-bit-safe reference evaluator.
-(define main-body-pin (Pin main-body))
+;; Minimal outer entry pin (no >31-bit nats): disables native P6 on wasm32
+;; immediately, then hands full control to Foil 1.0 `nb/main`.
 (define (main args)
-  (Seq (Install 0) ((Unpin main-body-pin) args)))
+  (Seq (Install 0) ((Unpin nb-backend-main-pin) (Unpin compiler-ops-pin))))
 
 (#export main pre-wire-state pre-wire-report)

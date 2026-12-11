@@ -1,0 +1,374 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/json [at=j]
+
+ ' Foil 1.0 Live Notebook Backend — written in Foil 1.0 itself!
+ '
+ ' Owns wire I/O (ReadFile / Output), request parsing, Act IV Rex inspection,
+ ' the doctest runner, the native testing/case runner, eval dispatch,
+ ' diagnostic JSON formatting, and top-level op routing.
+ '
+ ' Only the 4 internal Foil-compiler primitives (compile_cell, eval_rex,
+ ' render_error, render_diag) are injected via `compiler_ops` from the thin
+ ' Reaver bootstrap bridge (`foil-notebook.rvr`).
+
+ + diag_row
+   @ line=nat col=nat msg=str
+
+ + err_info
+   @ mod=str text=str rows=row[diag_row]
+
+ + eval_ok
+   @ raw=any val_str=str ty_str=str
+
+ + compiled_cell
+   @ handle=any doctests=row[str] has_tests=bool cases=row[testing/case]
+
+ + compiler_ops
+   @ compile_cell={\ str ^ compiled_cell}
+     eval_rex={\ any rex ^ either[any eval_ok]}
+     render_error={\ str any ^ err_info}
+     render_diag={\ any ^ str}
+
+ + req
+   @ op=str arg1=str payload=str
+
+ + dt_case
+   @ status=str line=str got=str want=str
+
+ ' --- Wire I/O (bar <-> str over native ReadFile / Output) ---
+
+ + bar_to_str
+   \ b=nat
+   ^ str
+   ? (le b 1) ""
+   = bits | mul 8 (dec (wid b))
+   | str/from_atom (mod b (bex bits))
+
+ + str_to_bar
+   \ s=str
+   ^ nat
+   = atom | str/to_atom s
+   | add atom (bex (mul 8 (wid atom)))
+
+ + read_text_file
+   \ path=str
+   ^ str
+   = ;raw | ReadFile path
+   | bar_to_str raw
+
+ + write_output
+   \ text=str
+   ^ nat
+   = ;done | Output (str_to_bar text)
+   0
+
+ ' --- Request parser (op + LF + arg1 + LF + payload) ---
+
+ + find_nl
+   \ s=str off=nat
+   ^ nat
+   % i=nat off
+   ^ nat
+   ? s.eof(i) s.len
+   ? (eq 10 s.at(i)) i
+   | _ i.inc
+
+ + parse_req
+   \ raw=str
+   ^ req
+   = n   raw.len
+     nl1 | find_nl raw 0
+     op  | raw.slice(0 nl1)
+     p1  (? (lt nl1 n) nl1.inc n)
+     nl2 | find_nl raw p1
+     a1  | raw.slice(p1 (sub nl2 p1))
+     p2  (? (lt nl2 n) nl2.inc n)
+     pl  | raw.slice(p2 (sub n p2))
+   | req op a1 pl
+
+ ' --- Typed JSON constructors over /stdlib/json ---
+
+ + jstr
+   \ s=str
+   ^ j/json
+   | j/json/str s
+
+ + jbool
+   \ b=bool
+   ^ j/json
+   | j/json/boo b
+
+ + jnat
+   \ n=nat
+   ^ j/json
+   | j/json/num ./false n
+
+ + jarr
+   \ xs=row[j/json]
+   ^ j/json
+   | j/json/arr xs
+
+ + jobj
+   \ kvs=row[j/jkv]
+   ^ j/json
+   | j/json/obj kvs
+
+ + kv
+   \ k=str v=j/json
+   ^ j/jkv
+   | j/jkv k v
+
+ ' --- Diagnostics ---
+
+ + failure_json
+   \ ops=compiler_ops mod=str problem=any
+   ^ j/json
+   = info | (ops.render_error) mod problem
+     diags
+       | info.rows.map
+       \ r=diag_row
+       | jobj
+         [ (kv "module" (jstr info.mod))
+           (kv "line" (jnat r.line))
+           (kv "col" (jnat r.col))
+           (kv "msg" (jstr r.msg))
+         ]
+   | jobj
+     [ (kv "ok" (jbool ./false))
+       (kv "error" (jstr info.text))
+       (kv "diags" (jarr diags))
+     ]
+
+ ' --- Act IV: Rex Tree Inspector (100% pure Foil) ---
+
+ + rex_shape_json
+   \ sh=any
+   ^ j/json
+   ? (rex/shape_kind sh)
+     > {./some kind=_} (jstr kind)
+     > ./none
+       ? (rex/shape_error sh)
+         > {./some msg=_} (jobj [(kv "bad" (jstr msg))])
+         > ./none (jstr "unknown")
+
+ + rex_to_json
+   \ r=rex
+   ^ j/json
+   = me (_)
+   ? r
+     > {./leaf span=_ shape=_ text=_}
+       | jobj
+         [ (kv "tag" (jstr "leaf"))
+           (kv "shape" (rex_shape_json shape))
+           (kv "text" (jstr text))
+         ]
+     > {./nest span=_ color=_ rune=_ kids=_}
+       | jobj
+         [ (kv "tag" (jstr "nest"))
+           (kv "color" (jstr color))
+           (kv "rune" (jstr rune))
+           (kv "kids" (jarr kids.map(me)))
+         ]
+     > {./juxt span=_ kids=_}
+       | jobj
+         [ (kv "tag" (jstr "juxt"))
+           (kv "kids" (jarr kids.map(me)))
+         ]
+     | jobj [(kv "tag" (jstr "other"))]
+
+ + run_rex_op
+   \ ops=compiler_ops mode=str src=str
+   ^ j/json
+   ? (rex/parse_with mode src)
+     > {./err problem=_} (failure_json ops mode problem)
+     > {./ok tree=_}
+       = norm    | rex/normalize tree
+         printed | rex/print tree
+       | jobj
+         [ (kv "ok" (jbool ./true))
+           (kv "mode" (jstr mode))
+           (kv "tree" (rex_to_json norm))
+           (kv "printed" (jstr printed))
+         ]
+
+ ' --- Doctest Engine (100% pure Foil) ---
+
+ + strip_dt_prefix
+   ' ?= ((strip_dt_prefix "?= (1 1)") "(1 1)")
+   \ line=str
+   ^ str
+   = n line.len
+   = start
+     % i=nat 2
+     ^ nat
+     ? (and (lt i n) (eq 32 line.at(i))) (_ i.inc)
+     i
+   | line.slice(start (sub n start))
+
+ + run_doctest
+   \ ops=compiler_ops handle=any line=str
+   ^ dt_case
+   ? (rex/parse_with "haskell" (strip_dt_prefix line))
+     > {./err e=_} (dt_case "broken" line "malformed doctest" "")
+     > {./ok raw_tree=_}
+       = node | rex/normalize raw_tree
+       ? node
+         > {./nest span=_ color=_ rune=_ kids=_}
+           ? (not (eq 2 kids.len))
+             | dt_case "broken" line "malformed doctest" ""
+           ? ((ops.eval_rex) handle kids.at(0))
+             > {./err e=_} (dt_case "error" line ((ops.render_diag) e) "")
+             > {./ok got=_}
+               ? ((ops.eval_rex) handle kids.at(1))
+                 > {./err e=_} (dt_case "error" line ((ops.render_diag) e) "")
+                 > {./ok want=_}
+                   = st=str (? (equal[any] got.raw want.raw) "pass" "fail")
+                   | dt_case st line got.val_str want.val_str
+         | dt_case "broken" line "malformed doctest" ""
+
+ + run_doctests
+   \ ops=compiler_ops handle=any lines=row[str]
+   ^ j/json
+   = results
+       | lines.map
+       \ line=str
+       | run_doctest ops handle line
+     passed
+       | (results.filter (\ r=dt_case (equal[str] "pass" r.status))).len
+     failed | sub results.len passed
+     cases_json
+       | results.map
+       \ r=dt_case
+       | jobj
+         [ (kv "status" (jstr r.status))
+           (kv "expr" (jstr r.line))
+           (kv "got" (jstr r.got))
+           (kv "want" (jstr r.want))
+         ]
+   | jobj
+     [ (kv "ok" (jbool ./true))
+       (kv "passed" (jnat passed))
+       (kv "failed" (jnat failed))
+       (kv "cases" (jarr cases_json))
+     ]
+
+ ' --- Native Foil Test Suite Runner (100% pure Foil) ---
+
+ + check_json
+   \ cname=str c=testing/check
+   ^ j/json
+   | jobj
+     [ (kv "case" (jstr cname))
+       (kv "name" (jstr c.name))
+       (kv "pass" (jbool c.pass))
+       (kv "want" (jstr c.want))
+       (kv "got" (jstr c.got))
+     ]
+
+ + force_val
+   ! v
+   \ x=v
+   ^ v
+   | DeepSeq x x
+
+ + run_tests
+   \ ops=compiler_ops cases=row[testing/case]
+   ^ j/json
+   = all_checks
+       % i=nat 0 acc=row[j/json] row[j/json]/empty
+       ^ row[j/json]
+       ? (eq i cases.len) acc
+       = tc  cases.at(i)
+         fn  tc.run
+         ran | Try (\ u=unit (force_val[row[testing/check]] (fn u))) unit/unit
+       ? ran
+         > {./err e=_}
+           = err_chk
+               | jobj
+                 [ (kv "case" (jstr tc.name))
+                   (kv "name" (jstr "runtime error"))
+                   (kv "pass" (jbool ./false))
+                   (kv "want" (jstr "no exception"))
+                   (kv "got" (jstr ((ops.render_diag) e)))
+                 ]
+           | _ i.inc acc.snoc(err_chk)
+         > {./ok chks=_}
+           = mapped | row/map[testing/check j/json] (check_json tc.name) chks
+           | _ i.inc acc.weld(mapped)
+   | jobj
+     [ (kv "ok" (jbool ./true))
+       (kv "checks" (jarr all_checks))
+     ]
+
+ ' --- Foil Expression Evaluator & Cell Op Router (100% pure Foil) ---
+
+ + run_eval
+   \ ops=compiler_ops mod=str handle=any expr=str
+   ^ j/json
+   ? (rex/parse_with "haskell" expr)
+     > {./err e=_} (failure_json ops mod e)
+     > {./ok raw_tree=_}
+       = norm | rex/normalize raw_tree
+       ? ((ops.eval_rex) handle norm)
+         > {./err e=_} (failure_json ops mod e)
+         > {./ok res=_}
+           | jobj
+             [ (kv "ok" (jbool ./true))
+               (kv "value" (jstr res.val_str))
+               (kv "type" (jstr res.ty_str))
+             ]
+
+ + run_foil_op
+   \ ops=compiler_ops op=str mod=str payload=str
+   ^ j/json
+   = cell | (ops.compile_cell) mod
+   ? (equal[str] op "compile")
+     | jobj
+       [ (kv "ok" (jbool ./true))
+         (kv "report" (jstr (str/cat_all ["Compiled " mod])))
+       ]
+   ? (equal[str] op "eval")
+     | run_eval ops mod cell.handle payload
+   ? (equal[str] op "doctest")
+     | run_doctests ops cell.handle cell.doctests
+   ? (equal[str] op "tests")
+     | run_tests ops cell.cases
+   ? (equal[str] op "run")
+     = dt | run_doctests ops cell.handle cell.doctests
+       ev
+         ? (eq 0 payload.len) j/jnull
+         | run_eval ops mod cell.handle payload
+       tests_val
+         ? cell.has_tests (run_tests ops cell.cases)
+         j/jnull
+     | jobj
+       [ (kv "ok" (jbool ./true))
+         (kv "doctest" dt)
+         (kv "eval" ev)
+         (kv "tests" tests_val)
+       ]
+   | jobj
+     [ (kv "ok" (jbool ./false))
+       (kv "error" (jstr (str/cat_all ["unknown-op: " op])))
+       (kv "diags" (jarr row[j/json]/empty))
+     ]
+
+ + dispatch
+   \ ops=compiler_ops r=req
+   ^ j/json
+   ? (equal[str] r.op "rex")
+     | run_rex_op ops r.arg1 r.payload
+   | run_foil_op ops r.op r.arg1 r.payload
+
+ + main
+   \ ops=compiler_ops
+   ^ nat
+   = raw | read_text_file "nb_req.txt"
+     r   | parse_req raw
+     res | Try (\ x=req (force_val (dispatch ops x))) r
+     body_json=j/json
+       ? res
+         > {./err problem=_} (failure_json ops r.arg1 problem)
+         > {./ok out=_} out
+   | write_output (j/show body_json)

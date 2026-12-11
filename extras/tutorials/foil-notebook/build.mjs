@@ -80,7 +80,9 @@ async function buildPlanBundle(nativeWisp) {
     await mkdir(join(work, "foil", "stdlib"), { recursive: true });
     await cp(join(REAVER_SRC, "foil", "types.foil"), join(work, "foil", "types.foil"));
     await cp(join(REAVER_SRC, "foil", "stdlib", "rex.foil"), join(work, "foil", "stdlib", "rex.foil"));
+    await cp(join(REAVER_SRC, "foil", "stdlib", "json.foil"), join(work, "foil", "stdlib", "json.foil"));
     await cp(join(HERE, "backend", "nb-base.foil"), join(work, "foil", "stdlib", "base.foil"));
+    await cp(join(HERE, "foil", "nb_backend.foil"), join(work, "foil", "nb_backend.foil"));
     await cp(join(HERE, "backend", "foil-notebook.rvr"), join(work, "reaver", "foil-notebook.rvr"));
     await mkdir(join(work, "snap"), { recursive: true });
 
