@@ -16,7 +16,7 @@ import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { APPS } from "./bench.mjs";
 import { encodeUiRequest } from "./protocol.mjs";
@@ -41,30 +41,75 @@ const MIME = {
   ".png": "image/png",
 };
 
-function resolveNativeWisp() {
-  if (process.env.WISP && fs.existsSync(process.env.WISP)) return process.env.WISP;
-  const res = spawnSync("nix", ["build", `${REPO_ROOT}#runtime`, "--no-link", "--print-out-paths"], {
-    encoding: "utf8",
+function spawnAsync(cmd, args, opts = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(cmd, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    const maxBuffer = opts.maxBuffer || 16 * 1024 * 1024;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      rejectPromise(err);
+    };
+
+    child.stdout.on("data", (chunk) => {
+      outLen += chunk.length;
+      if (outLen > maxBuffer) return fail(new Error(`${cmd} stdout exceeded maxBuffer`));
+      outChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      errLen += chunk.length;
+      if (errLen > maxBuffer) return fail(new Error(`${cmd} stderr exceeded maxBuffer`));
+      errChunks.push(chunk);
+    });
+    child.on("error", fail);
+    child.on("close", (status) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({
+        status,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
   });
-  if (res.status !== 0) throw new Error(`Failed to resolve native wisp:\n${res.stderr}`);
-  return path.join(res.stdout.trim().split("\n").pop(), "bin", "wisp");
 }
 
-const NATIVE_WISP = resolveNativeWisp();
+let nativeWispPromise = null;
+
+function getNativeWisp() {
+  if (!nativeWispPromise) {
+    nativeWispPromise = (async () => {
+      if (process.env.WISP && fs.existsSync(process.env.WISP)) return process.env.WISP;
+      const res = await spawnAsync("nix", ["build", `${REPO_ROOT}#runtime`, "--no-link", "--print-out-paths"]);
+      if (res.status !== 0) throw new Error(`Failed to resolve native wisp:\n${res.stderr}`);
+      return path.join(res.stdout.trim().split("\n").pop(), "bin", "wisp");
+    })().catch((err) => {
+      nativeWispPromise = null;
+      throw err;
+    });
+  }
+  return nativeWispPromise;
+}
 
 export async function runNativeApp({ appId, mode = "ssr", pending = false, err = "", slots = {}, actions = [] }) {
+  const nativeWisp = await getNativeWisp();
   const dir = await mkdtemp(path.join(tmpdir(), "shrine-srv-"));
   const t0 = performance.now();
   try {
     const reqText = encodeUiRequest({ appId, mode, pending, err, slots, actions });
     await writeFile(path.join(dir, "ui_req.txt"), reqText, "utf8");
-    const res = spawnSync(NATIVE_WISP, ["--text-hash", "--file-root", dir, SNAPS, "apps", "_"], {
+    const res = await spawnAsync(nativeWisp, ["--text-hash", "--file-root", dir, SNAPS, "apps", "_"], {
       cwd: dir,
-      encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
     });
     const ms = Math.round(performance.now() - t0);
-    if (res.error) throw res.error;
     const out = (res.stdout || "").trim();
     const jsonStart = out.indexOf("{");
     if (jsonStart < 0) {
@@ -146,13 +191,21 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function renderSsrPage(appId, ssr) {
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${ssr.title} — Shrine SSR</title>
+  <title>${escapeHtml(ssr.title)} — Shrine SSR</title>
   <link rel="stylesheet" href="/studio.css" />
   <style>
     body { padding: 28px 20px; max-width: 780px; margin: 0 auto; }
@@ -176,7 +229,14 @@ export function createServer() {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", "http://127.0.0.1");
-      const pathname = decodeURIComponent(url.pathname);
+      let pathname;
+      try {
+        pathname = decodeURIComponent(url.pathname);
+      } catch {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Bad Request");
+        return;
+      }
 
       // 1. Real SSR HTML page: GET /app/:id
       const ssrMatch = pathname.match(/^\/app\/([a-z0-9_-]+)$/);
@@ -284,6 +344,7 @@ export function createServer() {
               },
             };
           }
+          const clientReqId = typeof body.clientReqId === "string" ? body.clientReqId : undefined;
           st.actions = nextActions;
           st.version += 1;
           await saveState(appId, st);
@@ -292,6 +353,7 @@ export function createServer() {
             version: st.version,
             actions: st.actions,
             lastOp: candidate.op,
+            clientReqId,
             serverMs: check.serverMs,
           });
           return {
@@ -301,6 +363,7 @@ export function createServer() {
               version: st.version,
               actions: st.actions,
               action: candidate,
+              clientReqId,
               serverMs: check.serverMs,
             },
           };
@@ -328,7 +391,7 @@ export function createServer() {
       // 7. Static files from dist/
       const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       const filePath = path.resolve(DIST, rel);
-      if (!filePath.startsWith(DIST)) {
+      if (filePath !== DIST && !filePath.startsWith(DIST + path.sep)) {
         res.writeHead(403);
         res.end("Forbidden");
         return;
@@ -362,9 +425,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const host = process.env.HOST || "127.0.0.1";
 
   const server = createServer();
-  server.listen(port, host, () => {
+  server.listen(port, host, async () => {
+    const nativeWisp = await getNativeWisp().catch((e) => `(unresolved: ${e.message})`);
     console.log(`[shrine-ui] Isomorphic Shrine Reactive UI server listening at http://${host}:${port}/`);
-    console.log(`[shrine-ui] Native Wisp: ${NATIVE_WISP}`);
+    console.log(`[shrine-ui] Native Wisp: ${nativeWisp}`);
     console.log(`[shrine-ui] Real SSR endpoints: /app/{counter,todos,notes,chat,kanban,poll}`);
   });
 }

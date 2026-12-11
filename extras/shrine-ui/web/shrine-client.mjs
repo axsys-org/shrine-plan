@@ -150,7 +150,8 @@ export function foilNodeToVNode(node, ctx) {
   // Pass standard HTML/SVG attributes + key
   const DIRECTIVES = new Set([
     "on-click", "onClick", "on-change", "onChange", "on-submit", "onSubmit",
-    "ui-bind", "uiBind", "ui-set", "uiSet", "ui-fields", "uiFields", "ui-clear", "uiClear",
+    "ui-bind", "uiBind", "ui-seed", "uiSeed", "ui-set", "uiSet",
+    "ui-fields", "uiFields", "ui-clear", "uiClear",
     "portal", "hl",
   ]);
   for (const [k, v] of Object.entries(rawProps)) {
@@ -182,27 +183,25 @@ export function foilNodeToVNode(node, ctx) {
   // Zero-boilerplate client-bound input/textarea/search
   if (hasDir("uiBind", "ui-bind")) {
     const slot = getDir("uiBind", "ui-bind");
+    if (hasDir("uiSeed", "ui-seed")) {
+      ctx.registerSeed?.(slot, getDir("uiSeed", "ui-seed"));
+    }
     props.value = ctx.getSlot(slot, rawProps.value ?? "");
     props.onInput = (e) => {
       ctx.setSlot(slot, e.target.value);
     };
   }
 
-  // Local client-only slot click mutation (0ms, zero network)
-  if (hasDir("uiSet", "ui-set") && !hasDir("onSubmit", "on-submit")) {
-    const pairs = parseSetSpec(getDir("uiSet", "ui-set"));
+  // Click handler: compose local uiSet and/or shared authoritative onClick
+  const hasUiSetClick = hasDir("uiSet", "ui-set") && !hasDir("onSubmit", "on-submit");
+  const hasOnClick = hasDir("onClick", "on-click");
+  if (hasUiSetClick || hasOnClick) {
+    const pairs = hasUiSetClick ? parseSetSpec(getDir("uiSet", "ui-set")) : null;
+    const spec = hasOnClick ? parseActionSpec(getDir("onClick", "on-click")) : null;
     props.onClick = (e) => {
       e.preventDefault();
-      ctx.setSlots(pairs);
-    };
-  }
-
-  // Shared authoritative action on click (0ms optimistic WASM -> server commit/rollback)
-  if (hasDir("onClick", "on-click")) {
-    const spec = parseActionSpec(getDir("onClick", "on-click"));
-    props.onClick = (e) => {
-      e.preventDefault();
-      ctx.dispatch(spec.op, spec.arg, []);
+      if (pairs) ctx.setSlots(pairs);
+      if (spec) ctx.dispatch(spec.op, spec.arg, []);
     };
   }
 
@@ -221,7 +220,7 @@ export function foilNodeToVNode(node, ctx) {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const shouldClear = getDir("uiClear", "ui-clear") === "1";
+    const clearSpec = (getDir("uiClear", "ui-clear") || "").trim();
     const afterSetRaw = getDir("uiSet", "ui-set");
     const afterSet = afterSetRaw ? parseSetSpec(afterSetRaw) : null;
 
@@ -229,13 +228,11 @@ export function foilNodeToVNode(node, ctx) {
       e.preventDefault();
       const args = fields.map((slot) => ctx.readFieldValue(slot));
       const postLocal = [];
-      if (shouldClear) {
-        // Clear draft slots (keep persistent author slot like "who" if multi-field!)
-        if (fields.length === 1) {
-          postLocal.push([fields[0], ""]);
-        } else {
-          // Clear the last field (e.g. "draft" in ["who", "draft"])
-          postLocal.push([fields[fields.length - 1], ""]);
+      if (clearSpec === "1" || clearSpec === "true") {
+        for (const f of fields) postLocal.push([f, ""]);
+      } else if (clearSpec && clearSpec !== "0" && clearSpec !== "false") {
+        for (const f of clearSpec.split(",").map((s) => s.trim()).filter(Boolean)) {
+          postLocal.push([f, ""]);
         }
       }
       if (afterSet) postLocal.push(...afterSet);
@@ -258,6 +255,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     serverActions: [],
     optimistic: [], // [{ id, action }]
     slots: {},
+    seeds: {},
     err: "",
     renderSeq: 0,
     unmounted: false,
@@ -309,6 +307,15 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     return res;
   }
 
+  function restorePostLocalSlots(st, postLocalSlots, prevSlots) {
+    for (const [k, appliedVal] of postLocalSlots) {
+      if (st.slots[k] === appliedVal) {
+        if (k in prevSlots) st.slots[k] = prevSlots[k];
+        else delete st.slots[k];
+      }
+    }
+  }
+
   async function dispatch(op, arg = "", args = [], postLocalSlots = []) {
     const st = stateRef.current;
     const prevSlots = { ...st.slots };
@@ -331,7 +338,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     // If even client-side Foil validation rejected it (e.g. empty input), don't bother server
     if (optRes?.data?.err) {
       st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
-      st.slots = prevSlots;
+      restorePostLocalSlots(st, postLocalSlots, prevSlots);
       st.err = optRes.data.err;
       log("client-reject", `Client Foil guard rejected "${op}": ${optRes.data.err}`);
       await rerenderWasm("client-guard");
@@ -347,6 +354,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
           op,
           arg: String(arg ?? ""),
           args: (args || []).map(String),
+          clientReqId: tempId,
           delayMs: delayRef.current,
         }),
       });
@@ -356,9 +364,10 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
       st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
 
       if (!resp.ok || !data.ok) {
-        // AUTOMATIC ROLLBACK! Restore canonical server state + surface server error!
+        // AUTOMATIC ROLLBACK! Restore canonical server state, draft slots & surface server error!
         st.serverVersion = data.version ?? st.serverVersion;
         if (Array.isArray(data.actions)) st.serverActions = data.actions;
+        restorePostLocalSlots(st, postLocalSlots, prevSlots);
         st.err = data.error || "Server rejected action";
         log("rollback", `SERVER REJECTED "${op}" (${data.serverMs ?? 0}ms) → rolled back automatically: "${st.err}"`);
         await rerenderWasm("rollback");
@@ -375,6 +384,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     } catch (err) {
       if (st.unmounted) return;
       st.optimistic = st.optimistic.filter((o) => o.id !== tempId);
+      restorePostLocalSlots(st, postLocalSlots, prevSlots);
       st.err = `Network error: ${err.message}`;
       log("rollback", `Network failure → rolled back "${op}"`);
       await rerenderWasm("net-err");
@@ -399,6 +409,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     st.serverActions = [];
     st.optimistic = [];
     st.slots = {};
+    st.seeds = {};
     st.err = "";
     setVdom(null);
 
@@ -412,6 +423,9 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
       es.addEventListener("sync", (ev) => {
         if (cancelled) return;
         const msg = JSON.parse(ev.data);
+        if (msg.clientReqId) {
+          st.optimistic = st.optimistic.filter((o) => o.id !== msg.clientReqId);
+        }
         if (msg.version >= st.serverVersion || msg.reset || msg.init) {
           const changed = msg.version !== st.serverVersion || msg.init || msg.reset;
           st.serverVersion = msg.version;
@@ -445,6 +459,9 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
   }, [appId]);
 
   const ctx = {
+    registerSeed(slot, val) {
+      stateRef.current.seeds[slot] = val;
+    },
     getSlot(slot, fallback) {
       const st = stateRef.current;
       return slot in st.slots ? st.slots[slot] : fallback;
@@ -452,8 +469,7 @@ export function ShrineAppPane({ appId, clientLabel = "Client A", delayMs = 0, on
     readFieldValue(slot) {
       const st = stateRef.current;
       if (slot in st.slots) return st.slots[slot];
-      // Default seeded values (e.g. "who" defaults to "bob" if untouched)
-      if (slot === "who") return "bob";
+      if (slot in st.seeds) return st.seeds[slot];
       return "";
     },
     setSlot(slot, val) {
