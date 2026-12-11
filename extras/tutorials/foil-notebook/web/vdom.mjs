@@ -88,6 +88,7 @@ let pendingEffects = [];
 let pendingLayoutEffects = [];
 const dirtyInstances = new Set();
 let flushScheduled = false;
+let renderPass = 0;
 
 function scheduleInstanceUpdate(inst) {
   if (inst.unmounted) return;
@@ -301,6 +302,15 @@ function patchProps(dom, prevProps, nextProps, isSvg) {
         else dom.className = "";
       } else if (k === "style") {
         dom.removeAttribute("style");
+      } else if (k === "value" && (dom.tagName === "INPUT" || dom.tagName === "TEXTAREA" || dom.tagName === "SELECT")) {
+        dom.value = "";
+        dom.removeAttribute("value");
+      } else if (k === "checked" && dom.tagName === "INPUT") {
+        dom.checked = false;
+        dom.removeAttribute("checked");
+      } else if (!isSvg && (k === "disabled" || k === "readOnly" || k === "multiple" || k === "selected")) {
+        dom[k] = false;
+        dom.removeAttribute(k);
       } else {
         dom.removeAttribute(k);
       }
@@ -441,6 +451,7 @@ function runComponent(inst, vnode) {
   const prevIdx = currentHookIdx;
   currentInst = inst;
   currentHookIdx = 0;
+  inst.lastRenderPass = renderPass;
   let rendered;
   try {
     rendered = fn(vnode.props);
@@ -477,6 +488,7 @@ function mount(vnode, parentDom, beforeNode, parentInst, isSvg) {
     hooks: [],
     consumers: new Set(),
     contextSubs: new Set(),
+    lastRenderPass: 0,
     unmounted: false,
   };
 
@@ -648,10 +660,13 @@ function patch(oldInst, nextVNode, parentDom, beforeNode, parentInst, isSvg) {
   if (nextVNode.type === CONTEXT_PROVIDER) {
     const changed = !Object.is(prevVNode.props.value, nextVNode.props.value);
     oldInst.vnode = nextVNode;
+    const beforePass = ++renderPass;
     oldInst.children = patchChildren(oldInst.children, nextVNode.children, parentDom, beforeNode, oldInst, isSvg);
     if (changed) {
       for (const consumer of oldInst.consumers) {
-        scheduleInstanceUpdate(consumer);
+        if (consumer.lastRenderPass < beforePass) {
+          scheduleInstanceUpdate(consumer);
+        }
       }
     }
     return oldInst;

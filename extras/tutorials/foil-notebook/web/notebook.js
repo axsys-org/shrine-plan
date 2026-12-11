@@ -65,19 +65,14 @@ function foilNodeToVNode(node, ctx) {
     else props[k] = v;
   }
   const uiSet = rawProps.uiSet ?? rawProps["ui-set"];
-  if (uiSet) {
-    const pairs = parseSetSpec(uiSet);
-    props.onClick = (e) => {
-      if (tag !== "a") e.preventDefault();
-      ctx.setSlots(pairs);
-    };
-  }
   const onClick = rawProps.onClick ?? rawProps["on-click"];
-  if (onClick) {
-    const spec = parseActionSpec(onClick);
+  if (uiSet || onClick) {
+    const pairs = uiSet ? parseSetSpec(uiSet) : null;
+    const spec = onClick ? parseActionSpec(onClick) : null;
     props.onClick = (e) => {
-      e.preventDefault();
-      ctx.dispatch(spec.op, spec.arg);
+      if (spec || tag !== "a") e.preventDefault();
+      if (pairs) ctx.setSlots(pairs);
+      if (spec) ctx.dispatch(spec.op, spec.arg);
     };
   }
   return h(tag, props, ...(node.k || []).map((c) => foilNodeToVNode(c, ctx)));
@@ -244,7 +239,9 @@ const FoilCell = memo(function FoilCell({ block }) {
       const data = res.data || {};
       const evalOk = !data.eval || data.eval.ok;
       const dtOk = !data.doctest || data.doctest.failed === 0;
-      const testsOk = !data.tests || data.tests.checks.every((c) => c.pass);
+      const testsOk =
+        !data.tests ||
+        (data.tests.ok !== false && Array.isArray(data.tests.checks) && data.tests.checks.every((c) => c.pass));
       const passed = Boolean(data.ok && evalOk && dtOk && testsOk);
       if (!block.isScratchpad) {
         ctx.reportCellState(block.id, passed ? "pass" : "error");
@@ -281,7 +278,9 @@ const FoilCell = memo(function FoilCell({ block }) {
   else if (data) {
     const evalOk = !data.eval || data.eval.ok;
     const dtOk = !data.doctest || data.doctest.failed === 0;
-    const testsOk = !data.tests || data.tests.checks.every((c) => c.pass);
+    const testsOk =
+      !data.tests ||
+      (data.tests.ok !== false && Array.isArray(data.tests.checks) && data.tests.checks.every((c) => c.pass));
     cellState = data.ok && evalOk && dtOk && testsOk ? "pass" : "error";
   }
 
@@ -362,6 +361,7 @@ const FoilCell = memo(function FoilCell({ block }) {
     // Expandable syntax-highlighted preamble
     showPreamble && block.preamble
       ? h("pre", {
+          key: "preamble",
           className: "preamble-box open hl-pre",
           dangerouslySetInnerHTML: { __html: preambleHtml },
         })
@@ -369,6 +369,7 @@ const FoilCell = memo(function FoilCell({ block }) {
 
     // Live syntax-highlighted code editor
     h(CodeEditor, {
+      key: "editor",
       value: code,
       onChange: handleCodeChange,
       onRun: () => runCell(),
@@ -380,7 +381,7 @@ const FoilCell = memo(function FoilCell({ block }) {
     // Interactive expression bar + quick-try chips
     h(
       "div",
-      { className: "eval-bar" },
+      { key: "eval-bar", className: "eval-bar" },
       h("span", { className: "eval-prompt" }, "❯"),
       h("input", {
         type: "text",
@@ -545,7 +546,16 @@ function FoilOutputBody({ data, preambleLines, onJumpLine }) {
     );
   }
 
-  if (data.tests && Array.isArray(data.tests.checks) && data.tests.checks.length > 0) {
+  if (data.tests && data.tests.ok === false) {
+    sections.push(
+      h(
+        "div",
+        { key: "tests" },
+        h("div", { className: "out-section-label" }, "Test Suite Error"),
+        h("div", { className: "diag-box" }, data.tests.error || "Test suite execution error"),
+      ),
+    );
+  } else if (data.tests && Array.isArray(data.tests.checks) && data.tests.checks.length > 0) {
     const checks = data.tests.checks;
     const passedCount = checks.filter((c) => c.pass).length;
     sections.push(
@@ -1015,11 +1025,11 @@ function App() {
   }, [theme, tocOpen, runtime, activeHeading, passCount, batchProgress, cellStates]);
 
   const articleNode = loadError
-    ? h("div", { className: "diag-box" }, loadError)
+    ? h("div", { key: "article", className: "diag-box" }, loadError)
     : tutorial
       ? h(
           "article",
-          { className: "notebook-article", id: "notebookRoot" },
+          { key: "article", className: "notebook-article", id: "notebookRoot" },
           ...tutorial.blocks.map((block, idx) => {
             if (block.type === "markdown") return h(MarkdownBlock, { key: `md-${idx}`, text: block.text });
             if (block.type === "foil-cell") return h(FoilCell, { key: block.id, block });

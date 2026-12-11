@@ -8,7 +8,7 @@
 
 import http from "node:http";
 import { readFile, stat } from "node:fs/promises";
-import { dirname, extname, join, normalize, resolve } from "node:path";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -50,10 +50,17 @@ async function main() {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-      let rel = decodeURIComponent(url.pathname);
+      let rel;
+      try {
+        rel = decodeURIComponent(url.pathname);
+      } catch {
+        res.writeHead(400, { "content-type": "text/plain" });
+        res.end("Bad Request");
+        return;
+      }
       if (rel === "/" || rel === "") rel = "/index.html";
       const filePath = resolve(DIST, "." + normalize(rel));
-      if (!filePath.startsWith(DIST)) {
+      if (filePath !== DIST && !filePath.startsWith(DIST + sep)) {
         res.writeHead(403, { "content-type": "text/plain" });
         res.end("Forbidden");
         return;

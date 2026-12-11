@@ -36,15 +36,19 @@ export function parsePlanValue(str) {
     if (s[i] === '"') {
       i++;
       let out = "";
-      while (i < s.length && s[i] !== '"') {
-        if (s[i] === '"' && s[i + 1] === '"') {
-          out += '"';
-          i += 2;
+      while (i < s.length) {
+        if (s[i] === '"') {
+          if (s[i + 1] === '"') {
+            out += '"';
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
         } else {
           out += s[i++];
         }
       }
-      if (s[i] === '"') i++;
       return { kind: "atom", text: out, quoted: true };
     }
     const start = i;
