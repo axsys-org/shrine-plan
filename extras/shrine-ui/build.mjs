@@ -319,6 +319,7 @@ async function main() {
     await cp(join(NOTEBOOK_WEB, f), join(DIST, f));
   }
   await cp(join(HERE, "protocol.mjs"), join(DIST, "protocol.mjs"));
+  await cp(join(HERE, "wisp-wasm-host.mjs"), join(DIST, "wisp-wasm-host.mjs"));
 
   // Copy studio web assets if present
   try {

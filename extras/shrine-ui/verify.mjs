@@ -19,6 +19,7 @@ import { gunzipSync } from "node:zlib";
 import { APPS, runBenchmark } from "./bench.mjs";
 import { encodeUiRequest } from "./protocol.mjs";
 import { createServer, runNativeApp } from "./server.mjs";
+import { createWispHost } from "./wisp-wasm-host.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(HERE, "dist");
@@ -28,100 +29,18 @@ async function bootWasmInNode() {
   const wasmBytes = await readFile(path.join(DIST, "wisp.wasm"));
   const bundle = JSON.parse(gunzipSync(await readFile(path.join(DIST, "apps-bundle.json.gz"))).toString("utf8"));
 
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  let instance = null;
-  const u8 = () => new Uint8Array(instance.exports.memory.buffer);
-  const dv = () => new DataView(instance.exports.memory.buffer);
-  const alloc = (bytes, nul = false) => {
-    const p = instance.exports.wisp_alloc(bytes.length + (nul ? 1 : 0));
-    u8().set(bytes, p);
-    if (nul) u8()[p + bytes.length] = 0;
-    return p;
-  };
-  const free = (p, len) => instance.exports.wisp_free(p, len);
-  const mount = (pStr, data) => {
-    const pb = encoder.encode(pStr);
-    const db = typeof data === "string" ? encoder.encode(data) : data;
-    const pp = alloc(pb);
-    const dp = alloc(db);
-    try {
-      const rc = instance.exports.wisp_mount_file(pp, pb.length, dp, db.length, 1n);
-      assert.equal(rc, 0, `wisp_mount_file failed for ${pStr}`);
-    } finally {
-      free(pp, pb.length);
-      free(dp, db.length);
-    }
-  };
-
-  const jplanHost = new JPlanHost(() => instance.exports.memory);
-  const { instance: inst } = await WebAssembly.instantiate(wasmBytes, {
-    enki: jplanHost.imports(),
-    wasi_snapshot_preview1: {
-      args_get: () => 0,
-      args_sizes_get: (a, b) => { dv().setUint32(a, 0, true); dv().setUint32(b, 0, true); return 0; },
-      environ_get: () => 0,
-      environ_sizes_get: (a, b) => { dv().setUint32(a, 0, true); dv().setUint32(b, 0, true); return 0; },
-      clock_time_get: (_id, _p, out) => { dv().setBigUint64(out, BigInt(Date.now()) * 1000000n, true); return 0; },
-      fd_close: () => 0,
-      fd_fdstat_get: () => 8,
-      fd_fdstat_set_flags: () => 0,
-      fd_filestat_get: () => 8,
-      fd_prestat_get: () => 8,
-      fd_prestat_dir_name: () => 8,
-      fd_read: () => 8,
-      fd_seek: () => 8,
-      fd_sync: () => 0,
-      fd_write: (_fd, iovs, len, nw) => {
-        let tot = 0;
-        for (let i = 0; i < len; i++) tot += dv().getUint32(iovs + i * 8 + 4, true);
-        dv().setUint32(nw, tot, true);
-        return 0;
-      },
-      proc_exit: (c) => { throw new Error(`wisp proc_exit(${c})`); },
-      poll_oneoff: () => 52,
-      random_get: (ptr, len) => { u8().fill(42, ptr, ptr + len); return 0; },
-      path_create_directory: () => 8,
-      path_filestat_get: () => 8,
-      path_open: () => 8,
-      path_readlink: () => 8,
-      path_remove_directory: () => 8,
-      path_rename: () => 8,
-      path_symlink: () => 8,
-      path_unlink_file: () => 8,
-    },
-  });
-  instance = inst;
-
-  mount("snap/apps.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n`);
+  const host = await createWispHost(wasmBytes, { JPlanHost, deterministicRandom: true });
+  host.mount("snap/apps.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n`);
   for (const [h, txt] of Object.entries(bundle.pins)) {
-    mount(`snap/${h}.plan`, txt);
+    host.mount(`snap/${h}.plan`, txt);
   }
 
   return function runWasm(payload) {
     const t0 = performance.now();
-    mount("req/ui_req.txt", encodeUiRequest(payload));
-    const rb = encoder.encode("req");
-    const rp = alloc(rb, true);
-    instance.exports.wisp_set_file_root(rp, rb.length);
-    free(rp, rb.length + 1);
-    instance.exports.wisp_set_input(0, 0);
-    instance.exports.wisp_set_emit_top_level(0);
-    instance.exports.wisp_set_now(BigInt(Math.floor(Date.now() / 1000)));
-    const strs = ["snap", "apps", "_"];
-    const ptrs = strs.map((s) => alloc(encoder.encode(s), true));
-    const argv = instance.exports.wisp_alloc(4);
-    try {
-      const rc = instance.exports.wisp_run(ptrs[0], ptrs[1], ptrs[2], 0, argv);
-      assert.equal(rc, 0, `wisp.wasm rc=${rc}`);
-      const out = decoder.decode(
-        u8().slice(instance.exports.wisp_output_ptr(1), instance.exports.wisp_output_ptr(1) + instance.exports.wisp_output_len(1)),
-      );
-      return { data: JSON.parse(out.slice(out.indexOf("{"))), ms: Math.round(performance.now() - t0) };
-    } finally {
-      ptrs.forEach((p, i) => free(p, encoder.encode(strs[i]).length + 1));
-      free(argv, 4);
-    }
+    host.mount("req/ui_req.txt", encodeUiRequest(payload));
+    const { rc, stdout } = host.run({ fileRoot: "req", snapDir: "snap", entry: "apps", arg: "_" });
+    assert.equal(rc, 0, `wisp.wasm rc=${rc}`);
+    return { data: JSON.parse(stdout.slice(stdout.indexOf("{"))), ms: Math.round(performance.now() - t0) };
   };
 }
 

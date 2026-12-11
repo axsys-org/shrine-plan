@@ -21,6 +21,7 @@ import { gzipSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { FOIL_CELL_CONFIGS, REX_INSPECTOR_CELLS } from "./cell-meta.mjs";
 import { MemorySilo } from "./web/memory-silo.mjs";
+import { createWispHost } from "../../shrine-ui/wisp-wasm-host.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../../..");
@@ -47,19 +48,21 @@ function resolveNixStoreOut(attr) {
   return res.stdout.trim().split("\n").pop();
 }
 
-async function resolveBinaries() {
-  let nativeWisp = process.env.WISP;
-  if (!nativeWisp) {
-    const out = resolveNixStoreOut("runtime");
-    nativeWisp = join(out, "bin", "wisp");
+async function resolveBinaries({ needNative = true } = {}) {
+  let nativeWisp = null;
+  if (needNative) {
+    nativeWisp = process.env.WISP;
+    if (!nativeWisp) {
+      const out = resolveNixStoreOut("runtime");
+      nativeWisp = join(out, "bin", "wisp");
+    }
+    await stat(nativeWisp);
   }
   let wasmShareDir = process.env.ENKI_WASM_DIR;
   if (!wasmShareDir) {
     const out = resolveNixStoreOut("runtime-wasm");
     wasmShareDir = join(out, "share", "enki", "browser");
   }
-  // Verify both exist
-  await stat(nativeWisp);
   await stat(join(wasmShareDir, "wisp.wasm"));
   await stat(join(wasmShareDir, "jplan-host.mjs"));
   return { nativeWisp, wasmShareDir };
@@ -439,110 +442,18 @@ async function packClosureToSiloBinary(bundle, wasmShareDir) {
   const wasmBytes = await readFile(join(wasmShareDir, "wisp.wasm"));
   const { JPlanHost } = await import(pathToFileURL(join(wasmShareDir, "jplan-host.mjs")).href);
 
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  let instance = null;
-  const jplanHost = new JPlanHost(() => instance.exports.memory);
-  const silo = new MemorySilo(() => instance.exports.memory);
-  const u8 = () => new Uint8Array(instance.exports.memory.buffer);
-  const dv = () => new DataView(instance.exports.memory.buffer);
+  let host = null;
+  const silo = new MemorySilo(() => host.memory);
+  host = await createWispHost(wasmBytes, { JPlanHost, extraEnki: silo.imports() });
 
-  const { instance: inst } = await WebAssembly.instantiate(wasmBytes, {
-    enki: { ...jplanHost.imports(), ...silo.imports() },
-    wasi_snapshot_preview1: {
-      args_get: () => 0,
-      args_sizes_get: (a, b) => {
-        dv().setUint32(a, 0, true);
-        dv().setUint32(b, 0, true);
-        return 0;
-      },
-      environ_get: () => 0,
-      environ_sizes_get: (a, b) => {
-        dv().setUint32(a, 0, true);
-        dv().setUint32(b, 0, true);
-        return 0;
-      },
-      clock_time_get: (_i, _p, out) => {
-        dv().setBigUint64(out, BigInt(Date.now()) * 1000000n, true);
-        return 0;
-      },
-      fd_close: () => 0,
-      fd_fdstat_get: () => 8,
-      fd_fdstat_set_flags: () => 0,
-      fd_filestat_get: () => 8,
-      fd_prestat_get: () => 8,
-      fd_prestat_dir_name: () => 8,
-      fd_read: () => 8,
-      fd_seek: () => 8,
-      fd_sync: () => 0,
-      fd_write: (_f, iovs, len, nw) => {
-        let tot = 0;
-        for (let i = 0; i < len; i++) tot += dv().getUint32(iovs + i * 8 + 4, true);
-        dv().setUint32(nw, tot, true);
-        return 0;
-      },
-      proc_exit: (c) => {
-        throw new Error(`wisp proc_exit(${c})`);
-      },
-      poll_oneoff: () => 52,
-      random_get: (p, l) => {
-        crypto.getRandomValues(u8().subarray(p, p + l));
-        return 0;
-      },
-      path_create_directory: () => 8,
-      path_filestat_get: () => 8,
-      path_open: () => 8,
-      path_readlink: () => 8,
-      path_remove_directory: () => 8,
-      path_rename: () => 8,
-      path_symlink: () => 8,
-      path_unlink_file: () => 8,
-    },
-  });
-  instance = inst;
-
-  const alloc = (bytes, nul = false) => {
-    const p = instance.exports.wisp_alloc(bytes.length + (nul ? 1 : 0));
-    u8().set(bytes, p);
-    if (nul) u8()[p + bytes.length] = 0;
-    return p;
-  };
-  const free = (p, n) => instance.exports.wisp_free(p, n);
-  const mount = (path, text) => {
-    const pb = encoder.encode(path);
-    const db = encoder.encode(text);
-    const pp = alloc(pb);
-    const dp = alloc(db);
-    try {
-      const rc = instance.exports.wisp_mount_file(pp, pb.length, dp, db.length, 1n);
-      if (rc !== 0) throw new Error(`wisp_mount_file failed for ${path}`);
-    } finally {
-      free(pp, pb.length);
-      free(dp, db.length);
-    }
-  };
-
-  mount("snap/seed.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n((#pin 66) ("Save" _))\n`);
+  host.mount("snap/seed.plan", `((#pin 66) ("Install" 0))\n@${bundle.root}\n((#pin 66) ("Save" _))\n`);
   for (const [h, txt] of Object.entries(bundle.pins)) {
-    mount(`snap/${h}.plan`, txt);
+    host.mount(`snap/${h}.plan`, txt);
   }
-  instance.exports.wisp_set_persistent_store(1);
-  instance.exports.wisp_set_input(0, 0);
-  instance.exports.wisp_set_emit_top_level(0);
-  const strs = ["snap", "seed", ""];
-  const ptrs = strs.map((s) => alloc(encoder.encode(s), true));
-  const argv = instance.exports.wisp_alloc(4);
-  try {
-    const rc = instance.exports.wisp_run(ptrs[0], ptrs[1], ptrs[2], 0, argv);
-    if (rc !== 0) {
-      const errPtr = instance.exports.wisp_error_ptr();
-      const errLen = instance.exports.wisp_error_len();
-      const err = decoder.decode(u8().slice(errPtr, errPtr + errLen));
-      throw new Error(`Binary Silo seed failed (rc=${rc}): ${err}`);
-    }
-  } finally {
-    ptrs.forEach((p, i) => free(p, encoder.encode(strs[i]).length + 1));
-    free(argv, 4);
+  host.instance.exports.wisp_set_persistent_store(1);
+  const { rc, stderr } = host.run({ snapDir: "snap", entry: "seed", arg: "" });
+  if (rc !== 0) {
+    throw new Error(`Binary Silo seed failed (rc=${rc}): ${stderr}`);
   }
 
   const bin = silo.encodeBinary();
@@ -556,8 +467,8 @@ async function main() {
   const skipPlan = process.argv.includes("--frontend-only");
   await mkdir(DIST, { recursive: true });
 
-  const { nativeWisp, wasmShareDir } = await resolveBinaries();
-  console.log(`[build] native wisp: ${nativeWisp}`);
+  const { nativeWisp, wasmShareDir } = await resolveBinaries({ needNative: !skipPlan });
+  if (nativeWisp) console.log(`[build] native wisp: ${nativeWisp}`);
   console.log(`[build] wasm share:  ${wasmShareDir}`);
 
   // Generate tutorial.json from extras/tutorials/foil.md first (needed by nb_data.foil)
@@ -592,6 +503,7 @@ async function main() {
   await cp(join(wasmShareDir, "wormhole-table.mjs"), join(DIST, "wormhole-table.mjs"));
   await cp(join(wasmShareDir, "silo-storage.mjs"), join(DIST, "silo-storage.mjs"));
   await cp(join(SHRINE_UI, "protocol.mjs"), join(DIST, "protocol.mjs"));
+  await cp(join(SHRINE_UI, "wisp-wasm-host.mjs"), join(DIST, "wisp-wasm-host.mjs"));
 
   // Copy static frontend assets
   const webDir = join(HERE, "web");
