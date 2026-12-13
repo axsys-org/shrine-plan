@@ -55,7 +55,7 @@ class MountTests(unittest.TestCase):
             if marker:
                 old.unlink()
         status = self.root / 'io/eden/status'
-        for phase in ('saved', 'ready'):
+        for phase in ('saved', 'ready', 'failed'):
             status.write_text(phase)
             self.assertTrue(launcher.held_world(self.root))
         status.write_text('')

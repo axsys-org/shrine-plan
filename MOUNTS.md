@@ -25,19 +25,20 @@ a world and resume it on later launches. `--mount NAME` adds a source
 folder to that world. A mount can also be added to an existing world.
 
 Fresh boot and resume use the same startup protocol. Eden prepares the
-namespace, checkpoints the continuation with `Save`, starts the feet and
-services, then commits the ready phase. The record at `/<node>/io/eden`
-holds the world's `/phase`. The launcher sees the same progression through
-a single file, `io/eden/status`, containing just `saved` or `ready`. If a
-service fails after the checkpoint, the next launch resumes that checkpoint.
+namespace and checkpoints the continuation with `Save`. The world's
+`/phase` at `/<node>/io/eden` starts at `saved`. Once the feet and services
+start, Eden commits `ready`. If a service throws during startup, Eden
+commits `failed` so the launcher can exit even if HTTP is listening.
+The launcher reads the phase from one file, `io/eden/status`. The next
+launch can resume the checkpoint in any of these phases.
 A ready world may still have scans in flight. Each folder reports its own
 publication status under `/<node>/io/fs`.
 
 On resume the saved continuation sends one `EDEN-HOST` line over stdout.
 Its space-separated fields report the node, the port from `/<node>/io/http`, and
-the filesystem records that need host preparation. The parent replies on
-stdin with one JSON array of `[name, arguments]` pairs for this process.
-The launcher checks explicit node and port options against that reply.
+the filesystem records that need host preparation. The launcher checks
+explicit node and port options against those fields, then replies on stdin
+with one JSON array of `[name, arguments]` pairs for this process.
 No host arguments enter the checkpoint. Later writes are saved before
 acknowledgement.
 

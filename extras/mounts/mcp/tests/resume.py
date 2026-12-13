@@ -257,11 +257,11 @@ def prepare(root, work, check, cleanup, context):
             world.boot(fail_start=True)
             raise AssertionError('Expected the fixture service to refuse startup')
         except RuntimeError:
-            expect('service startup failed before the launcher wrote its world record',
+            expect('the service reported the requested startup failure',
                    'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
         finally:
             world.stop()
-        expect('the retry saved the world before the service failed', (changed / 'io/eden/status').read_text(), 'saved')
+        expect('service failure is visible and resumable', (changed / 'io/eden/status').read_text(), 'failed')
         world.boot()
         expect('the prepared root resumes after a failed first service start',
                'EDEN-RESUMED' in (changed / 'out.log').read_text(), True)

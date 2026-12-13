@@ -102,7 +102,8 @@ hand.
 
 Eden checkpoints the prepared root before starting actors. The world
 records its phase at `/<node>/io/eden` and reports it through one
-`io/eden/status` file. A failed service start leaves a resumable checkpoint.
+`io/eden/status` file. After `saved`, service startup reports `ready` or
+`failed`. Either outcome leaves a resumable checkpoint.
 The saved continuation reads its HTTP configuration and filesystem
 registrations from the namespace and asks the host for this process's
 arguments. See [Starting a world](../../MOUNTS.md#starting-a-world).

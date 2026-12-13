@@ -106,8 +106,9 @@ installation and service startup.
 
 With `x/eden --world DIR`, Eden checkpoints the prepared namespace before
 starting services. The world's phase at `/<node>/io/eden` advances from
-`saved` to `ready`. See [Starting a world](../MOUNTS.md#starting-a-world)
-for the host handshake and recovery behavior.
+`saved` to `ready` on success. If a service fails to start, the phase
+becomes `failed` and the next launch retries from the checkpoint. See
+[Starting a world](../MOUNTS.md#starting-a-world) for the host handshake.
 
 Resume launches that saved code and namespace and opens the launcher's mounts
 in it: a mount the world does not hold is added, and a changed `mount.json`
