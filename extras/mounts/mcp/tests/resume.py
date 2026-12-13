@@ -250,7 +250,7 @@ def prepare(root, work, check, cleanup, context):
             output = (changed / 'out.log').read_text()
             expect('initial source compilation failed through the hand', 'Initial mount publication failed' in output, True)
             expect('invalid initial publication starts no HTTP foot', 'HTTP foot listening' in output, False)
-            expect('a world that failed before it was saved does not say it is saved', (changed / 'io/eden/world').exists(), False)
+            expect('a world that failed before it was saved does not say it is saved', (changed / 'io/eden/status').exists(), False)
         finally:
             world.stop()
         try:
@@ -261,7 +261,7 @@ def prepare(root, work, check, cleanup, context):
                    'Restart probe requested failure' in (changed / 'out.log').read_text(), True)
         finally:
             world.stop()
-        expect('the retry saved the world before the service failed', json.loads((changed / 'io/eden/world').read_text())['mounts'], ['mcp', 'probe'])
+        expect('the retry saved the world before the service failed', (changed / 'io/eden/status').read_text(), 'saved')
         world.boot()
         expect('the prepared root resumes after a failed first service start',
                'EDEN-RESUMED' in (changed / 'out.log').read_text(), True)

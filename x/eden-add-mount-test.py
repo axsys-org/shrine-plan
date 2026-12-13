@@ -1,6 +1,6 @@
 """A mount is a record of the world: a start adds a mount to a kept world and takes a changed descriptor.
 
-Set WISP and run this file. It keeps one disposable world and starts it three times.
+Set WISP and run this file. It keeps one disposable world and starts it four times.
 """
 import importlib.util
 import json
@@ -27,7 +27,7 @@ class AddMountTest(unittest.TestCase):
             for name in ('probe', 'mcp'):
                 shutil.copytree(ROOT / 'extras/mounts' / name, extras / 'mounts' / name)
             world = harness.World(Path(temporary) / 'world', harness.free_port(), ('probe',), extras=extras)
-            said = world.directory / 'io/eden/world'
+            status = world.directory / 'io/eden/status'
             try:
                 world.boot()
                 self.assertEqual(world.put('make', HOME + '/kept', 7), 200)
@@ -37,8 +37,11 @@ class AddMountTest(unittest.TestCase):
                 # A mount named at a later start is added. The world keeps what it had.
                 world.mounts = ('mcp',)
                 world.boot()
-                # The world says what it holds, in its own folder.
-                self.assertEqual(json.loads(said.read_text()), {'node': '/' + NODE, 'port': world.port, 'mounts': ['probe', 'mcp']})
+                self.assertEqual(status.read_text(), 'ready')
+                self.assertFalse((world.directory / 'io/eden/world').exists())
+                self.assertFalse((world.directory / 'io/eden/ready').exists())
+                self.assertIn('ready', json.dumps(world.tool('read', path=f'/{NODE}/io/eden', care='x')))
+                self.assertIn('probe.foil', json.dumps(world.tool('read', path=f'/{NODE}/tap/probe', care='y')))
                 self.assertEqual(world.read(HOME + '/kept')[0], 200)
                 held = world.tool('read', path=f'/{NODE}/io/fs/mcp', care='x')
                 self.assertIn('mcp_mount', json.dumps(held))
@@ -54,6 +57,13 @@ class AddMountTest(unittest.TestCase):
                 self.assertEqual(world.read(HOME + '/kept')[0], 200)
                 held = world.tool('read', path=f'/{NODE}/io/fs/probe', care='x')
                 self.assertIn('taken at this start', json.dumps(held))
+                world.stop()
+
+                # The published applications and their routes survive detaching the source.
+                (extras / 'mounts').rename(extras / 'offline')
+                world.boot()
+                self.assertEqual(world.read(HOME + '/kept')[0], 200)
+                self.assertIn('probe.foil', json.dumps(world.tool('read', path=f'/{NODE}/tap/probe', care='y')))
             finally:
                 world.stop()
 

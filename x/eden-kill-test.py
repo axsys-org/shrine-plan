@@ -60,7 +60,9 @@ class World:
         deadline = started + 1600
         while time.monotonic() < deadline:
             if self.launcher.poll() is not None:
-                raise RuntimeError(f'launcher exited {self.launcher.returncode}: {log.read_text()[-3000:]}')
+                runtime_log = self.directory / 'out.log'
+                detail = runtime_log.read_text(errors='replace')[-3000:] if runtime_log.is_file() else ''
+                raise RuntimeError(f'launcher exited {self.launcher.returncode}: {log.read_text()[-3000:]}\n{detail}')
             if 'Eden: http://' in log.read_text(errors='replace'):
                 try:
                     self.read('/' + self.node)

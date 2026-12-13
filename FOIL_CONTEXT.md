@@ -985,9 +985,10 @@ Incomplete cascades and unsupported outbound moves reject atomically.
 The filesystem foot submits scan data through `fs_scan`. Fresh bootstrap
 registers source mounts, installs the compiler hand, then submits initial scans
 through that same path. Every mount must publish successfully before application
-installation or services start. The world saves the prepared root and then
-writes `io/eden/world` in its own folder. A start that stopped before that file
-was written retries from scratch; a world with the file resumes. Editor rescans use `source_control`.
+installation or services start. The adapter installs sibling files and pinned
+dependencies as a single y-versioned tape under `/<node>/tap`. See
+[the boot protocol](MOUNTS.md#starting-a-world) for how the prepared
+root resumes with fresh host arguments. Editor rescans use `source_control`.
 Privileged runtime replacement uses the separate `runtime_reload` capability.
 
 Run `x/check foil:tests/helm foil:tests/http_foot` and

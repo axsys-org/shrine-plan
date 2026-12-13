@@ -35,7 +35,7 @@ def catalog(root):
             for path in sorted((Path(root).resolve() / 'mounts').glob('*/mount.json'))}
 
 
-def select(root, names):
+def select(root, names, *, installed=()):
     """The mounts that a launch prepares on the host, a dependency before its consumer."""
     available = catalog(root)
     active, order = [], []
@@ -45,6 +45,8 @@ def select(root, names):
         if any(m.name == name for m in order):
             return
         if name not in available:
+            if name in installed:
+                return  # The world can resolve this tape without its former folder.
             raise ValueError(f'Unknown mount: {name}')
         active.append(name)
         for dependency in available[name].manifest.get('dependencies', []):
@@ -97,5 +99,8 @@ def file_mounts(source, extras, io):
     """The runtime's file table: the kernel sources, the mounts, and the world's
     own folder. Each is read where it is; nothing is copied."""
     table = [('/' + folder.name, folder) for folder in sorted(Path(source).iterdir()) if folder.is_dir()]
-    table += [('/mounts', Path(extras) / 'mounts'), ('/io', io)]
+    folders = Path(extras) / 'mounts'
+    if folders.is_dir():
+        table.append(('/mounts', folders))
+    table.append(('/io', io))
     return [part for path, folder in table for part in ('--file-mount', f'{path}={folder}')]

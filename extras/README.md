@@ -89,8 +89,10 @@ inside its own HTTP hook. Its host `validate` hook uses Explorer's
 `workspace_manifest.py` schema checks. Eden has no workspace flag or implicit
 workspace registration, installation, or route expansion.
 
-Mount records and captured sources live under `/<node>/io/fs/<name>`. Definitions
-remain under `/lib` and `/gov`; installed instances remain separate. Rescans
+The filesystem adapter stages files under `/<node>/io/fs/<name>`.
+The compiler reads the accepted tape at `/<node>/tap/<name>` at one
+y case with versioned dependency paths. Definitions remain under
+`/lib` and `/gov`. Installed instances remain separate. Rescans
 publish valid candidate outputs atomically and retain the last successful output
 on failure. Activation runs only on fresh boot. Existing instances and direct
 HTTP handler closures remain pinned until explicitly installed or reloaded.
@@ -102,11 +104,10 @@ initial scans through the same admission and publication path used by the
 filesystem foot. Each mount must publish successfully before application
 installation and service startup.
 
-With `x/eden --world DIR`, the world saves the prepared namespace and then
-writes `io/eden/world` in its own folder, before it starts actors. The file
-holds the world's name, its HTTP port and its mounts. A folder with that file
-is a saved world, and the next launch resumes it. A start that stopped before
-the file was written is built again. The launcher keeps no record of its own.
+With `x/eden --world DIR`, Eden checkpoints the prepared namespace before
+starting services. The world's phase at `/<node>/io/eden` advances from
+`saved` to `ready`. See [Starting a world](../MOUNTS.md#starting-a-world)
+for the host handshake and recovery behavior.
 
 Resume launches that saved code and namespace and opens the launcher's mounts
 in it: a mount the world does not hold is added, and a changed `mount.json`

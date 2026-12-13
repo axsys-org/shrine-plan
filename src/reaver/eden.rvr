@@ -5,15 +5,11 @@
 ;;;; Namespace chunks supply fresh-world data; eden/boot adds executable
 ;;;; bindings and commits them together. Resume and reload do not reapply seeds.
 ;;;;
-;;;; A mount is a record of the world. The record holds the mount's descriptor
-;;;; text and its files. This module reads every field of a descriptor from
-;;;; that text (describe). The launcher only names mounts. open reads each
-;;;; named mount's descriptor from its folder, takes the mounts that it
-;;;; depends on (order), and refuses mounts that do not fit together (fit).
-;;;; It registers a new mount, publishes it and activates it, and it
-;;;; publishes a mount again when its descriptor changed. Then it assembles
-;;;; the routes and the services from the records. A fresh world, a resumed
-;;;; world and a core reload all go through open.
+;;;; A directory is a source adapter. Its declaration names other local
+;;;; directories. Sync resolves those names to versioned tape references.
+;;;; compile-tape reads one y case and its pinned imports and never opens a
+;;;; folder. A failed compilation discards the candidate, including the
+;;;; tape update. Activation, registration and service start stay local.
 ;;;;
 ;;;; The compiler closures built here remain installed in the compiler hand.
 ;;;; They compile captured namespace inputs when feet submit new scan data;
@@ -357,82 +353,110 @@
     (If (Eq 1 (Sz found)) (_0 found) 0))
   (define draft-pin (module-pin core-images "stdlib/runtime"))
   (define (draft-tool name) (driver:get-perc ["grove_draft" name] (Unpin draft-pin)))
-  ;; The compiler for a set of mounts, named in dependency order. It answers
-  ;; the publication ports, what the compiler hand watches, what it runs, and
-  ;; the draft reconciliation.
+  ;; Compile one pinned tape. The same input works for a seeded tape, a
+  ;; locally installed copy of a foreign tape or a filesystem sync. The
+  ;; compiler cannot walk folders or substitute a newer dependency head.
+  (define (tape-tree ref state)
+    (need ((tool ["tape" "read"]) ref state)))
+  (define (from-library pair)
+    (includes (Equal pair) library-images))
+  (define (compile-tape ref previous-images state)
+    (define tree (tape-tree ref state))
+    (define meta (need ((tool ["tape" "description"]) tree)))
+    (define declaration (_0 meta))
+    (define doc (json:schema-value codec (parse-json declaration)))
+    (define name (json:jget-str "name" doc))
+    (unless (Nil (json:jget "dependencies" doc)) (error ["unresolved-tape-dependency" name]))
+    (define spec (described (lambda (ignored) declaration) name))
+    (define files ((tool ["tape" "files"]) tree))
+    (define (read-file leaf)
+      (define found (find (lambda (pair) (Equal leaf (_0 pair))) files))
+      (If found (bignat-to-text (_1 (_0 found)))
+        (error ["missing-mount-input" (MountSpec.name spec) leaf])))
+    (DeepSeq (map read-file (MountSpec.required-assets spec)) 0)
+    (Seq (print ["Publishing mount" (MountSpec.name spec)]) 0)
+    (define own (MountSpec.modules spec))
+    (define (read name)
+      (define found (find (lambda (binding) (Equal name (_0 binding))) own))
+      (If found (source:parse-source (read-file (_1 (_0 found))))
+        (let ((captured (find (lambda (pair) (Equal name (_0 pair))) (Unpin core-sources))))
+          (If captured (_1 (_0 captured)) (error ["unregistered-mount-input" name])))))
+    (define pinned
+      (foldl (lambda (out dependency)
+        (merge-images out (need ((tool ["tape" "images"]) dependency state))))
+        [] (_1 meta)))
+    ;; A shared library is a cache. Only expose kernel modules, the
+    ;; tape's own modules and its explicitly pinned dependency images.
+    (define allowed (Weld (map _0 owners) (Weld (map _0 own) (map _0 pinned))))
+    (define base (filter (lambda (pair) (includes (Equal (_0 pair)) allowed)) core-images))
+    (define (local-only pairs) (filter (lambda (pair) (Nil (from-library pair))) pairs))
+    (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
+    (define planned (incremental:prepare-mount read owners
+      (context:publication-key origin) (context:compiler-key origin)
+      resolve (previous state) library-images base (local-only pinned) (map _0 own)))
+    (define prepared (MountPlan.publication planned))
+    (define imported (MountPlan.imports planned))
+    (Seq (print ["Mount publication" (MountSpec.name spec)
+      "compiled modules" (Sz (publication:definition-names prepared))]) 0)
+    (define code (reload:compile prepared (local-only previous-images) (_1 (Unpin core-code))))
+    (define candidate
+      (If (Sz (_2 code))
+        (_0 (need-ok (publication:publish-local (Unpin core-pin)
+          slot code 0 0 state))) state))
+    (define all-images (merge-images (_2 code) imported))
+    (define complete ((Hd code) (_0 code) (_1 code) all-images))
+    ;; Grove links record values; the assertion read retains saga metadata.
+    (define (lookup state requested)
+      (define target
+        (If (Or (Equal (quip:IOTA-TS "sys") (_0 requested))
+                (Eq quip:IOTA-X (Hd (_0 requested)))) requested
+          (Weld [self] requested)))
+      (_0 ((tool ["sovereign_peek_value"]) target state)))
+    (define published
+      (foldl (lambda (state unit)
+        (define compiled (backend:prepare-with complete (GroveUnit.prelude unit)))
+        (define policy (_1 compiled))
+        (define document (need-ok ((driver:get-perc ["grove" "parse"] policy)
+          (strcat (map (lambda (leaf) (strcat [(read-file leaf) 10])) (GroveUnit.files unit))))))
+        (define records (need-ok (backend:compile compiled (previous state)
+          (lookup state) (qualify self (GroveUnit.root unit)) document)))
+        (_0 (need-ok (backend:publish compiled records 0 0 state))))
+        candidate (MountSpec.grove spec)))
+    (define products (filter (lambda (pair) (includes (Equal (_0 pair)) (map _0 own))) all-images))
+    [(need-ok ((tool ["tape" "publish"]) ref products published)) all-images])
+
+  ;; Seeded tapes have no associated directory or host registration.
+  (define (publish-tapes state)
+    (define (needs ref)
+      (If (Sz ((tool ["tape" "images"]) ref state)) []
+        (_1 (need ((tool ["tape" "description"]) (tape-tree ref state))))))
+    (define pending (order needs ((tool ["tape" "pending"]) state)))
+    (foldl (lambda (out ref)
+      (If (Sz ((tool ["tape" "images"]) ref out)) out
+        (_0 (compile-tape ref [] out)))) state pending))
+
+  ;; A directory resolves its local aliases at sync time. From there on the
+  ;; only import identity is the fully qualified path and its exact y case.
   (define (compiler names)
     (define homes (map home names))
     (define (name-at path)
       (need (find (lambda (name) (Equal path (home name))) names)))
-    (define (mount-imports path state)
-      (foldl (lambda (out dependency)
-        (merge-images out (images-at (home dependency) state)))
-        [] (MountSpec.dependencies (spec-at state (name-at path)))))
+    (define (locks path state)
+      (map (lambda (name) ((tool ["source_mount" "current"]) (home name) state))
+        (MountSpec.dependencies (spec-at state (name-at path)))))
     (define (publish-mount path state)
+      (define refs (map need (locks path state)))
+      (define staged (need-ok ((tool ["source_mount" "sync"]) path refs state)))
+      (define ref (need ((tool ["source_mount" "current"]) path staged)))
+      (define result (compile-tape ref (images-at path state) staged))
+      ;; Registration belongs to the local application. It runs only
+      ;; after compilation, inside the same rollback boundary.
       (define spec (spec-at state (name-at path)))
-      (define files ((tool ["source_mount" "snapshot"]) path state))
-      (define (read-file leaf)
-        (define found (find (lambda (pair) (Equal leaf (_0 pair))) files))
-        (If found (bignat-to-text (_1 (_0 found)))
-          (error ["missing-mount-input" (MountSpec.name spec) leaf])))
-      ;; The world publishes under the descriptor it holds. A start takes a
-      ;; changed descriptor; a scan does not.
-      (Seq (If (Equal (read-file "mount.json") (MountSpec.manifest spec)) 0
-        (error ["mount-descriptor-changed" (MountSpec.name spec)
-                "Restart Eden to take the new descriptor"])) 0)
-      (DeepSeq (map read-file (MountSpec.required-assets spec)) 0)
-      (Seq (print ["Publishing mount" (MountSpec.name spec)]) 0)
-      (define own (MountSpec.modules spec))
-      (define (read name)
-        (define found (find (lambda (binding) (Equal name (_0 binding))) own))
-        (If found (source:parse-source (read-file (_1 (_0 found))))
-          (let ((captured (find (lambda (pair) (Equal name (_0 pair))) (Unpin core-sources))))
-            (If captured (_1 (_0 captured)) (error ["unregistered-mount-input" name])))))
-      ;; What the mounts this one depends on compiled in this world.
-      (define compiled-here (mount-imports path state))
-      (define origin (publication:compilation-context (Unpin (_0 (Unpin core-code)))))
-      (define planned (incremental:prepare-mount read owners
-        (context:publication-key origin) (context:compiler-key origin)
-        resolve (previous state) library-images core-images compiled-here (map _0 own)))
-      (define prepared (MountPlan.publication planned))
-      (define imported (MountPlan.imports planned))
-      (Seq (print ["Mount publication" (MountSpec.name spec)
-        "compiled modules" (Sz (publication:definition-names prepared))]) 0)
-      (define code (reload:compile prepared (images-at path state) (_1 (Unpin core-code))))
-      (define candidate
-        (If (Sz (_2 code))
-          (_0 (need-ok (publication:publish-local (Unpin core-pin)
-            slot code 0 0 state))) state))
-      (define all-images (merge-images (_2 code) imported))
-      (define complete ((Hd code) (_0 code) (_1 code) all-images))
-      ;; Grove links record values; the assertion read retains saga metadata.
-      (define (lookup state requested)
-        (define target
-          (If (Or (Equal (quip:IOTA-TS "sys") (_0 requested))
-                  (Eq quip:IOTA-X (Hd (_0 requested)))) requested
-            (Weld [self] requested)))
-        (_0 ((tool ["sovereign_peek_value"]) target state)))
-      (define published
-        (foldl (lambda (state unit)
-          (define compiled (backend:prepare-with complete (GroveUnit.prelude unit)))
-          (define policy (_1 compiled))
-          (define document (need-ok ((driver:get-perc ["grove" "parse"] policy)
-            (strcat (map (lambda (leaf) (strcat [(read-file leaf) 10])) (GroveUnit.files unit))))))
-          (define records (need-ok (backend:compile compiled (previous state)
-            (lookup state) (qualify self (GroveUnit.root unit)) document)))
-          (_0 (need-ok (backend:publish compiled records 0 0 state))))
-          candidate (MountSpec.grove spec)))
-      ;; Hooks are named by the descriptor the world holds, never by a foot
-      ;; request. Resolve against the candidate's new artifacts. A failing hook
-      ;; discards the entire publication, including its definitions and
-      ;; registrations.
       (define binding (MountSpec.publish spec))
-      (define registered
-        (If (Sz binding)
-          (need-ok ((driver:get-perc (MountHook.entry binding)
-                      (module all-images (MountHook.module binding)))
-                    path (MountSpec.manifest spec) published)) published))
-      ((tool ["source_mount" "save_images"]) path (_2 code) registered))
+      (If (Sz binding)
+        (need-ok ((driver:get-perc (MountHook.entry binding)
+                    (module (_1 result) (MountHook.module binding)))
+                  path (MountSpec.manifest spec) (_0 result))) (_0 result)))
     (define (attempt path state)
       (define core (Unpin core-pin))
       (define result (Try (lambda (ignored) (force (publish-mount path state))) 0))
@@ -441,7 +465,7 @@
           ((abi:result core "err")
             ((abi:constructor core ["source_mount" "failure"]) "Compilation failed" (_0 result))))
         ((abi:result core "ok") (_0 result))))
-    (define ports ((abi:constructor core ["source_mount" "ports"]) mount-imports attempt))
+    (define ports ((abi:constructor core ["source_mount" "ports"]) locks attempt))
     ;; Namespace drafts use exactly the mounted compiler substrate and publisher.
     ;; The registration supplies the prelude, never the HTTP request or scene.
     (define (build-candidate root text prelude state)
@@ -476,8 +500,12 @@
     (define (settle-drafts state) ((draft-tool "reconcile") draft-ports state))
     ;; The same compiler hand settles initial scans and ongoing source updates.
     (define (publish-inputs state)
-      (settle-drafts ((tool ["source_mount" "reconcile"]) ports homes state)))
-    (define (watch-inputs state) ((draft-tool "dependencies") homes state))
+      (define synced ((tool ["source_mount" "reconcile"]) ports homes state))
+      (settle-drafts (publish-tapes synced)))
+    (define (watch-inputs state)
+      (Weld ((tool ["tape" "watch"]) state)
+        (Weld ((tool ["source_mount" "watch"]) homes)
+          ((draft-tool "dependencies") [] state))))
     [ports watch-inputs publish-inputs settle-drafts])
   (define (bind made state)
     (need-ok ((tool ["publication_hand" "install"])
@@ -485,6 +513,9 @@
   (define read-files (tool ["fs_read" "read"]))
   (define http (module core-images "stdlib/runtime"))
   (define empty (driver:get-perc ["http_foot" "empty"] http))
+  (define (held-hand state)
+    ((tool ["publication_hand" "registered"])
+      [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "hands") (quip:IOTA-TS "compiler")] state))
   ;; Open mounts in a state, and answer what this start serves: the state, the
   ;; HTTP routes and the services. The world reads each descriptor from the
   ;; mount's folder, takes the mounts that the named ones depend on, puts a
@@ -495,14 +526,18 @@
   ;; renew says that the core was replaced. Then every mount is published
   ;; again, and none is activated.
   (define (open renew named state)
+    (define (held name) (manifest-at (home name) state))
+    (define known ((tool ["eden" "held"]) state))
+    (define (text-of name)
+      (If (And (includes (Equal name) known) (Nil (includes (Equal name) named)))
+        (held name) (folder-text name)))
     (define names
       (order (lambda (name)
         (texts (json:jget "dependencies"
-          (json:schema-value codec (parse-json (folder-text name)))))) named))
-    (fit (described folder-text) (map _0 owners) names)
-    (define given (map (lambda (name) [name (folder-text name)]) names))
+          (json:schema-value codec (parse-json (text-of name)))))) (Weld known named)))
+    (fit (described text-of) (map _0 owners) names)
+    (define given (map (lambda (name) [name (text-of name)]) names))
     (define made (compiler names))
-    (define (held name) (manifest-at (home name) state))
     (define touched
       (filter (lambda (mount)
         (Or renew (Nil (Equal (held (_0 mount)) (_1 mount))))) given))
@@ -552,7 +587,8 @@
     ;; Activation hooks may register draft inputs after the initial scan hand.
     ;; Bind the completed world before feet can submit edits.
     (define current
-      (If (Sz touched) (bind made ((_3 made) installed)) installed))
+      (If (Or (Sz touched) (Nil (held-hand installed)))
+        (bind made ((_3 made) (publish-tapes installed))) installed))
     (define specs (map (spec-at current) names))
     ;; Mounts compose their own routes. Declared assets read the live bundle.
     (define config
@@ -560,7 +596,8 @@
         (Ifz (Sz (MountSpec.http spec)) config
           (let* ((target (home (MountSpec.name spec)))
                  (routes ((hook names current (MountSpec.http spec))
-                           ((tool ["source_mount" "snapshot"]) target current)
+                           ((tool ["tape" "files"])
+                             (tape-tree (need ((tool ["source_mount" "current"]) target current)) current))
                            current))
                  (extra ((driver:get-perc ["http_foot" "live_assets"] http)
                            target (MountSpec.manifest spec) routes))
@@ -574,7 +611,8 @@
       ((abi:constructor core ["eden" "service"])
         (MountSpec.name spec) (hook names current (MountSpec.start spec))))
       (filter (lambda (spec) (Sz (MountSpec.start spec))) specs)))
-    (define startup ((abi:constructor core ["eden" "startup"]) services (map home names)))
+    (define attached (filter (lambda (name) (includes (Equal name) named)) names))
+    (define startup ((abi:constructor core ["eden" "startup"]) services (map home attached)))
     (force [current config startup names]))
   ;; What a saved world runs at each start (eden/resume).
   (define (world named state)
@@ -615,10 +653,11 @@
     ((abi:constructor core ["eden" "launch"]) (PreparedWorld.state built)
       ((driver:get-perc ["http_foot" "run_with"] core) (PreparedWorld.http built))
       (PreparedWorld.startup built)))
+  (define grant (abi:constructor core ["eden" "grant"]))
   (define server
     ((driver:get-perc ["eden" "serve_saved"] core)
       (PreparedWorld.access built) (PreparedWorld.world built) install
-      plan given))
+      plan (map (lambda (pair) (grant (_0 pair) (_1 pair))) given)))
   ;; A plain row: the constructor of a declared row forces its fields, and the
   ;; runtime does not let a program force the helm's handle.
   [server (PreparedWorld.terminal built) (PreparedWorld.images built)])

@@ -34,18 +34,32 @@ class MountTests(unittest.TestCase):
         (folder / 'mount.json').write_text(json.dumps(data))
         return folder
 
-    def test_a_saved_world_says_what_it_is(self):
+    def test_resume_requires_a_recognized_checkpoint_and_preserves_older_snapshots(self):
         loader = importlib.machinery.SourceFileLoader('eden_launcher', str(Path(__file__).with_name('eden')))
         launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader('eden_launcher', loader))
         loader.exec_module(launcher)
-        self.assertIsNone(launcher.held_world(None))
-        self.assertIsNone(launcher.held_world(self.root))
-        said = self.root / 'io/eden/world'
-        said.parent.mkdir(parents=True)
-        said.write_text('{"node":"/0x11","port":8450,"mounts":["probe","mcp"]}')
-        self.assertEqual(launcher.held_world(self.root), dict(node='0x11', port=8450, mounts=['probe', 'mcp']))
-        said.write_text('{"node":"/0x11"')
-        with self.assertRaisesRegex(ValueError, 'not what a world writes'):
+        self.assertFalse(launcher.held_world(None))
+        self.assertFalse(launcher.held_world(self.root))
+        snap = self.root / 'snap'
+        snap.mkdir()
+        arena = snap / 'arena.dat'
+        arena.write_bytes(b'keep me')
+        for marker in (None, 'world.json', 'io/eden/world'):
+            if marker:
+                old = self.root / marker
+                old.parent.mkdir(parents=True, exist_ok=True)
+                old.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'older world'):
+                launcher.held_world(self.root)
+            self.assertEqual(arena.read_bytes(), b'keep me')
+            if marker:
+                old.unlink()
+        status = self.root / 'io/eden/status'
+        for phase in ('saved', 'ready'):
+            status.write_text(phase)
+            self.assertTrue(launcher.held_world(self.root))
+        status.write_text('')
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
             launcher.held_world(self.root)
 
     def test_the_launcher_hands_over_names_and_the_file_table(self):
@@ -76,6 +90,13 @@ class MountTests(unittest.TestCase):
         self.assertEqual([m.name for m in select(self.root, ['right', 'left', 'right'])],
                          ['shared', 'right', 'left'])
         self.assertEqual(select(self.root, []), [])
+
+    def test_a_detached_dependency_only_works_if_already_installed(self):
+        self.bag('consumer', dependencies=['shared'])
+        with self.assertRaisesRegex(ValueError, 'Unknown mount: shared'):
+            select(self.root, ['consumer'])
+        prepared = select(self.root, ['shared', 'consumer'], installed=['shared'])
+        self.assertEqual([m.name for m in prepared], ['consumer'])
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native handoff check requires WISP')
     def test_run_handoff_preserves_the_programs_saved_root(self):

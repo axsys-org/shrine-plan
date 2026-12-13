@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import queue
 from pathlib import Path
 import shutil
 import signal
@@ -55,16 +56,43 @@ def enter_environment(argv):
 
 
 def held_world(world):
-    """What a kept world says of itself. The world writes io/eden/world once it is saved: its name, its port and
-    its mounts. The launcher keeps no record of its own."""
-    path = world / 'io/eden/world' if world else None
-    if not path or not path.is_file():
-        return None
+    """A status is a checkpoint receipt, never a second world descriptor."""
+    if not world:
+        return False
+    status = world / 'io/eden/status'
+    snap = world / 'snap'
+    if status.is_file():
+        if status.read_text() not in ('saved', 'ready') or not (snap / 'arena.dat').is_file():
+            raise ValueError(f'Incomplete Eden checkpoint in {world}. Preserve the snapshot for recovery.')
+        return True
+    if snap.exists() or (world / 'world.json').exists() or (world / 'io/eden/world').exists():
+        raise ValueError(f'Unrecognized or older world in {world}. Resume with its original launcher or select a new directory.')
+    return False
+
+
+def request_from_world(process, log, timeout):
+    """Read the continuation's first request and keep draining runtime output."""
+    incoming = queue.Queue()
+
+    def drain():
+        with process.stdout as stream:
+            for line in stream:
+                if line.startswith('EDEN-HOST '):
+                    incoming.put(line[len('EDEN-HOST '):])
+                else:
+                    log.write(line)
+                    log.flush()
+        incoming.put(None)
+
+    threading.Thread(target=drain, daemon=True).start()
     try:
-        held = json.loads(path.read_text())
-        return dict(node=str(held['node']).lstrip('/'), port=int(held['port']), mounts=[str(m) for m in held['mounts']])
-    except (ValueError, KeyError, TypeError) as error:
-        raise ValueError(f'{path} is not what a world writes of itself ({error})') from error
+        line = incoming.get(timeout=timeout)
+    except queue.Empty:
+        raise RuntimeError(f'Timed out waiting for the saved world. See {log.name}') from None
+    if line is None:
+        raise RuntimeError(f'World exited before requesting host arguments. See {log.name}')
+    node, port, *names = line.split()
+    return node.lstrip('/'), int(port), names
 
 
 def main():
@@ -110,18 +138,9 @@ def main():
         if args.world and args.check:
             raise ValueError('--world cannot be combined with --check')
         world = args.world.resolve() if args.world else None
-        held = held_world(world)
-        kept = bool(held)
-        if kept:
-            for flag, given in (('--port', args.port), ('--node', args.node)):
-                if given is not None and given != held[flag[2:]]:
-                    raise ValueError(f'{flag} differs from the world kept in {world} '
-                                     f'({held[flag[2:]]}); omit it or pass the same')
-            # A kept world keeps every mount it has. A mount named now is added to it.
-            mounts = held['mounts'] + [name for name in args.mount if name not in held['mounts']]
-            port, node_text = held['port'], held['node']
-        else:
-            mounts, port, node_text = args.mount, args.port or 8130, args.node or '0x11'
+        kept = held_world(world)
+        port = 8130 if args.port is None else args.port
+        node_text = args.node or '0x11'
         number, node = parse_node_identity(node_text)
         if args.compiler != 'none' and not re.fullmatch(r'P[1-6]', args.compiler):
             raise ValueError('--compiler must be P1..P6 or none')
@@ -141,8 +160,8 @@ def main():
         terminal_args = args.terminal_args
         if terminal_args[:1] == ['--']:
             terminal_args = terminal_args[1:]
-        names = mounts + ([args.terminal] if args.terminal else [])
-        selected = select(extras, names) if names else []
+        names = args.mount + ([args.terminal] if args.terminal else [])
+        selected = select(extras, names) if names and not kept else []
         if args.terminal and not next(m for m in selected if m.name == args.terminal).manifest.get('terminal'):
             raise ValueError(f'{args.terminal}: no terminal entrypoint in mount.json')
         console = sys.stderr if terminal_mode else sys.stdout
@@ -166,9 +185,6 @@ def main():
                         (mount.name, {module: mount.root / leaf
                                       for module, leaf in mount.manifest.get('modules', {}).items()})
                         for mount in selected], args.startup_timeout, WARMUP)
-        elif not (work / 'snap').is_dir():
-            raise ValueError(f'{work} says it is a saved world but has no snap directory; '
-                             'remove io/eden/world to boot it afresh')
         with ExitStack() as cleanup:
             # A world kept nowhere leaves nothing behind once it has ended well
             # or was stopped. After a failure its folder stays, for the log.
@@ -184,10 +200,17 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError(f'This world is already running: {work}')
+            if held_world(world) != kept:
+                raise ValueError('World changed during startup. Retry the launch.')
             if not kept:
-                # A first start that stopped before the world was saved left a snapshot that is no world.
-                shutil.rmtree(work / 'snap', ignore_errors=True)
                 copy_snapshot(template, work / 'snap')
+                def preserve_unfinished():
+                    # A failed first boot may be retried. Never discard an arena,
+                    # even if interrupted between native Save and its receipt.
+                    if world and not (work / 'io/eden/status').exists():
+                        target = Path(tempfile.mkdtemp(prefix='unfinished-', dir=work))
+                        (work / 'snap').rename(target / 'snap')
+                cleanup.callback(preserve_unfinished)
             # The world's own folder is the runtime's /io. The kernel sources and the
             # mounts are read where they are.
             io = work / 'io'
@@ -210,13 +233,6 @@ def main():
             else:
                 handed.unlink(missing_ok=True)
             shutil.rmtree(work / 'host', ignore_errors=True)
-            with redirect_stdout(console):
-                # What a mount's host hook may know of this launch.
-                context = {"node": node, "timeout": args.startup_timeout, "io": str(io), "world": str(work),
-                           "kept": bool(world), "mounts": [m.name for m in selected],
-                           "request_timeout": args.request_timeout}
-                prepared = prepare(selected, work / 'host', args.check, cleanup, context)
-            hosted = host_arguments(prepared)
             runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io), 'snap', 'root', '_']
             log_path = work / 'out.log'
             log = cleanup.enter_context(log_path.open('w'))
@@ -248,7 +264,8 @@ def main():
                 owned = script is not None and terminal_mode
                 process = subprocess.Popen([*runtime_command, *arguments], cwd=work,
                                            stdin=None if owned else subprocess.PIPE,
-                                           stdout=None if owned else log, stderr=log, text=True,
+                                           stdout=None if owned else (subprocess.PIPE if kept else log),
+                                           stderr=log, text=True, errors='replace',
                                            restore_signals=False, env=runtime_environment)
                 cleanup.callback(stop, process)
                 if script is not None and not owned:
@@ -262,14 +279,30 @@ def main():
                 except OSError:
                     return False
             # The world says in its own folder how a start went.
-            ready = io / 'eden/ready'
+            status_file = io / 'eden/status'
             result_path, finished_path = io / 'eden/terminal-result.json', io / 'eden/terminal-finished'
-            for mark in (ready, result_path, finished_path):
+            for mark in (result_path, finished_path):
                 mark.unlink(missing_ok=True)
             control = None
             if kept:
                 print(f'Resuming the world kept in {work}. Log: {log_path}', flush=True)
-                process = spawn([json.dumps(mount, ensure_ascii=False) for mount in hosted])
+                process = spawn([])
+                node, port, held = request_from_world(process, log, args.startup_timeout)
+                for flag, given, actual in (('--node', args.node, node), ('--port', args.port, port)):
+                    if given is not None and given != actual:
+                        raise ValueError(f'{flag} differs from the world kept in {work} ({actual})')
+                # A detached folder leaves its last publication available.
+                selected = select(extras, held + names, installed=held) if held or names else []
+            with redirect_stdout(console):
+                # What a mount's host hook may know of this launch.
+                context = {"node": node, "timeout": args.startup_timeout, "io": str(io), "world": str(work),
+                           "kept": bool(world), "mounts": [m.name for m in selected],
+                           "request_timeout": args.request_timeout}
+                prepared = prepare(selected, work / 'host', args.check, cleanup, context)
+            hosted = host_arguments(prepared)
+            if kept:
+                process.stdin.write(json.dumps(hosted, ensure_ascii=False) + '\n')
+                process.stdin.flush()
             else:
                 print(f'Compiling Eden. Log: {log_path}', file=console, flush=True)
                 control = cleanup.enter_context(EdenMountBridge(max(args.request_timeout, args.startup_timeout))) if args.wire_port else None
@@ -292,12 +325,14 @@ def main():
                     if terminal_mode and result_path.exists():
                         return terminal_exit_status(process.returncode, result_path, log_path)
                     return runtime_exit_status(process.returncode, log_path) or 1
-                if ready.exists() and listening():
+                if status_file.exists() and status_file.read_text() == 'ready' and listening():
                     break
                 if time.monotonic() > deadline:
                     raise RuntimeError(f'Startup timed out; inspect {log_path}')
                 time.sleep(.25)
             url = f'http://127.0.0.1:{port}'
+            if world:
+                print(f'Eden node: {node}', flush=True)
             for mount, _, _, host in prepared:
                 if host and hasattr(host, 'ready'):
                     host.ready(url, context)

@@ -3,7 +3,9 @@
 -* '/stdlib/json
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/helm
+-* '/stdlib/runtime/grove/install
 -* '/stdlib/runtime/http_foot
+-* '/stdlib/runtime/repl/model
 
  ' --- eden ---
 
@@ -137,7 +139,8 @@
      helm
 
    + service
-     ' A saved entrypoint. Each launch supplies fresh host arguments.
+     ' The start hook for a background service. Its arguments are
+     ' the helm capability, the local node and this process's host args.
      @ name=str start={\ nat iota row[str] ^ nat}
 
    + startup
@@ -161,50 +164,54 @@
      ^ jres
      | parse text
 
+   + grant
+     @ name=str args=row[str]
+
    + mount_argument
      ' What the launcher says of one mount: its name and the host
      ' arguments of this process.
      \ item=json
-     ^ {* str row[str]}
-     = bad={* str row[str]} (* "" row[str]/empty)
-     > part=json/arr item (eden/host_error[{* str row[str]}] bad)
+     ^ eden/grant
+     = bad | eden/grant "" row[str]/empty
+     > part=json/arr item (eden/host_error[eden/grant] bad)
      ? (not (eq part.xs.len 2))
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/grant] bad
      > name=json/str part.xs.at(0)
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/grant] bad
      > args=json/arr part.xs.at(1)
-       | eden/host_error[{* str row[str]}] bad
+       | eden/host_error[eden/grant] bad
      = texts
        | args.xs.map
        \ arg=json
        ^ str
        > one=json/str arg (eden/host_error[str] "")
        one.s
-     (* name.s texts)
+     | eden/grant name.s texts
 
-   + mount_arguments
-     ' The launcher gives one JSON argument for each mount.
-     \ args=row[str]
-     ^ row[{* str row[str]}]
-     | args.map
-     \ text=str
-     ^ {* str row[str]}
-     = bad={* str row[str]} (* "" row[str]/empty)
+   + grants
+     ' Resume asks for fresh process arguments over stdin. They never
+     ' enter the saved continuation or a world descriptor.
+     \ ignored=nat
+     ^ row[eden/grant]
+     = ;line | repl_io/line 0
+       bad   row[eden/grant]/empty
+     > {./some text=_} line (eden/host_error[row[eden/grant]] bad)
      > {./ok value=_ _} (parse text)
-       | eden/host_error[{* str row[str]}] bad
-     | eden/mount_argument value
+       | eden/host_error[row[eden/grant]] bad
+     > items=json/arr value (eden/host_error[row[eden/grant]] bad)
+     items.xs.map(eden/mount_argument)
 
    + start_services
      \ helm=nat self=iota boot=eden/startup
-       mounts=row[{* str row[str]}]
+       mounts=row[eden/grant]
      ^ nat
      = ;done
        | boot.services.fold 0
        \ ;ignored=_ foot=_
-       = found mounts.filter(\ {* name=_ args=_} equal(name foot.name))
-       ? (not (eq found.len 1))
-         | error (pails/t "Missing or duplicate Eden host arguments")
-       = {* name=_ args=_} found.at(0)
+       = found mounts.filter(\ g=_ equal(g.name foot.name))
+       ? (gt found.len 1)
+         | error (pails/t "Duplicate Eden host arguments")
+       = args (? found.len found.at(0).args row[str]/empty)
        | foot..start(helm self args)
      helm
 
@@ -236,24 +243,57 @@
      ? done 0
      | error (pails/t "Cannot write in the world's own folder")
 
-   + world
-     ' Write what this world is in its own folder: its name, its HTTP
-     ' port, and the mounts of this start. The world writes the file
-     ' after it has saved, so the file says that the folder holds a
-     ' saved world. The launcher reads it and keeps no copy.
-     \ state=namespace names=row[str]
+   + held
+     ' Filesystem grants are ordinary namespace records.
+     \ state=namespace
+     ^ row[str]
+     = base=path [state.self 'io 'fs]
+       tree      | sovereign_care_value ./y base state
+     | tree.kid_tap.fold row[str]/empty
+     \ out=row[str] {* key=_ child=_}
+     ^ row[str]
+     > {./some card=_} child.fil out
+     ? (not card.has_at(system_vocabulary/source_slot('spec))) out
+     out.snoc(str/from_atom(quip_val(key)))
+
+   + request_hosts
+     ' One transient message to the parent. The namespace owns the
+     ' listener and the set of folders, including after a restart.
+     \ state=namespace
      ^ nat
      = http=path [state.self 'io 'http]
        self=path [state.self]
        held     | sovereign_peek_value http state
        record   held.fil.fall(myth/new)
-       mounts=row[json] names.map(\ name=str json/str(name))
-     = fields=row[jkv]
-       *
-         (jkv "node" (json/str (path_show self)))
-         (jkv "port" (json/num ./false record.nat_at('/port 0)))
-         (jkv "mounts" (json/arr mounts))
-     | eden/mark "io/eden/world" (show (json/obj fields))
+       port     record.nat_at('/port 0)
+     ' Node, port and validated mount names are single words. Only the
+     ' reply carries arbitrary strings, encoded as JSON.
+     = header=row[str] ["EDEN-HOST" (path_show self) port.show]
+       line | str/join " " header.weld(eden/held(state))
+       text line.cat(str/nl)
+     | Output (helm/bar (str/to_atom text))
+
+   + phase
+     \ name=str
+     ^ myth
+     | myth/sing '/phase (pails/t name)
+
+   + ready
+     ' A successful start advances the same record that was saved
+     ' before starting services. A failed start stays resumable.
+     \ helm=nat self=iota
+     ^ nat
+     = home=path [self 'io 'eden]
+       cmd       | task/vine home (writ/poke (eden/phase "ready"))
+       cmds=row[foot_command] [cmd]
+     = query | feet/query/commit ./none cmds
+     ; (SendCaps helm (feet/request '/boot/ready query) [0])
+     = ;{* answer=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > reply=feet/result/committed answer.body
+       | error (pails/t "Invalid readiness reply")
+     ? reply.err.is_some (error (pails/t "Cannot mark Eden ready"))
+     | eden/mark "io/eden/status" "ready"
 
    + serve_saved
      ' Save the world before starting actors. Fresh boot and resume
@@ -262,16 +302,20 @@
      \ ports=helm/access[namespace]
        world={\ row[str] namespace ^ eden/launch}
        setup={\ nat ^ nat} plan=eden/launch
-       mounts=row[{* str row[str]}]
+       mounts=row[eden/grant]
      ^ nat
-     = state plan.state
-       keep  | eden/keeper ports world setup
-       names=row[str] mounts.map(\ {* name=_ args=_} name)
+     = home=path [plan.state.self 'io 'eden]
+       mark      | writ/make (eden/phase "saved")
+       keep      | eden/keeper ports world setup
+     > {./ok state=_} (grove_install/change home mark plan.state)
+       | error (pails/t "Cannot mark Eden saved")
      ; (keep state)
-     ; (eden/world state names)
+     ; (eden/mark "io/eden/status" "saved")
      = ;helm
        | eden/serve_keeping ports fs_read/read state plan.entry keep
-     | eden/start_services helm state.self plan.boot mounts
+     = ;started | eden/start_services helm state.self plan.boot mounts
+     ; (eden/ready started state.self)
+     started
 
    + keeper
      ' The store root is the program that restarts this saved world.
@@ -284,26 +328,24 @@
      | Save (pin (eden/resume ports world setup state))
 
    + resume
-     ' Start the saved world again. The launcher gives one JSON argument
-     ' for each mount: its name and its host arguments. world opens the
-     ' named mounts in the saved state. It reads each descriptor from the
-     ' mount's folder. A mount that the world does not hold is added. A
-     ' changed descriptor takes effect.
+     ' Read the saved namespace before requesting host capabilities.
+     ' Only folders granted for this launch need a fresh scan.
      \ ports=helm/access[namespace]
        world={\ row[str] namespace ^ eden/launch}
        setup={\ nat ^ nat} state=namespace
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
-     = mounts | eden/mount_arguments args
-       names=row[str] mounts.map(\ {* name=_ args=_} name)
      ; (setup 0)
+     ; (eden/mark "io/eden/status" "saved")
+     ; (eden/request_hosts state)
+     = ;mounts | eden/grants 0
+       names   mounts.map(eden/grant/name)
      = ;plan | world names state
      = ;helm
        | eden/serve_saved ports world setup plan mounts
      = boot plan.boot
      ; (eden/scan_mounts helm boot.mounts)
-     ; (eden/mark "io/eden/ready" "ready")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.
      % kept=nat helm

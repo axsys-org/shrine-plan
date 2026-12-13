@@ -18,16 +18,33 @@ x/eden --mount debugger --mount srs
 x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
-Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
-(default `~/.local/share/shrine/worlds/`). `--world PATH` selects an explicit
-directory. A saved world says what it is in its own folder, in `io/eden/world`:
-its name, its HTTP port and its mounts. The launcher reads that file and keeps
-no record of its own. A `--mount` given to a kept world is added to it at that
-start.
-The namespace, history, cells and executable definitions are committed together
-through native `Save` before a write is acknowledged. Restarts reconnect I/O
-services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. `--check` uses a disposable world.
+## Starting a world
+
+By default `x/eden` starts a temporary world. Pass `--world DIR` to keep
+a world and resume it on later launches. `--mount NAME` adds a source
+folder to that world. A mount can also be added to an existing world.
+
+Fresh boot and resume use the same startup protocol. Eden prepares the
+namespace, checkpoints the continuation with `Save`, starts the feet and
+services, then commits the ready phase. The record at `/<node>/io/eden`
+holds the world's `/phase`. The launcher sees the same progression through
+a single file, `io/eden/status`, containing just `saved` or `ready`. If a
+service fails after the checkpoint, the next launch resumes that checkpoint.
+A ready world may still have scans in flight. Each folder reports its own
+publication status under `/<node>/io/fs`.
+
+On resume the saved continuation sends one `EDEN-HOST` line over stdout.
+Its space-separated fields report the node, the port from `/<node>/io/http`, and
+the filesystem records that need host preparation. The parent replies on
+stdin with one JSON array of `[name, arguments]` pairs for this process.
+The launcher checks explicit node and port options against that reply.
+No host arguments enter the checkpoint. Later writes are saved before
+acknowledgement.
+
+A directory from an older launcher (`world.json` or `io/eden/world`) must
+be opened with its matching runtime and launcher. Eden refuses to overwrite
+an existing snapshot without a recognized status. A failed fresh launch
+preserves its unconfirmed snapshot under `unfinished-*/snap`.
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -41,13 +58,30 @@ or convert the arena, and an older upstream runtime cannot reopen it. Keep the
 compatible runtime for such a world; independent review of storage optimization
 does not remove this existing format dependency.
 
-## What a world holds of a mount
+## Tapes and filesystem mounts
 
-A mount is a record of the world, at `/<node>/io/fs/<mount>`. The record holds
-the mount's descriptor text (`mount.json` as it is in the folder) and, beneath
-it, the mount's files. The world reads every field of the descriptor from that
-text. The launcher names the mounts at every start, and gives this process's
-host arguments for each. It hands over nothing else.
+A tape is an `axal[myth]` under `/<node>/tap/<name>`. The root holds
+`tape/metadata`, with a declaration and an ordered row of `safe` references
+to dependency tapes. Files and assets are sibling records immediately
+below the root. A single `y` case identifies the root and all those files.
+For example, `/h/y/3/3/0x11/tap/srs` names version 3 of the SRS tape.
+The compiler reads exactly that case and the specified dependency cases.
+Its products live under `/<node>/compiler/tapes/<publisher>/<name>/<case>`
+so writing them cannot change the input version.
+
+A filesystem mount at `/<node>/io/fs/<name>` is one way to supply a tape.
+It stages a complete scan, resolves the names in `mount.json` to versioned
+tape paths and removes the host hook and unresolved dependency names from
+the tape declaration. A changed input produces a new tape version. The
+previous version and its dependency references remain readable. A failed
+publication retains the previous tape and reports diagnostics on the mount.
+A missing folder on resume leaves the saved publication available. Services
+that need fresh host resources still need their host hook.
+
+A trusted installer can also call `tape/install` with an in-memory tree.
+The compiler watches the tape directory and each tape at care `y`.
+Locally installed copies can refer to earlier dependency versions.
+A network distribution protocol and a lockfile format are outside this PR.
 
 The world reads each named mount's `mount.json` from the mount's folder. It
 takes the mounts that those depend on, puts a dependency before its consumer,
@@ -80,13 +114,9 @@ the world, and there is no scan server. A host hook that builds files writes
 them into the mount's folder. The runtime has no read-only table entry, so a
 world could write into a mounted folder; the kernel writes only under `/io`.
 
-The launch program is the world's own (`src/reaver/eden-launch.rvr`). The
-launcher gives it the facts of a start as one row and writes no program text.
-The world says in its own folder how a start went: `io/eden/world` once it is
-saved, `io/eden/ready` when it serves. A start that fails prints its error at
-the top level, and the launcher reads it in the log. The world also refuses a
-descriptor that is not well formed (`describe` in `src/reaver/eden.rvr`); the
-launcher judges no descriptor.
+The launch program lives in `src/reaver/eden-launch.rvr`.
+The runtime checks descriptors in `src/reaver/eden.rvr`. A failure
+appears in the world's `out.log`.
 
 The compiler belongs to the saved world. A saved world resumes its captured
 compiler, transport and persistence code. Editing repository sources does not
@@ -98,7 +128,7 @@ alter that saved program, and restarting does not load a new core runtime.
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
 | A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
 | HTTP route handlers and post-start hooks | Each start resolves them from the published mount images | Core HTTP transport, supervisor and compiler closures |
-| A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
+| A source dependency with no local file change | Synchronize the consumer with the updated dependency to create a new pinned tape | Imports remain explicit; no automatic relinking of existing code |
 | Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
 
 Native publication appends new definitions; it does not rewrite historical laws
@@ -377,14 +407,14 @@ an independent capability and is not part of this registration format.
 For node `0x11` and mount `srs`:
 
 - `/0x11/io/fs/srs` is the mount control record.
-- `/0x11/io/fs/srs/source/<filename>` contains imported bytes.
+- `/0x11/io/fs/srs/source/<filename>` stages the latest scan.
+- `/0x11/tap/srs/<filename>` holds a file in the accepted tape.
 - The `apps/srs/main` Foil module retains its compiler identity beneath the
   publisher's `/lib` root.
 - `/0x11/gov/srs` is the published Grove template.
 - `/0x11/app/srs` is one possible installed instance.
 
-A compiler custom reader reads only the captured source records, plus declared
-dependency artifacts and core sources. Extras are never overlaid into core's Foil
+The compiler reads the tape, its pinned imports and core sources. Extras are never overlaid into core's Foil
 source directory. The runtime reads each mount's folder at `/mounts/<name>`, and
 every scan reads the current checkout. Missing files in old namespace history
 are excluded from the compiler snapshot.
