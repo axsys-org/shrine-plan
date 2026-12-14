@@ -18,3 +18,4 @@ The Image and Avatar stories reuse the assets named in the original showcases. E
 | goobase-kit-ci.rgba | [GPUI Kit build status](https://github.com/longbridge/gpui-kit/actions/workflows/ci.yml/badge.svg) |
 | goobase-kit-docs.rgba | [GPUI Kit documentation badge](https://docs.rs/gpui-kit/badge.svg) |
 | goobase-kit-version.rgba | [GPUI Kit release badge](https://img.shields.io/crates/v/gpui-kit.svg) |
+| hop-logo, hop-title, hop-seal, hop-price, hop-rays, hop-cosmic, hop-band and bunny (.rgba) | Original Hop Shop lettering, stickers, patterns and illustrated poster for [Bunny Market](../../market.foil). The price uses DejaVu Sans Bold. The optional STL is supplied locally and is separate from the artwork. |

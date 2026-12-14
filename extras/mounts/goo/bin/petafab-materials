@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Local assets only. Render data is linear except for the sRGB base color.
+set -euo pipefail
+if [[ $# != 3 ]]; then
+    echo "Usage: petafab-materials STEEL_DIRECTORY PENNY_DIRECTORY CONCRETE_DIRECTORY" >&2
+    exit 2
+fi
+here=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out=${PETAFAB_MATERIAL_DIR:-"$here/../../../.check/goo-materials"}
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.pack.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+pack() {
+    local name=$1 base=$2 ao=$3 normal=$4 roughness=$5 metallic=$6
+    local -a invert=()
+    if [[ $roughness == *_GLOSS_* ]]; then invert=(-negate); fi
+    # RGBA = base color and occlusion. XYRM = tangent normal, roughness and metalness.
+    magick "$base" -alpha off -resize 512x512! \
+        \( "$ao" -resize 512x512! \) -compose CopyOpacity -composite -depth 8 "$tmp/base.miff"
+    magick \( "$normal" -alpha off -resize 512x512! -channel RG -separate +channel \) \
+        \( "$roughness" -resize 512x512! "${invert[@]}" \) \
+        \( "$metallic" -resize 512x512! \) -channel RGBA -combine -depth 8 "$tmp/params.miff"
+    # Downsample straight channels independently. Alpha is data, never coverage.
+    for plane in base params; do
+        magick "$tmp/$plane.miff" -channel RGBA -separate "$tmp/ch-%d.miff"
+        for channel in 0 1 2 3; do
+            magick "$tmp/ch-$channel.miff" -filter Box \
+            \( +clone -resize 256x256! \) \( -clone 0 -resize 128x128! \) \
+            \( -clone 0 -resize 64x64! \) \
+            \( -clone 1,2,3 -background black -gravity West -append -gravity NorthWest -extent 256x512 \) \
+            -delete 1-3 +append "$tmp/layer-$channel.miff"
+        done
+        magick "$tmp"/layer-?.miff -channel RGBA -combine -depth 8 "$tmp/$plane-packed.miff"
+    done
+    # 768 x 1024, little-endian dimensions followed by straight RGBA8.
+    printf '\x00\x03\x00\x00\x00\x04\x00\x00' > "$tmp/$name.rgba"
+    magick "$tmp/base-packed.miff" "$tmp/params-packed.miff" -append -depth 8 rgba:- >> "$tmp/$name.rgba"
+    [[ $(stat -c %s "$tmp/$name.rgba") == 3145736 ]]
+    mv -f "$tmp/$name.rgba" "$out/"
+    echo "Packed $name"
+}
+poliigon() {
+    pack "$1" "$2"_BaseColor.jpg "$2"_AmbientOcclusion.jpg "$2"_Normal.png "$2"_Roughness.jpg "$2"_Metallic.jpg
+}
+poliigon pbr-steel "$1/2K/Poliigon_MetalSteelBrushed_7174"
+tile=$2/TilesMosaicPennyround001
+pack pbr-penny "${tile}_COL_2K.png" "${tile}_AO_2K.png" "${tile}_NRM_2K.png" "${tile}_GLOSS_2K.png" xc:black
+poliigon pbr-cast "$3/2K/Poliigon_ConcreteWallCladding_7856"

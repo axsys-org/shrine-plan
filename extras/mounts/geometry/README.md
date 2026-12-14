@@ -120,6 +120,30 @@ The shader uses the shape and lighting to give the surface a chocolate finish.
 After opening, `stl/step` returns only the camera. Each redraw reuses the
 uploaded positions, normals and indices in one indexed draw.
 
+### Embed an STL in a Goo scene
+
+[Bunny Market](../goo/README.md#bunny-market) uses the same importer and
+embedded Slang. `petafab-sculpt --pack model.stl bunny` creates a local
+`.check/goo-sculpt/bunny.mesh` cache. Repack after changing the STL and
+reopen the scene. A pack contains the four bytes `PFM1`, little-endian
+uint32 vertex and index counts, one float4 per position, one float4 per
+normal, and the uint32 triangle indices. It contains no session or GPU
+addresses. It is a derived rendering asset, separate from the geometry pin.
+
+Emit an `image` with `style` set to `model` and `value` set to the pack
+name without its extension. Its box defines the viewport. Its clip and
+position in the paint list determine what covers it. `ink` gives the sRGB
+albedo, `rotateTurns` gives yaw in turns, `modelPitch` uses degrees,
+`modelScale` controls projected size and `modelFilm` mixes in iridescence
+from 0 to 1. The normal image `spin` timer can advance the yaw independently
+of Foil evaluation. A same-name RGBA image supplies the poster.
+
+The native example resolves keys under `PETAFAB_MODEL_DIR` (default
+`.check/goo-sculpt`). A window keeps four mesh slots. Replacing a slot waits
+for its last submission and never evicts a mesh from the current frame.
+The browser uploads a selected pack on first use. Both paths retain the
+geometry while pose and material change, and clear depth between models.
+
 ## Sculpt an indexed mesh
 
 Run these from the Shrine root on Linux. The editor needs SDL3, Vulkan

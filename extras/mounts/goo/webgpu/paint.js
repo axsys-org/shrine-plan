@@ -150,11 +150,29 @@ class Frame {
         } else this.runs.push({clip:c,start:this.count,count:1,image});
         this.count++;
     }
+    surface(i) {
+        const image=this.images.material(i.surfaceMap);
+        if(!image && i.surfaceMap!=='prism') return null;
+        let angle=(i.lightAngle||0)*TAU/360;
+        if(i.lightPeriodMs>0 && !this.reduceMotion) {
+            angle+=TAU*(this.now%i.lightPeriodMs)/i.lightPeriodMs;
+            this.animated=true;
+        }
+        const hot=i.surfaceInk?0:this.model.pressed===i.id?-1:this.model.hover===i.id?1:0;
+        return {image,pose:[i.x,i.y,i.surfaceScale||256,angle],info:[i.w,i.h,image?1:0,hot]};
+    }
     background(i) {
         const focus=this.model.focus===(i.focusFor || i.id) && this.model.keyboard && i.focusStroke!=='none' && i.focusStroke!=='transparent';
         const fill=rgba(i.id===this.model.pressed&&i.pressedFill ? i.pressedFill:i.fill, i.fillOpacity??1);
         const stroke=focus ? rgba(i.focusStroke||'#638052') : i.stroke && i.stroke!=='none' ? rgba(i.stroke,i.kind==='band'?i.endOpacity??1:1):fill;
         if (!fill[3]&&!stroke[3]) return;
+        if (i.surfaceMap && !i.surfaceInk) {
+            const m=this.surface(i);
+            if(m) {
+                this.quad(i.x,i.y,i.w,i.h,m.pose,stroke,i.radius||0,focus?Math.max(1,i.border||0):i.border||0,12,m.info,0,m.image);
+                return;
+            }
+        }
         let type=0, uv=NONE, radius=i.radius||0;
         if (i.shadowSigma>0) {type=10;uv=[i.shadowSigma,0,0,0];}
         else if (i.kind==='band') {type=8;uv=[i.topLeft||0,i.topRight||0,i.bottomLeft??1,i.bottomRight??1];}
@@ -166,19 +184,23 @@ class Frame {
     }
     text(i,value,x,base,width,options={}) {
         if (value==null) return;
-        const text=String(value), font=fontSpec(i,this.density);
-        const size=i.size||14;
+        const text=String(value), size=i.size||14;
+        // The coverage cache uses a few physical sizes. Positions and hit stops remain logical.
+        const target=size*this.density;
+        const mask=i.surfaceInk && target>96 ? Math.min(448,64*Math.ceil(target/64)) : target;
+        const font=fontSpec(i,mask);
+        const density=mask===target?this.density:mask/size, scale=target/mask;
         const spacing=i.letterSpacing||0;
         // Keep joining and mixed-direction text together for the platform shaper.
         // Ordinary runs use reusable per-character coverage masks across all widgets.
-        const shaped=!options.edit && /[\u0590-\u08ff\u0900-\u0dff]/u.test(text) && text.length*size*this.density<900;
+        const shaped=!options.edit && /[\u0590-\u08ff\u0900-\u0dff]/u.test(text) && text.length*mask<900;
         const units=shaped?[text]:text;
         const records=[];
         let measured=0;
         for (const ch of units) {
             const g=this.atlas.get(options.masked?'•':ch,font);
             records.push([ch,g]);
-            measured+=g.advance/this.density+spacing;
+            measured+=g.advance/density+spacing;
         }
         if (records.length) measured-=spacing;
         const ratio=width>=0 && measured>0 ? width/measured : 1;
@@ -194,7 +216,7 @@ class Frame {
             let prefix=offset,cursor=x;
             for(const [ch,g] of records) {
                 if(prefix>=caret) break;
-                prefix+=ch.length;cursor+=(g.advance/this.density+spacing)*ratio;
+                prefix+=ch.length;cursor+=(g.advance/density+spacing)*ratio;
             }
             x-=Math.max(0,cursor-(i.x+i.w-5));
         }
@@ -214,16 +236,17 @@ class Frame {
                 highlight=[...rgba(shimmer.highlight).slice(0,3),i.x-pad+(i.w+2*pad)*(shimmer.reverse?1-phase:phase)];
             }
         }
+        const surface=i.surfaceInk && i.surfaceMap && this.surface(i);
         for(const [ch,g] of records) {
-            const advance=(g.advance/this.density+spacing)*ratio;
-            if(active&&at>=start&&at<end) this.quad(x,base-size,advance,size*1.18,rgba('#c5d9ec'));
+            const advance=(g.advance/density+spacing)*ratio;
+            if(active&&at>=start&&at<end) this.quad(x,base-size,advance,size*1.18,rgba(surface?'#263ea5':'#c5d9ec'));
             if (g.w) {
                 // Snap the bitmap origin in the actual backing store. Keep x and advance
                 // fractional for shaping, wrapping, selection and the next glyph.
-                const left=Math.round(x*this.scaleX+g.dx*ratio)/this.scaleX;
-                const top=Math.round(base*this.scaleY+g.dy)/this.scaleY;
-                this.quad(left,top,g.w*ratio/this.scaleX,g.h/this.scaleY,
-                    ink,highlight,radius,0,type,g.uv,g.page);
+                const left=Math.round(x*this.scaleX+g.dx*scale*ratio)/this.scaleX;
+                const top=Math.round(base*this.scaleY+g.dy*scale)/this.scaleY;
+                this.quad(left,top,g.w*scale*ratio/this.scaleX,g.h*scale/this.scaleY,
+                    surface?surface.pose:ink,surface?surface.info:highlight,radius,0,surface?13:type,g.uv,g.page,surface?.image);
             }
             x+=advance; at+=ch.length;
             if(options.edit) stops.push([x,at]);
@@ -248,7 +271,7 @@ class Frame {
         if (i.multiline||i.kind==='editor'||i.kind==='textarea') {
             const editor=i.kind==='editor', x=i.x+(editor?56:8), top=i.y+(editor?10:6), pitch=size*(editor?1.6:1.35);
             const width=i.multiline && !i.documentNoWrap ? Math.max(1,i.w-(x-i.x)-8) : Infinity;
-            const font=fontSpec(i,this.density),spacing=i.letterSpacing || 0;
+            const font=fontSpec(i,size*this.density),spacing=i.letterSpacing || 0;
             let layout=this.fields.get(i.id);
             if (!layout || layout.value!==value || layout.font!==font || layout.width!==width ||
                 layout.density!==this.density || layout.spacing!==spacing) {
@@ -294,15 +317,26 @@ class Frame {
         }
         this.background(i);
         if(i.kind==='image') {
-            const image=this.images.get(i.value);
+            const mesh=i.style==='model' && this.images.mesh(i.value);
+            const image=mesh || this.images.get(i.value);
             if(image) {
-                let turns=i.rotateTurns||0;
-                if(i.spin?.periodMs&&!this.reduceMotion) {
+                const poster=i.style==='model'&&!mesh;
+                let turns=poster?0:i.rotateTurns||0;
+                if(!poster&&i.spin?.periodMs&&!this.reduceMotion) {
                     let t=(this.now%i.spin.periodMs)/i.spin.periodMs;
                     if(i.spin.curve==='bounce') t=2*Math.min(t,1-t);
                     if(i.spin.curve==='ease'||i.spin.curve==='bounce') t=t<.5?2*t*t:1-2*(1-t)*(1-t);
                     if(i.spin.curve==='quint') t=1-(1-t)**5;
                     turns+=t;this.animated=true;
+                }
+                if(mesh) {
+                    const {w,h}=this.viewport;
+                    const albedo=rgba(i.ink).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);
+                    albedo[3]=i.modelFilm||0;
+                    const root=new Float32Array([turns*TAU,(i.modelPitch||0)*TAU/360,i.modelScale||1,i.w/i.h,
+                        ...albedo,(2*i.x+i.w)/w-1,1-(2*i.y+i.h)/h,i.w/w,-i.h/h]);
+                    this.runs.push({clip:intersect(this.clip,i),mesh,root});
+                    return;
                 }
                 const rot=turns?[Math.cos(TAU*turns),Math.sin(TAU*turns),0,1]:NONE;
                 this.quad(i.x,i.y,i.w,i.h,i.style==='image-mask'?rgba(i.ink||'#171717'):NONE,
@@ -329,6 +363,13 @@ class Frame {
             const frac=Math.max(0,Math.min(1,Number(this.model.drafts?.get?.(i.id)??i.value)/i.maximum||0));
             const mid=i.y+i.h/2,thumb=i.x+i.w*(i.rtl?1-frac:frac),h=i.style==='component-slider'?6:2;
             const base=i.style==='base', radius=base?0:h/2, half=base?7:8;
+            if(!i.style && i.ink) {
+                const left=i.x+7,right=i.x+i.w-7,center=left+(right-left)*(i.rtl?1-frac:frac);
+                this.quad(left,mid-1.5,right-left,3,rgba('#b2b9b2'),undefined,1.5);
+                this.quad(i.rtl?center:left,mid-1.5,(right-left)*frac,3,rgba(i.ink),undefined,1.5);
+                this.quad(center-7,mid-7,14,14,rgba(i.ink),undefined,7);
+                return;
+            }
             this.quad(i.x,mid-h/2,i.w,h,rgba('#d4d4d4'),undefined,radius);
             this.quad(i.rtl?thumb:i.x,mid-h/2,i.w*frac,h,rgba('#171717'),undefined,radius);
             this.quad(thumb-half,mid-half,half*2,half*2,rgba('#ffffff'),rgba(base?'#171717':'#737373'),base?0:8,1);
@@ -371,6 +412,25 @@ async function configureWebGPU(canvas,device) {
     const uniform=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
     const sampler=device.createSampler({minFilter:'linear',magFilter:'linear'});
     let storage=null, storageSize=0, bindingAtlas=null;
+    let modelPipeline, depth;
+    const poses=[];
+    async function createMesh(vertices,indices) {
+        if(!modelPipeline) {
+            const [vs,fs]=await Promise.all([shader(device,'model-vertex'),shader(device,'model-fragment')]);
+            modelPipeline=await device.createRenderPipelineAsync({label:'Goo mesh',layout:'auto',
+                vertex:{module:vs,entryPoint:'vertexMain',buffers:[0,1].map(shaderLocation=>({
+                    arrayStride:16,attributes:[{shaderLocation,offset:0,format:'float32x4'}]}))},
+                depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'},
+                fragment:{module:fs,entryPoint:'fragmentMain',targets:[{format}]}});
+        }
+        const upload=(src,usage)=>{
+            const dest=device.createBuffer({size:src.byteLength,usage:usage|GPUBufferUsage.COPY_DST});
+            device.queue.writeBuffer(dest,0,src);
+            return dest;
+        };
+        return {vertices:upload(vertices,GPUBufferUsage.VERTEX),normals:vertices.byteLength/2,
+            indices:upload(indices,GPUBufferUsage.INDEX),count:indices.length};
+    }
     const groups=new Map();
     function submit(frame,width,height,pw,ph,clear,atlas,blank) {
         const size=Math.max(80,frame.count*80);
@@ -387,20 +447,49 @@ async function configureWebGPU(canvas,device) {
         if(frame.count) device.queue.writeBuffer(storage,0,frame.memory,0,frame.count*80);
         const encoder=device.createCommandEncoder();
         const [r,g,b,a]=clear;
-        const pass=encoder.beginRenderPass({colorAttachments:[{view:context.getCurrentTexture().createView(),
-            clearValue:{r,g,b,a},loadOp:'clear',storeOp:'store'}]});
+        const view=context.getCurrentTexture().createView();
+        const color={view,loadOp:'load',storeOp:'store'};
+        let pass=encoder.beginRenderPass({colorAttachments:[{...color,clearValue:{r,g,b,a},loadOp:'clear'}]});
+        let slot=0;
         pass.setPipeline(pipeline);
         for(const run of frame.runs) {
+            const c=run.clip, fx=pw/width, fy=ph/height;
+            const x=Math.max(0,Math.round(c.x*fx)),y=Math.max(0,Math.round(c.y*fy));
+            const right=Math.min(pw,Math.round((c.x+c.w)*fx)),bottom=Math.min(ph,Math.round((c.y+c.h)*fy));
+            if(right<=x||bottom<=y) continue;
+            if(run.mesh) {
+                pass.end();
+                if(!depth || depth.width!==pw || depth.height!==ph) {
+                    depth?.destroy();
+                    depth=device.createTexture({size:[pw,ph],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});
+                }
+                if(!poses[slot]) {
+                    const buffer=device.createBuffer({size:48,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+                    poses.push({buffer,group:device.createBindGroup({layout:modelPipeline.getBindGroupLayout(0),
+                        entries:[{binding:0,resource:{buffer}}]})});
+                }
+                const {buffer,group}=poses[slot++],mesh=run.mesh;
+                device.queue.writeBuffer(buffer,0,run.root);
+                pass=encoder.beginRenderPass({colorAttachments:[color],depthStencilAttachment:{
+                    view:depth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'discard'}});
+                pass.setScissorRect(x,y,right-x,bottom-y);
+                pass.setPipeline(modelPipeline);
+                pass.setBindGroup(0,group);
+                pass.setVertexBuffer(0,mesh.vertices);
+                pass.setVertexBuffer(1,mesh.vertices,mesh.normals);
+                pass.setIndexBuffer(mesh.indices,'uint32');
+                pass.drawIndexed(mesh.count);
+                pass.end();
+                pass=encoder.beginRenderPass({colorAttachments:[color]});
+                pass.setPipeline(pipeline);
+                continue;
+            }
             const image=run.image||blank;
             if(!groups.has(image)) {
                 const resources=[{buffer:uniform},{buffer:storage},atlas.view,sampler,image.view,sampler];
                 groups.set(image,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
                     entries:resources.map((resource,binding)=>({binding,resource}))}));
             }
-            const c=run.clip, fx=pw/width, fy=ph/height;
-            const x=Math.max(0,Math.round(c.x*fx)),y=Math.max(0,Math.round(c.y*fy));
-            const right=Math.min(pw,Math.round((c.x+c.w)*fx)),bottom=Math.min(ph,Math.round((c.y+c.h)*fy));
-            if(right<=x||bottom<=y) continue;
             pass.setScissorRect(x,y,right-x,bottom-y);
             pass.setBindGroup(0,groups.get(image));
             pass.draw(6,run.count,0,run.start);
@@ -410,6 +499,7 @@ async function configureWebGPU(canvas,device) {
     return {
         lost:device.lost,
         maxDimension:device.limits.maxTextureDimension2D,
+        createMesh,
         createGlyphTexture(layers,old,oldLayers) {
             const texture=device.createTexture({label:'Goo glyph atlas',size:[PAGE,PAGE,layers],
                 format:'r8unorm',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC});

@@ -17,23 +17,31 @@ if [[ -z $cross ]] && command -v nix >/dev/null; then
 fi
 if [[ -z $cross ]]; then echo "Install spirv-cross or set SPIRV_CROSS to its executable." >&2; exit 1; fi
 
+out=$1
 mkdir -p -- "$1"
 stage_dir=$(mktemp -d -- "$1/.slang.XXXXXXXX")
-trap 'rm -f -- "$stage_dir"/{vertex,fragment}.{wgsl,spv,glsl}; rmdir -- "$stage_dir"' EXIT
-source_file="$renderer/examples/goo_atlas/atlas.slang"
+trap 'rm -f -- "$stage_dir"/{,model-}{vertex,fragment}.{wgsl,spv,glsl}; rmdir -- "$stage_dir"' EXIT
 includes=(-I"$renderer/include" -I"$renderer/utility/include")
 # GLSL ES 3.00 links varyings by name. Slang gives each stage its own SPIR-V names.
-varyings=(canvasPixel atlasUV quadBounds quadUV quadFill quadStroke quadShape quadMaterial)
-for stage in vertex fragment; do
-    options=("${includes[@]}" -entry "${stage}Main" -stage "$stage")
-    "$compiler" "$source_file" -DPETAFAB_WEBGPU=1 "${options[@]}" -target wgsl -o "$stage_dir/$stage.wgsl"
-    "$compiler" "$source_file" -DPETAFAB_WEBGL=1 "${options[@]}" -target spirv -o "$stage_dir/$stage.spv"
-    direction=out
-    if [[ $stage == fragment ]]; then direction=in; fi
-    names=()
-    for location in "${!varyings[@]}"; do
-        names+=(--rename-interface-variable "$direction" "$location" "${varyings[location]}")
+compile_pair() {
+    local source_file=$1 prefix=$2 stage direction location
+    shift 2
+    local -a varyings=("$@") names options
+    for stage in vertex fragment; do
+        options=("${includes[@]}" -entry "${stage}Main" -stage "$stage")
+        "$compiler" "$source_file" -DPETAFAB_WEBGPU=1 "${options[@]}" -target wgsl -o "$stage_dir/$prefix$stage.wgsl"
+        "$compiler" "$source_file" -DPETAFAB_WEBGL=1 "${options[@]}" -target spirv -o "$stage_dir/$prefix$stage.spv"
+        direction=out
+        if [[ $stage == fragment ]]; then direction=in; fi
+        names=()
+        for location in "${!varyings[@]}"; do
+            names+=(--rename-interface-variable "$direction" "$location" "${varyings[location]}")
+        done
+        "$cross" "$stage_dir/$prefix$stage.spv" --es --version 300 "${names[@]}" --output "$stage_dir/$prefix$stage.glsl"
     done
-    "$cross" "$stage_dir/$stage.spv" --es --version 300 "${names[@]}" --output "$stage_dir/$stage.glsl"
-done
-mv -- "$stage_dir"/{vertex,fragment}.{wgsl,glsl} "$1/"
+    mv -- "$stage_dir/$prefix"{vertex,fragment}.{wgsl,glsl} "$out/"
+}
+compile_pair "$renderer/examples/goo_atlas/atlas.slang" "" canvasPixel atlasUV quadBounds quadUV quadFill quadStroke quadShape quadMaterial
+if [[ -n ${PETAFAB_WEB_MODEL:-} ]]; then
+    compile_pair "$(dirname -- "$PETAFAB_WEB_MODEL")/stl.slang" model- modelNormal modelPosition
+fi

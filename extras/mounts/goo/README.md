@@ -625,9 +625,99 @@ NoGraphicsAPI checkout when upgrading from the single-window driver.
 
 Open **All files** and choose **Inspect** to edit a color on a real prepared item. Compare the two views, apply the change and try the checkbox again. [Save or reuse the variant from Foil](../petafab-goo/README.md#inspect-and-reuse-a-variant).
 
-Browse 49 Base entries, 92 styled entries and five examples. Search by name or route, filter by collection, or pick a category such as Forms or Overlays. On narrow screens the category picker sits above the results. Ctrl+K (⌘K on macOS) focuses search from a component. Return opens the first match. The index supports the scroll wheel, touch and paging. Back returns to the same part of the list.
+Browse 49 Base entries, 92 styled entries and seven examples. Search by name or route, filter by collection, or pick a category such as Forms or Overlays. On narrow screens the category picker sits above the results. Ctrl+K (⌘K on macOS) focuses search from a component. Return opens the first match. The index supports the scroll wheel, touch and paging. Back returns to the same part of the list.
 
 The [Foil registry](catalog_runtime.foil) supplies state, layout, input bindings and effects to both targets. Use [typed components](../petafab-goo/README.md#typed-components) directly or look up a gallery entry with [`goo_library/resolve`](component_library.foil). Each mount owns its state and scopes its bindings and parts. The [component tests](component_tests.foil) mount the same checkbox group twice, tint one copy and dispatch an action to that copy alone.
+
+### Material Lab
+
+[Material Lab](materials.foil) puts a single finish on a button and a selectable
+word. Drag over the letters and copy, choose a swatch, or press **Sweep light**.
+The four sliders set the type size, button height, texture repeat distance and
+light angle. Turning the light manually ends the sweep.
+
+The prism shader needs no files. To use the three scanned materials, point
+[the packer](bin/petafab-materials) at the extracted Poliigon 7174, Pennyround
+001 and 7856 folders, in that order. It needs ImageMagick 7. The default
+output is a local cache under `.check/goo-materials`.
+
+```sh
+goo=extras/mounts/goo
+"$goo/bin/petafab-materials" "/path/to/steel" "/path/to/penny" "/path/to/concrete"
+cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
+"$goo/bin/petafab-gallery" --page materials
+PETAFAB_MATERIAL_DIR="$PWD/.check/goo-materials" \
+  "$goo/bin/petafab-wasm" --site .check/material-web --port 8776
+```
+
+Open [the web story](http://127.0.0.1:8776/?page=materials). Setting
+`PETAFAB_MATERIAL_DIR` for the web build copies the packed textures into
+the static site. Keep that directory private. Without a texture, a control
+uses its ordinary fill or ink.
+
+Append `(goo_material/paint "pbr-steel" 320 45 0 .false)` to the properties
+of an item with a fill. Use `.true` for glyph ink. The numbers give the
+repeat distance in logical pixels, light angle in degrees, and sweep period
+in milliseconds (zero for static lighting). The shader samples both planes of
+one RGBA8 texture at the screen pixel footprint. One plane stores sRGB color
+and ambient occlusion. The other stores tangent normal XY, roughness and
+metalness. The four resolutions range from 512 to 64 texels per repeat.
+Penny tile uses inverted gloss and zero metalness. The renderer shades the
+glyph masks after layout, leaving selection, copy and caret stops intact.
+For large display type, glyphs above 96 physical pixels share masks in
+64-pixel increments up to 448 pixels. The renderer scales the mask to the
+requested size and keeps the texture repeat distance independent of type size.
+
+### Bunny Market
+
+[Bunny Market](market.foil) puts an indexed 3D draw between ordinary Goo items.
+The example includes an illustrated poster. To use your own binary STL, build
+the adjacent NoGraphicsAPI checkout with its Goo model renderer and run
+
+```sh
+goo=extras/mounts/goo
+cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
+"$goo/bin/petafab-sculpt" --pack /path/to/model.stl bunny
+"$goo/bin/petafab-gallery" --page market
+```
+
+Drag horizontally or focus the rabbit and use the arrow keys. Home restores
+the initial pose. **Spin** starts a turntable and **Reset** returns to the
+manual angle. **Foil it!** changes the surface and backdrop. Choose a coating
+and quantity, add to the bag, then remove a piece or keep shopping. The bag
+is local to this gallery session. There is no checkout or payment service.
+
+For a browser build with the same mesh, use a fresh output directory. Only
+include a model you intend to serve. The web build reads the exported Slang
+beside the pack and copies the named mesh into the static site.
+
+```sh
+PETAFAB_WEB_MODEL="$PWD/.check/goo-sculpt/bunny.mesh" \
+  extras/mounts/goo/bin/petafab-wasm --site .check/bunny-web --port 8775
+```
+
+Open [the shop](http://127.0.0.1:8775/?page=market). Without the pack,
+the poster replaces the 3D draw and does not orbit or change material.
+See [geometry packs](../geometry/README.md#embed-an-stl-in-a-goo-scene)
+for the item contract and resource lifetime.
+
+### Gallery typography
+
+Import `goo_app/typography` to [measure and wrap labels](typography.foil).
+Pass the painted face and pixel size to `goo_type/measure` and
+`goo_type/wrap_face`. The shortcuts `width` and `wrap` use Sans400.
+Advances accumulate in font units until the line break or final placement.
+For a control with a fixed height, `goo_type/baseline` returns the baseline
+offset from its top using the Inter cap height.
+
+The gallery uses the pinned profile for printable ASCII and the bundled
+Inter fallback for common punctuation. Other widths are estimates. Use the
+[shaped text path](#native-shaped-text) when glyph clusters or direction
+affect placement. The ASCII profile contract stays unchanged.
+
+For editable paragraphs, pass `"textarea"` to `goo_field/editor`. The native
+driver selects its multiline layout from the item kind. Set `documentNoWrap`
+to preserve explicit line breaks with horizontal scrolling.
 
 ### Retained input
 

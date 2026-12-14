@@ -13,9 +13,9 @@ export async function loadFonts() {
     }));
     if (results[0].status !== 'fulfilled') throw Error('Could not load the Goobase UI font');
 }
-export function fontSpec(item, density = 1) {
+export function fontSpec(item, pixels = item.size || 14) {
     const name = aliases[item.font] || (faces.includes(item.font) ? item.font : 'goo-Sans400');
-    return Math.max(1,(item.size || 14)*density)+'px "'+name+'", "goo-hebrew", sans-serif';
+    return Math.max(1,pixels)+'px "'+name+'", "goo-hebrew", sans-serif';
 }
 
 export class GlyphAtlas {
@@ -77,6 +77,8 @@ export class GlyphAtlas {
 export class AtlasFull extends Error {}
 
 const encodedImages=new Map();
+const meshKeys=new Set();
+const materialKeys=new Set();
 async function imageBytes(key) {
     const response=await fetch('./image/'+encodeURIComponent(key)+'.rgba');
     if (!response.ok) throw Error('Could not load image '+key);
@@ -86,13 +88,46 @@ export async function loadGalleryImages() {
     const response=await fetch('./image/catalog.json');
     if (!response.ok) throw Error('Could not load gallery image catalog');
     await Promise.all((await response.json()).map(async key=>{
+        if (key.startsWith('pbr-')) {
+            materialKeys.add(key);
+            return;
+        }
+        if (/^[a-zA-Z0-9_-]{1,64}\.mesh$/.test(key)) {
+            meshKeys.add(key.slice(0,-5));
+            return;
+        }
         encodedImages.set(key,await imageBytes(key));
     }));
 }
 export class Images {
     constructor(device, redraw) {
         this.device=device; this.redraw=redraw; this.images=new Map();
+        this.meshes=new Map();
         this.blank=device.createImage(1,1,new Uint8Array(4));
+    }
+    material(key) {
+        return materialKeys.has(key)?this.get(key):null;
+    }
+    mesh(key) {
+        if (!meshKeys.has(key)) return null;
+        if (!this.meshes.has(key)) {
+            this.meshes.set(key,null);
+            this.loadMesh(key).then(mesh=>{this.meshes.set(key,mesh);this.redraw();})
+                .catch(error=>console.warn('Goobase model',key,error.message));
+        }
+        return this.meshes.get(key);
+    }
+    async loadMesh(key) {
+        const response=await fetch('./image/'+key+'.mesh');
+        if (!response.ok) throw Error('Could not load mesh '+key);
+        const data=await response.arrayBuffer();
+        const header=new DataView(data);
+        const n=header.getUint32(4,true), count=header.getUint32(8,true);
+        if (header.getUint32(0,true)!==0x314d4650 || !n || !count || count%3 ||
+            12+32*n+4*count!==data.byteLength) throw Error('Invalid PFM1 dimensions');
+        const indices=new Uint32Array(data,12+32*n,count);
+        if(indices.some(i=>i>=n)) throw Error('Invalid PFM1 index');
+        return this.device.createMesh(new Uint8Array(data,12,32*n),indices);
     }
     get(key) {
         if (!key || !/^[A-Za-z0-9_-]{1,64}$/.test(key)) return null;
@@ -104,7 +139,13 @@ export class Images {
                 return image;
             }
             this.images.set(key,null);
-            imageBytes(key).then(bytes=>{this.images.set(key,this.upload(bytes));this.redraw()})
+            imageBytes(key).then(bytes=>{
+                if (materialKeys.has(key)) {
+                    const h=new DataView(bytes);
+                    if(h.getUint32(0,true)!==768||h.getUint32(4,true)!==1024) throw Error('Invalid material planes');
+                }
+                this.images.set(key,this.upload(bytes));this.redraw();
+            })
                 .catch(error=>console.warn('Goobase image',key,error.message));
         }
         return this.images.get(key);

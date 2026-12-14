@@ -42,7 +42,7 @@ function link(gl, vertex, fragment) {
 
 export async function webglDevice(canvas) {
     const gl = canvas.getContext('webgl2', {
-        alpha:true, premultipliedAlpha:true, antialias:false, depth:false, stencil:false,
+        alpha:true, premultipliedAlpha:true, antialias:false, depth:true, stencil:false,
     });
     if (!gl) throw Error('This browser could not create a WebGL 2 context.');
     const [vertex, fragment] = await Promise.all([source('vertex'), source('fragment')]);
@@ -143,13 +143,42 @@ export async function webglDevice(canvas) {
         return handle;
     }
 
+    let modelProgram, pose;
+    const meshes=[];
+    async function createMesh(vertices,indices) {
+        if (!modelProgram) {
+            const shaders=await Promise.all([source('model-vertex'),source('model-fragment')]);
+            if (!modelProgram) {
+                modelProgram=link(gl,...shaders);
+                gl.uniformBlockBinding(modelProgram,0,1);
+                pose=gl.createBuffer();
+                gl.bindBuffer(gl.UNIFORM_BUFFER,pose);
+                gl.bufferData(gl.UNIFORM_BUFFER,48,gl.DYNAMIC_DRAW);
+                gl.bindBufferBase(gl.UNIFORM_BUFFER,1,pose);
+            }
+        }
+        const mesh={vao:gl.createVertexArray(),v:gl.createBuffer(),i:gl.createBuffer(),count:indices.length};
+        gl.bindVertexArray(mesh.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER,mesh.v);
+        gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
+        for (const slot of [0,1]) {
+            gl.enableVertexAttribArray(slot);
+            gl.vertexAttribPointer(slot,4,gl.FLOAT,false,16,slot*vertices.byteLength/2);
+        }
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.i);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
+        gl.bindVertexArray(vao);
+        meshes.push(mesh);
+        return mesh;
+    }
+
     function submit(frame, width, height, pw, ph, clearRGBA, atlasTexture, blankImage) {
         if (gl.isContextLost()) throw Error('WebGL 2 context lost. Reload Goobase to reconnect the renderer.');
         gl.viewport(0, 0, pw, ph);
         gl.disable(gl.SCISSOR_TEST);
         gl.clearColor(...clearRGBA);
         gl.clear(gl.COLOR_BUFFER_BIT);
-        if (!frame.count) return;
+        if (!frame.runs.length) return;
         viewport[0] = 2 / width;
         viewport[1] = 2 / height;
         gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
@@ -173,6 +202,19 @@ export async function webglDevice(canvas) {
             const bottom = Math.min(ph, Math.round((c.y + c.h) * sy));
             if (right <= x || bottom <= y) continue;
             gl.scissor(x, ph - bottom, right - x, bottom - y);
+            if (run.mesh) {
+                gl.enable(gl.DEPTH_TEST);
+                gl.clear(gl.DEPTH_BUFFER_BIT);
+                gl.useProgram(modelProgram);
+                gl.bindBuffer(gl.UNIFORM_BUFFER,pose);
+                gl.bufferSubData(gl.UNIFORM_BUFFER,0,run.root);
+                gl.bindVertexArray(run.mesh.vao);
+                gl.drawElements(gl.TRIANGLES,run.mesh.count,gl.UNSIGNED_INT,0);
+                gl.bindVertexArray(vao);
+                gl.useProgram(program);
+                gl.disable(gl.DEPTH_TEST);
+                continue;
+            }
             gl.bindTexture(gl.TEXTURE_2D, run.image || blankImage);
             // WebGL 2 has no base-instance argument. Offset the instance attributes
             // to this draw's first record; the buffer upload stays shared by all runs.
@@ -186,6 +228,15 @@ export async function webglDevice(canvas) {
     }
 
     function destroy() {
+        for (const mesh of meshes) {
+            gl.deleteVertexArray(mesh.vao);
+            gl.deleteBuffer(mesh.v);
+            gl.deleteBuffer(mesh.i);
+        }
+        if (modelProgram) {
+            gl.deleteBuffer(pose);
+            gl.deleteProgram(modelProgram);
+        }
         canvas.removeEventListener('webglcontextlost', lost);
         for (const tex of textures) gl.deleteTexture(tex);
         textures.clear();
@@ -198,6 +249,6 @@ export async function webglDevice(canvas) {
     const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     return {
         maxDimension:Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), dims[0], dims[1]),
-        createGlyphTexture, writeGlyph, createImage, destroyTexture, submit, destroy,
+        createGlyphTexture, writeGlyph, createImage, createMesh, destroyTexture, submit, destroy,
     };
 }
