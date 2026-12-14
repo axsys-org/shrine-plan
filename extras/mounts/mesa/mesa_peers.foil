@@ -1,0 +1,324 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+
+ ' Mesa-generic identity, peer card, knock, and Groundwire admission
+ ' model, namespace readers, record builders, and pure command planners.
+ '
+ ' Shared by any Shrine app over /<self>/io/mesa and /<self>/our;
+ ' contains no JSON encoding/decoding and no app-specific layout.
+
+ + mesa_peers
+   ' --- Identity, key, and pass bar parsing ---
+
+   + strip_0x
+     \ s=str
+     ^ str
+     ? (and (ge s.len 2) (equal[str] s.slice(0 2) "0x"))
+       | s.slice 2 (sub s.len 2)
+     s
+
+   + parse_peer
+     ' Parse a canonical 0x... Shrine node ID or bare hex PeerId.
+     \ raw=str
+     ^ maybe[iota]
+     = hex_s | :/strip_0x raw.trim_ascii.ascii_lower
+     ? (or (eq hex_s.len 0) (gt hex_s.len 64)) ./none
+     > {./ok b=_} (bar/from_hex hex_s) ./none
+     = n | bar/raw b
+     ? (eq n 0) ./none
+     | ./some ($x n)
+
+   + parse_key
+     ' Parse a 32-byte key bar from 64-char hex (optional 0x) or dec.
+     \ raw=str
+     ^ maybe[nat]
+     = clean raw.trim_ascii
+     ? (eq clean.len 0) ./none
+     = hex_s | :/strip_0x clean.ascii_lower
+     ? (eq hex_s.len 64)
+       > {./ok b=_} (bar/from_hex hex_s) ./none
+       | ./some b
+     > {./some n=_} (nat/parse clean) ./none
+     ? (and (bar/is_bar n) (eq (bar/len n) 32)) (./some n)
+     ./none
+
+   + parse_pass
+     ' Parse a Kelvin-8 pass bar from hex (optional 0x prefix).
+     \ raw=str
+     ^ maybe[nat]
+     = hex_s | :/strip_0x raw.trim_ascii.ascii_lower
+     ? (eq hex_s.len 0) ./none
+     > {./ok b=_} (bar/from_hex hex_s) ./none
+     | ./some b
+
+   + bar_hex
+     \ b=nat
+     ^ str
+     ? (not (bar/is_bar b)) ""
+     | bar/to_hex b
+
+   ' --- Canonical Mesa & Groundwire paths ---
+
+   + home_path
+     \ self=iota
+     ^ path
+     [self 'io 'mesa]
+
+   + card_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'io 'mesa peer]
+
+   + knock_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'io 'mesa peer 'knock]
+
+   + our_peer_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'our peer]
+
+   + our_public_path
+     \ self=iota
+     ^ path
+     [self 'our 'public]
+
+   + gw_verify_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'io 'groundwire 'verify peer]
+
+   ' --- Pure Mesa domain types ---
+
+   + self_status
+     @ id=iota
+       key=nat
+       host=str
+       port=nat
+       domain=str
+       managed=bool
+       ready=bool
+       btc_height=nat
+       pass=nat
+
+   + peer_status
+     @ peer=iota
+       key=nat
+       host=str
+       port=nat
+       life=nat
+       rift=nat
+       withdrawn=bool
+       barred=bool
+       status=str
+       cause=str
+       head=nat
+       tip_height=nat
+
+   + knock_info
+     @ peer=iota
+       key=nat
+       host=str
+       port=nat
+       life=nat
+       pass=nat
+
+   + world_peers
+     @ self=mesa_peers/self_status
+       peers=row[mesa_peers/peer_status]
+       knocks=row[mesa_peers/knock_info]
+       head_sum=nat
+
+   + admission_req
+     @ peer=iota
+       key=nat
+       host=str
+       port=nat
+       life=nat
+       rift=nat
+       pass=nat
+       verify_only=bool
+
+   ' --- Pure namespace readers ---
+
+   + read_self
+     \ mesa_rec=myth self=iota
+     ^ :/self_status
+     = dom_raw mesa_rec.txt_at('/domain)
+       dom=str (? (eq dom_raw.len 0) "urbtc" dom_raw)
+     | :/self_status
+       self
+       (mesa_rec.nat_at '/key 0)
+       mesa_rec.txt_at('/host)
+       (mesa_rec.nat_at '/port 0)
+       dom
+       (gt (mesa_rec.nat_at '/managed 0) 0)
+       (gt (mesa_rec.nat_at '/ready 0) 0)
+       (mesa_rec.nat_at '/btc_height 0)
+       (mesa_rec.nat_at '/pass 0)
+
+   + decode_peer_status
+     \ peer=iota child=axal[myth]
+     ^ :/peer_status
+     = card  child.fil.fall(myth/new)
+       stand child.dip('/stand).fil.fall(myth/new)
+     | :/peer_status
+       peer
+       (card.nat_at '/key 0)
+       card.txt_at('/host)
+       (card.nat_at '/port 0)
+       (card.nat_at '/life 1)
+       (card.nat_at '/rift 0)
+       (gt (card.nat_at '/withdrawn 0) 0)
+       (gt (stand.nat_at '/barred 0) 0)
+       stand.txt_at('/status)
+       stand.txt_at('/cause)
+       (stand.nat_at '/head 0)
+       (card.nat_at '/tip_height 0)
+
+   + decode_knock
+     \ peer=iota rec=myth
+     ^ :/knock_info
+     | :/knock_info
+       peer
+       (rec.nat_at '/key 0)
+       rec.txt_at('/host)
+       (rec.nat_at '/port 0)
+       (rec.nat_at '/life 1)
+       (rec.nat_at '/pass 0)
+
+   + read_knock
+     \ self=iota peer=iota state=namespace
+     ^ either[str :/knock_info]
+     = kp | :/knock_path self peer
+     > {./some rec=_} (ns_util/rec kp state) (./err "no pending knock")
+     = k | :/decode_knock peer rec
+     ? (or (eq k.key 0) (or (eq k.host.len 0) (eq k.port 0)))
+       | ./err "incomplete knock record"
+     | ./ok k
+
+   + scan_acc
+     @ peers=row[mesa_peers/peer_status]
+       knocks=row[mesa_peers/knock_info]
+       head_sum=nat
+
+   + scan_child
+     \ self=iota acc=:/scan_acc key=iota child=axal[myth]
+     ^ :/scan_acc
+     ? (not (ns_util/is_world_seg key)) acc
+     ? (ns_util/same_seg key self) acc
+     = knocks
+       ? child.dip('/knock).fil
+         > {./some kr=_} acc.knocks.snoc(:/decode_knock(key kr))
+         > ./none acc.knocks
+     ? (not child.fil.is_some) acc.set_knocks(knocks)
+     = ps | :/decode_peer_status key child
+     | :/scan_acc
+       acc.peers.snoc(ps)
+       knocks
+       (add acc.head_sum ps.head)
+
+   + read_world_peers
+     \ state=namespace
+     ^ :/world_peers
+     = self   state.self
+       mesa_t | ns_util/tree (:/home_path self) state
+       mesa_r mesa_t.fil.fall(myth/new)
+     = acc0
+       | :/scan_acc
+         row[mesa_peers/peer_status]/empty
+         row[mesa_peers/knock_info]/empty
+         0
+     = scanned
+       | mesa_t.kid_tap.fold acc0
+       \ acc=:/scan_acc {* key=_ child=_}
+       ^ :/scan_acc
+       | :/scan_child self acc key child
+     | :/world_peers
+       (:/read_self mesa_r self)
+       scanned.peers
+       scanned.knocks
+       scanned.head_sum
+
+   ' --- Record builders & pure peer/knock command planners ---
+
+   + card_record
+     \ key=nat host=str port=nat life=nat rift=nat pass=nat
+     ^ myth
+     = rec | myth/sing '/key (pails/n key)
+       rec rec.put('/host pails/t(host)).put('/port pails/n(port))
+       rec rec.put('/life pails/n(life)).put('/rift pails/n(rift))
+       rec rec.put('/withdrawn pails/n(0))
+     ? (gt pass 0) rec.put('/pass pails/n(pass))
+     rec
+
+   + verify_record
+     \ pass=nat host=str port=nat
+     ^ myth
+     = rec | myth/sing '/pass (pails/n pass)
+       rec (? (gt host.len 0) rec.put('/host pails/t(host)) rec)
+     ? (gt port 0) rec.put('/port pails/n(port))
+     rec
+
+   + build_add_peer_cmds
+     \ self=iota req=:/admission_req lv=bool lc=bool lr=bool
+     ^ row[foot_command]
+     = rp   | :/our_peer_path self req.peer
+       cmds row[foot_command]/empty
+     ? req.verify_only
+       = vp   | :/gw_verify_path self req.peer
+         vrec | :/verify_record req.pass req.host req.port
+         cmds cmds.snoc(ns_util/upsert(vp vrec lv))
+       | ns_util/ensure rp lr cmds
+     = cp | :/card_path self req.peer
+     = crec
+       | :/card_record req.key req.host req.port req.life req.rift
+         req.pass
+     = cmds cmds.snoc(ns_util/upsert(cp crec lc))
+     | ns_util/ensure rp lr cmds
+
+   + plan_add_peer
+     \ req=:/admission_req state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (ns_util/same_seg self req.peer)
+       | ./err "cannot add self as a peer"
+     = lv | ns_util/live (:/gw_verify_path self req.peer) state
+       lc | ns_util/live (:/card_path self req.peer) state
+       lr | ns_util/live (:/our_peer_path self req.peer) state
+     | ./ok (:/build_add_peer_cmds self req lv lc lr)
+
+   + build_accept_knock_cmds
+     \ self=iota k=:/knock_info lc=bool lr=bool
+     ^ row[foot_command]
+     = kp   | :/knock_path self k.peer
+       cp   | :/card_path self k.peer
+       rp   | :/our_peer_path self k.peer
+       crec | :/card_record k.key k.host k.port k.life 0 k.pass
+       cmds [(task/vine kp ./cull) (ns_util/upsert cp crec lc)]
+     | ns_util/ensure rp lr cmds
+
+   + plan_accept_knock
+     \ peer=iota state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     < k=_ (:/read_knock self peer state)
+     = lc | ns_util/live (:/card_path self peer) state
+       lr | ns_util/live (:/our_peer_path self peer) state
+     | ./ok (:/build_accept_knock_cmds self k lc lr)
+
+   + plan_dismiss_knock
+     \ peer=iota state=namespace
+     ^ either[str row[foot_command]]
+     = kp | :/knock_path state.self peer
+     ? (not (ns_util/live kp state)) (./err "no pending knock")
+     | ./ok [(task/vine kp ./cull)]
+
+   + plan_remove_peer
+     \ peer=iota state=namespace
+     ^ either[str row[foot_command]]
+     = cp | :/card_path state.self peer
+     ? (not (ns_util/live cp state)) (./err "peer card not found")
+     | ./ok [(task/vine cp ./cull)]

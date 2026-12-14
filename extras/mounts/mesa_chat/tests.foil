@@ -1,0 +1,167 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/mesa_peers
+-* '/mesa_chat_core
+-* '/mesa_chat_json
+
+ ' Deterministic unit tests for mesa_chat_core and mesa_chat_json:
+ ' root-before-children message planning, chat sorting/unread counts,
+ ' peer meta & profile publishing, and JSON request/snapshot codecs.
+ ' (Mesa-generic identity/card/knock tests live in extras/mounts/mesa.)
+
+ + mesa_chat_tests
+   + apply_cmds
+     \ cmds=row[foot_command] state=namespace
+     ^ namespace
+     = writes
+       | cmds.sift
+       \ cmd=foot_command
+       ^ maybe[{* p=path w=writ}]
+       > {./vine p=_ w=_} cmd ./none
+       | ./some (* p w)
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + make_ns
+     \ self=iota cmds=row[foot_command]
+     ^ namespace
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+     | :/apply_cmds cmds blank
+
+   + cmds_or_empty
+     \ res=either[str row[foot_command]]
+     ^ row[foot_command]
+     ? res
+       > {./ok cs=_} cs
+       > {./err _} row[foot_command]/empty
+
+   + send_cmds_or_empty
+     \ res=either[str mesa_chat/send_plan]
+     ^ row[foot_command]
+     ? res
+       > {./ok p=_} p.cmds
+       > {./err _} row[foot_command]/empty
+
+   + sample_key
+     ^ nat
+     = h0=str "c1a15a626afe84e7a8464ba664aa180b"
+       h1=str "7c4cf246dd4f938d5c9a8f5be500845a"
+     > {./ok b=_} (bar/from_hex h0.cat(h1)) (bar/zeros 32)
+     b
+
+   + test_send_and_roots
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       ns0       | :/make_ns self row[foot_command]/empty
+       r1        | mesa_chat/plan_send self peer "hello" "" 1700 ns0
+       c1        | :/send_cmds_or_empty r1
+       ns1       | :/apply_cmds c1 ns0
+     = r2
+       | mesa_chat/plan_send self peer "second" "m_1700_1" 1701 ns1
+     = c2        | :/send_cmds_or_empty r2
+       ns2       | :/apply_cmds c2 ns1
+       msgs      | mesa_chat/thread_msgs peer ns2
+       bad_empty | mesa_chat/plan_send self peer "" "" 1702 ns2
+       rp        | mesa_peers/our_peer_path self peer
+     *
+       | testing/true "first send plans cleanly" r1.is_ok
+       | testing/true "first send creates roots + msg (4 cmds)"
+         (eq c1.len 4)
+       | testing/true "second send only writes msg (1 cmd)"
+         (eq c2.len 1)
+       | testing/true "root /our/<peer> exists after send"
+         (ns_util/live rp ns2)
+       | testing/true "thread has 2 messages in order"
+         (eq msgs.len 2)
+       | testing/true "first message matches"
+         (equal[str] msgs.at(0).body "hello")
+       | testing/true "second message preserves reply id"
+         (equal[str] msgs.at(1).reply "m_1700_1")
+       | testing/true "empty message rejected" bad_empty.is_err
+
+   + test_add_peer_json_codec
+     \ ignored=unit
+     ^ row[testing/check]
+     = peer=iota ($x 34)
+       kh        | bar/to_hex :/sample_key
+       pid       | ns_util/show_seg peer
+     = d_kvs
+       [(json/kv_str "peer" pid) (json/kv_str "key" kh)
+        (json/kv_str "host" "127.0.0.1")
+        (json/kv_nat "port" 39882) (json/kv_str "alias" "Bob")]
+     = g_kvs
+       [(json/kv_str "peer" pid)
+        (json/kv_str "pass" "010203040506")
+        (json/kv_bool "verify_only" ./true)]
+     = bad_kvs [(json/kv_str "peer" pid)]
+       d_res   | mesa_chat_json/parse_add_peer d_kvs
+       g_res   | mesa_chat_json/parse_add_peer g_kvs
+       bad_res | mesa_chat_json/parse_add_peer bad_kvs
+     *
+       | testing/true "direct peer JSON parses" d_res.is_ok
+       | testing/true "groundwire peer JSON parses" g_res.is_ok
+       | testing/true "missing key/pass rejected" bad_res.is_err
+
+   + seed_knock_ns
+     \ self=iota peer=iota
+     ^ namespace
+     = k    :/sample_key
+       m    | myth/sing '/key (pails/n k)
+       m    m.put('/host pails/t("127.0.0.1"))
+       m    m.put('/port pails/n(39881))
+       kr   | myth/sing '/key (pails/n k)
+       kr   kr.put('/host pails/t("127.0.0.1"))
+       kr   kr.put('/port pails/n(39882)).put('/life pails/n(1))
+       mp   | mesa_peers/home_path self
+       kp   | mesa_peers/knock_path self peer
+       cmds [(task/vine mp (writ/make m)) (task/vine kp (writ/make kr))]
+     | :/make_ns self cmds
+
+   + test_profile_meta_and_snapshot_json
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       pp        | mesa_chat/profile_path self
+       mp        | mesa_chat/peer_meta_path self peer
+       ns0       | :/seed_knock_ns self peer
+       j0        | mesa_chat_json/state_json ns0
+       ac_r      | mesa_peers/plan_accept_knock peer ns0
+       ac        | :/cmds_or_empty ac_r
+     = ac
+       | mesa_chat/append_alias_cmd self peer "Alice" ./false ac
+     = ns1  | :/apply_cmds ac ns0
+       pr   | mesa_chat/plan_set_profile "Bob" "online" 1800 ns1
+       ns2  | :/apply_cmds (:/cmds_or_empty pr) ns1
+       snap | mesa_chat/read_snapshot ns2
+       j2   | mesa_chat_json/snapshot_to_json snap
+     *
+       | testing/true "initial state JSON parses"
+         (json/parse_obj j0).is_some
+       | testing/true "local alias saved" (ns_util/live mp ns1)
+       | testing/true "profile published under /our/public"
+         (ns_util/live pp ns2)
+       | testing/true "snapshot sees 1 peer thread"
+         (eq snap.peers.len 1)
+       | testing/true "final state JSON parses"
+         (json/parse_obj j2).is_some
+       | testing/true "state JSON includes peer alias"
+         (str/find "Alice" j2).is_some
+       | testing/true "state JSON includes own profile"
+         (str/find "Bob" j2).is_some
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "mesa_chat send planning and root-before-children"
+       mesa_chat_tests/test_send_and_roots
+     | testing/case "mesa_chat JSON add_peer request codec"
+       mesa_chat_tests/test_add_peer_json_codec
+     | testing/case "mesa_chat profile, peer meta, and snapshot JSON"
+       mesa_chat_tests/test_profile_meta_and_snapshot_json
