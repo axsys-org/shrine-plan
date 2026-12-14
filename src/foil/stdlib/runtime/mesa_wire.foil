@@ -1141,6 +1141,30 @@
      @ foot=mesa_foot/foot view=namespace links=row[mesa_wire/link]
        top=nat floor=nat last=nat own_life=nat at=nat serial=nat
        stopping=nat queue=row[mesa_wire/wish] ready=nat pub=nat
+       retiring=bool
+
+   + out_drops
+     ' Collect all pending /<self>/out/mesa/* card paths from an outbox
+     ' %y snapshot for coalesced retirement.
+     \ self=iota out=axal[saga]
+     ^ row[path]
+     = base=path [self 'out 'mesa]
+     | out.tap.sift
+     \ {* rel=_ ver=_}
+     ? (eq rel.len 0) ./none
+     | ./some base.weld(rel)
+
+   + send_retire
+     ' Submit one coalesced foot_command/retire for pending Mesa cards.
+     \ parent=nat drops=row[path]
+     ^ bool
+     ? (eq drops.len 0) ./false
+     = no_w                   row[{* p=path w=writ}]/empty
+       cmd                    (foot_command/retire drops no_w)
+       cmds=row[foot_command] [cmd]
+       query                  | feet/query/commit ./none cmds
+     ; (Send parent (feet/request '/mesa/retire query))
+     ./true
 
    + advance_view
      \ cfg=mesa_wire/cfg held=namespace foot=mesa_foot/foot
@@ -1204,6 +1228,19 @@
      ; (mesa_wire/ask cfg.parent rest)
      | mesa_wire/advance_view cfg done.state turn.foot rest st
 
+   + on_retired
+     \ cfg=mesa_wire/cfg done=feet/result/committed st=mesa_wire/state
+     ^ mesa_wire/state
+     ? done.err.is_some st.set_retiring(./false)
+     = held      done.state
+       root=path [st.view.self 'out 'mesa]
+       pg        | namespace/page ./y ./none root held
+       out       pg.fall(axal/empty[saga])
+       more      | mesa_wire/out_drops st.view.self out
+       ;again    | mesa_wire/send_retire cfg.parent more
+       next      | mesa_wire/advance_view cfg held st.foot st.queue st
+     next.set_retiring(again)
+
    + on_reply
      \ cfg=mesa_wire/cfg reply=feet/reply st=mesa_wire/state
      ^ mesa_wire/state
@@ -1211,6 +1248,8 @@
        > snap=feet/result/snapshot
          | mesa_wire/on_snapshot cfg reply.wire snap st
        > done=feet/result/committed
+         ? (equal[path] reply.wire '/mesa/retire)
+           | mesa_wire/on_retired cfg done st
          | mesa_wire/on_committed cfg done st
      st
 
@@ -1278,12 +1317,33 @@
      = out | mesa_wire/readiness ./true want acts
      | DeepSeq[mesa_wire/readiness] out out
 
+   + start_retire
+     \ parent=nat out=axal[saga] st=mesa_wire/state
+     ^ bool
+     ? st.retiring ./true
+     = drops | mesa_wire/out_drops st.view.self out
+     | mesa_wire/send_retire parent drops
+
+   + fact_base
+     \ cfg=mesa_wire/cfg card=myth placed=mesa_foot/foot
+       turned_ok=nat rdy=mesa_wire/readiness life_now=nat pub_now=nat
+     ^ mesa_foot/foot
+     = first card.nat_at('/first 0)
+       dom   cfg.ctx.domain
+       pass  | mesa_wire/own_pass card dom first life_now pub_now
+       nl    row[mesa_foot/lock]/empty
+       clr_l | or (gt turned_ok 0) rdy.changed
+       b0    (? clr_l placed.set_locks(nl) placed)
+     b0.set_life(life_now).set_pass(pass)
+
    + on_fact
-     \ cfg=mesa_wire/cfg binding=axal[saga] st=mesa_wire/state
+     \ cfg=mesa_wire/cfg binding=axal[saga] out=axal[saga]
+       st=mesa_wire/state
      ^ mesa_wire/state
      ; (mesa_wire/look cfg.parent)
      ? (mesa_wire/stopped binding) st.set_stopping(1)
-     = card | mesa_wire/own binding
+     = ;sent | mesa_wire/start_retire cfg.parent out st
+       card  | mesa_wire/own binding
      = ;{* opens=_ placed=_ port_now=_ serial_now=_}
        | mesa_wire/fact_rebind card st
      = ;{* turned=_ life_now=_ floor_now=_}
@@ -1296,27 +1356,23 @@
      = ;rdy
        | mesa_wire/fact_ready cfg card placed.engine ep st.links
          life_now pub_now st
-     = first card.nat_at('/first 0)
-     = new_pass
-       | mesa_wire/own_pass card cfg.ctx.domain first life_now pub_now
-     = nl     row[mesa_foot/lock]/empty
-       clr_l  | or (gt turned.ok 0) rdy.changed
-       reval  | and rdy.changed (eq 1 rdy.ready)
-       b0     (? clr_l placed.set_locks(nl) placed)
-       base   b0.set_life(life_now).set_pass(new_pass)
+     = base
+       | mesa_wire/fact_base cfg card placed turned.ok rdy life_now
+         pub_now
+     = reval  | and rdy.changed (eq 1 rdy.ready)
        routes | mesa_wire/routes st.view.self binding
        f      | mesa_wire/feeder cfg.ctx reval st.links st.view base
-     = ;fed  | f.run routes
-     = ps    | mesa_wire/peers fed.links
-       met   | mesa_foot/meet ps fed.locks base
-       acts  turned.acts.weld(rdy.acts).weld(fed.acts)
-       ;turn | mesa_foot/acted acts st.view met
+       ;fed   | f.run routes
+       ps     | mesa_wire/peers fed.links
+       met    | mesa_foot/meet ps fed.locks base
+       acts   turned.acts.weld(rdy.acts).weld(fed.acts)
+       ;turn  | mesa_foot/acted acts st.view met
      ; (mesa_wire/act met.engine met.endpoint fed.links fed.notes)
      ; (mesa_wire/act met.engine met.endpoint fed.links turn.does)
      = s1 st.set_foot(turn.foot).set_links(fed.links)
        s2 s1.set_floor(floor_now).set_own_life(life_now)
        s3 s2.set_at(port_now).set_serial(serial_now)
-     s3.set_ready(rdy.ready).set_pub(pub_now)
+     s3.set_ready(rdy.ready).set_pub(pub_now).set_retiring(sent)
 
    + hear_packets
      \ packets=row[row[nat]] view=namespace foot=mesa_foot/foot
@@ -1407,7 +1463,7 @@
        > reply=feet/reply
          | ./some (mesa_wire/on_reply cfg reply st)
        > {feet/fact revision=_ binding=_ out=_}
-         | ./some (mesa_wire/on_fact cfg binding st)
+         | ./some (mesa_wire/on_fact cfg binding out st)
        > time=mesa_wire/tick
          | mesa_wire/on_tick cfg time caps st
        > asked=mesa_wire/again
@@ -1484,7 +1540,7 @@
      = cfg | mesa_wire/cfg init.parent file ctx
      = st
        | mesa_wire/state foot world up.links seen up.floor began up.life
-         port 1 0 row[mesa_wire/wish]/empty rdy0 up.public
+         port 1 0 row[mesa_wire/wish]/empty rdy0 up.public ./false
      | mesa_wire/loop cfg st
 
    + run
