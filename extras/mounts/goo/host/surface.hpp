@@ -3,32 +3,35 @@
 using goo_scene::Command;
 using goo_scene::Surface;
 
-Json inspect(const Json &args) {
+Json inspect(PinSession *vm, const Json &args) {
     auto path = args.empty() ? Json::array() : args.at(0);
     require(path.is_array() && path.size() <= 256, "Invalid pin path");
     vector<uint32_t> indices;
     for (auto &n : path)
         indices.push_back(integer(n));
     unsigned start = args.size() < 2 ? 0 : integer(args.at(1));
-    require(!pin_inspect(indices.size(), indices.data(), start), "Unknown pin");
-    auto *out = pin_output();
+    require(!goo_inspect(vm, indices.size(), indices.data(), start), "Unknown pin");
+    auto *out = goo_output(vm);
     uint32_t info[3];
     memcpy(info, out + 32, sizeof(info));
     Json parts = Json::array();
-    for (size_t i = 44; i < pin_output_size(); i += 32)
+    for (size_t i = 44; i < goo_output_size(vm); i += 32)
         parts.push_back(hex(out + i, 32));
     const char *names[] = {"atom", "law", "application"};
     return {{"hash", hex(out, 32)}, {"count", info[0]}, {"kind", names[info[1]]},
             {"arity", info[2]},     {"parts", parts},   {"start", start}};
 }
-bool visible(const Surface &s, const Item &i) {
-    if (i.id.empty() || (!i.action && !i.editable()) || (s.modal && !i.modal && i.interaction != "dismiss"))
+bool on_screen(const Surface &s, const Item &i) {
+    if (i.id.empty() || (s.modal && !i.modal && i.interaction != "dismiss"))
         return false;
     auto r = Rect{i.x, i.y, i.w, i.h}.intersect({0, 0, float(s.width), float(s.height)});
     if (i.clip) r = r.intersect(*i.clip);
     return r.w > 0 && r.h > 0;
 }
-string facts(const Surface &s, const Item &i, unsigned count) {
+bool visible(const Surface &s, const Item &i) {
+    return (i.action || i.editable()) && on_screen(s, i);
+}
+string facts(const Surface &s, const Item &i, unsigned count, const string &domain) {
     require(i.kind.find_first_of("\t\n") == string::npos, "Invalid control kind");
     string out = std::to_string(count) + "\t" + i.kind + "\tnative";
     if (i.read_only) out += " readOnly";
@@ -37,11 +40,13 @@ string facts(const Surface &s, const Item &i, unsigned count) {
         out += " disabled";
     if (i.interaction == "dismiss") out += " dismiss";
     if (i.interaction == "drag") out += " drag";
+    if (!domain.empty()) out += " " + domain;
     if (i.editable()) out += " editable";
     if (i.id == s.focus) out += s.composing ? " composing" : " focused";
     return out;
 }
 struct Live {
+    PinSession *vm;
     string session = new_id(), origin, key, entry, pin, buffer, value;
     Uint32 wake;
     std::mutex mutex;
@@ -49,7 +54,7 @@ struct Live {
     Json packet, result;
     std::atomic<bool> stop = false;
     std::thread thread;
-    Live(const string &url, string entry, string pin, Uint32 wake) : entry(entry), pin(pin), wake(wake) {
+    Live(PinSession *vm, const string &url, string entry, string pin, Uint32 wake) : vm(vm), entry(entry), pin(pin), wake(wake) {
         string prefix = "http://127.0.0.1:";
         auto end = url.find("/#live=");
         require(url.starts_with(prefix) && end != string::npos && end > prefix.size(),
@@ -139,8 +144,8 @@ struct Live {
                 const string &id = "", const string &op = "", const string &payload = "") const {
         string version = std::to_string(s.revision);
         if (entry == "goo_stage/program")
-            return project(stage(source, "@surface", session, version, caller, rev, id, op, payload));
-        return project(step(0, "@surface", source,
+            return project(stage(vm, source, "@surface", session, version, caller, rev, id, op, payload));
+        return project(step(vm, 0, "@surface", source,
                             {{"session", session},
                              {"revision", version},
                              {"caller", caller},
@@ -151,7 +156,32 @@ struct Live {
                             0, 0, 0, false)
                            .raw);
     }
+    // Inspect the rooted paint row only on request. Never borrow across policy().
+    struct Annotation {
+        string domain;
+        Json parts;
+    };
+    unordered_map<string, Annotation> annotations(const Surface &s, bool parts) const {
+        unordered_map<string, Annotation> out;
+        if (entry != "goo_stage/program") return out;
+        unordered_map<string, bool> shown;
+        if (parts)
+            for (size_t i = 0; i < s.count; ++i)
+                if (on_screen(s, s.items[i])) shown.emplace(s.items[i].id, true);
+        Value row = goo_previous(vm);
+        for (unsigned k = 0; k < goo_count(row); ++k) {
+            Borrow node{goo_at(row, k)};
+            auto domain = node.value("inputType", "");
+            if (domain == "bool" || domain == "nat") out[node.value("id", "")].domain = domain;
+            if (!parts || !node.contains("partOf")) continue;
+            auto id = node.value("id", "");
+            if (shown.contains(id))
+                out[node.value("partOf", "")].parts.push_back({{"id", id}, {"name", node.value("part", "")}});
+        }
+        return out;
+    }
     Json describe(const Surface &s) const {
+        auto info = annotations(s, true);
         unordered_map<string, unsigned> counts, shapes;
         for (size_t i = 0; i < s.count; i++)
             if (visible(s, s.items[i])) counts[s.items[i].id]++;
@@ -160,7 +190,7 @@ struct Live {
         for (size_t k = 0; k < s.count; k++) {
             auto &i = s.items[k];
             if (!visible(s, i)) continue;
-            string form = facts(s, i, counts.at(i.id));
+            string form = facts(s, i, counts.at(i.id), info[i.id].domain);
             auto [it, first] = shapes.emplace(form, shapes.size());
             if (first) {
                 if (!source.empty()) source += '\n';
@@ -191,6 +221,8 @@ struct Live {
                 if (field == "minimum" && i.maximum) c["minimum"] = 0;
             }
             c.erase("fields");
+            auto &parts = info.at(i.id).parts;
+            if (!parts.empty() && !c.at("sensitive").get<bool>()) c["parts"] = parts;
             for (auto &a : c["actions"])
                 a["ticket"] = {{"session", session}, {"revision", s.revision}, {"id", i.id}, {"op", a.at("op")}};
             nodes.push_back(std::move(c));
@@ -205,7 +237,7 @@ struct Live {
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() >= packet.at("expires").get<int64_t>())
             return {{"status", 504}};
         if (request.at("method") == "describe") return describe(s);
-        if (request.at("method") == "inspectPin") return inspect(args);
+        if (request.at("method") == "inspectPin") return inspect(vm, args);
         if (request.at("method") != "invoke" || args.empty() || args.size() > 2) return {{"status", 400}};
         auto &ticket = args.at(0);
         if (!ticket.contains("revision") || !ticket.at("revision").is_number_unsigned()) return {{"status", 409}};
@@ -230,7 +262,10 @@ struct Live {
                 payload = value.find('\0') != string::npos ? "invalid" : value.empty() ? "empty" : "str";
             }
         }
-        int code = policy(s, count ? facts(s, s.items[index], count) : "", caller, rev, id, op, payload);
+        auto domain = annotations(s, false)[id].domain;
+        if (op == "input" && !domain.empty() && (payload == "empty" || payload == "str"))
+            payload = value.size() <= 16 ? "=" + value : "invalid";
+        int code = policy(s, count ? facts(s, s.items[index], count, domain) : "", caller, rev, id, op, payload);
         if (code != 200) return {{"ok", false}, {"status", code}};
         auto &item = s.items[index];
         if (item.kind == "slider" && op == "input" && !value.empty() &&
@@ -274,17 +309,18 @@ struct Live {
 };
 
 struct Window {
+    Plan vm{goo_create()};
     std::unique_ptr<Host> workspace;
     std::unique_ptr<Gallery> gallery;
     std::unique_ptr<Live> live;
-    explicit Window(Uint32 wake) {
+    Window(Uint32 wake, const char *route) {
         bool catalog = !env("GOO_STORY").empty();
         string entry = catalog ? "goo_stage/program" : "goo_stage/workspace";
-        string pin = open_pin(env("GOO_WORKSPACE_PIN"), entry);
+        string pin = open_pin(vm.get(), env("GOO_WORKSPACE_PIN"), entry);
         if (catalog)
-            gallery = std::make_unique<Gallery>();
+            gallery = std::make_unique<Gallery>(vm.get(), route);
         else
-            workspace = std::make_unique<Host>();
-        if (wake) live = std::make_unique<Live>(env("PETAFAB_LIVE"), entry, pin, wake);
+            workspace = std::make_unique<Host>(vm.get());
+        if (wake) live = std::make_unique<Live>(vm.get(), env("PETAFAB_LIVE"), entry, pin, wake);
     }
 };

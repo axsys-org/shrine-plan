@@ -4,30 +4,29 @@
 #include <SDL3/SDL.h>
 #include <vector>
 
-extern "C" void goo_str(const char*, size_t);
 
 namespace model {
 #include "stl.h"
 
 // Foil owns the pinned geometry and camera. Borrow only until the next step.
-inline Value send(unsigned op, int dx=0, int dy=0, const char* path=nullptr) {
-    if (path && goo_kernel_open(bundle, sizeof(bundle), hash, 4)) return 0;
-    goo_begin(0);
-    goo_nat(op);
+inline Value send(PinSession *vm, unsigned op, int dx=0, int dy=0, const char* path=nullptr) {
+    if (path && goo_kernel_open(vm, bundle, sizeof(bundle), hash, 4)) return 0;
+    goo_begin(vm, 0);
+    goo_nat(vm, op);
     if (path) {
         size_t bytes = 0;
         void* data = SDL_LoadFile(path,&bytes);
         if (!data) return 0;
-        goo_str(static_cast<const char*>(data),bytes);
+        goo_str(vm, static_cast<const char*>(data),bytes);
         SDL_free(data);
-        goo_nat(bytes);
+        goo_nat(vm, bytes);
     } else {
         auto zig = [](int64_t d) -> Value { return d < 0 ? -2*d-1 : 2*d; };
-        goo_nat(zig(dx));
-        goo_nat(zig(dy));
+        goo_nat(vm, zig(dx));
+        goo_nat(vm, zig(dy));
     }
-    Value reply = goo_at(path ? goo_run_snapshot() : goo_run(), 0);
-    if (reply) goo_commit(0);
+    Value reply = goo_at(path ? goo_run_snapshot(vm) : goo_run(vm), 0);
+    if (reply) goo_commit(vm, 0);
     return reply;
 }
 

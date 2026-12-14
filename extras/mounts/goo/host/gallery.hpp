@@ -1,11 +1,11 @@
 // Stage arguments are UTF-8 cords. Project only the scalar metadata and
 // newly mounted nodes. Keep the previous normalized PLAN row rooted in Enki.
-Value stage(const string &token, const string &op, const string &x = "", const string &y = "", const string &key = "",
+Value stage(PinSession *vm, const string &token, const string &op, const string &x = "", const string &y = "", const string &key = "",
             const string &time = "", const string &w = "", const string &h = "", const string &flags = "") {
     const char *args[] = {token.c_str(), op.c_str(), x.c_str(), y.c_str(),    key.c_str(),
                           time.c_str(),  w.c_str(),  h.c_str(), flags.c_str()};
-    Value result = goo_call(9, args);
-    if (!result) throw std::runtime_error(pin_error());
+    Value result = goo_call(vm, 9, args);
+    if (!result) throw std::runtime_error(goo_error(vm));
     return result;
 }
 
@@ -15,28 +15,45 @@ Value stage(const string &token, const string &op, const string &x = "", const s
 
 struct Binding {
     string id;
-    bool detailed = false, reflected = false;
+    bool detailed = false, reflected = false, inputPatch = false;
 };
 struct Node {
     uint64_t stamp = 0;
     Item item{};
     Binding bind;
-    bool fixed = false;
-    string panel, anchor, boundary, placement, scope, parent;
+    bool fixed = false, paintOnlyHover = false;
+    int hoverFill = -2, hoverInk = -2;
+    Json hoverText;
+    int preparedFrom = -1, preparedTo = -1;
+    string hoverGroup, panel, anchor, boundary, placement, scope, parent;
     int gap = -1, step = -1, steps = 0;
     ScrollPane pane{};
     std::shared_ptr<const Reader> reader;
+    std::optional<Rect> scrollClip;
     Node() = default;
     explicit Node(Borrow j, bool paneRecord = false) {
+        j.keys = goo_keys(j.payload());
         if (!goo_scene::decode_item(j, item)) throw std::runtime_error("Invalid prepared item " + j.value("id", ""));
         if (paneRecord) item.kind = "scroll-pane";
         // Foil permits coalescing only when no other property depends on this value.
         item.live = !j.value("retainValue", false);
-        bind = {j.value("bindingId", ""), j.value("detailedInput", false), j.value("reflectedInput", false)};
+        bind = {j.value("bindingId", ""), j.value("detailedInput", false), j.value("reflectedInput", false),
+                j.value("inputPatch", false)};
+        hoverGroup = j.value("hoverGroup", "");
+        hoverFill = pigment(j, "hoverFill", -2);
+        hoverInk = pigment(j, "hoverInk", -2);
+        paintOnlyHover = !item.observe_hover && (j.value("paintOnlyHover", false) || item.interaction != "hover");
+        if (paintOnlyHover && item.action && (hoverFill != -2 || hoverInk != -2)) item.observe_hover = true;
+        if (j.contains("hoverText")) {
+            hoverText = project(j["hoverText"].raw);
+            require(hoverText.is_object() && item.lines.size() == 1, "Expected a hover caption");
+        }
         fixed = j.value("fixed", false) || item.modal;
         panel = j.value("overlayPanel", "");
         if (j.contains("readerGeometry") && !item.selection_line)
             reader = std::make_shared<Reader>(j["readerGeometry"]);
+        if (j.contains("scrollClip"))
+            require(goo_scene::rect(j["scrollClip"], scrollClip.emplace()), "Invalid content crop");
         if (j.contains("anchorId")) {
             anchor = j["anchorId"].get<string>();
             boundary = j.value("boundaryId", "");
@@ -58,6 +75,11 @@ struct Node {
                         goo_scene::scroll_integer(j, "maxOffset", pane.maximum) &&
                         goo_scene::scroll_integer(j, "lineStep", pane.step) && pane.offset <= pane.maximum && pane.step,
                     "Invalid prepared scroll pane");
+            if (j.contains("preparedFrom"))
+                require(goo_scene::scroll_integer(j, "preparedFrom", preparedFrom) &&
+                            goo_scene::scroll_integer(j, "preparedTo", preparedTo) && preparedFrom <= pane.offset &&
+                            pane.offset <= preparedTo && preparedTo <= pane.maximum,
+                        "Invalid prepared scroll range");
         }
     }
     Rect box() const { return {item.x, item.y, item.w, item.h}; }
@@ -184,6 +206,22 @@ struct Filter {
 #include "effects.hpp"
 
 struct Gallery {
+    PinSession *vm;
+    bool fullProjection = std::getenv("GOO_FULL_PROJECTION");
+    string hovered;
+    // One absolute translation over a Foil-declared interval. The next
+    // semantic input observes it before running against the session.
+    struct Translation {
+        string pane, binding;
+        int position = 0, delta = 0;
+        bool horizontal = false;
+        Rect viewport{};
+        Rect place(const Item &i) const {
+            Rect r{i.x, i.y, i.w, i.h};
+            if (delta && i.pane == pane) (horizontal ? r.x : r.y) -= delta;
+            return r;
+        }
+    } shift;
     string token, story = env("GOO_STORY"), page = env("GOO_PAGE"), body, rail, marker, dismiss, def;
     int width = 0, height = 0, inset, gap, lineStep;
     double offset = 0;
@@ -195,7 +233,18 @@ struct Gallery {
     string comparison;
     Preview preview;
     unordered_map<string, std::array<int, 2>> modes;
-    vector<Node> nodes, filtered;
+    // Groups are ordinary prepared subtrees in local coordinates. The PLAN
+    // row owns their data. Indices survive a collection, borrowed addresses don't.
+    struct Group {
+        unsigned record;
+        size_t first;
+        float x, y;
+        int track;
+        unsigned row;
+        bool cropX;
+    };
+    unordered_map<string, Group> groups;
+    vector<Node> nodes, filtered, scratch;
     unordered_map<string, Binding> bindings;
     std::unique_ptr<Filter> filter;
     bool active = false, pending = false;
@@ -203,8 +252,12 @@ struct Gallery {
     std::ofstream trace;
     bool viewportOnly = false;
     const vector<Node> &model() const { return pending ? filtered : nodes; }
-    Gallery() {
-        Borrow spec{stage("", "project", "place", "", "", "1")};
+    Gallery(PinSession *vm, const char *route) : vm(vm) {
+        if (route) {
+            page = route;
+            compare = false; // The optional reference process follows the first window.
+        }
+        Borrow spec{stage(vm, "", "project", "place", "", "", "1")};
         auto code = spec["code"].get<vector<unsigned char>>();
         require(digest(string(code.begin(), code.end())) == placement::hash,
                 "Rebuild native Foil geometry for this pin");
@@ -222,19 +275,40 @@ struct Gallery {
             modes[text(goo_at(pair, 0))] = {mode.at(0).get<int>(), mode.at(1).get<int>()};
         }
         def = spec["defaultPlacement"].get<string>();
-        if (!env("GOO_GALLERY_TRACE").empty()) {
-            trace.open(env("GOO_GALLERY_TRACE"), std::ios::app);
+        if (string path = env("GOO_GALLERY_TRACE"); !path.empty()) {
+            trace.open(route ? path + ".second" : path, std::ios::app);
             require(trace.good(), "Cannot open gallery trace");
             viewportOnly = !env("GOO_TRACE_VIEWPORT").empty();
+        }
+    }
+    // Foil has already committed the edit. These writes affect neither
+    // layout nor bindings. A full projection can replace them at any time.
+    void applyChanges(Borrow changes) {
+        require(changes.is_array(), "Missing Foil input changes");
+        for (Borrow change : changes) {
+            string id = change["id"].get<string>();
+            auto it = std::find_if(nodes.begin(), nodes.end(), [&](auto &node) { return node.item.id == id; });
+            require(it != nodes.end(), "Missing retained input target " + id);
+            Item &item = it->item;
+            if (change.contains("value")) {
+                require(item.kind == "input", "Expected an input");
+                item.value = change["value"].get<string>();
+            } else {
+                require(item.kind == "text" && item.lines.size() == 1, "Expected a single caption");
+                item.lines[0].text = change["text"].get<string>();
+                item.lines[0].paint.reset();
+            }
+            // goo_previous(vm) still holds the last complete projection.
+            it->stamp = 0;
         }
     }
     void prepare(const string &op, const string &id, const string &value, bool bare = false) {
         ++calls;
         const string flags = string("00000000|") + (bare ? "projection" : "binding") + "||0|0|0|0|0|0|1000|0|" + id;
-        Value result = stage(token, op, "0", "0", value, std::to_string(1 + (ns() - start) / 1000000),
+        Value result = stage(vm, token, op, "0", "0", value, std::to_string(1 + (ns() - start) / 1000000),
                              std::to_string(width), std::to_string(height), flags);
         require(goo_tag(result) == Object, "Expected a Foil scene");
-        Value props = goo_at(result, 0), items = 0, scrollPanes = 0;
+        Value props = goo_at(result, 0), items = 0, scrollPanes = 0, changes = 0;
         Json next = Json::object();
         bool gotToken = false;
         for (unsigned k = 0; k < goo_count(props); k++) {
@@ -243,7 +317,9 @@ struct Gallery {
             if (name == "token") {
                 token = text(goo_at(v, 0));
                 gotToken = true;
-            } else if (name == "items")
+            } else if (name == "changes" && op == "input-patch")
+                changes = v;
+            else if (name == "items")
                 items = goo_at(v, 0);
             else if (name == "scrollPanes")
                 scrollPanes = v;
@@ -252,35 +328,141 @@ struct Gallery {
         }
         require(gotToken, "Missing Foil stage token");
         if (bare) return;
+        if (changes) return applyChanges(Borrow{changes});
         if (meta.empty() || next.at("page") != meta.at("page")) offset = 0;
         meta = std::move(next);
         const unsigned n = goo_count(items);
         require(n <= 8192, "Too many paint nodes");
-        Value old = goo_previous();
+        Value old = goo_previous(vm);
         unsigned index = n;
         size_t pane = 0;
-        nodes.resize(n);
-        for (unsigned k = 0; k < n; k++) {
-            Value node = goo_at(items, k);
-            if (goo_same(goo_at(old, k), node))
+        auto previous = std::move(groups);
+        groups.clear();
+        // After flattening the first group, record indices no longer address nodes.
+        unsigned plain = goo_count(old);
+        for (const auto &entry : previous) plain = std::min(plain, entry.second.record);
+        if (!previous.empty()) scratch.swap(nodes);
+        nodes.reserve(std::max(scratch.size(), size_t(n)));
+        size_t written = 0;
+        auto append = [&](Borrow record, Node *match) -> Item & {
+            if (written == nodes.size()) nodes.emplace_back();
+            auto &out = nodes[written++];
+            if (match && match->stamp) {
+                if (&out != match) out = std::move(*match);
                 ++reused;
-            else {
-                ++decoded;
-                Borrow record{node};
-                if (record.contains("retainedFilter")) index = k;
-                nodes[k] = Node(record);
-                nodes[k].stamp = decoded;
+            } else {
+                out = Node(record);
+                out.stamp = ++decoded;
             }
-            if (!nodes[k].scope.empty()) pane = k;
+            if (!out.scope.empty()) pane = written - 1;
+            return out.item;
+        };
+        // Sibling bands can share one immutable track vector. Borrow it only
+        // during this projection, before another call can move the PLAN heap.
+        struct Track {
+            string id;
+            float x = 0, start = 0, width = 0;
+        };
+        Value layout = 0;
+        vector<Track> tracks;
+        for (unsigned k = 0; k < n; k++) {
+            Borrow record{goo_at(items, k)};
+            if (!record.contains("children")) {
+                auto &src = previous.empty() ? nodes : scratch;
+                Node *match = written == k && k < plain && k < src.size() && goo_same(goo_at(old, k), record.raw)
+                                  ? &src[k] : nullptr;
+                if (record.contains("retainedFilter")) index = k;
+                append(record, match);
+                continue;
+            }
+            auto id = record["id"].get<string>();
+            auto children = record["children"];
+            float x = record["x"].get<float>(), y = record["y"].get<float>() - record.value("offset", 0);
+            require(!id.empty() && children.is_array(), "Invalid retained group header");
+            Rect clip{};
+            bool clipped = record.contains("clip");
+            if (clipped) require(goo_scene::rect(record["clip"], clip), "Invalid group clip");
+            string owner = record.value("pane", "");
+            const Value suffix = record.lookup("bindingSuffix");
+            const string context = suffix ? Borrow{suffix}.get<string>() : "";
+            auto mount = [&](const string &key, Borrow items, int slot, unsigned row, const Track &track) {
+                const float left = x + track.x;
+                const bool cropX = track.width > 0;
+                if (!items.is_array()) throw std::runtime_error("Missing children in " + key + " at row " + std::to_string(row));
+                require(written + items.size() + n - k - 1 <= 8192, "Too many retained paint nodes");
+                if (!groups.emplace(key, Group{k, written, left, y, slot, row, cropX}).second)
+                    throw std::runtime_error("Duplicate retained group " + key);
+                auto pos = previous.find(key);
+                const Group *prior = pos == previous.end() ? nullptr : &pos->second;
+                bool rebind = false;
+                if (prior) {
+                    Borrow before{goo_at(old, prior->record)};
+                    rebind = !goo_same(suffix, before.lookup("bindingSuffix"));
+                    Borrow held = before["children"];
+                    if (prior->track >= 0) held = held.at(prior->track).at(prior->row);
+                    // Removing an override restores the child's own clip or pane.
+                    if ((!clipped && before.contains("clip")) || (owner.empty() && before.contains("pane")) ||
+                        (prior->cropX && !cropX) || !goo_same(held.raw, items.raw))
+                        prior = nullptr;
+                }
+                unsigned child = 0;
+                for (Borrow data : items) {
+                    Node *held = prior ? &scratch.at(prior->first + child) : nullptr;
+                    bool retained = held && held->stamp;
+                    auto &i = append(data, held);
+                    // Rebind from the original child. A viewport change must
+                    // never append to a previous frame's decorated binding.
+                    auto &binding = nodes[written - 1].bind.id;
+                    if (!binding.empty() && (retained ? rebind : !context.empty())) {
+                        if (retained) binding = data["bindingId"].get<string>();
+                        binding += context;
+                    }
+                    move_item(i, left - (retained ? prior->x : 0), y - (retained ? prior->y : 0));
+                    if (!owner.empty()) i.pane = owner;
+                    if (clipped) i.clip = clip;
+                    if (cropX) {
+                        require(i.clip.has_value(), "Missing track clip");
+                        i.clip->x = x + track.start;
+                        i.clip->w = track.width;
+                    }
+                    ++child;
+                }
+            };
+            if (auto raw = record.lookup("tracks")) {
+                Borrow columns{raw};
+                require(columns.is_array() && columns.size() == children.size() && columns.size() <= 8192,
+                        "Invalid retained tracks");
+                if (raw != layout) {
+                    layout = raw;
+                    tracks.clear();
+                    for (auto column : columns)
+                        tracks.push_back({column["id"].get<string>(), column["x"].get<float>(),
+                                          column["start"].get<float>(), column["width"].get<float>()});
+                }
+                const unsigned row = record["row"].natural();
+                const unsigned count = record.contains("count") ? record["count"].natural() : 1;
+                const unsigned first = record.contains("first") ? record["first"].natural() : 0;
+                const unsigned stride = count > 1 ? record["stride"].natural() : 0;
+                require(count && count <= 8192 && count * tracks.size() <= 8192, "Invalid retained band");
+                for (unsigned r = 0; r < count; ++r) {
+                    auto key = id + "/" + std::to_string(first + r) + "/";
+                    for (unsigned j = 0; j < tracks.size(); ++j)
+                        mount(key + tracks[j].id, children.at(j).at(row + r), j, row + r, tracks[j]);
+                    y += stride;
+                }
+            } else
+                mount(id, children, -1, 0, {});
         }
-        goo_retain(items);
+        nodes.resize(written);
+        scratch.clear();
+        goo_retain(vm, items);
         if (scrollPanes)
             for (auto p : Borrow{scrollPanes})
                 nodes.emplace_back(p, true);
         if (index < n) {
-            if (!bank) bank.emplace(Borrow{stage("", "project", "filter-records", "", "", "1")});
+            if (!bank) bank.emplace(Borrow{stage(vm, "", "project", "filter-records", "", "", "1")});
             // Loading the bank can move the heap. Resolve the rooted row again.
-            Borrow record{goo_at(goo_previous(), index)};
+            Borrow record{goo_at(goo_previous(vm), index)};
             filter = std::make_unique<Filter>(record["retainedFilter"], *bank, nodes, pane, width, height);
         }
         active = filter && pane && filter->scope == nodes[pane].scope && width == filter->w && height == filter->h &&
@@ -290,7 +472,12 @@ struct Gallery {
             active = false;
     }
     void dispatch(string op, string id = "", string value = "") {
-        if (active && ((op == "input" && id == filter->base[filter->field].bind.id) ||
+        if (!shift.pane.empty()) {
+            if (op != "scroll" || id != shift.binding)
+                prepare("scroll", shift.binding, std::to_string(shift.position), true);
+            shift = {};
+        }
+        if (!fullProjection && active && ((op == "input" && id == filter->base[filter->field].bind.id) ||
                        (op == "scroll" && id == filter->base[filter->start - 1].bind.id))) {
             if (op == "input") {
                 search = value;
@@ -340,36 +527,47 @@ struct Gallery {
             return n.fixed || n.item.interaction == dismiss || n.item.id.starts_with(rail);
         };
         vector<const Node *> overlays;
+        std::string_view hoverGroup;
         double bottom = view.y;
         for (auto &n : source) {
+            if (!hovered.empty() && n.item.id == hovered) hoverGroup = n.hoverGroup;
             modal |= n.item.modal;
             if (n.item.kind == marker)
                 overlays.push_back(&n);
-            else if (content && !fixed(n) && n.panel.empty() && n.pane.id.empty())
-                bottom = std::max(bottom, double(n.item.y + n.item.h));
+            else if (content && !fixed(n) && n.panel.empty() && n.pane.id.empty()) {
+                double end = n.item.y + n.item.h;
+                if (n.item.clip && !n.item.pane.empty()) end = std::min(end, double(n.item.clip->y + n.item.clip->h));
+                bottom = std::max(bottom, end);
+            }
         }
         bindings.clear();
         frame.items.reserve(source.size());
-        const size_t previously = stamps.size();
-        stamps.resize(source.size());
+        const size_t previously = std::min(stamps.size(), frame.count);
+        // Most frames keep the same slots. Index by stamp only after an insertion,
+        // cull or reordering displaces the first surviving child.
+        unordered_map<uint64_t, size_t> displaced;
+        if (source.size() > stamps.size()) stamps.resize(source.size());
         float compareWidth = width;
         string compareScope;
         if (content) {
             auto [pos, limit] = placement::limits(offset, bottom, view.y + view.h);
             offset = pos;
-            if (limit) frame.panes.push_back({body, view, int(pos), int(limit), lineStep});
+            if (limit) {
+                frame.panes.push_back({body, view, int(pos), int(limit), lineStep});
+                frame.panes.back().batch_wheel = true;
+            }
         }
         unordered_map<string, Panel> panels;
         auto lookup = [&](const string &id) -> std::optional<Rect> {
             for (auto &n : source)
                 if (n.item.id == id) {
-                    Rect r = n.box();
+                    Rect r = shift.place(n.item);
                     if (!n.panel.empty()) {
                         auto p = panels.find(n.panel);
                         if (p == panels.end()) return {};
                         r.x += p->second.dx;
                         r.y += p->second.dy;
-                    } else if (!n.fixed)
+                    } else if (!fixed(n))
                         r.y -= offset;
                     return r;
                 }
@@ -409,7 +607,12 @@ struct Gallery {
             auto panel = panels.find(n.panel);
             if (!n.panel.empty() && panel == panels.end()) continue;
             auto clip = i.clip;
-            Rect r = n.box();
+            Rect r = shift.place(i);
+            if (n.scrollClip && !shift.pane.empty() && i.pane == shift.pane) {
+                auto crop = *n.scrollClip;
+                (shift.horizontal ? crop.x : crop.y) -= shift.position;
+                clip = crop.intersect(shift.viewport);
+            }
             if (panel != panels.end()) {
                 auto &p = panel->second;
                 r.x += p.dx;
@@ -448,6 +651,7 @@ struct Gallery {
                     compareScope = n.scope;
                 }
                 auto &p = frame.panes.emplace_back(n.pane);
+                if (p.id == shift.pane) p.offset = shift.position;
                 p.rect = r;
                 if (!n.parent.empty()) {
                     for (size_t k = 0; k + 1 < frame.panes.size(); ++k)
@@ -459,13 +663,40 @@ struct Gallery {
                 // Editors stay available for the renderer's offscreen focus handoff.
                 size_t k = frame.items.size();
                 uint64_t stamp = pending || i.editable() || i.shimmer_once ? 0 : n.stamp;
-                if (stamp && k < previously && k < frame.count && stamps[k] == stamp) {
-                    frame.items.emplace_back(std::move(frame.old[k]));
+                if (k < previously && stamps[k] && stamps[k] != stamp && displaced.empty()) {
+                    displaced.reserve(previously - k);
+                    for (size_t j = k; j < previously; ++j)
+                        if (stamps[j]) displaced.emplace(stamps[j], j);
+                }
+                size_t sourceSlot = k;
+                if (stamp && !displaced.empty()) {
+                    auto at = displaced.find(stamp);
+                    sourceSlot = at != displaced.end() ? at->second : previously;
+                }
+                if (stamp && sourceSlot < previously && (sourceSlot != k || stamps[k] == stamp)) {
+                    frame.items.emplace_back(std::move(frame.old[sourceSlot]));
                     ++kept;
                 } else
                     frame.items.emplace_back(i);
                 stamps[k] = stamp;
                 Item &item = frame.items.back();
+                if (!fullProjection && !n.hoverText.is_null()) {
+                    const auto at = n.hoverText.find(hovered);
+                    const string &text = at == n.hoverText.end() ? i.lines.front().text : str(*at);
+                    if (item.lines.front().text != text) {
+                        item.lines.front().text = text;
+                        item.lines.front().paint.reset();
+                    }
+                }
+                bool hot = i.id == hovered || (!hoverGroup.empty() && n.hoverGroup == hoverGroup);
+                if (n.hoverFill != -2) item.fill = hot ? n.hoverFill : i.fill;
+                if (n.hoverInk != -2) {
+                    int ink = hot ? n.hoverInk : i.ink;
+                    if (item.ink != ink) {
+                        item.ink = ink;
+                        for (auto &line : item.lines) line.paint.reset();
+                    }
+                }
                 move_item(item, r.x - item.x, r.y - item.y);
                 item.w = r.w;
                 item.h = r.h;
@@ -491,6 +722,12 @@ struct Gallery {
     bool compare = !env("GOO_COMPARE").empty();
     void handle(const Json &e) {
         string op = e.at("type"), id = e.value("id", ""), value;
+        if (!hovered.empty() && (op == "scroll" || op == "key" || op == "activate"))
+            for (const auto &n : model())
+                if (n.hoverText.contains(hovered)) {
+                    hovered.clear();
+                    break;
+                }
         if (op == "viewport") {
             int w = integer(e.at("width")), h = integer(e.at("height"));
             if (w == width && h == height) return;
@@ -507,7 +744,16 @@ struct Gallery {
             return;
         }
         if (op == "tick" && (meta.value("tick", false) || meta.contains("wakeAfterMs"))) {
-            dispatch(op, "", std::to_string((ns() - start + 500000) / 1000000));
+            auto time = std::to_string(e.value("timeMs", (ns() - start + 500000) / 1000000));
+            if (auto motion = e.find("edgeMotion"); motion != e.end()) {
+                const auto &m = *motion;
+                auto target = bindings.find(m.at("id").get<string>());
+                if (target != bindings.end()) {
+                    if (fullProjection) handle(m);
+                    else time += "|" + std::to_string(std::max(0L, std::lround(coord(m, "x"))));
+                }
+            }
+            dispatch(op, "", time);
             return;
         }
         if (((op == "windowState" || op == "windowCloseRequested") && meta.contains("windowChrome")) ||
@@ -525,15 +771,32 @@ struct Gallery {
                     }
             return;
         }
+        if (op == "hover" && !e.at("inside").get<bool>() && id == hovered) hovered.clear();
         auto at = bindings.find(id);
         if (at == bindings.end()) return;
         const Binding &bind = at->second;
+        if (op == "scroll") {
+            const int pos = integer(e.at("offset"));
+            for (const Node &n : model())
+                if (!fullProjection && n.pane.id == id && n.preparedFrom >= 0 && pos >= n.preparedFrom && pos <= n.preparedTo &&
+                    (shift.pane.empty() || shift.pane == id)) {
+                    shift = {id, bind.id, pos, pos - n.pane.offset, n.pane.horizontal, n.box()};
+                    return;
+                }
+        }
+        if (op == "hover") {
+            if (e.at("inside").get<bool>()) hovered = id;
+            for (const Node &n : model())
+                if (!fullProjection && n.hoverText.contains(id)) return;
+        }
         if (op == "input") {
             if (bind.detailed && e.contains("editBegin") && e.contains("editEnd")) {
                 op = "input-detail";
                 value = e.dump();
-            } else
+            } else {
+                if (!fullProjection && bind.inputPatch && !pending && shift.pane.empty()) op = "input-patch";
                 value = e.at("value");
+            }
         } else if (op == "key") {
             value = e.at("key");
             if (e.value("shift", false) && !value.starts_with("Shift+")) value = "Shift+" + value;
@@ -542,6 +805,7 @@ struct Gallery {
                 if (n.item.id == id) {
                     if (op == "focus" && !n.item.notify_tab_focus) return;
                     if (op == "hover" && !n.item.observe_hover && n.item.interaction != "hover") return;
+                    if (op == "hover" && n.paintOnlyHover) return;
                     break;
                 }
             if (op == "hover") value = e.at("inside").dump();
@@ -575,7 +839,7 @@ struct Gallery {
                 it->stamp = 0;
             }
         }
-        bool moving = preview.advance(e);
+        bool moving = !fullProjection && preview.advance(e);
         if (!moving) {
             if (!preview.last.is_null()) handle(preview.last);
             bool crossed = preview.crossed;
@@ -604,7 +868,7 @@ struct Gallery {
             row["retained"] = {{"calls", calls}, {"decoded", decoded}, {"reused", reused}, {"kept", kept}};
             trace << row.dump() << std::endl;
         }
-        effects(e, out, token);
+        effects(vm, e, out, token);
         return out;
     }
 };

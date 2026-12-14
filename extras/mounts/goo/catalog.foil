@@ -1,5 +1,5 @@
-- stdlib/json [at=json_source]
-- goo_app/component
+- goo_app/base_choices
+- goo_app/inspector
 
 + goo_catalog
   + story
@@ -7,10 +7,14 @@
     : slug=str store=str label=str initial=str update={\ str str str str}str items={\ str nat nat nat nat}row[json] effects={\ str str str str}row[jkv]
   + component
     \ story=goo_catalog/story
-    ^ goo_component/definition
-    | goo_component/definition story.initial story.update story.items story.effects
+    ^ goo_component/definition[str]
+    | goo_component/definition[str] story.initial story.update story.items story.effects
+  + entry
+    \ route=str label=str c=goo_component/definition[str]
+    ^ goo_catalog/story
+    | goo_catalog/story route route label c.initial c.update c.items c.effects
   + session
-    : page=str tokens=row[str] query=str family=str index_page=str
+    : page=str tokens=row[str] query=str family=str index_page=str inspector=goo_inspector/model
   + idle
     \ token=str op=str id=str value=str
     ^ row[jkv]
@@ -18,29 +22,49 @@
   + initial
     \ stories=row[goo_catalog/story]
     ^ goo_catalog/session
-    | goo_catalog/session "" stories.map((\ item=goo_catalog/story item.initial)) "" "all" ""
+    | goo_catalog/session "" stories.map((\ item=goo_catalog/story item.initial)) "" "all" "" goo_inspector/empty
   + encode
-    \ state=goo_catalog/session
+    ' Keep untouched stories in the pin. Only changed slots cross the stage boundary.
+    \ stories=row[goo_catalog/story] state=goo_catalog/session
     ^ str
     = parts=row[str] [state.page state.query state.family state.index_page]
-    | str/cat_all ["catalog:" (json_source/show (json/arr parts.weld(state.tokens).map((\ token=str (json/str token)))))]
+      changed
+        % i=nat 0 out=row[str] parts
+        ^ row[str]
+        ? (ge i stories.len) out
+        = value state.tokens.at(i)
+        ? (eq value stories.at(i).initial) (_ i.inc out)
+        | _ i.inc out.snoc((nat/show i)).snoc(value)
+      values changed.snoc("").weld((goo_inspector/store state.inspector))
+    | str/cat_all ["catalog:+" (goo_form/pack values)]
+  + expand
+    \ empty=goo_catalog/session fields=row[str]
+    ^ goo_catalog/session
+    % pos=nat 4 tokens=row[str] empty.tokens
+    ^ goo_catalog/session
+    ? (ge pos fields.len) empty
+    = slot fields.at(pos)
+    ? (eq slot "")
+      = inspector (goo_inspector/restore fields.at(0) fields.drop(pos.inc))
+      | goo_catalog/session fields.at(0) tokens fields.at(1) fields.at(2) fields.at(3) inspector
+    > (./some index) (nat/parse slot) empty
+    ? (or (ge index tokens.len) (ge pos.inc fields.len)) empty
+    | _ (add pos 2) tokens.put_at(index fields.at(pos.inc))
   + restore
     \ stories=row[goo_catalog/story] token=str
     ^ goo_catalog/session
     = empty (goo_catalog/initial stories)
-    > (jres/ok value end) (json_source/parse token.slice(8 token.len)) empty
-    > (json/arr parts) value empty
-    ? !(or (eq parts.len stories.len.inc) (or (eq parts.len (add stories.len 3)) (eq parts.len (add stories.len 4)))) empty
-    = read
-        \ part=json
-        ^ maybe[str]
-        > (json/str text) part .none
-        | ./some text
-    > (./some texts) (parts.stream.traverse_maybe(read)) empty
-    = fields texts.row
-    ? (eq parts.len stories.len.inc) (goo_catalog/session fields.at(0) fields.drop(1) "" "all" "")
-    ? (eq parts.len (add stories.len 3)) (goo_catalog/session fields.at(0) fields.drop(3) fields.at(1) fields.at(2) "")
-    | goo_catalog/session fields.at(0) fields.drop(4) fields.at(1) fields.at(2) fields.at(3)
+      compact (eq token.slice(8 1) "+")
+      fields (goo_form/strings token.slice((? compact 9 8) token.len))
+    ? (and compact (lt fields.len 5)) empty
+    ? !(or compact (or (eq fields.len stories.len.inc) (or (eq fields.len (add stories.len 3)) (ge fields.len (add stories.len 4))))) empty
+    ? compact (goo_catalog/expand empty fields)
+    ? (eq fields.len stories.len.inc) (goo_catalog/session fields.at(0) fields.drop(1) "" "all" "" goo_inspector/empty)
+    ? (eq fields.len (add stories.len 3)) (goo_catalog/session fields.at(0) fields.drop(3) fields.at(1) fields.at(2) "" goo_inspector/empty)
+    = end_index (add stories.len 4)
+      inspector (goo_inspector/restore fields.at(0) fields.drop(end_index))
+      tokens=row[str] (? (eq fields.len end_index) fields.drop(4) fields.drop(4).stream.take(stories.len).row)
+    | goo_catalog/session fields.at(0) tokens fields.at(1) fields.at(2) fields.at(3) inspector
   + index_of
     \ stories=row[goo_catalog/story] slug=str
     ^ maybe[nat]
@@ -117,13 +141,19 @@
     = story stories.at(i)
       update story.update
       after (update before.tokens.at(i) op id value)
+    | goo_catalog/commit stories before i after
+  + commit
+    \ stories=row[goo_catalog/story] before=goo_catalog/session i=nat after=str
+    ^ goo_catalog/session
     ? (eq after before.tokens.at(i)) before
-    = keep
-        \ j=nat
-        ^ str
-        ? (eq stories.at(j).store story.store) after
-        | before.tokens.at j
-    | before.set_tokens((row/range 0 stories.len).map(keep))
+    = story stories.at(i)
+    ' Most stores have one owner. Preserve the other slots, including
+    ' drafts on unrelated pages, and update any aliases of this store.
+    % j=nat 0 tokens=row[str] before.tokens
+    ^ goo_catalog/session
+    ? (eq j stories.len) before.set_tokens(tokens)
+    ? (eq stories.at(j).store story.store) (_ j.inc tokens.put_at(j after))
+    | _ j.inc tokens
   + section
     \ slug=str
     ^ str
@@ -311,7 +341,7 @@
             (jkv "links" (json/arr (row/range 0 pages).map(link)))
             (jkv "rows" (json/arr found.map(eligible))) (jkv "parts" parts) (jkv "empty" no_results)])
         [(jkv "retainedFilter" plan)]
-      pane_attrs=row[jkv] [(goo_paint/s "bindingId" "catalog/index-scroll") (goo_paint/s "filterScope" state.family) (goo_paint/n "offset" offset) (goo_paint/n "maxOffset" scroll_end) (goo_paint/n "lineStep" 40)]
+      pane_attrs=row[jkv] [(goo_paint/s "bindingId" "catalog/index-scroll") (goo_paint/s "filterScope" state.family) (goo_paint/n "offset" offset) (goo_paint/n "maxOffset" scroll_end) (goo_paint/n "lineStep" 40) (goo_paint/flag "wheelBatch" .true)]
       pane (goo_paint/item "catalog/index-scroll" "scroll-pane" (goo_paint/bounds x body w span) pane_attrs.weld(retained))
       row_at
         \ i=nat
@@ -352,50 +382,98 @@
     ^ nat
     = left (goo_catalog/left width)
     | add left (? left 28 16)
-  + render
-    \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] state=goo_catalog/session width=nat height=nat
+  + draw
+    \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] state=goo_catalog/session i=nat area=goo_paint/bounds
     ^ row[json]
-    > (./some i) (goo_catalog/index_of stories state.page) (goo_catalog/index_items stories state width height)
-    = story stories.at(i)
-      left (goo_catalog/left width)
-      x (goo_catalog/body_x width)
-      w (sub width (add x (? left 28 16)))
+    = instance (goo_component/instance[str] "" state.tokens.at(i))
+      body (goo_component/prepare[str] (goo_catalog/component stories.at(i)) instance area)
+    | mirror state area.x area.w body
+  + area
+    \ width=nat height=nat
+    ^ goo_paint/bounds
+    = x (goo_catalog/body_x width)
+    | goo_paint/bounds x 120 (sub width (add x (? (goo_catalog/left width) 28 16))) (sub height 132)
+  + chrome
+    \ story=goo_catalog/story state=goo_catalog/session width=nat height=nat
+    ^ row[json]
+    = left (goo_catalog/left width)
+      area (goo_catalog/area width height)
+      x area.x
+      w area.w
       rail=row[json] (? left (goo_catalog/sidebar state width height) [])
       back (goo_catalog/tile "catalog/back" "‹  Components" x 12 116 30 "#f4f5f8" "#3d536e" 7 13)
       title (goo_catalog/text "detail" (goo_catalog/display_name story.label) x 53 w 26 "goo-Sans620" "#202126")
       divider (goo_catalog/rect "divider" x 99 w 1 "#e4e5e9" 0)
-      instance (goo_component/instance "" state.tokens.at(i))
-      body (goo_component/prepare (goo_catalog/component story) instance (goo_paint/bounds x 120 w (sub height 132)))
-    | rail.weld(back).snoc(title).snoc(divider).weld((mirror state x w body))
+      saved (goo_inspector/saved state.inspector story.slug)
+      inspect (goo_catalog/tile "catalog/inspect" (? saved.is_some "Inspect  •" "Inspect") (sub (add x w) 84) 12 84 30 "#f0f1f4" "#394455" 7 13)
+    | rail.weld(back).weld(inspect).snoc(title).snoc(divider)
+  + render
+    \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] state=goo_catalog/session width=nat height=nat
+    ^ row[json]
+    > (./some i) (goo_catalog/index_of stories state.page) (goo_catalog/index_items stories state width height)
+    = draw (goo_catalog/draw mirror stories state i)
+    ? state.inspector.open (goo_inspector/render state.inspector draw width height)
+    = story stories.at(i)
+      saved (goo_inspector/saved state.inspector story.slug)
+      body (draw (goo_catalog/area width height))
+      painted=row[json]
+        > (./some held) saved body
+        | (goo_variant/preview story.slug body (unpin held)).fall body
+    | (goo_catalog/chrome story state width height).weld(painted)
   + extra_fields
     \ stories=row[goo_catalog/story] before=goo_catalog/session after=goo_catalog/session op=str id=str value=str
     ^ row[jkv]
+    ? after.inspector.open (goo_inspector/effects after.inspector op id)
     ? (and (eq op "window-key") (or (eq value "Cmd+K") (eq value "Ctrl+K"))) [(goo_paint/s "focusTarget" "catalog/search")]
     > (./some i) (goo_catalog/index_of stories after.page) []
     = item stories.at(i)
       effects item.effects
       data before.tokens.at(i)
-    ? !(eq before.page after.page) (effects after.tokens.at(i) "view" "" "")
+    ? (or before.inspector.open !(eq before.page after.page)) (effects after.tokens.at(i) "view" "" "")
     | effects data op id value
   + snapshot
     \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] state=goo_catalog/session width=nat height=nat extras=row[jkv]
+    ^ json
+    | goo_catalog/scene stories state width height extras (goo_catalog/render mirror stories state width height)
+  + scene
+    \ stories=row[goo_catalog/story] state=goo_catalog/session width=nat height=nat extras=row[jkv] items=row[json]
     ^ json
     = s goo_paint/s
       n goo_paint/n
       page=str (? (or (or (eq state.page "") (eq state.page "catalog/topics")) (or (eq state.page.slice(0 13) "catalog/list/") (eq state.page.slice(0 15) "catalog/offset/"))) "catalog" (str/cat_all ["catalog/" state.page]))
       search (json/obj [(s "id" "catalog/search") (s "value" "") (jkv "keys" (json/arr [(json/str "Return") (json/str "Escape")]))])
       key_focus (json/obj [(jkv "Ctrl+K" search) (jkv "Cmd+K" search)])
-      fields=row[jkv] [(jkv "windowTextFocus" key_focus) (s "page" page) (s "title" "Goobase") (s "background" "#ffffff") (jkv "windowKeys" (json/arr [(json/str "Ctrl+K") (json/str "Cmd+K")])) (n "width" width) (n "height" height)
-        (jkv "items" (json/arr (goo_catalog/render mirror stories state width height))) (jkv "scrollPanes" (json/arr []))]
-    > (./some i) (goo_catalog/index_of stories state.page) (json/obj fields.weld(extras))
-    = x (goo_catalog/body_x width)
-      vp (json/obj [(n "x" x) (n "y" 108) (n "w" (sub width (add x 12))) (n "h" (sub height 108))])
-    | json/obj fields.snoc((jkv "contentViewport" vp)).weld(extras)
+      keys=row[jkv] (? state.inspector.open [] [(jkv "windowTextFocus" key_focus) (jkv "windowKeys" (json/arr [(json/str "Ctrl+K") (json/str "Cmd+K")]))])
+      route=str (? state.inspector.open (str/cat_all ["inspect/" state.page]) page)
+      fields=row[jkv] [(s "page" route) (s "title" "Goobase") (s "background" "#ffffff") (n "width" width) (n "height" height)
+        (jkv "items" (json/arr items)) (jkv "scrollPanes" (json/arr []))]
+      full keys.weld(fields)
+    > (./some i) (goo_catalog/index_of stories state.page) (json/obj full.weld(extras))
+    = x=nat (? state.inspector.open 0 (goo_catalog/body_x width))
+      y=nat (? state.inspector.open (goo_inspector/top width) 108)
+      w=nat (? state.inspector.open width (sub width (add x 12)))
+      vp (json/obj [(n "x" x) (n "y" y) (n "w" w) (n "h" (sub height y))])
+    | json/obj full.snoc((jkv "contentViewport" vp)).weld(extras)
+  + input_patch
+    ' A mounted editor can describe the entire paint change from its two
+    ' states. Decline when the inspector owns or transforms this projection.
+    \ stories=row[goo_catalog/story] before=goo_catalog/session after=goo_catalog/session id=str
+    ^ row[jkv]
+    ? (or before.inspector.open !(eq before.page after.page)) []
+    ? (goo_inspector/saved before.inspector before.page).is_some []
+    > (./some i) (goo_catalog/index_of stories after.page) []
+    = emit stories.at(i).effects
+      patch (emit after.tokens.at(i) "input-patch" id before.tokens.at(i))
+    ? !(eq patch.len 1) []
+    ? (eq patch.at(0).k "changes") patch []
   + dispatch_with
-    \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] token=str op=str id=str value=str width_text=str height_text=str
+    \ mirror={\ goo_catalog/session nat nat row[json]}row[json] stories=row[goo_catalog/story] token=str command=str id=str value=str width_text=str height_text=str
     ^ json
+    = partial (eq command "input-patch")
+      op=str (? partial "input" command)
     ? (eq op "file-chunk")
       = state (goo_catalog/restore stories token)
+      ? (eq id "catalog/paint/save") (json/obj (goo_inspector/effects state.inspector op id))
       > (./some i) (goo_catalog/index_of stories state.page) (json/obj [])
       = story stories.at(i)
         effect story.effects
@@ -404,9 +482,17 @@
       before (? opening (goo_catalog/initial stories) (goo_catalog/restore stories token))
       width=nat (nat/parse width_text).fall(800)
       height=nat (nat/parse height_text).fall(600)
-      after (? opening (goo_catalog/start stories before value width height) (goo_catalog/step stories before op id value))
-      state (goo_paint/s "state" (goo_catalog/encode after))
+      after=goo_catalog/session
+        ? opening (goo_catalog/start stories before value width height)
+        ? (or before.inspector.open (eq id "catalog/inspect"))
+          > (./some i) (goo_catalog/index_of stories before.page) before
+          = source (\ ignored=unit (goo_catalog/draw mirror stories before i (goo_inspector/bounds width height)))
+          | before.set_inspector((goo_inspector/step before.inspector before.page source op id value))
+        | goo_catalog/step stories before op id value
+      state (goo_paint/s "state" (goo_catalog/encode stories after))
     ? (eq width_text "") (json/obj [state (jkv "controls" (json/arr []))])
+    = changes=row[jkv] (? partial (goo_catalog/input_patch stories before after id) [])
+    ? changes.len (json/obj [state (jkv "scene" (json/obj changes))])
     = extras (goo_catalog/extra_fields stories before after op id value)
     | json/obj [state (jkv "scene" (goo_catalog/snapshot mirror stories after width height extras))]
   + dispatch

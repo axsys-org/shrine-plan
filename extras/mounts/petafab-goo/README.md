@@ -19,12 +19,57 @@ await app.invoke(await action('catalog/go/component/checkbox', 'activate'))
 console.table((await app.describe()).controls)
 ```
 
+## Typed components
+
+A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, paint function and effects function. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The heterogeneous gallery uses `goo_component/stored[t]` to adapt a typed definition to its existing string sessions.
+
+Compare **All files** and **All layers** in the gallery. [All layers](../goo/mixed_checkbox_renderer.foil) tints the active indicators blue. The empty boxes stay white. The [component test](../goo/component_tests.foil) applies the same overlay to one of two copies of **All files**.
+
+```foil
+= group goo_mixed_demo/initial
+  choices (goo_mixed_scene/mounted group).fall(row[goo_checkbox_paint/choice]/empty)
+  original (goo_mixed_scene/component group choices)
+  blue (goo_component/overlay[goo_mixed/group] original "indicator" goo_mixed_scene/accent)
+  left (goo_component/mount[goo_mixed/group] blue "left")
+  edited (goo_component/dispatch[goo_mixed/group] blue left "activate" "left/all-files" "")
+```
+
+`left.state` still holds the mixed group. `edited.after.state` has every file selected. The caller decides whether to keep the new instance and run `edited.effects`. Pin the definition once if you want to reuse that variant. The definition's ordinary Foil setters also let you replace `items`, `update` or `effects` independently.
+
+During preparation, `goo_component/part` gives an item a local name and an owning control. The overlay can change `fill`, `ink`, `stroke` and `focusStroke` on matching items. The original control keeps its bounds, focus and binding. Use `goo_component/parts` on a prepared row or [inspect the visible parts from Eden](../petafab-live/README.md#inspect-a-components-parts).
+
+## Inspect and reuse a variant
+
+Run `extras/mounts/goo/bin/petafab-gallery --page files` or open `?page=files` in the WASM gallery. Choose **Inspect** in the story header.
+
+1. Click the edge of the **All files** checkbox in either preview. If you hit the mark, press **‹** to select the indicator underneath. **‹** and **›** traverse the prepared paint order. The property button cycles through available color channels.
+2. Pick a swatch or enter a six-digit hex color starting with `#`. **Original** and **Preview** share the current story state. The [Foil inspector](../goo/inspector.foil) routes clicks to the picker and suppresses story effects during preview.
+3. **Apply** replaces the active edit for this story. **Cancel** drops the draft. **Reset** clears the applied edit and keeps the story state. Uncheck the box and check it again. The tint applies only while the original color matches.
+4. **Copy pin** and **Save pin** export the draft without applying it. To reopen in a fresh session, open the same story, paste the copied text or the contents of `variant.goo` into the pin field, then choose **Load** and **Apply**.
+
+The [variant API](../goo/variant.foil) stores a `pin[goo_variant/edit]`. The file is a portable text encoding of its data. It contains the format version, story, item ID, color channel, original color and replacement. The gallery does not write to the Enki bundle store. Reconstructing the pin in a writable Foil runtime produces the same `PinHash`, as checked by [the Foil tests](../goo/component_tests.foil). A mismatched story, missing or ambiguous item, or changed source color leaves the paint alone.
+
+Use a variant on an existing typed definition before mounting it. This example imports `goo_app/variant` and `goo_app/base_fields`.
+
+```foil
+ + edited
+   \ code=str
+   ^ goo_component/definition[str]
+   = editor (goo_field/component "editor")
+   > {./some held=_} (goo_variant/decode code) editor
+   | goo_variant/project[str] "base/editor" held editor
+```
+
+Try `goo1|base/editor|base-form/editor/title|ink|#171717|#5856d6`. Applications can build the same edit directly with `goo_variant/address` and `goo_variant/edit`. The pure `goo_variant/preview` function returns an optional paint row. The projected definition keeps the original update and effects functions.
+
+After building the gallery, run `node extras/mounts/goo/wasm/catalog-inventory.mjs .check/petafab-gui/goobase-wasm/site --require-complete --inspect` to open every story, check for selectable paint and verify that story actions stay out of the preview.
+
 ## Follow a binding
 
 1. [The resident session](../goo/wasm/enki.mjs) loads the verified program. Each gallery instance has its own stage. The manifest declares `profile: "goo"` and inline layout. Initialization selects the catalog, files or layers story.
 2. [The prepared scene](../goo/wasm/prepared-scene.mjs) maps visible control IDs to active Foil bindings, applies viewport, modal and scroll rules and translates input. The stage passes the binding in `event.target` and the operation payload in `key`. Foil returns a token and prepared items.
 3. The [browser adapter](../goo/wasm/browser-scene.mjs) opens the Enki pin in a module worker when available. The main thread reuses the pin's filter records and compiled viewport rules for search and scrolling. The adapter forwards the last query and subsequent scroll in order before resolving a read, click or command. The read-only `project` operation supports differential tests, record lookup and exports from a captured token.
-4. [The native host](../goo/host/gallery.hpp) compares the normalized PLAN row with the previous rooted row. It reuses matching items and [borrows changed records](../goo/host/borrow.hpp) to fill NoGraphicsAPI's item and scroll-pane vectors directly. [The browser client](../goo/webgpu/client.js) renders with WebGL 2 or WebGPU. Both run the same `goo_stage/program` pin. The basic SDL vector renderer cannot draw that vocabulary directly.
+4. [The native host](../goo/host/gallery.hpp) compares the normalized PLAN row with the previous rooted row. It reuses matching items and [borrows changed records](../goo/host/borrow.hpp) to fill NoGraphicsAPI's item and scroll-pane vectors directly. [The browser client](../goo/webgpu/client.js) renders with WebGL 2 or WebGPU. Both expose the same portable `goo_stage/program` pin. A native P6 package also includes [the resident step](catalog.foil). Its private PLAN values stay in Enki's rooted stack. Ordinary site bundles keep their nine-argument entry.
 
 Set `retainValue` only on a binding whose entire immediate effect is the new
 field or slider value. The visible control owns the current value. Repeated

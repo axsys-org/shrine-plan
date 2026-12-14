@@ -95,6 +95,7 @@ struct Preview {
     bool mark(vector<Item> &items) const {
         auto at = std::find_if(items.begin(), items.end(), [&](auto &i) { return i.id == id; });
         if (at == items.end()) return false;
+        if (crossed) at->latest_drag = true;
         string pane = at->pane;
         auto clip = at->clip;
         float x = at->x, y = at->y - reader->offset;
@@ -117,7 +118,11 @@ struct Preview {
                     auto r = m->second;
                     Item &mark = painted.emplace_back();
                     mark.id = i.id + "/highlight";
-                    mark.kind = "rect";
+                    mark.kind = "group";
+                    mark.enabled = mark.live = true;
+                    mark.font = "goo-Sans400";
+                    mark.size = 14;
+                    mark.ink = 0x273128;
                     mark.pane = pane;
                     mark.clip = clip;
                     mark.x = r.x;

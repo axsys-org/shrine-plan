@@ -1,0 +1,48 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+using Value = uint64_t;
+
+struct PinSession;
+extern "C" {
+PinSession *goo_create();
+void goo_destroy(PinSession *);
+Value goo_entry(PinSession *);
+Value goo_unpin(Value);
+Value goo_run_snapshot(PinSession *);
+int goo_kernel_open(PinSession *, const unsigned char *, size_t, const unsigned char *, unsigned);
+int goo_open(PinSession *, const unsigned char *, size_t, const unsigned char *);
+const char *goo_error(const PinSession *);
+int goo_workspace_open(PinSession *, const unsigned char *, size_t, const unsigned char *);
+int goo_gallery_open(PinSession *, const unsigned char *, size_t, const unsigned char *, unsigned char *);
+void goo_begin(PinSession *, unsigned);
+void goo_cancel(PinSession *);
+void goo_release(PinSession *, unsigned);
+void goo_commit(PinSession *, unsigned);
+void goo_nat(PinSession *, uint64_t);
+void goo_str(PinSession *, const char *, size_t);
+void goo_wrap(PinSession *, unsigned, unsigned);
+Value goo_run(PinSession *);
+bool goo_placement(PinSession *, unsigned *);
+Value goo_call(PinSession *, unsigned, const char **);
+Value goo_previous(PinSession *);
+void goo_retain(PinSession *, Value);
+bool goo_same(Value, Value);
+int goo_inspect(PinSession *, size_t, const uint32_t *, uint32_t);
+const uint8_t *goo_output(const PinSession *);
+size_t goo_output_size(const PinSession *);
+Value goo_at(Value, unsigned);
+uint64_t goo_keys(Value);
+Value goo_lookup(Value, const char *, uint64_t);
+unsigned goo_count(Value);
+unsigned goo_tag(Value);
+size_t goo_text(Value, char *);
+}
+
+// Destroy the evaluator after its panes, borrowed values and live channel.
+struct PlanDeleter {
+    void operator()(PinSession *p) const { goo_destroy(p); }
+};
+using Plan = std::unique_ptr<PinSession, PlanDeleter>;

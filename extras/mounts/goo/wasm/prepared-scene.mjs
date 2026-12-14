@@ -32,13 +32,18 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
     // state and filter projections must match the scene the user is operating.
     const reflection=createReflection(runtime.stage?.query,()=>{
         if(!scene) return null;
-        const controls=[];
+        const controls=[],parts=new Map();
+        const visible=({clip,x,y,w,h})=>
+            Math.max(x,0,clip?.x??0)<Math.min(x+w,viewport.width,clip?clip.x+clip.w:Infinity) &&
+            Math.max(y,0,clip?.y??0)<Math.min(y+h,viewport.height,clip?clip.y+clip.h:Infinity);
+        for(const item of scene.items) {
+            if(!item.partOf || !visible(item)) continue;
+            if(!parts.has(item.partOf)) parts.set(item.partOf,[]);
+            parts.get(item.partOf).push({id:item.id,name:item.part});
+        }
         for(const item of bindings.values()){
-            if(!item.action) continue;
-            const {clip,x,y,w,h}=item;
-            if(x+w<=0 || y+h<=0 || x>=viewport.width || y>=viewport.height) continue;
-            if(clip && (x+w<=clip.x || y+h<=clip.y || x>=clip.x+clip.w || y>=clip.y+clip.h)) continue;
-            controls.push(item);
+            if(!item.action || !visible(item)) continue;
+            controls.push(parts.has(item.id)?{...item,parts:parts.get(item.id)}:item);
         }
         return {pin:runtime.pin,entry:runtime.stage?.entry,protocol:runtime.stage?.manifest.protocol,
             ...viewport,page:scene.page,title:scene.title,focus:scene.focusTarget,controls};

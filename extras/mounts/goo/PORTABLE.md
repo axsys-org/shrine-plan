@@ -295,11 +295,24 @@ drafts. The renderer clips painting and hit testing to the row and pane.
 A changed recipe pin creates a new pane identity.
 [Foil host](workspace_host.foil) · [Native driver](host/workspace.cpp)
 
+Each native `Window` owns one [PLAN evaluator](host/plan.hpp). Its store,
+heap, thread, roots, staged operation, error and reflection output live until
+that window closes. Panes borrow the evaluator and keep separate rooted slots.
+Closing the live channel and panes precedes releasing the evaluator. A second
+window loads its own copy of the verified bundle. Raw PLAN values must stay
+with their originating evaluator. The browser keeps the same reactor ABI
+with one evaluator per WebAssembly instance.
+
 On Linux the launcher defaults to `PL_HEAP_HUGE=0` for Enki. An explicit
-setting in the launching environment takes precedence. The native workspace
-starts with two 256 KiB semispaces. Its [Linux build](host/session.nix)
-keeps those pages available for reuse between collections to avoid repeated
-minor faults. Larger heaps and the gallery retain Enki's usual discard policy.
+setting in the launching environment takes precedence. The Linux workspace
+starts with two 256 KiB semispaces. The [native gallery](host/plan.c) starts
+with two 4 MiB spaces on Linux so the retained table fits alongside temporary
+scroll allocations. Enki copies live values from one space to the other
+during collection. The [native Linux build](host/session.nix) keeps the first
+4 MiB of each space available for reuse and discards pages beyond that
+boundary in the evacuated space. This avoids faulting the same pages back
+in on each scroll. The heap can still grow as needed. Smaller heaps allocate
+no extra pages. Closing the session frees both spaces.
 
 Set `PL_CODE_STATS=1 PL_JIT_STATS=1` when launching a native workspace to
 check the installed viewport code and native execution counts. The packaged

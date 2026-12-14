@@ -5,6 +5,7 @@ function facts(c,count) {
         .filter(name=>c[name]);
     if(c.enabled===false) flags.push('disabled');
     if(c.interaction==='dismiss') flags.push('dismiss');
+    if(c.inputType==='bool'||c.inputType==='nat') flags.push(c.inputType);
     if(c.actions!=null) flags.push('declared');
     const cells=[c.kind??'',flags.join(' ')||'-',...c.actions??[]];
     if(cells.some(v=>typeof v!=='string' || /[\0\t\n]/.test(v)))
@@ -39,6 +40,7 @@ export function createReflection(query,resolve,perform) {
                 const result={...grant,id,bounds,label:c.accessibleName||c.label||id,role:c.role??c.kind,
                     actions:actions.map(({op,input})=>({op,input,ticket:{session,revision,id,op}}))};
                 for(const key of fields) if(c[key]!==undefined) result[key]=c[key];
+                if(c.parts && !result.sensitive) result.parts=c.parts;
                 return result;
             });
             view={...model,session,revision,controls};
@@ -49,9 +51,12 @@ export function createReflection(query,resolve,perform) {
         const {session:caller,revision:rev,id,op}=ticket??{};
         if(typeof caller!=='string'||!Number.isSafeInteger(rev)||caller.includes('\0')) return {ok:false,status:409};
         if([id,op].some(s=>typeof s!=='string'||s.includes('\0'))) return {ok:false,status:403};
-        const input=value==null?'none':typeof value!=='string'||value.includes('\0')?'invalid':value===''?'empty':'str';
         const matches=resolve().controls.filter(c=>c.id===id);
         const source=matches.length?facts(matches[0],matches.length):'';
+        const domain=matches[0]?.inputType;
+        const literal=op==='input' && (domain==='bool'||domain==='nat');
+        const input=value==null?'none':typeof value!=='string'||value.includes('\0')?'invalid':
+            literal?(value.length<=16?'='+value:'invalid'):value===''?'empty':'str';
         const status=ask(source,caller,String(rev),id,op,input);
         return status===200?{ok:true,reply:perform(id,op,value??'',time,prefs)}:{ok:false,status};
     }

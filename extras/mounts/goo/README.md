@@ -279,9 +279,16 @@ cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
 "$goo/wasm/compile-pin" --test goo_app/workspace_tests
 ```
 
+[The gallery packer](host/pack.c) compiles the exported Foil program's reachable
+laws to P6 during the build. The native driver verifies the package root, reclaims
+temporary loader allocations and attaches the code once. Reflection still sees
+the original Foil program pin. Set `PL_CODE_STATS=1` to check the entry point
+and attached law count. An explicit `--site DIRECTORY` uses that site's portable
+`wasm/checkbox.pin.json` instead, with interpreted execution.
+
 Set `GOO_HOST_BUILD` to a trusted prebuilt directory containing
-`workspace.so`, `plan.so`, `host.pin.json` (workspace), `checkbox.pin.json`
-(the full gallery) and `image/`. Rebuild both the driver and renderer after
+`workspace.so`, `plan.so`, `host.pin.json` (workspace), `gallery.p6` (native
+gallery) and `image/`. Rebuild both the driver and renderer after
 changes to their shared `shrine/scene_items.hpp` interface. Keep the pinned font files
 and the Explorer profile alongside the mount. The prebuilt launcher uses Bash
 and the native renderer. With `--perf-report FILE`, a clean workspace run
@@ -597,11 +604,67 @@ Run `extras/mounts/goo/bin/petafab-gallery` to open the native SDL/Vulkan galler
 
 Use `--page base/checkbox` on native or `?page=base/checkbox` in the browser to open a specific story.
 
+On Linux, add `--second PAGE` to open a second native Goo window in the same process.
+Try editing two copies of the same story, undo in one, then close either window.
+
+```sh
+extras/mounts/goo/bin/petafab-gallery --page component/textarea --second component/textarea
+extras/mounts/goo/bin/petafab-gallery --second base/text-view --present-mode mailbox
+```
+
+The windows share a Vulkan device, queue, pipeline and samplers. Each owns its
+swapchain, frame slots, glyph atlas, input focus and [Enki session](host/plan.hpp).
+The event loop wakes for the earliest deadline across both windows. A slow
+Foil call can still delay the other window. On Wayland, `--second` prefers
+mailbox presentation so newer frames can replace pending ones. Use
+`--present-mode fifo` to request ordered presentation instead.
+With `--perf-report FILE`, `--trace FILE` or `--trace-viewport FILE`, the second
+window writes `FILE.second`. An optional reference follows the first window.
+Rebuild `example_goo_atlas` in the adjacent
+NoGraphicsAPI checkout when upgrading from the single-window driver.
+
+Open **All files** and choose **Inspect** to edit a color on a real prepared item. Compare the two views, apply the change and try the checkbox again. [Save or reuse the variant from Foil](../petafab-goo/README.md#inspect-and-reuse-a-variant).
+
 Browse 49 Base entries, 92 styled entries and five examples. Search by name or route, filter by collection, or pick a category such as Forms or Overlays. On narrow screens the category picker sits above the results. Ctrl+K (⌘K on macOS) focuses search from a component. Return opens the first match. The index supports the scroll wheel, touch and paging. Back returns to the same part of the list.
 
-The [Foil registry](catalog_runtime.foil) supplies state, layout, input bindings and effects to both targets. Applications can resolve a component with `goo_library/resolve`, mount it under an instance name, and pass its prepared items to a pane. Each mount owns its state and scopes its input bindings. The [two-pane example](component_tests.foil) mounts two switches and dispatches a change to just one. See the [mount API](component.foil) and [library lookup](component_library.foil).
+The [Foil registry](catalog_runtime.foil) supplies state, layout, input bindings and effects to both targets. Use [typed components](../petafab-goo/README.md#typed-components) directly or look up a gallery entry with [`goo_library/resolve`](component_library.foil). Each mount owns its state and scopes its bindings and parts. The [component tests](component_tests.foil) mount the same checkbox group twice, tint one copy and dispatch an action to that copy alone.
+
+### Retained input
+
+[Styled Input](styled_inputs.foil) keeps its 31 initial field values in Foil.
+For a form with a stable slot order, [`goo_form/draft`](base_choices.foil)
+writes only values that differ from the defaults, including explicit clears.
+`goo_form/read_draft` restores the form and accepts the previous full rows.
+
+Treat a catalog token as opaque. For dense fields and undo history,
+`goo_form/pack` prefixes a sequence of netstrings with `~`. Lengths count UTF-8
+bytes. Each enclosing form can skip a nested document by length without
+escaping the document again. `goo_form/strings` also reads earlier JSON arrays.
+Use `goo_form/unpack` with defaults when a component has a fixed number of fields.
+
+The story sets `inputPatch` on fields whose edits can
+often reuse the current layout. The native gallery asks for `input-patch`.
+[The catalog](catalog.foil) runs the ordinary `input` reducer once, then calls
+the story's effects function with the new token, `input-patch`, binding ID
+and previous token. The story can return one `changes` array containing
+`{id, value}` for inputs and `{id, text}` for single-line captions. Include
+every dependent item. The renderer only applies those writes.
+
+Return an empty effects row whenever an edit needs new geometry, bindings
+or other effects. The catalog then prepares the whole scene from the same
+new state. Showing or removing a clear button takes this path. Inspection,
+saved paint variants and ordinary browser input also use full preparation.
+[Catalog tests](catalog_tests.foil) compare both transitions.
 
 ### Retained search and scroll
+
+The gallery token stores changed story slots and restores untouched defaults
+from the pin. A pane can declare an inclusive `preparedFrom` to `preparedTo`
+scroll range. Within that range the native host moves the prepared children
+and hit regions together. Crossing a boundary requests a new window from Foil.
+Before a semantic action the host sends the latest absolute offset to Foil.
+For simple hover effects, Foil can supply colors or a `hoverText` map keyed
+by hit ID. Controls with semantic hover still go through their reducer.
 
 [Foil](catalog_scene.foil) exports folded search keys, shared substring ranges,
 bindings and reusable row templates. The adapter builds a lookup table once per
@@ -624,13 +687,116 @@ the fixed rail and share repeated clip intersections across siblings.
 A scroll updates paint and hit bounds together without rebuilding the page
 or entering the Wisp evaluator. The ABI check is in [enki-test](wasm/enki-test.mjs).
 
-TextView and Text Selection share [a projection](wasm/prepared-scene.mjs)
-on desktop and in the browser. Foil's [reader geometry](base_reading.foil)
+### Retained native preparation
+
+The [gallery stage](../petafab-goo/catalog.foil) restores the public token on
+a cold start. Subsequent events reuse the typed session when the token matches.
+The stage can discard the cache at any time. It keeps one mounted page and
+reuses the parent chrome while its layout inputs are unchanged. A story still
+owns its update, effects and paint. Actions and effects run even when the
+previous paint is reusable. The inspector and saved variants use full projection.
+
+Use [goo_paint/group](petafab_paint.foil) for a prepared child whose position
+can change independently of its paint. Give each sibling a stable ID, keep
+children in local coordinates and pass the parent's translation separately.
+`goo_paint/column` accumulates measured child heights. In
+[Input Group](styled_input_group.foil) the auto-growing field changes the height
+of its section. Later controls move with the section origins, retaining their
+labels and input bindings. For a fixed set of sections, `goo_paint/arrange`
+compares the shared style and width, then each section's revision. Paint
+overlays after arranging the sections so they follow the current anchors.
+
+[Data Table](styled_stocks.foil) keeps the parsed quotes for the visible rows.
+Foil builds one paint column per key, including the frozen lanes. One
+`goo_paint/band` covers the fully visible rows. It selects `count` rows
+starting at `row` in that matrix, advancing by `stride` pixels each time.
+The native projector keys each group by its logical row (`first` plus the
+index in the band) and its `goo_paint/track` ID. Moving horizontally reuses
+whole columns. Moving vertically retains the overlap in each column.
+The band carries a shared `bindingSuffix` with the current viewport dimensions.
+When the table resizes, the host updates each binding from its original child
+ID and the new suffix. The cell paint stays local.
+Partially visible rows get separate bands with a clip and a rule at the visible edge.
+Loading placeholders and clipped rows with a row header use full layout.
+The context menu resolves the column position when it opens.
+
+The mounted table retains its typed model and the unscrolled column spans.
+For a current scroll binding, Foil applies the same offset transition as
+the portable renderer and clips those spans against the new viewport.
+The retained writer packs the fields on either side of the offsets once.
+A scroll replaces just the two netstrings. Changing any other field rebuilds
+the writer. The portable token stays byte-for-byte identical.
+A stale revision, different viewport, pending timer, lazy loading or live
+refresh takes the ordinary update and effects path. Persisted session
+tokens and shared story stores use the same commit path in either case.
+
+Only the visible columns enter the matrix. The cache also keeps at most one
+neighbor on either side. Initial layout primes the edges. When scrolling
+exposes a new neighbor, each step prepares a fraction of its cells equal to
+the distance moved divided by the column width, rounded up. For example,
+moving 48 px past a 100 px column with 26 rows prepares 13 cells. A reversal
+can use the departing column. A jump finishes any missing visible cells
+immediately. Changing the model invalidates speculative cells too.
+
+This adapts the partial preparation described in Apple's
+[SwiftUI Group Lab](https://developer.apple.com/videos/play/wwdc2026/8006/?time=1440)
+and the scheduling technique in [Okasaki, chapter 4](https://www.cs.tufts.edu/~nr/cs257/archive/chris-okasaki/dissertation.pdf#page=52).
+The amount of work depends on scroll distance. All of it runs inside the
+measured Foil request, with no background timer or display deadline required.
+
+[Theme](styled_theme.foil) shares filtered groups between its two panes.
+Scrolling one keeps the other intact. [Settings](styled_settings.foil)
+can move its bounded content strip locally while menus are closed.
+[Charts](styled_jz_charts.foil) keep a bounded window
+of cards and attach one viewport clip to each group. A row leaving the window
+can be released. Hits, text baselines, pane clips and overlay anchors all use
+the current projection.
+
+Keep the ungrouped implementation available as a reference for site builds and
+diagnostics. Set `GOO_FULL_PROJECTION=1` to bypass the native companion and
+prepared scroll windows. Run the differential test from the Shrine root with
+a built native gallery and the adjacent NoGraphicsAPI checkout.
+
+```sh
+c++ -std=c++20 -O1 -I../NoGraphicsAPI/include \
+    -I../NoGraphicsAPI/examples/goo_atlas/shrine \
+    extras/mounts/petafab-goo/test-retained.cpp \
+    $(pkg-config --cflags --libs sdl3) -o .check/test-retained
+.check/test-retained .check/goo-host
+.check/test-retained .check/goo-host --typing
+.check/test-retained .check/goo-host --table
+.check/test-retained .check/goo-host --columns
+```
+
+The test runs the native input consumer offscreen. It interleaves edits and undo
+in two copies of the same editor, closes one, and opens a fresh copy. It compares visible items,
+selection and copy effects, nested panes, overlays and bindings across full and
+retained preparation. It leaves the system clipboard alone.
+
+`--typing` reports CPU time for 100 successive Textarea edits followed by 64
+MessageScroller edits in the same window. It checks every value, returns to
+Textarea and checks Undo. The timer surrounds the native input request and
+excludes rendering and presentation. Use the same build and machine for
+comparisons.
+
+`--table` measures the same native request boundary at 937 × 1172. It
+checks the resulting offset after each of 64 one-pixel and 64 wheel-sized
+steps per axis. Use `GOO_FULL_PROJECTION=1` to time the full layout path.
+
+`--columns` drives 2,048 horizontal events at 1 px and another 2,048 at
+48 px, reversing at the edges. It checks each offset, identifies incoming
+columns by the first row's action IDs and counts requests over 1/240 second.
+The timing includes the work done ahead of each arrival.
+
+TextView and Text Selection share the same selection rules
+on desktop and in the [browser](wasm/prepared-scene.mjs). Foil's [reader geometry](base_reading.foil)
 provides UTF-8 caret stops and paint order for links and styled runs. Native
 single-span drags keep their renderer preview. Other visible spans reuse
 the current geometry until the pointer reaches an autoscroll edge or a
 different command changes the frame. Foil handles edge scrolling, copy,
-cancellation and release. Run the browser tests against a
+cancellation and release. During an active native edge drag the latest pointer
+sample travels with the next scroll tick. Leaving the edge, copying or releasing
+still preserves event ordering. Run the browser tests against a
 served build with `GOO_WASM_URL` and a local Playwright installation.
 `wasm/bench-browser-input.mjs` checks visible result IDs and count as well as field
 echo. `GOO_REQUIRE_PREVIEW=1 node extras/mounts/goo/wasm/test-textview-pointer.mjs`
@@ -650,6 +816,31 @@ Caret movement, clipping and scrolling reuse those metrics. Editing reshapes
 the changed line as a unit so contextual forms and bidi ordering stay correct.
 Each window retains up to 256 lines and 64 KiB of UTF-8 keys. Sensitive fields
 and lines over 4 KiB bypass retention.
+
+The bitmap atlas uses SDL's pixel density. Prepared scenes upload each glyph
+and its one-pixel filtering border directly into the frame's staging slot.
+A density change or a full atlas
+invalidates cached glyph coordinates. The next visible set reuses up to 25
+allocated R8 pages. A queue barrier orders uploads after earlier draws, and
+retained lines check the atlas generation before reusing texture coordinates.
+If a single paint still exceeds capacity after one retry, the renderer reports
+the window, page count, glyph count, quad count and upload bytes. Set
+`PETAFAB_PATH_TRACE=1` to log these counters and density per submission.
+
+Run this regression check at 1× scale on a Linux display. It opens one native
+window and quits automatically. The trace checks cover a cold run of 62 glyphs,
+zero transfer bytes on the repeat and recycling at the 25-page limit.
+
+```sh
+c++ -std=c++20 -O1 -shared -fPIC -I../NoGraphicsAPI/examples/goo_atlas/shrine \
+    extras/mounts/petafab-goo/test-atlas.cpp $(pkg-config --cflags --libs sdl3) -o .check/test-atlas.so
+GOO_WINDOW_DRIVER="$PWD/.check/test-atlas.so" PETAFAB_FONT_DIR="$PWD/extras/mounts/explorer" \
+    PETAFAB_PATH_TRACE=1 ../NoGraphicsAPI/build-goo/examples/goo_atlas/example_goo_atlas --scene \
+    2>.check/test-atlas.log &&
+    grep -Eq 'transfers=[1-9][0-9]* .*glyphs=62 ' .check/test-atlas.log &&
+    grep -q 'transfers=0 .*glyphs=62 ' .check/test-atlas.log &&
+    grep -Eq 'pages=25 generation=([2-9]|[1-9][0-9]+) ' .check/test-atlas.log
+```
 
 Run the same Foil story with either native renderer from the Shrine root.
 
@@ -675,7 +866,7 @@ for the division between shaped text, reusable paths and GPU memory.
 
 Use the same Foil catalog on both targets. A deep link initializes the [Foil session](catalog.foil) with the requested story and the matching index page for Back. For example, try `bin/petafab-gallery --page base/dock` or [Dock in WASM](http://127.0.0.1:8767/?page=base/dock). Pass `base` or `component` to start in a family.
 
-A second window is opt-in. Run the following from the Shrine root for a native comparison.
+For a separate GPUI reference process, run the following from the Shrine root.
 
 ```sh
 goo=extras/mounts/goo
@@ -746,6 +937,6 @@ python3 "$goo/scripts/check_accessible_controls.py" .check/atspi-run \
   --probe .check/seat-probe --renderer ../NoGraphicsAPI/build-goo/examples/goo_atlas/example_goo_atlas
 ```
 
-Use an unused results directory. The [presentation probes](scripts/bench-gpui-input/README.md) record actual compositor feedback. `--selection-cursor system` is the native default. `--selection-cursor surface` and `--present-mode mailbox` are optional diagnostic modes.
+Use an unused results directory. The [presentation probes](scripts/bench-gpui-input/README.md) record actual compositor feedback. `--selection-cursor system` is the native default. `--selection-cursor surface` draws the selection cursor in the scene. A single window defaults to FIFO.
 
 For published Hello Grove and Virtual Ledger sessions, use the [workspace launcher](#open-a-published-workspace-in-petafab) and the [virtual pane](#open-an-editable-virtual-pane). Those windows run the Foil workspace host inside the native renderer. The standalone catalog has a separate launcher.

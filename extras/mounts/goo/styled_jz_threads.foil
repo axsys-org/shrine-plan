@@ -17,6 +17,10 @@
     : message=goo_thread/body y=nat height=nat width=nat lines=row[str] unread=bool
   + geometry
     : rows=row[goo_thread/row] total=nat max=nat offset=nat
+  + section
+    : top=nat width=nat height=nat geometry=goo_thread/geometry result=goo_conversation/result
+  + cache
+    : area=goo_paint/bounds token=str state=row[str] sections=row[goo_thread/section]
   + script
     ^ row[str]
     ["I'm building a chat for our app and the scroll behavior is driving me nuts. Every time the AI streams a reply, the whole thread jumps around."
@@ -54,14 +58,21 @@
         ^ goo_thread/body
         = parts (goo_form/unpack line ["0" "" ""])
         | goo_thread/body (nat/parse parts.at(0)).fall(0) (eq parts.at(1) "1") parts.at(2)
-    | goo_thread/pane (goo_draft/strings bits.at(0)).map(one) (eq bits.at(1) "tail") (nat/parse bits.at(2)).fall(0) (nat/parse bits.at(3)).fall(0)
+      rows (? (eq bits.at(0) "") (goo_thread/initial i).rows (goo_form/strings bits.at(0)).map(one))
+    | goo_thread/pane rows (eq bits.at(1) "tail") (nat/parse bits.at(2)).fall(0) (nat/parse bits.at(3)).fall(0)
   + save
-    \ p=goo_thread/pane
+    ' Scrolling the original conversation only stores its anchor and tail state.
+    \ i=nat p=goo_thread/pane
     ^ str
     = one (\ b=goo_thread/body (goo_form/pack [(nat/show b.id) (? b.sent "1" "0") b.text]))
-    | goo_form/pack [(goo_form/pack p.rows.map(one)) (? p.tail "tail" "") (nat/show p.anchor) (nat/show p.within)]
+      rows=str (? (equal[row[goo_thread/body]] (goo_thread/initial i).rows p.rows) "" (goo_form/pack p.rows.map(one)))
+    | goo_form/pack [rows (? p.tail "tail" "") (nat/show p.anchor) (nat/show p.within)]
   + measure
     \ i=nat p=goo_thread/pane w=nat h=nat
+    ^ goo_thread/geometry
+    | goo_thread/reflow [] i p w h
+  + reflow
+    \ previous=row[goo_thread/row] i=nat p=goo_thread/pane w=nat h=nat
     ^ goo_thread/geometry
     = pad=nat (? (eq i 0) 20 16)
       usable (sub w (mul 2 pad))
@@ -78,10 +89,16 @@
       lines=row[str] (? ls.len ls [""])
       unread (and (eq i 0) (eq b.id 4))
       rh (add (mul lines.len 23) (add (? b.sent 18 0) (? unread 32 0)))
-      tw lines.fold(0 (\ max=nat s=str (? (gt (goo_system/width s 14) max) (goo_system/width s 14) max)))
+      widest
+        \ max=nat s=str
+        ^ nat
+        = size (goo_system/width s 14)
+        ? (gt size max) size max
+      tw lines.fold(0 widest)
       start=nat (? (eq p.anchor b.id) (add y p.within) pos)
-      r (goo_thread/row b y rh (goo_base/limit usable (add tw (? b.sent 26 0))) lines unread)
-    | _ j.inc (add y (add rh (? (lt j.inc p.rows.len) gap 0))) start out.snoc(r)
+      same (and (lt j previous.len) (equal[goo_thread/body] previous.at(j).message b))
+      r (? same previous.at(j).set_y(y) (goo_thread/row b y rh (goo_base/limit usable (add tw (? b.sent 26 0))) lines unread))
+    | _ j.inc (add y (add r.height (? (lt j.inc p.rows.len) gap 0))) start out.snoc(r)
   + scroll
     \ p=goo_thread/pane g=goo_thread/geometry offset=nat
     ^ goo_thread/pane
@@ -105,10 +122,10 @@
       next (goo_base/limit words.len (add at (div (sub now due) 110).inc))
       body (str/join " " words.take(next))
       rows pane.rows.take(pane.rows.len.dec).snoc(pane.rows.at(pane.rows.len.dec).set_text(body))
-      slot (set m 1 (goo_thread/save pane.set_rows(rows)))
+      slot (set m 1 (goo_thread/save 1 pane.set_rows(rows)))
     | set (set slot 9 (? (lt next words.len) (nat/show next) "")) 10 (nat/show (add due (mul (sub next at) 110)))
   + next
-    \ m=row[str] op=str binding=str value=str
+    \ sections=row[goo_thread/section] m=row[str] op=str binding=str value=str
     ^ row[str]
     ? (eq op "tick") (goo_thread/timer m (nat/parse value).fall(0))
     = parts (str/split_byte 124 binding)
@@ -124,10 +141,11 @@
     = action id.at(2)
       p (goo_thread/read m.at(idx) idx)
       set goo_jz_otp/set
-      save (\ p=goo_thread/pane (set m idx (goo_thread/save p)))
+      save (\ p=goo_thread/pane (set m idx (goo_thread/save idx p)))
       w=nat (? (eq parts.len 3) (nat/parse parts.at(1)).fall(380) 380)
       h=nat (? (eq parts.len 3) (nat/parse parts.at(2)).fall(302) 302)
-      g (goo_thread/measure idx p w h)
+      same (and (lt idx sections.len) (and (eq sections.at(idx).width w) (eq sections.at(idx).height h)))
+      g (? same sections.at(idx).geometry (goo_thread/measure idx p w h))
     ? (and (eq op "input") (eq action "input")) (set m 7 value)
     ? (and (eq op "scroll") (eq action "scroll")) (save (goo_thread/scroll p g (nat/parse value).fall(0)))
     ? (and (eq op "drag") (eq action "rail"))
@@ -138,7 +156,7 @@
         v (div (mul g.max (sub at.magnitude (div thumb 2))) (? travel travel 1))
       | save (goo_thread/scroll p g (? at.negative 0 v))
     ? !(eq op "activate") m
-    ? (eq action "reset") (set (set m idx (goo_thread/save (goo_thread/initial idx))) (? (eq idx 1) 9 7) "")
+    ? (eq action "reset") (set (set m idx "") (? (eq idx 1) 9 7) "")
     ? (or (eq action "jump") (eq action "jump-button")) (save p.set_tail(.true))
     ? (or (eq action "first") (or (eq action "middle") (eq action "unread")))
       = list=row[goo_thread/row] (? (eq action "unread") g.rows.filter((\ r=goo_thread/row (eq r.message.id 4))) g.rows)
@@ -168,16 +186,19 @@
   + update
     \ token=str op=str id=str value=str
     ^ str
-    | goo_form/pack (goo_thread/next (goo_form/unpack token goo_thread/defaults) op id value)
+    | goo_form/draft goo_thread/defaults (goo_thread/next [] (goo_form/read_draft goo_thread/defaults token) op id value)
   + effects
     \ token=str op=str id=str value=str
     ^ row[jkv]
-    = m (goo_thread/next (goo_form/unpack token goo_thread/defaults) op id value)
+    | goo_thread/timing (goo_thread/next [] (goo_form/read_draft goo_thread/defaults token) op id value)
+  + timing
+    \ m=row[str]
+    ^ row[jkv]
     ? (eq m.at(9) "") []
     [(goo_paint/n "wakeAfterMs" 110)]
   + paint
-    \ m=row[str] i=nat x=nat y=nat width=nat
-    ^ goo_conversation/result
+    \ previous=row[goo_thread/section] m=row[str] i=nat x=nat y=nat width=nat
+    ^ goo_thread/section
     = names goo_thread/names
       groups=row[str] ["Conversation" "Streaming responses" "Loading earlier messages" "Jumping to messages" "Empty conversation" "Custom jump button" "Application-owned controls"]
       actions=row[row[str]] [["append|Append" "prepend|Prepend history" "unread|Scroll to unread"]
@@ -217,7 +238,8 @@
       top (add tools.next (? main 92 0))
       clip (json/obj [(n "x" left) (n "y" top) (n "w" w) (n "h" h)])
       attach (goo_pane/attached (key "scroll") clip)
-      g (goo_thread/measure i p w h)
+      prior=row[goo_thread/row] (? (and (lt i previous.len) (eq previous.at(i).width w)) previous.at(i).geometry.rows [])
+      g (goo_thread/reflow prior i p w h)
       pane (goo_reading/pane (key "scroll") (bind (key "scroll")) (goo_paint/bounds left top w h) g.offset g.max 45)
       panel (goo_field/framed (key "frame") left tools.next w (add h (? main 186 0)) "#ffffff" "#e5e5e5")
       text goo_conversation/face
@@ -256,16 +278,51 @@
         ? (eq i 1) (? (eq m.at(9) "") "Idle · scroll upward before streaming to preserve reading position" "Streaming · existing row is remeasured as each token arrives") ""
       out=row[json] [title panel pane]
       draw out.weld(tools.items).weld(g.rows.stream.bind(at).row).weld(empty).weld(rail).weld(jump).weld(chrome)
-    | goo_conversation/result (? (eq status "") draw draw.snoc((text (key "status") status left bottom w "#737373" 12))) (add bottom 54)
+      result (goo_conversation/result (? (eq status "") draw draw.snoc((text (key "status") status left bottom w "#737373" 12))) (add bottom 54))
+    | goo_thread/section y w h g result
+  + retain
+    ' Each pane owns its messages and scroll anchor. Only the first pane
+    ' observes the input draft and only the second observes stream status.
+    \ previous=maybe[goo_thread/cache] area=goo_paint/bounds token=str
+    ^ goo_thread/cache
+    = names goo_thread/names
+      empty (goo_thread/cache area "" goo_thread/defaults [])
+      old previous.fall(empty)
+      same (and (eq area.x old.area.x) (eq area.w old.area.w))
+      m (? (eq token old.token) old.state (goo_form/read_draft goo_thread/defaults token))
+    % i=nat 0 top=nat (add area.y 12) out=row[goo_thread/section] []
+    ^ goo_thread/cache
+    ? (eq i names.len) (goo_thread/cache area token m out)
+    = local=bool
+        ? (eq i 0) (eq m.at(7) old.state.at(7))
+        ? (eq i 1) (eq m.at(9) old.state.at(9))
+        .true
+      reusable (and same (and local (and (lt i old.sections.len) (and (eq top old.sections.at(i).top) (eq old.state.at(i) m.at(i))))))
+      page (? reusable old.sections.at(i) (goo_thread/paint old.sections m i area.x top area.w))
+    | _ i.inc page.result.next out.snoc(page)
+  + collect
+    \ cache=goo_thread/cache
+    ^ row[json]
+    | cache.sections.stream.bind((\ page=goo_thread/section page.result.items.stream)).row
   + items
     \ token=str x=nat y=nat w=nat h=nat
     ^ row[json]
-    = m (goo_form/unpack token goo_thread/defaults)
-    % i=nat 0 top=nat (add y 12) out=row[json] []
-    ^ row[json]
-    ? (eq i 7) out
-    = page (goo_thread/paint m i x top w)
-    | _ i.inc page.next out.weld(page.items)
+    | goo_thread/collect (goo_thread/retain .none (goo_paint/bounds x y w h) token)
+  + retained
+    \ cache=goo_thread/cache story=goo_catalog/story
+    ^ goo_catalog/story
+    = update
+        \ token=str op=str id=str value=str
+        ^ str
+        ? !(eq token cache.token) (goo_thread/update token op id value)
+        | goo_form/draft goo_thread/defaults (goo_thread/next cache.sections cache.state op id value)
+      paint
+        \ token=str x=nat y=nat w=nat h=nat
+        ^ row[json]
+        ? (and (eq token cache.token) (equal[goo_paint/bounds] cache.area (goo_paint/bounds x y w h))) (goo_thread/collect cache)
+        | goo_thread/items token x y w h
+      effects (\ before=str op=str id=str value=str (goo_thread/timing cache.state))
+    | story.set_update(update).set_items(paint).set_effects(effects)
   + story
     ^ goo_catalog/story
     | goo_catalog/story "component/message-scroller" "component/message-scroller" "MessageScroller" "" goo_thread/update goo_thread/items goo_thread/effects

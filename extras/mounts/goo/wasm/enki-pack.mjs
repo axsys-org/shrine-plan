@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 const [wispArg, output, ...args] = process.argv.slice(2);
 const [moduleName, entry, option] = args;
 const tests = output === '--test';
+const nativeGallery = option === '--factory' && process.env.GOO_PACK;
 const sourcePath = /^[A-Za-z_][A-Za-z0-9_]*(?:\/[A-Za-z_][A-Za-z0-9_]*)*$/;
 if (!wispArg || !output || (tests ? !args.length || !args.every(name=>sourcePath.test(name)) :
     !sourcePath.test(moduleName ?? '') || !sourcePath.test(entry ?? '') ||
@@ -113,7 +114,8 @@ ${workspace ? `
   (define subject (driver:perc-subject (_1 built)))
   (define dispatch (driver:source-entry-val [${names}] subject))
   (define program ${process.env.FOIL_STAGE?'((driver:source-entry-val ["petafab_reflect" "stage"] subject) '+program+')':program})
-  (define bundle ${workspace ? '(workspace program)' : 'program'})
+  (define bundle ${workspace ? '(workspace program)' : nativeGallery ?
+    '[(Pin program) (Pin ((driver:source-entry-val ["goo_stage" "resident"] subject) 0))]' : 'program'})
   (Seq ${exportShader} (Seq (DeepSeq bundle 0) (Seq (Save (Pin bundle)) (Recv 0)))))
 (#run (run 0))
 `);
@@ -121,8 +123,7 @@ ${workspace ? `
     if (shader) copyFileSync(join(source, 'kernel.slang'), shader);
 }
 
-function pack() {
-    const hash = run(join(dirname(wisp), 'scry'), ['snap', 'root']).trim();
+function pack(hash = run(join(dirname(wisp), 'scry'), ['snap', 'root']).trim()) {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw Error('Invalid Wisp root hash');
     run(wisp, ['bundle', '--store', 'snap', '--entry', hash, '-o', 'program']);
     // Enki appends the Silo stream and a versioned trailer to its native host.
@@ -159,7 +160,14 @@ try {
         console.log(passed.length+' native Foil checks passed in '+args.join(', '));
     } else {
         exportEntry();
-        pack();
+        if (nativeGallery) {
+            // Export only the portable entry to the web. The native bundle also
+            // carries the resident step and P6 code for both closures.
+            const [root, portable] = run(nativeGallery, ['snap', process.env.GOO_PACK_OUTPUT]).trim().split(' ');
+            if (!portable || !/^[a-f0-9]{64}$/.test(root)) throw Error('Invalid compiled gallery root');
+            writeFileSync(process.env.GOO_PACK_OUTPUT+'.root', root);
+            pack(portable);
+        } else pack();
     }
 } finally {
     rmSync(work, {recursive: true, force: true});

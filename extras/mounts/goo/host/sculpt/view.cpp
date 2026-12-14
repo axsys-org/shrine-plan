@@ -33,6 +33,8 @@ static float4 position(Value point) {
 }
 
 struct Editor {
+    Plan runtime{goo_create()};
+    PinSession *vm = runtime.get();
     std::vector<float4> vertices;
     std::vector<float4> normals;
     std::vector<uint32> indices, edits;
@@ -57,12 +59,12 @@ struct Editor {
 
     bool open(const char* path=nullptr) {
         if (path) {
-            Value reply = model::send(0,0,0,path);
+            Value reply = model::send(vm, 0,0,0,path);
             if (set_view(reply) && model::unpack(reply,vertices,indices,normals)) return true;
-            fprintf(stderr,"Could not load binary STL %s. %s\n",path,pin_error());
+            fprintf(stderr,"Could not load binary STL %s. %s\n",path,goo_error(vm));
             return false;
         }
-        const Value reply = start(64, 317);
+        const Value reply = start(vm, 64, 317);
         if (!reply) return false;
         const Value points = goo_at(reply, 2), faces = goo_at(reply, 3);
         for (unsigned p = 0; p < goo_count(points); ++p) {
@@ -161,7 +163,7 @@ struct Editor {
         const uint64_t input = trace ? now_ns() : 0;
         const float dy = matrix.rows[1].y * .5f * h;
         const float height = op == Undo ? 0 : vertices[active].y + (y-start_y)/dy;
-        Value reply = step(op, active, unsigned(lroundf(fminf(maxHeight, fmaxf(0,height))*units)));
+        Value reply = step(vm, op, active, unsigned(lroundf(fminf(maxHeight, fmaxf(0,height))*units)));
         if (!reply) return op == Undo;
         const Value patch = goo_at(goo_at(reply, 1), 0);
         const Value id = goo_at(patch, 0);
@@ -193,7 +195,7 @@ struct Editor {
         case SDL_EVENT_MOUSE_MOTION:
             if (orbit) {
                 redraw = true;
-                if (viewing()) return set_view(model::send(1,lroundf(e.motion.xrel),lroundf(e.motion.yrel)));
+                if (viewing()) return set_view(model::send(vm, 1,lroundf(e.motion.xrel),lroundf(e.motion.yrel)));
                 angle += .008f * e.motion.xrel;
             } else if (active != none) {
                 redraw = true;
@@ -210,7 +212,7 @@ struct Editor {
         case SDL_EVENT_MOUSE_WHEEL:
             if (active == none) {
                 redraw = true;
-                if (viewing()) return set_view(model::send(2,lroundf(-1000*e.wheel.y)));
+                if (viewing()) return set_view(model::send(vm, 2,lroundf(-1000*e.wheel.y)));
                 zoom = fminf(1.5f, fmaxf(.18f, zoom - .04f*e.wheel.y));
             }
             break;
@@ -220,7 +222,7 @@ struct Editor {
                 if (e.key.key != SDLK_HOME && e.key.key != SDLK_ESCAPE) break;
                 redraw = true;
                 orbit = false;
-                return set_view(model::send(3));
+                return set_view(model::send(vm, 3));
             }
             if (e.key.key == SDLK_Z && (e.key.mod & SDL_KMOD_CTRL) && active == none) {
                 redraw = true;
@@ -459,7 +461,6 @@ int main(int argc, char** argv) {
         if (device) destroy_device(device);
     }
     if (!ok) fprintf(stderr, "Could not run the mesh editor. %s\n", SDL_GetError());
-    pin_close();
     SDL_DestroyWindow(window);
     SDL_Quit();
     if (traceLibrary) SDL_UnloadObject(traceLibrary);

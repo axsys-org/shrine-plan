@@ -9,7 +9,7 @@ enum { J_ARRAY, J_BOOLEAN, J_NULL, J_NUMBER, J_OBJECT, J_REAL, J_STRING };
 
 // Keep every child rooted until the parent allocation succeeds. A collection
 // can move both the inputs and the session while an argument is being built.
-static void wrap(pl_val tag, size_t mark) {
+static void wrap(pl_thread *thread, pl_val tag, size_t mark) {
     uint32_t n = thread->vsp - mark;
     pl_val value = 0;
     if (n) {
@@ -20,7 +20,7 @@ static void wrap(pl_val tag, size_t mark) {
     pl_vpush(thread, value);
 }
 
-static bool push_text(PyObject *text) {
+static bool push_text(pl_thread *thread, PyObject *text) {
     if (!PyUnicode_Check(text)) {
         PyErr_SetString(PyExc_TypeError, "Expected a text field or identifier");
         return false;
@@ -36,7 +36,7 @@ static bool push_text(PyObject *text) {
     return true;
 }
 
-static bool push_value(PyObject *value, unsigned depth) {
+static bool push_value(pl_thread *thread, PyObject *value, unsigned depth) {
     size_t mark = thread->vsp;
     pl_val tag;
     if (depth > 64) {
@@ -62,27 +62,27 @@ static bool push_value(PyObject *value, unsigned depth) {
         pl_vpush(thread, magnitude);
     } else if (PyUnicode_Check(value)) {
         tag = J_STRING;
-        if (!push_text(value)) return false;
+        if (!push_text(thread, value)) return false;
     } else if (PyList_Check(value)) {
         tag = J_ARRAY;
         for (Py_ssize_t i = 0; i < PyList_Size(value); ++i)
-            if (!push_value(PyList_GetItem(value, i), depth+1)) return false;
-        wrap(0, mark);
+            if (!push_value(thread, PyList_GetItem(value, i), depth+1)) return false;
+        wrap(thread, 0, mark);
     } else if (PyDict_Check(value)) {
         tag = J_OBJECT;
         Py_ssize_t pos = 0;
         PyObject *key, *item;
         while (PyDict_Next(value, &pos, &key, &item)) {
             size_t pair = thread->vsp;
-            if (!push_text(key) || !push_value(item, depth+1)) return false;
-            wrap(0, pair);
+            if (!push_text(thread, key) || !push_value(thread, item, depth+1)) return false;
+            wrap(thread, 0, pair);
         }
-        wrap(0, mark);
+        wrap(thread, 0, mark);
     } else {
         PyErr_SetString(PyExc_TypeError, "Unsupported workspace value");
         return false;
     }
-    wrap(tag, mark);
+    wrap(thread, tag, mark);
     return true;
 }
 
@@ -145,8 +145,9 @@ static PyObject *project(pl_val value, unsigned depth) {
 
 // Even slots are committed roots. Odd slots are proposals, committed only
 // after all participants in an operation have accepted their inputs.
-PyObject *pin_step_value(uint32_t slot, PyObject *op, PyObject *key, PyObject *args,
+PyObject *pin_step_value(PinSession *s, uint32_t slot, PyObject *op, PyObject *key, PyObject *args,
                          PyObject *doc, uint32_t x, uint32_t y, uint32_t z) {
+    pl_thread *thread = s->thread;
     if (!thread || slot > 65535 || !PyTuple_Check(args) || PyTuple_Size(args) > 65535)
         return invalid();
     size_t at = slot * 2;
@@ -154,17 +155,17 @@ PyObject *pin_step_value(uint32_t slot, PyObject *op, PyObject *key, PyObject *a
     size_t base = thread->vsp;
     thread->vstack[at+1] = thread->vstack[at];
     pl_vpush(thread,thread->vstack[at]);
-    if (!push_text(op) || !push_text(key)) goto fail;
+    if (!push_text(thread, op) || !push_text(thread, key)) goto fail;
     size_t mark = thread->vsp;
     for (Py_ssize_t i = 0; i < PyTuple_Size(args); ++i)
-        if (!push_text(PyTuple_GetItem(args,i))) goto fail;
-    wrap(0,mark);
-    if (!push_value(doc,0)) goto fail;
+        if (!push_text(thread, PyTuple_GetItem(args,i))) goto fail;
+    wrap(thread, 0,mark);
+    if (!push_value(thread, doc,0)) goto fail;
     pl_vpush(thread,x);
     pl_vpush(thread,y);
     pl_vpush(thread,z);
-    if (pin_run(base)) {
-        PyErr_SetString(PyExc_ValueError,error);
+    if (pin_run(s, base)) {
+        PyErr_SetString(PyExc_ValueError,s->error);
         return NULL;
     }
     pl_cell *pair = pl_as(PL_TAG_APP, pl_resolve(pl_thread_result(thread)));
@@ -176,13 +177,15 @@ fail:
     return NULL;
 }
 
-void pin_commit(uint32_t slot) {
+void pin_commit(PinSession *s, uint32_t slot) {
+    pl_thread *thread = s->thread;
     size_t at = slot * 2;
     if (thread && at + 1 < thread->vsp)
         thread->vstack[at] = thread->vstack[at+1];
 }
 
-void pin_reset(uint32_t slot) {
+void pin_reset(PinSession *s, uint32_t slot) {
+    pl_thread *thread = s->thread;
     size_t at = slot * 2;
     if (thread && at + 1 < thread->vsp)
         thread->vstack[at] = thread->vstack[at+1] = 0;

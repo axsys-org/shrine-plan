@@ -1,6 +1,6 @@
 """Load one immutable Foil pin. Each object holds a separate rooted PLAN session."""
 from base64 import b64decode
-from ctypes import PyDLL, c_char_p, c_size_t, c_uint32, py_object
+from ctypes import PyDLL, c_char_p, c_size_t, c_uint32, c_void_p, py_object
 import json
 import os
 from pathlib import Path
@@ -33,21 +33,26 @@ def _load():
     if program['format'] != 'enki-silo-bundle-v1' or program['entry'] != 'goo_workspace/compiled':
         raise WorkspaceError('Rebuild the compiled Goo workspace pin with host/build-session')
     lib = PyDLL(str(library))
-    lib.pin_open.argtypes = c_char_p, c_size_t, c_char_p
-    lib.pin_step_value.argtypes = c_uint32, py_object, py_object, py_object, py_object, c_uint32, c_uint32, c_uint32
+    lib.goo_create.restype = c_void_p
+    lib.goo_destroy.argtypes = lib.goo_error.argtypes = (c_void_p,)
+    lib.goo_destroy.restype = None
+    lib.goo_open.argtypes = c_void_p, c_char_p, c_size_t, c_char_p
+    lib.pin_step_value.argtypes = c_void_p, c_uint32, py_object, py_object, py_object, py_object, c_uint32, c_uint32, c_uint32
     lib.pin_step_value.restype = py_object
-    lib.pin_commit.argtypes = lib.pin_reset.argtypes = (c_uint32,)
-    lib.pin_error.restype = c_char_p
+    lib.pin_commit.argtypes = lib.pin_reset.argtypes = c_void_p, c_uint32
+    lib.goo_error.restype = c_char_p
     lib.pin_commit.restype = lib.pin_reset.restype = None
     payload = b64decode(program['bundle'], validate=True)
-    if lib.pin_open(payload, len(payload), bytes.fromhex(program['root'])):
-        raise WorkspaceError(lib.pin_error().decode())
+    lib.vm = lib.goo_create()
+    finalize(lib, lib.goo_destroy, lib.vm)
+    if lib.goo_open(lib.vm, payload, len(payload), bytes.fromhex(program['root'])):
+        raise WorkspaceError(lib.goo_error(lib.vm).decode())
     return lib
 
 
 def _release(slot):
     with _lock:
-        _lib.pin_reset(slot)
+        _lib.pin_reset(_lib.vm, slot)
         _available.append(slot)
 
 
@@ -87,7 +92,7 @@ class Session:
             if self.slot is None:
                 raise WorkspaceError('Closed workspace session')
             try:
-                reply = _lib.pin_step_value(self.slot, op, key, tuple(values), data, x, y, z)
+                reply = _lib.pin_step_value(_lib.vm, self.slot, op, key, tuple(values), data, x, y, z)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise WorkspaceError(str(exc)) from exc
         if isinstance(reply, dict) and 'error' in reply:
@@ -98,7 +103,7 @@ class Session:
         with _lock:
             if self.slot is None:
                 raise WorkspaceError('Closed workspace session')
-            _lib.pin_commit(self.slot)
+            _lib.pin_commit(_lib.vm, self.slot)
 
     def send(self, *args, **kwargs):
         result = self.stage(*args, **kwargs)

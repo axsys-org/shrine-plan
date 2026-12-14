@@ -2,6 +2,7 @@
 // member is copied into a DOM. Finish all reads before the next Enki call.
 struct Borrow {
     Value raw;
+    uint64_t keys = UINT64_MAX;
     unsigned tag() const { return goo_tag(raw); }
     bool is_array() const { return tag() == Array; }
     bool is_boolean() const { return tag() == Boolean; }
@@ -17,7 +18,7 @@ struct Borrow {
         if (!is_array() || i >= size()) throw std::runtime_error("Invalid Foil row index");
         return {goo_at(payload(), i)};
     }
-    Value lookup(const char *key) const { return is_object() ? goo_field(payload(), key) : 0; }
+    Value lookup(const char *key) const { return is_object() ? goo_lookup(payload(), key, keys) : 0; }
     bool contains(const char *key) const { return lookup(key) != 0; }
     Borrow operator[](const char *key) const {
         auto v = lookup(key);

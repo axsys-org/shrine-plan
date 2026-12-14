@@ -15,7 +15,7 @@ try {
     const viewport={type:'viewport',width:1024,height:768};
     let index=adapter.dispatch(viewport);
     let page=0;
-    const slugs=[];
+    const slugs=[],withoutPicker=[];
     for (;;) {
         for (const pane of index.scrollPanes) assert.ok(pane.offset<=pane.maxOffset,'Index scroll offset exceeds its range on page '+page);
         for (const hit of index.items.filter(item=>item.action && item.id.startsWith('catalog/go/'))) {
@@ -35,6 +35,16 @@ try {
             }
             const dismiss=body.items.findLast(item=>item.interaction==='dismiss');
             if (body.items.some(item=>item.modal) && dismiss) adapter.dispatch({type:'dismiss',id:dismiss.id});
+            if (process.argv.includes('--inspect')) {
+                const open=adapter.dispatch({type:'activate',id:'catalog/inspect'});
+                assert.equal(open.page,'inspect/'+slug);
+                assert.ok(open.items.some(n=>n.id.startsWith('source/')),'No original for '+slug);
+                assert.ok(open.items.some(n=>n.id.startsWith('variant/')),'No preview for '+slug);
+                assert.ok(open.items.every(n=>!n.action || /^(pick|catalog\/paint)\//.test(n.id)),'Leaked binding for '+slug);
+                if (!open.items.some(n=>n.action && n.id.startsWith('pick/source/'))) withoutPicker.push(slug);
+                const back=adapter.dispatch({type:'activate',id:'catalog/paint/cancel'});
+                assert.equal(back.page,body.page);
+            }
             index=adapter.dispatch({type:'activate',id:'catalog/back'});
             assert.ok(index.items.some(item=>item.id===hit.id),'Back lost the list position for '+slug);
         }
@@ -43,6 +53,10 @@ try {
         index=adapter.dispatch({type:'activate',id:next});
     }
     const report={stories:slugs.length,examples:slugs.filter(s=>!s.includes('/'))};
+    if(process.argv.includes('--inspect')) {
+        report.inspector={opened:slugs.length,withoutPicker};
+        if(withoutPicker.length) process.exitCode=1;
+    }
     for (const [family,targets] of [['base',base],['component',Object.keys(components)]]) {
         const mounted=slugs.filter(s=>s.startsWith(family+'/')).map(s=>s.slice(family.length+1)).sort();
         assert.ok(mounted.every(s=>targets.includes(s)),'Unrecognized '+family+' route');

@@ -61,12 +61,15 @@
      (goo_editor_lib/section "focused" "Focused value" "Read the value of the focused input." [])
      (goo_editor_lib/section "custom" "Custom appearance" "Remove the default field appearance." ["custom"])
      (goo_editor_lib/section "color" "Text color" "Apply a semantic text color." ["color"])]
-  + values
-    \ token=str
+  + defaults
     ^ row[str]
     = f goo_editor_lib/fields
       head=row[str] ["2" "" ""]
-    | goo_form/unpack token head.weld(f.map((\ c=goo_editor_lib/config c.initial)))
+    | head.weld(f.map((\ c=goo_editor_lib/config c.initial)))
+  + values
+    \ token=str
+    ^ row[str]
+    | goo_form/read_draft goo_editor_lib/defaults token
   + lookup
     \ key=str
     ^ nat
@@ -78,7 +81,8 @@
   + set
     \ values=row[str] i=nat text=str
     ^ row[str]
-    | (row/range 0 values.len).map((\ j=nat (? (eq j i) text values.at(j))))
+    ? (ge i values.len) values
+    | values.put_at(i text)
   + valid
     \ text=str
     ^ bool
@@ -128,18 +132,19 @@
     ^ str
     = before (goo_editor_lib/values token)
       set goo_editor_lib/set
+      save (goo_form/draft goo_editor_lib/defaults)
       key (goo_editor_lib/owner id)
       fields goo_editor_lib/fields
       size (goo_styled_size/update goo_editor_lib/prefix before.at(0) op id value)
-    ? !(eq size before.at(0)) (goo_form/pack (set before 0 size))
-    ? (eq op "input-focus") (goo_form/pack (set before 1 key))
+    ? !(eq size before.at(0)) (save (set before 0 size))
+    ? (eq op "input-focus") (save (set before 1 key))
     % i=nat 0
     ^ str
     ? (eq i fields.len) token
     = f fields.at(i)
       changed (\ next=str (set before (add i 3) next))
       edit (eq key f.key)
-    ? (and (eq op "focus") edit) (goo_form/pack (set before 1 key))
+    ? (and (eq op "focus") edit) (save (set before 1 key))
     ? (or f.disabled f.readonly) (_ i.inc)
     ? (and edit (eq op "input"))
       ? (and (eq key "validate") !(goo_editor_lib/valid value)) token
@@ -147,14 +152,55 @@
         text=str (? (eq pattern "") value (goo_editor_lib/mask pattern value .false))
         vals (changed text)
         written=row[str] (? (eq key "email") (set vals (add 3 (goo_editor_lib/lookup "disabled")) text) vals)
-      | goo_form/pack (set written 1 key)
-    ? (and edit (and (eq op "key") (and (eq key "escape") (eq value "Escape")))) (goo_form/pack (changed ""))
-    ? (and (eq op "activate") (eq key (str/cat_all [f.key "/clear"]))) (goo_form/pack (set (changed "") 1 f.key))
-    ? (and (eq op "activate") (eq key (str/cat_all [f.key "/reveal"]))) (goo_form/pack (set (set before 2 (goo_editor_lib/toggle before.at(2) f.key)) 1 f.key))
+      | save (set written 1 key)
+    ? (and edit (and (eq op "key") (and (eq key "escape") (eq value "Escape")))) (save (changed ""))
+    ? (and (eq op "activate") (eq key (str/cat_all [f.key "/clear"]))) (save (set (changed "") 1 f.key))
+    ? (and (eq op "activate") (eq key (str/cat_all [f.key "/reveal"]))) (save (set (set before 2 (goo_editor_lib/toggle before.at(2) f.key)) 1 f.key))
     | _ i.inc
+  + focused
+    \ m=row[str]
+    ^ str
+    = i (goo_editor_lib/lookup m.at(1))
+      fields goo_editor_lib/fields
+    ? (eq i fields.len) "Value: None"
+    | str/cat_all ["Value: Some(" (json_source/show (json/str m.at((add i 3)))) ")"]
+  + captions
+    \ key=str value=str
+    ^ row[str]
+    = quote (\ text=str (json_source/show (json/str text)))
+      labelled (str/cat_all ["Value: " (quote value)])
+      pattern (goo_editor_lib/pattern key)
+    ? (eq key "currency") [labelled]
+    ? (eq pattern "") []
+    [labelled (str/cat_all ["Unmask Value: " (quote (goo_editor_lib/mask pattern value .true))])]
+  + changes
+    ' The same reducer owns validation, masks and linked fields. Only the
+    ' clear button can change the number or bounds of these nodes on input.
+    \ token=str id=str previous=str
+    ^ row[jkv]
+    = key (goo_editor_lib/owner id)
+      i (goo_editor_lib/lookup key)
+      fields goo_editor_lib/fields
+    ? (ge i fields.len) []
+    = f fields.at(i)
+      m (goo_editor_lib/values token)
+      at (add 3 i)
+      current m.at(at)
+    ? (or f.disabled f.readonly) []
+    ? (and f.clear !(eq (eq current "") (eq (goo_editor_lib/values previous).at(at) ""))) []
+    = s goo_paint/s
+      path (\ name=str (str/cat_all [goo_editor_lib/prefix "/" name]))
+      edit (\ target=str text=str (json/obj [(s "id" target) (s "value" text)]))
+      line (\ target=str text=str (json/obj [(s "id" target) (s "text" text)]))
+      labels (goo_editor_lib/captions key current)
+      caption (\ n=nat (line (str/cat_all [id (? n "/raw" "/value")]) labels.at(n)))
+      patch=row[json] [(edit id current) (line (path "focused/value") (goo_editor_lib/focused m))]
+      linked=row[json] (? (eq key "email") patch.snoc((edit (path "disabled") m.at((add 3 (goo_editor_lib/lookup "disabled"))))) patch)
+    [(jkv "changes" (json/arr linked.weld((row/range 0 labels.len).map(caption))))]
   + effects
     \ token=str op=str id=str value=str
     ^ row[jkv]
+    ? (eq op "input-patch") (goo_editor_lib/changes token id value)
     ? !(eq op "activate") []
     = key (goo_editor_lib/owner id)
       parts (str/split_byte 47 key)
@@ -182,7 +228,7 @@
       spec=row[jkv] (? (eq pattern "") [] [(s "inputPattern" pattern)])
       currency=row[jkv] (? (eq f.key "currency") [(n "inputFraction" 3)] [])
       keys=row[jkv] (? (eq f.key "escape") [(jkv "keys" (json/arr [(json/str "Escape")]))] [])
-      raw=row[jkv] [(s "bindingId" id) (s "value" value) (s "style" "component-input") (flag "live" .true) (flag "action" .true)
+      raw=row[jkv] [(s "bindingId" id) (s "value" value) (s "style" "component-input") (flag "inputPatch" .true) (flag "live" .true) (flag "action" .true)
         (flag "enabled" !(f.disabled)) (flag "readOnly" f.readonly) (flag "masked" (and f.password !revealed)) (flag "observeInputFocus" .true)
         (s "inputAlignment" (? (or (eq f.key "center") (eq f.key "right")) f.key "")) (s "label" f.key) (s "placeholder" f.placeholder)
         (s "ink" ink) (s "font" (? custom "goo-Mono400" "goo-Sans400")) (n "size" fontsize) (n "radius" 5) (s "focusStroke" "#a3a3a3")
@@ -218,7 +264,6 @@
       fields goo_editor_lib/fields
       owner goo_editor_lib/prefix
       reveals (goo_editor_lib/names m.at(2))
-      quote (\ text=str (json_source/show (json/str text)))
     % i=nat 0 top=nat (add y 40) nodes=row[json] []
     ^ row[json]
     ? (eq i sections.len) nodes.weld((goo_styled_size/paint owner size x y width))
@@ -253,15 +298,12 @@
           field (goo_editor_lib/field owner f value (reveals.any((\ a=str (eq a key)))) (add left indent) yy fw h font)
           out label.weld(field)
         ? !special out
-        = valued out.snoc((caption (str/cat_all [cid "/value"]) (str/cat_all ["Value: " (quote value)]) left (add yy (add h 14))))
-        ? (eq key "currency") valued
-        = raw (goo_editor_lib/mask (goo_editor_lib/pattern key) value .true)
-        | valued.snoc((caption (str/cat_all [cid "/raw"]) (str/cat_all ["Unmask Value: " (quote raw)]) left (add yy (add h 36))))
+        = labels (goo_editor_lib/captions key value)
+          text (\ n=nat (caption (str/cat_all [cid (? n "/raw" "/value")]) labels.at(n) left (add yy (add h (add 14 (mul n 22))))))
+        | out.weld((row/range 0 labels.len).map(text))
       empty=row[json] []
       items ((row/range 0 sec.keys.len).fold(empty (\ a=row[json] j=nat a.weld((draw j)))))
-      focused (goo_editor_lib/lookup m.at(1))
-      display=str (? (eq focused fields.len) "None" (str/cat_all ["Some(" (quote m.at((add focused 3))) ")"]))
-      content=row[json] (? (eq name "focused") [(caption (str/cat_all [id "/value"]) (str/cat_all ["Value: " display]) left first)] items)
+      content=row[json] (? (eq name "focused") [(caption (str/cat_all [id "/value"]) (goo_editor_lib/focused m) left first)] items)
     | _ i.inc (add panel_y (add body 70)) nodes.snoc(heading).weld(descriptions).snoc(frame).weld(content)
   + story
     ^ goo_catalog/story

@@ -80,7 +80,7 @@ def require(condition, message):
 def wisp_service(wisp, script, mounts):
     with tempfile.TemporaryDirectory(prefix='goo-gui-') as directory:
         work = Path(directory)
-        materialize(ROOT, ROOT / 'extras', work / 'src', {'goo', *mounts}, native_tests=True)
+        materialize(ROOT, ROOT / 'extras', work / 'src', {'goo', 'goo-paint', *mounts}, native_tests=True)
         test_runner.copy_template(test_runner.stage(wisp, False, 300), work / 'snap')
         (work / 'src/gui.rvr').write_text(script)
         with (work / 'wisp.log').open('w+b') as log, subprocess.Popen(

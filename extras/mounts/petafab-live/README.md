@@ -100,6 +100,27 @@ package. It uses a private headless Sway seat, `swaymsg`, `wtype` and a
 Wayland-compatible Vulkan device. Set `GOO_WORKSPACE_URL` to a published
 `/virtual-ledger` endpoint to include the 100,000-row workspace case.
 
+## Inspect a component's parts
+
+Pair a single Goobase window as above with `--page files`. In the Eden REPL, inspect **All files**, ask what it accepts and clear it.
+
+```foil
+(surface/parts (surface/control (surface/open "goo_stage/program") "component-choice/checkbox/all-files"))
+(surface/input (surface/control (surface/open "goo_stage/program") "component-choice/checkbox/all-files") "input")
+(surface/invoke (surface/action (surface/open "goo_stage/program") "component-choice/checkbox/all-files" "input") "false")
+```
+
+The mixed control reports `focus`, `indicator`, `mark` and `label`. Its input kind is `bool`. Passing `"mixed"` returns `400` because the group derives that state from its children. Passing `"false"` returns `200`. Repeat the first line and the mark is gone.
+
+Open **Virtual List** in the same window (`base/virtual-list`). Jump to the end and inspect the mounted rows.
+
+```foil
+(surface/invoke (surface/action (surface/open "goo_stage/program") "virtual-list/rail" "input") "3199810")
+(surface/parts (surface/control (surface/open "goo_stage/program") "virtual-list/rail"))
+```
+
+The rail takes a `nat` pixel offset. The projection includes the frame, visible row labels through `customer/99999/label` and the thumb. Each part has an ID and a name. The control owns the action ticket.
+
 ## Publish and resume a running session
 
 ```

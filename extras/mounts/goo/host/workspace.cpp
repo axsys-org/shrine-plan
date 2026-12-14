@@ -35,35 +35,7 @@ namespace fs = std::filesystem;
 using goo_scene::Item;
 using goo_scene::Rect;
 using goo_scene::ScrollPane;
-using Value = uint64_t;
-
-extern "C" {
-int pin_open(const unsigned char *, size_t, const unsigned char *);
-const char *pin_error();
-void pin_close();
-int goo_workspace_open(const unsigned char *, size_t, const unsigned char *);
-void goo_begin(unsigned);
-void goo_cancel();
-void goo_release(unsigned);
-void goo_commit(unsigned);
-void goo_nat(uint64_t);
-void goo_str(const char *, size_t);
-void goo_wrap(unsigned, unsigned);
-Value goo_run();
-bool goo_placement(unsigned *);
-Value goo_call(unsigned, const char **);
-Value goo_previous();
-void goo_retain(Value);
-bool goo_same(Value, Value);
-int pin_inspect(size_t, const uint32_t *, uint32_t);
-const uint8_t *pin_output();
-size_t pin_output_size();
-Value goo_at(Value, unsigned);
-Value goo_field(Value, const char *);
-unsigned goo_count(Value);
-unsigned goo_tag(Value);
-size_t goo_text(Value, char *);
-}
+#include "plan.hpp"
 
 namespace {
 void require(bool ok, const string &detail) {
@@ -113,38 +85,38 @@ unsigned integer(const Json &j) {
 
 // The stdlib/json constructors are PLAN values. There is no text codec here.
 enum { Array, Boolean, Null, Number, Object, Real, String };
-void push(const string &text) {
+void push(PinSession *vm, const string &text) {
     require(text.find('\0') == string::npos, "NUL in a Foil text value");
-    goo_str(text.data(), text.size());
+    goo_str(vm, text.data(), text.size());
 }
-void push_doc(const Json &j, unsigned depth = 0) {
+void push_doc(PinSession *vm, const Json &j, unsigned depth = 0) {
     require(depth < 64, "Workspace value nested too deeply");
     unsigned tag = Null;
     if (j.is_null())
-        goo_nat(0);
+        goo_nat(vm, 0);
     else if (j.is_boolean()) {
         tag = Boolean;
-        goo_nat(j.get<bool>());
+        goo_nat(vm, j.get<bool>());
     } else if (j.is_string()) {
         tag = String;
-        push(str(j));
+        push(vm, str(j));
     } else if (j.is_number()) {
         require(j >= 0 && j <= 9007199254740991LL && floor(j.get<double>()) == j.get<double>(),
                 "Invalid record integer");
-        goo_nat(0);
-        goo_nat(j.get<uint64_t>());
-        goo_wrap(Number, 2);
+        goo_nat(vm, 0);
+        goo_nat(vm, j.get<uint64_t>());
+        goo_wrap(vm, Number, 2);
         return;
     } else {
         tag = j.is_array() ? Array : Object;
         for (auto i = j.begin(); i != j.end(); ++i) {
-            if (tag == Object) push(i.key());
-            push_doc(*i, depth + 1);
-            if (tag == Object) goo_wrap(0, 2);
+            if (tag == Object) push(vm, i.key());
+            push_doc(vm, *i, depth + 1);
+            if (tag == Object) goo_wrap(vm, 0, 2);
         }
-        goo_wrap(0, j.size());
+        goo_wrap(vm, 0, j.size());
     }
-    goo_wrap(tag, 1);
+    goo_wrap(vm, tag, 1);
 }
 string text(Value v) {
     string out(goo_text(v, nullptr), '\0');
@@ -193,26 +165,36 @@ Json project(Value v, unsigned depth = 0) {
     }
     return out;
 }
-Borrow step(unsigned slot, const string &op, const string &key = "", const Json &doc = nullptr, unsigned x = 0,
+Borrow step(PinSession *vm, unsigned slot, const string &op, const string &key = "", const Json &doc = nullptr, unsigned x = 0,
             unsigned y = 0, unsigned z = 0, bool commit = true) {
-    goo_begin(slot);
+    goo_begin(vm, slot);
     try {
-        push(op);
-        push(key);
-        push_doc(doc);
+        push(vm, op);
+        push(vm, key);
+        push_doc(vm, doc);
     } catch (...) {
-        goo_cancel();
+        goo_cancel(vm);
         throw;
     }
-    goo_nat(x);
-    goo_nat(y);
-    goo_nat(z);
-    Value result = goo_run();
-    if (!result) throw std::runtime_error(pin_error());
-    if (commit) goo_commit(slot);
+    goo_nat(vm, x);
+    goo_nat(vm, y);
+    goo_nat(vm, z);
+    Value result = goo_run(vm);
+    if (!result) throw std::runtime_error(goo_error(vm));
+    if (commit) goo_commit(vm, slot);
     return {result};
 }
-string open_pin(const fs::path &path, const string &entry = "goo_stage/workspace") {
+string open_pin(PinSession *vm, const fs::path &path, const string &entry = "goo_stage/workspace") {
+    if (entry == "goo_stage/program" && path.extension() == ".p6") {
+        const string root = GOO_GALLERY_ROOT;
+        unsigned char hash[32], program[32];
+        for (unsigned i = 0; i < 32; ++i)
+            hash[i] = std::stoul(root.substr(i * 2, 2), nullptr, 16);
+        const string bytes = read_file(path);
+        if (goo_gallery_open(vm, (const unsigned char *)bytes.data(), bytes.size(), hash, program))
+            throw std::runtime_error(string("Cannot load gallery: ") + goo_error(vm));
+        return hex(program, 32);
+    }
     Json pin = Json::parse(read_file(path));
     string root = pin.at("root"), bundle = pin.at("bundle");
     require(pin.at("entry") == entry && pin.at("format") == "enki-silo-bundle-v1" && root.size() == 64 &&
@@ -229,9 +211,9 @@ string open_pin(const fs::path &path, const string &entry = "goo_stage/workspace
     bool workspace = entry == "goo_stage/workspace";
     if (workspace)
         require(root == GOO_WORKSPACE_ROOT, "Workspace pin and driver must come from the same build");
-    auto open = workspace ? goo_workspace_open : pin_open;
-    if (n <= 0 || open(bytes.data(), n, hash))
-        throw std::runtime_error(string("Cannot load Goo host pin: ") + pin_error());
+    auto open = workspace ? goo_workspace_open : goo_open;
+    if (n <= 0 || open(vm, bytes.data(), n, hash))
+        throw std::runtime_error(string("Cannot load Goo host pin: ") + goo_error(vm));
     return root;
 }
 
@@ -715,6 +697,7 @@ struct Page {
 };
 #include "indexed.hpp"
 struct Pane {
+    PinSession *vm;
     unsigned slot, count, pitch, maximum, overscan, offset;
     string id, revision;
     string page_route;
@@ -725,8 +708,8 @@ struct Pane {
     unordered_map<string, string> edits;
     string parked, seed;
     bool retired = false;
-    Pane(unsigned slot, const Provider &spec, const Assets &assets)
-        : slot(slot), count(spec.count), pitch(spec.pitch), maximum(spec.height), overscan(spec.overscan),
+    Pane(PinSession *vm, unsigned slot, const Provider &spec, const Assets &assets)
+        : vm(vm), slot(slot), count(spec.count), pitch(spec.pitch), maximum(spec.height), overscan(spec.overscan),
           offset(spec.offset), id(spec.identity), revision(spec.revision), page_route(spec.page), params(spec.params) {
         recipe.init(spec);
         if (recipe.indexed) {
@@ -738,11 +721,11 @@ struct Pane {
                 program.reset();
         }
     }
-    ~Pane() { goo_release(slot); }
+    ~Pane() { goo_release(vm, slot); }
     bool place(unsigned width, unsigned available, unsigned scroll, unsigned *out) const {
-        goo_begin(slot);
-        for (auto n : {count, pitch, overscan, maximum, width, available, scroll}) goo_nat(n);
-        return goo_placement(out);
+        goo_begin(vm, slot);
+        for (auto n : {count, pitch, overscan, maximum, width, available, scroll}) goo_nat(vm, n);
+        return goo_placement(vm, out);
     }
     void focus(const Rules &rules, const string &key) {
         bool same = !parked.empty() && key == parked;
@@ -833,7 +816,7 @@ struct Pane {
         uint64_t provider = start ? ns() : 0;
         if (!hit) pages[key] = load(http, assets, width, h, pos, first, end);
         uint64_t cost = start && !hit ? ns() - provider : 0;
-        goo_commit(slot);
+        goo_commit(vm, slot);
         visible = &pages[key];
         offset = pos;
         frame.panes.push_back({id,
@@ -887,6 +870,7 @@ struct Pane {
 };
 
 struct Host {
+    PinSession *vm;
     Http http;
     Assets assets;
     Rules rules;
@@ -939,7 +923,7 @@ struct Host {
     vector<Layout> plan;
     Json action, rows, surfaces;
     bool locked = false;
-    Host() : rules(step(0, "open", "", http.entry(env("GOO_WORKSPACE_URL")))) {
+    explicit Host(PinSession *vm) : vm(vm), rules(step(vm, 0, "open", "", http.entry(env("GOO_WORKSPACE_URL")))) {
         if (!env("GOO_WORKSPACE_TRACE").empty()) trace.open(env("GOO_WORKSPACE_TRACE"));
         if (!env("PETAFAB_PAGE_REPORT").empty()) report.open(env("PETAFAB_PAGE_REPORT"));
         require(!trace.fail() && !report.fail(), "Cannot open workspace report");
@@ -987,7 +971,7 @@ struct Host {
                     if (trace.is_open()) record.trace_bundle = std::move(data);
                     records.push_back(std::move(record));
                 }
-                effect = step(0, "supply", effect.at(1).get<string>(), projection);
+                effect = step(vm, 0, "supply", effect.at(1).get<string>(), projection);
                 continue;
             }
             require(op == "save", "Unknown Foil effect");
@@ -1003,7 +987,7 @@ struct Host {
             Json receipt = Json::parse(response, nullptr, false);
             if (receipt.is_discarded()) receipt = nullptr;
             action = {{"form", form}, {"status", status}, {"receipt", receipt}};
-            effect = step(0, "receipt", "", status == 200 ? receipt : Json(nullptr), status);
+            effect = step(vm, 0, "receipt", "", status == 200 ? receipt : Json(nullptr), status);
             if (status == 200 && effect.at(0) != "error") {
                 records.clear();
                 plan.clear();
@@ -1042,7 +1026,7 @@ struct Host {
             if (changes.size() == 1) return change.commit();
             staged.push_back(change);
         }
-        if (!fields.is_null()) drive(step(0, "edit", "", fields));
+        if (!fields.is_null()) drive(step(vm, 0, "edit", "", fields));
         for (const auto &change : staged)
             change.commit();
     }
@@ -1098,7 +1082,7 @@ struct Host {
                         if (p && p->slot == slot) used = true;
                     if (!used) break;
                 }
-                ptr = std::make_unique<Pane>(slot, *op.provider, assets);
+                ptr = std::make_unique<Pane>(vm, slot, *op.provider, assets);
             }
             unsigned scroll =
                 event.value("type", "") == "scroll" && event.at("id") == id ? integer(event.at("offset")) : ptr->offset;
@@ -1158,9 +1142,9 @@ struct Host {
                 require(w && h && w <= 100000 && h <= 100000, "Invalid viewport");
                 width = std::max(25u, w) - 24;
                 height = std::max(24u, h) - 24;
-                drive(step(0, "resize", "", nullptr, width));
+                drive(step(vm, 0, "resize", "", nullptr, width));
             } else if (kind == "activate")
-                drive(step(0, "activate", str(e.at("id")), new_id()));
+                drive(step(vm, 0, "activate", str(e.at("id")), new_id()));
             else if (kind == "input")
                 edit(Json{{str(e.at("id")), e.at("value")}});
             else
@@ -1171,7 +1155,7 @@ struct Host {
         if (plan.empty()) throw std::runtime_error(error.empty() ? "No prepared layout" : error);
         // Refresh form projections after a draft or a refused activation.
         if (plan.size() > 1 && (kind == "input" || !error.empty() || (kind == "scroll" && applied)))
-            drive(step(0, "resize", "", nullptr, width));
+            drive(step(vm, 0, "resize", "", nullptr, width));
         mounted.clear();
         unsigned cursor = 0;
         double bottom = 12 + draw(frame, e, cursor, 12, 12, width);
@@ -1199,18 +1183,20 @@ struct Host {
 #include "surface.hpp"
 } // namespace
 
-extern "C" void *goo_window_open(int version, size_t size, size_t itemSize, Uint32 wake) {
+extern "C" void *goo_window_open_at(int version, size_t size, size_t itemSize, Uint32 wake, const char *route) {
     try {
         require(version == NLOHMANN_JSON_VERSION_MAJOR * 10000 + NLOHMANN_JSON_VERSION_MINOR * 100 +
                                NLOHMANN_JSON_VERSION_PATCH &&
                     size == sizeof(Json) && itemSize == sizeof(Item),
                 "Rebuild the Petafab renderer and driver together");
-        return new Window(wake);
+        return new Window(wake, route);
     } catch (const std::exception &e) {
         std::cerr << "Opening Goo window: " << e.what() << '\n';
-        pin_close();
         return nullptr;
     }
+}
+extern "C" void *goo_window_open(int version, size_t size, size_t itemSize, Uint32 wake) {
+    return goo_window_open_at(version, size, itemSize, wake, nullptr);
 }
 extern "C" bool goo_window_step(Window *w, const Json *event, Json *out, vector<Item> *items, vector<ScrollPane> *panes,
                                 Item *old, size_t count) {
@@ -1231,5 +1217,4 @@ extern "C" void goo_surface_finish(Window *w, bool ok) {
 }
 extern "C" void goo_window_close(Window *w) {
     delete w;
-    pin_close();
 }

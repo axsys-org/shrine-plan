@@ -13,8 +13,10 @@ static bool measure(unsigned width, unsigned side) {
     double preview[samples], commit[samples];
     double worstPreview = 0, worstCommit = 0, worstPair = 0;
     unsigned misses = 0;
+    Plan runtime{goo_create()};
+    PinSession *vm = runtime.get();
     auto begin = Clock::now();
-    Value opened = start(width, side);
+    Value opened = start(vm, width, side);
     if (!opened) return false;
     const double ms = micros(begin) / 1000;
     const unsigned pages = goo_count(goo_at(opened, 2)), faces = goo_count(goo_at(opened, 3));
@@ -25,7 +27,7 @@ static bool measure(unsigned width, unsigned side) {
         double pair = 0;
         for (Action action : {Preview, Commit}) {
             begin = Clock::now();
-            Value reply = step(action, index, height);
+            Value reply = step(vm, action, index, height);
             double us = micros(begin);
             pair += us;
             double &worst = action == Preview ? worstPreview : worstCommit;
@@ -56,7 +58,6 @@ int main(int argc, char** argv) {
     if (side < 33 || side > 513) return 2;
     for (unsigned width : {128u, 64u, 64u, 128u}) {
         const bool ok = measure(width, side);
-        pin_close();
         if (!ok) return 1;
     }
 }

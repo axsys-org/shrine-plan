@@ -4,13 +4,8 @@
 #include "spark.h"
 
 using namespace goo_scene;
-using Value = uint64_t;
+#include "plan.hpp"
 extern "C" {
-int pin_open(const unsigned char*, size_t, const unsigned char*);
-void pin_close();
-Value goo_entry(), goo_unpin(Value), goo_at(Value, unsigned);
-unsigned goo_count(Value), goo_tag(Value);
-size_t goo_text(Value, char*);
 const unsigned char* pl_pin_hash(Value);
 }
 
@@ -65,8 +60,8 @@ struct Spark {
 extern "C" void* goo_window_open(int, size_t json_size, size_t item_size, Uint32) {
     if (json_size != sizeof(Json) || item_size != sizeof(Item)) return nullptr;
     auto scene = std::make_unique<Spark>();
-    const bool ok = !pin_open(bundle, sizeof(bundle), hash) && scene->load(goo_at(goo_entry(), 0));
-    pin_close();
+    Plan vm{goo_create()};
+    const bool ok = !goo_open(vm.get(), bundle, sizeof(bundle), hash) && scene->load(goo_at(goo_entry(vm.get()), 0));
     return ok ? scene.release() : nullptr;
 }
 

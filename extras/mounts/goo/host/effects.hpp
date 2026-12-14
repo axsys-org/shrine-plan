@@ -1,6 +1,6 @@
 // Keep user-mediated file access outside the pin. Capture the token that
 // requested export. A cancelled or failed export leaves the target intact.
-void save_file(const Json &file, const string &token) {
+void save_file(PinSession *vm, const Json &file, const string &token) {
     string name = fs::path(str(file.at("name"))).filename();
     string arg = "--filename=" + name;
     const char *args[] = {"zenity", "--file-selection", "--save", "--confirm-overwrite", arg.c_str(), nullptr};
@@ -20,7 +20,7 @@ void save_file(const Json &file, const string &token) {
     try {
         auto count = integer(file.at("chunks"));
         for (unsigned k = 0; k < count; k++) {
-            auto part = project(stage(token, "project", "file-chunk", str(file.at("binding")), std::to_string(k), "1"));
+            auto part = project(stage(vm, token, "project", "file-chunk", str(file.at("binding")), std::to_string(k), "1"));
             auto &data = str(part.at("fileText"));
             for (size_t at = 0; at < data.size();) {
                 auto n = write(fd, data.data() + at, data.size() - at);
@@ -38,7 +38,7 @@ void save_file(const Json &file, const string &token) {
         throw;
     }
 }
-void effects(const Json &event, const Json &out, const string &token) {
+void effects(PinSession *vm, const Json &event, const Json &out, const string &token) {
     if (out.contains("consoleMessage")) std::cout << str(out.at("consoleMessage")) << std::endl;
     if (event.at("type") != "activate") return;
     if (out.contains("desktopNotification")) {
@@ -48,7 +48,7 @@ void effects(const Json &event, const Json &out, const string &token) {
         if (auto proc = SDL_CreateProcess(args, false)) SDL_DestroyProcess(proc);
     }
     if (out.contains("saveFile")) try {
-            save_file(out.at("saveFile"), token);
+            save_file(vm, out.at("saveFile"), token);
         } catch (const std::exception &e) {
             std::cerr << "Export failed: " << e.what() << '\n';
         }

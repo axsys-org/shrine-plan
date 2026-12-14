@@ -20,7 +20,7 @@ The first line refreshes the registered windows under `/0x11/io/repl/surfaces`. 
 
 ## Where the rules live
 
-[The static exporter](../goo/wasm/enki-pack.mjs) and [the Shrine publisher](mount.foil) wrap a nine-argument reducer in the same [Foil entry](reflection.foil). Regular events go straight to the reducer. The `@surface` operation reads only control metadata. It never receives a session token or private field text and never advances the reducer.
+[The static exporter](../goo/wasm/enki-pack.mjs) and [the Shrine publisher](mount.foil) wrap a nine-argument reducer in the same [Foil entry](reflection.foil). Regular events go straight to the reducer. The `@surface` operation reads control metadata and checks short literals for explicitly typed boolean and natural number inputs. It never receives a session token or private field text and never advances the reducer.
 
 1. The host supplies active bindings after layout, scrolling, clipping and modal filtering. Each policy input contains a binding count, kind, flags and optional operation names. Identical inputs share one result. A tab separates cells and a line feed separates rows. These separators and NUL are reserved in kinds and operation names.
 2. Foil resolves operations, allowed input types and public fields. The host copies those fields, adds public labels and bounds and binds the tickets to the window, revision and control ID. A caret change can reuse the same policy. Callers receive detached copies.
@@ -53,7 +53,9 @@ The same interface is available on a standalone browser build with `?inspect=1`.
 | `403` | No current action matching the control and operation |
 | `409` | Different session or revision, including a resize that replaced geometry |
 
-Each action has an operation, an input kind (`none` or `str`) and a ticket. The resolver excludes hidden, disabled and duplicate targets from invocation. For read-only fields it withholds input and replacement. Mark secrets `sensitive` and use a public label. The projection omits their value and selection. The panel receives abbreviated labels and ranges, never the session token. A ticket checks freshness. Any trusted same-origin script can request a new one. Enforce authorization, validation and idempotence in the application or Shrine hand. Normal builds expose no HTTP commands. `dev --live` enables the authenticated loopback transport on the preview port.
+Each action has an operation, an input kind and a ticket. The REPL passes strings. Use an empty string for `none`, text for `str`, `"true"` or `"false"` for `bool` and unsigned decimal digits for `nat` (up to 16 digits, no leading zeros except `"0"`). Tagged Goobase controls can also expose [visible parts](../petafab-live/README.md#inspect-a-components-parts). Part names describe paint and grant no actions.
+
+The resolver excludes hidden, disabled and duplicate targets from invocation. For read-only fields it withholds input and replacement. Mark secrets `sensitive` and use a public label. The projection omits their value, selection and parts. The panel receives abbreviated labels and ranges, never the session token. A ticket checks freshness. Any trusted same-origin script can request a new one. Enforce authorization, validation and idempotence in the application or Shrine hand. Normal builds expose no HTTP commands. `dev --live` enables the authenticated loopback transport on the preview port.
 
 ## Inspect the code behind the controls
 

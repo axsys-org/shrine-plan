@@ -73,6 +73,37 @@ try {
     assert.equal(await invoke('catalog/search','input','input'),'200');
     assert.equal(await invoke('catalog/go/base/input','activate'),'200');
     assert.equal(await evaluate('(surface/text "value" (surface/control '+stage+' "base-form/input"))'),'"Ωllo GPUI"');
+    const visit=async slug=>{
+        assert.equal(await invoke('catalog/back','activate'),'200');
+        assert.equal(await invoke('catalog/search','input',slug),'200');
+        assert.equal(await invoke('catalog/go/'+slug,'activate'),'200');
+    };
+    const control=id=>'(surface/control '+stage+' "'+id+'")';
+    const parts=id=>'(surface/parts '+control(id)+')';
+    assert.equal(await evaluate(parts('base-form/input')+'.at(0).name'),'"label"');
+    await visit('files');
+    const all='component-choice/checkbox/all-files';
+    assert.equal(await evaluate('(surface/input '+control(all)+' "input")'),'"bool"');
+    assert.equal(await evaluate(parts(all)+'.len'),'4');
+    const tool='catalog/paint/';
+    assert.equal(await invoke('catalog/inspect','activate'),'200');
+    assert.equal(await invoke('pick/source/'+all+'/indicator','activate'),'200');
+    assert.equal(await invoke(tool+'color/#5856d6','activate'),'200');
+    assert.equal(await invoke(tool+'apply','activate'),'200');
+    assert.equal(await evaluate('(surface/text "value" '+control(all)+')'),'"mixed"');
+    assert.equal(await invoke('catalog/inspect','activate'),'200');
+    assert.equal(await evaluate('(surface/text "value" '+control(tool+'hex')+')'),'"#5856d6"');
+    assert.equal(await invoke(tool+'reset','activate'),'200');
+    assert.equal(await invoke(all,'input','mixed'),'400');
+    assert.equal(await invoke(all,'input','false'),'200');
+    assert.equal(await evaluate('(surface/text "value" '+control(all)+')'),'"false"');
+    assert.equal(await evaluate(parts(all)+'.len'),'3');
+    await visit('base/virtual-list');
+    const rail='virtual-list/rail';
+    assert.equal(await evaluate('(surface/input '+control(rail)+' "input")'),'"nat"');
+    assert.equal(await invoke(rail,'input','-1'),'400');
+    assert.equal(await invoke(rail,'input','3199810'),'200');
+    assert.match(await evaluate(parts(rail)),/customer\/99999\/label/);
     device('swaymsg','[title="Goobase"] kill');
     await gallery.ended;
 
