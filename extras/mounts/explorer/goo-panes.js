@@ -608,9 +608,23 @@
           } else {
             element.textContent=error.message;element.dataset.status='unavailable';this.rendered.set(state.id,key);
           }
+          // The normal Values editor can read the exact stored text even when
+          // the prepared view's pinned font profile cannot display it.
+          if (error.message.startsWith('Unsupported text repertoire') && !element.querySelector('.goo-open-values')) {
+            const link = el('a', 'goo-open-values', 'Open record values');
+            link.href = '/views' + member.subject.split('/').map(encodeURIComponent).join('/');
+            link.target = '_blank';
+            link.rel = 'noopener';
+            const recovery = el('p');
+            recovery.append(link);
+            element.append(recovery);
+          }
         }
       } finally {
-        if(this.loading.get(state.id)===key) { this.loading.delete(state.id);element.removeAttribute('aria-busy');element.inert=false;this.status.textContent=''; }
+        if(this.loading.get(state.id)===key) {
+          this.loading.delete(state.id);element.removeAttribute('aria-busy');element.inert=false;
+          if (this.status.textContent === 'Loading accepted selection…') this.status.textContent='';
+        }
       }
     }
     reflect() { if (this.inspection.open) this.output.textContent = JSON.stringify({...this.session.inspect(), domainActions: root.GooActions.metrics}, null, 2); }

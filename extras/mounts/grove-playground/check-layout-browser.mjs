@@ -189,11 +189,11 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
       )
         actions.push(request.postData());
   });
-  const arrange = () => {
+  const arrange = async () => {
     console.log(name, "arrange");
-    return page
-      .getByRole("button", { name: "Arrange", exact: true })
-      .press("Enter");
+    const button = page.getByRole("button", { name: "Arrange", exact: true });
+    await engines.expect(button).toBeEnabled({ timeout: 60000 });
+    await button.press("Enter");
   };
   const settled = async () => {
     await page

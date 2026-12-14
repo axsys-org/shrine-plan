@@ -159,6 +159,14 @@
     const body = document.createElement('div'); body.className = 'goo-presentation'; body.innerHTML = data.html;
     section.append(body); return section;
   }
+  function nodesById(container, selector) {
+    const result = new Map();
+    for (const node of container.querySelectorAll(selector)) {
+      const id = node.dataset.node;
+      if (!result.has(id)) result.set(id, node);
+    }
+    return result;
+  }
   function prepareMount(container, data, preserve = false, section = true) {
     const next = section ? presentation(data) : document.createElement('div');
     if (!section) next.innerHTML = data.html;
@@ -167,15 +175,20 @@
       const active = container.contains(document.activeElement) ? document.activeElement : null;
       const selection = ['INPUT','TEXTAREA'].includes(active?.tagName) ? [active.selectionStart,active.selectionEnd,active.selectionDirection] : null;
       const existing = preserve ? new Map([...container.querySelectorAll('input[data-input-slot]')].map(input => [input.dataset.inputSlot,input])) : new Map();
+      let proposedInputs;
       for (const control of data.controls || []) if (control.kind === 'input') {
-        const input = [...next.querySelectorAll('input[data-node]')].find(element => element.dataset.node === control.id);
+        proposedInputs ||= nodesById(next, 'input[data-node]');
+        const input = proposedInputs.get(control.id);
         if (!input) continue;
         input.dataset.inputSlot = control.slot;
         const held = existing.get(control.slot);
         if (!held) continue;
         for (const attr of [...held.attributes]) if (!input.hasAttribute(attr.name)) held.removeAttribute(attr.name);
         for (const attr of [...input.attributes]) held.setAttribute(attr.name,attr.value);
-        input.replaceWith(held);
+        const kind = input.dataset.gooRangeMax !== undefined ? 'slider' : input.dataset.gooBoolean;
+        if (held.gooValueControl?.kind !== kind) delete held.gooValueControl;
+        const wrapper = held.gooValueControl?.wrapper;
+        input.replaceWith(wrapper && wrapper === held.parentElement ? wrapper : held);
       }
       if (preserve) {
         const values = new Map([...container.querySelectorAll('[data-value-key]')].map(node => [node.dataset.valueKey,node]));
@@ -237,6 +250,10 @@
   const outcomes = new Map();
   const outcomeListeners = new Set();
   function captureActivation(container, context, control) {
+    const inputs = container.querySelectorAll('input[data-input-slot]');
+    for (const input of inputs) {
+      if (input.gooComposing) throw new Error('Finish composing text before applying this action.');
+    }
     const operationId = crypto.randomUUID(), activationRef = crypto.randomUUID();
     const captures = context.capture?.(control.captures || [], operationId) || [];
     const snapshot = context.snapshot;
@@ -244,7 +261,7 @@
       view:context.view,control:control.control,expected:snapshot.expected,
       displayed:snapshot.displayed,publication:snapshot.publication,invocation:operationId});
     const savedInputs = new Map();
-    for (const input of container.querySelectorAll('input[data-input-slot]')) {
+    for (const input of inputs) {
       body.append(`input:${input.dataset.inputSlot}`,input.value);savedInputs.set(input.dataset.inputSlot,input.value);
     }
     for (const capture of captures) body.append(`input:${capture.slot}`,JSON.stringify(capture.value));
@@ -310,8 +327,88 @@
     return {dirty:inputs.some(input=>input.value!==(input.getAttribute('value')||'')),composing:inputs.some(input=>input.gooComposing)};
   }
   function trackComposition(input,signal) {
+    // Register before host listeners. A compositionend may synchronously
+    // rebind the field to a new layout and abort the old listeners.
     input.addEventListener('compositionstart',()=>{input.gooComposing=true;},{signal});
     input.addEventListener('compositionend',()=>{input.gooComposing=false;},{signal});
+  }
+  // A range element sanitizes an empty string into a number. Keep the
+  // bound source input as the canonical draft so "inherit" survives Save.
+  function bindRange(input, signal) {
+    let controls = input.gooValueControl;
+    if (!controls || controls.wrapper !== input.parentElement) {
+      const wrapper = document.createElement('span'), range = document.createElement('input');
+      const label = document.createElement('label'), inherit = document.createElement('input');
+      range.type = 'range';
+      range.min = '0';
+      range.step = '1';
+      range.style.cssText = 'flex:1;min-width:0';
+      inherit.type = 'checkbox';
+      label.append(inherit, 'Default');
+      input.replaceWith(wrapper);
+      wrapper.append(input, range, label);
+      controls = input.gooValueControl = {kind:'slider', wrapper, range, inherit};
+    }
+    const {wrapper, range, inherit} = controls;
+    wrapper.style.cssText = input.style.cssText;
+    Object.assign(wrapper.style, {display:'inline-flex',alignItems:'center',boxSizing:'border-box'});
+    input.hidden = true;
+    range.max = input.dataset.gooRangeMax;
+    range.disabled = inherit.disabled = input.disabled;
+    const name = input.getAttribute('aria-label');
+    range.setAttribute('aria-label',name);
+    inherit.setAttribute('aria-label','Use default for ' + name);
+    function reflect() {
+      range.value = input.value || '0';
+      inherit.checked = input.value === '';
+      range.setAttribute('aria-valuetext', inherit.checked ? 'Default' : input.value);
+    }
+    function commit(value) {
+      if (input.value === value) return;
+      input.value = value;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    input.addEventListener('input',reflect,{signal});
+    range.addEventListener('input',() => commit(range.value),{signal});
+    // Clicking the thumb at zero can set an explicit override without moving it.
+    range.addEventListener('click',() => commit(range.value),{signal});
+    range.addEventListener('keyup',event => {
+      if (['Home','End','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))
+        commit(range.value);
+    },{signal});
+    inherit.addEventListener('change',() => commit(inherit.checked ? '' : range.value),{signal});
+    reflect();
+  }
+  function bindBoolean(input, signal) {
+    let controls = input.gooValueControl;
+    const kind = input.dataset.gooBoolean;
+    if (!controls || controls.wrapper !== input.parentElement) {
+      const wrapper = document.createElement('label'), toggle = document.createElement('input');
+      const caption = document.createElement('span');
+      toggle.type = 'checkbox';
+      if (kind === 'switch') toggle.setAttribute('role','switch');
+      wrapper.className = 'goo-boolean-control';
+      input.replaceWith(wrapper);
+      wrapper.append(toggle, caption, input);
+      controls = input.gooValueControl = {kind, wrapper, toggle, caption};
+    }
+    const {wrapper, toggle, caption} = controls;
+    wrapper.style.cssText = input.style.cssText;
+    input.hidden = true;
+    caption.textContent = input.getAttribute('aria-label');
+    toggle.setAttribute('aria-label', caption.textContent);
+    toggle.disabled = input.disabled;
+    const reflect = () => {
+      toggle.checked = input.value === 'true';
+      toggle.indeterminate = kind === 'checkbox' && input.value === 'mixed';
+    };
+    input.addEventListener('input',reflect,{signal});
+    toggle.addEventListener('change',() => {
+      if (toggle.disabled) return;
+      input.value = toggle.checked ? 'true' : 'false';
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    },{signal});
+    reflect();
   }
   function bindValues(container, context) {
     for (const form of container.querySelectorAll('form[data-goo-value]')) {
@@ -326,8 +423,8 @@
       if(!dirty&&!edit.pending)edit.expected=context.snapshot.expected;
       for(const input of fields) {
         bindings.get(input)?.abort(); const owner=new AbortController();bindings.set(input,owner);
-        context.input?.(input.dataset.valueKey,input,owner.signal);
         trackComposition(input,owner.signal);
+        context.input?.(input.dataset.valueKey,input,owner.signal);
       }
       const kind=form.querySelector('[data-value-input="kind"]'), value=form.querySelector('[data-value-input="value"]');
       const status=form.querySelector('[role="status"]'), button=form.querySelector('[type="submit"]');
@@ -372,15 +469,22 @@
     const pendingActions=pendingScopes.get(scope);
     const controls = context.controls || [];
     for (const fieldset of container.querySelectorAll('.goo-preview')) fieldset.disabled = false;
+    if (!controls.length) return;
+    const nodes = nodesById(container, '[data-node]');
     for (const control of controls) {
-      const element = [...container.querySelectorAll('[data-node]')].find(n => n.dataset.node === control.id);
+      const element = nodes.get(control.id);
       if (!element) continue;
       bindings.get(element)?.abort();
       const binding = new AbortController(); bindings.set(element,binding);
       if (control.kind === 'input') {
         element.dataset.inputSlot = control.slot;
-        context.input?.(control.slot, element, binding.signal);
-        trackComposition(element,binding.signal);
+        if (typeof control.enabled === 'boolean') element.disabled = !control.enabled;
+        if (!element.disabled) {
+          trackComposition(element,binding.signal);
+          context.input?.(control.slot, element, binding.signal);
+        }
+        if (element.dataset.gooRangeMax !== undefined) bindRange(element,binding.signal);
+        else if (element.dataset.gooBoolean) bindBoolean(element,binding.signal);
         continue;
       }
       const actionKey=JSON.stringify([context.target,context.view,context.snapshot.life,context.snapshot.publication,control.control]);
@@ -440,7 +544,7 @@
           frame.view = view; frame.snapshot = data.snapshot; frame.pendingRemoval = false;
           try {
             if (view.error) throw new Error(view.error);
-            await render(frame);
+            await render(frame, view === data ? data : undefined);
           } catch (error) {
             if (error.name !== 'AbortError' && current === revision) {
               errors.push(`${view.view}: ${error.message}`);
@@ -465,11 +569,16 @@
       } catch (error) { if (error.name !== 'AbortError' && current === revision) report(error.message); }
       finally { if (current === revision) button.disabled = false; }
     }
-    async function render(frame) {
+    async function render(frame, prepared) {
       if (!frame.view || frame.composing) { frame.pending = true; return; }
       const generation = ++frame.generation; frame.request?.abort(); frame.request = new AbortController();
       const selector = frame.recipe === frame.view.slot ? {view:frame.key} : {slot:frame.recipe,role:frame.view.role};
-      const data = await load(target,{...selector,context:context(frame.element),signal:frame.request.signal});
+      const box = context(frame.element);
+      // A single-view refresh already prepared the frame when both hosts have
+      // the same allocation. Never reuse it for another recipe or a later resize.
+      const fits = prepared && selector.view === prepared.view && prepared.layout === box.layout &&
+        ['width','textScale','direction'].every(key => prepared.context[key] === box[key]);
+      const data = fits ? prepared : await load(target,{...selector,context:box,signal:frame.request.signal});
       if (generation !== frame.generation || frame.composing || !frame.element.isConnected) { frame.pending = true; return; }
       frame.error?.remove(); frame.error = null;
       if (data.description) {

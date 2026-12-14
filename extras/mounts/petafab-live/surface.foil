@@ -1,0 +1,265 @@
+~~ next
+-* '/runtime_context
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_source]
+-* '/surface_ticket
+
+ + surface
+   + receive
+     \ fd=nat
+     ^ str
+     % parts=row[str] row[str]/empty total=nat 0
+     ^ str
+     = ;chunk (Read fd 8192)
+     ? (le chunk 1) (str/cat_all parts)
+     = text (http_foot/unbar chunk)
+       length (add total text.len)
+     ? (gt length 1048576) (repl/fail[str] "Surface reply too large")
+     | _ parts.snoc(text) length
+   + exchange
+     \ query=str fd=nat
+     ^ str
+     ; (Write fd (http_foot/bar query))
+     | surface/receive fd
+   + request
+     \ session=str method=str args=row[json]
+     ^ json
+     = ;raw (ReadFile ".eden-peer")
+     ? (le raw 1) (repl/fail[json] "No live surface peer")
+     = peer (str/split_byte 10 (http_foot/unbar raw))
+     ? (or (not (eq peer.len 2)) (not (eq peer.at(1).len 64))) (repl/fail[json] "Invalid surface peer")
+     = port (nat/parse peer.at(0)).fall(0)
+     ? (or (eq port 0) (gt port 65535)) (repl/fail[json] "Invalid surface peer")
+     = route=str (? session.len "send" "ports")
+       body (json_source/show (json/obj [(jkv "session" (json/str session))
+         (jkv "method" (json/str method)) (jkv "args" (json/arr args))]))
+       query (str/join http_foot/crlf
+         ["POST /_live/".cat(route).cat(" HTTP/1.0") "Host: 127.0.0.1:".cat(port.show)
+          "Authorization: Bearer ".cat(peer.at(1)) "Content-Length: ".cat(body.len.show) "" body])
+     ' Resolve any nested reads and validate the ticket before opening a socket.
+     ? (gt query.len 1048576) (repl/fail[json] "Surface request too large")
+     = ;fd (Connect 0 "127.0.0.1" port)
+       ;result (Try (surface/exchange query) fd)
+     ; (CloseFd fd)
+     > {./ok data=_} result (repl/fail[json] "Surface read failed")
+     ? (not (eq data.slice(9 3) "200")) (repl/fail[json] "Surface request refused")
+     > {./some pos=_} (http_foot/header_end data) (repl/fail[json] "Invalid surface reply")
+     > {jres/ok doc=_ rest=_} (json_source/parse data.slice(pos data.len)) (repl/fail[json] "Invalid surface reply")
+     doc
+   + text
+     \ key=str doc=json
+     ^ str
+     | grove_dev/text (grove_dev/field key doc)
+   + number
+     \ key=str doc=json
+     ^ nat
+     > n=json/num (grove_dev/field key doc) (repl/fail[nat] "Missing numeric field: ".cat(key))
+     n.n
+   + sessions
+     \ ignored=nat
+     ^ row[json]
+     | grove_dev/items (surface/request "" "" row[json]/empty)
+   + handle
+     \ item=json
+     ^ str
+     = id (surface/text "session" item)
+     | "#".cat id.slice(0 8)
+   + label
+     \ item=json
+     ^ str
+     | str/cat_all [(surface/handle item) " " (surface/text "entry" item)]
+   + list
+     \ ignored=nat
+     ^ row[str]
+     = sessions (surface/sessions ignored)
+     | sessions.map surface/label
+   + open
+     ' An entry name is convenient when unambiguous. Use an exact session for multiple windows.
+     \ name=str
+     ^ json
+     = sessions (surface/sessions 0)
+       matches sessions.keep(\ item=json (or (eq name (surface/handle item)) (or (eq name (surface/text "entry" item)) (eq name (surface/text "session" item)))))
+     ? (not (eq matches.len 1)) (repl/fail[json] "Expected one live surface")
+     | surface/resume (surface/identity matches.at(0))
+   + identity
+     \ doc=json
+     ^ surface/window
+     | surface/window (surface/text "session" doc) (surface/text "entry" doc) (surface/text "pin" doc)
+   + resume
+     ' Reopen a known session in a single request. Never retarget a new window.
+     \ win=surface/window
+     ^ json
+     = doc (surface/request win.session "describe" row[json]/empty)
+     ? (not (equal win (surface/identity doc))) (repl/fail[json] "Surface disconnected")
+     doc
+   + closure
+     @ hash=str kind=str arity=nat count=nat start=nat parts=row[str]
+   + inspect
+     ' Follow direct pin references on the running stage, without evaluating them.
+     \ doc=json path=row[nat] start=nat
+     ^ surface/closure
+     = ids path.map((\ n=nat (json/num ./false n)))
+       reply (surface/request (surface/text "session" doc) "inspectPin" [(json/arr ids) (json/num ./false start)])
+       parts (grove_dev/items (grove_dev/field "parts" reply))
+       hash (surface/text "hash" reply)
+     ? (not (eq hash.len 64)) (repl/fail[surface/closure] "Cannot inspect pin at this path")
+     | surface/closure hash (surface/text "kind" reply)
+       (surface/number "arity" reply) (surface/number "count" reply)
+       (surface/number "start" reply) parts.map(grove_dev/text)
+   + controls
+     \ doc=json
+     ^ row[json]
+     | grove_dev/items (grove_dev/field "controls" doc)
+   + ids
+     \ doc=json
+     ^ row[str]
+     | (surface/controls doc).map (surface/text "id")
+   + control
+     \ doc=json id=str
+     ^ json
+     = controls (surface/controls doc)
+       matches controls.keep(\ c=json (eq (surface/text "id" c) id))
+     ? (not (eq matches.len 1)) (repl/fail[json] "Expected one current control")
+     matches.at(0)
+   + actions
+     \ control=json
+     ^ row[str]
+     = actions (grove_dev/items (grove_dev/field "actions" control))
+     | actions.map(surface/text("op"))
+   + offer
+     \ control=json op=str
+     ^ json
+     = actions (grove_dev/items (grove_dev/field "actions" control))
+       matches actions.keep(\ a=json (eq (surface/text "op" a) op))
+     ? (not (eq matches.len 1)) (repl/fail[json] "Action unavailable")
+     matches.at(0)
+   + input
+     \ control=json op=str
+     ^ str
+     | surface/text "input" (surface/offer control op)
+   + action
+     \ doc=json id=str op=str
+     ^ surface/ticket
+     = offer (surface/offer (surface/control doc id) op)
+       ticket (grove_dev/field "ticket" offer)
+     | surface/ticket (surface/text "session" ticket) (surface/number "revision" ticket)
+       (surface/text "id" ticket) (surface/text "op" ticket)
+   + selection
+     @ id=str anchor=nat caret=nat text=str
+   + focused
+     \ doc=json
+     ^ surface/selection
+     = id (surface/text "focus" doc)
+       c (surface/control doc id)
+     | surface/selection id (surface/number "anchor" c) (surface/number "caret" c) (surface/text "value" c)
+   + selected
+     ' Preserve the direction in selection. Slice only the ordered byte gaps.
+     \ field=surface/selection
+     ^ str
+     ? (gt field.anchor field.caret)
+       | field.text.slice field.caret (sub field.anchor field.caret)
+     | field.text.slice field.anchor (sub field.caret field.anchor)
+   + invoke
+     \ ticket=surface/ticket value=str
+     ^ nat
+     = s (\ key=str text=str (jkv key (json/str text)))
+       revision (jkv "revision" (json/num ./false ticket.revision))
+       card (json/obj [(s "session" ticket.session) revision (s "id" ticket.id) (s "op" ticket.op)])
+       reply (surface/request ticket.session "invoke" [card (json/str value)])
+     ? (equal[json] (grove_dev/field "ok" reply) (json/boo ./true)) 200
+     | surface/number "status" reply
+   + directory
+     \ self=iota
+     ^ path
+     [self 'io 'repl 'surfaces]
+   + address
+     \ session=str
+     ^ path
+     [($ta session)]
+   + register
+     ' Publish identities only. Compare the desired records to the last snapshot
+     ' and settle all additions and removals inside the same guarded hand.
+     ^ command_hand/grant
+     | command_hand/grant
+     \ input=pail state=namespace
+     > batch=surface/registration input (* state 400 "Expected a registration")
+     ? (gt batch.windows.len 16) (* state 400 "Too many sessions")
+     = root (surface/directory state.self)
+       prior (sovereign_peek_value root state)
+       wanted
+         | batch.windows.fold (axal/empty[myth])
+         \ out=_ win=surface/window
+         | out.put (surface/address win.session) (myth/sing system_vocabulary/content win)
+       updates
+         | wanted.tap.fold row[{* path writ}]/empty
+         \ todo=_ {* key=_ card=_}
+         ? (equal prior.get(key) (maybe/some[myth] card)) todo
+         todo.snoc((* key (writ/make card)))
+       writes
+         | prior.tap.fold updates
+         \ todo=_ {* key=_ card=_}
+         ? (or (not (eq key.len 1)) wanted.get(key).is_some) todo
+         > {./some old=_} card.get(system_vocabulary/content).then(surface/window/try_from_pail) todo
+         todo.snoc((* key (writ/cull)))
+     % i=nat 0 next=namespace state
+     ^ {* namespace nat str}
+     ? (eq i writes.len) (* next 200 "Registered")
+     = {* key=_ command=_} writes.at(i)
+     ? (command_hand/change root.weld(key) command next)
+       > {./ok changed=_} (_ i.inc changed)
+       > {./err reason=_} (* state 409 (str/from_atom (iota_show reason)))
+   + discover
+     \ live=compiler_services/session
+     ^ row[str]
+     = rows (surface/sessions 0)
+       windows rows.map(surface/identity)
+       path=path [live.self 'lib 'live_surface 'surface 'register]
+       ;receipt (live..send path (surface/registration windows))
+     ? (not (eq receipt.status 200)) (repl/fail[row[str]] receipt.body)
+     | rows.map surface/label
+   + registered
+     \ live=compiler_services/session id=str
+     ^ surface/window
+     = path (surface/directory live.self).weld(surface/address(id))
+       card (live..read path)
+     > {./some win=_} card.get(system_vocabulary/content).then(surface/window/try_from_pail)
+       | repl/fail[surface/window] "Expected a published window"
+     win
+   + home
+     \ self=iota
+     ^ path
+     [self 'io 'repl 'selection]
+   + remember
+     ^ command_hand/grant
+     | command_hand/grant
+     \ input=pail state=namespace
+     > ticket=surface/ticket input (* state 400 "Expected an action ticket")
+     ? (not (eq ticket.op "replace")) (* state 400 "Expected a replacement ticket")
+     = target (surface/home state.self)
+       card (myth/sing system_vocabulary/content ticket)
+     ? (command_hand/change target (writ/make card) state)
+       > {./ok next=_} (* next 200 "Captured")
+       > {./err reason=_} (* state 409 (str/from_atom (iota_show reason)))
+   + capture
+     \ live=compiler_services/session name=str
+     ^ surface/selection
+     = doc (surface/open name)
+       selection (surface/focused doc)
+       ticket (surface/action doc selection.id "replace")
+       path=path [live.self 'lib 'live_surface 'surface 'remember]
+     ; (DeepSeq[nat] selection 0)
+     = ;receipt (live..send path ticket)
+     ? (not (eq receipt.status 200)) (repl/fail[surface/selection] receipt.body)
+     selection
+   + saved
+     \ live=compiler_services/session
+     ^ surface/ticket
+     > {./ok card=_} (Try live.read (surface/home live.self))
+       | repl/fail[surface/ticket] "Capture a selection first"
+     > {./some ticket=_} card.get(system_vocabulary/content).then(surface/ticket/try_from_pail)
+       | repl/fail[surface/ticket] "Capture a selection first"
+     ticket
+   + replace
+     \ live=compiler_services/session text=str
+     ^ nat
+     | surface/invoke (surface/saved live) text

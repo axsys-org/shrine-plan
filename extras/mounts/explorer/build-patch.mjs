@@ -1,5 +1,6 @@
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {readFile,mkdir,access,writeFile} from 'node:fs/promises';
 const out=process.argv[2];
 // Explicit development selection; default remains the pinned production workspace.
@@ -21,5 +22,15 @@ try { await access(resolve(base,'register.js')); } catch {
  console.error('Pinned Mash has no patch renderer; patch panes require the development build until the package pin is updated.');
  process.exit(0);
 }
-await build({stdin:{contents:`import ${JSON.stringify(resolve(base,'register.js'))};\nimport * as adapter from ${JSON.stringify(resolve(base,'integration/goo-adapter.js'))};\nglobalThis.GooPatchComponents=adapter;`,resolveDir:mash,loader:'js'},bundle:true,format:'iife',target:'es2022',outfile:resolve(out,'goo-patch-components.js'),logLevel:'info'});
+const preview=fileURLToPath(new URL('./patch-preview.mjs',import.meta.url));
+await build({
+  alias:{'mash-patch':resolve(base,'patch.js')},
+  stdin:{contents:`
+    import ${JSON.stringify(preview)};
+    import ${JSON.stringify(resolve(base,'register.js'))};
+    import * as adapter from ${JSON.stringify(resolve(base,'integration/goo-adapter.js'))};
+    globalThis.GooPatchComponents=adapter;
+  `,resolveDir:mash,loader:'js'},
+  bundle:true,format:'iife',target:'es2022',outfile:resolve(out,'goo-patch-components.js'),logLevel:'info'
+});
 console.error(development?'Goo patch development assets from '+mash:'Goo patch assets from pinned Mash');

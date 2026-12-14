@@ -35,3 +35,12 @@ node extras/mounts/hello-grove/check-browser.mjs \
 The browser check uses the Mash integration-test Playwright dependency. Run it
 against a disposable tutorial instance; it changes the first note and restores
 the original body after each successful engine run.
+
+The Chromium check also drives a touch viewport and the browser's input method
+editor. It finds the two textboxes by their published names, **Lede** and
+**Content**. It rotates the viewport during Hebrew composition and checks that the
+same field keeps focus and its draft. It verifies that Save waits for composition
+to finish, that the published view displays committed unpointed Hebrew, and that
+Japanese text survives a save. The current font profile cannot lay out Japanese.
+When a view reports unsupported text, **Open record values** opens the guarded
+editor with the original characters intact.

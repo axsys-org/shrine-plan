@@ -2,6 +2,18 @@
 (function(root) {
   'use strict';
   const key = target => JSON.stringify(target);
+  // Mash leaves native buttons to their owner. Forward Select through
+  // the surface so the same live session validates mouse and keyboard input.
+  function selectButton(event) {
+    const surface = event.currentTarget;
+    const button = event.target.closest('button[data-patch-select]');
+    if (!button || button.closest('goo-patch') !== surface || event.defaultPrevented || !surface.editable) return;
+    const id = button.closest('goo-patch-node')?.dataset.key;
+    const node = surface.installedScene.nodes.find(node => node.key === id);
+    if (!node) return;
+    const mode = event.ctrlKey || event.metaKey ? 'toggle' : event.shiftKey ? 'add' : 'replace';
+    surface.requestSelection([{kind:'node',node:id,lifetime:node.lifetime}], mode);
+  }
   function population(node) {
     const scene=node.scene, records=[];
     const add=(target,record)=>records.push({key:key(target),subject:record.selectorRef,life:record.lifetime,
@@ -31,6 +43,7 @@
     const selection=panes.state(owner,'selection',JSON.stringify(['patch-selection',node.key,node.scene.header.encounter]));
     if(!surface) {
       surface=document.createElement('goo-patch');work.surface=surface;
+      surface.addEventListener('click', selectButton);
       surface.setAttribute('aria-label',node.label||node.key);surface.style.cssText='display:block;width:100%;height:600px';
       work.operationsHost=document.createElement("div");
       element.replaceChildren(surface,work.operationsHost);work.offers=new Map();

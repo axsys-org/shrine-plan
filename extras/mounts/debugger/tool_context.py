@@ -46,7 +46,8 @@ def fixture_repository(declarations=False):
         'tests/value_http': CORE / 'src/foil/tests/value_http.foil',
         'tests/physical_http': CORE / 'src/foil/tests/physical_http.foil',
     }
-    for name in ('value_read', 'physical_read', 'journal_page', 'namespace'):
+    modules['test_fixtures/namespace_fixture'] = CORE / 'src/foil/test_fixtures/namespace_fixture.foil'
+    for name in ('value_read', 'physical_read', 'journal_page'):
         modules['tests/' + name] = CORE / ('src/foil/tests/' + name + '.foil')
     if declarations:
         modules.update({

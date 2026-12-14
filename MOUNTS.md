@@ -18,14 +18,26 @@ x/eden --mount debugger --mount srs
 x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
-Eden restores one native world per node from `$XDG_DATA_HOME/shrine/worlds/`
-(default `~/.local/share/shrine/worlds/`). `--world PATH` selects an explicit
-directory; the mount selection and source workspace are remembered there.
+By default `x/eden` uses a temporary world. On exit it releases the workers
+and deletes the staged source tree and snapshot. The diagnostic log is
+separate. Use `--world PATH` to create or resume a persistent HTTP world.
+The mount selection and source workspace are remembered there.
 `--workspace PATH` selects the source workspace used by host captures.
 The namespace, history, cells and executable definitions are committed together
 through native `Save` before a write is acknowledged. Restarts reconnect I/O
 services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. `--ephemeral` and `--check` use disposable worlds.
+replay completed work. Both `--ephemeral` and `--check` exclude `--world`.
+
+For an interactive prompt, choose the evaluator and services you need.
+
+| Command | Session |
+| --- | --- |
+| `x/eden --repl` | [Bootstrap evaluator](note/repl-v0.md) with arithmetic, lexical bindings and namespace commands |
+| `x/eden --foil-repl --mount petafab` | Compiler-backed Foil in the same world as the HTTP services and mounted hands |
+| `x/eden-foil --repl --mount geometry` | Local Foil prompt with no HTTP listener. See [geometry examples](extras/mounts/geometry/README.md). |
+
+To operate a running window, use the [live preview's grant](extras/mounts/petafab-live/README.md)
+with the local Foil prompt or the [stdio adapter](extras/mounts/mcp/SETUP.md).
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -234,8 +246,8 @@ launcher messages go to stderr.
 Return a number from 0 to 255 as the command's exit status. Returning shuts down
 Eden's background actors; an uncaught error reports failure and exits 1.
 Ctrl-C stops the launcher. Terminal mode cannot be combined with `--check`.
-Saved-world launch (`--world`) currently supports HTTP only; it cannot be
-combined with `--terminal` or `--wire-port`.
+Saved-world launch (`--world`) currently supports HTTP only. It cannot be
+combined with `--terminal`, `--repl`, `--foil-repl` or `--wire-port`.
 
 With `--wire-port`, `save-mount` and `reload-mount` continue to work while the
 terminal is waiting in `Input`. Control requests run through a separate actor

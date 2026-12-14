@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 import shutil
 import signal
-import socket
+import http.client
 import subprocess
 import sys
 import tempfile
@@ -77,6 +77,13 @@ def resumed(output):
 
 
 def main():
+    # Discard only launcher-owned worlds, after the workers and locks close.
+    # Keep the advertised diagnostic log separate from the snapshot.
+    with ExitStack() as scratch:
+        return launch(scratch)
+
+
+def launch(scratch):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mount', action='append', default=[], metavar='NAME')
     parser.add_argument('--ring', type=Path, metavar='FILE',
@@ -101,8 +108,11 @@ def main():
                              'started after the foot listens and stopped at teardown; kept in world.json with --world')
     parser.add_argument('--wire-port', type=int,
                         help='serve Foil editor requests and live mount save/reload on this loopback port')
-    parser.add_argument('--repl', action='store_true',
-                        help='run the transient /io/repl foot on stdin/stdout')
+    console_mode = parser.add_mutually_exclusive_group()
+    console_mode.add_argument('--repl', action='store_true',
+                              help='run the transient /io/repl foot on stdin/stdout')
+    console_mode.add_argument('--foil-repl', action='store_true',
+                              help='evaluate Foil against the mounted world on stdin/stdout')
     parser.add_argument('--terminal', metavar='MOUNT',
                         help='select a mount and run its terminal entrypoint with stdin/stdout')
     parser.add_argument('--check', action='store_true')
@@ -114,9 +124,10 @@ def main():
                         help='plangrm compiler tier to Install for the session '
                              '(P1..P6, or none for the boot compiler; default P6)')
     args = parser.parse_args()
-    terminal_mode = bool(args.terminal or args.repl)
-    if args.terminal and args.repl:
-        parser.error("--terminal and --repl are mutually exclusive")
+    prompt = args.repl or args.foil_repl
+    terminal_mode = bool(args.terminal or prompt)
+    if args.terminal and prompt:
+        parser.error("--terminal and a REPL are mutually exclusive")
     # A terminated launcher takes its world down with it (the ExitStack
     # runs on SystemExit), instead of leaving the runtime behind.
     signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(143))
@@ -153,11 +164,11 @@ def main():
                 print(name)
             return 0
         if world and (terminal_mode or args.wire_port is not None):
-            raise ValueError('--world currently supports HTTP launch without --terminal, --repl or --wire-port')
+            raise ValueError('--world currently supports HTTP launch without --terminal, --repl, --foil-repl or --wire-port')
         if args.wire_port is not None and (not 1 <= args.wire_port <= 65535 or args.wire_port == port):
             raise ValueError('--wire-port must be 1..65535 and different from --port')
         if terminal_mode and args.check:
-            raise ValueError('--terminal/--repl and --check cannot be combined')
+            raise ValueError('--terminal/--repl/--foil-repl and --check cannot be combined')
         if args.terminal_args and not args.terminal:
             raise ValueError('positional arguments require --terminal')
         terminal_args = args.terminal_args
@@ -176,7 +187,7 @@ def main():
             world.mkdir(parents=True, exist_ok=True)
             work = world
         else:
-            work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
+            work = Path(scratch.enter_context(tempfile.TemporaryDirectory(prefix='shrine-eden-')))
         checkpoint = begin_world(world, mounts, port, node_text, hands) if world and not kept else ''
         # Live core reload republishes the local kernel; a shared /sys library is immutable.
         library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
@@ -242,6 +253,10 @@ def main():
             scan_port = scanner.port if scanner else 0
             scan_token = scanner.token if scanner else ''
             log_path = work / 'out.log'
+            if not world:
+                # The log outlives the temporary snapshot and its source tree.
+                with tempfile.NamedTemporaryFile(prefix='shrine-eden-', suffix='.log', delete=False) as saved:
+                    log_path = Path(saved.name)
             log = cleanup.enter_context(log_path.open('w'))
             def stop(process):
                 if process.poll() is None:
@@ -278,11 +293,17 @@ def main():
                 cleanup.callback(stop, process)
                 return process
             def listening():
+                # A bare TCP connect looks like a truncated request to the HTTP foot.
+                probe = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
                 try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                        return True
-                except OSError:
+                    probe.request('GET', '/__eden_unregistered__')
+                    with probe.getresponse() as response:
+                        response.read()
+                    return True
+                except (OSError, http.client.HTTPException):
                     return False
+                finally:
+                    probe.close()
             deadline = time.monotonic() + args.startup_timeout
             process = None
             if kept:
@@ -310,9 +331,9 @@ def main():
                 if args.compiler != 'none':
                     install = f'(#bind opt (#module plangrm))\n(Install opt:compile{args.compiler})\n'
                 installer = '0' if args.compiler == 'none' else f'(Install opt:compile{args.compiler})'
-                start = 'start-terminal' if args.terminal else 'start-session'
-                launch_tail = ' ' + literal(args.terminal if args.terminal else checkpoint)
-                server = '(RunningWorld.helm eden-started)'
+                terminal = '@foil/repl' if args.foil_repl else args.terminal
+                start = 'start-terminal' if terminal else 'start-session'
+                launch_tail = ' ' + literal(terminal or checkpoint)
                 terminal_imports = '(#bind terminal (#module eden-terminal))\n(#bind driver (#module foil-new-env))\n' if terminal_mode else ''
                 script = install + terminal_imports + f'''(#bind eden (#module eden))
 (#bind bootstrap (#module foil-bootstrap))
@@ -327,39 +348,45 @@ def main():
 (#bind eden-wire (#module eden-wire))
 (#bind quip (#module quip))
 (define eden-node {number})
-(define (launch ignored)
+(define (run-eden ignored)
   (define (resolve name) (Weld [["x" {number}] ["ts" "lib"]] (source:module-segments name)))
   (define slot [(quip:IOTA-X {number}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
   (define system {'staged_library' if library else '(bootstrap:build-system (Pin eden:start) resolve slot)'})
   (define (install ignored) {installer})
-  [system (eden:{start} (quip:IOTA-X {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} install{launch_tail})])
-(#run (begin
-(Seq (define eden-session (Try launch 0)) 0)
-(Seq (define eden-system (_0 (_0 eden-session))) 0)
-(Seq (define eden-started (_1 (_0 eden-session))) 0)
-(Seq (define eden-launched (If (Eq 1 (Hd eden-session)) eden-session (0 {server}))) 0)
-(print ("EDEN-LAUNCH-RETURNED" eden-launched))
+  (define eden-started (eden:{start} (quip:IOTA-X {number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} install{launch_tail}))
+  (define server (_0 (RunningWorld.helm eden-started)))
+  ;; Try normalizes its result. Keep live handles local and return only status.
+  (define (launch ignored)
+    (SeqHost server 0)
 '''
                 if control:
-                    script += f'(Seq (If (Eq 1 (Hd eden-launched)) 0 (eden-wire:start eden-system (_0 eden-launched) (quip:IOTA-X eden-node) {control.port} {literal(control.token)} (RunningWorld.images eden-started) {port} {literal(specs)} {scan_port} {literal(scan_token)})) 0)\n'
+                    script += f'    (SeqHost (eden-wire:start system server (quip:IOTA-X eden-node) {control.port} {literal(control.token)} (RunningWorld.images eden-started) {port} {literal(specs)} {scan_port} {literal(scan_token)}) 0)\n'
+                script += '''    0)
+  (define eden-launched (Try launch 0))
+  (print ("EDEN-LAUNCH-RETURNED" eden-launched))
+'''
                 result_path = work / 'src/.eden-terminal-result.json'
                 finished_path = work / 'src/.eden-terminal-finished'
                 if terminal_mode:
                     core = '(eden:module (RunningWorld.images eden-started) "stdlib/runtime")'
                     entry = '(RunningWorld.terminal eden-started)'
                     setup = ''
-                    if args.repl:
-                        setup = f'(If (Eq 1 (Hd eden-launched)) 0 (Seq ((driver:get-perc ["repl_foot" "install_console"] {core}) {server} (quip:IOTA-X eden-node) 16) 0))\n'
-                        entry = f'(lambda (parent arguments) ((driver:get-perc ["repl_foot" "start_console"] {core}) parent (quip:IOTA-X eden-node)))'
+                    if prompt:
+                        hook = 'install_evaluator' if args.foil_repl else 'install_console'
+                        evaluator = entry + ' ' if args.foil_repl else ''
+                        setup = f'(If (Eq 1 (Hd eden-launched)) 0 (SeqHost ((driver:get-perc ["repl_foot" "{hook}"] {core}) {evaluator}server (quip:IOTA-X eden-node) 16) 0))\n'
+                        # Spawn normalizes the worker closure. Capture only the resolved law.
+                        setup += f'(define start-console (driver:get-perc ["repl_foot" "start_console"] {core}))\n'
+                        entry = '(lambda (parent arguments) (start-console parent (quip:IOTA-X eden-node)))'
                     script += setup + f'''(Seq (If (Eq 1 (Hd eden-launched)) 0
   (Seq (write-text-file \".eden-terminal-result.json\"
-    (terminal:run {entry} (_0 eden-launched) {literal(terminal_args)}
+    (terminal:run {entry} server {literal(terminal_args)}
       (driver:get-perc ["helm" "endpoint"] {core})))
     (write-text-file \".eden-terminal-finished\" \"done\"))) 0)
 '''
                 else:
                     script += '(If (Eq 1 (Hd eden-launched)) 0 (eden:wait-stop 0))\n'
-                script += '))\n'
+                script += ')\n(#run (run-eden 0))\n'
                 if terminal_mode:
                     (work / 'src/.eden-launch.rvr').write_text(script)
                 command = [runtime, '--file-root', str(work / 'src'), 'snap', 'root', '_']
@@ -386,12 +413,8 @@ def main():
                         if terminal_mode and result_path.exists():
                             return terminal_exit_status(process.returncode, result_path, log_path)
                         return runtime_exit_status(process.returncode, log_path) or 1
-                    if startup_ready(output, 'EDEN-LAUNCH-RETURNED'):
-                        try:
-                            with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                                break
-                        except OSError:
-                            pass
+                    if startup_ready(output, 'EDEN-LAUNCH-RETURNED') and listening():
+                        break
                     if time.monotonic() > deadline:
                         raise RuntimeError(f'Startup timed out; inspect {log_path}')
                     time.sleep(.25)

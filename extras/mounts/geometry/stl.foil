@@ -1,0 +1,155 @@
+~~ next
+-* '/geometry/core
+
+ + stl
+   ' Binary STL has 50 bytes per triangle. The host supplies the exact length
+   ' separately since the high bytes of the last record can all be zero.
+   + word
+     \ data=nat i=nat
+     ^ nat
+     | add (load8 i data) (add (lsh (load8 i.inc data) 8)
+       (add (lsh (load8 (add i 2) data) 16) (lsh (load8 (add i 3) data) 24)))
+   + units
+     ^ nat
+     1048576
+   + coord
+     ' IEEE binary32 to signed ticks, rounded to the nearest 2^-20 model unit.
+     \ bits=nat flip=bool
+     ^ maybe[iota]
+     = e (mod (rsh bits 23) 256)
+     ? (gt e 165) ./none
+     = m (add 8388608 (mod bits 8388608))
+       n
+         ? (ge e 130) (lsh m (sub e 130))
+         | rsh (add m (bex (sub 129 e))) (sub 130 e)
+       neg (ne (rsh bits 31) (? flip 1 0))
+       zig (? neg (dec (mul 2 n)) (mul 2 n))
+       result=iota $s(zig)
+     | ./some result
+   + index
+     @ table=bee[nat] points=list[geometry/point] count=nat
+   + corner
+     @ index=stl/index id=nat
+   + weld
+     \ data=nat i=nat bank=stl/index
+     ^ maybe[stl/corner]
+     = x (stl/word data i)
+       y (stl/word data (add i 4))
+       z (stl/word data (add i 8))
+       key $u((add x (add (lsh y 32) (lsh z 64))))
+     ? bank.table.get(key)
+       > {./some id=_} (./some (stl/corner bank id))
+       > ./none
+         < a=_ (stl/coord x ./false)
+         < b=_ (stl/coord z ./false)
+         < c=_ (stl/coord y ./true)
+         = point (geometry/point a b c)
+           next (stl/index bank.table.put(key bank.count) bank.points.cons(point) bank.count.inc)
+         | ./some (stl/corner next bank.count)
+   + read
+     \ data=nat bytes=nat
+     ^ maybe[geometry/asset]
+     ? (lt bytes 134) ./none
+     = count (stl/word data 80)
+     ? (ne bytes (add 84 (mul count 50))) ./none
+     % pos=nat 84 bank=stl/index (stl/index bee[nat]/empty ./nil 0) faces=list[geometry/triangle] ./nil
+     ^ maybe[geometry/asset]
+     ? (ge pos bytes) (geometry/make stl/units bank.points.row.rev (./mesh faces.row.rev))
+     < a=_ (stl/weld data (add pos 12) bank)
+     < b=_ (stl/weld data (add pos 24) a.index)
+     < c=_ (stl/weld data (add pos 36) b.index)
+     = face (geometry/triangle a.id b.id c.id)
+     ; (DeepSeq[nat] face 0)
+     | _ (add pos 50) c.index faces.cons(face)
+
+   + view
+     @ yaw=nat pitch=nat zoom=nat
+   + home
+     ^ stl/view
+     | stl/view 3275 108 600
+   + session
+     @ asset=geometry/asset camera=stl/view
+   + reply
+     @ camera=stl/view asset=maybe[geometry/asset]
+   + result
+     @ state=maybe[stl/session] output=maybe[stl/reply]
+   + step
+     ' The mesh stays pinned. Subsequent events return only a camera.
+     ' Angles are tenths of a degree, zoom is in thousandths.
+     \ state=maybe[stl/session] op=nat x=nat y=nat
+     ^ stl/result
+     = reject (stl/result state ./none)
+     ? (eq op 0)
+       > {./some asset=_} (stl/read x y) reject
+       | stl/result (./some (stl/session asset stl/home)) (./some (stl/reply stl/home (./some asset)))
+     > {./some s=_} state reject
+     ? (gt op 3) reject
+     = v s.camera
+       limit (\ lo=nat hi=nat n=nat (? (lt n lo) lo (? (gt n hi) hi n)))
+       ' Input deltas are signed zigzag values. Reduce yaw before subtraction.
+       move
+         \ start=nat delta=nat step=nat scale=nat
+         ^ nat
+         = distance (div (add (mul step (div delta.inc 2)) (div scale 2)) scale)
+         ? (eq (mod delta 2) 0) (add start distance)
+         | sub start distance
+       next
+         ? (eq op 1)
+           = yaw (mod (move (add v.yaw 3600) (mod x 1800) 4 1) 3600)
+             pitch (limit 0 890 (move v.pitch y 4 1))
+           | stl/view yaw pitch v.zoom
+         ? (eq op 2) v.set_zoom((limit 180 2000 (move v.zoom x 35 1000)))
+         stl/home
+     | stl/result (./some s.set_camera(next)) (./some (stl/reply next ./none))
+   + program
+     @ run={\ maybe[stl/session] nat nat nat ^ stl/result}
+   + prepare
+     \ ignored=nat
+     ^ stl/program
+     | stl/program stl/step
+
+   + shader
+     ^ str
+     | str/join str/nl
+       ["#include <NoGraphicsAPI/shader.slang>"
+        "#include <terrain.h>"
+        "GPU_ROOT(Terrain, root);"
+        ""
+        "struct Pixel {"
+        "    float4 clip : SV_Position;"
+        "    float3 normal : TEXCOORD0;"
+        "    float3 pos : TEXCOORD1;"
+        "};"
+        ""
+        "Pixel vertexMain(uint id : SV_VertexID) {"
+        "    Pixel o;"
+        "    uint count = root.normalOffset;"
+        "    float4 p = root.positions[id];"
+        "    float3 n = root.positions[count + id].xyz;"
+        "    float3x3 basis = float3x3(normalize(root.transform[0].xyz),"
+        "                              -normalize(root.transform[1].xyz),"
+        "                              -normalize(root.transform[2].xyz));"
+        "    o.normal = mul(basis, n);"
+        "    o.clip = mul(root.transform, p);"
+        "    o.pos = p.xyz;"
+        "    return o;"
+        "}"
+        ""
+        "float4 fragmentMain(Pixel p) : SV_Target0 {"
+        "    float3 n = normalize(p.normal);"
+        "    if (n.z < 0) n = -n;"
+        "    float3 key = normalize(float3(-.62,.83,.64));"
+        "    float3 l = normalize(float3(.85,.48,-.50));"
+        "    float fill = .16+.14*saturate(n.y+.42);"
+        "    float diffuse = fill+1.03*saturate(dot(n,key))+.54*saturate(dot(n,l));"
+        "    float3 cocoa = float3(.164,.046,.018)*diffuse;"
+        "    float3 r = reflect(float3(0,0,-1),n);"
+        "    float3 softbox = normalize(float3(-.48,.72,.51));"
+        "    float gloss = pow(saturate(dot(r,softbox)),14);"
+        "    float strip = pow(saturate(dot(r,normalize(float3(.87,.3,-.36)))),9);"
+        "    float edge = pow(1-saturate(n.z),4);"
+        "    float warm = pow(saturate(dot(r,normalize(float3(-.44,.48,-.78)))),7);"
+        "    float3 light = float3(1,.84,.66)*(.115*gloss+.19*strip+.29*warm+.16*edge);"
+        "    float contact = smoothstep(-.5,-.425,p.pos.y);"
+        "    return float4((cocoa+light)*(.53+.47*contact),1);"
+        "}"]

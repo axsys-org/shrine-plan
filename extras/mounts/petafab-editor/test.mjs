@@ -1,0 +1,202 @@
+// Run the real pin through the same device and reflection API as both shells.
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {openPlanProgram} from '../goo/wasm/plan.mjs';
+import {createStage,createReflection} from '../petafab-engine/core.mjs';
+
+const site=resolve(process.argv[2]||'.check/petafab-editor');
+const {openTypography}=await import(pathToFileURL(join(site,'engine/typography.mjs')));
+const config={pin:await readFile(join(site,'site.pin.json')),wasm:await readFile(join(site,'wisp.wasm'))};
+const program=await openPlanProgram(config);
+const stage=createStage(program);
+let t=10;
+try {
+    // Check the host maps flags, redacts text and reuses a grant across revisions.
+    let performed=0;
+    let reads=0;
+    const fixture=()=>createReflection((...args)=>{
+        if(!args[8]) reads++;
+        return stage.query(...args);
+    },()=>({controls:[
+        {id:'edit',actions:['replace'],x:10,y:12,w:70,h:24,caret:8,anchor:2},
+        {id:'off',enabled:false},{id:'secret',masked:true,value:'private',anchor:0,caret:7}
+    ]}),()=>++performed);
+    const local=fixture(),remote=fixture();
+    const view=local.describe(), edit=view.controls[0].actions[0].ticket;
+    assert.deepEqual(view.controls[0].bounds,{x:10,y:12,w:70,h:24});
+    assert.ok(!JSON.stringify(view).includes('private'));
+    assert.equal(view.controls.at(-1).caret,undefined);
+    assert.deepEqual(view.controls[1].actions,[]);
+    assert.equal(local.invoke({...edit,id:'off',op:'activate'}).status,403);
+    assert.equal(remote.invoke(edit,'text').status,409);
+    assert.equal(local.invoke(edit,'a\0b').status,400);
+    assert.equal(performed,0);
+    assert.ok(local.invoke(edit,'').ok);
+    local.advance();
+    assert.equal(local.invoke(edit,'stale').status,409);
+    assert.equal(performed,1);
+    view.controls[0].actions.length=0;
+    const fresh=local.describe().controls[0].actions;
+    assert.equal(fresh.length,1);
+    assert.equal(fresh[0].ticket.revision,local.revision);
+    assert.equal(reads,1,'Retain the Foil policy while the control vocabulary is unchanged');
+    const controls=[{id:'left'},{id:'right'}];
+    const twins=createReflection(stage.query,()=>({controls}),id=>id);
+    const right=twins.describe().controls[1].actions[0].ticket;
+    assert.equal(twins.invoke(right).reply,'right');
+    controls.push({id:'right'});
+    twins.advance();
+    assert.equal(twins.invoke({...right,revision:twins.revision}).status,403);
+    assert.equal(twins.describe().controls[1].actions.length,0);
+    stage.setTypography(await openTypography(join(site,'assets')));
+    const send=(op,key='',attrs={})=>stage.dispatch({op,key,...attrs},++t);
+    const key=(k,flags)=>send('key',k,flags);
+    const field=i=>stage.state.controls[i];
+    const click=(x,y,pointer=1)=>{send('down','',{x,y,pointer});send('up','',{x,y,pointer});};
+    const init=stage.resize(700,640,t);
+    assert.equal(field(0).value,'x'.repeat(20));
+    const start=field(1).y;
+    send('activate','upper');
+    const wrap=send('beforeinput','x');
+    assert.deepEqual(Object.keys(wrap.plates),['0']);
+    assert.ok(wrap.tick);
+    t+=25;
+    send('clock');
+    const halfway=field(1).y;
+    assert.ok(halfway>start);
+    // Hit inside the moving box before the final bounds arrive.
+    click(field(1).x+14,halfway+2);
+    assert.equal(stage.state.focus,'lower');
+    assert.equal(field(1).caret,0);
+    send('activate','upper');
+    const back=key('Backspace');
+    assert.deepEqual(Object.keys(back.plates),['0']);
+    assert.ok(back.tick);
+    assert.ok(Math.abs(field(1).y-halfway)<5);
+    t+=120;
+    send('clock');
+    assert.equal(field(1).y,start);
+    assert.equal(stage.state.tick,false);
+    assert.deepEqual(back.plates[0],init.plates[0]);
+    send('activate','lower');
+    send('selection','lower',{x:5,y:2});
+    const replace=()=>stage.describe().controls[1].actions.find(a=>a.op==='replace').ticket;
+    const old=replace();
+    key('ArrowLeft',{shift:true});
+    assert.equal(stage.invoke(old,'stale',++t).status,409);
+    assert.equal(field(1).value,'answer');
+    send('selection','lower',{x:5,y:2});
+    assert.ok(stage.invoke(replace(),'X',++t).ok);
+    assert.equal(field(1).value,'anXr');
+    key('z',{ctrl:true});
+    assert.equal(field(1).value,'answer');
+    assert.deepEqual([field(1).anchor,field(1).caret],[5,2]);
+    key('z',{shift:true,meta:true});
+    assert.equal(field(1).value,'anXr');
+    key('a',{ctrl:true});
+    send('compositionstart');
+    const pre=send('compositionupdate','日本');
+    assert.equal(field(1).value,'anXr');
+    assert.deepEqual(Object.keys(pre.plates),['1']);
+    assert.ok(pre.plates[1].some(item=>item.kind==='glyphs'));
+    send('compositionend','日本');
+    send('beforeinput','日本');
+    assert.equal(field(1).value,'日本');
+    assert.equal(field(1).caret,6);
+    send('beforeinput','👩🏽‍💻');
+    key('Backspace');
+    assert.equal(field(1).value,'日本');
+    send('beforeinput','e\u0301');
+    key('ArrowLeft');
+    assert.equal(field(1).caret,6);
+    key('Delete');
+    assert.equal(field(1).value,'日本');
+    key('Tab');
+    key('a',{ctrl:true});
+    send('beforeinput','مرحبا | code ; שלום');
+    stage.resize(210,180,++t,{safeLeft:24,safeTop:22,safeBottom:14,reduced:true});
+    assert.equal(field(0).value,'مرحبا | code ; שלום');
+    assert.ok(field(0).x>=24);
+    assert.equal(field(1).value,'日本');
+    key('Tab');
+    assert.equal(stage.state.focus,'lower');
+    assert.ok(stage.state.textInput.y+stage.state.textInput.h<=166);
+    send('compositionupdate','insert');
+    send('cancel');
+    assert.equal(field(1).value,'日本');
+    // Overrun the undo stack with variable-width snapshots and two UTF-8 fields.
+    key('a',{ctrl:true});
+    send('beforeinput','a');
+    for(const letter of 'abcdefghijklmnopqrstuvwxyz') send('beforeinput',letter);
+    for(let i=0;i<26;i++) key('z',{ctrl:true});
+    assert.equal(field(1).value,'aab');
+    assert.equal(field(0).value,'مرحبا | code ; שלום');
+    for(let i=0;i<26;i++) key('y',{ctrl:true});
+    assert.equal(field(1).value,'aabcdefghijklmnopqrstuvwxyz');
+    key('z',{ctrl:true});
+    send('beforeinput','!');
+    key('y',{ctrl:true});
+    assert.equal(field(1).value,'aabcdefghijklmnopqrstuvwxy!');
+    key('a',{ctrl:true});
+    send('beforeinput','abc\r\ndef');
+    assert.equal(field(1).value,'abc\ndef');
+    send('beforeinput','X\u001dY');
+    assert.equal(field(1).value,'abc\ndef');
+    key('a',{ctrl:true});
+    send('beforeinput','e\u0301\r\n日本');
+    assert.equal(field(1).value,'e\u0301\n日本');
+    send('beforeinput','\x7f');
+    assert.equal(field(1).value,'e\u0301\n日本');
+    key('a',{ctrl:true});
+    const maximum='x'.repeat(4096);
+    send('beforeinput',maximum);
+    assert.equal(field(1).value,maximum);
+    key('Backspace');
+    send('beforeinput','é');
+    assert.equal(field(1).value,maximum.slice(1));
+    // A soft boundary goes to the next row. A line feed keeps a gap on either side.
+    stage.resize(700,800,++t,{reduced:true});
+    key('a',{ctrl:true});
+    send('beforeinput','x'.repeat(21)+'\nZ');
+    const gap=i=>{
+        send('selection','lower',{x:i,y:i});
+        const {x,y}=stage.state.textInput;
+        return {x,y};
+    };
+    const left=gap(0),wrapped=gap(20),newline=gap(21),last=gap(22);
+    assert.equal(wrapped.x,left.x);
+    assert.equal(last.x,left.x);
+    assert.equal(gap(19).y,left.y);
+    assert.equal(wrapped.y,newline.y);
+    assert.ok(wrapped.y>left.y && last.y>wrapped.y);
+    console.log('Full Goo wraps, plate invalidation, animated hit tests, undo/redo, guarded edits, IME, Unicode and insets passed');
+} finally {stage.close();}
+
+if(process.env.GOO_SDL_DRIVER){
+    process.env.SDL_VIDEODRIVER='offscreen';
+    const {openWindow}=await import('../petafab-engine/sdl/host.mjs');
+    const win=await openWindow({program:await openPlanProgram(config),assets:join(site,'assets'),
+        driver:process.env.GOO_SDL_DRIVER,width:700,height:640,hidden:true});
+    try {
+        const lower=()=>win.describe().controls.find(c=>c.id==='lower');
+        const action=op=>lower().actions.find(a=>a.op===op).ticket;
+        assert.equal(win.inspectPin().hash,win.describe().pin);
+        assert.ok(win.invoke(action('activate')).ok);
+        const old=action('replace');
+        win.send({op:'key',key:'Shift'});
+        win.send({op:'keyup',key:'ArrowLeft'});
+        assert.equal(win.revision,old.revision);
+        win.send({op:'selection',key:'lower',x:0,y:6});
+        assert.equal(win.invoke(old,'ignored').status,409);
+        assert.ok(win.invoke(action('replace'),'日本').ok);
+        const preview=win.frame(performance.now(),true);
+        assert.equal(lower().value,'日本');
+        assert.equal(lower().caret,6);
+        const active=lower().bounds;
+        const pixels=preview.getContext('2d').getImageData(active.x+10,active.y+10,active.w-20,active.h-20).data;
+        assert.ok(pixels.some((channel,i)=>i%4===0 && channel<80),'Missing glyphs');
+        console.log('SDL guarded edit, UTF-8 caret and offscreen framebuffer passed');
+    } finally {win.close();}
+}

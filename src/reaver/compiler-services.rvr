@@ -7,6 +7,8 @@
 (#bind ca (#module cairn))
 (#bind driver (#module foil-new-env))
 (#bind subject (#module foil-subject))
+(#bind nt (#module foil-new-types))
+(#bind elab (#module foil-new-elab))
 (#bind context (#module foil-context))
 (#bind entry (#module foil-entry))
 (#bind inspect (#module compiler-inspect))
@@ -52,4 +54,57 @@
     (define result (Try (lambda (ignored) (force (evaluate 0))) 0))
     (If (Eq 1 (Hd result)) (err (render:render-plain (_0 result))) (_0 result))))
 
-(#export inspector evaluator)
+;; The prompt binds eden to a typed session. Only rendered text crosses Try,
+;; so returning a closure never asks Try to normalize its captured session.
+(define (prompt-evaluator policy modules)
+  (define ok (abi:result policy "ok"))
+  (define err (abi:result policy "err"))
+  (define typ (nt:type-ref (subject:resolve-source-path ["compiler_services" "session"]
+    (driver:perc-subject policy))))
+  ;; An expression declares nothing. Give its empty head the same visibility
+  ;; and pinned definitions as bare Foil imports of the runtime and mounts.
+  (define pins (map driver:perc-layer-pin (Weld [policy] modules)))
+  (define base (Unpin (Last (subject:sut-prevs (driver:perc-subject policy)))))
+  ;; Keep the compiled unit context so builtin specializations resolve to
+  ;; the same system substrate as the imports.
+  (define head (subject:set-sut-context (subject:sut-context (driver:perc-subject policy))
+    (subject:head-onto-pins (rev pins) subject:empty-subject)))
+  (define scope (doctest:bundle
+    (driver:mark-imports-visible [] base (map (lambda (pin) [(Unpin pin) []]) pins)
+      head)))
+  (define preview (driver:get-perc ["namespace_console" "preview_value"] policy))
+  (define number (abi:pail-constructor policy ["pails" "n"]))
+  (define describe (driver:get-perc ["repl_console" "describe"] policy))
+  (define fault (driver:get-perc ["repl_console" "fault_message"] policy))
+  (define render-value (driver:get-perc ["value_preview" "render"] policy))
+  (define pretty (driver:get-perc ["tyshow" "pretty"] policy))
+  (define (display world result-type ast value)
+    (define shape (_1 (nt:view world result-type)))
+    ;; Resolve only the outer fields. The shared preview bounds nested data.
+    (define (field item)
+      (nt:trow-item (nt:row-item-face item) (_1 (nt:view world (nt:row-item-value item)))))
+    (define (record row)
+      (If (Gt (Sz (nt:row-items row)) 8) row
+        (nt:trow (nt:row-cstr row) (map field (nt:row-items row)))))
+    (cond
+      ;; Direct reflection already produced a descriptor. A bare cord and
+      ;; a number both infer a constant, so preserve literal syntax here.
+      ((Eq (_0 ast) "s_reflect") (pretty value))
+      ((And (Eq (_0 ast) "s_literal") (Eq (_1 ast) "cord"))
+        (describe (elab:reflect-encode 0 (nt:tnat "tu")) value))
+      ((nt:pail-type? shape) (_0 (preview value)))
+      ((And (nt:row-type? shape) (nt:row-cstr shape))
+        (If (IsApp value) (describe (elab:reflect-encode 0 (record shape)) value)
+          (_0 (render-value (nt:row-cstr shape) 6 96))))
+      ((And (IsNat value) (Or (nt:const-type? shape) (Equal shape (nt:tnat 0))))
+        (_0 (preview (number [value]))))
+      ((nt:nat-type? shape) (describe (elab:reflect-encode 0 shape) value))
+      (else (_0 (render-value value 6 96)))))
+  (lambda (session text)
+    (define result (Try (lambda (_) (doctest:eval-live scope typ session display text)) 0))
+    (If (Hd result)
+      (let ((message (fault (_0 result))))
+        (err (If message message (render:render-plain (_0 result)))))
+      (ok (_0 result)))))
+
+(#export inspector evaluator prompt-evaluator)

@@ -1,0 +1,193 @@
+- goo_app/market_shell
+- goo_app/base_animation
+- goo_app/motion
+- goo_app/styled_layer_parts
+
++ goo_market
+  + stock
+    : symbol=str name=str opening=nat
+  + board
+    ^ row[goo_market/stock]
+    [(goo_market/stock "AAPL.US" "Apple" 21429) (goo_market/stock "NVDA.US" "NVIDIA" 11811) (goo_market/stock "MSFT.US" "Microsoft" 42153)
+     (goo_market/stock "TSLA.US" "Tesla" 24983) (goo_market/stock "AMZN.US" "Amazon" 18634) (goo_market/stock "GOOGL.US" "Alphabet" 16527)
+     (goo_market/stock "META.US" "Meta" 50218) (goo_market/stock "700.HK" "Tencent" 37240) (goo_market/stock "9988.HK" "Alibaba" 7815)
+     (goo_market/stock "0005.HK" "HSBC" 6205)]
+  + snapshot
+    : prices=row[nat] volume=row[nat] mask=nat
+  + fresh
+    ^ goo_market/snapshot
+    = stocks goo_market/board
+    | goo_market/snapshot stocks.map((\ s=goo_market/stock s.opening)) stocks.map((\ s=goo_market/stock 0)) 0
+  + encode_snapshot
+    \ s=goo_market/snapshot
+    ^ str
+    | goo_form/pack s.prices.weld(s.volume).snoc(s.mask).map(nat/show)
+  + snapshot_at
+    \ token=str
+    ^ goo_market/snapshot
+    = first goo_market/fresh
+      m (goo_form/unpack token first.prices.weld(first.volume).snoc(0).map(nat/show))
+      numbers m.map((\ s=str (nat/parse s).fall(0)))
+    | goo_market/snapshot numbers.take(10) numbers.drop(10).take(10) numbers.at(20)
+  + model
+    : market=goo_market/snapshot left=str right=str feed=nat tick=nat now=nat last=nat summary=str pending=str due=nat motion=str origin=nat target=nat start=nat
+  + restore
+    \ t=str
+    ^ goo_market/model
+    = m (goo_form/unpack t ["" "" "" "1" "0" "0" "0" "" "" "0" "Transition" "0" "0" "0"])
+      num (\ i=nat (nat/parse m.at(i)).fall(0))
+    | goo_market/model (goo_market/snapshot_at m.at(0)) m.at(1) m.at(2) (num 3) (num 4) (num 5) (num 6) m.at(7) m.at(8) (num 9) m.at(10) (num 11) (num 12) (num 13)
+  + encode
+    \ m=goo_market/model
+    ^ str
+    | goo_form/pack [(goo_market/encode_snapshot m.market) m.left m.right (nat/show m.feed) (nat/show m.tick) (nat/show m.now) (nat/show m.last)
+       m.summary m.pending (nat/show m.due) m.motion (nat/show m.origin) (nat/show m.target) (nat/show m.start)]
+  + weight
+    \ i=nat
+    ^ nat
+    = bits=row[nat] [1 2 4 8 16 32 64 128 256 512]
+    | bits.at((mod i 10))
+  + cash
+    \ n=nat
+    ^ str
+    = cents (mod n 100)
+    | str/cat_all [(nat/show (div n 100)) "." (? (lt cents 10) "0" "") (nat/show cents)]
+  + position
+    \ m=goo_market/model
+    ^ nat
+    = elapsed (sub m.now m.start)
+    ? (and (eq m.motion "Spring") (lt elapsed 800))
+      = spring (goo_animation/spring (add 1000000 (mul m.origin 1000)) 100000000 (add 1000000 (mul m.target 1000)) elapsed)
+      | div (sub spring.at(0) 1000000) 1000
+    = u (goo_base/limit 1000000 (div (mul elapsed 1000000) 340))
+      curve (goo_motion/cubic_out u)
+      delta (div (mul curve (? (gt m.target m.origin) (sub m.target m.origin) (sub m.origin m.target))) 1000000)
+    ? (gt m.target m.origin) (add m.origin delta) (sub m.origin delta)
+  + step
+    \ m=goo_market/model op=str id=str value=str
+    ^ goo_market/model
+    = key id.slice(16 id.len)
+    ? (eq op "tick")
+      = now (nat/parse value).fall(m.now)
+        next m.set_now(now)
+        update (and (or (eq m.feed 1) (eq m.feed 2)) (ge (sub now m.last) (? (eq m.feed 1) 50 16)))
+        after=goo_market/model
+          ? !update next
+          = sample (\ i=nat (mod (mul (add (mul m.tick 1103515245) (mul i 12345)) 48271) 2147483647))
+            price
+              \ i=nat
+              ^ nat
+              = old m.market.prices.at(i)
+                n (sample i)
+                diff (div (mul (mod n 121) old) 100000)
+              ? (mod (div n 121) 2) (add old diff) (? (gt old diff) (sub old diff) 1)
+            prices (row/range 0 10).map(price)
+            volumes (row/range 0 10).map((\ i=nat (add m.market.volume.at(i) (mod (sample i.inc) 4000))))
+          | next.set_tick(m.tick.inc).set_last(now).set_market((goo_market/snapshot prices volumes m.market.mask))
+      ? (and !(eq after.pending "") (ge now after.due)) after.set_summary(after.pending).set_pending("")
+      after
+    ? !(eq op "activate") m
+    ? (eq key.slice(0 5) "feed/") m.set_feed((goo_base/limit 3 (nat/parse key.slice(5 key.len)).fall(0)))
+    ? (eq key.slice(0 7) "motion/")
+      = policy key.slice(7 key.len)
+      ? (eq policy "reset") m.set_target(0).set_origin(0).set_motion("Transition")
+      ? (eq policy "run") m.set_origin((goo_market/position m)).set_target((? m.target 0 1000)).set_start(m.now)
+      | m.set_motion(policy).set_origin((goo_market/position m)).set_start(m.now)
+    = parts (str/split_byte 47 key)
+    ? (lt parts.len 2) m
+    = native (eq parts.at(0) "native")
+      frozen=str (? native m.left m.right)
+      action parts.at(1)
+    ? (eq action "pause")
+      = next=str (? (eq frozen "") (goo_market/encode_snapshot m.market) "")
+      ? native m.set_left(next) m.set_right(next)
+    ? (eq action "summary")
+      = stocks goo_market/board
+        ixs (list/sort_by[nat] (\ a=nat b=nat (le (mul m.market.prices.at(a) stocks.at(b).opening) (mul m.market.prices.at(b) stocks.at(a).opening))) (list/range 0 10)).row
+        note (str/cat_all [stocks.at(ixs.at(9)).symbol " leads  ·  " stocks.at(ixs.at(0)).symbol " trails"])
+      | m.set_pending(note).set_due((add m.now 900))
+    = mask=nat
+        ? (eq action "all") 1023
+        ? (eq action "clear") 0
+        ? (and (eq action "row") (ge parts.len 3)) (goo_surface/flip m.market.mask (goo_market/weight (nat/parse parts.at(2)).fall(0)))
+        m.market.mask
+    | m.set_market(m.market.set_mask(mask))
+  + update
+    \ t=str op=str id=str v=str
+    ^ str
+    | goo_market/encode (goo_market/step (goo_market/restore t) op id v)
+  + panel
+    \ f=goo_surface/frame m=goo_market/model native=bool
+    ^ row[json]
+    = frozen=str (? native m.left m.right)
+      s=goo_market/snapshot (? (eq frozen "") m.market (goo_market/snapshot_at frozen))
+      stocks goo_market/board
+      side=str (? native "native" "foil")
+      g f.set_prefix((str/cat_all [f.prefix side "/"]))
+      btn (goo_surface/control g)
+      title=str (? native "Quotes" "Pinned quote styles")
+      head (goo_styled_ai/section (goo_surface/id g "section") title "" f.x f.y f.w 385)
+      pause (btn "pause" (? (eq frozen "") "Pause" "Resume") (sub f.w 76) 0 74 .false [])
+      style (unpin goo_market_shell/presenter)
+      one
+        \ i=nat
+        ^ list[json]
+        = p s.prices.at(i)
+          open stocks.at(i).opening
+          marked (goo_surface/bit s.mask (goo_market/weight i))
+          up (ge p open)
+          change=nat (? up (sub p open) (sub open p))
+          micro (goo_base/limit 1000000000 (mul change 10000))
+          word (add (mul 2 (? up (add 1000000000 micro) (sub 1000000000 micro))) (? marked 1 0))
+          presentation=nat (? native (? (eq p open) 0 (? up 1 2)) (div (style word) 2))
+          ry (add 68 (mul i 27))
+          key (str/cat_all ["row/" (nat/show i)])
+          width (sub f.w 26)
+          hit (goo_paint/item (goo_surface/id g key) "button" (goo_surface/bounds g 12 ry width 26) [(goo_paint/s "bindingId" (goo_surface/id g key))
+            (goo_paint/flag "action" .true) (goo_paint/flag "pressed" marked) (goo_paint/s "label" (str/cat_all ["Watch " stocks.at(i).name]))
+            (goo_paint/s "fill" (? marked "#e9eff7" (? (mod i 2) "#fafafa" "#ffffff")))])
+          items=row[json] [hit (goo_surface/label g (str/cat_all [key "/symbol"]) stocks.at(i).symbol 18 (add ry 5) 12 "#343439")
+            (goo_surface/label g (str/cat_all [key "/price"]) (goo_market/cash p) (div f.w 3) (add ry 5) 12 "#343439")
+            (goo_surface/label g (str/cat_all [key "/move"]) (str/cat_all [(? up "+" "−") (goo_market/cash (div (mul change 10000) open)) "%"])
+                (div (mul f.w 3) 5) (add ry 5) 12 (? (eq presentation 0) "#555555" (? (eq presentation 1) "#177e45" "#b9333c")))
+            (goo_surface/label g (str/cat_all [key "/volume"]) (nat/show s.volume.at(i)) (sub f.w 69) (add ry 5) 11 "#666674")]
+        | items.stream
+      actions=row[json] [(btn "clear" "Clear" 12 353 65 .false []) (btn "all" "Watch all" 84 353 84 .false [])]
+      extra=row[json] (? native [] [(btn "summary" "Summary" 172 353 85 .false []) (goo_surface/label g "summary-text" (? (eq m.pending "") m.summary "Reading the session…") 15 391 13 "#58586d")])
+    | head.snoc(pause).weld((list/range 0 10).bind(one).row).weld(actions).weld(extra)
+  + items
+    \ t=str x=nat y=nat w=nat h=nat
+    ^ row[json]
+    = m (goo_market/restore t)
+      pair (ge w 648)
+      cw=nat (? pair (div (sub w 16) 2) w)
+      f (goo_surface/frame "component/shell/" x y w h)
+      second f.set_x((? pair (add x (add cw 16)) x)).set_y((? pair y (add y 443))).set_w(cw)
+      panels (goo_market/panel f.set_w(cw) m .true).weld((goo_market/panel second m .false))
+      top=nat (? pair 455 897)
+      feeds=row[str] ["Off" "Quotes · 50 ms" "Quotes · 16 ms" "Repaint · 16 ms"]
+      fw (div (sub w 6) 4)
+      btn (goo_surface/control f)
+      frequency (row/range 0 4).map((\ i=nat (btn (str/cat_all ["feed/" (nat/show i)]) feeds.at(i) (mul fw i) (add top 35) fw (eq m.feed i) [])))
+      fx (div (mul (goo_market/position m) (sub w 160)) 1000)
+      motion=row[json] [(goo_surface/label f "feed-title" "Render frequency" 0 top 16 "#33333b")
+        (goo_surface/label f "ticks" (str/cat_all ["Market tick  " (nat/show m.tick)]) 0 (add top 79) 14 "#60606a")
+        (goo_surface/label f "motion-title" "Motion" 0 (add top 135) 16 "#33333b")
+        (btn "motion/Transition" "Transition" 0 (add top 172) 80 (eq m.motion "Transition") [])
+        (btn "motion/Spring" "Spring" 84 (add top 172) 72 (eq m.motion "Spring") [])
+        (btn "motion/run" "Run" 160 (add top 172) 54 .false []) (btn "motion/reset" "Reset" 218 (add top 172) 62 .false [])
+        (goo_surface/rect f "runner" fx (add top 230) 138 62 "#f4f4f8" "#dcdce2")
+        (goo_surface/label f "runner/name" "AAPL" (add fx 15) (add top 250) 16 "#26262e")]
+    | panels.weld(frequency).weld(motion)
+  + effects
+    \ t=str op=str id=str v=str
+    ^ row[jkv]
+    = m (goo_market/step (goo_market/restore t) op id v)
+      freq=nat (? (eq m.feed 1) 50 (? m.feed 16 0))
+      active (and !(eq m.target m.origin) (lt (sub m.now m.start) 800))
+    ? (or active !(eq m.pending "")) [(goo_paint/n "wakeAfterMs" 16)]
+    ? freq [(goo_paint/n "wakeAfterMs" freq)]
+    []
+  + story
+    ^ goo_catalog/story
+    | goo_catalog/story "component/shell" "component/shell" "Shell" "" goo_market/update goo_market/items goo_market/effects

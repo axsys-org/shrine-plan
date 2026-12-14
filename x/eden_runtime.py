@@ -38,8 +38,8 @@ def startup_ready(output, returned_marker):
         r'^\("' + re.escape(returned_marker) + r'"\s+\(0(?:\s|\))', output, re.M)))
 
 def startup_failed(output, returned_marker):
-    # Try returns (0 value) on success and (1 reason) on failure. Eden's entry
-    # returns its spawned helm actor ID before the HTTP foot listens.
+    # Try returns (0 value) on success and (1 reason) on failure. The launcher
+    # reports plain status and keeps the live helm capability inside Wisp.
     # Success is not readiness: the caller must still prove the live listener.
     return bool(re.search(r'^\("ERROR"(?:\s|\))', output, re.M)
                 or re.search(r'^\("' + re.escape(returned_marker) + r'"\s+\(1(?:\s|\))', output, re.M)

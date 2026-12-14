@@ -1,0 +1,128 @@
+- stdlib/json [at=json_source]
+- goo_app/base_pane
+- goo_app/styled_jz_search
+- goo_app/styled_jz_otp
+- goo_app/styled_jz_speech
+
+' Each reference owns its byte range. Snapshots carry both text and reference identity.
++ goo_draft
+  + mark
+    : begin=nat end=nat kind=str
+  + doc
+    : text=str anchor=nat caret=nat marks=row[goo_draft/mark] version=nat undo=row[str] redo=row[str]
+  + strings
+    \ raw=str
+    ^ row[str]
+    > (jres/ok parsed end) (json_source/parse raw) []
+    > (json/arr values) parsed []
+    = one
+        \ v=json
+        ^ maybe[str]
+        > (json/str s) v .none
+        | ./some s
+    > (./some vals) values.stream.traverse_maybe(one) []
+    | vals.row
+  + snapshot
+    \ d=goo_draft/doc
+    ^ str
+    = show (\ m=goo_draft/mark (str/join "," [(nat/show m.begin) (nat/show m.end) m.kind]))
+    | goo_form/pack [d.text (nat/show d.anchor) (nat/show d.caret) (str/join "|" d.marks.map(show))]
+  + blank
+    \ text=str
+    ^ goo_draft/doc
+    | goo_draft/doc text 0 0 [] 0 [] []
+  + restore
+    \ d=goo_draft/doc snap=str
+    ^ goo_draft/doc
+    = s (goo_form/unpack snap [d.text "0" "0" ""])
+      one
+        \ raw=str
+        ^ list[goo_draft/mark]
+        = bits (str/split_byte 44 raw)
+        ? !(eq bits.len 3) .nil
+        | list/one (goo_draft/mark (nat/parse bits.at(0)).fall(0) (nat/parse bits.at(1)).fall(0) bits.at(2))
+    | d.set_text(s.at(0)).set_anchor((nat/parse s.at(1)).fall(0)).set_caret((nat/parse s.at(2)).fall(0)).set_marks((str/split_nonempty 124 s.at(3)).stream.bind(one).row)
+  + pack
+    \ d=goo_draft/doc
+    ^ str
+    | goo_form/pack [(goo_draft/snapshot d) (nat/show d.version) (goo_form/pack d.undo) (goo_form/pack d.redo)]
+  + read
+    \ raw=str initial=goo_draft/doc
+    ^ goo_draft/doc
+    ? (eq raw "") initial
+    = fields (goo_form/unpack raw ["" "0" "" ""])
+      d (goo_draft/restore initial fields.at(0))
+    | d.set_version((nat/parse fields.at(1)).fall(0)).set_undo((goo_draft/strings fields.at(2))).set_redo((goo_draft/strings fields.at(3)))
+  + history
+    \ d=goo_draft/doc undo=bool
+    ^ goo_draft/doc
+    = old=row[str] (? undo d.undo d.redo)
+    ? !(old.len) d
+    = snap (goo_draft/snapshot d)
+      moved (goo_draft/restore d old.at(old.len.dec)).set_version(d.version.inc)
+      rest old.take(old.len.dec)
+    ? undo moved.set_undo(rest).set_redo(d.redo.snoc(snap))
+    | moved.set_redo(rest).set_undo(d.undo.snoc(snap))
+  + replace
+    \ d=goo_draft/doc begin=nat end=nat value=str marks=row[goo_draft/mark]
+    ^ goo_draft/doc
+    = lo (goo_base/limit d.text.len (goo_base/limit begin end))
+      hi (goo_base/limit d.text.len (? (gt begin end) begin end))
+      at (add lo value.len)
+      shifted
+        \ m=goo_draft/mark
+        ^ list[goo_draft/mark]
+        ? (lt m.begin hi) .nil
+        | list/one (goo_draft/mark (add at (sub m.begin hi)) (add at (sub m.end hi)) m.kind)
+      prior d.marks.filter((\ m=goo_draft/mark (le m.end lo)))
+      inserted marks.map((\ m=goo_draft/mark (goo_draft/mark (add lo m.begin) (add lo m.end) m.kind)))
+      text (str/cat_all [d.text.slice(0 lo) value d.text.slice(hi d.text.len)])
+    ? (and (eq text d.text) !(marks.len)) d
+    = undo d.undo.snoc((goo_draft/snapshot d))
+    | goo_draft/doc text at at prior.weld(inserted).weld(d.marks.stream.bind(shifted).row) d.version.inc undo.drop((sub undo.len 100)) []
+  + splice
+    \ d=goo_draft/doc value=str
+    ^ goo_draft/doc
+    ? (eq d.text value) d
+    = span (goo_base/limit d.text.len value.len)
+      lead
+        % i=nat 0 safe=nat 0
+        ^ nat
+        ? (eq i span) i
+        = a d.text.at(i)
+          b value.at(i)
+          valid (or (lt a 128) (ge a 192))
+          left (? valid i safe)
+        ? (eq a b) (_ i.inc left) left
+      tail
+        % i=nat 0 safe=nat 0
+        ^ nat
+        ? (ge (add i lead) span) safe
+        = a d.text.at((sub d.text.len i.inc))
+          b value.at((sub value.len i.inc))
+        ? !(eq a b) safe
+        | _ i.inc (? (or (lt a 128) (ge a 192)) i.inc safe)
+    | goo_draft/replace d lead (sub d.text.len tail) value.slice(lead (sub (sub value.len tail) lead)) []
+  + input
+    \ d=goo_draft/doc raw=str
+    ^ goo_draft/doc
+    = fields (goo_pane/props raw)
+      value (goo_pane/string fields "value")
+      e (goo_jz_window/payload raw)
+      n (goo_jz_speech/field_nat e)
+      lo (n "editBegin" d.text.len.inc)
+      hi (n "editEnd" d.text.len.inc)
+      next=goo_draft/doc
+        ? (or (gt hi d.text.len) (gt lo hi)) (goo_draft/splice d value)
+        = len (sub value.len (sub d.text.len (sub hi lo)))
+        | goo_draft/replace d lo hi value.slice(lo len) []
+    | next.set_anchor((n "anchor" next.anchor)).set_caret((n "caret" next.caret)).set_version(d.version)
+  + locations
+    \ text=str query=str
+    ^ row[nat]
+    ? (eq query "") []
+    % i=nat 0 found=row[nat] []
+    ^ row[nat]
+    ? (gt (add i query.len) text.len) found
+    ? (goo_jz_search/match_at text query i) (_ (add i query.len) found.snoc(i))
+    | _ i.inc found

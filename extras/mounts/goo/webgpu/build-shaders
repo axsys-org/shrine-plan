@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -eu
+if [[ $# != 1 ]]; then echo "usage: build-shaders OUTPUT_DIRECTORY" >&2; exit 2; fi
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+renderer=${NOGRAPHICSAPI_ROOT:-"$here/../../../../../NoGraphicsAPI"}
+compiler=${SLANGC:-$(command -v slangc || true)}
+if [[ -z $compiler && -r "$renderer/build-goo/CMakeCache.txt" ]]; then
+    compiler=$(sed -n 's/^NOGRAPHICSAPI_SLANGC:FILEPATH=//p' "$renderer/build-goo/CMakeCache.txt")
+fi
+if [[ -z $compiler ]]; then echo "Set SLANGC to the shader-slang compiler executable." >&2; exit 1; fi
+
+cross=${SPIRV_CROSS:-$(command -v spirv-cross || true)}
+if [[ -z $cross ]] && command -v nix >/dev/null; then
+    pkg=$(nix --extra-experimental-features 'nix-command flakes' build --no-link \
+          --print-out-paths --inputs-from "$here/../../../.." nixpkgs#spirv-cross)
+    cross="$pkg/bin/spirv-cross"
+fi
+if [[ -z $cross ]]; then echo "Install spirv-cross or set SPIRV_CROSS to its executable." >&2; exit 1; fi
+
+mkdir -p -- "$1"
+stage_dir=$(mktemp -d -- "$1/.slang.XXXXXXXX")
+trap 'rm -f -- "$stage_dir"/{vertex,fragment}.{wgsl,spv,glsl}; rmdir -- "$stage_dir"' EXIT
+source_file="$renderer/examples/goo_atlas/atlas.slang"
+includes=(-I"$renderer/include" -I"$renderer/utility/include")
+# GLSL ES 3.00 links varyings by name. Slang gives each stage its own SPIR-V names.
+varyings=(canvasPixel atlasUV quadBounds quadUV quadFill quadStroke quadShape quadMaterial)
+for stage in vertex fragment; do
+    options=("${includes[@]}" -entry "${stage}Main" -stage "$stage")
+    "$compiler" "$source_file" -DPETAFAB_WEBGPU=1 "${options[@]}" -target wgsl -o "$stage_dir/$stage.wgsl"
+    "$compiler" "$source_file" -DPETAFAB_WEBGL=1 "${options[@]}" -target spirv -o "$stage_dir/$stage.spv"
+    direction=out
+    if [[ $stage == fragment ]]; then direction=in; fi
+    names=()
+    for location in "${!varyings[@]}"; do
+        names+=(--rename-interface-variable "$direction" "$location" "${varyings[location]}")
+    done
+    "$cross" "$stage_dir/$stage.spv" --es --version 300 "${names[@]}" --output "$stage_dir/$stage.glsl"
+done
+mv -- "$stage_dir"/{vertex,fragment}.{wgsl,glsl} "$1/"

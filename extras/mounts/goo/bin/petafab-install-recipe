@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Build a local Petafab fixed-pitch page provider from a trusted installed Foil mount."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path[:0] = [str(ROOT / 'extras/x'), str(ROOT / 'x')]
+from eden_mounts import select
+from fixture_sources import materialize
+import test_runner
+
+BUILD = """
+(#bind std (#module std))
+(#import std)
+(#bind opt (#module plangrm))
+(Install opt:compileP6)
+(#bind src (#module foil-source))
+(#bind fixture (#module foil-test-context))
+(#bind driver (#module foil-new-env))
+(#bind reef (#module reef))
+(define (readn n)
+  (define packet (Input n))
+  (define size (Div (Dec (Bits packet)) 8))
+  (If (Eq size 0) (Throw "page input closed")
+    (Add (reef:bignat-to-text packet)
+         (If (Eq size n) 0 (Lsh (readn (Sub n size)) (Mul size 8))))))
+(define (serve fn)
+  (define message (readn 16))
+  (define base 4294967296)
+  (define answer (fn (Mod message base) (Mod (Rsh message 32) base)
+                     (Mod (Rsh message 64) base) (Rsh message 96)))
+  (Seq (Output (Set 32 (Bytes answer))) (Seq (Print answer) (serve fn))))
+(define (start held args)
+  (Seq (Print "GPR1") (Seq (Print (PinHash held)) (serve (Unpin held)))))
+(define (install _)
+  (define module __MODULE__)
+  (define built (src:compile (fixture:files 0 [module]) 0 module))
+  (define subject (driver:perc-subject (_1 built)))
+  (define held (driver:source-entry-val __ENTRY__ subject))
+  (define program (Pin (start held)))
+  (If (IsPin held)
+    (Seq (Save program) (Seq (Print (PinHash program)) (Print (PinHash held))))
+    (Throw "Foil provider is not pinned")))
+(#run (install 0))
+"""
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('mount')
+    p.add_argument('module')
+    p.add_argument('namespace')
+    p.add_argument('entry')
+    p.add_argument('--abi', choices=('goo-fixed-pitch-page-v1', 'goo-fixed-pitch-template-v1'),
+                   default='goo-fixed-pitch-page-v1', help='page representation declared by the publisher')
+    p.add_argument('--wisp', default=os.environ.get('WISP') or shutil.which('wisp'))
+    p.add_argument('--output', type=Path, default=Path(os.getenv('PETAFAB_RECIPE_DIR', ROOT/'.check/petafab-recipes')))
+    args = p.parse_args()
+    if not args.wisp:
+        p.error('set WISP or supply --wisp')
+    program = Path(args.wisp).resolve()
+    mounts = select(ROOT/'extras', [args.mount])
+    selected = next(m for m in mounts if m.name == args.mount)
+    if args.module not in selected.manifest['modules'] or not all(
+            re.fullmatch(r'[a-zA-Z0-9_]+', field) for field in (args.namespace, args.entry)):
+        p.error('supply a named Foil module in the selected local mount and a declaration path')
+    args.output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='petafab-foil-build-') as tmp:
+        work = Path(tmp)
+        materialize(ROOT, ROOT/'extras', work/'src', {m.name for m in mounts}, native_tests=True)
+        test_runner.copy_template(test_runner.stage(str(program), False, 300), work/'snap')
+        script = BUILD.replace('__MODULE__', json.dumps(args.module)).replace(
+            '__ENTRY__', '[' + ' '.join(map(json.dumps, (args.namespace, args.entry))) + ']')
+        (work/'src/install-page.rvr').write_text(script)
+        result = subprocess.run([program, '--file-root', str(work/'src'), 'snap', 'root', '_', 'install-page.rvr'],
+                                cwd=work, stdin=subprocess.DEVNULL, capture_output=True)
+        data = result.stdout
+        if result.returncode or len(data) != 66 or data[32] != 1 or data[-1] != 1:
+            raise RuntimeError('Compiling the page recipe failed:\n' + result.stderr[-2600:].decode(errors='replace'))
+        wrapper, digest = data[:32].hex(), data[33:-1].hex()
+        # enki bundle verifies and emits the reachable compiled closure by atomic rename.
+        target = args.output.resolve() / digest
+        subprocess.run([program.with_name('enki'), 'bundle', '--store', work/'snap',
+                        '--entry', wrapper, '-o', target], check=True)
+        print(json.dumps(dict(pin=digest, abi=args.abi, executable=str(target))))
+
+
+if __name__ == '__main__':
+    main()

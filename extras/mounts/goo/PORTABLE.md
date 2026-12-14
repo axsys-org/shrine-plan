@@ -102,6 +102,7 @@ still requires the regular verified import and asset revision update.
 | `button` | None; activation comes from the control binding |
 | `textbox` | `value`, `editable:true`, `multiline:false` |
 | `slider` | `value`, `editable:true`, `multiline:false`, `range:{minimum:0,maximum,value}` |
+| `checkbox`, `switch` | `checked` (boolean), `value` (`"true"` or `"false"`, also `"mixed"` on checkboxes), `editable:true`, `multiline:false` |
 | `colorwell` | `value`, `editable:true`, `multiline:false`; opaque sRGB, no range |
 | `image` | None; covers image, avatar, presence and media presentations |
 | `progressbar` | `range:null` when no semantic value exists, otherwise `{minimum:0,maximum,value}` |
@@ -115,6 +116,92 @@ no override; in that case the numeric range value is zero for positioning
 only. A color is `#RRGGBB` (case insensitive) or `""`. Clients must preserve
 the distinction between inherited, explicit zero, and explicit black. Plain
 and rich text inputs keep their existing contracts.
+
+Foil callers can build the same primitive with
+`goo_gui/integer_slider id label maximum override`, where `override` is a
+`maybe[nat]`. Preparation retains the original string and publishes the range
+alongside it. Explorer offers a range input and a **Default** checkbox. Petafab
+draws a track and thumb from the prepared box. A hollow thumb indicates an
+inherited value. In Petafab, drag or use the arrow keys for one step,
+Home/End for the endpoints, and Page Up/Down for a tenth of the range
+(at least one step). Delete, Backspace, or a secondary click restores the
+inherited value. A bound action collects the draft. For example, pressing
+Home on an inherited slider submits `"0"`, while clearing it submits `""`.
+
+`goo_gui/checkbox id label checked` and `goo_gui/switch id label checked`
+construct controlled boolean inputs. In Grove, use
+`input(%/enabled, "switch", {[label]: "Live preview"})` with a plain string
+slot holding `"true"` or `"false"`. A click or Space toggles the local draft.
+The displayed Save binding submits the canonical string alongside other
+inputs. The prepared `checked` property is an optional protobuf field (8).
+Older nodes omit it and retain their existing encoding. A mixed checkbox has
+`checked:false` and `value:"mixed"`. Explorer reflects this value in the
+native checkbox’s `indeterminate` property. A switch accepts binary values.
+
+To build a group, import `goo_app/gui` and supply stable control IDs. This
+Foil expression constructs a group with one of two tracks checked.
+
+```foil
+| goo_mixed/make "tracks/all" "All tracks" .true
+  [(goo_mixed/child "tracks/drums" "Drums" .true .true)
+   (goo_mixed/child "tracks/bass" "Bass" .false .true)]
+```
+
+The constructor returns `.none` for empty or duplicate IDs. Labels can repeat.
+For a constructed `state`, `goo_gui/mixed_checkbox_group "track-list" state`
+produces a Goo column using those IDs and labels. Give the column its own ID.
+`goo_mixed/controls state` supplies the same ordered controls and their enabled
+flags. For a view with input bindings, `goo_gui/mixed_checkbox_surface id state slot_for`
+returns the visible tree and ordered bindings including disabled controls. The
+caller maps each ID to its application input slot through `slot_for`. Bind the enabled IDs to `goo_mixed/activate state id` for a click or
+Space, or to `goo_mixed/input state id value` when the host already supplies
+an absolute value. Dispatch exactly one action per activation. Absolute
+`"true"` and `"false"` requests can be retried. The parent aggregates enabled
+children and leaves disabled values intact. A group with no eligible children
+has a disabled parent. [Group implementation](mixed_checkbox.foil) ·
+[All files and All layers examples](mixed_checkbox_demo.foil) ·
+[Foil preparation and state tests](mixed_checkbox_tests.foil)
+
+For a Petafab scene, import `goo_app/checkbox_paint`. Pass the surface, the
+parent control ID and the available width to `goo_checkbox_paint/prepare`.
+Keep the resulting choices while the group’s structure, bindings, labels and
+enabled flags hold. For each value change, call `goo_checkbox_paint/group prepared state place`.
+Your `place` function takes a depth and a row index and returns `goo_paint/bounds`.
+The group reads values by bound ID and paints the rows in prepared view order.
+The row is the click target. The keyboard focus ring belongs to the indicator.
+The gallery supplies the card and indentation, so another pane can give the
+same choices different bounds. [Prepared bindings](checkbox_paint.foil) · [Checkbox appearance](checkbox_items.foil) ·
+[Shared paint items](petafab_paint.foil) · [Gallery layout](mixed_checkbox_renderer.foil)
+
+`goo_gui/progress id label completed total` constructs a read-only bar with
+a named semantic range. Use whole counts, for example
+`goo_gui/progress "index-progress" "Files indexed" 25 100`. It returns
+`.none` for a zero total, a count above the total, or a total above
+9,007,199,254,740,991. Both endpoints are supported. Petafab draws the fill
+and track in one rounded rectangle with a color stop at the prepared fraction.
+
+Run the native event replay and Chromium binding replay from the Shrine root.
+Add `--wayland` to the first command for screenshots and a pixel check on a
+private Sway seat. The capture uses the built Petafab renderer, wtype, grim
+and ImageMagick.
+
+```sh
+python3 extras/mounts/goo/scripts/check_gui_slider.py --out .check/petafab-gui/slider
+node extras/mounts/goo/scripts/check_slider_browser.mjs .check/petafab-gui/slider/fixture.json ../mash
+```
+
+To compare keyboard activation with the [GPUI Kit fixture](scripts/bench-gpui-input/README.md),
+build both renderers and the Wayland input probe. The harness measures Space
+down to the first compositor capture showing the checked or restored indicator.
+It verifies the focused unchecked image before sampling, uses the same 12×12
+pixel crop for both hosts, and alternates host order across trials.
+
+```sh
+python3 extras/mounts/goo/scripts/check_gui_slider.py \
+  --prepared-fixture .check/petafab-gui/slider/fixture.json \
+  --toggle-probe /tmp/petafab-input-probe --kit-reference "$KIT_REFERENCE" \
+  --hz 240 --pairs 100 --warmups 12 --trials 4 --out .check/petafab-gui/kit-checkbox
+```
 
 Names match the existing HTML intent: inputs and progress bars use the explicit
 nonempty config label or slot; image-like primitives use the explicit label,
@@ -146,6 +233,94 @@ replaces only the selected rule in memory for that preparation. Publish is
 an ordinary action targeting the rule record, with the normal expected
 version and invocation receipt. A fresh preparation in any app sees the new
 defaults. Publishing does not push a replacement into a mounted editor.
+
+## Fixed-pitch pane publication
+
+A Foil publisher can serve a version-1 `fixed-pitch-pane` as its entry or
+include that descriptor as a child in a published Petafab pane description.
+Supply a stable `id`, immutable `revision`, integer `count`, `pitch`,
+`height`, `overscan`, and a same-origin `page` path. Optional `params` are
+string query arguments and `initialOffset` is a scroll offset in CSS pixels.
+The host adds `width`, `height` and `offset` to each page request. Call
+`goo_virtual/viewport` and `goo_virtual/page win width revision row_at inputs_at`.
+The latter runs ordinary Goo preparation and returns the window bounds plus
+each mounted row's key, index, content-space origin, display and editable
+node IDs. Give the publisher a new revision when the key ordering, data or
+bindings change. Give sibling occurrences distinct keys when mounting the
+same source twice. Petafab includes the parent publication and occurrence
+path in each nested pane's editor identity. [Ledger publisher](../virtual-ledger/mount.foil) · [Host and nested pane checks](host/test_virtual_pane.py)
+
+A pane whose rows can be derived from a local recipe may include a
+`localRecipe` field. `goo_virtual/published_recipe` takes a mount, module,
+namespace, entry name and a typed Foil pin. Its version-1 ABI,
+`goo-fixed-pitch-page-v1`, accepts `count width height offset` as naturals
+and returns a string containing the same page JSON as the HTTP endpoint.
+The descriptor carries the lowercase, wire-order SHA-256 from
+`PinHash` of the compiled recipe. A local installation can resolve that
+identity to previously admitted code. Changing a dependency of the
+compiled recipe changes its identity. The ordinary page route remains
+available to clients without that installation. A provider that reads a
+live record must also supply the record data and matching revision before
+its rows can be prepared locally. [Ledger recipe](../virtual-ledger/recipe.foil)
+
+`goo_virtual/published_template_recipe` publishes an installed pin with ABI
+`goo-fixed-pitch-template-v1` and the same four natural arguments. Before the
+first page, the host calls the pin with `0 0 0 0` to read its prepared row
+template. The response has `slots` and an ordered `fragments` array. Strings
+hold literal JSON and positive integers select one-based whole-value slots.
+For ordinary positive viewport widths the pin returns the usual page envelope.
+Each entry in `rows` is a fixed-length array of JSON bindings. Substituting
+these values produces the row's full display, stable key and input bindings.
+The ledger derives its template from one Goo-prepared textbox. The host
+retains the template for the installed pin's lifetime. [Template compiler](application_json.foil)
+
+A regular source may also include an `indexed` plan in the discovery reply.
+It declares the source `revision`, `pitch`, `overscan`, and one binding term
+per slot. The terms `["index"]`, `["top"]`, and `["width"]` supply the
+zero-based row index, its absolute content origin in CSS pixels, and the
+viewport's CSS width. `["formatIndex", base, prefix, suffix]` formats the
+nonnegative integer `index + base` in decimal between two strings. A host
+that admits the plan can bind a freshly requested window immediately.
+The same Foil pin evaluates the terms and serves compact pages to hosts that
+use per-window calls. The ordinary HTTP route still runs full Goo layout.
+[Foil binding terms](virtual_list.foil) · [Published ledger plan](../virtual-ledger/recipe.foil)
+
+Petafab resolves installed recipes from a trusted directory by ABI and
+pin. An indexed template takes one discovery call over an anonymous pipe.
+The driver closes that evaluator before painting and binds later windows in
+memory. A dynamic recipe can continue using a private GPR1 pipe. Without
+a matching installation the driver uses the published HTTP page route.
+Each pane retains four prepared windows, its own focused editor and changed
+drafts. The renderer clips painting and hit testing to the row and pane.
+A changed recipe pin creates a new pane identity.
+[Foil host](workspace_host.foil) · [Native driver](host/workspace.cpp)
+
+On Linux the launcher defaults to `PL_HEAP_HUGE=0` for Enki. An explicit
+setting in the launching environment takes precedence. The native workspace
+starts with two 256 KiB semispaces. Its [Linux build](host/session.nix)
+keeps those pages available for reuse between collections to avoid repeated
+minor faults. Larger heaps and the gallery retain Enki's usual discard policy.
+
+Set `PL_CODE_STATS=1 PL_JIT_STATS=1` when launching a native workspace to
+check the installed viewport code and native execution counts. The packaged
+P6 laws load before the first viewport call, so Enki can report zero laws
+compiled at runtime even with a bytecode entry. For differential checks
+use `PL_JIT=0` for bytecode only or `PL_NO_BYTECODE=1` for the interpreter.
+Unset these variables for normal timing runs.
+
+`--page-report FILE` or `PETAFAB_PAGE_REPORT=FILE` enables per-event JSONL
+measurements. `transport` is `in-process` and `replyBytes` is zero.
+`pageSource` selects the provider, `recipePin` identifies the publication and
+`cacheHit` records whether the pane reused a prepared window. On a miss,
+`localRecipeNs` or `pageFetchNs` includes obtaining, validating and preparing
+the rows. Both are zero on a hit. `prepareNs` covers the workspace viewport
+call and projection of the positioned items. The monotonic timestamps
+`providerStartNs - prepareStartNs` measures placement including the native
+argument and result checks. `foilCalls` counts calls to a local row recipe
+only. An indexed view still evaluates the Foil viewport when that count is
+zero. The renderer records entry and return in its own page trace.
+The [trace joiner](scripts/summarize_virtual_page_trace.py) also accepts
+older captures that include socket timing fields.
 
 ## Explorer control bindings
 
@@ -331,7 +506,7 @@ and whitespace. The SVG witness uses the emitted foreground. Native tests cover
 patch body/offer identity joins, movement/connection content, captures, invisible
 controls, installed host metadata, and hosted-session admission.
 
-Run:
+Run the profile and Explorer checks from the Shrine root.
 
 ```sh
 python3 extras/mounts/goo/scripts/test-sync-mash-profile.py
@@ -340,104 +515,22 @@ WISP=/path/to/locked/wisp python3 extras/x/check --mount explorer --mount patch-
 node --test extras/mounts/explorer/tests/*.test.cjs
 ```
 
-Historical validation on the pre-main branch (October 5, 2026) passed with the repository's locked Wisp runtime:
-640 native checks, 8 profile integrity tests, 71 browser JavaScript tests,
-14 Chromium/SVG fixtures (79 boxes and 48 explicit lines), and the production-P6
-application gate (10 scenarios, 99 render responses, one deliberate save). The
-live gate checks portable bindings and trusted host metadata as well as existing
-editing, composition, delayed-response, topology and hydration behavior.
+For Petafab, run the [Foil and gallery checks](README.md#verify-goobase).
+Clients can use these descriptors for paint, patch bodies and configured host
+operations. Each host still owns accessibility, IME, focus, gestures and session
+lifetime. Reject unsupported descriptor versions before painting or dispatching.
 
-A UIKit consumer can now replace duplicated palette/shape and label decisions
-with these descriptors, build patch bodies without parsing HTML, and discover
-configured host operations from JSON. Native painting, accessibility mapping,
-IME, focus, gestures and session behavior remain consumer work. Optional fields
-allow older servers to be detected explicitly; clients claiming this descriptor
-contract should reject unsupported descriptor versions rather than silently
-substitute guessed appearance or action semantics.
+Use `snapshot.recipePublication` to track the lifetime of a declaration.
+Freeze the global `snapshot.publication` token when invoking an action.
+Clients that only have the global token may guard a refresh after an unrelated
+declaration changes. Workspace navigation uses `workspace-session`, and
+receivers are registered under `/sys/content`.
 
-Main also emits `snapshot.recipePublication` for declaration lifetime, separately
-from global `snapshot.publication` used for action admission. Native consumers
-that fall back to global publication remain conservative but may unnecessarily
-guard a refresh after an unrelated declaration changes. Action invocations must
-still freeze the global publication token.
-
-## Main-port verification — October 19, 2026
-
-Ported from the working tree based on `a1a2bb4` onto main `f373423`.
-The stored workspace allocator, newer inspection/documentation/tree paths,
-patch queries, dynamic populations and presentation frames are retained.
-The receiver registry uses `/sys/content`; host descriptors use the new
-`workspace-session` navigation kind rather than advertising the obsolete
-synthetic-subject behavior. `select` is currently generated by server code;
-this port does not add a Grove authoring constructor for it.
-
-Final verification:
-
-- Native mount contracts pass. Final native suite runs pass 905 assertions:
-  web 135, Explorer 599, patch demo 4, moodboard 43, playground 124. Explorer was
-  rerun after correcting a test that attempted to author `patch_select` in Grove.
-- Profile integrity: 8 tests; prepared contract: 15 assertions. Chromium with
-  scripts disabled: 14 fixtures, 79 boxes, 48 explicit lines; SVG advances match.
-- Explorer JavaScript: 86 tests pass.
-- Disposable production browser gate: 10 scenarios, 103 real render responses,
-  one deliberate action. Includes stored-session host metadata and native editing.
-- Rust/egui: 27 deterministic tests and strict Clippy pass; disposable save/reread,
-  dirty resize, two-tab ownership, delayed/unknown outcomes, exact retry and stale
-  response integration passes (15.42 seconds). The macOS app also saved and
-  displayed the persisted reread from this server and inspected its binding.
-
-### Rendering performance follow-up (2026-10-19)
-
-The earlier 38.06-second port / 12.549-second main observations mixed compiler
-cache states. A fresh process is not necessarily a cold compiler: P6 code and
-signature memoization persist across processes. The earlier 0.848-second second
-render did not reproduce in the matched small-editor fixture.
-
-The paint generator now selects varying recipe fields and constructs the common
-JSON envelope once, sharing nested paint values locally. Generated `profile.foil`
-shrinks from 38,381 to 21,801 bytes and from 214 to 51 JSON object constructor
-sites. The CSS-derived values, profile identity, prepared geometry, semantics,
-and control authority are unchanged. Eight complete HTTP response bodies at
-640, 420, and 800 CSS px match the original port byte-for-byte.
-
-Matched measurements used the pinned Wisp runtime and P6, the disposable egui
-note fixture, `PL_CODECACHE=0`, and fresh namespaces. Startup completed before
-requests were timed; measurements ran serially with the other servers idle and
-verification jobs finished. Warm values are medians of four identical requests.
-
-| Implementation | First render, shared caches disabled | Warm median |
-| --- | ---: | ---: |
-| Main `f373423` | 81.124 s | 140 ms |
-| Original port `fd7ef90` | 88.036 s | 154 ms |
-| Shared paint builder | 82.185 s | 155 ms |
-
-The cold overhead above main falls from 6.912 to 1.062 seconds. Steady-state
-throughput is essentially unchanged by this optimization. A separate first-use
-probe with the normal development cache took 7.751 seconds; a fresh process
-with already cached original-port code took 0.235 seconds. These normal-cache
-first-use samples have different cache populations and are not a controlled
-before/after speedup claim. The end-to-end benchmark script then measured a
-fresh optimized server with the populated cache: 0.198 seconds for its first
-HTTP render and a 0.155-second warm median (63.101 seconds of server startup,
-measured separately). A separate runtime trace showed long lazy compiler
-spans and hit its 150-second read deadline; it is excluded from the timing table.
-
-A completely cold P6 runtime remains slow on main too. The browser gate retains
-its 120-second first-read allowance; the egui client retains its 120-second
-render deadline and 20-second action/status deadline.
-
-Follow-up verification passes: 9 profile integrity tests, all 36 compiled paint
-recipes against the CSS resolver, 15 prepared assertions, Chromium/SVG parity
-for 14 fixtures (79 boxes, 48 explicit lines), 777 web/Explorer/moodboard
-assertions plus 2 mount-contract checks, and the disposable egui edit/save,
-dirty resize, hidden completion, unknown outcome, receipt, exact retry, stale
-response, and guarded-removal integration (14.91 seconds).
-
-The egui checkout's `scripts/benchmark-render.py` reproduces the cache-disabled
-comparison using disposable fixtures and archived revisions without changing a
-checkout. It saves timings and exact received responses, separates startup from
-rendering, and offers `--warm-cache` for normal development-cache measurements.
-
+When comparing render times, record the compiler cache state separately from
+the namespace and process lifetime. P6 code and signature caches can survive
+process restarts. Use the same Wisp build and fixture, finish startup before
+timing requests and verify response content. For a cache-disabled run set
+`PL_CODECACHE=0` and report first and repeated requests separately.
 
 ## Read-only portable Values
 

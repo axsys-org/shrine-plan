@@ -1,0 +1,185 @@
+- goo_app/application_json
+- goo_app/compile
+- goo_app/prepared
+
+' Fixed row pitch and scroll offsets are CSS pixels. Indices are absolute
+' indices into the caller's current order, and end is exclusive.
++ goo_virtual
+  + window
+    : count=nat offset=nat height=nat pitch=nat first=nat end=nat leading=nat trailing=nat
+  + viewport
+    \ count=nat offset=nat height=nat pitch=nat overscan=nat
+    ^ maybe[goo_virtual/window]
+    ? (eq pitch 0) .none
+    = total (mul count pitch)
+      limit (sub total height)
+      scroll (? (gt offset limit) limit offset)
+      at (div scroll pitch)
+      first (? (eq height 0) at (sub at overscan))
+      after (div (add (add scroll height) pitch.dec) pitch)
+      end (? (eq height 0) at (? (gt (add after overscan) count) count (add after overscan)))
+    | ./some (goo_virtual/window count scroll height pitch first end (mul first pitch) (mul (sub count end) pitch))
+  + reveal
+    ' Return the nearest scroll offset that shows the whole target. If a row
+    ' is taller than the viewport, align its start. An empty viewport cannot reveal.
+    \ win=goo_virtual/window index=nat
+    ^ maybe[nat]
+    ? ((ge index win.count) || (eq win.height 0)) .none
+    = top (mul index win.pitch)
+      bottom (add top win.pitch)
+    ? ((gt win.pitch win.height) || (lt top win.offset)) (./some top)
+    ? (gt bottom (add win.offset win.height)) (./some (sub bottom win.height))
+    | ./some win.offset
+  + key_lt
+    \ a=str b=str
+    ^ bool
+    ? (eq a.len b.len) (lt (str/to_atom a) (str/to_atom b))
+    | lt a.len b.len
+
++ goo_page_cache
+  + page
+    : key=row[nat] slot=nat
+  + visit
+    : pages=row[goo_page_cache/page] hit=bool
+  + touch
+    ' Move a hit to the front. A miss claims the next unused slot, then
+    ' the back slot once full. Never inspect a key beyond the first match.
+    \ pages=row[goo_page_cache/page] key=row[nat]
+    ^ goo_page_cache/visit
+    = n pages.len
+      a pages.at(0)
+      b pages.at(1)
+      c pages.at(2)
+      d pages.at(3)
+      fresh (goo_page_cache/page key (? (eq n 4) d.slot n))
+    ? (eq n 0) (goo_page_cache/visit [fresh] .false)
+    ? (equal[row[nat]] key a.key) (goo_page_cache/visit pages .true)
+    ? (eq n 1) (goo_page_cache/visit [fresh a] .false)
+    ? (equal[row[nat]] key b.key)
+      | goo_page_cache/visit (? (eq n 2) [b a] (? (eq n 3) [b a c] [b a c d])) .true
+    ? (eq n 2) (goo_page_cache/visit [fresh a b] .false)
+    ? (equal[row[nat]] key c.key)
+      | goo_page_cache/visit (? (eq n 3) [c a b] [c a b d]) .true
+    ? (eq n 3) (goo_page_cache/visit [fresh a b c] .false)
+    ? (equal[row[nat]] key d.key) (goo_page_cache/visit [d a b c] .true)
+    | goo_page_cache/visit [fresh a b c] .false
+
++ goo_gui
+  + virtual_row
+    : index=nat top=nat node=goo/visible
+  + virtual_rows
+    ' row_at supplies a stable record key as the returned root node ID. Reject
+    ' duplicate or empty keys in the mounted window before binding any rows.
+    \ win=goo_virtual/window row_at={\ nat}goo/visible
+    ^ maybe[row[goo_gui/virtual_row]]
+    % index=nat win.first seen=mop[str nat goo_virtual/key_lt] (mop/empty) out=list[goo_gui/virtual_row] .nil
+    ^ maybe[row[goo_gui/virtual_row]]
+    ? (ge index win.end) (./some out.row.rev)
+    = node (row_at index)
+      key node.node_id.text
+    ? ((eq key.len 0) || seen.has(key)) .none
+    | _ index.inc seen.put(key index) out.cons((goo_gui/virtual_row index (mul index win.pitch) node))
+  + prepared_virtual_row
+    : index=nat top=nat key=str display=goo_prepared/result
+  + prepare_virtual_rows
+    ' Each row uses standard Goo preparation at the requested width. Paint its
+    ' display at top minus window.offset and clip it to the row and viewport.
+    \ win=goo_virtual/window width=goo/scalar scale=goo/scalar rtl=bool row_at={\ nat}goo/visible
+    ^ maybe[row[goo_gui/prepared_virtual_row]]
+    < rows (goo_gui/virtual_rows win row_at)
+    % i=nat 0 out=list[goo_gui/prepared_virtual_row] .nil
+    ^ maybe[row[goo_gui/prepared_virtual_row]]
+    ? (eq i rows.len) (./some out.row.rev)
+    = row rows.at(i)
+      tree (goo_compile/semantic .true (./some row.node))
+    > (./ok display) (goo_prepared/prepare tree width scale rtl) .none
+    | _ i.inc out.cons((goo_gui/prepared_virtual_row row.index row.top row.node.node_id.text display))
+
++ goo_virtual
+  + page_fields
+    \ win=goo_virtual/window width=nat revision=str
+    ^ row[jkv]
+    | [(jkv "version" (goo_codec/number 1)) (jkv "revision" (json/str revision)) (jkv "count" (goo_codec/number win.count))
+      (jkv "pitch" (goo_codec/number win.pitch)) (jkv "width" (goo_codec/number width))
+      (jkv "height" (goo_codec/number win.height)) (jkv "offset" (goo_codec/number win.offset))
+      (jkv "first" (goo_codec/number win.first)) (jkv "end" (goo_codec/number win.end))]
+  + page
+    ' A published rank-addressable source supplies rows and names which prepared
+    ' inputs own local drafts. The page contains no data for omitted rows.
+    \ win=goo_virtual/window width=nat revision=str row_at={\ nat}goo/visible inputs_at={\ nat}row[str]
+    ^ maybe[json]
+    < prepared (goo_gui/prepare_virtual_rows win (goo_fp/integer width) (goo_fp/integer 1) .false row_at)
+    = encode
+        \ item=goo_gui/prepared_virtual_row
+        ^ maybe[json]
+        < display (goo_prepared/encode item.display)
+        | ./some (json/obj [(jkv "index" (goo_codec/number item.index)) (jkv "top" (goo_codec/number item.top))
+          (jkv "key" (json/str item.key)) (jkv "display" display)
+          (jkv "inputs" (json/arr (inputs_at item.index).map((\ id=str (json/str id)))))])
+    < rows (prepared.stream.traverse_maybe(encode))
+    | ./some (json/obj (goo_virtual/page_fields win width revision).snoc((jkv "rows" (json/arr rows.row))))
+  + encode_rows
+    ' Rows are pre-encoded by the installed Foil recipe at absolute ranks.
+    \ win=goo_virtual/window width=nat revision=str row_at={\ nat}str
+    ^ str
+    = fields (goo_virtual/page_fields win width revision).map((\ item=jkv (str/cat_all [(goo_app_json/quote item.k) ":" (goo_app_json/encode item.v)])))
+      rows=row[str]
+        % i=nat win.first out=list[str] .nil
+        ? (ge i win.end) out.row.rev
+        | _ i.inc out.cons((row_at i))
+    | str/cat_all ["{" (str/join "," fields) "," (goo_app_json/quote "rows") ":[" (str/join "," rows) "]}"]
+  + index_binding
+    ' An indexed source can declare each varying part of a prepared row.
+    & goo_virtual/index_binding/index goo_virtual/index_binding/top goo_virtual/index_binding/width goo_virtual/index_binding/format_index
+    + index
+      :
+    + top
+      :
+    + width
+      :
+    + format_index
+      : base=nat prefix=str suffix=str
+    + describe
+      \ binding=goo_virtual/index_binding
+      ^ json
+      ? binding
+       > ./index (json/arr [(json/str "index")])
+       > ./top (json/arr [(json/str "top")])
+       > ./width (json/arr [(json/str "width")])
+       > (./format_index base prefix suffix)
+        | json/arr [(json/str "formatIndex") (goo_codec/number base) (json/str prefix) (json/str suffix)]
+    + value
+      \ index=nat pitch=nat width=nat binding=goo_virtual/index_binding
+      ^ json
+      ? binding
+       > ./index (goo_codec/number index)
+       > ./top (goo_codec/number (mul index pitch))
+       > ./width (json/real (str/cat_all [width.show ".0"]))
+       > (./format_index base prefix suffix)
+        | json/str (str/cat_all [prefix (add index base).show suffix])
+  + indexed_rows
+    : revision=str pitch=nat overscan=nat bindings=row[goo_virtual/index_binding]
+    + describe
+      \ plan=goo_virtual/indexed_rows fragments=row[goo_app_json/fragment]
+      ^ str
+      = terms (json/arr plan.bindings.map(goo_virtual/index_binding/describe))
+        indexed (json/obj [(jkv "revision" (json/str plan.revision)) (jkv "pitch" (goo_codec/number plan.pitch))
+          (jkv "overscan" (goo_codec/number plan.overscan)) (jkv "bindings" terms)])
+        fields (goo_app_json/template_fields plan.bindings.len fragments)
+      | goo_app_json/encode (json/obj fields.snoc((jkv "indexed" indexed)))
+  + published_recipe
+    ' Names an installed Foil program. Its pin commits to the implementation
+    ' and all transitive code and constants used to produce the page.
+    \ mount=str module=str namespace=str entry=str recipe=pin[{\ nat nat nat nat}str]
+    ^ json
+    | goo_virtual/recipe_descriptor "goo-fixed-pitch-page-v1" mount module namespace entry recipe
+  + published_template_recipe
+    \ mount=str module=str namespace=str entry=str recipe=pin[{\ nat nat nat nat}str]
+    ^ json
+    | goo_virtual/recipe_descriptor "goo-fixed-pitch-template-v1" mount module namespace entry recipe
+  + recipe_descriptor
+    \ abi=str mount=str module=str namespace=str entry=str recipe=pin[{\ nat nat nat nat}str]
+    ^ json
+    | json/obj [(jkv "version" (goo_codec/number 1)) (jkv "abi" (json/str abi))
+      (jkv "pin" (json/str (bar/to_hex (PinHash recipe)))) (jkv "mount" (json/str mount))
+      (jkv "module" (json/str module)) (jkv "namespace" (json/str namespace)) (jkv "entry" (json/str entry))]

@@ -93,7 +93,7 @@ class MountTests(unittest.TestCase):
         self.assertEqual(select(self.root, []), [])
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
-    def test_descriptor_bytes_and_named_fields(self):
+    def test_native_mount_descriptor_and_opaque_helm(self):
         import test_runner as runner
         bag = self.bag('example', modules={'example': 'main.foil'}, pinned_modules=['example'],
                        http={'module': 'example', 'entry': ['example', 'http']},
@@ -106,32 +106,14 @@ class MountTests(unittest.TestCase):
         work = self.root / 'worker'
         template = Path(os.environ['TEST_TEMPLATE']) if os.environ.get('TEST_TEMPLATE') else runner.stage(os.environ['WISP'], False, 60)
         runner.copy_template(template, work / 'snap')
-        script = '\n'.join([
-            '(#bind std (#module std))', '(#import std)',
-            '(#bind reef (#module reef))',
-            '(#bind newtype (#module newtype))', '(#import newtype)',
-            '(#bind eden (#module eden))',
-            '(define MountSpec eden:MountSpec)',
-            '(define MountHook eden:MountHook)',
-            '(define spec (_0 ' + runtime_literal(specs) + '))',
-            '(define stripped (MountSpec.=host-arguments [] spec))',
-            '(define good (And (Eq (Sz spec) 16)',
-            '  (And (Eq (MountSpec.manifest spec) (reef:read-text-file "expected.json"))',
-            '  (And (Equal (MountSpec.name spec) "example")',
-            '  (And (Equal (MountHook.module (MountSpec.http spec)) "example")',
-            '  (And (Equal (MountHook.entry (MountSpec.http spec)) ["example" "http"])',
-            '  (And (Equal (MountSpec.terminal spec) 0)',
-            '  (And (Equal (MountSpec.pinned-modules spec) ["example"])',
-            '  (And (Equal (MountSpec.host-arguments stripped) [])',
-            '       (Equal (MountSpec.=host-arguments ["session token"] stripped) spec))))))))))',
-            '(print (If good "MOUNT-ENCODING-PASS" "MOUNT-ENCODING-FAIL"))',
-            '(print "TEST-RUN-DONE")', ''])
-        code, complete, _ = runner.run_process([os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_'], work, script, 60)
+        fixture = Path(__file__).with_suffix('.rvr').read_text()
+        script = fixture + f'\n(#run (check (_0 {runtime_literal(specs)})))\n'
+        command = [os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_']
+        code, complete, _ = runner.run_process(command, work, script, 60)
         log = (work / 'out.log').read_text()
-        self.assertEqual(code, 0, log)
         self.assertTrue(complete, log)
-        self.assertIn('"MOUNT-ENCODING-PASS"', log)
-        self.assertNotIn('"MOUNT-ENCODING-FAIL"', log)
+        self.assertEqual(code, 0, log)
+        self.assertIn('"EDEN-MOUNT-ABI-PASS"', log)
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native handoff check requires WISP')
     def test_run_handoff_preserves_the_programs_saved_root(self):
@@ -276,6 +258,10 @@ class MountTests(unittest.TestCase):
         self.assertEqual(spec[13], ['apps/terminal_demo/cli', ['terminal', 'main']])
         launcher = Path(__file__).with_name('eden')
         for flags, error in ((['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
+                             (['--repl', '--foil-repl'], 'not allowed with argument'),
+                             (['--terminal', 'terminal-demo', '--foil-repl'], 'mutually exclusive'),
+                             (['--foil-repl', '--check'], 'cannot be combined'),
+                             (['--world', str(self.root / 'world'), '--foil-repl'], 'currently supports HTTP'),
                              (['--world', str(self.root / 'world'), '--terminal', 'terminal-demo'], 'currently supports HTTP'),
                              (['--world', str(self.root / 'world'), '--wire-port', '8679'], 'currently supports HTTP'),
                              (['--', 'unexpected'], 'require --terminal')):

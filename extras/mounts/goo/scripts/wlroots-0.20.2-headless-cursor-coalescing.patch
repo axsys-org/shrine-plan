@@ -1,0 +1,148 @@
+--- a/include/backend/headless.h
++++ b/include/backend/headless.h
+@@ -22,9 +22,14 @@
+ 
+ 	struct wl_event_source *frame_timer;
+ 	int frame_delay; // ms
++	unsigned cursor_update_depth;
++	bool cursor_wakeup;
+ };
+ 
+ struct wlr_headless_backend *headless_backend_from_backend(
+ 	struct wlr_backend *wlr_backend);
+ 
++void headless_output_cursor_update(struct wlr_output *output, bool begin);
++bool headless_output_defer_cursor_frame(struct wlr_output *output);
++
+ #endif
+--- a/backend/headless/output.c
++++ b/backend/headless/output.c
+@@ -31,6 +31,51 @@
+ 	output->frame_delay = 1000000 / refresh;
+ }
+ 
++/* The first cursor-only wake on an idle virtual output otherwise presents the
++ * cursor, then makes the client's response wait behind the next frame timer.
++ * Collect both if the client responds promptly. A cursor-only move still
++ * presents on its own deadline, even if cursor motion never stops. */
++void headless_output_cursor_update(struct wlr_output *wlr_output, bool begin) {
++	if (!wlr_output_is_headless(wlr_output)) {
++		return;
++	}
++	struct wlr_headless_output *output = headless_output_from_output(wlr_output);
++	if (begin) {
++		++output->cursor_update_depth;
++	} else {
++		assert(output->cursor_update_depth > 0);
++		--output->cursor_update_depth;
++	}
++}
++
++bool headless_output_defer_cursor_frame(struct wlr_output *wlr_output) {
++	if (!wlr_output_is_headless(wlr_output)) {
++		return false;
++	}
++	struct wlr_headless_output *output = headless_output_from_output(wlr_output);
++	if (output->cursor_update_depth == 0) {
++		if (output->cursor_wakeup) {
++			wl_event_source_timer_update(output->frame_timer, 0);
++			output->cursor_wakeup = false;
++		}
++		return false;
++	}
++	if (output->cursor_wakeup) {
++		return true;
++	}
++	/* Leave one millisecond for the compositor at high refresh. Keep the
++	 * cursor's idle latency bounded on slower outputs as well. */
++	int delay = output->frame_delay - 1;
++	if (delay < 1) {
++		return false;
++	}
++	if (delay > 3) {
++		delay = 3;
++	}
++	output->cursor_wakeup = wl_event_source_timer_update(output->frame_timer, delay) == 0;
++	return output->cursor_wakeup;
++}
++
+ static bool output_test(struct wlr_output *wlr_output,
+ 		const struct wlr_output_state *state) {
+ 	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
+@@ -73,6 +118,7 @@
+ 		};
+ 		output_defer_present(wlr_output, present_event);
+ 
++		output->cursor_wakeup = false;
+ 		wl_event_source_timer_update(output->frame_timer, output->frame_delay);
+ 	}
+ 
+@@ -112,6 +158,7 @@
+ 
+ static int signal_frame(void *data) {
+ 	struct wlr_headless_output *output = data;
++	output->cursor_wakeup = false;
+ 	wlr_output_send_frame(&output->wlr_output);
+ 	return 0;
+ }
+--- a/types/output/output.c
++++ b/types/output/output.c
+@@ -8,6 +8,7 @@
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output_layer.h>
+ #include <wlr/util/log.h>
++#include "backend/headless.h"
+ #include "types/wlr_output.h"
+ #include "util/env.h"
+ #include "util/global.h"
+@@ -855,6 +856,10 @@
+ 		return;
+ 	}
+ 
++	if (headless_output_defer_cursor_frame(output)) {
++		return;
++	}
++
+ 	// We're using an idle timer here in case a buffer swap happens right after
+ 	// this function is called
+ 	output->idle_frame = wl_event_loop_add_idle(output->event_loop,
+--- a/types/output/cursor.c
++++ b/types/output/cursor.c
+@@ -12,6 +12,7 @@
+ #include <wlr/util/transform.h>
+ #include "render/color.h"
+ #include "types/wlr_buffer.h"
++#include "backend/headless.h"
+ #include "types/wlr_output.h"
+ 
+ static bool output_set_hardware_cursor(struct wlr_output *output,
+@@ -24,7 +25,9 @@
+ 		return false;
+ 	}
+ 
++	headless_output_cursor_update(output, true);
+ 	wlr_output_update_needs_frame(output);
++	headless_output_cursor_update(output, false);
+ 
+ 	wlr_buffer_unlock(output->cursor_front_buffer);
+ 	output->cursor_front_buffer = NULL;
+@@ -41,7 +44,9 @@
+ 	if (!output->impl->move_cursor(output, x, y)) {
+ 		return false;
+ 	}
++	headless_output_cursor_update(output, true);
+ 	wlr_output_update_needs_frame(output);
++	headless_output_cursor_update(output, false);
+ 	return true;
+ }
+ 
+@@ -145,7 +150,9 @@
+ 		.output = cursor->output,
+ 		.damage = &damage,
+ 	};
++	headless_output_cursor_update(cursor->output, true);
+ 	wl_signal_emit_mutable(&cursor->output->events.damage, &event);
++	headless_output_cursor_update(cursor->output, false);
+ 
+ 	pixman_region32_fini(&damage);
+ }

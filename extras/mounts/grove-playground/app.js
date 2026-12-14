@@ -96,6 +96,9 @@
         b.setAttribute("aria-pressed", value);
     }
     for (const node of main.querySelectorAll("goo-patch-node")) {
+      // The card-wide Select button is also a drag handle. Mash owns the
+      // drag threshold, pointer capture, cancellation and move submission.
+      node.querySelector("button[data-patch-select]")?.toggleAttribute("data-patch-handle", true);
       const record = snapshot?.nodes.find((n) => n.id === node.dataset.key);
       if (record && node.dataset.kind !== record.cardKind)
         node.dataset.kind = record.cardKind;
@@ -373,11 +376,25 @@
     const target = event.detail.find((t) => t.kind === "node");
     if (target) choose(target.node);
   });
+  // Pinned Mash arms a reconnect without asking for compatibility. The
+  // server needs the replaced endpoint to evaluate single-valued ports.
+  main.addEventListener("click", (event) => {
+    const surface = event.target.closest("[data-patch-reconnect]")?.closest("goo-patch");
+    const draft = surface?.gestures.draft;
+    if (!draft?.reconnect || draft.queryId) return;
+    draft.queryId = crypto.randomUUID();
+    surface.emit("goo-patch-query", {
+      kind: "compatibility", from: draft.from, reconnect: draft.reconnect,
+      queryId: draft.queryId, gestureId: draft.id, basis: draft.basis,
+    });
+  });
   main.addEventListener("goo-patch-query-result", (event) => {
     const { request, result } = event.detail;
     if (request.kind !== "create-picker" || !result.pickerHTML) return;
     const surface = event.target;
-    if (!surface.gestures.hasChoice(request.queryId)) return;
+    const { gestures } = surface;
+    if (!(gestures.hasChoice?.(request.queryId) ??
+          gestures.picker?.queryId === request.queryId)) return;
     const dialog = document.createElement("dialog"),
       body = document.createElement("div");
     // This is server-prepared native menu HTML. Choices finish the original captured binding.
@@ -410,12 +427,29 @@
     });
     dialog.showModal();
   });
-  // Accepted outcomes are emitted by the shared Goo action runtime, after admission.
+  // Every inspector form, including automatic routing, writes the same board.
+  // Keep drafts editable while the write settles. A successful projection
+  // replaces the old buttons. Only a rejection can reuse the old bindings.
+  const pendingForms = new Map();
   globalThis.GooActions.subscribeOutcomes((receipt) => {
+    const held = pendingForms.get(receipt.operationId);
+    if (held && receipt.outcome !== "unknown") {
+      pendingForms.delete(receipt.operationId);
+      if (receipt.outcome === "rejected")
+        for (const button of held) button.disabled = false;
+    }
     if (receipt.outcome === "accepted") schedule();
     else syncFilters();
   });
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver((changes) => {
+    for (const { attributeName, target } of changes) {
+      if (attributeName !== "data-goo-invocation" || !target.closest(".goo-native")) continue;
+      const id = target.dataset.gooInvocation;
+      if (!id || pendingForms.has(id)) continue;
+      const held = main.querySelectorAll(".goo-native button:enabled");
+      pendingForms.set(id, held);
+      for (const button of held) button.disabled = true;
+    }
     for (const label of pendingFills.keys()) applyFill(label);
     if (form("Publish revision") && snapshot) offerRevision(snapshot.ready);
     syncChrome();
@@ -424,7 +458,7 @@
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["disabled", "data-render-key", "data-loading-key"],
+    attributeFilter: ["disabled", "data-render-key", "data-loading-key", "data-goo-invocation"],
   });
   window.addEventListener("pagehide", () => {
     observer.disconnect();
@@ -463,7 +497,10 @@
     "input",
     (event) => {
       // Goo also dispatches synthetic input while prefilling bound forms.
-      if (event.isTrusted) cancelLayout("input");
+      if (!event.isTrusted) return;
+      cancelLayout("input");
+      cancelRouting("Routing paused during editing.", false);
+      scheduleRouting();
     },
     { capture: true },
   );
@@ -626,6 +663,12 @@
     const surface = main.querySelector("goo-patch"),
       scene = surface?.installedScene;
     if (!scene || !surface.editable || document.hidden) return;
+    // A receipt can precede the replacement scene by several seconds.
+    // Arrange must capture the binding from that scene, not its predecessor.
+    if (routeJob?.accepted) {
+      if (scene.header.viewSeq < routeJob.accepted) return;
+      routeJob = undefined;
+    }
     const basis = scene.header.layoutRev.replace(
       /:(?:avoid-v1|spline-v2|spline-v3)$/,
       "",
@@ -717,7 +760,7 @@
       routingControls();
       return;
     }
-    const job = { key, worker };
+    const job = { key, worker, viewSeq: scene.header.viewSeq };
     routeJob = job;
     routingStatus.textContent = "Routing edges…";
     routingControls();
@@ -790,7 +833,10 @@
   );
   main.addEventListener(
     "pointerdown",
-    () => cancelRouting("Routing paused during interaction.", false),
+    () => {
+      clearTimeout(routingTimer);
+      cancelRouting("Routing paused during interaction.", false);
+    },
     { capture: true },
   );
   document.addEventListener("pointerup", scheduleRouting, { capture: true });
@@ -806,11 +852,14 @@
         "Routing save outcome unknown; awaiting reconciliation.";
       return;
     }
-    routingStatus.textContent =
-      receipt.outcome === "accepted"
-        ? "Routes saved."
-        : "Routing rejected; existing edges retained. Use Route edges to retry.";
-    routeJob = undefined;
+    if (receipt.outcome === "accepted") {
+      // A reconciled /goo/operation-status response carries only the outcome.
+      routeJob.accepted = receipt.result?.projectionSeq ?? routeJob.viewSeq + 1;
+      routingStatus.textContent = "Routes saved.";
+    } else {
+      routeJob = undefined;
+      routingStatus.textContent = "Routing rejected; existing edges retained. Use Route edges to retry.";
+    }
     routingControls();
     scheduleRouting();
   });

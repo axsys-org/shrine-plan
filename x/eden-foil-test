@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Exercise the real mount with only Wisp and bootstrap utilities on PATH.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+port=${PORT:-18773}
+wisp=$(realpath "$(command -v "${WISP:-wisp}")")
+mkdir -p .check
+scratch=$(mktemp -d "$PWD/.check/eden-test.XXXXXXXX")
+pid=
+finish() {
+    if [[ -n $pid ]]; then
+        kill -TERM "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    fi
+    rm -rf -- "$scratch"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+mkdir "$scratch/bin"
+for tool in bash dirname realpath mkdir sha256sum find sort xargs cut mktemp cp flock grep mv rm tail sleep; do
+    ln -s "$(command -v "$tool")" "$scratch/bin/$tool"
+done
+launch=(env -i HOME="$HOME" PATH="$scratch/bin" WISP="$wisp" x/eden-foil --port "$port")
+reject() {
+    local expected=$1
+    shift
+    if "${launch[@]}" "$@" --check >"$scratch/rejection" 2>&1 ||
+       ! grep -Fq "$expected" "$scratch/rejection"; then
+        cat "$scratch/rejection" >&2
+        echo "Expected failure: $expected" >&2
+        exit 1
+    fi
+}
+reject "Invalid mount name" --mount ../
+reject "Requires the full host launcher" --mount debugger
+reject "Invalid port" --mount goo-paint --port 65536
+reject "Choose either" --mount petafab-live --repl
+# The first byte of piped input must survive both bootstrap and selection.
+# A prompt can run even while the requested port is in use below.
+prompt() {
+    printf '%s\n' '(add 2 3)' ':pwd' '(^ surface/selection)' \
+        '(surface/selected (surface/selection "field" 1 2 "answer"))' |
+        timeout 120 "${launch[@]}" --mount petafab-live --repl >"$scratch/prompt"
+    grep -Fxq '> 5' "$scratch/prompt"
+    grep -Fxq '> /0x11' "$scratch/prompt"
+    grep -Fq 'anchor=/sys/types/nat' "$scratch/prompt"
+    grep -Fxq '> "n"' "$scratch/prompt"
+    if grep -Fq 'HTTP foot listening' "$scratch/prompt"; then exit 1; fi
+}
+"${launch[@]}" --mount petafab-engine --mount goo-paint --check
+"${launch[@]}" --mount petafab-engine >"$scratch/server" 2>&1 &
+pid=$!
+for ((i=0; i<180; i++)); do
+    if grep -qx '"HTTP foot listening"' "$scratch/server"; then
+        # The Node client runs outside the restricted server environment.
+        node extras/mounts/petafab-engine/test-eden.mjs "http://127.0.0.1:$port"
+        prompt
+        reject "bind/listen failed" --mount goo-paint
+        echo 'Eden Foil launch passed.'
+        exit 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+done
+cat "$scratch/server" >&2
+exit 1
