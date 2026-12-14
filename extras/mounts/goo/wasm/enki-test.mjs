@@ -1,6 +1,6 @@
 // Run after build-gallery: node enki-test.mjs OUTPUT_DIRECTORY/wasm [--bench]
 // For the wire-codec comparison, export goo_mixed_tests/json_bridge from
-// goo_app/mixed_checkbox_tests with enki-pack.mjs and pass --json-fixture PATH.
+// goo_app/mixed_checkbox_tests with host/export-pin and pass --json-fixture PATH.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -93,10 +93,10 @@ try {
   // Native motion reuses Foil's stops. The committed paint must agree.
   for (const [page,y] of [['base/text-view',10],['base/text-selection',32]]) {
     const reader=createPreparedScene(createGalleryInstance(traced,'catalog',undefined,page));
-    const dispatch=withReaderPreview(reader.dispatch);
+    const dispatch=withReaderPreview(reader);
     const view=dispatch({type:'viewport',width:1000,height:900});
     const {id}=view.items.find(n=>n.textSelection);
-    const drag=(phase,x)=>dispatch({type:'drag',id,phase,x,y,dx:0,dy:0,selectionPreviewVersion:1});
+    const drag=(phase,x)=>dispatch({type:'drag',id,phase,x,y,dx:0,dy:0});
     const highlights=frame=>frame.items.flatMap((n,i)=>n.id.endsWith('/highlight')?
         [[i,n.id,n.x,n.y,n.w,n.h,n.clip,n.fill]]:[]);
     drag('begin',19);

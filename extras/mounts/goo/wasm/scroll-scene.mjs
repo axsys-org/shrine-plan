@@ -5,7 +5,7 @@ const kernels=new WeakMap();
 export function instantiateGeometry({code,...spec}) {
     if (!code) throw Error('Missing Foil geometry. Rebuild the gallery with wasm/build-gallery.');
     const module=new WebAssembly.Module(Uint8Array.from(code));
-    return {code,...spec,...new WebAssembly.Instance(module).exports};
+    return {module,...spec,...new WebAssembly.Instance(module).exports};
 }
 export function geometry(project) {
     if (!kernels.has(project))

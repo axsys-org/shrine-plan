@@ -187,7 +187,7 @@ oracle checkout. Those fixtures are outside the mount.
 
 [The manifest](mount.json) exposes flat `goo_app/*` modules. Its `tests`
 table names runnable suites. Imported test helpers live in `files`.
-The [source packager](wasm/enki-pack.mjs) installs all three tables,
+The [source packager](host/export-pin) installs all three tables,
 so each source needs one mapping. Keep production imports free of test helpers.
 
 The standalone `bin/goo` command resolves examples and assets from the package
@@ -247,7 +247,7 @@ only for tracing. The gallery roots the previous normalized PLAN row and
 reuses matching items. See [Goo's retention rules](../petafab-goo/README.md#follow-a-binding)
 and [operate a native window from Foil](../petafab-live/README.md#attach-goobase-or-a-published-workspace).
 
-For virtual rows, the [exporter](wasm/enki-pack.mjs) evaluates
+For virtual rows, the [exporter](host/export-pin) evaluates
 [`goo_stage/workspace`](../petafab-goo/workspace.foil) at build time.
 The resulting PLAN bundle contains two entry points.
 
@@ -768,14 +768,26 @@ A scope or layout without a matching template takes the full Foil path.
 Compare the retained output to independent pin calls with
 `node extras/mounts/goo/wasm/test-retained-filter.mjs SITE`.
 
-The [placement rules](placement.foil) run as native Foil in tests.
-During export, [geometry.foil](geometry.foil) also compiles those expressions
-into a small WebAssembly module carried by the pin. The module has no imports
-or memory. [Both hosts](wasm/scroll-scene.mjs) reuse the module for body
-scroll limits, clipping, visibility, anchored panels and arrows. They retain
-the fixed rail and share repeated clip intersections across siblings.
-A scroll updates paint and hit bounds together without rebuilding the page
-or entering the Wisp evaluator. The ABI check is in [enki-test](wasm/enki-test.mjs).
+The [Foil rules](placement.foil) define scrolling, clipping, popup placement,
+hit bounds, caret midpoints, slider steps and positions, material mask sizes
+and atlas shelf allocation. [geometry.foil](geometry.foil) evaluates sample
+inputs in Foil tests and emits the same expressions for both drivers.
+
+- The browser instantiates a closed WASM module from the pin. The worker
+  shares its compiled module with the window. The module has no imports,
+  memory or state. Local scrolling and drag previews can run without a
+  round trip to the reducer. See [enki-test](wasm/enki-test.mjs).
+- Native builds compile `placement.hpp` into the window driver and check its
+  WASM digest against the pin when opening a gallery. The standalone renderer
+  includes `examples/goo_atlas/shrine/foil_input.h` in NoGraphicsAPI. After
+  changing an input rule, run `extras/mounts/goo/host/build-workspace`. If
+  the header differs, copy the generated file from the reported path, rebuild
+  `example_goo_atlas`, and rerun the driver build. Keep the generated header
+  with the renderer so standalone builds need no Shrine checkout.
+
+The host still owns platform events, shaped glyph data, texture storage
+and GPU submission. Browser text metrics and FreeType glyph IDs have
+different cache keys. Both use Foil's mask and packing rules.
 
 ### Retained native preparation
 
@@ -986,10 +998,12 @@ controls by binding ID, so labels can change without changing the action.
 ### Run the local browser gallery
 
 `extras/mounts/goo/bin/petafab-wasm` builds and serves
-[Goobase](http://127.0.0.1:8767/). Wisp and the Node packager export a PLAN
-pin into `.check/petafab-gui/goobase-wasm/site`. Use `--serve-only` to reuse
+[Goobase](http://127.0.0.1:8767/). The [Wisp exporter](host/export.rvr) and
+[Enki packer](host/pack.c) write a PLAN pin into `.check/petafab-gui/goobase-wasm/site`. Use `--serve-only` to reuse
 that directory, or serve it with any static server. The `petafab-webgpu`
-alias defaults to port 8765.
+alias defaults to port 8765. Only the local preview server needs Node.
+To build without starting a server, run `extras/mounts/goo/wasm/build-gallery OUTPUT`.
+Both native and static builds use Bash, jq, GNU coreutils and Nix.
 
 The gallery tries WebGPU and falls back to WebGL 2 on startup failure or
 reported device loss. Append `?renderer=webgpu` or `?renderer=webgl2` to

@@ -1,5 +1,5 @@
 import {openPlanProgram as openPin} from './plan.mjs';
-import {geometry,instantiateGeometry} from './scroll-scene.mjs';
+import {geometry} from './scroll-scene.mjs';
 import {createStage} from './core.mjs';
 
 export const galleryEntry = 'goo_stage/program';
@@ -16,7 +16,7 @@ export async function openPlanProgram(assets) {
 
 // Materialize the pin's immutable postings once per scope. Foil enumerates
 // the terms, their display order, aliases, and the layout for each hit count.
-export function openRecords({fold,rows,slices,code},kernel=instantiateGeometry({code})) {
+export function openRecords({fold,rows,slices},kernel) {
   // Index declared spans only. Keeping it outside the viewport model also
   // avoids cloning the keyword bank on every Worker response.
   const bank=new Map(rows.map(({nodes,keys})=>[nodes[0].id,{
@@ -107,7 +107,7 @@ export function createGalleryInstance(program, story = 'files', observer, page) 
   let w,h;
   let bank,records,filter,cached,query;
   const pending=new Map();
-  const filterBank=()=>bank??={...JSON.parse(program.project('','filter-records','','','','')),code:geometry(program.project).code};
+  const filterBank=()=>bank??=JSON.parse(program.project('','filter-records','','','',''));
   function prepare(viewport,op='view',id='',value='') {
     if (filter && filter.model.scene.width===viewport.width && filter.model.scene.height===viewport.height) {
       // Search resets paging. Preserve only the latest search and subsequent

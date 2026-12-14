@@ -18,16 +18,14 @@ try {
         url.searchParams.set('renderer',process.env.GOO_TEST_RENDERER || 'webgl2');
         url.searchParams.set('page',route);
         // Observe exactly the value consumed by the painter, including local text echo.
-        await page.route('**/paint.js',async route=>{
-            const response=await route.fetch();
-            const src=await response.text(),needle='draw(next,state={}) {';
-            assert.ok(src.includes(needle));
-            const probe=`const field=next.items.find(n=>n.id===state.focus);
+        await page.addInitScript(()=>addEventListener('petafab:boot',({detail})=>{
+            detail.observer={paint(next,state){
+                const field=next.items.find(n=>n.id===state.focus);
                 window.paintedKeyField={rows:next.items.filter(n=>n.id.startsWith('catalog/go/') && n.action).map(n=>n.id),
                     count:next.items.find(n=>n.id==='catalog/count')?.lines[0].text,value:state.drafts?.get(field?.id)??field?.value,
-                    settled:!!field && !state.drafts?.has(field.id)};`;
-            await route.fulfill({response,body:src.replace(needle,needle+probe)});
-        });
+                    settled:!!field && !state.drafts?.has(field.id)};
+            }};
+        }));
         await page.goto(url.href);
         await page.locator('canvas[data-page="'+(route==='catalog'?route:'catalog/'+route)+'"]').waitFor();
         if (route==='catalog') await page.evaluate(async()=>{

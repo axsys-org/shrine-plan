@@ -20,7 +20,7 @@ The first line refreshes the registered windows under `/0x11/io/repl/surfaces`. 
 
 ## Where the rules live
 
-[The static exporter](../goo/wasm/enki-pack.mjs) and [the Shrine publisher](mount.foil) wrap a nine-argument reducer in the same [Foil entry](reflection.foil). Regular events go straight to the reducer. The `@surface` operation reads control metadata and checks short literals for explicitly typed boolean and natural number inputs. It never receives a session token or private field text and never advances the reducer.
+[The static exporter](../goo/host/export.rvr) and [the Shrine publisher](mount.foil) wrap a nine-argument reducer in the same [Foil entry](reflection.foil). Regular events go straight to the reducer. The `@surface` operation reads control metadata and checks short literals for explicitly typed boolean and natural number inputs. It never receives a session token or private field text and never advances the reducer.
 
 1. The host supplies active bindings after layout, scrolling, clipping and modal filtering. Each policy input contains a binding count, kind, flags and optional operation names. Identical inputs share one result. A tab separates cells and a line feed separates rows. These separators and NUL are reserved in kinds and operation names.
 2. Foil resolves operations, allowed input types and public fields. The host copies those fields, adds public labels and bounds and binds the tickets to the window, revision and control ID. A caret change can reuse the same policy. Callers receive detached copies.

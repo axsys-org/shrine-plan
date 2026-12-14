@@ -15,6 +15,8 @@ self.onmessage=async ({data:{seq,op,arg,prior}})=>{
         if (prior) for (const event of prior) app.dispatch(event);
         if (op==='open') {
             app=await openWebScene(arg,arg.profile?observer:undefined);
+            // Share the already compiled, stateless Foil kernels with the input thread.
+            value=app.geometry.module;
         } else if (op==='describe') {
             value=app.describe();
         } else if (op==='pin') {

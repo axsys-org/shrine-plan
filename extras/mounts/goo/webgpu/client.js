@@ -1,6 +1,6 @@
 import {readerHit,projectReader} from './wasm/prepared-scene.mjs';
 import {openGallery} from './wasm/browser-scene.mjs';
-import {createPainter} from './paint.js';
+import {createPainter,editable,sliderInset} from './paint.js';
 
 let canvas = document.querySelector('#gallery');
 const status = document.querySelector('#status');
@@ -28,16 +28,14 @@ let timer, inFlight = false, lastViewport = '', modalOrigin = '', lastSelection 
 const queue = [];
 const offsets = new Map();
 const revisions = new Map();
-const measure = document.createElement('canvas').getContext('2d');
 const encoder = new TextEncoder();
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
-const inside = (r, x, y) => x >= r.x && y >= r.y && x < r.x+r.w && y < r.y+r.h;
+const inside = (r,x,y) => foilScene.geometry.inside(x,y,r.x,r.y,r.w,r.h);
+const sliderKeys=['Left','Right','Up','Down','PageUp','PageDown','Home','End'];
 const byId=new Map();
 let hitItems=[], indexedItems, hasModal=false;
 let pendingFocus;
 const find = id => pendingFocus && id===pendingFocus.field.id ? pendingFocus.field : byId.get(id);
-const editable = n => n && (['input','otp-input','textarea','editor'].includes(n.kind) ||
-    (n.kind === 'combobox' && n.searchable !== false && n.expanded));
 const multiline = n => n && (n.multiline || ['textarea','editor'].includes(n.kind));
 const focusable = n => n && n.enabled !== false && (n.action || editable(n));
 const value = n => String(state.drafts.get(n.id) ?? n.value ?? '');
@@ -79,7 +77,9 @@ async function paintFrame() {
         const current = scene;
         if(recovering) return;
         stageObserver?.submit?.(true);
-        painter.draw(previewPaint?.source===current?previewPaint.scene:current, state);
+        const painted=previewPaint?.source===current?previewPaint.scene:current;
+        stageObserver?.paint?.(painted,state);
+        painter.draw(painted,state,foilScene.geometry);
         stageObserver?.submitted?.();
         syncAccessibleControls(current);
         canvas.dataset.page = current.page;
@@ -222,6 +222,7 @@ async function savePreparedFile(file) {
     setTimeout(()=>URL.revokeObjectURL(href),30000);
 }
 function setScene(next,event) {
+    stageObserver?.projection?.(next,event);
     const wasModal = modal(), oldPage = scene?.page, watchedMotion=scene?.watchMotionPreference;
     if (previewPaint?.source!==next) previewPaint=undefined;
     scene = next;
@@ -305,6 +306,7 @@ async function drain() {
                 } catch(error) {event.reject(error);}
                 continue;
             }
+            stageObserver?.dispatch?.(event);
             const next = await foilScene.dispatch(event);
             if (revision !== undefined && revisions.get(event.id) === revision) state.drafts.delete(event.id);
             if (event.type === 'scroll' && offsets.get(event.id) === event.offset) offsets.delete(event.id);
@@ -423,7 +425,12 @@ document.addEventListener('selectionchange', () => {
     }
 });
 function hit(x,y) {
-    return hitItems.findLast(n=>(!n.clip || inside(n.clip,x,y)) && inside(n,x,y));
+    return hitItems.findLast(n=>{
+        if (!inside(n,x,y) || (n.clip && !inside(n.clip,x,y))) return false;
+        if (n.kind!=='arc') return true;
+        const dx=x-n.x-n.w/2,dy=y-n.y-n.h/2,turn=Math.atan2(dx,-dy)/(2*Math.PI);
+        return foilScene.geometry.arc(dx,dy,Math.min(n.w,n.h)/2,n.border||0,turn<0?turn+1:turn,n.startTurn??0,n.endTurn??1);
+    });
 }
 function point(e) {
     const r=canvas.getBoundingClientRect();
@@ -447,30 +454,13 @@ function setCaret(n,x,y,extend=false) {
     const clip=n.clip;
     const top=clip?Math.max(n.y,clip.y):n.y, bottom=clip?Math.min(n.y+n.h,clip.y+clip.h):n.y+n.h;
     const hit=painter.caretHit(n.id,x,y,{y:top,h:bottom-top});
-    if (hit) {
-        const measured=hit.index;
-        const anchor=extend?state.anchor:measured;
-        input.setSelectionRange(Math.min(measured,anchor),Math.max(measured,anchor),measured<anchor?'backward':'forward');
-        selection();
-        state.caretUpstream=hit.upstream;
-        return;
-    }
-    const text=input.value, size=n.size || 14;
-    const lines=text.split('\n');
-    const line=clamp(Math.floor((y-n.y-(n.paddingTop ?? 6))/(n.lineHeight || size*1.45)),0,lines.length-1);
-    const left=n.lines?.[0]?.x ?? n.x+8;
-    measure.font=size+'px '+(n.font || 'sans-serif');
-    const chars=Array.from(lines[line]);
-    let lo=0, hi=chars.length;
-    while(lo<hi) {
-        const mid=(lo+hi)>>1;
-        if(measure.measureText(chars.slice(0,mid).join('')).width+measure.measureText(chars[mid]).width/2 < x-left) lo=mid+1;
-        else hi=mid;
-    }
-    const pos=(line ? lines.slice(0,line).join('\n').length+1 : 0)+chars.slice(0,lo).join('').length;
-    const anchor=extend ? state.anchor : pos;
+    // Only select stops in the painted frame. A field without a run
+    // (for example a segmented OTP input) keeps its focused caret.
+    if (!hit) return;
+    const pos=hit.index, anchor=extend?state.anchor:pos;
     input.setSelectionRange(Math.min(pos,anchor),Math.max(pos,anchor),pos<anchor?'backward':'forward');
     selection();
+    state.caretUpstream=hit.upstream;
 }
 // Continue extending a captured selection while the pointer rests outside the field.
 let selectionTimer;
@@ -508,8 +498,9 @@ function dragEvent(g,p,phase) {
 // pointer can extend the highlight across the eligible visible rows.
 let previewPaint;
 const finishedReaderStarts=new WeakSet();
-function previewRuns(n,p,g,immediate=false) {
-    const next=projectReader(scene,n,p,g,previewPaint);
+function previewReader(n,p,g,immediate=false) {
+    if (!g.readerAnchor || !n?.readerGeometry) return false;
+    const next=projectReader(foilScene.geometry,scene,n,p,g,previewPaint);
     if (!next) return false;
     if (previewPaint!==next) {
         previewPaint=next;
@@ -526,55 +517,11 @@ function sampleReader(e) {
     const n=find(g.item.id), before=previewPaint;
     if (!n?.readerGeometry) return;
     const p=point(e);
-    if (previewRuns(n,p,g,true) && previewPaint!==before) {
+    if (previewReader(n,p,g,true) && previewPaint!==before) {
         g.readerPoint=p;
         g.sampled=true;
         requestAnimationFrame(()=>{g.sampled=false;});
     }
-}
-function previewReader(n,p,g) {
-    if (g.readerAnchor && n?.readerGeometry) return previewRuns(n,p,g);
-    const hint=n?.selectionPreview;
-    if (!n?.latestDrag || !hint || !inside(n,p.x,p.y) || (n.clip && !inside(n.clip,p.x,p.y))) return false;
-    const x=Math.round(p.x-n.x),y=Math.round(p.y-n.y);
-    const rows=n.selectionRows || [{...hint,index:0,begin:0}];
-    if (!n.selectionRows && !inside(hint,x,y)) return false;
-    const target=rows.find(row=>y>=row.y && y<row.y+row.h);
-    if (!target) return false;
-    const origin=hint.index??0;
-    const first=Math.min(origin,target.index),last=Math.max(origin,target.index);
-    const selected=rows.filter(row=>row.index>=first && row.index<=last);
-    // Only preview contiguous rows. The reducer handles gaps.
-    if (selected.length!==last-first+1) return false;
-    const stops=target.stops;
-    let low=0,high=stops.length-1;
-    while (low<high) {
-        const mid=(low+high)>>>1;
-        if (2*x<stops[mid]+stops[mid+1]) high=mid; else low=mid+1;
-    }
-    if (previewPaint?.source===scene && previewPaint.row===target.index && previewPaint.stop===low) return true;
-    const anchor=(hint.begin??0)+hint.anchor, caret=target.begin+low;
-    const lo=Math.min(anchor,caret),hi=Math.max(anchor,caret);
-    const marks=new Map();
-    for (const line of selected) {
-        const end=line.stops.length-1;
-        const x1=line.stops[clamp(lo-line.begin,0,end)],x2=line.stops[clamp(hi-line.begin,0,end)];
-        if (x2>x1) marks.set(line.before,{id:line.highlight,kind:'rect',x:n.x+x1,y:n.y+line.top,
-            w:x2-x1,h:line.height,clip:n.clip,pane:n.pane,fill:hint.fill});
-    }
-    const items=[];
-    for (const item of scene.items) {
-        const mark=marks.get(item.id);
-        if (mark && item.kind==='text' && item.pane===n.pane) {
-            items.push(mark);
-            marks.delete(item.id);
-        }
-        items.push(item);
-    }
-    if (marks.size) return false;
-    previewPaint={source:scene,scene:{...scene,items},row:target.index,stop:low};
-    draw();
-    return true;
 }
 function moveReader(g,p) {
     g.readerPoint=p;
@@ -590,8 +537,8 @@ function moveReader(g,p) {
     send(ev,coalesce?'drag/'+n.id:'');
 }
 function slide(n,p) {
-    const t=clamp((p.x-n.x)/n.w,0,1);
-    const v=String(Math.round((n.rtl?1-t:t)*n.maximum));
+    const k=foilScene.geometry, inset=sliderInset(k,n);
+    const v=String(k.track(p.x,n.x+inset,n.x+n.w-inset,!!n.rtl,n.maximum));
     if (value(n)!==v) updateValue(n,v);
 }
 const renderer=options.get('renderer') || 'auto';
@@ -665,15 +612,12 @@ listen('pointerdown', e => {
             const begin=dragEvent(gesture,p,'begin');
             if (n.textSelection) {
                 if (n.readerGeometry) {
-                    gesture.readerAnchor=readerHit(n,p);
+                    gesture.readerAnchor=readerHit(foilScene.geometry,n,p);
                     if (gesture.readerAnchor) {
-                        previewRuns(n,p,gesture);
+                        previewReader(n,p,gesture);
                         if (e.pointerType==='mouse') canvas.addEventListener('pointerrawupdate',sampleReader);
                     }
-                } else {
-                    begin.selectionPreviewVersion=1;
-                    previewPaint=undefined;
-                }
+                } else previewPaint=undefined;
                 gesture.readerBegin=begin;
             }
             send(begin);
@@ -906,12 +850,9 @@ function keydown(e) {
         const action=key==='Escape'?'dismiss':!n.expanded?'open':key==='Up'?'previous':key==='Down'?'next':'confirm';
         send({type:'combo',id:n.id,action});return;
     }
-    if(n?.maximum && ['Left','Right','Up','Down','Home','End','PageDown','PageUp'].includes(key)) {
+    if(n?.maximum && sliderKeys.includes(key)) {
         handle();
-        const range=n.maximum, current=Number(value(n))||0;
-        const change={Left:n.rtl?1:-1,Right:n.rtl?-1:1,Up:1,Down:-1,PageUp:Math.max(1,Math.floor(range/10)),
-            PageDown:-Math.max(1,Math.floor(range/10)),Home:-current,End:range-current};
-        updateValue(n,String(clamp(current+change[key],0,range)));return;
+        updateValue(n,String(foilScene.geometry.adjust(sliderKeys.indexOf(key),Number(value(n))||0,!!n.rtl,n.maximum)));return;
     }
     if(n?.action && !editable(n) && ['Space','Return'].includes(key)) {
         handle();if(!e.repeat) primary(n);return;

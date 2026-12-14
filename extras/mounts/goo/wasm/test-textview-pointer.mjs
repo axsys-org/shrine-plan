@@ -9,22 +9,19 @@ try {
     for(const slug of ['base/text-view','component/text-view']){
         const context=await browser.newContext({viewport:{width:1000,height:720},deviceScaleFactor:1});
         const page=await context.newPage();
-        // Test-only instrumentation. Observe the input handed to Foil and the scene handed to the real GPU painter.
-        await page.route('**/client.js',async route=>{
-            const response=await route.fetch(), original=await response.text();
-            const js=original.replace(/function setScene\(next[^)]*\) \{/,match=>match+' window.dragProbe.source=next;')
-                .replace('const {event, revision} = queue.shift();','const {event, revision} = queue.shift();const probeStart=performance.now();')
-                .replace(/            setScene\(next(?:,event)?\);/,match=>'            window.dragProbe.events.push({e:event,ms:performance.now()-probeStart});'+match);
-            assert.ok(js.includes('ms:performance.now()-probeStart'));
-            await route.fulfill({response,body:js});
-        });
-        await page.route('**/paint.js',async route=>{
-            const response=await route.fetch(), original=await response.text();
-            const js=original.replace('draw(next,state={}) {','draw(next,state={}) { window.dragProbe.paint=next;');
-            assert.notEqual(js,original);await route.fulfill({response,body:js});
-        });
         await page.addInitScript(()=>{
             const a=window.dragProbe={events:[],frames:[],last:null};
+            let start;
+            addEventListener('petafab:boot',({detail})=>{
+                detail.observer={
+                    dispatch(){start=performance.now();},
+                    projection(scene,e){
+                        a.source=scene;
+                        if(e) a.events.push({e,ms:performance.now()-start});
+                    },
+                    paint(scene){a.paint=scene;}
+                };
+            });
             const sample=e=>{
                 if (e.buttons!==1) return;
                 // A raw update and its coalesced pointermove describe the
@@ -50,7 +47,7 @@ try {
         const {x,y,w,control}=geometry, count=24;
         await page.mouse.move(x,y);await page.mouse.down();
         await page.waitForFunction(()=>dragProbe.events.some(row=>row.e.phase==='begin'));
-        const [hint,rows,rich]=await page.evaluate(()=>{
+        const rows=await page.evaluate(()=>{
             const n=dragProbe.source.items.find(i=>i.textSelection);
             const rows=n.readerGeometry?.rows.map(row=>{
                 const span=row.spans[0];
@@ -58,9 +55,9 @@ try {
                     ? {...span,index:row.index,top:row.top-n.readerGeometry.offset,height:row.height,begin:span.bytes[0]}
                     : {index:row.index,stops:[]};
             });
-            return [n.selectionPreview || !!n.readerGeometry,rows || n.selectionRows,!!n.readerGeometry];
+            return rows;
         });
-        if(process.env.GOO_REQUIRE_PREVIEW)assert.ok(hint,slug+' expected selection preview: '+JSON.stringify(geometry));
+        if(process.env.GOO_REQUIRE_PREVIEW)assert.ok(rows?.length,slug+' expected selection preview: '+JSON.stringify(geometry));
         await page.evaluate(()=>{dragProbe.frames.length=0; dragProbe.events.length=0;});
         for(let i=1;i<=count;i++){
             const pos=Math.round(x+Math.min(110,w-6)*i/count);
@@ -79,7 +76,6 @@ try {
         const settled=await page.evaluate(()=>dragProbe.source.items.filter(n=>n.id.endsWith('/highlight')&&n.w>0).map(i=>[i.id,i.x,i.y,i.w,i.h]));
         assert.deepEqual(settled,data.hi,slug+' release alignment');
         if (process.env.GOO_REQUIRE_PREVIEW) {
-            assert.ok(rich,'Missing rich text geometry');
             const read=()=>page.evaluate(()=>dragProbe.source.items.find(n=>n.textSelection).readerGeometry);
             const highlights=()=>dragProbe.paint.items.filter(n=>n.id.endsWith('/highlight') && n.w>0).map(n=>[n.id,n.x,n.y,n.w,n.h]);
             const position=(doc,row,span,i)=>[control.x+span.stops.at(i),control.y+row.top-doc.offset+Math.floor(row.height/2)];
@@ -187,7 +183,7 @@ try {
         const ended=await page.evaluate(id=>dragProbe.source.scrollPanes.find(p=>p.id===id)?.offset,scrollId);
         await page.waitForTimeout(70);
         assert.equal(await page.evaluate(id=>dragProbe.source.scrollPanes.find(p=>p.id===id)?.offset,scrollId),ended);
-        console.log(JSON.stringify({slug,label:geometry.first,moves:count,foilMoves:data.syncCalls.length,dispatchP95:p95(data.syncCalls),changedFrames:data.total.length,handlerStartToFrameP95:p95(data.samples),eventToFrameP95:p95(data.total),autoscrollOffset:ended,preview:!!hint}));
+        console.log(JSON.stringify({slug,label:geometry.first,moves:count,foilMoves:data.syncCalls.length,dispatchP95:p95(data.syncCalls),changedFrames:data.total.length,handlerStartToFrameP95:p95(data.samples),eventToFrameP95:p95(data.total),autoscrollOffset:ended,preview:!!rows}));
         await context.close();
     }
 } finally {await browser.close();}

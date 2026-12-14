@@ -45,7 +45,7 @@ struct Reader {
         double score = INFINITY;
         for (auto &row : rows) {
             if (anchor && anchor->lock && anchor->cell != row.begin) continue;
-            double distance = 10000. * abs(y - row.y - row.h / 2) + std::max({0, row.x - x, x - row.x - row.w});
+            double distance = foil_input::distance(x,y,row.x,row.y,row.w,row.h);
             if (distance < score) {
                 score = distance;
                 near = &row;
@@ -55,7 +55,7 @@ struct Reader {
         unsigned byte = near->begin;
         for (auto &span : near->spans) {
             size_t k = 0;
-            while (k + 1 < span.stops.size() && x * 2 >= span.stops[k] + span.stops[k + 1])
+            while (k + 1 < span.stops.size() && !foil_input::before(x,span.stops[k],span.stops[k+1]))
                 ++k;
             byte = span.bytes[k];
             if (x <= span.end) break;

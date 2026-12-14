@@ -37,7 +37,7 @@ export async function openGallery(story='catalog',observer) {
 async function openWorker(loading,observer) {
     const worker=new Worker(new URL('./gallery-worker.mjs',import.meta.url),{type:'module',name:'Goobase Foil'});
     const pending=new Map();
-    let sequence=0,closed,filter,records,query;
+    let sequence=0,closed,filter,records,query,geometry;
     const prior=new Map();
     function close(error=new Error('Gallery closed')) {
         if (closed) return;
@@ -59,7 +59,7 @@ async function openWorker(loading,observer) {
         if (error) job.reject(new Error(error));
         else {
             try {
-                if (bank) records=openRecords(bank);
+                if (bank) records=openRecords(bank,geometry);
                 if (model && seq===sequence) {
                     filter=bindFilter(model,records);
                     query=(value.reply??value).items.find(n=>n.id===filter.field).value;
@@ -81,7 +81,8 @@ async function openWorker(loading,observer) {
     try {
         const source=await loading;
         deadline=setTimeout(()=>close(new Error('Enki worker startup timed out')),10000);
-        await request('open',{...source,profile:!!observer});
+        const module=await request('open',{...source,profile:!!observer});
+        geometry=new WebAssembly.Instance(module).exports;
     } catch(error) {close(error);throw error;}
     finally {clearTimeout(deadline);}
     function flush(op,arg) {
@@ -92,7 +93,7 @@ async function openWorker(loading,observer) {
         return result;
     }
     return {
-        execution:'worker',
+        execution:'worker',geometry,
         describe:()=>flush('describe'),
         invoke:(ticket,value)=>flush('invoke',{ticket,value}),
         inspectPin:(path,start)=>request('pin',{path,start}),

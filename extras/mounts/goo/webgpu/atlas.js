@@ -53,8 +53,8 @@ export class GlyphAtlas {
             const left=Math.ceil(metrics.actualBoundingBoxLeft), top=Math.ceil(metrics.actualBoundingBoxAscent);
             const w=left+Math.ceil(metrics.actualBoundingBoxRight)+2, h=top+Math.ceil(metrics.actualBoundingBoxDescent)+2;
             if (w>PAGE || h>PAGE) throw Error('Glyph mask exceeds the glyph atlas page');
-            if (this.x+w>PAGE) { this.x=0; this.y+=this.shelfHeight; this.shelfHeight=0; }
-            if (this.y+h>PAGE) { this.page++; this.x=this.y=this.shelfHeight=0; }
+            const [x,y,height,advance]=this.geometry.shelf(this.x,this.y,this.shelfHeight,w,h,PAGE);
+            this.page+=advance;
             if (this.page>=MAX_LAYERS) throw new AtlasFull();
             if (this.page>=this.layers) this.grow(Math.min(MAX_LAYERS,this.layers*2));
             if (this.mask.width<w) this.mask.width=w;
@@ -65,10 +65,10 @@ export class GlyphAtlas {
             const rgba=c.getImageData(0,0,w,h).data;
             const alpha=new Uint8Array(w*h);
             for (let i=0;i<alpha.length;i++) alpha[i]=rgba[4*i+3];
-            this.device.writeGlyph(this.texture,this.x,this.y,this.page,w,h,alpha);
+            this.device.writeGlyph(this.texture,x,y,this.page,w,h,alpha);
             Object.assign(glyph,{w,h,dx:-left-1,dy:-top-1,page:this.page,
-                uv:[this.x/PAGE,this.y/PAGE,(this.x+w)/PAGE,(this.y+h)/PAGE]});
-            this.x+=w; this.shelfHeight=Math.max(this.shelfHeight,h);
+                uv:[x/PAGE,y/PAGE,(x+w)/PAGE,(y+h)/PAGE]});
+            this.x=x+w; this.y=y; this.shelfHeight=height;
         }
         this.glyphs.set(key,glyph);
         return glyph;
@@ -111,6 +111,7 @@ export class Images {
     mesh(key) {
         if (!meshKeys.has(key)) return null;
         if (!this.meshes.has(key)) {
+            if (!navigator.onLine) return null;
             this.meshes.set(key,null);
             this.loadMesh(key).then(mesh=>{this.meshes.set(key,mesh);this.redraw();})
                 .catch(error=>console.warn('Goobase model',key,error.message));
@@ -138,6 +139,7 @@ export class Images {
                 this.images.set(key,image);
                 return image;
             }
+            if (!navigator.onLine) return null;
             this.images.set(key,null);
             imageBytes(key).then(bytes=>{
                 if (materialKeys.has(key)) {

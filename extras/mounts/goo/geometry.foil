@@ -9,68 +9,85 @@
      ^ nat
      4294967296
    + value
-     @ units=nat code=row[nat]
+     @ units=nat code=row[nat] expr=str
    + argument
      \ index=nat
      ^ geom/value
-     | geom/value geom/bias [32 index]
+     | geom/value geom/bias [32 index] "x".cat((nat/show index))
    + sample
      \ n=nat
      ^ geom/value
-     | geom/value (add geom/bias (mul 4 n)) row[nat]/empty
+     | geom/value (add geom/bias (mul 4 n)) row[nat]/empty (nat/show n).cat(".0")
    + px
      \ v=geom/value
      ^ nat
      | div (sub v.units geom/bias) 4
+   + signed
+     \ n=nat
+     ^ row[nat]
+     ? (lt n 64) [n]
+     | (row[nat]/empty.snoc((add 128 (mod n 128)))).weld((geom/signed (div n 128)))
    + literal
-     ' Small positive i32.const followed by f64.convert_i32_s.
+     ' Positive signed LEB128 constants, followed by f64.convert_i32_s.
      \ n=nat
      ^ geom/value
-     | (geom/sample n).set_code([65 n 183])
+     | (geom/sample n).set_code((row[nat]/empty.snoc(65)).weld((geom/signed n)).snoc(183))
+   + binary
+     \ op=str byte=nat units=nat a=geom/value b=geom/value
+     ^ geom/value
+     = expr=str (? (eq op.len 1) (str/cat_all ["(" a.expr op b.expr ")"])
+                       (str/cat_all [op "(" a.expr "," b.expr ")"]))
+     | geom/value units a.code.weld(b.code).snoc(byte) expr
    + plus
      \ a=geom/value b=geom/value
      ^ geom/value
-     | geom/value (sub (add a.units b.units) geom/bias) a.code.weld(b.code).snoc(160)
+     | geom/binary "+" 160 (sub (add a.units b.units) geom/bias) a b
    + minus
      \ a=geom/value b=geom/value
      ^ geom/value
-     | geom/value (sub (add a.units geom/bias) b.units) a.code.weld(b.code).snoc(161)
+     | geom/binary "-" 161 (sub (add a.units geom/bias) b.units) a b
    + product
-     ' Counts and row dimensions are nonnegative integers.
+     ' The sample lane supports nonnegative lengths in quarter pixels.
      \ a=geom/value b=geom/value
      ^ geom/value
-     | (geom/sample (mul (geom/px a) (geom/px b))).set_code(a.code.weld(b.code).snoc(162))
-   + whole
+     = units (div (mul (sub a.units geom/bias) (sub b.units geom/bias)) 4)
+     | geom/binary "*" 162 (add geom/bias units) a b
+   + divide
      \ a=geom/value b=geom/value
      ^ geom/value
-     = d (geom/px b)
-       q=nat (? d (div (geom/px a) d) 0)
-     | (geom/sample q).set_code(a.code.weld(b.code).weld([163 156]))
+     = d (sub b.units geom/bias)
+       units=nat (? d (div (mul 4 (sub a.units geom/bias)) d) 0)
+     | geom/binary "/" 163 (add geom/bias units) a b
    + low
      \ a=geom/value b=geom/value
      ^ geom/value
-     | geom/value (? (lt a.units b.units) a.units b.units) a.code.weld(b.code).snoc(164)
+     | geom/binary "fmin" 164 (? (lt a.units b.units) a.units b.units) a b
    + high
      \ a=geom/value b=geom/value
      ^ geom/value
-     | geom/value (? (gt a.units b.units) a.units b.units) a.code.weld(b.code).snoc(165)
+     | geom/binary "fmax" 165 (? (gt a.units b.units) a.units b.units) a b
    + half
      \ a=geom/value
      ^ geom/value
-     | geom/value (div (add a.units geom/bias) 2) a.code.weld((geom/literal 2).code).snoc(163)
+     | geom/binary "/" 163 (div (add a.units geom/bias) 2) a (geom/literal 2)
    + floor
      \ a=geom/value
      ^ geom/value
-     | geom/value (sub a.units (mod a.units 4)) a.code.snoc(156)
+     | geom/value (sub a.units (mod a.units 4)) a.code.snoc(156) (str/cat_all ["floor(" a.expr ")"])
+   + whole
+     \ a=geom/value b=geom/value
+     ^ geom/value
+     | geom/floor (geom/divide a b)
    + ceil
      \ a=geom/value
      ^ geom/value
-     | geom/value (mul 4 (div (add a.units 3) 4)) a.code.snoc(155)
+     | geom/value (mul 4 (div (add a.units 3) 4)) a.code.snoc(155) (str/cat_all ["ceil(" a.expr ")"])
    + choose
      ' Select on a < b. Wasm puts the condition after the alternatives.
      \ a=geom/value b=geom/value yes=geom/value no=geom/value
      ^ geom/value
      | geom/value (? (lt a.units b.units) yes.units no.units) yes.code.weld(no.code).weld(a.code).weld(b.code).weld([99 27])
+         (str/cat_all ["((" a.expr "<" b.expr ")?" yes.expr ":" no.expr ")"])
    + clamp
      \ v=geom/value start=geom/value end=geom/value
      ^ geom/value
@@ -91,11 +108,25 @@
      \ parts=row[row[nat]]
      ^ row[nat]
      | row/fold[row[nat] row[nat]] row[nat]/empty (\ buf=row[nat] part=row[nat] buf.weld(part)) parts
+   + native
+     ' Only the closed kernel definitions supply names. No scene or control text enters source.
+     \ input=bool functions=row[geom/kernel]
+     ^ str
+     = emit
+         \ f=geom/kernel
+         ^ str
+         = args (row/range 0 f.arity).map(\ i=nat "double x".cat((nat/show i)))
+           single (and input (eq f.results.len 1))
+           result=str (? input (? single "double" "Shelf") (str/cat_all ["std::array<double," (nat/show f.results.len) ">"]))
+           body (str/join "," f.results.map(\ v=geom/value v.expr))
+         | str/cat_all ["inline " result " " f.name "(" (str/join "," args) ") { return "
+             (? single body (str/cat_all ["{" body "}"])) "; }"]
+     | str/join str/nl functions.map(emit)
    + module
      ' A closed Wasm module with a function type and export per kernel.
      ' No imports, memory, start function or host evaluation of source text.
      \ functions=row[geom/kernel]
-     ^ json
+     ^ row[nat]
      = indices (row/range 0 functions.len)
        vec (\ n=nat (geom/span (row/range 0 n).map(\ i=nat 124)))
        signature (\ f=geom/kernel (row[nat]/empty.snoc(96)).weld((vec f.arity)).weld((vec f.results.len)))
@@ -117,4 +148,4 @@
          (section 3 indices)
          (section 7 (geom/join indices.map(export)))
          (section 10 (geom/join functions.map(body)))])
-     | json/arr code.map(\ byte=nat (json/num ./false byte))
+     code

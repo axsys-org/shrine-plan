@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Stage source files for Wisp. Publication, specialization and code generation live in PLAN.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../../.." && pwd)
+name='^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*$'
+if [[ ${1:-} == --test ]]; then
+    shift
+    (( $# > 0 )) || exit 2
+    for module; do [[ $module =~ $name ]] || exit 2; done
+    tests=1
+else
+    [[ $# -ge 3 && $# -le 4 && $2 =~ $name && $3 =~ $name ]] || exit 2
+    tests=0
+    out=$(realpath -m "$1")
+    mode=${4:-}
+    case $mode in ''|--factory|--workspace|--kernel) ;; *) exit 2;; esac
+fi
+build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
+if (( ! tests )); then
+    runtime=${GOO_RUNTIME:-$("${build[@]}" --impure --file "$here/session.nix" --arg native true)}
+fi
+if [[ -z ${WISP:-} ]]; then
+    ref=$(jq -er '.nodes.enki.locked | "github:\(.owner)/\(.repo)/\(.rev)"' "$root/flake.lock")
+    WISP=$("${build[@]}" "$ref#enki")/bin/wisp
+fi
+wisp=$(realpath "$(command -v "$WISP")")
+work=$(mktemp -d "${TMPDIR:-/tmp}/goo-export.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+cp -R "$root/src" .
+declare -A seen=()
+mount_sources() {
+    local key=$1 src manifest dep file dest leaf
+    [[ $key =~ ^[a-z][a-z0-9_-]*$ ]] || exit 2
+    [[ ! ${seen[$key]:-} ]] || return 0
+    seen[$key]=1
+    src=$root/extras/mounts/$key
+    manifest=$src/mount.json
+    jq -r '.dependencies[]?' "$manifest" > "$key.deps"
+    while read -r dep; do mount_sources "$dep"; done < "$key.deps"
+    jq -r '((.files // {}) | to_entries[] | select(.key|startswith("src/")) | [.key,.value]),
+           (((.modules // {}) + (.tests // {})) | to_entries[] | ["src/foil/"+.key+".foil",.value])
+           | @tsv' "$manifest" > "$key.files"
+    while IFS=$'\t' read -r dest leaf; do
+        [[ $dest =~ ^src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+$ && $dest != *..* && $leaf =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
+        install -Dm644 "$src/$leaf" "$dest"
+    done < "$key.files"
+    for file in "$src"/*.rvr; do
+        if [[ -f $file ]]; then cp "$file" src/reaver/; fi
+    done
+}
+mount_sources "${FOIL_MOUNT:-goo}"
+sh -ec '. "$1"; stage_repl "$2" "$3"' stage "$root/x/stage-lib" "$wisp" "$work" >bootstrap.log 2>&1 || { tail -c 3000 bootstrap.log; exit 1; }
+if (( tests )); then
+    {
+        echo '(#bind opt (#module plangrm))'
+        echo '(Install opt:compileP6)'
+        echo '(#bind runner (#module foil-test-runner))'
+        printf '(runner:run 0 "native" ['
+        printf '"%s" ' "$@"
+        echo '])'
+        echo '(print "TEST-RUN-DONE")'
+    } | timeout 900 "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || { tail -c 4000 tests.log; exit 1; }
+    if ! grep -q '"TEST-RUN-DONE"' tests.log || grep -E '^\("(ERROR"|TEST" +"(fail|error)")' tests.log; then
+        tail -c 4000 tests.log; exit 1
+    fi
+    for module; do grep -Fq "(\"TEST\" \"pass\" \"$module\"" tests.log || { tail -c 4000 tests.log; exit 1; }; done
+    echo "$(grep -c '^("TEST" "pass"' tests.log) native Foil checks passed in $*"
+    exit 0
+fi
+gallery=0 stage=0 shader=0
+if [[ -n ${GOO_PACK_OUTPUT:-} ]]; then
+    [[ $2 == petafab_goo/catalog && $mode == --factory ]] || exit 2
+    gallery=1
+fi
+if [[ -n ${FOIL_STAGE:-} ]]; then stage=1; fi
+if [[ -n ${FOIL_SLANG:-} ]]; then shader=1; fi
+cp "$runtime/share/p6.rvr" src/reaver/viewport-p6.rvr
+cat >src/export.rvr <<EOF
+(#bind export-name "$2")
+(#bind export-entry "$3")
+(#bind export-mode "$mode")
+(#bind export-stage $stage)
+(#bind export-gallery $gallery)
+(#bind export-shader $shader)
+EOF
+cat "$here/export.rvr" >>src/export.rvr
+# The one-shot actor saves its deep result before parking on an empty mailbox.
+status=0
+timeout 600 "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2>&1 || status=$?
+if [[ $status != 1 ]] || ! grep -q deadlock export.log; then tail -c 6000 export.log >&2; exit 1; fi
+if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
+"$runtime/bin/pack" snap portable ${GOO_PACK_OUTPUT:+"$GOO_PACK_OUTPUT"} > roots
+read -r hash < roots
+[[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1
+if (( gallery )); then
+    target=$(dirname "$GOO_PACK_OUTPUT")
+    tail -1 roots > "$GOO_PACK_OUTPUT.root"
+    sha=$(sha256sum src/geometry.wasm)
+    printf 'namespace placement { constexpr char hash[]="%s"; }\n' "${sha%% *}" >>src/placement.hpp
+    cp src/{placement.hpp,foil_input.h} "$target/"
+fi
+if [[ -n ${GOO_EMBED:-} ]]; then
+    {
+        echo 'static const unsigned char bundle[] = {'
+        od -An -v -tu1 portable | awk '{ for (i=1;i<=NF;i++) printf "%s,", $i; print "" }'
+        echo '};'
+        printf 'static const unsigned char hash[] = {'
+        printf '%s' "$hash" | sed 's/../0x&,/g'
+        echo '};'
+    } > "$out"
+else
+    {
+        printf '{"format":"enki-silo-bundle-v1","entry":"%s","root":"%s","bundle":"' "$3" "$hash"
+        base64 -w0 portable
+        printf '"}\n'
+    } > "$out"
+fi
+echo "Exported Foil pin $3 $hash ($(wc -c < portable) bytes of binary PLAN)"

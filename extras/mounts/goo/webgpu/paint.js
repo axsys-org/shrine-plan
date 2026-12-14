@@ -16,8 +16,11 @@ function intersect(a,b) {
     const x=Math.max(a.x,b.x),y=Math.max(a.y,b.y);
     return {x,y,w:Math.max(0,Math.min(a.x+a.w,b.x+b.w)-x),h:Math.max(0,Math.min(a.y+a.h,b.y+b.h)-y)};
 }
-function editable(i) {
-    return ['input','otp-input','editor','textarea'].includes(i.kind)||(i.kind==='combobox'&&i.searchable!==false&&i.expanded);
+export function editable(i) {
+    return i && (['input','otp-input','editor','textarea'].includes(i.kind)||(i.kind==='combobox'&&i.searchable!==false&&i.expanded));
+}
+export function sliderInset(k,n) {
+    return k.thumbInset(n.w,n.h,n.style==='base'||n.style==='component-slider');
 }
 async function shader(device,name) {
     const res=await fetch('./'+name+'.wgsl');
@@ -103,7 +106,7 @@ class FieldLayout {
         if (!target) return {index:key==='Up'?0:this.value.length,upstream:false,column};
         let best={index:target.start,x:0};
         for (const stop of this.stops(target)) {
-            if (column<(best.x+stop.x)/2) break;
+            if (this.atlas.geometry.before(column,best.x,stop.x)) break;
             best=stop;
         }
         return {index:best.index,upstream:target.softEnd && best.index===target.end,column};
@@ -187,7 +190,7 @@ class Frame {
         const text=String(value), size=i.size||14;
         // The coverage cache uses a few physical sizes. Positions and hit stops remain logical.
         const target=size*this.density;
-        const mask=i.surfaceInk && target>96 ? Math.min(448,64*Math.ceil(target/64)) : target;
+        const mask=i.surfaceInk ? this.atlas.geometry.mask(target) : target;
         const font=fontSpec(i,mask);
         const density=mask===target?this.density:mask/size, scale=target/mask;
         const spacing=i.letterSpacing||0;
@@ -360,18 +363,20 @@ class Frame {
             else if (i.value==='mixed') this.quad(x+3,y+7,10,2,ink);
             return;
         } else if(i.kind==='slider' && i.maximum>0) {
-            const frac=Math.max(0,Math.min(1,Number(this.model.drafts?.get?.(i.id)??i.value)/i.maximum||0));
-            const mid=i.y+i.h/2,thumb=i.x+i.w*(i.rtl?1-frac:frac),h=i.style==='component-slider'?6:2;
+            const k=this.atlas.geometry,inset=sliderInset(k,i);
+            const left=i.x+inset,right=i.x+i.w-inset,mid=i.y+i.h/2,h=i.style==='component-slider'?6:2;
+            const thumb=k.thumb(Number(this.model.drafts?.get?.(i.id)??i.value)||0,left,right,!!i.rtl,i.maximum);
+            const filled=i.rtl?right-thumb:thumb-left;
             const base=i.style==='base', radius=base?0:h/2, half=base?7:8;
-            if(!i.style && i.ink) {
-                const left=i.x+7,right=i.x+i.w-7,center=left+(right-left)*(i.rtl?1-frac:frac);
-                this.quad(left,mid-1.5,right-left,3,rgba('#b2b9b2'),undefined,1.5);
-                this.quad(i.rtl?center:left,mid-1.5,(right-left)*frac,3,rgba(i.ink),undefined,1.5);
-                this.quad(center-7,mid-7,14,14,rgba(i.ink),undefined,7);
+            if(inset) {
+                const thickness=Math.min(3,inset),ink=rgba(i.enabled===false?'#828882':i.ink||'#828882');
+                this.quad(left,mid-thickness/2,right-left,thickness,rgba('#b2b9b2'),undefined,thickness/2);
+                this.quad(i.rtl?thumb:left,mid-thickness/2,filled,thickness,ink,undefined,thickness/2);
+                this.quad(thumb-inset,mid-inset,2*inset,2*inset,ink,undefined,inset);
                 return;
             }
             this.quad(i.x,mid-h/2,i.w,h,rgba('#d4d4d4'),undefined,radius);
-            this.quad(i.rtl?thumb:i.x,mid-h/2,i.w*frac,h,rgba('#171717'),undefined,radius);
+            this.quad(i.rtl?thumb:i.x,mid-h/2,filled,h,rgba('#171717'),undefined,radius);
             this.quad(thumb-half,mid-half,half*2,half*2,rgba('#ffffff'),rgba(base?'#171717':'#737373'),base?0:8,1);
             return;
         } else if(editable(i)&&!i.otpCells) {this.field(i);return;}
@@ -563,6 +568,7 @@ export async function createPainter(canvas, preference='auto') {
         if(!redraw && !destroyed) redraw=requestAnimationFrame(()=>{redraw=0; if(scene) render();});
     }
     const images=new Images(device,schedule);
+    window.addEventListener('online',schedule);
 
     function render() {
         if(destroyed) return;
@@ -589,7 +595,8 @@ export async function createPainter(canvas, preference='auto') {
     }
     return {
         canvas,
-        draw(next,state={}) {
+        draw(next,state,geometry) {
+            glyphs.geometry=geometry;
             if(scene?.page!==next.page) {epochs.clear();fields.clear();}
             scene=next;model=state;render();
         },
@@ -625,9 +632,19 @@ export async function createPainter(canvas, preference='auto') {
                 if(dy<distance) {distance=dy;best=ln;}
             }
             const stops=best.stops;
-            for(let i=1;i<stops.length;i++) if(x<(stops[i-1][0]+stops[i][0])/2) return {index:stops[i-1][1],upstream:false};
-            return edge(best,true);
+            let lo=0,hi=stops.length-1;
+            while (lo<hi) {
+                const mid=(lo+hi)>>>1;
+                if (glyphs.geometry.before(x,stops[mid][0],stops[mid+1][0])) hi=mid;
+                else lo=mid+1;
+            }
+            return {index:stops[lo][1],upstream:!!(best.softEnd && lo===stops.length-1)};
         },
-        destroy() {destroyed=true;cancelAnimationFrame(redraw);device.destroy();}
+        destroy() {
+            destroyed=true;
+            window.removeEventListener('online',schedule);
+            cancelAnimationFrame(redraw);
+            device.destroy();
+        }
     };
 }

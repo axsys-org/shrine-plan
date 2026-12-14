@@ -1,6 +1,6 @@
 import {openGalleryRuntime} from './enki.mjs';
 import {createReflection} from './core.mjs';
-import {createScrollProjection} from './scroll-scene.mjs';
+import {createScrollProjection,geometry} from './scroll-scene.mjs';
 
 function eventValue(event) {
     switch (event.type) {
@@ -148,7 +148,8 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
             throw Error('Invalid prepared export request');
         return runtime.fileChunks(request.binding,request.chunks);
     }
-    return {dispatch,fileChunks,describe:reflection.describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
+    return {dispatch,fileChunks,geometry:runtime.project && geometry(runtime.project),
+        describe:reflection.describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
 }
 
 // Both browser execution modes open the exact same resident pin and page.
@@ -165,14 +166,13 @@ export async function openWebScene({wasm,pin,story,notifications,page},observer)
 }
 
 // The shared renderer uses the Foil-provided UTF-8 stops and paint order.
-export function readerHit(n,p,anchor) {
+export function readerHit(k,n,p,anchor) {
     const {rows,offset}=n.readerGeometry;
     const x=Math.max(0,Math.round(p.x-n.x)), y=offset+Math.max(0,Math.round(p.y-n.y));
     let best,score=Infinity;
     for (const row of rows) {
         if (anchor?.lock && anchor.cell!==row.begin) continue;
-        const center=row.top+Math.floor(row.height/2);
-        const distance=10000*Math.abs(y-center)+Math.max(0,row.x-x,x-row.x-row.w);
+        const distance=k.distance(x,y,row.x,row.top,row.w,row.height);
         if (distance<score) {best=row;score=distance;}
     }
     if (!best) return null;
@@ -182,7 +182,7 @@ export function readerHit(n,p,anchor) {
         let low=0,high=span.stops.length-1;
         while (low<high) {
             const mid=(low+high)>>>1;
-            if (2*x<span.stops[mid]+span.stops[mid+1]) high=mid; else low=mid+1;
+            if (k.before(x,span.stops[mid],span.stops[mid+1])) high=mid; else low=mid+1;
         }
         position=span.bytes[low];
     }
@@ -195,12 +195,12 @@ function spanEdge(span,byte) {
     if (byte>=bytes.at(-1)) return span.stops.at(-1);
     return span.stops[bytes.indexOf(byte)];
 }
-export function projectReader(scene,n,p,g,previewPaint) {
+export function projectReader(k,scene,n,p,g,previewPaint) {
     const geometry=n.readerGeometry;
     const y=Math.round(p.y-n.y);
     if (y<n.dragTopEdge || y>n.h-n.dragBottomEdge || g.readerEdge) return false;
     const anchor=g.readerAnchor;
-    const target=readerHit(n,p,anchor);
+    const target=readerHit(k,n,p,anchor);
     if (!target) return false;
     if (anchor.position!==target.position) g.crossedStop=true;
     if (previewPaint?.source===scene && previewPaint.anchor===anchor && previewPaint.stop===target.position) return previewPaint;
@@ -230,14 +230,14 @@ export function projectReader(scene,n,p,g,previewPaint) {
 
 // Differential oracle for retained selection. The native implementation
 // reads the same Foil stops in host/reader.hpp.
-export function withReaderPreview(dispatch) {
+export function withReaderPreview({dispatch,geometry:k}) {
     let drag;
     return event=>{
         const matching=drag && event.type==='drag' && event.id===drag.item.id;
         if (matching && event.phase==='move' && drag.source) {
             const {item,source}=drag;
             const p={x:item.x+event.x,y:item.y+event.y};
-            const next=projectReader(source,item,p,drag,drag.paint);
+            const next=projectReader(k,source,item,p,drag,drag.paint);
             if (next) {
                 drag.paint=next;
                 drag.motion=event;
@@ -260,8 +260,8 @@ export function withReaderPreview(dispatch) {
         const source=dispatch(event);
         if (event.type==='drag' && event.phase==='begin') {
             const item=source.items.find(n=>n.id===event.id);
-            if (item?.readerGeometry && !item.selectionPreview) {
-                const readerAnchor=readerHit(item,{x:item.x+event.x,y:item.y+event.y});
+            if (item?.readerGeometry) {
+                const readerAnchor=readerHit(k,item,{x:item.x+event.x,y:item.y+event.y});
                 if (readerAnchor) drag={source,item,readerAnchor};
             }
         }
