@@ -48,6 +48,7 @@ def fixture_repository(declarations=False):
     }
     for name in ('value_read', 'physical_read', 'journal_page', 'namespace'):
         modules['tests/' + name] = CORE / ('src/foil/tests/' + name + '.foil')
+    modules['test_fixtures/namespace_fixture'] = CORE / 'src/foil/test_fixtures/namespace_fixture.foil'
     if declarations:
         modules.update({
             'tests/grove_debugger': BAG / 'test_grove_debugger.foil',
