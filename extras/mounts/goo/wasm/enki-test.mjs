@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {mock} from 'node:test';
-import {createPreparedScene,withReaderPreview} from './prepared-scene.mjs';
+import {createPreparedScene,readerHit,projectReader} from './prepared-scene.mjs';
 import {openPlanProgram, createGalleryInstance} from './enki.mjs';
 
 // Transport rejects unbound IDs before they reach the Foil action.
@@ -29,7 +29,7 @@ for (const invalid of [[{id:'blank',action:true}], [example.items[0],example.ite
 
 const dir = process.argv[2];
 if (!dir) throw new Error('Pass the directory containing the built WASM and Foil pin');
-const [wasm, pin] = await Promise.all(['wisp.wasm', 'checkbox.pin.json'].map(name => readFile(join(dir, name))));
+const [wasm, pin] = await Promise.all(['wisp.wasm', 'gallery.p6'].map(name => readFile(join(dir, name))));
 const fixtureArg = process.argv.indexOf('--json-fixture');
 if (fixtureArg >= 0) {
   const fixture = await openPlanProgram({wasm, pin:await readFile(process.argv[fixtureArg + 1])});
@@ -44,11 +44,14 @@ if (fixtureArg >= 0) {
 }
 const instantiations = mock.method(WebAssembly, 'instantiate');
 const started = performance.now();
-const program = await openPlanProgram({wasm, pin});
+const {frame, ...program} = await openPlanProgram({wasm, pin, display:true});
 const opened = performance.now();
-const memory = (await instantiations.mock.calls[0].result).exports.memory;
+const {memory,pin_reused} = (await instantiations.mock.calls[0].result).exports;
 const openedBytes = memory.buffer.byteLength;
 try {
+  const portable = JSON.parse(await readFile(join(dir,'checkbox.pin.json'),'utf8'));
+  assert.equal(program.pin,portable.root);
+  assert.equal(program.inspectPin().hash,portable.root);
   const a = createGalleryInstance(program);
   const b = createGalleryInstance(program);
   const layers = createGalleryInstance(program, 'layers');
@@ -66,7 +69,7 @@ try {
   // Crossing the Wisp ABI after projection would reintroduce work on each
   // wheel event. The same resident geometry must handle fractional input.
   let calls=0;
-  const traced={...program,call(...args){calls++;return program.call(...args);},
+  const traced={...program,query(...args){calls++;return program.query(...args);},
     project(...args){calls++;return program.project(...args);}};
   const editor=createPreparedScene(createGalleryInstance(traced,'catalog',undefined,'base/input'));
   const size={type:'viewport',width:1000,height:900};
@@ -93,15 +96,18 @@ try {
   // Native motion reuses Foil's stops. The committed paint must agree.
   for (const [page,y] of [['base/text-view',10],['base/text-selection',32]]) {
     const reader=createPreparedScene(createGalleryInstance(traced,'catalog',undefined,page));
-    const dispatch=withReaderPreview(reader);
+    const {dispatch,geometry:k}=reader;
     const view=dispatch({type:'viewport',width:1000,height:900});
     const {id}=view.items.find(n=>n.textSelection);
     const drag=(phase,x)=>dispatch({type:'drag',id,phase,x,y,dx:0,dy:0});
     const highlights=frame=>frame.items.flatMap((n,i)=>n.id.endsWith('/highlight')?
         [[i,n.id,n.x,n.y,n.w,n.h,n.clip,n.fill]]:[]);
-    drag('begin',19);
+    const source=drag('begin',19);
+    const item=source.items.find(n=>n.id===id);
+    const point=x=>({x:item.x+x,y:item.y+y});
+    const readerAnchor=readerHit(k,item,point(19));
     const before=calls;
-    const preview=highlights(drag('move',104));
+    const preview=highlights(projectReader(k,source,item,point(104),{readerAnchor}).scene);
     assert.ok(preview.length);
     assert.equal(calls,before);
     assert.deepEqual(highlights(drag('end',104)),preview);
@@ -179,6 +185,49 @@ try {
       modelP50Ms: times[2047], modelP95Ms: times[3891],
       preparedFrames: frames.length, preparedP50Ms: frames[31], preparedP95Ms: frames[60], openedBytes, warmBytes,
       finalBytes: memory.buffer.byteLength, wasmInstances: instantiations.mock.callCount()}));
+  }
+  // The renderer consumes offsets, while the same pin can still answer a
+  // full inspection query. Reusing Wisp's reply buffer must leave old lists intact.
+  const gallery = createGalleryInstance({...program, frame}, 'catalog');
+  const initialList = gallery.prepare({width:1000, height:720});
+  const saved = initialList.display.slice();
+  assert.ok(saved.length && initialList.items.length);
+  for (const item of initialList.items) {
+    assert.ok(item.paintAt > 0 && item.paintAt % 4 === 0 && item.paintAt < saved.length);
+    assert.ok(!('lines' in item) && !('fill' in item));
+  }
+  const filtered = gallery.prepare({width:1000, height:720},'input','catalog/search','Button');
+  assert.equal(filtered.display, initialList.display);
+  gallery.prepare({width:720, height:900});
+  assert.deepEqual(initialList.display, saved);
+  const inspection = createGalleryInstance(program,'catalog').prepare({width:1000, height:720});
+  assert.ok(inspection.items.some(n=>n.lines?.length) && !inspection.display);
+
+  // Interleave full projection calls with updates. This exercises both GC
+  // roots and forces the record cache to validate across evaluator reentry.
+  for (const page of ['component/chart','component/data-table']) {
+    const retained=createGalleryInstance({...program,frame},'catalog',undefined,page);
+    // Keep the oracle independent of both the resident step and the new
+    // value decoder by taking the portable string-returning path.
+    const full=createGalleryInstance({...program,query:undefined},'catalog',undefined,page);
+    for (const width of [1000,1001,1000,1002,390,1000]) {
+      const viewport={width,height:720};
+      const originalParse=JSON.parse;
+      let actual;
+      try {
+        JSON.parse=()=>assert.fail('Frame decoded JSON');
+        actual=retained.prepare(viewport);
+      } finally {JSON.parse=originalParse;}
+      if (page==='component/chart' && width===1001) assert.ok(pin_reused()>0);
+      if (width===390) assert.equal(pin_reused(),0);
+      const expected=full.prepare(viewport);
+      assert.equal(actual.items.length,expected.items.length);
+      for (const [i,{paintAt,moved,...node}] of actual.items.entries()) {
+        assert.ok(paintAt>0 && paintAt<actual.display.byteLength);
+        for (const key of Object.keys(node))
+          assert.deepEqual(node[key],expected.items[i][key],page+' '+width+' '+i+' '+key);
+      }
+    }
   }
 } finally {
   program.close();

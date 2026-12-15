@@ -11,6 +11,11 @@ in runtime.overrideAttrs (_: {
   src = if native then ./plan.c else ./session.c;
   dontUnpack = true;
   buildPhase = ''
+    ${if native then ''
+      cp ${./gallery.h} gallery.h
+      patch -o silo.c ${runtime.src}/pkg/plan/src/silo.c < ${./enki-silo.patch}
+      $CC -O3 -DNDEBUG -fPIC -I${runtime}/include -I${runtime.src}/pkg/plan/src -c silo.c
+    '' else ""}
     # The gallery repeatedly fills 2–4 MiB per semispace. Keep that prefix
     # mapped and backed across collections, even after a temporary expansion.
     # Preserve the grow policy's headroom for survivors plus the next allocation.
@@ -23,9 +28,9 @@ in runtime.overrideAttrs (_: {
         'if (cells + h->live_cells / 2 > pl_gc_headroom(t))'
       $CC -O3 -DNDEBUG -fPIC -I${runtime}/include -I${runtime.src}/pkg/plan/src -c heap.c
     '' else ""}
-    $CC -O3 -DNDEBUG -shared -fPIC -I${runtime}/include -I${runtime.src}/pkg/plan/src \
+    $CC -O3 -DNDEBUG -shared -fPIC -I. -I${runtime}/include -I${runtime.src}/pkg/plan/src \
       ${if native then "" else "-I${python}/include/python${python.pythonVersion}"} -include ${../wasm/enki-session.c} "$src" \
-      ${if nativeLinux then "heap.o" else ""} ${runtime}/lib/libplan.a ${runtime}/lib/libaxsys.a \
+      ${if nativeLinux then "heap.o" else ""} ${if native then "silo.o" else ""} ${runtime}/lib/libplan.a ${runtime}/lib/libaxsys.a \
       ${runtime}/lib/libenki_mesa.a -lm -lpthread -lgmp -lsodium -lblake3 \
       -lcrypto -lsecp256k1 -llmdb -lcurl -o session.so
     ${if native then ''

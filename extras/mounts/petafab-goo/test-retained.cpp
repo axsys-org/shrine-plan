@@ -17,6 +17,45 @@ static void check(bool ok, const string &why) {
     if (!ok) throw std::runtime_error(why);
 }
 
+// A later paint-only item must not obscure a control. A clipped child wins
+// only inside its clip, even when that clip straddles a spatial band.
+static void display_index() {
+    View view;
+    view.width = 200;
+    view.height = 160;
+    view.items.resize(4);
+    for (auto& i : view.items) {
+        i.x = i.y = 0;
+        i.w = i.h = 160;
+        i.fill = 0x123456;
+        i.stroke = -1;
+        i.enabled = i.action = true;
+    }
+    auto& child = view.items[1];
+    child.clip = Rect{8, 25, 50, 80};
+    child.pressed_fill = 0xabcdef;
+    view.items[2].action = false;
+    view.items[3].x = 250;
+    view.compile_display();
+    check(view.display.count == 3, "Culled item in display list");
+    for (int y = 0; y < view.height; ++y)
+        check(view.hit(8, y) == &view.items[y >= 25 && y < 105], "Incorrect stacking or clip edge");
+    const auto& cmd = view.display.commands[1];
+    check(cmd.resolve(false, true).fill.r != cmd.base.fill.r && cmd.resolve(false, false).fill.r == cmd.base.fill.r,
+          "Transient press changed retained fill");
+    view.modal = child.modal = true;
+    view.compile_display();
+    check(!view.hit(7, 33) && view.hit(8, 33) == &child, "Modal leaked a hit");
+    child.kind = "arc";
+    child.clip.reset();
+    child.border = 5;
+    view.compile_display();
+    check(!view.hit(80, 80) && view.hit(80, 2) == &child, "Arc hole or rim");
+    view.items.clear();
+    view.compile_display();
+    check(!view.hit(80, 2) && !view.display.count, "Stale hit after unmount");
+}
+
 // Keep effects in memory. Tests must never open a URL or change the desktop clipboard.
 static decltype(View::workspace_step) driver;
 static Json effects;
@@ -117,6 +156,29 @@ static void replay(Frames &frames, bool full) {
 
     viewport(1200, 840);
     const string chart = "chart/scroll";
+    // Use the window driver here. A second device's release must not steal a touch.
+    const auto area = scroller(chart).rect;
+    SDL_Event pointer{};
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    pointer.button.button = SDL_BUTTON_LEFT;
+    pointer.button.which = SDL_TOUCH_MOUSEID;
+    pointer.button.x = area.x + 2;
+    pointer.button.y = area.y + area.h / 2;
+    bool redraw = false;
+    check(view.event(pointer, redraw) && view.phase, "Capture scroll pane");
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    pointer.button.which = 7;
+    check(view.event(pointer, redraw) && view.phase, "Foreign release stole capture");
+    SDL_Event move{};
+    move.type = SDL_EVENT_MOUSE_MOTION;
+    move.motion.which = SDL_TOUCH_MOUSEID;
+    move.motion.state = SDL_BUTTON_LMASK;
+    move.motion.x = pointer.button.x;
+    move.motion.y = pointer.button.y - 24;
+    check(view.event(move, redraw) && scroller(chart).offset == 24, "Captured vertical pan");
+    pointer.button.which = SDL_TOUCH_MOUSEID;
+    check(view.event(pointer, redraw) && !view.phase && view.pressed.empty(), "Touch release");
+    scroll(chart, 0);
     int end = scroller(chart).maximum;
     for (int y : {1, 415, 416, 417, 835, end - 1100, end - 400, end, end - 400, 416, 0}) scroll(chart, y);
     check_hit("chart/hit/AreaStacked/2");
@@ -224,6 +286,18 @@ static void replay(Frames &frames, bool full) {
         check(effects.at("copyText").get<string>().size() > 6, "Wrong document selection");
     }
 
+    visit("base/radio-group");
+    const string radio = "base-form/radio-group/choice/";
+    auto stops = [&](int selected) {
+        for (int i = 0; i < 3; ++i)
+            check(view.candidate(item(radio + std::to_string(i)), nullptr) == (i == selected), "Radio Tab stop");
+    };
+    stops(0);
+    click(radio + "1");
+    stops(1);
+    check(view.focus == radio + "1", "Radio focus did not follow selection");
+    click(radio + "0");
+    stops(0);
     visit("component/collapsible");
     auto sibling = [&] { return item("component/collapsible/faq").y; };
     const auto y = sibling();
@@ -250,6 +324,17 @@ static void replay(Frames &frames, bool full) {
     check(item("component/dialog/name").value == "Ada", "Nested modal leaked input");
     click("component/dialog/confirm");
     check(!view.modal, "Close dialog");
+    const auto &opener = item("component/dialog/open/basic");
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    pointer.button.which = 1;
+    pointer.button.x = opener.x + opener.w / 2;
+    pointer.button.y = opener.y + opener.h / 2;
+    check(view.event(pointer, redraw) && view.phase, "Press dialog opener");
+    SDL_Event blur{};
+    blur.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    check(view.event(blur, redraw) && !view.phase, "Release on blur");
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    check(view.event(pointer, redraw) && !view.modal, "Stale release reopened dialog");
 
     // Locate the growing field in a full column, then test edits while the column is scrolled.
     visit("component/input-group");
@@ -520,6 +605,7 @@ int main(int argc, char **argv) try {
         typing();
         return 0;
     }
+    display_index();
     independent_windows();
     Frames frames;
     replay(frames, true);

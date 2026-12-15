@@ -40,7 +40,7 @@ function link(gl, vertex, fragment) {
     }
 }
 
-export async function webglDevice(canvas) {
+export async function webglDevice(canvas,slug) {
     const gl = canvas.getContext('webgl2', {
         alpha:true, premultipliedAlpha:true, antialias:false, depth:true, stencil:false,
     });
@@ -57,6 +57,7 @@ export async function webglDevice(canvas) {
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniforms);
     for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
         const u = gl.getActiveUniform(program, i);
+        if (u.type===gl.UNSIGNED_INT_SAMPLER_2D) gl.uniform1i(gl.getUniformLocation(program,u.name),2);
         if (u.type === gl.SAMPLER_2D_ARRAY || u.type === gl.SAMPLER_2D) {
             gl.uniform1i(gl.getUniformLocation(program, u.name), u.type === gl.SAMPLER_2D_ARRAY ? 0 : 1);
         }
@@ -186,10 +187,10 @@ export async function webglDevice(canvas) {
         gl.bindBuffer(gl.ARRAY_BUFFER, quads);
         const bytes = frame.count * QUAD_BYTES;
         if (capacity < bytes) {
-            capacity = frame.memory.byteLength;
+            capacity = 2 ** Math.ceil(Math.log2(bytes));
             gl.bufferData(gl.ARRAY_BUFFER, capacity, gl.DYNAMIC_DRAW);
         }
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(frame.memory, 0, bytes));
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.memory);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlasTexture);
         gl.activeTexture(gl.TEXTURE1);
@@ -246,9 +247,20 @@ export async function webglDevice(canvas) {
         gl.deleteProgram(program);
     }
 
+    gl.activeTexture(gl.TEXTURE2);
+    const paths=texture(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32UI,slug?1024:1,slug?512:1);
+    gl.activeTexture(gl.TEXTURE0);
     const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     return {
         maxDimension:Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), dims[0], dims[1]),
+        writePaths(x,y,w,h,data) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D,paths);
+            gl.texSubImage2D(gl.TEXTURE_2D,0,x,y,w,h,gl.RGBA_INTEGER,gl.UNSIGNED_INT,data);
+        },
         createGlyphTexture, writeGlyph, createImage, createMesh, destroyTexture, submit, destroy,
     };
 }

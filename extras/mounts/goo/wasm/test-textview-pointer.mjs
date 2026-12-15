@@ -178,8 +178,12 @@ try {
         await page.mouse.move(x+35,Math.min(718,control.y+control.h+9));
         const scrollId=control.id.replace('/selection','/scroll');
         await page.waitForFunction(([id,initial])=>dragProbe.source.scrollPanes.find(p=>p.id===id)?.offset>initial,[scrollId,initialOffset]);
+        // A resident reader uses a 16 ms wakeup with tick=false during
+        // autoscroll. Observe the release reply before checking stability.
+        await page.evaluate(()=>{dragProbe.events.length=0;});
         await page.mouse.up();
-        await page.waitForFunction(()=>!dragProbe.source.tick);
+        await page.waitForFunction(()=>dragProbe.events.some(({e})=>e.phase==='end'));
+        assert.ok(await page.evaluate(()=>!dragProbe.source.tick && dragProbe.source.wakeAfterMs!==16));
         const ended=await page.evaluate(id=>dragProbe.source.scrollPanes.find(p=>p.id===id)?.offset,scrollId);
         await page.waitForTimeout(70);
         assert.equal(await page.evaluate(id=>dragProbe.source.scrollPanes.find(p=>p.id===id)?.offset,scrollId),ended);

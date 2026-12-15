@@ -1,5 +1,8 @@
 // A read-only view of Foil's stdlib/json constructors. No object, row or
 // member is copied into a DOM. Finish all reads before the next Enki call.
+namespace emitted {
+#include "../wasm/paint-source.h"
+}
 struct Borrow {
     Value raw;
     uint64_t keys = UINT64_MAX;
@@ -20,6 +23,18 @@ struct Borrow {
     }
     Value lookup(const char *key) const { return is_object() ? goo_lookup(payload(), key, keys) : 0; }
     bool contains(const char *key) const { return lookup(key) != 0; }
+    bool paint(Item &out) const {
+        const auto p = emitted::goo_emit({payload(), keys});
+        out.x=p.x; out.y=p.y; out.w=p.w; out.h=p.h; out.size=p.size;
+        out.radius=p.radius; out.border=p.border; out.spacing=p.letterSpacing;
+        out.fill_opacity=p.fillOpacity; out.fill=p.fill; out.stroke=p.stroke;
+        out.ink=p.ink; out.focus_stroke=p.focusStroke;
+        out.paint_op=p.op; out.paint_brush=p.brush;
+        for (float value : {p.x,p.y,p.w,p.h,p.size,p.radius,p.border,p.letterSpacing})
+            if (!std::isfinite(value) || std::abs(value)>1000000) return false;
+        return contains("x") && contains("y") && contains("w") && contains("h") &&
+               p.fillOpacity>=0 && p.fillOpacity<=1 && p.fill>=-1 && p.stroke>=-1 && p.ink>=-1 && p.focusStroke>=-1;
+    }
     Borrow operator[](const char *key) const {
         auto v = lookup(key);
         if (!v) throw std::runtime_error(string("Missing Foil property ") + key);

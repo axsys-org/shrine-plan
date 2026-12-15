@@ -9,7 +9,7 @@ export function instantiateGeometry({code,...spec}) {
 }
 export function geometry(project) {
     if (!kernels.has(project))
-        kernels.set(project,instantiateGeometry(JSON.parse(project('','place','','','',''))));
+        kernels.set(project,instantiateGeometry(project('','place','','','','')));
     return kernels.get(project);
 }
 
@@ -23,6 +23,7 @@ function transform(g,n,p) {
     if (!p) return null;
     const {dx,dy,x,y,w,h,edgeX,edgeY,anchor,clip}=p;
     const result={...n,x:n.x+dx,y:n.y+dy};
+    if(n.paintAt!==undefined) result.moved=true;
     if (n.arrowStep!==undefined) {
         [result.x,result.w]=g.arrow(anchor.x,anchor.w,x,w,edgeX,n.arrowStep,n.arrowSteps);
         [result.y,result.h]=g.arrow(anchor.y,anchor.h,y,h,edgeY,n.arrowStep,n.arrowSteps);
@@ -100,6 +101,7 @@ function retain(g,source) {
                 const clip=group?group.clip:view;
                 if(!clip.w || !clip.h || !g.visible(y,n.h,view.y,clip.y,clip.h)) continue;
                 const item={...n};
+                if(n.paintAt!==undefined) item.moved=true;
                 item.y=y;
                 item.clip=clip;
                 if (offset && n.lines) item.lines=n.lines.map(line=>({...line,baseline:line.baseline-offset}));

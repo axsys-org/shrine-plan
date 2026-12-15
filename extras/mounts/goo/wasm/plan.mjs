@@ -3,9 +3,11 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function openPlanProgram({wasm, pin, observer}) {
-  const bundle = JSON.parse(decoder.decode(pin));
-  if (bundle.format !== 'enki-silo-bundle-v1' || !/^[a-f0-9]{64}$/.test(bundle.root))
+export async function openPlanProgram({wasm, pin, observer, display=false}) {
+  const data = new Uint8Array(pin);
+  const packed = decoder.decode(data.subarray(0,4)) === 'SILO';
+  const bundle = packed ? {entry:'goo_stage/program'} : JSON.parse(decoder.decode(data));
+  if (!packed && (bundle.format !== 'enki-silo-bundle-v1' || !/^[a-f0-9]{64}$/.test(bundle.root)))
     throw new Error('Invalid PLAN closure');
 
   let api;
@@ -39,7 +41,19 @@ export async function openPlanProgram({wasm, pin, observer}) {
     },
     proc_exit: code => { throw new Error('Wisp exited (' + code + '): ' + diagnostics); },
   };
-  api = (await WebAssembly.instantiate(wasmModule, {wasi_snapshot_preview1: wasi})).exports;
+  // WASM externref imports create only browser-owned values. The public
+  // bundle reader remains usable by mounts without a compiled scene.
+  const scene = {
+    value: (tag,n) => tag===0 ? [] : tag===1 ? !!n : tag===2 ? null : tag===4 ? {} : n,
+    text: read, decimal: Number, push: (a,x) => a.push(x), join: (a,b) => a+b,
+    copy: (array,i) => ({...array[i]}),
+    put(obj,key,value) {
+      if (key==='__proto__') Object.defineProperty(obj,key,{value,enumerable:true,writable:true,configurable:true});
+      else obj[key]=value;
+    },
+    failed: () => { throw error(); },
+  };
+  api = (await WebAssembly.instantiate(wasmModule, {wasi_snapshot_preview1: wasi,scene})).exports;
 
   api._initialize();
 
@@ -62,14 +76,16 @@ export async function openPlanProgram({wasm, pin, observer}) {
     const end = bytes().indexOf(0, ptr);
     return new Error(read(ptr, end - ptr) + diagnostics);
   };
-  const payload = Uint8Array.from(atob(bundle.bundle), char => char.charCodeAt(0));
-  const hash = Uint8Array.from(bundle.root.match(/../g), byte => parseInt(byte, 16));
+  const payload = packed ? data : Uint8Array.from(atob(bundle.bundle), c=>c.charCodeAt(0));
   withAllocations(alloc => {
-    if (api.pin_open(alloc(payload), payload.length, alloc(hash))) throw error();
+    const hash = packed ? 0 : alloc(Uint8Array.from(bundle.root.match(/../g), h=>parseInt(h,16)));
+    if (api.pin_open(alloc(payload), payload.length, hash)) throw error();
   });
-  return {
-    pin: bundle.root,
-    entry: bundle.entry,
+  const program = {
+    call: (...args) => invoke(args),
+    query: api.pin_frame ? (...args) => invoke(args,0) : undefined,
+    frame: display ? (...args) => invoke(args,observer?2:1) : undefined,
+    pin: bundle.root, entry: bundle.entry,
     // Pages reference pins by content hash. Only child indexes cross into WASM.
     inspectPin(path=[],start=0) {
       if (!api.pin_inspect) throw Error('Rebuild wisp.wasm for pin inspection');
@@ -88,21 +104,33 @@ export async function openPlanProgram({wasm, pin, observer}) {
       });
     },
     close: () => api.pin_close(),
-    call(...args) {
-      if (args.some(s => typeof s !== 'string' || s.includes('\0')))
-        throw new TypeError('PLAN arguments must be strings without NUL bytes');
-      diagnostics = '';
-      return withAllocations(alloc => {
-        const cstring = s => alloc(encoder.encode(s + '\0'));
-        const pointers = args.map(cstring);
-        const argv = alloc(new Uint8Array(Math.max(1, args.length) * 4));
-        pointers.forEach((ptr, i) => view().setUint32(argv + 4 * i, ptr, true));
-        observer?.pinStart?.();
-        if (api.pin_call(args.length, argv)) throw error();
-        observer?.pinEnd?.();
-        return read(api.pin_output(), api.pin_output_size());
-      });
-    },
   };
+  if (packed) program.pin=program.inspectPin().hash;
+  return program;
+
+  function invoke(args, mode) {
+    if (args.some(s => typeof s !== 'string' || s.includes('\0')))
+      throw new TypeError('PLAN arguments must be strings without NUL bytes');
+    diagnostics = '';
+    return withAllocations(alloc => {
+      const cstring = s => alloc(encoder.encode(s + '\0'));
+      const pointers = args.map(cstring);
+      const argv = alloc(new Uint8Array(Math.max(1, args.length) * 4));
+      pointers.forEach((ptr, i) => view().setUint32(argv + 4 * i, ptr, true));
+      observer?.pinStart?.();
+      if (mode!==undefined) {
+        const result=api.pin_frame(args.length,argv,mode);
+        observer?.pinEnd?.();
+        if (mode && result.items) {
+          const ptr=api.pin_list();
+          result.display=bytes().slice(ptr,ptr+api.pin_bytes());
+        }
+        return result;
+      }
+      if (api.pin_call(args.length, argv)) throw error();
+      observer?.pinEnd?.();
+      return read(api.pin_output(), api.pin_output_size());
+    });
+  }
 }
 

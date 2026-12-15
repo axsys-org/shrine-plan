@@ -7,7 +7,7 @@ export async function galleryFixture(site=process.argv[2],pinPath=process.argv[3
     const dir=join(site,'wasm');
     const [wasm,pin]=await Promise.all([
         readFile(join(dir,'wisp.wasm')),
-        readFile(pinPath || join(dir,'checkbox.pin.json'))
+        readFile(pinPath || join(dir,'gallery.p6'))
     ]);
     return {wasm,pin,story:'catalog'};
 }

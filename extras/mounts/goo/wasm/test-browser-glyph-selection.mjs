@@ -19,6 +19,72 @@ async function check(base,dpr,verifyEdits) {
         url.search=new URLSearchParams({page:'component/textarea',renderer:backend});
         await page.goto(url.href);
         await page.locator('canvas[data-page="catalog/component/textarea"]').waitFor();
+        if(verifyEdits && dpr===1) {
+            // Test the shipped module with a counting texture sink, independent of presentation.
+            const stats=await page.evaluate(async()=>{
+                const {openText}=await import('/atlas.js');
+                const {flags}=await import('/wasm/text-api.mjs');
+                let uploads=0;
+                const text=await openText({createGlyphTexture(){},destroyTexture(){},writeGlyph(){++uploads;}});
+                const {api}=text,field=text.field('test');
+                api.viewport(1,1);
+                const line='a مرحباً שָׁלוֹם नमस्ते e\u0301 🙂';
+                function paint(value,caret,mode=0,size=18) {
+                    if(api.draw(field,text.store(value),0,size,1,0,8,23,-1,0,650,130,0,mode,caret,0,1,0,0)<1)
+                        throw Error('Missing glyph batch');
+                }
+                paint(line,0);
+                const valid=new Set([...new Intl.Segmenter().segment(line)].map(g=>g.index));
+                valid.add(line.length);
+                const initial=api.shapes(),cold=uploads;
+                for(let i=0;i<2048;i++) {
+                    const {index}=text.caretHit('test',i%500,10,{y:0,h:130});
+                    if(!valid.has(index)) throw Error('Caret inside grapheme at '+index);
+                    paint(line,index);
+                }
+                const drag=[api.shapes()-initial,uploads-cold];
+                paint(line+'Ω',line.length+1);
+                const edit=[api.shapes()-initial,uploads-cold];
+                paint('Outline',0,flags.Slug);
+                const words=api.pathCount();
+                paint('Outline',0,flags.Slug,46);
+                text.clear();
+                // Mount a real Foil-emitted command after closing its source
+                // heap. An atlas reset or density change must invalidate it.
+                const {openWebScene}=await import('/wasm/prepared-scene.mjs');
+                const get=async name=>(await fetch('/wasm/'+name)).blob();
+                const app=await openWebScene({wasm:await get('wisp.wasm'),pin:await get('checkbox.pin.json'),
+                    story:'catalog',page:'component/button',display:true});
+                const scene=app.dispatch({type:'viewport',width:1000,height:720});
+                app.close();
+                const link=scene.items.find(i=>i.id==='component/button/variant/Link');
+                if(!link || link.lines || link.ink || !scene.display.length) throw Error('Expected compiled paint only');
+                const dst=api.beginList(650,130,1,scene.display.length);
+                new Uint8Array(api.memory.buffer,dst,scene.display.length).set(scene.display);
+                new Uint32Array(api.memory.buffer,dst+scene.display.length,1)[0]=link.paintAt|1;
+                api.shift(0,0,-1,0,0,650,130,8,0,640,130);
+                if(api.mount()<0) throw Error('Missing retained command');
+                const frame=(scale,hover=-1)=>{
+                    api.viewport(scale,scale);
+                    if(api.render(scale,0,-1,hover,-1,0,0,0,0,0,0)<1) throw Error('Empty retained label');
+                    const red=new Float32Array(api.memory.buffer,api.batch(),20)[8];
+                    if(Math.round(red*255)!==(hover===0?64:23)) throw Error('Stale retained label color');
+                };
+                frame(1);
+                const first=uploads;
+                frame(1,0);
+                frame(1);
+                if(uploads!==first||api.displayStats(2)!==2) throw Error('Repeated paint rebuilt label');
+                if(api.pick(7,30)!==-1||api.pick(8,30)!==0) throw Error('Clip and hit bounds differ');
+                text.reset();
+                frame(1);
+                if(uploads<=first) throw Error('Reused evicted UVs');
+                frame(2);
+                if(api.displayStats(1)!==3) throw Error('Stale glyph scale');
+                return {drag,edit,reused:words>0 && api.pathCount()===words};
+            });
+            assert.deepEqual(stats,{drag:[0,0],edit:[1,1],reused:true});
+        }
         await page.locator('[id="'+id+'"]').focus();
         const input=page.locator('textarea');
         await input.fill(text);
@@ -29,7 +95,13 @@ async function check(base,dpr,verifyEdits) {
             const snapshot=app.dispatch({type:'viewport',width:innerWidth,height:innerHeight});
             const field=snapshot.items.find(i=>i.id===id);
             const ctx=document.createElement('canvas').getContext('2d');
-            const face='"'+field.font+'", "goo-hebrew", sans-serif';
+            // Use an independent browser font oracle with the same shipped faces.
+            // The engine registers no document fonts and never consults the OS.
+            await Promise.all([field.font,'NotoEmoji'].map(async name=>{
+                const loaded=await new FontFace(name,'url("./font/'+name+'.ttf")').load();
+                document.fonts.add(loaded);
+            }));
+            const face='"'+field.font+'", "NotoEmoji"';
             ctx.font=field.size*devicePixelRatio+'px '+face;
             ctx.fontKerning='none';
             const lines=[];

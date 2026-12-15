@@ -280,11 +280,18 @@ cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
 ```
 
 [The gallery packer](host/pack.c) compiles the exported Foil program's reachable
-laws to P6 during the build. The native driver verifies the package root, reclaims
-temporary loader allocations and attaches the code once. Reflection still sees
-the original Foil program pin. Set `PL_CODE_STATS=1` to check the entry point
-and attached law count. An explicit `--site DIRECTORY` uses that site's portable
-`wasm/checkbox.pin.json` instead, with interpreted execution.
+laws to P6 during the build. Native and WASM use the [same loader](host/gallery.h).
+Each checks the package against a build-time root before attaching bytecode.
+Reflection still sees the original public pin. Set `PL_CODE_STATS=1` on native
+to check the entry and attached law count. An explicit native `--site DIRECTORY`
+uses that site's portable `wasm/checkbox.pin.json` with interpreted execution.
+
+The mount applies a [small Silo decoder patch](host/enki-silo.patch) to the
+locked Enki source when building either gallery runtime. Silo encodes a long
+application in groups of up to 15 arguments. Reserving its final extent once
+avoids allocating and copying each intermediate prefix. Wire validation,
+content hashes and the store limit stay unchanged. Recheck this patch when
+updating Enki.
 
 Set `GOO_HOST_BUILD` to a trusted prebuilt directory containing
 `workspace.so`, `plan.so`, `host.pin.json` (workspace), `gallery.p6` (native
@@ -768,10 +775,30 @@ A scope or layout without a matching template takes the full Foil path.
 Compare the retained output to independent pin calls with
 `node extras/mounts/goo/wasm/test-retained-filter.mjs SITE`.
 
-The [Foil rules](placement.foil) define scrolling, clipping, popup placement,
-hit bounds, caret midpoints, slider steps and positions, material mask sizes
-and atlas shelf allocation. [geometry.foil](geometry.foil) evaluates sample
-inputs in Foil tests and emits the same expressions for both drivers.
+### Window interaction
+
+[Interaction](interaction.foil) owns the state transition. A window supplies
+its current phase and the facts listed in `goo_input/edges`. The four results
+are the next phase, command, focus or keyboard-ring flag, and whether to
+close an expanded combo. The window keeps the opaque device and control IDs,
+maps the command to the current binding and runs platform effects. Two
+windows can share a pin without sharing a capture, focus or draft.
+
+- A touch can become a tap or lock to one scroll axis. A pan stays a pan
+  through release. A different pointer cannot finish it.
+- A held toggle commits on a matching key release with the same focus.
+  Composition takes priority. A child's Escape binding precedes dismissal.
+- On a new scene the driver resolves IDs again. Foil drops unmounted
+  capture and chooses explicit focus, restoration or an eligible fallback.
+- Prepare one `tabStop` per radio group, on the enabled selection or the
+  first enabled choice. Other options keep their accessible controls and
+  arrow navigation. See [the group preparation](styled_jz.foil).
+
+[Placement](placement.foil) supplies hit bounds, caret midpoints, scroll
+geometry, atlas packing and the painted parts of Base choices and sliders.
+[Geometry](geometry.foil) evaluates the expressions in Foil tests and emits
+the same functions for WASM and C++. A conditional branch skips inactive
+transition arms. Changing the event list requires rebuilding both targets.
 
 - The browser instantiates a closed WASM module from the pin. The worker
   shares its compiled module with the window. The module has no imports,
@@ -785,9 +812,128 @@ inputs in Foil tests and emits the same expressions for both drivers.
   `example_goo_atlas`, and rerun the driver build. Keep the generated header
   with the renderer so standalone builds need no Shrine checkout.
 
-The host still owns platform events, shaped glyph data, texture storage
-and GPU submission. Browser text metrics and FreeType glyph IDs have
-different cache keys. Both use Foil's mask and packing rules.
+### Retained display list
+
+Each window compiles a prepared scene into one ordered list. The Foil
+`goo_display` kernels in [placement.foil](placement.foil) choose the paint
+operation, brush and animation curve. At pin export, `goo_packet/recipe`
+specializes those rules, the field defaults and the paint-only field set
+into `display-plan.h`. Rebuild both targets after changing the recipe.
+The standalone interaction module omits these paint-only kernels.
+
+Both hosts compile the generated emitter against the same [PLAN value
+accessors](wasm/paint-source.h). They read normalized Foil values while
+the reply is current. No heap address survives the next Enki call.
+
+- [Native](host/borrow.hpp) writes the op, brush and common paint fields
+  directly into the retained item. It keeps the existing typed lines and
+  input state. Native items built without a PLAN reply can use the
+  `foil_input.h` kernels directly.
+- [Wisp](wasm/paint-stream.h) emits one default record and a sequence of
+  word-aligned commands. Each carries a bit mask, the words that differ
+  from the defaults and its length-prefixed UTF-8 labels. The renderer
+  and evaluator have separate WASM memories. The browser copies the
+  stream in bulk and passes a row order of byte offsets with the input
+  target in the low bit. A retained filter can reuse the stream and
+  override a template's position or caption.
+
+The [resident Foil step](../petafab-goo/catalog.foil) returns the next
+private frame and a public reply. Enki roots the frame and previous
+projection on its traced stack. The [WASM adapter](wasm/scene.h) walks
+normalized values directly, using WebAssembly `externref` to populate
+host objects for bindings, accessibility and input. A worker still uses
+structured cloning to send those values to the window. The explicit
+string-returning `program.call` API remains available for tools.
+
+For a clipped group at the same stream offset, the adapter compares its
+child row by PLAN identity and checks the origin and pane. On a hit it
+keeps the command range, reapplies the parent clip and reuses the child
+records held in the instance's reference table. Leaving the group drops
+its references. A changed child row, including a change to the computed
+card width, rebuilds the group. Table bands also apply the declared track
+clips, row positions and binding suffixes when projecting cells.
+
+Ordinary frame replies omit paint-only properties. Inspection queries
+and observers receive full properties. [The session test](wasm/enki-test.mjs)
+checks direct value delivery, command and filter reuse, the public pin
+identity and equivalence with a full projection across width changes.
+
+In NoGraphicsAPI, `examples/goo_atlas/shrine/display.h` stores clipped commands
+and indexes eligible targets in up to 64 horizontal bands. A pick walks one
+band in reverse paint order and checks the exact bounds, clip and arc. The
+result is a source index valid for this scene only. Capture and focus use
+stable control IDs across projections. Dense overlapping targets can still
+require scanning the whole band.
+
+The native `View::compile_display` and [browser adapter](wasm/display-list.h)
+rebuild the list on a new projection. Hover, press, focus and local reader
+highlights can replay it. The browser retains static glyph spans and can
+change their tint during replay. A new atlas generation, raster mode or
+pixel scale invalidates the spans. Editable values, animation and material
+parameters remain live. Each submission still sends the visible instance
+buffer to the GPU.
+
+Open a browser story with `&inspect=1` and read `petafab.display`. The
+`builds`, `labels` and `reused` counters accumulate list builds, label
+emissions and cached label replays. `visible` counts current commands.
+[The hover test](wasm/test-pointer-hover.mjs) checks reuse and rendered
+colors. [The glyph test](wasm/test-browser-glyph-selection.mjs) exercises
+clipping, tint changes, atlas reset and pixel scaling.
+
+### Inspect the decision through Shrine
+
+[Input view](input_view.foil) exports a read-only `dyed` weft over one
+record. Install `goo_input_view/definition` at a transform path. Place a
+`goo_input_view/sample` in the window record's `system_vocabulary/content`
+slot. Read the same slot at `overlay_cache/path version transform input` as
+`goo_input_view/decision`. Use the transform's x case for `version`.
+The [executable example](input_view_tests.foil) installs the overlay,
+materializes it outside the input subtree and checks isolation from a
+sibling window.
+
+```foil
+(goo_input_view/inspect (goo_input_view/sample "touch" "motion" [1 4 15 1 1 1]))
+```
+
+The owner moved 4 pixels horizontally and 15 vertically with both axes
+available. The result selects the vertical pan. Unknown phases, incorrect
+arity and invalid flags produce no decision. The overlay carries neither
+editor text nor permission to invoke an action. An app can publish samples
+for observers explicitly. The standalone gallery executes the same rule
+locally with no namespace write, connection or per-motion history.
+
+Run `extras/mounts/goo/host/export-pin --test goo_app/input_view_tests goo_app/placement_tests`.
+
+### Shared text engine
+
+Both builds need the matching NoGraphicsAPI checkout with
+`examples/goo_atlas/shrine/text.h`, `display.h` and `foil_input.h`. The default is
+`../NoGraphicsAPI` relative to the Shrine checkout. Override it with
+`PETAFAB_ROOT` for the native driver or `NOGRAPHICSAPI_ROOT` for the site.
+Rebuild both targets when any of these headers changes.
+
+[text_api.foil](text_api.foil) declares the font order, paint flags and
+text functions. During pin export Foil emits the C++ declarations and
+the loader in `wasm/text-api.mjs`. The compiler checks the definitions.
+The loader checks the signatures before the first frame. Rebuild and
+deploy the site together when changing this interface.
+
+The [WASM build](wasm/text.nix) compiles [the font libraries](wasm/fonts.nix)
+with Enki's pinned WASI toolchain. Serve `wasm/text.wasm` as
+`application/wasm`. The browser reads the packaged font bytes and uploads
+grayscale patches through `font.upload`. The module has no filesystem access.
+Keep the generated font notices and `licenses/` directory with the site.
+
+The native renderer and [browser adapter](wasm/text.cpp) use the same
+FreeType fallback and coverage routines in `raster.h`, the same directional
+run cache in `scene_bidi.hpp`, and the same glyph cache, row and hit-test
+code in `text.h`. Masks are keyed by face, pixel size and glyph index.
+Layout can measure offscreen glyphs without allocating texture slots.
+Resetting a full atlas retries the visible batch with fresh coordinates.
+The browser converts between UTF-16 input offsets and UTF-8 shaping offsets.
+Native offsets are UTF-8 bytes. Carets on either side of a soft wrap remain
+distinct. Platform IME composition, clipboard, accessibility and event
+delivery still belong to the hosts.
 
 ### Retained native preparation
 
@@ -951,18 +1097,18 @@ extras/mounts/goo/bin/petafab-gallery --page component/layout-direction
 PETAFAB_TEXT_RENDERER=slug extras/mounts/goo/bin/petafab-gallery --page component/layout-direction
 ```
 
-The default uses a bitmap atlas. The experimental [Slug](https://github.com/EricLengyel/Slug)
-path sends unscaled quadratic outlines through GPU pointers to the Slang
-fragment shader. It reuses the same shaping and hit testing. Ordinary unshaped
-text, unsupported outlines and paths beyond the window's geometry budget use
-the atlas. The switch affects the native prepared scene only.
+Bitmap text is the default. Use `?page=component/textarea&text=slug` for
+analytical outlines in WebGPU or WebGL 2. The [Slug](https://github.com/EricLengyel/Slug)
+shader reads native GPU pointers or a browser texture containing the same
+ordered bands. Both paths reuse shaping and hit testing. The native switch
+applies to shaped text. Unsupported outlines, material masks and paths over
+budget keep using the bitmap atlas. See the [outline design](../petafab-engine/OUTLINES.md).
 
-To avoid system font discovery on first use, a native package can include
-`NotoNaskhArabic-Regular.ttf` and `NotoSansHebrew-Regular.ttf` alongside
-`goo-Sans400.ttf` in its `PETAFAB_FONT_DIR`. These additional faces are optional
-and are not bundled here. The renderer still consults Fontconfig on Linux when
-a packaged face is unavailable. See the [outline design](../petafab-engine/OUTLINES.md)
-for the division between shaped text, reusable paths and GPU memory.
+Both packages include [Inter and Noto fallbacks](fonts/fallback.nix) for
+Hebrew, Arabic, Devanagari, symbols and monochrome emoji. Each build stages
+its own `font/` directory. Override `PETAFAB_FONT_DIR` for a custom native
+pack. Linux can also use installed fonts for missing scripts and CJK.
+Browser coverage is limited to the shipped faces.
 
 ### Compare a native story
 
@@ -1018,7 +1164,11 @@ by SPIRV-Cross to GLSL ES 3.00 for WebGL 2. WebGL 2 reads each quad through
 instanced vertex attributes. Set `NOGRAPHICSAPI_ROOT`, `SLANGC`, or
 `SPIRV_CROSS` to override build tool discovery.
 
-Each tab evaluates a local copy of the Foil pin. Browser JavaScript handles input, glyph rasterization and GPU submission. Text measurement can differ from desktop FreeType. Use `--port 8766` to serve a second copy.
+Serve `wasm/gallery.p6` and `wasm/wisp.wasm` from the same build. The gallery
+requires WebAssembly reference types. Each tab evaluates a local copy of
+the Foil pin. JavaScript connects device
+events, focus, IME, accessibility, clipboard, asset loading and GPU submission
+to it. Use `--port 8766` to serve a second copy.
 
 ### Verify Goobase
 

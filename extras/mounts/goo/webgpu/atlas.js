@@ -1,80 +1,66 @@
-// Both GPU backends consume the same rasterized coverage masks and atlas UVs.
+import {openFontEngine,faces} from './wasm/text-api.mjs';
+export const slug=new URLSearchParams(location.search).get('text')==='slug';
 export const PAGE = 1024;
-const MAX_LAYERS = 32;
-const faces = ['goo-Sans400','goo-Sans520','goo-Sans550','goo-Sans620','goo-Sans650','goo-Sans750',
-    'goo-Italic400','goo-italic520','goo-italic550','goo-italic620','goo-italic650','goo-italic750',
-    'goo-Mono400','goo-mono700','goo-hebrew'];
-const aliases = {'component-Sans400':'goo-Sans400','component-Sans500':'goo-Sans520',
-    'component-Sans600':'goo-Sans620','component-Sans700':'goo-Sans750'};
-export async function loadFonts() {
-    const results = await Promise.allSettled(faces.map(async name => {
-        const font = await new FontFace(name, 'url("./font/'+name+'.ttf")').load();
-        document.fonts.add(font);
-    }));
-    if (results[0].status !== 'fulfilled') throw Error('Could not load the Goobase UI font');
-}
-export function fontSpec(item, pixels = item.size || 14) {
-    const name = aliases[item.font] || (faces.includes(item.font) ? item.font : 'goo-Sans400');
-    return Math.max(1,pixels)+'px "'+name+'", "goo-hebrew", sans-serif';
-}
-
-export class GlyphAtlas {
-    constructor(device) {
-        this.device = device;
-        this.mask = new OffscreenCanvas(1,1);
-        this.ctx = this.mask.getContext('2d',{willReadFrequently:true});
-        this.reset();
-    }
-    reset() {
-        if (this.texture) this.device.destroyTexture(this.texture);
-        this.texture = null;
-        this.layers = 0;
-        this.page = this.x = this.y = this.shelfHeight = 0;
-        this.glyphs = new Map();
-        this.grow(1);
-    }
-    grow(layers) {
-        const old = this.texture;
-        this.texture = this.device.createGlyphTexture(layers, old, this.layers);
-        if (old) this.device.destroyTexture(old);
-        this.layers = layers;
-    }
-    get(text,font) {
-        const key = font+'\n'+text;
-        const cached = this.glyphs.get(key);
-        if (cached) return cached;
-        const c = this.ctx;
-        c.font = font;
-        c.fontKerning = 'none';
-        const metrics = c.measureText(text);
-        const glyph = {advance:metrics.width, w:0, h:0};
-        if (metrics.actualBoundingBoxRight+metrics.actualBoundingBoxLeft>0 &&
-            metrics.actualBoundingBoxAscent+metrics.actualBoundingBoxDescent>0) {
-            const left=Math.ceil(metrics.actualBoundingBoxLeft), top=Math.ceil(metrics.actualBoundingBoxAscent);
-            const w=left+Math.ceil(metrics.actualBoundingBoxRight)+2, h=top+Math.ceil(metrics.actualBoundingBoxDescent)+2;
-            if (w>PAGE || h>PAGE) throw Error('Glyph mask exceeds the glyph atlas page');
-            const [x,y,height,advance]=this.geometry.shelf(this.x,this.y,this.shelfHeight,w,h,PAGE);
-            this.page+=advance;
-            if (this.page>=MAX_LAYERS) throw new AtlasFull();
-            if (this.page>=this.layers) this.grow(Math.min(MAX_LAYERS,this.layers*2));
-            if (this.mask.width<w) this.mask.width=w;
-            if (this.mask.height<h) this.mask.height=h;
-            c.clearRect(0,0,w,h);
-            c.font=font; c.fontKerning='none'; c.fillStyle='white'; c.textAlign='left';
-            c.fillText(text,left+1,top+1);
-            const rgba=c.getImageData(0,0,w,h).data;
-            const alpha=new Uint8Array(w*h);
-            for (let i=0;i<alpha.length;i++) alpha[i]=rgba[4*i+3];
-            this.device.writeGlyph(this.texture,x,y,this.page,w,h,alpha);
-            Object.assign(glyph,{w,h,dx:-left-1,dy:-top-1,page:this.page,
-                uv:[x/PAGE,y/PAGE,(x+w)/PAGE,(y+h)/PAGE]});
-            this.x=x+w; this.y=y; this.shelfHeight=height;
+export async function openText(device) {
+    let texture,layers=1,published=0;
+    const api=await openFontEngine({
+        upload(ptr,x,y,page,w,h) {
+            if(page>=layers) {
+                const old=texture;
+                texture=device.createGlyphTexture(layers*2,old,layers);
+                layers*=2;
+                device.destroyTexture(old);
+            }
+            device.writeGlyph(texture,x,y,page,w,h,new Uint8Array(api.memory.buffer,ptr,w*h));
         }
-        this.glyphs.set(key,glyph);
-        return glyph;
+    });
+    await Promise.all(faces.map(async (name,id)=>{
+        const response=await fetch('./font/'+name+'.ttf');
+        if(!response.ok) throw Error('Missing font '+name);
+        const bytes=new Uint8Array(await response.arrayBuffer());
+        const ptr=api.fontData(bytes.length);
+        new Uint8Array(api.memory.buffer,ptr,bytes.length).set(bytes);
+        if(!api.loadFace(id,bytes.length)) throw Error('Invalid font '+name);
+    }));
+    texture=device.createGlyphTexture(1,null,0);
+    const fields=new Map();
+    function store(text) {
+        const p=api.reserve(text.length),units=new Uint16Array(api.memory.buffer,p,text.length);
+        for(let i=0;i<text.length;i++) units[i]=text.charCodeAt(i);
+        return text.length;
     }
+    function stop(ptr) {
+        if(!ptr) return;
+        const [index,upstream]=new Int32Array(api.memory.buffer,ptr,2);
+        const column=new Float32Array(api.memory.buffer,ptr+8,1)[0];
+        return {index,upstream:!!upstream,column:column<0?undefined:column};
+    }
+    return {api,store,get texture(){return texture;},
+        publish() {
+            const end=api.pathCount();
+            while(published<end) {
+                const x=published%1024,y=published>>10;
+                const w=Math.min(1024-x,end-published),h=x?1:Math.floor((end-published)/w);
+                const offset=api.paths()+16*published;
+                device.writePaths(x,y,w,h,new Uint32Array(api.memory.buffer,offset,w*h*4));
+                published+=w*h;
+            }
+        },
+        field(id) {
+            if(!fields.has(id)) fields.set(id,api.field());
+            return fields.get(id);
+        },
+        clear() {for(const field of fields.values()) api.drop(field);fields.clear();},
+        reset() {api.reset();device.destroyTexture(texture);layers=1;texture=device.createGlyphTexture(1,null,0);},
+        scrollField(id,rows) {return fields.has(id) && api.scroll(fields.get(id),rows);},
+        moveCaret(id,text,caret,upstream,key,column) {
+            if(fields.has(id)) return stop(api.move(fields.get(id),store(text),caret,upstream,key,column??-1));
+        },
+        caretHit(id,x,y,{y:top,h}) {
+            if(fields.has(id)) return stop(api.hit(fields.get(id),x,y,top,top+h));
+        }
+    };
 }
-export class AtlasFull extends Error {}
 
 const encodedImages=new Map();
 const meshKeys=new Set();

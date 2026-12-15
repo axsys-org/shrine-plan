@@ -25,12 +25,11 @@ extern "C" bool goo_window_step(void *window, const Json *event, Json *body, std
     text.h = 450;
     text.ink = 0;
     text.fill = text.stroke = -1;
-    // Cold fill, exact repeat, then enough distinct sizes to recycle all 25 pages.
+    // Repeat all 62 glyphs at each size. A single row of 13 no longer
+    // fills 25 pages with tightly packed coverage masks.
     text.size = tick < 2 ? 128 : 32 + tick % 100;
     text.lines.push_back({"ABCDEFGHIJKLM", 0, 130, -1, {}});
-    if (tick < 2) {
-        text.lines.push_back({"NOPQRSTUVWXYZabcdefghijk", 0, 270, -1, {}});
-        text.lines.push_back({"lmnopqrstuvwxyz0123456789", 0, 410, -1, {}});
-    }
+    text.lines.push_back({"NOPQRSTUVWXYZabcdefghijk", 0, 270, -1, {}});
+    text.lines.push_back({"lmnopqrstuvwxyz0123456789", 0, 410, -1, {}});
     return true;
 }

@@ -10,7 +10,7 @@ async function asset(name) {
     return response.blob();
 }
 async function assets(story) {
-    const [wasm,pin]=await Promise.all([asset('./wisp.wasm'),asset('./checkbox.pin.json'),story==='catalog'?loadGalleryImages():null]);
+    const [wasm,pin]=await Promise.all([asset('./wisp.wasm'),asset('./gallery.p6'),story==='catalog'?loadGalleryImages():null]);
     return {wasm,pin,story,page:new URL(location.href).searchParams.get('page'),
         notifications:typeof Notification==='function' && Notification.permission!=='denied'};
 }
@@ -23,7 +23,7 @@ export async function openFoilScene(story='catalog') {
 // before handing out a session. Replaying edits into a new session is unsafe.
 export async function openGallery(story='catalog',observer) {
     // Load the module in parallel with the assets, then time only the worker.
-    const loading=assets(story);
+    const loading=assets(story).then(source=>({...source,display:true}));
     let unavailable;
     if (typeof Worker==='function') {
         try { return await openWorker(loading,observer); }
@@ -81,8 +81,8 @@ async function openWorker(loading,observer) {
     try {
         const source=await loading;
         deadline=setTimeout(()=>close(new Error('Enki worker startup timed out')),10000);
-        const module=await request('open',{...source,profile:!!observer});
-        geometry=new WebAssembly.Instance(module).exports;
+        const {module,bindings}=await request('open',{...source,profile:!!observer});
+        geometry={bindings,...new WebAssembly.Instance(module).exports};
     } catch(error) {close(error);throw error;}
     finally {clearTimeout(deadline);}
     function flush(op,arg) {

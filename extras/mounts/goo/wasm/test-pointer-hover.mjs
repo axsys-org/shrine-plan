@@ -8,7 +8,7 @@ const samples=Number(process.env.GOO_HOVER_SAMPLES || 40);
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--use-angle=gl']});
 const page=await browser.newPage({viewport:{width:1280,height:900},reducedMotion:'reduce'});
 try {
-    await page.goto(new URL('?renderer=webgl2&page=component/button',base).href);
+    await page.goto(new URL('?renderer=webgl2&page=component/button&inspect=1',base).href);
     const canvas=page.locator('#gallery');
     await canvas.locator('xpath=self::*[@data-page="catalog/component/button"]').waitFor({timeout:60000});
     const targets=await page.evaluate(async()=>{
@@ -49,12 +49,17 @@ try {
         return page.evaluate(()=>window.hoverFrame);
     };
     for(let i=0;i<6;i++) await move(targets[i%2],false);
+    const before=await page.evaluate(()=>petafab.display);
     const rows=[];
     for(let i=0;i<samples;i++) rows.push(await move(targets[i%2],false));
     const colors=[];
     for(let i=0;i<2;i++) colors.push((await move(targets[i],true)).rgb);
     assert.ok(colors[0].every(v=>v===242),'Default hovered fill: '+colors[0]);
     assert.ok(colors[1].every(v=>v===38),'Primary hovered fill: '+colors[1]);
+    const after=await page.evaluate(()=>petafab.display);
+    assert.equal(after.builds,before.builds,'Hover rebuilt the display list');
+    assert.ok(after.reused>before.reused,'Hover did not reuse any text');
     const percentile=(key,q)=>rows.map(r=>r[key]).sort((a,b)=>a-b)[Math.ceil(q*rows.length)-1];
-    console.log(JSON.stringify({samples,preSubmitMs:{p50:percentile('frame',.5),p95:percentile('frame',.95)},dispatchWaitMs:{p50:percentile('dispatch',.5),p95:percentile('dispatch',.95)},handlerMs:{p50:percentile('work',.5),p95:percentile('work',.95)},colors}));
+    const display={builds:after.builds-before.builds,labels:after.labels-before.labels,reused:after.reused-before.reused};
+    console.log(JSON.stringify({samples,preSubmitMs:{p50:percentile('frame',.5),p95:percentile('frame',.95)},dispatchWaitMs:{p50:percentile('dispatch',.5),p95:percentile('dispatch',.95)},handlerMs:{p50:percentile('work',.5),p95:percentile('work',.95)},colors,display}));
 } finally {await browser.close();}

@@ -9,6 +9,65 @@
 #include "plan/store.h"
 
 bool foil_json_write(FILE *f, pl_val v);
+unsigned goo_count(pl_val v) {
+    pl_cell *app = pl_as(PL_TAG_APP, v);
+    return app ? pl_app_n(app) : 0;
+}
+uint64_t goo_at(pl_val v, unsigned i) {
+    pl_cell *app = pl_as(PL_TAG_APP, v);
+    if (!app || i >= pl_app_n(app)) return 0;
+    return pl_resolve(pl_app_args(app)[i]);
+}
+unsigned goo_tag(pl_val v) {
+    pl_cell *app = pl_as(PL_TAG_APP, v);
+    return app ? pl_app_head(app) : UINT32_MAX;
+}
+size_t goo_text(pl_val v, char *dst) {
+    if (!pl_is_nat(v)) return 0;
+    size_t n = pl_nat_byte_len(v);
+    if (dst)
+        for (size_t i = 0; i < n; i++)
+            dst[i] = pl_nat_byte_at(v, i);
+    return n;
+}
+
+// The item decoder probes many optional fields. One bit per hash rules out
+// absent keys. Collisions still go through the exact, last-binding-wins lookup.
+static uint64_t field_bit(uint64_t prefix) {
+    return UINT64_C(1) << ((prefix * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
+}
+uint64_t goo_keys(pl_val row) {
+    uint64_t keys = 0;
+    for (unsigned i = goo_count(row); i; --i) {
+        pl_val name = goo_at(goo_at(row, i - 1), 0);
+        if (pl_is_nat(name)) keys |= field_bit(pl_nat_limb_at(name, 0));
+    }
+    return keys;
+}
+
+// Borrow an object field without allocating an atom or moving the PLAN heap.
+// Later bindings shadow earlier ones, including when the value is null.
+uint64_t goo_lookup(pl_val row, const char *key, uint64_t keys) {
+    size_t len = strlen(key);
+    uint64_t prefix = 0;
+    for (size_t j = 0; j < len && j < 8; ++j)
+        prefix |= (uint64_t)(unsigned char)key[j] << (8 * j);
+    if (!(keys & field_bit(prefix))) return 0;
+    for (unsigned i = goo_count(row); i; --i) {
+        pl_val pair = goo_at(row, i - 1);
+        pl_val name = goo_at(pair, 0);
+        if (len < 8) {
+            if (name == prefix) return goo_at(pair, 1);
+        } else if (pl_is_nat(name) && pl_nat_limb_at(name, 0) == prefix && pl_nat_byte_len(name) == len) {
+            size_t j = 8;
+            while (j < len && pl_nat_byte_at(name, j) == (unsigned char)key[j])
+                ++j;
+            if (j == len) return goo_at(pair, 1);
+        }
+    }
+    return 0;
+}
+
 
 typedef struct PinSession {
     pl_store *store;
@@ -45,7 +104,7 @@ static int pin_open_sized(PinSession *s, const uint8_t *payload, size_t len, con
     s->error[0] = 0;
 #ifdef ENKI_WASM
     // Only the WASM allocator has a configurable region cap.
-    for (goobase_store_capacity = 8u << 20; ; goobase_store_capacity *= 2) {
+    for (goobase_store_capacity = (len > (10u << 20) ? 64u : 8u) << 20; ; goobase_store_capacity *= 2) {
         s->store = pl_store_new_bundle(payload, len, hash, &s->entry, s->error, sizeof(s->error));
         if (s->store) break;
         if (goobase_store_capacity >= (64u << 20) || !strstr(s->error, "exceeds gc2 capacity")) return 1;
@@ -155,8 +214,30 @@ void goo_destroy(PinSession *s) {
 #else
 // One independent linear memory per WebAssembly instance. Keep the reactor ABI.
 static PinSession module;
-int pin_open(const uint8_t *p, size_t n, const uint8_t *hash) { return goo_open(&module, p, n, hash); }
-void pin_close(void) { goo_close(&module); }
+#ifdef GOO_STREAM
+#include <math.h>
+#include "gallery.h"
+#include "scene.h"
+#endif
+int pin_open(const uint8_t *p, size_t n, const uint8_t *hash) {
+#ifdef GOO_STREAM
+    if (!hash) {
+        static const uint8_t package[32] = {
+#include "gallery-root.h"
+        };
+        uint8_t program[32];
+        return goo_gallery_open(&module, p, n, package, program);
+    }
+#endif
+    return goo_open(&module, p, n, hash);
+}
+void pin_close(void) {
+#ifdef GOO_STREAM
+    clear_groups(0);
+    free(commands); commands=NULL; used=capacity=0;
+#endif
+    goo_close(&module);
+}
 int pin_inspect(size_t n, const uint32_t *path, uint32_t start) { return goo_inspect(&module, n, path, start); }
 const char *pin_error(void) { return goo_error(&module); }
 const uint8_t *pin_output(void) { return goo_output(&module); }
@@ -187,6 +268,32 @@ static int pin_write(PinSession *s, pl_val reply) {
     for (size_t i = 0; i < len; i++) s->out[i] = pl_nat_byte_at(reply, i);
     return 0;
 }
+
+#ifdef GOO_STREAM
+// The public entry remains available for queries, exports and the full
+// projection oracle. Only a surface update advances the private Foil frame.
+__attribute__((export_name("pin_frame")))
+Ref pin_frame(size_t argc, const char **argv, int mode) {
+    PinSession *s = &module;
+    if (!s->thread) { snprintf(s->error, sizeof(s->error), "No open PLAN pin"); return failed(); }
+    const size_t mark = s->thread->vsp;
+    bool resident = mark == 3 && mode && argc == 9 && strstr(argv[8], "|binding|");
+    if (resident) pl_vpush(s->thread, s->thread->vstack[1]);
+    for (size_t i = 0; i < argc; ++i)
+        pl_vpush(s->thread, pl_nat_from_bytes(s->thread, (const uint8_t *)argv[i], strlen(argv[i])));
+    pl_val reply;
+    if (resident) {
+        reply = gallery_apply(s, mark);
+        if (!reply) return failed();
+    } else {
+        if (pin_run(s, mark)) return failed();
+        reply = pl_thread_result(s->thread);
+    }
+    Ref scene=scene_value(reply,mode);
+    if (mode && mark==3) s->thread->vstack[0] = resident ? reply : 0;
+    return scene;
+}
+#endif
 
 int pin_call(size_t argc, const char **argv) {
     PinSession *s = &module;

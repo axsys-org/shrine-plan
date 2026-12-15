@@ -69,7 +69,7 @@ After building the gallery, run `node extras/mounts/goo/wasm/catalog-inventory.m
 1. [The resident session](../goo/wasm/enki.mjs) loads the verified program. Each gallery instance has its own stage. The manifest declares `profile: "goo"` and inline layout. Initialization selects the catalog, files or layers story.
 2. [The prepared scene](../goo/wasm/prepared-scene.mjs) maps visible control IDs to active Foil bindings, applies viewport, modal and scroll rules and translates input. The stage passes the binding in `event.target` and the operation payload in `key`. Foil returns a token and prepared items.
 3. The [browser adapter](../goo/wasm/browser-scene.mjs) opens the Enki pin in a module worker when available. The main thread reuses the pin's filter records and compiled viewport rules for search and scrolling. The adapter forwards the last query and subsequent scroll in order before resolving a read, click or command. The read-only `project` operation supports differential tests, record lookup and exports from a captured token.
-4. [The native host](../goo/host/gallery.hpp) compares the normalized PLAN row with the previous rooted row. It reuses matching items and [borrows changed records](../goo/host/borrow.hpp) to fill NoGraphicsAPI's item and scroll-pane vectors directly. [The browser client](../goo/webgpu/client.js) renders with WebGL 2 or WebGPU. Both expose the same portable `goo_stage/program` pin. A native P6 package also includes [the resident step](catalog.foil). Its private PLAN values stay in Enki's rooted stack. Ordinary site bundles keep their nine-argument entry.
+4. [The native host](../goo/host/gallery.hpp) compares the normalized PLAN row with the previous rooted row. It reuses matching items and [borrows changed records](../goo/host/borrow.hpp) to fill NoGraphicsAPI's item and scroll-pane vectors directly. [The browser client](../goo/webgpu/client.js) renders with WebGL 2 or WebGPU. Both expose the same portable `goo_stage/program` pin. Both P6 packages also include [the resident step](catalog.foil). Its private PLAN values stay in Enki's rooted stack. Portable pins keep their nine-argument entry.
 
 Set `retainValue` only on a binding whose entire immediate effect is the new
 field or slider value. The visible control owns the current value. Repeated
@@ -82,13 +82,15 @@ through the reducer. See [fields](../goo/base_fields.foil) and
 
 ## Browser execution
 
-The canvas shows the active Enki host in `data-execution` (`worker` or `main`). This choice is independent of the renderer. If workers are unavailable, a module is blocked or initialization takes over ten seconds, the same verified bundle opens on the main thread. Both modes share one boot routine and fetch the pin and interpreter once. Heavy updates can compete with painting in main-thread mode.
+The canvas shows the active Enki host in `data-execution` (`worker` or `main`). This choice is independent of the renderer. If workers are unavailable, a module is blocked or initialization takes over ten seconds, the same verified bundle opens on the main thread. Both modes share one boot routine and fetch the compiled package and evaluator once. Heavy updates can compete with painting in main-thread mode.
 
 The canvas also exposes `data-renderer`. In automatic mode WebGPU startup failure or device loss switches to WebGL 2. The new painter keeps the same Enki session, current page and drafts. Force a specific renderer with `?renderer=webgl2` or `?renderer=webgpu` when diagnosing a driver. The gallery requires at least one working GPU interface. The [vector host](../petafab-engine/DEVICES.md) has separate software paths.
 
 Once the app opens, a worker failure stops the session. Reload to start a fresh one. This keeps drafts and actions from being silently replayed against another session.
 
-The asset name `wasm/checkbox.pin.json` is retained for existing launchers. Rebuild when the entry or runtime changes. Running a single site's build once lets both hosts share it.
+The browser opens `wasm/gallery.p6` with the matching `wasm/wisp.wasm`. The
+portable `wasm/checkbox.pin.json` remains available for inspection and existing
+launchers. Rebuild the pair when the entry or runtime changes.
 
 ```sh
 site=.check/goobase

@@ -7,7 +7,7 @@ import {galleryFixture} from './gallery-fixture.mjs';
 const program=await openPlanProgram(await galleryFixture());
 let cases=0,calls=0,retained=0;
 const traced={...program,
-    call(...args){calls++;return program.call(...args);},
+    query(...args){calls++;return program.query(...args);},
     project(...args){calls++;return program.project(...args);}
 };
 try {
@@ -15,7 +15,7 @@ try {
         const app=createGalleryInstance(traced,'catalog');
         let token='';
         function compare(op,id='',value='') {
-            const result=JSON.parse(program.project(token,op,id,value,String(width),String(height)));
+            const result=program.project(token,op,id,value,String(width),String(height));
             token=result.state;
             const local=app.filterModel() && (op==='input' || op==='scroll');
             const before=calls;

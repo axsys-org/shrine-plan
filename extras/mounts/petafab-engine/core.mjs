@@ -66,6 +66,8 @@ export function createReflection(query,resolve,perform) {
 // One resident program per stage. A shape exchange and all its intermediate
 // tokens are private to the update. Commit once, or keep the previous frame.
 export function createStage(program,observer) {
+    const query=program.query??((...args)=>JSON.parse(program.call(...args)));
+    const frame=program.frame??query;
     let width=1,height=1,state,plates=[],dirty=true,closed=false,typography,manifest;
     let preferences={};
     function invoke(op,time,{x=0,y=0,key='',device='',pointer='',pressure=0,buttons=0,...f}={},
@@ -78,8 +80,8 @@ export function createStage(program,observer) {
         if(f.target!=null || f.scale!=null || f.keyboardHeight || f.safeTop || f.safeBottom || f.safeLeft || f.safeRight)
             attrs.push(px(f.safeTop),px(f.safeRight),px(f.safeBottom),px(f.safeLeft),
                 px((f.scale??1)*1000),px(f.keyboardHeight),f.target??'');
-        return JSON.parse(program.call(token,op,String(px(x)),String(px(y)),key,
-            String(Math.max(1,Math.ceil(time))),String(w),String(h),attrs.join('|')));
+        return frame(token,op,String(px(x)),String(px(y)),key,
+            String(Math.max(1,Math.ceil(time))),String(w),String(h),attrs.join('|'));
     }
     try {
         manifest=invoke('manifest',0);
@@ -96,7 +98,6 @@ export function createStage(program,observer) {
         const keys=op==='key'?down:op==='keyup'?up:null;
         return !keys || keys.has(key);
     }
-    const query=(...args)=>JSON.parse(program.call(...args));
     const reflection=createReflection(query,
         ()=>closed||!state?null:{
             pin:program.pin,entry:program.entry,title:manifest.title,protocol:manifest.protocol,

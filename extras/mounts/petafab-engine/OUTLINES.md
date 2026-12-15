@@ -2,7 +2,7 @@
 
 ## Available today
 
-The [native Goo renderer](../goo/README.md#native-shaped-text) has two ways to
+The [Goo renderer](../goo/README.md#native-shaped-text) has two ways to
 paint shaped lines. Both use the same glyph IDs, positions, grapheme stops and
 selection spans. The default rasterizes glyphs into an atlas. The experimental
 Slug path reads quadratic outlines from FreeType, converts straight edges to
@@ -15,8 +15,15 @@ for that window. The current limits are 1,024 glyph records, 512 curves per
 outline and 131,072 curve entries across bands. Each axis has eight bands.
 Instances reuse the same outline at different sizes. Unsupported cubic and
 even-odd outlines and capacity misses use bitmap glyphs. Pointers stay valid
-until the device drains. Browser and SDL stage drivers keep their existing
-vector paths.
+until the device drains.
+
+The WASM gallery enables the same solver with `?text=slug`. WebGPU and
+WebGL 2 fetch band offsets and quadratic points from a 1,024 × 512
+RGBA32UI texture. Each band uses one texel and each curve two texels.
+The [browser adapter](../goo/wasm/paths.h) appends only the new ranges
+before drawing. Changing the size of a cached glyph needs no curve upload.
+This option applies to the Goo gallery. The separate stage drivers keep
+their own stroke paths.
 
 ## Geometry in Shrine and PLAN
 

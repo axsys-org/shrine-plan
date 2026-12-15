@@ -41,7 +41,7 @@ try {
         assert.deepEqual(await choices.allTextContents(),labels);
         assert.match(await page.locator('body').ariaSnapshot(),/checkbox .+ \[checked=mixed\]/);
         assert.ok(requests.some(([,u])=>u.endsWith('/wisp.wasm')));
-        assert.ok(requests.some(([,u])=>u.endsWith('/checkbox.pin.json')));
+        assert.ok(requests.some(([,u])=>u.endsWith('/gallery.p6')));
         const top=Math.min(64,Math.floor(height*0.07));
         const cardWidth=Math.min(528,width-2*Math.min(32,Math.round(width*0.055)));
         const indicator={x:Math.round((width-cardWidth)/2)+16,y:top+88+14,width:16,height:16};
@@ -64,8 +64,16 @@ try {
             await page.keyboard.press('Tab');
             assert.equal(await choices.first().evaluate(el=>el===document.activeElement),true);
             await checkFocus(true);
-            await page.keyboard.press('Space');
+            await page.keyboard.down('Space');
+            await page.keyboard.down('Space');
+            await verify('mixed','true','false','false');
+            await page.keyboard.up('Space');
             await verify('true','true','true','true');
+            await page.keyboard.down('Space');
+            await page.keyboard.press('Tab');
+            await page.keyboard.up('Space');
+            await verify('true','true','true','true');
+            await page.keyboard.press('Shift+Tab');
             await page.keyboard.press('Space');
             await verify('false','false','false','false');
             await page.keyboard.press('Tab');
@@ -78,6 +86,11 @@ try {
         else {
             await page.mouse.move(x,y);
             await page.mouse.down();
+            await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+            await page.mouse.up();
+            await verify('mixed','true','false','false');
+            await page.mouse.down();
+            await page.locator('canvas').dispatchEvent('pointerup',{pointerId:99,button:0,clientX:x,clientY:y});
             await checkFocus(false);
             await page.mouse.up();
         }
@@ -176,12 +189,16 @@ try {
         }
         if (id==='catalog/go/base/radio-group') {
             const radios=page.getByRole('radio');
+            const stops=()=>radios.evaluateAll(nodes=>nodes.map(node=>node.tabIndex));
+            assert.deepEqual(await stops(),[0,-1,-1]);
             // Click the Express subtitle, whose binding belongs to the radio above it.
             await page.mouse.click(306,192);
             await page.waitForFunction(()=>document.activeElement?.getAttribute('role')==='radio' && document.activeElement.textContent==='Express');
             assert.equal(await radios.nth(1).getAttribute('aria-checked'),'true');
+            assert.deepEqual(await stops(),[-1,0,-1]);
             await page.keyboard.press('ArrowUp');
             await page.waitForFunction(()=>document.querySelector('[role=radio]').getAttribute('aria-checked')==='true');
+            assert.deepEqual(await stops(),[0,-1,-1]);
         }
         if (!await page.locator('[id="catalog/back"]').count()) {
             await page.keyboard.press('Escape');

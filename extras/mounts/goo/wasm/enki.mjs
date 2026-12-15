@@ -9,7 +9,7 @@ export async function openPlanProgram(assets) {
   if(program.entry===galleryEntry) {
     // A read-only oracle for differential tests and captured export chunks.
     program.project=(token,op,id,value,width,height)=>
-      program.call(token,'project',op,id,value,'1',width,height,'');
+      program.query(token,'project',op,id,value,'1',width,height,'');
   }
   return program;
 }
@@ -72,7 +72,9 @@ export function bindFilter(model,records) {
       const items=fixed.slice();
       items[input]={...fixed[input],value};
       const label=fixed[counter];
-      items[counter]={...label,lines:[{...label.lines[0],text:String(hits.length)}]};
+      items[counter]={...label};
+      if(scene.display) items[counter].caption=String(hits.length);
+      if(label.lines) items[counter].lines=[{...label.lines[0],text:String(hits.length)}];
       items[start-1]={...pane,offset,maxOffset};
       for(let i=0;i<length;i++) {
         // A partially visible trailing row reuses the first row's templates.
@@ -84,8 +86,9 @@ export function bindFilter(model,records) {
           const template=scene.items[slot++];
           const {text,props}=nodes[part];
           const node={...template,...props};
-          if(dy) node.y+=dy;
-          if(text!==undefined || (dy && template.lines?.length)) {
+          if(dy) {node.y+=dy;if(scene.display) node.moved=true;}
+          if(scene.display && text!==undefined) node.caption=text;
+          if(template.lines?.length && (text!==undefined || dy)) {
             const line=template.lines[0];
             node.lines=[{...line,text:text??line.text,baseline:line.baseline+dy}];
           }
@@ -107,7 +110,7 @@ export function createGalleryInstance(program, story = 'files', observer, page) 
   let w,h;
   let bank,records,filter,cached,query;
   const pending=new Map();
-  const filterBank=()=>bank??=JSON.parse(program.project('','filter-records','','','',''));
+  const filterBank=()=>bank??=program.project('','filter-records','','','','');
   function prepare(viewport,op='view',id='',value='') {
     if (filter && filter.model.scene.width===viewport.width && filter.model.scene.height===viewport.height) {
       // Search resets paging. Preserve only the latest search and subsequent
@@ -170,7 +173,7 @@ export function createGalleryInstance(program, story = 'files', observer, page) 
       const captured=stage.state.token;
       return (function*() {
         for (let i=0;i<count;i++) {
-          const row=JSON.parse(program.project(captured,'file-chunk',binding,String(i),'',''));
+          const row=program.project(captured,'file-chunk',binding,String(i),'','');
           if (typeof row.fileText!=='string') throw Error('Missing prepared export chunk '+i);
           yield row.fileText;
         }

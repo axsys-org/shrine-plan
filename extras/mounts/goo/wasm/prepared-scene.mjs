@@ -28,6 +28,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
     let source,scene,bindings,body,offset=0;
     const tickStart=performance.now();
     const scrollScene=createScrollProjection(runtime.project);
+    const input=runtime.project && geometry(runtime.project);
     // Resolve against the projected bindings: modal scope, clips, enabled
     // state and filter projections must match the scene the user is operating.
     const reflection=createReflection(runtime.stage?.query,()=>{
@@ -53,14 +54,17 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         const active=new Map();
         const panes=scene.scrollPanes || [];
         const modal=scene.items.some(item=>item.modal);
-        for (const item of [...scene.items,...panes]) {
-            if (modal && !item.modal && item.interaction!=='dismiss') continue;
-            if (item.enabled===false || item===body) continue;
-            if (!item.action && !item.observeHover && item.interaction!=='hover' && !panes.includes(item)) continue;
+        function bind(item) {
+            if (item.enabled===false || item===body) return;
+            if (modal && !input?.scope(true,!!item.modal,item.interaction==='dismiss')) return;
             if (!item.id || !item.bindingId || active.has(item.id))
                 throw new Error('Missing or ambiguous input binding for '+item.id);
             active.set(item.id,item);
         }
+        for (const item of scene.items) {
+            if (item.action || item.observeHover || item.interaction==='hover') bind(item);
+        }
+        for (const pane of panes) bind(pane);
         bindings=active;
         reflection.advance();
     }
@@ -148,14 +152,14 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
             throw Error('Invalid prepared export request');
         return runtime.fileChunks(request.binding,request.chunks);
     }
-    return {dispatch,fileChunks,geometry:runtime.project && geometry(runtime.project),
+    return {dispatch,fileChunks,geometry:input,
         describe:reflection.describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
 }
 
 // Both browser execution modes open the exact same resident pin and page.
-export async function openWebScene({wasm,pin,story,notifications,page},observer) {
+export async function openWebScene({wasm,pin,story,notifications,page,display},observer) {
     const [binary,bundle]=await Promise.all([wasm.arrayBuffer(),pin.arrayBuffer()]);
-    const runtime=await openGalleryRuntime({wasm:binary,pin:bundle,story,observer,page});
+    const runtime=await openGalleryRuntime({wasm:binary,pin:bundle,story,observer,page,display});
     try {
         const scene=createPreparedScene(runtime,{platform:'web',notifications});
         return {...scene,filterModel:runtime.filterModel,filterBank:runtime.filterBank,close:runtime.close};
@@ -215,56 +219,30 @@ export function projectReader(k,scene,n,p,g,previewPaint) {
                 y:n.y+row.top-geometry.offset,w:right-left,h:row.height,clip:n.clip,pane:n.pane,fill:geometry.fill});
         }
     }
-    const items=[];
-    for (const item of scene.items) {
-        if (item.pane===n.pane) {
-            if (item.id.endsWith('/highlight')) continue;
-            const mark=marks.get(item.id);
-            if (mark) {items.push(mark);marks.delete(item.id);}
-        }
-        items.push(item);
+    // Reuse source positions throughout the drag. Only the differential
+    // oracle and observers need a materialized object for each paint item.
+    if (g.readerList?.source!==scene) {
+        const slots=new Map(),hide=[];
+        scene.items.forEach((item,i)=>{
+            if(item.pane!==n.pane) return;
+            if(item.id.endsWith('/highlight')) hide.push([i,null]);
+            else slots.set(item.id,i);
+        });
+        g.readerList={source:scene,slots,hide};
     }
-    if (marks.size) return false;
-    return {source:scene,scene:{...scene,items},anchor,stop:target.position};
-}
-
-// Differential oracle for retained selection. The native implementation
-// reads the same Foil stops in host/reader.hpp.
-export function withReaderPreview({dispatch,geometry:k}) {
-    let drag;
-    return event=>{
-        const matching=drag && event.type==='drag' && event.id===drag.item.id;
-        if (matching && event.phase==='move' && drag.source) {
-            const {item,source}=drag;
-            const p={x:item.x+event.x,y:item.y+event.y};
-            const next=projectReader(k,source,item,p,drag,drag.paint);
-            if (next) {
-                drag.paint=next;
-                drag.motion=event;
-                return next.scene;
-            }
-            // Edge ticks change the coordinate system. Leave the rest of
-            // this gesture to the reducer once it starts autoscrolling.
-            drag.source=null;
-            drag.motion=null;
+    const patches=g.readerList.hide.slice();
+    for(const [key,mark] of marks) {
+        const i=g.readerList.slots.get(key);
+        if(i===undefined) return false;
+        patches.push([i,mark]);
+    }
+    patches.sort((a,b)=>a[0]-b[0]);
+    return {source:scene,patches,anchor,stop:target.position,get scene(){
+        const items=scene.items.slice();
+        for(let p=patches.length-1;p>=0;--p) {
+            const [i,mark]=patches[p];
+            if(mark) items.splice(i,0,mark); else items.splice(i,1);
         }
-        if (matching && drag.crossedStop) event={...event,linkGesture:'drag'};
-        // A different command may replace this frame. Publish any pending
-        // selection first and never paint from the old frame afterwards.
-        if (!matching && drag) {
-            if (drag.motion) dispatch(drag.motion);
-            drag.motion=null;
-            drag.source=null;
-        }
-        if (event.type==='viewport' || (event.type==='drag' && event.phase!=='move')) drag=null;
-        const source=dispatch(event);
-        if (event.type==='drag' && event.phase==='begin') {
-            const item=source.items.find(n=>n.id===event.id);
-            if (item?.readerGeometry) {
-                const readerAnchor=readerHit(k,item,{x:item.x+event.x,y:item.y+event.y});
-                if (readerAnchor) drag={source,item,readerAnchor};
-            }
-        }
-        return source;
-    };
+        return {...scene,items};
+    }};
 }

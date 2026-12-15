@@ -1,6 +1,6 @@
 import {readerHit,projectReader} from './wasm/prepared-scene.mjs';
 import {openGallery} from './wasm/browser-scene.mjs';
-import {createPainter,editable,sliderInset} from './paint.js';
+import {createPainter,editable as isEditable,sliderInset} from './paint.js';
 
 let canvas = document.querySelector('#gallery');
 const status = document.querySelector('#status');
@@ -19,7 +19,7 @@ canvas.tabIndex = 0;
 canvas.style.touchAction = 'none';
 
 let foilScene,stageObserver;
-let touchPan, pointerPosition;
+let pointerPosition;
 let painter, scene, gesture, hover = '', frames = 0;
 let drawing = false, dirty = false, editing = '', composing = false, stopped = false;
 const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
@@ -31,15 +31,15 @@ const revisions = new Map();
 const encoder = new TextEncoder();
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const inside = (r,x,y) => foilScene.geometry.inside(x,y,r.x,r.y,r.w,r.h);
-const sliderKeys=['Left','Right','Up','Down','PageUp','PageDown','Home','End'];
+const rules=()=>foilScene.geometry;
+const editable=n=>n && isEditable(n,rules().bindings);
 const byId=new Map();
-let hitItems=[], indexedItems, hasModal=false;
+let indexedItems, hasModal=false;
 let pendingFocus;
-const find = id => pendingFocus && id===pendingFocus.field.id ? pendingFocus.field : byId.get(id);
-const multiline = n => n && (n.multiline || ['textarea','editor'].includes(n.kind));
+const find = id => pendingFocus && id===pendingFocus.field.id ? pendingFocus.field : indexedItems?.[byId.get(id)];
+const multiline = n => n && (n.multiline || rules().bindings.document.includes(n.kind));
 const focusable = n => n && n.enabled !== false && (n.action || editable(n));
 const value = n => String(state.drafts.get(n.id) ?? n.value ?? '');
-const modal = () => hasModal;
 const byteIndex = (s, index) => encoder.encode(s.slice(0, index)).length;
 
 function fail(error) {
@@ -77,9 +77,9 @@ async function paintFrame() {
         const current = scene;
         if(recovering) return;
         stageObserver?.submit?.(true);
-        const painted=previewPaint?.source===current?previewPaint.scene:current;
-        stageObserver?.paint?.(painted,state);
-        painter.draw(painted,state,foilScene.geometry);
+        const preview=previewPaint?.source===current?previewPaint:null;
+        stageObserver?.paint?.(preview?.scene??current,state);
+        painter.draw(state,preview?.patches);
         stageObserver?.submitted?.();
         syncAccessibleControls(current);
         canvas.dataset.page = current.page;
@@ -125,18 +125,6 @@ function syncAccessibleControls(current) {
         accessibleChoices.addEventListener('focusout', ({target}) => {
             if (state.focus===target.id && !editable(find(target.id))) focus(undefined,false);
         });
-        accessibleChoices.addEventListener('keydown', e => {
-            if (e.key!=='Tab' || modal()) keydown(e);
-        });
-    }
-    const modalOpen=current.items.some(i=>i.modal);
-    const radioStops=new Map(), controls=new Map();
-    for (const n of current.items) {
-        if (modalOpen && !n.modal) continue;
-        if (n.kind==='radio' && n.group && n.enabled!==false &&
-            (!radioStops.has(n.group) || n.value==='true')) radioStops.set(n.group,n.id);
-        if (n.tabStop===false && n.role!=='tab' && n.role!=='treeitem') continue;
-        if (n.action || checkedRoles.includes(n.kind)) controls.set(n.id,n);
     }
     // Retained rows can enter at either end. Keep DOM tab order identical
     // to the prepared order even after scrolling backwards or clearing a query.
@@ -158,7 +146,7 @@ function syncAccessibleControls(current) {
         else accessibleChoices.insertBefore(el,cursor);
         if (el.textContent!==(n.label??'')) el.textContent=n.label??'';
         const role=editable(n)?'textbox':roles.includes(n.role)?n.role:roles.includes(n.kind)?n.kind:'button';
-        const tab=n.kind==='radio' && n.group ? radioStops.get(n.group)===id : n.tabStop!==false;
+        const tab=!!canTab(n);
         if (el.tabIndex!==(tab?0:-1)) el.tabIndex=tab?0:-1;
         if (el.disabled!==(n.enabled===false)) el.disabled=n.enabled===false;
         attribute(el,'role',role);
@@ -170,8 +158,9 @@ function syncAccessibleControls(current) {
         attribute(el,'aria-valuemax',n.kind==='slider'?String(n.maximum):null);
         attribute(el,'aria-valuenow',n.kind==='slider'?n.value:null);
     }
-    const fallback=modalOpen && !accessibleChoices.contains(document.activeElement) && document.activeElement!==input;
-    const focused=current.focusTarget || (fallback ? (state.focus || accessibleChoices.querySelector('[tabindex="0"]')?.id) : '');
+    const fallback=hasModal && !accessibleChoices.contains(document.activeElement) && document.activeElement!==input;
+    const focused=(current.focusTarget || fallback || restoringFocus) && state.focus;
+    restoringFocus=false;
     if (focused && !editable(find(focused))) document.getElementById(focused)?.focus({preventScroll:true});
 }
 const announcementRegions=new Map();
@@ -221,23 +210,72 @@ async function savePreparedFile(file) {
     link.click();
     setTimeout(()=>URL.revokeObjectURL(href),30000);
 }
+let phase=0, dismiss, armed;
+const controls=new Map(), radios=new Map(), byPane=new Map();
+function step(type,...facts) {
+    const {bindings:b,step:advance}=rules();
+    const [next,op,focus,close]=advance(b.events.indexOf(type),phase,...facts);
+    phase=next;
+    return {command:b.operations[op],focus,close};
+}
+function canTab(n,current) {
+    const c=n.clip;
+    const visible=!c || (n.x+n.w>c.x && n.y+n.h>c.y && n.x<c.x+c.w && n.y<c.y+c.h);
+    return rules().candidate(!!focusable(n),n.tabStop!==false,n.kind==='combo-option',hasModal,!!n.modal,visible,
+        current?.tabStop===false && !!current.group && current.kind===n.kind && current.group===n.group);
+}
+function indexScene(items) {
+    indexedItems=items;
+    hasModal=items.some(n=>n.modal);
+    dismiss=undefined;
+    byId.clear(); controls.clear(); radios.clear();
+    const order=new Uint32Array(items.length), patches=[];
+    for (let at=0;at<items.length;at++) {
+        const n=items[at];
+        order[at]=n.paintAt??0xffffffff;
+        if(n.moved || n.focusFor || n.caption!==undefined) patches.push(at);
+        if (!byId.has(n.id)) byId.set(n.id,at);
+        if (!rules().scope(hasModal,!!n.modal,n.interaction==='dismiss')) continue;
+        if (n.interaction==='dismiss' && n.enabled!==false) dismiss=n;
+        if (focusable(n)||n.observeHover||n.interaction==='hover') order[at]|=1;
+        if (hasModal && !n.modal) continue;
+        if (n.kind==='radio' && focusable(n)) {
+            if (!radios.has(n.group)) radios.set(n.group,[]);
+            radios.get(n.group).push(n);
+        }
+        if ((n.tabStop!==false || n.kind==='radio'||n.role==='tab'||n.role==='treeitem') && (n.action||checkedRoles.includes(n.kind))) controls.set(n.id,n);
+    }
+    painter.index(scene,byId,{order,patches});
+}
+function reconcile(next,wasModal) {
+    const valid=n=>!!focusable(n) && !!rules().scope(hasModal,!!n.modal,false);
+    const target=find(next.focusTarget), origin=find(modalOrigin), current=find(state.focus);
+    const held=gesture?.item, live=held && indexedItems[byId.get(held.id)];
+    const capture=live && live.enabled!==false && held.kind===live.kind && held.bindingId===live.bindingId &&
+        rules().scope(hasModal,!!live.modal,live.interaction==="dismiss");
+    const mounted=gesture?.panes.some(p=>byPane.has(p.id) && rules().scope(hasModal,!!byPane.get(p.id).modal,false));
+    const {command}=step('project',!!capture,typeof next.focusTarget==='string',valid(target),
+        wasModal&&!hasModal,valid(origin),valid(current),hasModal,!!mounted);
+    if (gesture && !phase) detachPointer();
+    if (!hasModal) modalOrigin='';
+    if (pendingFocus) return pendingFocus.field;
+    switch(command) {
+        case 'target': return target;
+        case 'restore': return origin;
+        case 'retain': return current;
+        case 'first': return indexedItems.find(n=>canTab(n));
+    }
+}
+let restoringFocus=false;
 function setScene(next,event) {
     stageObserver?.projection?.(next,event);
-    const wasModal = modal(), oldPage = scene?.page, watchedMotion=scene?.watchMotionPreference;
+    const wasModal=hasModal, oldPage=scene?.page, watchedMotion=scene?.watchMotionPreference;
     if (previewPaint?.source!==next) previewPaint=undefined;
-    scene = next;
-    if (!Array.isArray(scene.items)) throw new Error('Foil returned no prepared items.');
-    if (scene.items!==indexedItems) {
-        indexedItems=scene.items;
-        hasModal=indexedItems.some(n=>n.modal);
-        byId.clear();
-        hitItems=[];
-        for (const n of indexedItems) {
-            if (!byId.has(n.id)) byId.set(n.id,n);
-            if ((!hasModal || n.modal || n.interaction==='dismiss') &&
-                (focusable(n) || n.observeHover || n.interaction==='hover')) hitItems.push(n);
-        }
-    }
+    scene=next;
+    if (!Array.isArray(next.items)) throw new Error('Foil returned no prepared items.');
+    if (next.items!==indexedItems) indexScene(next.items);
+    byPane.clear();
+    for (const pane of next.scrollPanes||[]) byPane.set(pane.id,pane);
     if (oldPage && scene.page !== oldPage) {
         const pendingId=pendingFocus?.field.id;
         const draft=state.drafts.get(pendingId);
@@ -248,16 +286,14 @@ function setScene(next,event) {
         state.hover = '';
     }
     if (pointerPosition && !gesture) updatePointerPaint(hit(pointerPosition.x,pointerPosition.y));
-    if (!wasModal && modal()) modalOrigin = state.focus;
-    let target = typeof next.focusTarget === 'string' ? next.focusTarget : state.focus;
-    if (next.focusTarget == null && wasModal && !modal() && find(modalOrigin)) target = modalOrigin;
-    if (modal() && !find(target)?.modal) target = next.items.find(n => n.modal && focusable(n) && n.tabStop !== false)?.id || '';
+    if (!wasModal && hasModal) modalOrigin = state.focus;
+    restoringFocus ||= wasModal && !hasModal;
     if (pendingFocus && pendingFocus.event===event) {
         const {field,revision}=pendingFocus;
         if (revisions.get(field.id)===revision) state.drafts.delete(field.id);
         pendingFocus=undefined;
     }
-    focus(pendingFocus?.field || find(target), false);
+    focus(reconcile(next,wasModal),false);
     if (next.watchMotionPreference && !watchedMotion) send({type:'motionPreference',reduced:motionPreference.matches});
     if (next.copyText != null) navigator.clipboard?.writeText(next.copyText).catch(console.warn);
     if (next.announcement) announce(next.announcement);
@@ -339,6 +375,7 @@ function selection() {
 function focus(n, keyboardAction, requestInput = keyboardAction) {
     const id = focusable(n) ? n.id : '';
     const changed = state.focus !== id;
+    if (changed) armed=undefined;
     const wasEditing = editing;
     state.focus = id;
     editing = editable(n) && id ? id : '';
@@ -424,25 +461,14 @@ document.addEventListener('selectionchange', () => {
         }
     }
 });
-function hit(x,y) {
-    return hitItems.findLast(n=>{
-        if (!inside(n,x,y) || (n.clip && !inside(n.clip,x,y))) return false;
-        if (n.kind!=='arc') return true;
-        const dx=x-n.x-n.w/2,dy=y-n.y-n.h/2,turn=Math.atan2(dx,-dy)/(2*Math.PI);
-        return foilScene.geometry.arc(dx,dy,Math.min(n.w,n.h)/2,n.border||0,turn<0?turn+1:turn,n.startTurn??0,n.endTurn??1);
-    });
-}
+function hit(x,y) {return indexedItems?.[painter.pick(x,y)];}
 function point(e) {
     const r=canvas.getBoundingClientRect();
     return {x:e.clientX-r.left,y:e.clientY-r.top};
 }
-function cursor(n) {
-    if (editable(n) || n?.textSelection) return 'text';
-    if (n?.interaction==='drag') return n.cursor || 'grab';
-    return n?.action ? 'pointer' : 'default';
-}
 function updatePointerPaint(n) {
-    const style=cursor(n);
+    const k=rules(), cursor=k.cursor(!!editable(n),!!n?.textSelection,n?.interaction==='drag',!!n?.action);
+    const style=cursor===2 && n?.cursor || k.bindings.cursors[cursor];
     if (canvas.style.cursor!==style) canvas.style.cursor=style;
     const id=n?.enabled!==false && (n?.hoverFill || n?.hoverInk) ? n.id : '';
     if (id===state.hover) return;
@@ -456,11 +482,14 @@ function setCaret(n,x,y,extend=false) {
     const hit=painter.caretHit(n.id,x,y,{y:top,h:bottom-top});
     // Only select stops in the painted frame. A field without a run
     // (for example a segmented OTP input) keeps its focused caret.
-    if (!hit) return;
-    const pos=hit.index, anchor=extend?state.anchor:pos;
+    if (hit) applyCaret(hit,extend);
+}
+function applyCaret(hit,extend) {
+    const pos=hit.index, anchor=rules().anchor(state.anchor,pos,extend);
     input.setSelectionRange(Math.min(pos,anchor),Math.max(pos,anchor),pos<anchor?'backward':'forward');
     selection();
     state.caretUpstream=hit.upstream;
+    state.arrowColumn=hit.column;
 }
 // Continue extending a captured selection while the pointer rests outside the field.
 let selectionTimer;
@@ -471,23 +500,27 @@ function dragCaret(g,p) {
     setCaret(n,p.x,p.y,true);
     const top=Math.max(n.y,n.clip?.y??n.y);
     const bottom=Math.min(n.y+n.h,n.clip?n.clip.y+n.clip.h:Infinity);
-    const distance=p.y<top?p.y-top:p.y>=bottom?p.y-bottom+1:0;
+    const distance=rules().edge(p.y,top,bottom);
     if (!distance || !multiline(n)) return;
     function advance() {
         if (gesture!==g || !painter.scrollField(n.id,Math.sign(distance))) return;
         setCaret(n,p.x,p.y,true);
-        selectionTimer=setTimeout(advance,Math.max(20,85-Math.min(65,Math.abs(distance))));
+        selectionTimer=setTimeout(advance,rules().delay(Math.abs(distance)));
     }
     selectionTimer=setTimeout(advance,50);
 }
 function primary(n) {
     if (!n || n.enabled===false) return;
-    if (n.interaction==='dismiss') send({type:'dismiss',id:n.id,focus:state.focus});
-    else if (n.kind==='combobox') send({type:'combo',id:n.id,action:'open'});
-    else if (n.activateOnClick) send({type:'activate',id:n.id});
-    else if (n.kind==='checkbox' || n.kind==='switch') updateValue(n,value(n)==='true'?'false':'true');
-    else if (n.kind==='radio' && value(n)==='true') return;
-    else send({type:'activate',id:n.id});
+    const k=rules(),on=value(n)==='true';
+    const command=k.press(n.interaction==='dismiss',n.kind==='combobox',!!n.activateOnClick,
+        k.bindings.toggle.includes(n.kind),n.kind==='radio',on);
+    switch(k.bindings.press[command]) {
+        case 'activate': send({type:'activate',id:n.id});break;
+        case 'open': send({type:'combo',id:n.id,action:'open'});break;
+        case 'enable': updateValue(n,'true');break;
+        case 'disable': updateValue(n,'false');break;
+        case 'dismiss': send({type:'dismiss',id:n.id,focus:state.focus});break;
+    }
 }
 function dragEvent(g,p,phase) {
     const event={type:'drag',id:g.item.id,phase,x:p.x-g.item.x,y:p.y-g.item.y,dx:p.x-g.start.x,dy:p.y-g.start.y};
@@ -568,13 +601,13 @@ async function recover(reason) {
         const next=await createPainter(canvas.cloneNode(false),'webgl2');
         if(stopped) { next.destroy(); return; }
         const focused=document.activeElement===canvas;
-        if(gesture) release({pointerId:gesture.pointer},true);
-        touchPan=null;
+        if (gesture) contact({type:'pointercancel',pointerId:gesture.pointer});
         viewportObserver.disconnect();
         painter.destroy();
         canvas.replaceWith(next.canvas);
         painter=next;
         canvas=next.canvas;
+        if(scene) indexScene(scene.items);
         for(const args of surfaceEvents) canvas.addEventListener(...args);
         viewportObserver.observe(canvas);
         if(focused) canvas.focus({preventScroll:true});
@@ -584,131 +617,113 @@ async function recover(reason) {
     finally { recovering=false; }
 }
 listen('goobase-device-lost',event=>recover(event.detail));
-listen('pointerdown', e => {
-    if (!scene || gesture || e.button!==0) return;
-    e.preventDefault();
-    const p=point(e), n=hit(p.x,p.y), prior=find(state.focus);
-    if (e.pointerType==='touch' && !editable(n) && !n?.maximum && n?.interaction!=='drag') {
-        const panes=(scene.scrollPanes || []).filter(pane=>inside(pane,p.x,p.y) && (!modal() || pane.modal)).reverse();
-        if (panes.length) {
-            touchPan={pointer:e.pointerId,start:p,last:p,panes,active:false,horizontal:false};
-            canvas.setPointerCapture(e.pointerId);
+function detachPointer() {
+    const id=gesture?.pointer;
+    gesture=undefined;
+    clearTimeout(selectionTimer);
+    canvas.removeEventListener('pointerrawupdate',sampleReader);
+    state.pressed='';
+    if (id!=null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+}
+function contact(e) {
+    if (!scene || (e.type==='pointerdown' && e.button!==0)) return;
+    const p=point(e), owner=gesture?.pointer===e.pointerId, touch=e.pointerType==='touch';
+    let g=gesture, n=g?.item, command;
+    if (e.type==='pointerdown') {
+        e.preventDefault();
+        const prior=find(state.focus);
+        n=hit(p.x,p.y);
+        const panes=touch?panesAt(p):[];
+        const edge=step('down',!!n,n?.interaction==='drag',!!n?.textSelection,!!n?.maximum,!!editable(n),
+            !!panes.length,n?.kind==='combo-option'||n?.interaction==='dismiss'||n?.interaction==='modal-padding',
+            prior?.kind==='combobox' && !!prior.expanded && n?.id!==prior.id && n?.group!==prior.id);
+        if (g) return;
+        if (edge.close) send({type:'combo',id:prior.id,action:'dismiss'});
+        if (edge.focus) {
+            if (!editable(n)) (proxies.get(n?.id)||canvas).focus({preventScroll:true});
+            focus(n,false,true);
         }
-    }
-    if (prior?.kind==='combobox' && prior.expanded && n?.id!==prior.id && n?.group!==prior.id)
-        send({type:'combo',id:prior.id,action:'dismiss'});
-    const proxy = n && document.getElementById(n.id);
-    if (proxy && !editable(n)) proxy.focus({preventScroll:true});
-    else if (!editable(n)) canvas.focus({preventScroll:true});
-    // Focusing the accessibility proxy above can synchronously fire a focus event.
-    state.keyboard=false;
-    const extend=state.focus===n?.id && e.shiftKey;
-    if (n?.kind!=='combo-option' && n?.interaction!=='dismiss') focus(n,false,true);
-    state.pressed=n?.id || '';
-    if (n) {
-        gesture={pointer:e.pointerId,item:n,start:p};
+        state.keyboard=false;
+        if (!phase) return draw();
+        command=edge.command;
+        gesture=g={pointer:e.pointerId,item:n,start:p,last:p,panes,extend:prior===n && e.shiftKey,
+            vertical:panes.some(i=>!i.horizontal && i.maxOffset>0),horizontal:panes.some(i=>i.horizontal && i.maxOffset>0)};
+        state.pressed=n?.id || '';
         canvas.setPointerCapture(e.pointerId);
-        if (n.interaction==='drag') {
-            const begin=dragEvent(gesture,p,'begin');
-            if (n.textSelection) {
-                if (n.readerGeometry) {
-                    gesture.readerAnchor=readerHit(foilScene.geometry,n,p);
-                    if (gesture.readerAnchor) {
-                        previewReader(n,p,gesture);
-                        if (e.pointerType==='mouse') canvas.addEventListener('pointerrawupdate',sampleReader);
-                    }
-                } else previewPaint=undefined;
-                gesture.readerBegin=begin;
-            }
-            send(begin);
+        draw();
+    } else if (e.type==='pointermove') {
+        command=step('motion',owner,Math.abs(p.x-g?.start.x),Math.abs(p.y-g?.start.y),!!g?.vertical,!!g?.horizontal,touch).command;
+    } else {
+        const cancel=e.type!=='pointerup';
+        command=step('release',owner,cancel,!!n && !cancel && hit(p.x,p.y)?.id===n.id,p.x!==g?.start.x||p.y!==g?.start.y).command;
+        if (!owner) return;
+        detachPointer();
+        draw();
+    }
+    switch(command) {
+        case 'hover': {
+            pointerPosition=p;
+            const item=hit(p.x,p.y);
+            updatePointerPaint(item);
+            const next=item && rules().hover(!!item.observeHover,item.interaction==='hover',!!item.paintOnlyHover)?item.id:'';
+            if (hover && next!==hover) send({type:'hover',id:hover,inside:false});
+            if (next && (next!==hover || item.hoverMotion))
+                send({type:'hover',id:next,inside:true,x:p.x-item.x,y:p.y-item.y},'hover/'+next);
+            hover=next;break;
         }
-        else if (n.maximum) slide(n,p);
-        else if (editable(n)) {
-            setCaret(n,p.x,p.y,extend);
-            if (e.detail>=2 && !extend && n.annotations?.length) {
+        case 'vertical': case 'horizontal': {
+            if (state.pressed) {state.pressed='';draw();}
+            const x=command==='horizontal';
+            scrollAt(g.panes,x,x?g.last.x-p.x:g.last.y-p.y,0);
+            g.last=p;break;
+        }
+        case 'drag': case 'read': {
+            if (e.type==='pointermove') {
+                if (command==='read') moveReader(g,p);
+                else send(dragEvent(g,p,'move'),'drag/'+n.id);
+                break;
+            }
+            const begin=dragEvent(g,p,'begin');
+            if (command==='read') {
+                g.readerBegin=begin;
+                g.readerAnchor=n.readerGeometry && readerHit(rules(),n,p);
+                if (g.readerAnchor) {
+                    previewReader(n,p,g);
+                    if (!touch) canvas.addEventListener('pointerrawupdate',sampleReader);
+                } else previewPaint=undefined;
+            }
+            send(begin);break;
+        }
+        case 'complete': case 'cancel':
+            if (command==='complete' && g.readerBegin && previewReader(find(n.id),p,g)) finishedReaderStarts.add(g.readerBegin);
+            send(dragEvent(g,e.type==='pointerup'?p:g.start,command==='cancel'?'cancel':'end'));break;
+        case 'activate': primary(find(n.id));break;
+        case 'slide': slide(find(n.id)||n,p);break;
+        case 'select':
+            if (e.type==='pointermove') return dragCaret(g,p);
+            setCaret(find(n.id)||n,p.x,p.y,e.type==='pointerup'||g.extend);
+            if (e.type==='pointerdown' && e.detail>=2 && !g.extend && n.annotations?.length) {
                 const pos=byteIndex(input.value,state.caret);
                 const mark=n.annotations.find(a=>a.kind==='token' && a.begin<=pos && pos<a.end);
                 if (mark) send({type:'activate-token',id:n.id,begin:mark.begin,end:mark.end});
             }
-        }
+            break;
     }
-    draw();
-});
-listen('pointermove', e => {
-    const p=point(e), g=gesture;
-    if (touchPan?.pointer===e.pointerId) {
-        const pan=touchPan, dx=p.x-pan.start.x, dy=p.y-pan.start.y;
-        if (!pan.active && Math.max(Math.abs(dx),Math.abs(dy))>6) {
-            pan.horizontal=Math.abs(dx)>Math.abs(dy);
-            if (pan.panes.some(i=>Boolean(i.horizontal)===pan.horizontal && i.maxOffset>0)) {
-                pan.active=true;
-                gesture=null;
-                state.pressed='';
-            }
-        }
-        if (pan.active) {
-            const delta=pan.horizontal?pan.last.x-p.x:pan.last.y-p.y;
-            for (const original of pan.panes) {
-                const pane=scene.scrollPanes.find(i=>i.id===original.id);
-                if (pane && Boolean(pane.horizontal)===pan.horizontal && scroll(pane,delta)) break;
-            }
-            pan.last=p;
-            return;
-        }
-    }
-    if (g && e.pointerId===g.pointer) {
-        if (g.item.textSelection && g.item.interaction==='drag') moveReader(g,p);
-        else if (g.item.interaction==='drag') send(dragEvent(g,p,'move'),'drag/'+g.item.id);
-        else if (g.item.maximum) slide(g.item,p);
-        else if (editable(g.item)) dragCaret(g,p);
-        return;
-    }
-    if (e.pointerType==='touch') return;
-    pointerPosition=p;
-    const n=hit(p.x,p.y);
-    updatePointerPaint(n);
-    const next=n && (n.observeHover || (n.interaction==='hover' && !n.paintOnlyHover)) ? n.id : '';
-    if (hover && next!==hover) send({type:'hover',id:hover,inside:false});
-    if (next && (next!==hover || n.hoverMotion)) send({type:'hover',id:next,inside:true,x:p.x-n.x,y:p.y-n.y},'hover/'+next);
-    hover=next;
-});
+}
+for (const type of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture']) listen(type,contact);
 listen('pointerleave', () => {
     pointerPosition=undefined;
     updatePointerPaint(undefined);
     if (!gesture && hover) { send({type:'hover',id:hover,inside:false}); hover=''; }
 });
-function release(e,cancelled) {
-    if (touchPan?.pointer===e.pointerId) {
-        const moved=touchPan.active;
-        touchPan=null;
-        if (moved) {
-            if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-            draw();
-            return;
-        }
-    }
-    if (!gesture || gesture.pointer!==e.pointerId) return;
-    canvas.removeEventListener('pointerrawupdate',sampleReader);
-    const p=point(e), g=gesture, n=g.item;
-    clearTimeout(selectionTimer);
-    if (!cancelled && editable(n) && n.interaction!=='drag' && (p.x!==g.start.x || p.y!==g.start.y))
-        setCaret(find(n.id)||n,p.x,p.y,true);
-    gesture=null;
-    state.pressed='';
-    if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-    if (n.interaction==='drag') {
-        if (n.textSelection && !cancelled && previewReader(find(n.id),p,g) && g.readerBegin)
-            finishedReaderStarts.add(g.readerBegin);
-        send(dragEvent(g,cancelled?g.start:p,cancelled && n.textSelection?'cancel':'end'));
-    }
-    else if (!cancelled && n.maximum) slide(n,p);
-    else if (!cancelled && !editable(n) && hit(p.x,p.y)?.id===n.id) primary(n);
-    draw();
-}
-listen('pointerup', e => release(e,false));
-listen('pointercancel', e => release(e,true));
-listen('lostpointercapture',e=>{
-    if (e.pointerId===gesture?.pointer) canvas.removeEventListener('pointerrawupdate',sampleReader);
+window.addEventListener('blur',()=>{
+    if (!scene) return;
+    armed=undefined;
+    const n=find(state.focus);
+    if (gesture) contact({type:'pointercancel',pointerId:gesture.pointer});
+    const {command}=step('blur',n?.kind==='combobox' && !!n.expanded,!!dismiss?.dismissOnBlur);
+    if (command==='closeCombo') send({type:'combo',id:n.id,action:'dismiss'});
+    if (command==='dismiss') send({type:'dismiss',id:dismiss.id,focus:state.focus});
 });
 const wordSegments=new Intl.Segmenter(undefined,{granularity:'word'});
 listen('click',e=>{
@@ -738,140 +753,112 @@ listen('contextmenu', e => {
     send({type:'contextMenu',id:n.id,x:p.x-n.x,y:p.y-n.y,windowX:p.x,windowY:p.y,caret:editable(n)?byteIndex(input.value,state.caret):0});
 });
 function scroll(p,delta) {
-    const offset=Math.round(clamp((offsets.get(p.id) ?? p.offset ?? 0)+delta,0,p.maxOffset));
+    const offset=rules().scroll(offsets.get(p.id)??p.offset??0,delta,p.maxOffset);
     if (offset===(offsets.get(p.id) ?? p.offset ?? 0)) return false;
     offsets.set(p.id,offset);
     send({type:'scroll',id:p.id,offset},'scroll/'+p.id);
     return true;
 }
-listen('wheel', e => {
+function panesAt({x,y}) {
+    return (scene.scrollPanes||[]).filter(n=>rules().scope(hasModal,!!n.modal,false)&&inside(n,x,y)).reverse();
+}
+function scrollAt(panes,horizontal,delta,mode) {
+    for (const original of panes) {
+        const pane=byPane.get(original.id);
+        if (!pane || !!pane.horizontal!==horizontal) continue;
+        if (scroll(pane,rules().wheel(delta,mode,pane.lineStep||24,horizontal?pane.w:pane.h))) return;
+    }
+}
+listen('wheel',e=>{
     if (!scene || e.ctrlKey) return;
     e.preventDefault();
-    const {x,y}=point(e);
-    const horizontal=e.shiftKey || Math.abs(e.deltaX)>Math.abs(e.deltaY);
-    const delta=horizontal?(e.deltaX || e.deltaY):e.deltaY;
-    for (const p of [...scene.scrollPanes || []].reverse()) {
-        if (Boolean(p.horizontal)!==horizontal || (modal()&&!p.modal) || !inside(p,x,y)) continue;
-        const unit=e.deltaMode===1?(p.lineStep || 24):e.deltaMode===2?(horizontal?p.w:p.h):1;
-        if(scroll(p,delta*unit)) break;
-    }
+    const x=!!rules().wheelAxis(Math.abs(e.deltaX),Math.abs(e.deltaY),e.shiftKey);
+    scrollAt(panesAt(point(e)),x,x?e.deltaX||e.deltaY:e.deltaY,e.deltaMode);
 },{passive:false});
-function tab(backwards) {
-    const items=scene.items, current=items.indexOf(find(state.focus));
-    const start=current<0?(backwards?0:-1):current, m=modal();
-    for (let step=1;step<=items.length;step++) {
-        const n=items[(start+(backwards?-step:step)+items.length)%items.length];
-        if (!focusable(n) || n.tabStop===false || n.kind==='combo-option' || (m && !n.modal)) continue;
-        const c=n.clip;
-        if (c && (n.x+n.w<=c.x || n.y+n.h<=c.y || n.x>=c.x+c.w || n.y>=c.y+c.h)) continue;
-        if(n.kind==='radio' && value(n)!=='true') {
-            const group=items.filter(i=>i.kind==='radio' && i.group===n.group && focusable(i));
-            if ((group.find(i=>value(i)==='true') || group[0])!==n) continue;
-        }
+function navigate(items,backwards,radio=false) {
+    if (!items?.length) return;
+    const current=find(state.focus), k=rules();
+    let pos=items.indexOf(current);
+    if (pos<0) pos=backwards?0:items.length-1;
+    for (let left=items.length;left;left--) {
+        const n=items[pos=k.cycle(pos,backwards,items.length)];
+        if (!radio && !canTab(n,current)) continue;
         focus(n,true);
-        if (!editable(n)) document.getElementById(n.id)?.focus({preventScroll:true});
+        if (!editable(n)) proxies.get(n.id)?.focus({preventScroll:true});
+        if (radio) primary(n);
         return;
     }
 }
 const keys={Enter:'Return',' ':'Space',ArrowDown:'Down',ArrowUp:'Up',ArrowLeft:'Left',ArrowRight:'Right'};
 function keydown(e) {
-    // Copy can be invoked before releasing a captured selection. Commit the
-    // latest painted position to Foil before asking it for clipboard text.
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='c' && previewPaint && gesture?.readerPoint) {
-        send(dragEvent(gesture,gesture.readerPoint,'move'));
-    }
-    if (!scene || composing || e.isComposing || e.key==='Process') return;
-    const n=find(state.focus), key=keys[e.key] || e.key, ctrl=e.ctrlKey || e.metaKey;
+    if (!scene) return;
+    const k=rules(), bindings=k.bindings, n=find(state.focus);
+    const key=keys[e.key]||e.key, ctrl=e.ctrlKey||e.metaKey;
+    const chord=(ctrl||e.altKey) && e.key.length===1 &&
+        [e.metaKey?'Cmd':'',e.ctrlKey?'Ctrl':'',e.altKey?'Alt':'',e.shiftKey?'Shift':'',e.key.toUpperCase()].filter(Boolean).join('+');
     const binding=ctrl && e.key.length===1 ? 'Ctrl+'+(e.shiftKey?'Shift+':'')+e.key.toUpperCase() : key;
-    if (key==='Tab' || key==='F10' || (!editable(n) && ['Left','Right','Down','Up','Return','Space','Home','End'].includes(key))) {
-        state.keyboard=true;
-        draw();
-    }
-    const handle=() => e.preventDefault();
-    if ((ctrl || e.altKey) && e.key.length===1) {
-        const chord=[e.metaKey?'Cmd':'',e.ctrlKey?'Ctrl':'',e.altKey?'Alt':'',e.shiftKey?'Shift':'',e.key.toUpperCase()].filter(Boolean).join('+');
-        if(scene.windowKeys?.includes(chord)) {
-            handle();
-            const event={type:'window-key',key:chord,focus:state.focus};
-            const hint=scene.windowTextFocus?.[chord];
+    const bound=Array.isArray(n?.keys) ? n.keys.includes(binding)||(e.shiftKey&&n.keys.includes('Shift+'+binding)) :
+        (n?.keys===true || n?.interaction==='key' || n?.interaction==='drag') && bindings.generic.includes(binding) && (key!=='Escape'||!dismiss);
+    const arrow=bindings.controls.indexOf(key);
+    const {command,focus:ring}=step('key',arrow<0?bindings.controls.length:arrow,bound,e.shiftKey,ctrl||e.altKey,
+        composing||e.isComposing||e.key==='Process',n?.kind==='radio',n?.kind==='combobox',!!n?.maximum,
+        !!editable(n),!!multiline(n),!!n?.action,e.repeat,!!chord && !!scene.windowKeys?.includes(chord),bindings.toggle.includes(n?.kind));
+    if (ring && !state.keyboard) {state.keyboard=true;draw();}
+    if (command==='device'||(command==='dismiss'&&!dismiss)) return;
+    e.preventDefault();
+    if (binding==='Ctrl+C' && previewPaint && gesture?.readerPoint) send(dragEvent(gesture,gesture.readerPoint,'move'));
+    switch(command) {
+        case 'arm': armed={key:e.code||e.key,id:n.id};break;
+        case 'window': {
+            const event={type:'window-key',key:chord,focus:state.focus}, hint=scene.windowTextFocus?.[chord];
             if (hint) {
-                // The shortcut can be followed by typing before the worker answers.
-                const field={kind:'input',action:true,x:0,y:0,...byId.get(hint.id),...hint};
+                // Preserve typing received before a worker acknowledges the shortcut.
+                const field={kind:'input',action:true,x:0,y:0,...find(hint.id),...hint};
                 const revision=(revisions.get(field.id)||0)+1;
                 revisions.set(field.id,revision);
                 state.drafts.set(field.id,field.value);
                 pendingFocus={event,field,revision};
                 focus(field,true,true);
             }
-            send(event);
-            return;
+            send(event);break;
+        }
+        case 'dismiss': send({type:'dismiss',id:dismiss.id,focus:state.focus});break;
+        case 'binding': send({type:'key',id:n.id,key:binding,shift:e.shiftKey,ctrl});break;
+        case 'tab':
+            if (n?.kind==='combobox' && n.expanded) send({type:'combo',id:n.id,action:'dismiss'});
+            navigate(indexedItems,e.shiftKey);break;
+        case 'move': {
+            const hit=painter.moveCaret(n.id,input.value,state.caret,state.caretUpstream,bindings.field.indexOf(key),state.arrowColumn);
+            if (hit) applyCaret(hit,e.shiftKey);
+            break;
+        }
+        case 'radio': navigate(radios.get(n.group),!k.direction(arrow,!!n.rtl),true);break;
+        case 'combo': {
+            const action=k.combo(bindings.combo.indexOf(key),!!n.expanded);
+            if (action) send({type:'combo',id:n.id,action:bindings.actions[action]});
+            break;
+        }
+        case 'adjust': updateValue(n,String(k.adjust(arrow,Number(value(n))||0,!!n.rtl,n.maximum)));break;
+        case 'activate': primary(n);break;
+        case 'next': case 'previous': {
+            const pane=byPane.get(n?.pane)||byPane.get('catalog/body');
+            if (pane && k.scope(hasModal,!!pane.modal,false)) scroll(pane,command==='previous'?-pane.h:pane.h);
+            break;
         }
     }
-    if(key==='Escape' && !n?.keys?.includes?.('Escape')) {
-        const catchAll=scene.items.findLast(i=>i.interaction==='dismiss');
-        if(catchAll) {handle();send({type:'dismiss',id:catchAll.id,focus:state.focus});return;}
-    }
-    if (key==='Return' && e.shiftKey && multiline(n) && !n?.keys?.includes?.('Shift+Return')) return;
-    const explicitlyBound=Array.isArray(n?.keys) && (n.keys.includes(binding) || (e.shiftKey && n.keys.includes('Shift+'+binding)));
-    const genericKey=(n?.keys===true || n?.interaction==='key' || n?.interaction==='drag') &&
-        !Array.isArray(n?.keys) && ['Up','Down','Left','Right','Home','End','PageUp','PageDown','Escape','Return','Space','Ctrl+C'].includes(binding);
-    if ((explicitlyBound || genericKey) && !(key==='Tab' && e.shiftKey)) {
-        handle();send({type:'key',id:n.id,key:binding,shift:e.shiftKey,ctrl});return;
-    }
-    if (editable(n) && multiline(n) && !ctrl && !e.altKey && ['Up','Down','Home','End'].includes(key)) {
-        const hit=painter.moveCaret(n.id,input.value,state.caret,state.caretUpstream,key,state.arrowColumn);
-        if (hit) {
-            handle();
-            const anchor=e.shiftKey?state.anchor:hit.index;
-            input.setSelectionRange(Math.min(anchor,hit.index),Math.max(anchor,hit.index),hit.index<anchor?'backward':'forward');
-            selection();
-            state.caretUpstream=hit.upstream;
-            state.arrowColumn=hit.column;
-            return;
-        }
-    }
-    if(key==='Tab') {
-        handle();
-        if(n?.kind==='combobox' && n.expanded) send({type:'combo',id:n.id,action:'dismiss'});
-        tab(e.shiftKey);return;
-    }
-    if(n?.kind==='radio' && ['Left','Right','Up','Down'].includes(key)) {
-        handle();
-        const group=scene.items.filter(i=>i.kind==='radio' && i.group===n.group && focusable(i));
-        const delta=(key==='Up' || key===(n.rtl?'Right':'Left'))?-1:1;
-        const target=group[(group.indexOf(n)+group.length+delta)%group.length];
-        focus(target,true);
-        document.getElementById(target.id)?.focus({preventScroll:true});
-        primary(target);return;
-    }
-    if(n?.kind==='combobox' && ['Up','Down','Return','Escape'].includes(key)) {
-        handle();
-        if(key==='Escape' && !n.expanded) return;
-        const action=key==='Escape'?'dismiss':!n.expanded?'open':key==='Up'?'previous':key==='Down'?'next':'confirm';
-        send({type:'combo',id:n.id,action});return;
-    }
-    if(n?.maximum && sliderKeys.includes(key)) {
-        handle();
-        updateValue(n,String(foilScene.geometry.adjust(sliderKeys.indexOf(key),Number(value(n))||0,!!n.rtl,n.maximum)));return;
-    }
-    if(n?.action && !editable(n) && ['Space','Return'].includes(key)) {
-        handle();if(!e.repeat) primary(n);return;
-    }
-    if((key==='PageDown' || key==='PageUp') && !editable(n)) {
-        const p=scene.scrollPanes.find(p=>p.id===n?.pane) || scene.scrollPanes.find(p=>p.id==='gallery/body');
-        if(p) {handle();scroll(p,(key==='PageUp'?-1:1)*p.h);return;}
-    }
-    if(editable(n) && !multiline(n) && key==='Return') handle();
 }
-input.addEventListener('keydown',keydown);
-listen('keydown',keydown);
-document.addEventListener('keydown', e=>{
-    if (!scene || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase()!=='k') return;
-    const key=e.metaKey?'Cmd+K':'Ctrl+K';
-    if (!scene?.windowKeys?.includes(key)) return;
-    e.stopPropagation();
-    keydown(e);
-},{capture:true});
+document.addEventListener('keydown',e=>{
+    if (e.target===input || e.target===canvas ||
+        (accessibleChoices?.contains(e.target) && (e.key!=='Tab' || hasModal)) ||
+        (scene?.windowKeys?.length && (e.metaKey || e.ctrlKey || e.altKey))) keydown(e);
+});
+document.addEventListener('keyup',e=>{
+    if (!armed) return;
+    const match=armed.key===(e.code||e.key), n=find(armed.id);
+    const {command}=step('keyUp',match,state.focus===armed.id && !!focusable(n),composing||e.isComposing);
+    if (match) armed=undefined;
+    if (command==='activate') { e.preventDefault(); primary(n); }
+});
 input.addEventListener('beforeinput',e=>{
     if(!multiline(find(editing)) && ['insertLineBreak','insertParagraph'].includes(e.inputType)) e.preventDefault();
 });
@@ -913,6 +900,7 @@ async function start() {
         });
         const inspector=Object.freeze({
             describe:request('describe'),invoke:request('invoke'),inspectPin:request('inspectPin'),
+            get display(){return painter.displayStats();},
             get revision(){return frames;},get backend(){return canvas.dataset.renderer;}
         });
         if(inspect) window.petafab=inspector;
