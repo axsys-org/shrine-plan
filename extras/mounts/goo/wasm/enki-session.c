@@ -235,6 +235,7 @@ void pin_close(void) {
 #ifdef GOO_STREAM
     clear_groups(0);
     free(commands); commands=NULL; used=capacity=0;
+    free(previous_commands); previous_commands=NULL; previous_capacity=0;
 #endif
     goo_close(&module);
 }
@@ -277,7 +278,10 @@ Ref pin_frame(size_t argc, const char **argv, int mode) {
     PinSession *s = &module;
     if (!s->thread) { snprintf(s->error, sizeof(s->error), "No open PLAN pin"); return failed(); }
     const size_t mark = s->thread->vsp;
-    bool resident = mark == 3 && mode && argc == 9 && strstr(argv[8], "|binding|");
+    // Read the mounted scope through the resident closure, preserving both
+    // the previous display stream and its rooted projection on inspection.
+    bool resident = mark == 3 && argc == 9 &&
+        (mode ? strstr(argv[8], "|binding|") != NULL : !strcmp(argv[1], "@dependencies"));
     if (resident) pl_vpush(s->thread, s->thread->vstack[1]);
     for (size_t i = 0; i < argc; ++i)
         pl_vpush(s->thread, pl_nat_from_bytes(s->thread, (const uint8_t *)argv[i], strlen(argv[i])));

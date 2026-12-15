@@ -1,6 +1,106 @@
 // The Enki evaluator is shared with the WASM build. Only rooted values may
 // survive allocation. Commands are read after normalisation, before reentry.
 #include "gallery.h"
+#include <time.h>
+
+// Enki's enter hook is process-wide. Install it only in explicitly profiled
+// processes, before starting any evaluators. A measurement is local to the
+// calling thread and one VM. Never retain a borrowed PLAN value here.
+typedef uint64_t GooSpan[4];
+static bool profiling;
+static _Thread_local struct {
+    pl_thread *thread;
+    GooSpan *rows;
+    unsigned count, limit;
+    bool evaluating;
+    uint64_t entries, carried, start;
+} meter;
+
+static uint64_t timestamp_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+}
+static uint64_t nursery(pl_heap *h) {
+    return ((size_t)(h->free - h->from) - h->live_cells) * sizeof(pl_cell);
+}
+// The collector visits root sources before replacing the frontier. Account
+// for exactly the new cells in this space, excluding copied survivors.
+static void meter_collect(pl_root_visit visit, void *gc, void *ctx) {
+    (void)visit; (void)gc;
+    meter.carried += nursery(ctx);
+}
+static bool named(pl_val law, const char *name, size_t length) {
+    if (pl_tag(law) == PL_TAG_PIN) law = pl_pin_body(pl_ptr(law));
+    pl_val n = pl_law_name(pl_ptr(law));
+    if (!pl_is_nat(n) || pl_nat_byte_len(n) != length) return false;
+    while (length) {
+        --length;
+        if (pl_nat_byte_at(n, length) != name[length]) return false;
+    }
+    return true;
+}
+static bool measure_entry(pl_thread *t, size_t base, uint32_t argc, pl_val *out) {
+    (void)out;
+    if (meter.thread != t) return false;
+    // Count the outer P6 laws only. Loop continuations share the law name
+    // but have different arities. The closure environment precedes the args.
+    static const char begin[] = "/foil-module//derived/evaluate";
+    static const char end[] = "/foil-module//derived/commit";
+    if (argc == 5 && named(t->vstack[base], begin, sizeof(begin)-1)) {
+        if (meter.evaluating || meter.count == meter.limit) {
+            meter.thread = NULL; // fail closed on unsupported or nested graphs
+        } else {
+            uint64_t *p = meter.rows[meter.count++];
+            p[1] = meter.entries;
+            p[2] = meter.carried + nursery(t->heap);
+            p[3] = timestamp_ns();
+            meter.evaluating = true;
+        }
+    } else if (meter.evaluating && argc == 8 && named(t->vstack[base], end, sizeof(end)-1)) {
+        uint64_t *p = meter.rows[meter.count-1];
+        // A cold graph can enter evaluate with a lazy node ID. Observe
+        // it at commit when the scheduler has already forced it.
+        pl_val node = pl_resolve(t->vstack[base+3]);
+        if (!pl_is_nat63(node)) meter.thread = NULL;
+        p[0] = node;
+        p[1] = meter.entries - p[1];
+        p[2] = meter.carried + nursery(t->heap) - p[2];
+        p[3] = timestamp_ns() - p[3];
+        meter.evaluating = false;
+    }
+    ++meter.entries;
+    return false;
+}
+__attribute__((constructor)) static void setup_meter(void) {
+    const char *option = getenv("PETAFAB_PROFILE");
+    if (option && !strcmp(option, "1")) {
+        profiling = true;
+        pl_set_enter_hook(measure_entry);
+    }
+}
+bool goo_profiling(void) { return profiling; }
+void goo_meter_begin(PinSession *s, GooSpan *rows, unsigned limit) {
+    memset(&meter, 0, sizeof(meter));
+    meter.rows = rows;
+    meter.count = 1;
+    meter.limit = limit;
+    pl_gc_add_root_source(s->heap, meter_collect, s->heap);
+    meter.carried = -nursery(s->heap);
+    meter.thread = s->thread;
+    meter.start = timestamp_ns();
+}
+unsigned goo_meter_end(PinSession *s) {
+    uint64_t *p = meter.rows[0];
+    p[3] = timestamp_ns() - meter.start;
+    p[2] = meter.carried + nursery(s->heap);
+    p[1] = meter.entries;
+    p[0] = 0;
+    pl_gc_del_root_source(s->heap, meter_collect, s->heap);
+    unsigned count = meter.thread && !meter.evaluating ? meter.count : 0;
+    meter.thread = NULL;
+    return count;
+}
 
 static bool install_operations(PinSession *s, unsigned slot, unsigned arity) {
     pl_cell *bundle = pl_as(PL_TAG_APP, s->entry);

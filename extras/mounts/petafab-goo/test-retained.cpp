@@ -204,6 +204,16 @@ static void replay(Frames &frames, bool full) {
     tick(1140);
     tick(1301);
     check(!view.ticking, "Chart animation did not settle");
+    for (int width : {1000, 1001, 1002, 1001, 1002, 1003, 1004, 1005, 1011}) {
+        viewport(width, 720);
+        check_hit("chart/hit/AreaStacked/2");
+    }
+    for (int y = 416; y < scroller(chart).maximum; y += 832) {
+        scroll(chart, y);
+        viewport(1001, 720);
+        viewport(1002, 720);
+    }
+    scroll(chart, 0);
     viewport(1200, 841);
     viewport(937, 1172);
     key("chart/area", "End");
@@ -318,6 +328,9 @@ static void replay(Frames &frames, bool full) {
     click("component/dialog/open/basic");
     check(view.modal, "Open dialog");
     send({{"type", "input"}, {"id", "component/dialog/name"}, {"value", "Ada"}});
+    click("component/dialog/date");
+    key("component/dialog/cal/focus", "Right");
+    key("component/dialog/cal/focus", "Return");
     click("component/dialog/other");
     send({{"type", "input"}, {"id", "component/dialog/name"}, {"value", "out of scope"}});
     click("component/dialog/close");
@@ -338,8 +351,29 @@ static void replay(Frames &frames, bool full) {
 
     // Locate the growing field in a full column, then test edits while the column is scrolled.
     visit("component/input-group");
-    viewport(1200, 8192);
     const string custom = "component-input-group/custom", next = "component-input-group/profile-name";
+    const string search = "component-input-group/search", trailing = search + "/right0";
+    // Two nested padding regions consume the entire available width.
+    for (int width : {67, 75, 90, 91}) {
+        viewport(width, 8192);
+        check(item(next + "/frame").w == std::max(0, width - 90), "Padded frame saturation");
+    }
+    viewport(390, 8192);
+    const auto edit = item(search).w, edge = item(trailing).x, left = item(search).x;
+    for (int width : {391, 389, 390}) {
+        viewport(width, 8192);
+        check(item(search).x == left && item(search).w == edit + (width - 390) &&
+              item(trailing).x == edge + (width - 390), "Editable viewport and trailing label");
+        check_hit(search);
+    }
+    send({{"type", "input"}, {"id", custom}, {"value", string(100, 'W')}});
+    const auto narrow = item(custom).h;
+    viewport(450, 8192);
+    check(item(custom).h < narrow, "Soft wrapping responds to the new editing width");
+    viewport(390, 8192);
+    check(item(custom).h == narrow, "Reversing a resize restores the soft breaks");
+    send({{"type", "input"}, {"id", custom}, {"value", ""}});
+    viewport(1200, 8192);
     const int top = int(item(custom).y) - 200;
     viewport(1200, 840);
     scroll("catalog/body", top);
@@ -350,7 +384,19 @@ static void replay(Frames &frames, bool full) {
         check(value.empty() ? growth == 0 : growth > 0, "Textarea auto-height");
         check(item(custom + "/frame").h == parent + growth && item(next).y == first + growth, "Column reflow");
     }
+    visit("component/message-scroller");
+    for (int w : {390, 391, 390, 440, 1001, 1002}) viewport(w, 840);
+    const string thread = "thread/main/scroll";
+    scroll(thread, 0);
+    viewport(391, 840);
+    scroll(thread, scroller(thread).maximum);
+    click("thread/main/append");
+    viewport(390, 840);
     visit("component/calendar");
+    viewport(600, 1100);
+    key("cal/single/focus", "Right");
+    key("cal/single/focus", "Return");
+    viewport(600, 1101);
     viewport(600, 1100);
     check(scroller("cal/strip").horizontal, "Calendar strip");
     auto limit = scroller("cal/strip").maximum;
@@ -364,6 +410,32 @@ static void replay(Frames &frames, bool full) {
     check_hit("cal/multi/next");
     click("cal/multi/next");
     scroll("cal/strip", 0);
+    visit("component/date-picker");
+    click("dp/default/field");
+    key("dp/default/cal/focus", "Right");
+    viewport(601, 1100);
+    key("dp/default/cal/focus", "Escape");
+    visit("component/form");
+    click("component-form/date");
+    key("component-form/calendar/focus", "Left");
+    key("component-form/calendar/focus", "Return");
+    visit("component/input");
+    type("component-field/input/default");
+    visit("component/button");
+    click("component/button/options");
+    click("component/button/options/Selected");
+    visit("component/button-group");
+    click("component/button-group/size");
+    click("component/button-group/size/Large");
+    visit("component/tabs");
+    viewport(1200, 2200);
+    click("component/tabs/add");
+    click("component/tabs/tab/Dynamic Tabs/2");
+    click("component/tabs/remove");
+    visit("component/editor-diff");
+    send({{"type", "editor-selection"}, {"id", "component-editor/Original"}, {"anchor", 1}, {"caret", 7}});
+    viewport(602, 1101);
+    send({{"type", "editor-fold"}, {"id", "component-editor/Modified"}, {"row", 3}});
     // Move the two palette panes independently, then exercise the shared
     // preferences token without changing the application theme.
     viewport(937, 1172);
@@ -377,6 +449,7 @@ static void replay(Frames &frames, bool full) {
     viewport(1200, 840);
 
     visit("component/data-table");
+    for (int w : {1001, 1002, 1001, 1200}) viewport(w, 840);
     const string cell = "component/data-table/cell/0/symbol";
     // Cross a column boundary with both edge rows clipped, then reverse.
     scroll("component/data-table/yscroll", 1);
@@ -422,6 +495,29 @@ static void replay(Frames &frames, bool full) {
     click("component/root/layer/dialog");
     check(item("component/root/cancel").fill_opacity == .2f, "Root scrim opacity");
     click("component/root/cancel");
+    // Compare clipped, translated glyph baselines and hit bounds with flat paint.
+    visit("component/scrollable");
+    const string axis = "component/scrollbar/scroll/";
+    for (int y : {1, 49, 50, 51, 0}) scroll(axis + "y", y);
+    scroll(axis + "x", 712);
+    scroll(axis + "y", scroller(axis + "y").maximum);
+    viewport(500, 610);
+    scroll(axis + "x", 0);
+    viewport(1200, 840);
+    visit("base/dialog");
+    click("base/dialog/trigger");
+    type("base/dialog/name");
+    click("base/dialog/save");
+    check(!view.modal, "Base dialog stayed mounted");
+    visit("base/motion");
+    click("motion/demo/Keyframes");
+    tick(1000);
+    tick(1110);
+    visit("live-region");
+    click("live/save");
+    click("live/fail");
+    viewport(310, 680);
+    viewport(1200, 840);
     visit("component/textarea");
     type("textarea/main");
     const string draft = "one, two: ~\n例";
@@ -463,6 +559,24 @@ static void measure(View &view, string label, int count, auto event, auto verify
     std::cout << label << " (" << count << " events) CPU ms p95 " << samples[(95 * count - 1) / 100]
               << " max " << samples.back() << " over budget "
               << (samples.end() - std::upper_bound(samples.begin(), samples.end(), 1000.0 / 240)) << '\n';
+}
+
+static void charts() {
+    for (string page : {"component/chart", "component/plot"}) {
+        View view;
+        check(view.open_source(page.c_str()), "Open " + page);
+        view.height = 720;
+        for (int base : {1000, 1001}) {
+            auto resize = [&](int i) {
+                view.width = base + (i & 1);
+                return Json{{"type", "viewport"}, {"width", view.width}, {"height", view.height}};
+            };
+            for (int i = 1; i <= 16; ++i) check(view.request(resize(i)), "Warm up");
+            measure(view, page + " " + std::to_string(base), 256, resize, [&](const Json &, double) {
+                check(view.find_pane("chart/scroll"), "Chart missing");
+            });
+        }
+    }
 }
 
 static void table(bool columns) {
@@ -599,6 +713,10 @@ int main(int argc, char **argv) try {
     unsetenv("GOO_GALLERY_TRACE");
     if (argc == 3 && (string(argv[2]) == "--table" || string(argv[2]) == "--columns")) {
         table(string(argv[2]) == "--columns");
+        return 0;
+    }
+    if (argc == 3 && string(argv[2]) == "--charts") {
+        charts();
         return 0;
     }
     if (argc == 3 && string(argv[2]) == "--typing") {

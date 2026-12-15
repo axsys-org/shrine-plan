@@ -1,26 +1,6 @@
-// A live window is a capability, not a listener. Only the optional pairing
-// thread touches HTTP. All inspection and dispatch stay on the SDL thread.
 using goo_scene::Command;
 using goo_scene::Surface;
 
-Json inspect(PinSession *vm, const Json &args) {
-    auto path = args.empty() ? Json::array() : args.at(0);
-    require(path.is_array() && path.size() <= 256, "Invalid pin path");
-    vector<uint32_t> indices;
-    for (auto &n : path)
-        indices.push_back(integer(n));
-    unsigned start = args.size() < 2 ? 0 : integer(args.at(1));
-    require(!goo_inspect(vm, indices.size(), indices.data(), start), "Unknown pin");
-    auto *out = goo_output(vm);
-    uint32_t info[3];
-    memcpy(info, out + 32, sizeof(info));
-    Json parts = Json::array();
-    for (size_t i = 44; i < goo_output_size(vm); i += 32)
-        parts.push_back(hex(out + i, 32));
-    const char *names[] = {"atom", "law", "application"};
-    return {{"hash", hex(out, 32)}, {"count", info[0]}, {"kind", names[info[1]]},
-            {"arity", info[2]},     {"parts", parts},   {"start", start}};
-}
 bool on_screen(const Surface &s, const Item &i) {
     if (i.id.empty() || (s.modal && !i.modal && i.interaction != "dismiss"))
         return false;
@@ -45,101 +25,11 @@ string facts(const Surface &s, const Item &i, unsigned count, const string &doma
     if (i.id == s.focus) out += s.composing ? " composing" : " focused";
     return out;
 }
-struct Live {
-    PinSession *vm;
-    string session = new_id(), origin, key, entry, pin, buffer, value;
-    Uint32 wake;
-    std::mutex mutex;
-    std::condition_variable cv;
-    Json packet, result;
-    std::atomic<bool> stop = false;
-    std::thread thread;
-    Live(PinSession *vm, const string &url, string entry, string pin, Uint32 wake) : vm(vm), entry(entry), pin(pin), wake(wake) {
-        string prefix = "http://127.0.0.1:";
-        auto end = url.find("/#live=");
-        require(url.starts_with(prefix) && end != string::npos && end > prefix.size(),
-                "Expected private live preview URL");
-        auto port = url.substr(prefix.size(), end - prefix.size());
-        origin = url.substr(0, end);
-        key = url.substr(end + 7);
-        require(port.size() <= 5 && port.find_first_not_of("0123456789") == string::npos && std::stoi(port) <= 65535 &&
-                    key.size() == 64 && key.find_first_not_of("0123456789abcdef") == string::npos,
-                "Invalid live capability");
-        thread = std::thread([this] {
-            if (!post(true, {{"entry", this->entry}, {"pin", this->pin}}) && !stop)
-                std::cerr << "Live preview disconnected. The window remains local.\n";
-        });
-    }
-    ~Live() {
-        {
-            std::lock_guard lock(mutex);
-            stop = true;
-        }
-        cv.notify_all();
-        thread.join();
-    }
-    static int interrupted(void *p, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-        return static_cast<Live *>(p)->stop ? 1 : 0;
-    }
-    static size_t receive(char *data, size_t n, size_t length, void *p) {
-        Live &live = *static_cast<Live *>(p);
-        try {
-            live.buffer.append(data, n * length);
-            if (live.buffer.size() > 2 * 1024 * 1024) return 0;
-            size_t end;
-            while ((end = live.buffer.find('\n')) != string::npos) {
-                string line = live.buffer.substr(0, end);
-                live.buffer.erase(0, end + 1);
-                if (line.empty()) {
-                    std::cerr << "Paired " << live.entry << " with Eden\n";
-                    continue;
-                }
-                std::unique_lock lock(live.mutex);
-                live.packet = Json::parse(line);
-                live.result = nullptr;
-                SDL_Event event{};
-                event.type = live.wake;
-                if (!SDL_PushEvent(&event)) return 0;
-                live.cv.wait(lock, [&] { return live.stop || !live.result.is_null(); });
-                if (live.stop) return 0;
-                Json response = {{"id", live.packet.at("id")}, {"result", std::move(live.result)}};
-                live.packet = nullptr;
-                lock.unlock();
-                live.post(false, std::move(response));
-            }
-            return n * length;
-        } catch (...) {
-            return 0;
-        }
-    }
-    bool post(bool registration, Json data) {
-        data["session"] = session;
-        string url = origin + (registration ? "/_live/register" : "/_live/reply"), body = data.dump();
-        CURL *c = curl_easy_init();
-        if (!c) return false;
-        curl_slist *headers = curl_slist_append(nullptr, "Content-Type: application/json");
-        headers = curl_slist_append(headers, ("Origin: " + origin).c_str());
-        headers = curl_slist_append(headers, ("Authorization: Bearer " + key).c_str());
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_PROXY, "");
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 2000L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, registration ? 0L : 5000L);
-        curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body.c_str());
-        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, interrupted);
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, this);
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
-        if (registration) {
-            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
-            curl_easy_setopt(c, CURLOPT_WRITEDATA, this);
-        }
-        bool ok = curl_easy_perform(c) == CURLE_OK;
-        curl_easy_cleanup(c);
-        curl_slist_free_all(headers);
-        return ok;
-    }
+struct Live : Peer {
+    const Gallery *gallery;
+    string value;
+    Live(PinSession *vm, const Gallery *gallery, const string &url, string entry, string pin, Uint32 wake)
+        : Peer(vm, url, entry, pin, wake, gallery ? gallery->profile.get() : nullptr), gallery(gallery) {}
     Json policy(const Surface &s, const string &source, const string &caller = "", const string &rev = "",
                 const string &id = "", const string &op = "", const string &payload = "") const {
         string version = std::to_string(s.revision);
@@ -230,14 +120,13 @@ struct Live {
         return {{"session", session}, {"entry", entry},     {"pin", pin},     {"revision", s.revision},
                 {"width", s.width},   {"height", s.height}, {"focus", focus}, {"controls", std::move(nodes)}};
     }
-    Json answer(const Surface &s, Command &cmd) {
-        auto &request = packet.at("request"), &args = request.at("args");
-        require(args.is_array(), "Invalid arguments");
-        const auto now = std::chrono::system_clock::now().time_since_epoch();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() >= packet.at("expires").get<int64_t>())
-            return {{"status", 504}};
-        if (request.at("method") == "describe") return describe(s);
-        if (request.at("method") == "inspectPin") return inspect(vm, args);
+    Json answer(const Surface &s, Command &cmd, const Json &request, const Json &args) {
+        if (request.at("method") == "describe") {
+            auto doc = describe(s);
+            if (gallery && !gallery->fullProjection)
+                doc["dependencies"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "inspect"));
+            return doc;
+        }
         if (request.at("method") != "invoke" || args.empty() || args.size() > 2) return {{"status", 400}};
         auto &ticket = args.at(0);
         if (!ticket.contains("revision") || !ticket.at("revision").is_number_unsigned()) return {{"status", 409}};
@@ -290,21 +179,7 @@ struct Live {
         return nullptr;
     }
     bool take(const Surface &s, Command &cmd) {
-        std::lock_guard lock(mutex);
-        if (packet.is_null() || !result.is_null()) return false;
-        try {
-            result = answer(s, cmd);
-        } catch (const std::exception &e) {
-            result = {{"status", 400}};
-        }
-        if (result.is_null()) return true;
-        cv.notify_one();
-        return false;
-    }
-    void finish(bool ok) {
-        std::lock_guard lock(mutex);
-        result = {{"status", ok ? 200 : 500}, {"ok", ok}};
-        cv.notify_one();
+        return Peer::take([&](const Json &request, const Json &args) { return answer(s, cmd, request, args); });
     }
 };
 
@@ -321,6 +196,6 @@ struct Window {
             gallery = std::make_unique<Gallery>(vm.get(), route);
         else
             workspace = std::make_unique<Host>(vm.get());
-        if (wake) live = std::make_unique<Live>(vm.get(), env("PETAFAB_LIVE"), entry, pin, wake);
+        if (wake) live = std::make_unique<Live>(vm.get(), gallery.get(), env("PETAFAB_LIVE"), entry, pin, wake);
     }
 };

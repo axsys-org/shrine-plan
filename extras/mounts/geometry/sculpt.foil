@@ -59,40 +59,194 @@
      @ index=nat point=geometry/point
    + previous
      @ root=pin[paged/mesh] restore=sculpt/patch
+   + camera
+     ' Millionths of a radian and millionths of the view extent.
+     @ yaw=nat zoom=nat
+   + uniforms
+     @ preview=maybe[sculpt/patch] camera=sculpt/camera material=nat
+   ' The renderer consumes a dense row of page pins exactly once. Thereafter
+   ' page keys select the same immutable slices for previews and patches.
+   + scene
+     @ width=nat count=nat pages=derived/children[page[geometry/point]]
+     + mount
+       \ root=pin[paged/mesh]
+       ^ sculpt/scene
+       = bank (unpin (unpin root).points)
+         keys (row/range 0 bank.pages.size)
+       | sculpt/scene bank.width bank.count (derived/children[page[geometry/point]] keys bank.pages)
+     + point
+       \ i=nat scene=sculpt/scene
+       ^ maybe[geometry/point]
+       ? (ge i scene.count) ./none
+       < page=_ scene.pages.get((div i scene.width))
+       | ./some (unpin page.held).at((mod i scene.width))
+     + vertices
+       \ scene=sculpt/scene
+       ^ row[pin[row[geometry/point]]]
+       | scene.pages.values.map (\ page=page[geometry/point] page.held)
+     + publish
+       ' paged/replace already wrote the dirty key. Adopt its immutable bee
+       ' directly and retain the order. Undo swaps back the old root.
+       \ root=pin[paged/mesh] scene=sculpt/scene
+       ^ sculpt/scene
+       | scene.set_pages(scene.pages.set_members((unpin (unpin root).points).pages))
    + session
      @ root=pin[paged/mesh] undo=maybe[sculpt/previous]
+       params=sculpt/uniforms scope=derived/scope since=nat scene=sculpt/scene
    + reply
-     @ root=pin[paged/mesh] patch=maybe[sculpt/patch]
+     ' The next transition retains the root and uniforms, never an upload.
+     @ root=pin[paged/mesh] upload=maybe[sculpt/patch]
        vertices=row[pin[row[geometry/point]]] faces=row[pin[row[geometry/triangle]]]
+       params=sculpt/uniforms clock=nat inspection=maybe[json]
    + result
      @ state=maybe[sculpt/session] output=maybe[sculpt/reply]
-   + delta
-     \ state=sculpt/session patch=sculpt/patch
-     ^ sculpt/result
-     | sculpt/result (./some state) (./some (sculpt/reply state.root (./some patch) row[pin[row[geometry/point]]]/empty row[pin[row[geometry/triangle]]]/empty))
-   + step
-     ' Opening exports ordered pins once. Preview, commit and undo return one vertex.
-     \ state=maybe[sculpt/session] op=nat index=nat height=nat
+   + bindings
+     @ names=row[row[path]] geometry=derived/port selection=derived/port
+       brush=derived/port camera=derived/port material=derived/port
+       positions=derived/port preview=derived/port uniforms=derived/port
+   + fields
+     ' Independent producers let an event publish just the affected slots.
+     ^ maybe[sculpt/bindings]
+     = mesh=path '/gov/sculpt/geometry
+       pick=path '/gov/sculpt/selection
+       lift=path '/gov/sculpt/brush
+       view=path '/gov/sculpt/camera
+       ink=path '/gov/sculpt/material
+       bank=path '/gov/sculpt/positions
+       tip=path '/gov/sculpt/preview
+       draw=path '/gov/sculpt/uniforms
+     < d (derived/definition/bind [[mesh] [pick] [lift] [view] [ink] [bank] [tip] [draw]])
+     = bind (derived/definition/resolve d)
+     < geometry (bind mesh)
+     < selection (bind pick)
+     < brush (bind lift)
+     < camera (bind view)
+     < material (bind ink)
+     < positions (bind bank)
+     < preview (bind tip)
+     < uniforms (bind draw)
+     | ./some (sculpt/bindings d.names geometry selection brush camera
+         material positions preview uniforms)
+   + build
+     \ f=sculpt/bindings scene=sculpt/scene patch=maybe[sculpt/patch] camera=sculpt/camera
+       id=nat out=sculpt/reply
+     ^ derived/plan[sculpt/reply]
+     =   done
+         \ next=sculpt/reply
+         ^ derived/plan[sculpt/reply]
+         | ./done next (derived/present [out.clock.inc])
+     ? (eq id f.positions.node)
+       | ./need f.geometry
+       \ version=maybe[nat]
+       ? out.clock (done out.set_upload(patch))
+       = data (unpin out.root)
+       | done out.set_vertices(scene.vertices).set_faces((unpin data.triangles).ordered)
+     ? (eq id f.preview.node)
+       | ./need f.selection
+       \ selected=maybe[nat]
+       = show (\ p=maybe[sculpt/patch] (done out.set_params(out.params.set_preview(p))))
+       > {./some i=_} selected (show ./none)
+       ' Drop both subscriptions when the stroke ends.
+       | ./need f.geometry
+       \ version=maybe[nat]
+       | ./need f.brush
+       \ height=maybe[nat]
+       > {./some old=_} scene.point(i) ./fail
+       = value height.run((\ y=nat ((unpin sculpt/brush) y old))).fall(old)
+       | show (./some (sculpt/patch i value))
+     ? (ne id f.uniforms.node) ./fail
+     | derived/watch[sculpt/reply] [f.preview f.camera].stream
+     \ ignored=unit
+     | ./need f.material
+     \ palette=maybe[nat]
+     | done out.set_params((sculpt/uniforms out.params.preview camera palette.fall(0)))
+   + publish
+     \ port=derived/port value=maybe[nat]
+       edits=mop[nat derived/edit lt]
+     ^ mop[nat derived/edit lt]
+     | edits.put port.node (./publish [value])
+   + advance
+     \ f=sculpt/bindings state=maybe[sculpt/session] op=nat index=nat height=nat
      ^ sculpt/result
      = reject (sculpt/result state ./none)
-     ? (eq op 0)
-       > {./some root=_} (sculpt/grid index height) reject
-       = data (unpin root)
-       | sculpt/result (./some (sculpt/session root ./none))
-         (./some (sculpt/reply root ./none (unpin data.points).ordered (unpin data.triangles).ordered))
-     > {./some current=_} state reject
+       start (eq op 0)
+       open=maybe[sculpt/session]
+         ? (not start) state
+         < root (sculpt/grid index height)
+         = scene (sculpt/scene/mount root)
+           params (sculpt/uniforms ./none (sculpt/camera 5733185 550000) 0)
+         | ./some (sculpt/session root ./none params derived/scope/empty 0 scene)
+     > {./some s=_} open reject
+     = scope s.scope
+       clock scope.clock
+       blank (sculpt/reply s.root ./none row[pin[row[geometry/point]]]/empty
+         row[pin[row[geometry/triangle]]]/empty s.params clock ./none)
+       empty derived/pending
+       put sculpt/publish
+       run
+         \ edits=mop[nat derived/edit lt] owner=sculpt/session
+           patch=maybe[sculpt/patch] view=sculpt/camera
+         ^ sculpt/result
+         = scene (? patch.is_some owner.scene.publish(owner.root) owner.scene)
+           build (sculpt/build f scene patch view)
+         > {./some frame=_} (derived/run[sculpt/reply] scope blank.set_root(owner.root) edits build) reject
+         = out frame.state.set_clock(frame.scope.clock)
+           next (sculpt/session owner.root owner.undo out.params frame.scope clock scene)
+         | sculpt/result (./some next) (./some out)
+       view s.params.camera
+       send (\ edits=mop[nat derived/edit lt] (run edits s ./none view))
+       stamp (maybe/some[nat] clock.inc)
+       clear (put f.selection ./none (put f.brush ./none empty))
+     ? start
+       = inputs (put f.geometry stamp (put f.camera stamp (put f.material (./some 0) clear)))
+       | send inputs.put(f.positions.node ./invalidate).put(f.preview.node ./invalidate).put(f.uniforms.node ./invalidate)
+     ? (ge op 9)
+       ? (gt op 10) reject
+       = snapshot (derived/snapshot f.names scope s.since)
+         doc (? (eq op 10) (derived/sample snapshot) (derived/dependencies snapshot))
+       | sculpt/result state (./some blank.set_inspection(./some(doc)))
+     ? (eq op 5) (send clear)
+     ? (eq op 8)
+       ? (gt index 1) reject
+       | send (put f.material (./some index) empty)
+     = active s.params.preview
+     ? (or (eq op 6) (eq op 7))
+       ? active.is_some reject
+       ' Signed thousandths of a logical pixel or wheel detent, zigzag encoded.
+       = move (\ from=nat by=nat (? (mod index 2) (sub from by) (add from by)))
+         distance (div index.inc 2)
+         turn 6283185
+         angle (move (add view.yaw turn) (mod (mul 8 distance) turn))
+         zoom (move view.zoom (mul 40 distance))
+         next
+           ? (eq op 6) view.set_yaw((mod angle turn))
+           | view.set_zoom (? (lt zoom 180000) 180000 (? (gt zoom 1500000) 1500000 zoom))
+       ? (equal next view) (send empty)
+       | run (put f.camera stamp empty) s ./none next
      ? (eq op 3)
-       > {./some prev=_} current.undo reject
-       | sculpt/delta (sculpt/session prev.root ./none) prev.restore
-     > {./some old=_} (unpin (unpin current.root).points).get(index) reject
+       ? active.is_some reject
+       > {./some prev=_} s.undo reject
+       | run (put f.geometry stamp empty) s.set_root(prev.root).set_undo(./none) (./some prev.restore) view
+     ? (eq op 4)
+       ? active.is_some reject
+       | send (put f.selection (./some index) empty)
+     ? (not (or (eq op 1) (eq op 2))) reject
+     ? active.run((\ p=sculpt/patch (ne p.index index))).fall(./false) reject
+     ? (eq op 1)
+       = picks (? active.is_some empty (put f.selection (./some index) empty))
+       | send (put f.brush (./some height) picks)
+     > {./some old=_} s.scene.point(index) reject
      = value ((unpin sculpt/brush) height old)
-       patch (sculpt/patch index value)
-     ? (eq op 1) (sculpt/delta current patch)
-     ? (ne op 2) reject
-     ? (equal old value) (sculpt/delta current patch)
-     > {./some root=_} (paged/replace current.root index value) reject
-     = before (sculpt/previous current.root (sculpt/patch index old))
-     | sculpt/delta (sculpt/session root (./some before)) patch
+     ? (equal old value) (send clear)
+     > {./some root=_} (paged/replace s.root index value) reject
+     = before (sculpt/previous s.root (sculpt/patch index old))
+       owner s.set_root(root).set_undo(./some(before))
+     | run (put f.geometry stamp clear) owner (./some (sculpt/patch index value)) view
+   + step
+     ' Specialize before the first event. The native pin and REPL share it.
+     ^ {\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
+     = fields (either/ok_val (maybe/ok_or "Invalid sculpt slots" sculpt/fields))
+     | sculpt/advance fields
    + program
      @ run={\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
    + prepare

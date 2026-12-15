@@ -43,10 +43,19 @@ export async function openPlanProgram({wasm, pin, observer, display=false}) {
   };
   // WASM externref imports create only browser-owned values. The public
   // bundle reader remains usable by mounts without a compiled scene.
+  // A caller can edit its copy, including nested bindings and clips.
+  function copyNode(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(copyNode);
+    const out = {...value};
+    for (const key of Object.keys(out))
+      if (typeof out[key] === 'object') out[key] = copyNode(out[key]);
+    return out;
+  }
   const scene = {
     value: (tag,n) => tag===0 ? [] : tag===1 ? !!n : tag===2 ? null : tag===4 ? {} : n,
     text: read, decimal: Number, push: (a,x) => a.push(x), join: (a,b) => a+b,
-    copy: (array,i) => ({...array[i]}),
+    copy: (array,i) => copyNode(array[i]),
     put(obj,key,value) {
       if (key==='__proto__') Object.defineProperty(obj,key,{value,enumerable:true,writable:true,configurable:true});
       else obj[key]=value;
@@ -133,4 +142,3 @@ export async function openPlanProgram({wasm, pin, observer, display=false}) {
     });
   }
 }
-

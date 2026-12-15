@@ -30,6 +30,8 @@ float4 fragmentMain(Pixel p) : SV_Target0 {
     land = lerp(land, float3(.20,.12,.23), smoothstep(.08,.155,h));
     land = lerp(land, float3(1,.88,.79), smoothstep(.15,.191,h));
     float3 ink = lerp(shore, land, smoothstep(.018,.035,h));
+    if (root.materialOrNormalOffset == 1)
+        ink = lerp(float3(.22,.075,.055), float3(.95,.65,.44), smoothstep(.0,.20,h));
     ink *= .46 + .76 * saturate(dot(n, normalize(float3(-.6,.77,.29))));
     float contour = abs(frac(h * 36 + .5) - .5);
     ink *= 1 - .28 * (1 - smoothstep(0, max(fwidth(h)*25,.001), contour)) * smoothstep(.001,.02,h);

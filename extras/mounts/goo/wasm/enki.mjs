@@ -168,6 +168,7 @@ export function createGalleryInstance(program, story = 'files', observer, page) 
   }
   return {
     pin: program.pin,stage,project: program.project,
+    dependencies:program.frame && (()=>stage.query(stage.state.token,'@dependencies','','','','','','','')),
     filterModel: () => filter?.model, filterBank,
     fileChunks(binding,count) {
       const captured=stage.state.token;

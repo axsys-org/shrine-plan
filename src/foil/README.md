@@ -46,6 +46,30 @@ constructors such as `pact/card`, `fetch/cfg`, and `chore/cfg` take that identit
 as an explicit argument. `EDEN_LIBRARY=world` selects local library compilation;
 `--wire-port` selects it automatically so live core reload can republish the kernel.
 
+## Cost of common operations
+
+The [Foil bindings](../reaver/foil-builtins.rvr) target PLAN primitives.
+A shared value can be cheap to retain and still expensive to reconstruct.
+
+| Operation | Work to expect |
+| --- | --- |
+| Indexed reads | `row/at` and `row/get` bind to `Ix`. Both length methods use `Sz`. The [execution tests](../reaver/foil-exec-tests.rvr) cover the receiver-last calling convention. |
+| Row construction | `snoc` grows a flat application. Repeated growth copies prefixes. For a long sequence, collect with constant-time list conses and materialize once with `row`, reversing if needed. |
+| Row concatenation | `weld` and `append` use `Weld`. It copies the two rows of references. Repeated prefix concatenation still has quadratic cost. |
+| Flattening children | `row/bind` merges up to 32 child rows in a balanced tree. Larger fan-outs collect elements and materialize one result to bound copying. |
+| Slices and updates | In-bounds `take` and `drop` use `Slice`. `put_at` uses `Up` for an existing slot. A write at the end appends, and a write beyond the end keeps the existing padding behavior. |
+| Record updates | [Generated field setters](../reaver/foil-new-elab.rvr) also use `Up`. Each copies the outer application. Prefer one constructor for many simultaneous changes to a wide record. |
+| Map, filter and reverse | The bindings walk the source by index and produce one result stream. Chaining operations can still allocate intermediate rows. Use [`row/sift` or a fold](sys/types.foil) when filtering and projecting together. |
+| Text | Cords are little-endian packed bytes. `str/from_atom` and `str/to_atom` preserve the value. `str/len` uses `Bytes`. Slices use `LoadVar`. `str/split_byte` scans for delimiters with `scan8`. The input length excludes trailing NUL bytes. |
+| Building text | `str/cat_all` handles short rows directly and balances longer merges. `str/join` shares the separator in a balanced tree and uses `StrTree` to flatten the result. |
+| Ordered data | [`mop` and `bee`](sys/types.foil) share unchanged branches. A bee replaces slots along the search path. Converting the whole tree to a row before an edit loses that advantage. |
+| Equality | `equal` calls PLAN `Equal`, which can recognize shared values before structural comparison. Reconstructing equal data can require traversal. Numeric `eq` has a different contract. |
+| Pins | `pin`, `unpin`, hash observation and byte export are separate operations. Byte export can materialize the payload. Keep the original pin when only identity is needed. |
+
+See [compiler execution tests](../reaver/foil-exec-tests.rvr) for edge
+cases. When changing these bindings, rebuild the published program before
+measuring it. Existing pins continue to execute their captured code.
+
 ## Runtime components
 
 `stdlib/runtime.foil` imports the complete runtime. Existing bare imports keep

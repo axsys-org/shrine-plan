@@ -21,7 +21,7 @@ console.table((await app.describe()).controls)
 
 ## Typed components
 
-A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, paint function and effects function. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The heterogeneous gallery uses `goo_component/stored[t]` to adapt a typed definition to its existing string sessions.
+A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, full paint function, effects and an optional retained program. [Mounting and keyed children](../goo/README.md#retain-a-component-in-foil) describes how to keep a separate cache for each instance. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The heterogeneous gallery uses `goo_component/stored[t]` to adapt a typed definition to its existing string sessions.
 
 Compare **All files** and **All layers** in the gallery. [All layers](../goo/mixed_checkbox_renderer.foil) tints the active indicators blue. The empty boxes stay white. The [component test](../goo/component_tests.foil) applies the same overlay to one of two copies of **All files**.
 
@@ -37,6 +37,32 @@ Compare **All files** and **All layers** in the gallery. [All layers](../goo/mix
 `left.state` still holds the mixed group. `edited.after.state` has every file selected. The caller decides whether to keep the new instance and run `edited.effects`. Pin the definition once if you want to reuse that variant. The definition's ordinary Foil setters also let you replace `items`, `update` or `effects` independently.
 
 During preparation, `goo_component/part` gives an item a local name and an owning control. The overlay can change `fill`, `ink`, `stroke` and `focusStroke` on matching items. The original control keeps its bounds, focus and binding. Use `goo_component/parts` on a prepared row or [inspect the visible parts from Eden](../petafab-live/README.md#inspect-a-components-parts).
+
+### Mount a retained calendar
+
+Import `goo_app/styled_calendar`. Keep the instance returned by each frame.
+The prefix scopes input and every child binding. Two calendars can reuse
+the same definition without sharing a selection or a cache.
+
+```foil
+= story goo_styled_calendar/story
+  calendar story.definition
+  area (goo_paint/bounds 0 0 680 400)
+  first (goo_component/render[str] calendar (goo_component/mount[str] calendar "due") area)
+  id "due/cal/single/day/0/0001-01-02"
+  change (goo_component/dispatch[str] calendar first.after "activate" id id)
+  next (goo_component/render[str] calendar change.after area)
+  taller (goo_component/render[str] calendar next.after area.set_h(401))
+taller.items
+```
+
+The example uses the initial calendar before a host supplies its local
+date. A height-only change keeps the same day paint. When the parent
+needs a popup, use the [Date Picker composition](../goo/styled_date_picker.foil)
+to place the grid relative to its anchor. The calendar publishes the
+unplaced child, and the parent adds the surrounding controls and clip.
+For a correctness check, compare the frame with
+`(goo_component/prepare[str] calendar taller.after area.set_h(401))`.
 
 ## Inspect and reuse a variant
 

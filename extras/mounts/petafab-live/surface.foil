@@ -67,7 +67,8 @@
    + label
      \ item=json
      ^ str
-     | str/cat_all [(surface/handle item) " " (surface/text "entry" item)]
+     = active (equal (grove_dev/field "profiling" item) (json/boo ./true))
+     | str/cat_all [(surface/handle item) " " (surface/text "entry" item) (? active " [profile]" "")]
    + list
      \ ignored=nat
      ^ row[str]
@@ -106,6 +107,166 @@
      | surface/closure hash (surface/text "kind" reply)
        (surface/number "arity" reply) (surface/number "count" reply)
        (surface/number "start" reply) parts.map(grove_dev/text)
+   + dependency
+     @ slot=str revision=nat updated=bool reads=row[str]
+       changed=row[str] subscribers=row[str]
+   + dependencies
+     ' The current mount exposes names and revisions, never slot values.
+     \ doc=json
+     ^ row[surface/dependency]
+     = items (grove_dev/items (grove_dev/field "dependencies" doc))
+     | items.map
+     \ item=json
+     =   names
+       \ key=str
+       ^ row[str]
+       | (grove_dev/items (grove_dev/field key item)).map grove_dev/text
+     = updated (grove_dev/field "updated" item)
+     | surface/dependency (surface/text "slot" item)
+       (surface/number "revision" item) (equal updated (json/boo ./true))
+       (names "reads") (names "changed") (names "subscribers")
+   + explain
+     \ doc=json slot=str
+     ^ surface/dependency
+     = rows (surface/dependencies doc)
+       hits rows.keep(\ d=_ eq(d.slot slot))
+     ? (not (eq hits.len 1))
+       | repl/fail[surface/dependency] "Expected one mounted property"
+     hits.at(0)
+   ' The native peer records scalar observations. Interpret them here so
+   ' reading a profile never runs a computation in the inspected window.
+   + cost
+     @ runs=nat entries=nat bytes=nat ns=nat
+     + zero
+       ^ surface/cost
+       | surface/cost 0 0 0 0
+     + plus
+       \ a=surface/cost b=surface/cost
+       ^ surface/cost
+       | surface/cost (add a.runs b.runs) (add a.entries b.entries)
+         (add a.bytes b.bytes) (add a.ns b.ns)
+   + observation
+     @ node=nat slot=str revision=nat reads=row[str]
+   + edges
+     @ added=row[str] removed=row[str]
+   + work
+     @ slot=str status=str revision=nat updated=bool cost=surface/cost
+       reads=row[str] causes=row[str] edges=surface/edges
+   + transition
+     @ sequence=nat event=str total=surface/cost
+       geometry_bytes=nat index_bytes=nat pending=bool slots=row[surface/work]
+   + scalar
+     \ item=json
+     ^ nat
+     > n=json/num item (repl/fail[nat] "Invalid profile counter")
+     n.n
+   + observations
+     \ items=json
+     ^ row[surface/observation]
+     | (grove_dev/items items).map
+     \ item=json
+     = r (grove_dev/items item)
+     ? (not (eq r.len 4)) (repl/fail[surface/observation] "Invalid profile slot")
+     | surface/observation (surface/scalar r.at(0)) (grove_dev/text r.at(1))
+         (surface/scalar r.at(2)) (grove_dev/items r.at(3)).map(grove_dev/text)
+   + compare
+     ' A consumer can change its reads while producing the same value.
+     ' Its old subscriptions determine which changes woke it.
+     \ before=row[surface/observation] now=row[surface/observation]
+       spans=row[json] frame=json
+     ^ surface/transition
+     = initial=mop[nat surface/observation lt] (mop/empty)
+       empty=mop[nat surface/cost lt] (mop/empty)
+     = put (\ tree=mop[nat surface/observation lt] item=surface/observation tree.put(item.slot.to_atom item))
+       previous (row/fold[surface/observation mop[nat surface/observation lt]] initial put before)
+     = old
+         \ item=surface/observation
+         | previous.gut item.slot.to_atom (surface/observation item.node item.slot 0 row[str]/empty)
+       updated
+         \ item=surface/observation
+         | ne item.revision (old item).revision
+       changed=row[str] now.keep(updated).map(\ item=surface/observation item.slot)
+       cost
+         \ span=row[json]
+         | surface/cost 1 (surface/scalar span.at(1)) (surface/scalar span.at(2)) (surface/scalar span.at(3))
+       total (cost (grove_dev/items spans.at(0))).set_runs(spans.len.dec)
+       insert
+         \ tree=mop[nat surface/cost lt] entry=json
+         = span (grove_dev/items entry)
+           node (surface/scalar span.at(0))
+         | tree.put node (surface/cost/plus tree.gut(node surface/cost/zero) (cost span))
+       costs (row/fold[json mop[nat surface/cost lt]] empty insert spans.drop(1))
+       slots
+         | now.map
+         \ item=surface/observation
+         = prior (old item).reads
+           current item.reads
+           work costs.gut(item.node surface/cost/zero)
+           status=str (? work.runs "recomputed" (? (updated item) "published" "retained"))
+           causes=row[str] (? work.runs prior.keep((\ s=str (row/has[str] s changed))) row[str]/empty)
+           added current.keep(\ s=str not(row/has[str](s prior)))
+           removed prior.keep(\ s=str not(row/has[str](s current)))
+         | surface/work item.slot status item.revision (updated item) work current causes
+             (surface/edges added removed)
+     | surface/transition (surface/number "sequence" frame) (surface/text "event" frame)
+       total (surface/number "geometryBytes" frame) (surface/number "indexBytes" frame)
+       (equal (grove_dev/field "pending" frame) (json/boo ./true)) slots
+   + recording
+     \ doc=json all=bool
+     ^ row[surface/transition]
+     = reply (surface/request (surface/text "session" doc) "profile" [(json/boo all)])
+       status (surface/number "status" reply)
+     ? (eq status 501) (repl/fail[row[surface/transition]] "Start a native stage with PETAFAB_PROFILE=1")
+     ? (eq status 204) (repl/fail[row[surface/transition]] "No recorded transitions yet")
+     ? (not (eq status 200)) (repl/fail[row[surface/transition]] "Profile unavailable or incomplete")
+     = frames (grove_dev/items (grove_dev/field "frames" reply))
+     % i=nat 0 old=row[surface/observation] (surface/observations (grove_dev/field "prior" reply))
+       out=list[surface/transition] ./nil
+     ^ row[surface/transition]
+     ? (eq i frames.len) out.row.rev
+     = frame frames.at(i)
+       now (surface/observations (grove_dev/field "slots" frame))
+       spans (grove_dev/items (grove_dev/field "spans" frame))
+     | _ i.inc now out.cons((surface/compare old now spans frame))
+   + profile
+     \ doc=json
+     ^ surface/transition
+     | (surface/recording doc ./false).at 0
+   + why
+     \ frame=surface/transition key=path
+     ^ surface/work
+     = slot (path_show key)
+       hits frame.slots.keep(\ w=surface/work eq(w.slot slot))
+     ? (not (eq hits.len 1)) (repl/fail[surface/work] "Expected one recorded property")
+     hits.at(0)
+   + event
+     @ sequence=nat event=str work=surface/work
+   + history
+     \ doc=json key=path
+     ^ row[surface/event]
+     = slot (path_show key)
+     | (surface/recording doc ./true).bind
+     \ frame=surface/transition
+     | frame.slots.keep((\ w=_ eq(w.slot slot))).map
+     \ w=surface/work
+     | surface/event frame.sequence frame.event w
+   + hotspot
+     @ slot=str cost=surface/cost
+   + hotspots
+     \ doc=json
+     ^ row[surface/hotspot]
+     = empty=mop[nat surface/cost lt] (mop/empty)
+     =   by_slot
+       | (surface/recording doc ./true).fold empty
+       \ tree=mop[nat surface/cost lt] frame=surface/transition
+       | frame.slots.fold tree
+       \ acc=mop[nat surface/cost lt] item=surface/work
+       ? (not item.cost.runs) acc
+       = key item.slot.to_atom
+       | acc.put key (surface/cost/plus acc.gut(key surface/cost/zero) item.cost)
+     = rows by_slot.tap.map(\ pair=_ surface/hotspot(str/from_atom(pair.key) pair.val))
+       heavier (\ a=surface/hotspot b=surface/hotspot ge(a.cost.ns b.cost.ns))
+     | rows.stream.sort_by(heavier).row
    + controls
      \ doc=json
      ^ row[json]

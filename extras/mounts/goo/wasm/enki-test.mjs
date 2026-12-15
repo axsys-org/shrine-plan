@@ -1,4 +1,4 @@
-// Run after build-gallery: node enki-test.mjs OUTPUT_DIRECTORY/wasm [--bench]
+// Run after build-gallery: node enki-test.mjs OUTPUT_DIRECTORY/wasm [--bench] [--charts]
 // For the wire-codec comparison, export goo_mixed_tests/json_bridge from
 // goo_app/mixed_checkbox_tests with host/export-pin and pass --json-fixture PATH.
 import assert from 'node:assert/strict';
@@ -46,8 +46,27 @@ const instantiations = mock.method(WebAssembly, 'instantiate');
 const started = performance.now();
 const {frame, ...program} = await openPlanProgram({wasm, pin, display:true});
 const opened = performance.now();
-const {memory,pin_reused} = (await instantiations.mock.calls[0].result).exports;
+const {memory,pin_reused,pin_retained} = (await instantiations.mock.calls[0].result).exports;
 const openedBytes = memory.buffer.byteLength;
+if (process.argv.includes('--charts')) {
+  for (const page of ['component/chart','component/plot']) {
+    const app=createGalleryInstance({...program,frame},'catalog',undefined,page);
+    for (const base of [1000,1001]) {
+      const times=[];
+      for (let i=-15;i<=256;i++) {
+        const size={width:base+(i&1),height:720};
+        const start=performance.now();
+        const scene=app.prepare(size);
+        const dt=performance.now()-start;
+        assert.equal(scene.page,'catalog/'+page);
+        if (i>0) times.push(dt);
+      }
+      times.sort((a,b)=>a-b);
+      console.log(page,base,times.length,'CPU ms p95',times[Math.ceil(times.length*.95)-1],
+        'max',times.at(-1),'over budget',times.filter(ms=>ms>1000/240).length);
+    }
+  }
+}
 try {
   const portable = JSON.parse(await readFile(join(dir,'checkbox.pin.json'),'utf8'));
   assert.equal(program.pin,portable.root);
@@ -203,32 +222,168 @@ try {
   const inspection = createGalleryInstance(program,'catalog').prepare({width:1000, height:720});
   assert.ok(inspection.items.some(n=>n.lines?.length) && !inspection.display);
 
+  // Inspect the current owner. Moving the caret must leave both document
+  // flow and the visible window alone. Navigating away drops that scope.
+  for (const [page,y] of [['base/text-view',10],['base/text-selection',32],['component/text-view',180]]) {
+    const app=createGalleryInstance({...program,frame},'catalog',undefined,page);
+    const {dispatch}=createPreparedScene(app);
+    const view=dispatch({type:'viewport',width:1000,height:720});
+    const {id}=view.items.find(n=>n.textSelection);
+    const drag=(phase,x)=>dispatch({type:'drag',id,phase,x,y,dx:0,dy:0});
+    drag('begin',19);
+    drag('change',142);
+    const deps=app.dependencies();
+    assert.deepEqual(deps.filter(d=>d.updated).map(d=>d.slot),['/sys/goo/caret']);
+    assert.deepEqual(deps.find(d=>d.slot==='/sys/goo/geometry').subscribers,['/sys/goo/window']);
+    assert.deepEqual(deps.find(d=>d.slot==='/sys/goo/layout/height').reads,['/sys/goo/layout/width']);
+    drag('end',142);
+    app.prepare({width:1000,height:720},'activate','catalog/back');
+    assert.deepEqual(app.dependencies(),[]);
+  }
+  // Flat controls and grouped cells keep their commands across a refresh. Edits
+  // made by a host must never leak back into the retained template.
+  {
+    const app=createGalleryInstance({...program,frame},'catalog',undefined,'component/calendar');
+    const size={width:1000,height:720};
+    const first=app.prepare(size);
+    const bytes=first.display.slice();
+    const target=first.items.find(n=>n.id==='cal/single/focus');
+    const keys=[...target.keys];
+    target.keys.push('foreign');
+    target.id='foreign';
+    const second=app.prepare(size);
+    assert.ok(pin_retained()>0 && pin_reused()>200);
+    assert.deepEqual(second.items.find(n=>n.id==='cal/single/focus').keys,keys);
+    assert.deepEqual(second.display,bytes);
+    const day='cal/single/day/0/0001-01-02';
+    const picked=app.prepare(size,'activate',day,day);
+    assert.ok(pin_reused()>100);
+    assert.notDeepEqual(picked.display,bytes);
+    // A different page replaces the rooted reply. The original public
+    // token must rebuild identical commands and all relocated offsets.
+    createGalleryInstance({...program,frame},'catalog',undefined,'button').prepare(size);
+    const restored=app.prepare(size);
+    assert.deepEqual(picked.display,restored.display);
+    assert.deepEqual(picked.items.map(n=>n.paintAt),restored.items.map(n=>n.paintAt));
+  }
   // Interleave full projection calls with updates. This exercises both GC
   // roots and forces the record cache to validate across evaluator reentry.
-  for (const page of ['component/chart','component/data-table']) {
+  const pages=['component/chart','component/plot','component/data-table','live-region',
+    'button','component/checkbox','component/tooltip','component/input-group',
+    'base/motion','base/dialog','base/alert-dialog','base/sheet','component/scrollable',
+    'component/textarea','component/questionnaire','component/calendar','component/date-picker',
+    'component/form','component/dialog','component/focus-trap','component/sheet','component/input',
+    'component/button','component/button-group','component/tabs','component/editor-diff','component/message-scroller'];
+  if (process.argv.includes('--all')) {
+    pages.length=0;
+    const index=createGalleryInstance({...program,frame},'catalog');
+    const size={width:1000,height:720};
+    let page=index.prepare(size);
+    for (let i=1;;++i) {
+      for (const n of page.items)
+        if (n.action && n.id.startsWith('catalog/go/')) pages.push(n.id.slice(11));
+      const next='catalog/list/'+i;
+      if (!page.items.some(n=>n.action && n.id===next)) break;
+      page=index.prepare(size,'activate',next,next);
+    }
+    assert.equal(new Set(pages).size,pages.length);
+    assert.ok(pages.length>=148);
+  }
+  for (const page of pages) {
     const retained=createGalleryInstance({...program,frame},'catalog',undefined,page);
     // Keep the oracle independent of both the resident step and the new
     // value decoder by taking the portable string-returning path.
     const full=createGalleryInstance({...program,query:undefined},'catalog',undefined,page);
-    for (const width of [1000,1001,1000,1002,390,1000]) {
-      const viewport={width,height:720};
+    let revision;
+    for (const [width,height] of [[1000,720],[1000,721],[1001,720],[1002,720],[1003,720],
+                                  [1002,720],[1001,720],[1000,720],[390,720],[391,720],[1000,720]]) {
+      const viewport={width,height};
       const originalParse=JSON.parse;
       let actual;
       try {
         JSON.parse=()=>assert.fail('Frame decoded JSON');
         actual=retained.prepare(viewport);
       } finally {JSON.parse=originalParse;}
-      if (page==='component/chart' && width===1001) assert.ok(pin_reused()>0);
-      if (width===390) assert.equal(pin_reused(),0);
+      assert.ok(retained.dependencies().length, page);
+      // The capped controls are ordinary groups, without a shared clip.
+      // A height change leaves them in place. On a horizontal move at
+      // least the stationary headings should keep their host templates.
+      if (page==='component/input-group') {
+        if (height===721) assert.ok(pin_reused()>200);
+        if (width===1002) assert.ok(pin_reused()>0);
+        if (width===391) {
+          // The field width must change even while the paint row is retained.
+          const search=actual.items.find(n=>n.id==='component-input-group/search');
+          assert.ok(search.moved && pin_reused()>0);
+        }
+      }
+      if (page==='component/message-scroller') {
+        // A mobile step reflows the conversation while the other panes
+        // keep their lines. A centered desktop pane can reuse both.
+        const moved=pane=>actual.items.some(n=>n.pane===pane && n.moved);
+        if (width===391) assert.ok(moved('thread/stream/scroll'));
+        if (width===1002) assert.ok(moved('thread/main/scroll'));
+      }
+      if (page==='component/settings' && height===721) {
+        const deps=retained.dependencies();
+        for (const part of ['toolbar','navigation']) {
+          const entry=deps.find(d=>d.slot==='/gov/goo/settings/'+part);
+          assert.equal(entry?.updated,false,part);
+        }
+      }
+      if (page==='component/button' && width===1002) {
+        assert.ok(actual.items.some(n=>n.id==='component/button/press' && n.moved));
+      }
+      if (page==='component/data-table' && width===1002) {
+        assert.ok(pin_reused()>100);
+      }
+      if (page==='component/calendar' && width===1002) {
+        const cells=retained.dependencies().filter(d=>d.slot.endsWith('/days'));
+        assert.equal(cells.length,3);
+        assert.ok(cells.every(c=>!c.updated));
+        assert.ok(pin_reused()>200);
+      }
+      if ((page==='component/chart' || page==='component/plot') && width>=1000) {
+        const deps=retained.dependencies();
+        const geometry=deps.find(d=>d.slot==='/sys/goo/geometry');
+        if (revision!==undefined) {
+          assert.equal(geometry.revision,revision);
+          assert.ok(pin_reused()>0);
+          const transform=deps.find(d=>d.slot==='/sys/goo/transform');
+          if (width===1003) assert.equal(transform.updated,false);
+          if (width===1002) assert.deepEqual(transform.changed,
+            deps.find(d=>d.slot==='/sys/goo/layout/width').updated ? ['/sys/goo/layout/width'] : []);
+        }
+        revision=geometry.revision;
+      }
+      if (width===390) {
+        revision=undefined;
+        assert.equal(pin_reused(),0);
+      }
       const expected=full.prepare(viewport);
-      assert.equal(actual.items.length,expected.items.length);
-      for (const [i,{paintAt,moved,...node}] of actual.items.entries()) {
+      // Settings prepares overscan for subsequent scrolls. Compare visible
+      // controls against the cold projection, which omits the extra rows.
+      let items=actual.items;
+      if (page==='component/settings') {
+        const pane=items.find(n=>n.id==='component/settings/scroll');
+        items=items.filter(n=>{
+          const r=n.scrollClip??n;
+          return n.pane!==pane.id || (r.y<pane.y+pane.h && r.y+r.h>pane.y);
+        }).map(n=>{
+          if (n!==pane) return n;
+          const {preparedFrom,preparedTo,...visible}=n;
+          return visible;
+        });
+      }
+      assert.equal(items.length,expected.items.length,page+' '+width+'x'+height);
+      for (const [i,{paintAt,moved,...node}] of items.entries()) {
         assert.ok(paintAt>0 && paintAt<actual.display.byteLength);
         for (const key of Object.keys(node))
           assert.deepEqual(node[key],expected.items[i][key],page+' '+width+' '+i+' '+key);
       }
     }
   }
+  console.log(pages.length, 'mounted stories match full Foil projection');
 } finally {
   program.close();
   mock.restoreAll();

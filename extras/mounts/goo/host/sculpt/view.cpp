@@ -11,6 +11,9 @@
 #include <cstring>
 #include "wayland_layer.hpp"
 #include "model.hpp"
+#ifdef PETAFAB_SCULPT_LIVE
+#include "../peer.hpp"
+#endif
 
 using namespace gpu;
 
@@ -35,13 +38,21 @@ static float4 position(Value point) {
 struct Editor {
     Plan runtime{goo_create()};
     PinSession *vm = runtime.get();
+#ifdef PETAFAB_SCULPT_LIVE
+    std::unique_ptr<goo_plan::Profile> profile;
+    goo_plan::Json snapshot() {
+        const Value reply = step(vm, Sample);
+        goo_plan::require(reply, "Missing sculpt sample");
+        return goo_plan::project(goo_at(goo_at(reply, 6), 0));
+    }
+#endif
     std::vector<float4> vertices;
     std::vector<float4> normals;
     std::vector<uint32> indices, edits;
     float4x4 matrix{};
     float4 preview{};
-    uint32 active = none;
-    float start_y = 0, angle = -.55f, zoom = .55f;
+    uint32 active = none, material = 0;
+    float start_y = 0, angle = 0, zoom = 0;
     bool orbit = false;
     Scissor damage{.width=0};
 
@@ -54,6 +65,31 @@ struct Editor {
         angle = float(goo_at(pose,0))*radians;
         pitch = float(goo_at(pose,1))*radians;
         zoom = float(goo_at(pose,2))*.001f;
+        return true;
+    }
+
+    // Keep only renderer values across Enki calls. The session owns the stroke.
+    bool apply(Value reply) {
+        const Value params = goo_at(reply, 4), pose = goo_at(params, 1);
+        if (goo_count(params) != 3 || goo_count(pose) != 2) return false;
+        angle = float(goo_at(pose, 0)) * .000001f;
+        zoom = float(goo_at(pose, 1)) * .000001f;
+        material = uint32(goo_at(params, 2));
+        const Value sample = override_vertex(reply);
+        const Value write = upload_vertex(reply);
+        if (sample && write) return false;
+        active = none;
+        if (sample || write) {
+            const Value patch = sample ? sample : write;
+            const Value id = goo_at(patch, 0);
+            if (id >= vertices.size()) return false;
+            preview = position(goo_at(patch, 1));
+            if (sample) active = uint32(id);
+            else {
+                vertices[id] = preview;
+                edits.push_back(uint32(id));
+            }
+        }
         return true;
     }
 
@@ -81,7 +117,11 @@ struct Editor {
                     indices.push_back(uint32(id));
                 }
         }
-        return !indices.empty();
+        if (indices.empty() || !apply(reply)) return false;
+#ifdef PETAFAB_SCULPT_LIVE
+        if (goo_profiling()) profile = std::make_unique<goo_plan::Profile>(vm, snapshot());
+#endif
+        return true;
     }
 
     void camera(int w, int h) {
@@ -97,7 +137,8 @@ struct Editor {
         matrix = math::ortho_rh_zo(-extent*aspect,extent*aspect,extent,-extent,.1f,6.f) * view * math::rotation_y(angle);
     }
 
-    void pick(float x, float y, int w, int h) {
+    bool pick(float x, float y, int w, int h) {
+        uint32 picked = none;
         damage.width = 0;
         float nearest = 28*28;
         for (uint32 i = 0; i < vertices.size(); ++i) {
@@ -105,13 +146,12 @@ struct Editor {
             float dx = (clip.x + 1)*w*.5f-x, dy = (clip.y + 1)*h*.5f-y;
             if (dx*dx + dy*dy < nearest) {
                 nearest = dx*dx + dy*dy;
-                active = i;
+                picked = i;
             }
         }
-        if (active != none) {
-            start_y = y;
-            preview = vertices[active];
-        }
+        if (picked == none) return true;
+        start_y = y;
+        return transition(Select, picked);
     }
 
     // The view stays fixed during a vertical stroke. Bound the entire swept
@@ -163,22 +203,32 @@ struct Editor {
         const uint64_t input = trace ? now_ns() : 0;
         const float dy = matrix.rows[1].y * .5f * h;
         const float height = op == Undo ? 0 : vertices[active].y + (y-start_y)/dy;
-        Value reply = step(vm, op, active, unsigned(lroundf(fminf(maxHeight, fmaxf(0,height))*units)));
+        return transition(op, active, unsigned(lroundf(fminf(maxHeight, fmaxf(0,height))*units)), input, y);
+    }
+    bool transition(Action op, unsigned a=0, unsigned b=0, uint64_t input=0, float y=0) {
+        auto call = [&] { return step(vm, op, a, b); };
+#ifdef PETAFAB_SCULPT_LIVE
+        Value reply = profile ? profile->measure(call) : call();
+#else
+        Value reply = call();
+#endif
         if (!reply) return op == Undo;
-        const Value patch = goo_at(goo_at(reply, 1), 0);
-        const Value id = goo_at(patch, 0);
-        if (!patch || id >= vertices.size() || (op != Undo && id != active)) return false;
-        preview = position(goo_at(patch, 1));
-        if (trace) fprintf(stderr, "edit op=%d vertex=%u y=%.6f pointer=%.4f input=%llu ready=%llu\n",
-                           op, uint32(id), preview.y, y, (unsigned long long)input, (unsigned long long)now_ns());
-        if (op != Preview) {
-            if (preview.y != vertices[id].y) {
-                vertices[id] = preview;
-                edits.push_back(uint32(id));
-            }
-            active = none;
+        if (!apply(reply)) return false;
+        const Value patch = op == Preview ? override_vertex(reply) : upload_vertex(reply);
+        if (trace && input && patch) fprintf(stderr, "edit op=%d vertex=%u y=%.6f pointer=%.4f input=%llu ready=%llu\n",
+                           op, uint32(goo_at(patch,0)), preview.y, y, (unsigned long long)input, (unsigned long long)now_ns());
+#ifdef PETAFAB_SCULPT_LIVE
+        if (profile) {
+            static constexpr const char *events[] = {"open","preview","commit","undo","select","cancel","orbit","zoom","material"};
+            const bool pending = upload_vertex(reply) != 0;
+            profile->save(events[op], snapshot(), pending);
         }
+#endif
         return true;
+    }
+    bool move(Action op, float delta) {
+        const int64_t n = lroundf(delta * 1000);
+        return transition(op, unsigned(n < 0 ? -2*n-1 : 2*n));
     }
 
     bool input(const SDL_Event& e, int w, int h, bool& redraw) {
@@ -188,7 +238,7 @@ struct Editor {
             if (e.button.button == SDL_BUTTON_RIGHT) orbit = true;
             if (e.button.button == SDL_BUTTON_LEFT && viewing()) orbit = true;
             else if (e.button.button == SDL_BUTTON_LEFT) {
-                pick(e.button.x, e.button.y, w, h);
+                if (!pick(e.button.x, e.button.y, w, h)) return false;
                 redraw |= active != none;
             }
             break;
@@ -196,7 +246,7 @@ struct Editor {
             if (orbit) {
                 redraw = true;
                 if (viewing()) return set_view(model::send(vm, 1,lroundf(e.motion.xrel),lroundf(e.motion.yrel)));
-                angle += .008f * e.motion.xrel;
+                return move(Orbit, e.motion.xrel);
             } else if (active != none) {
                 redraw = true;
                 return change(Preview, e.motion.y, h);
@@ -213,7 +263,7 @@ struct Editor {
             if (active == none) {
                 redraw = true;
                 if (viewing()) return set_view(model::send(vm, 2,lroundf(-1000*e.wheel.y)));
-                zoom = fminf(1.5f, fmaxf(.18f, zoom - .04f*e.wheel.y));
+                return move(Zoom, -e.wheel.y);
             }
             break;
         case SDL_EVENT_KEY_DOWN:
@@ -224,6 +274,11 @@ struct Editor {
                 orbit = false;
                 return set_view(model::send(vm, 3));
             }
+            if (e.key.key == SDLK_1 || e.key.key == SDLK_2) {
+                damage.width = 0;
+                redraw = true;
+                return transition(Material, e.key.key == SDLK_2);
+            }
             if (e.key.key == SDLK_Z && (e.key.mod & SDL_KMOD_CTRL) && active == none) {
                 redraw = true;
                 return change(Undo, 0, h);
@@ -233,7 +288,7 @@ struct Editor {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            active = none;
+            if (active != none && !transition(Cancel)) return false;
             orbit = false;
             [[fallthrough]];
         case SDL_EVENT_WINDOW_EXPOSED:
@@ -321,6 +376,9 @@ struct Renderer {
         if (!scene.edits.empty()) {
             if (last.value) wait_timeline(last);
             for (uint32 id : scene.edits) positions.cpu[id] = scene.vertices[id];
+#ifdef PETAFAB_SCULPT_LIVE
+            if (scene.profile) scene.profile->positions(sizeof(float4));
+#endif
         } else if (last.value >= 2) {
             wait_timeline({last.semaphore, last.value-1});
         }
@@ -366,8 +424,14 @@ struct Renderer {
         if (!partial) strokeCount = none;
         const bool prepare = local && strokeCount == none;
         if (prepare) strokeCount = scene.stroke_indices(extent, stroke);
+#ifdef PETAFAB_SCULPT_LIVE
+        if (prepare && scene.profile) scene.profile->scratch(strokeCount*sizeof(uint32));
+#endif
         const bool subset = local && strokeCount;
-        *roots[slot].cpu = {.positions=positions.gpu, .active=scene.active, .normalOffset=uint32(scene.normals.size()), .preview=scene.preview, .transform=scene.matrix};
+        *roots[slot].cpu = {
+            .positions = positions.gpu, .active = scene.active,
+            .materialOrNormalOffset = scene.viewing() ? uint32(scene.normals.size()) : scene.material,
+            .preview = scene.preview, .transform = scene.matrix};
         if (trace) write_timestamp(cmd, &stamps[slot][0]);
         barrier(cmd, Stage::depth_stencil_tests, Access::depth_stencil_write, Stage::depth_stencil_tests, Access::depth_stencil_write);
         begin_render_pass(cmd, {
@@ -408,6 +472,19 @@ static bool run(SDL_Window* window, LinuxWindow& native, Device* device, Wayland
     Editor scene;
     Renderer renderer{device, native};
     if (!scene.open(path) || !renderer.init(scene)) return false;
+#ifdef PETAFAB_SCULPT_LIVE
+    std::unique_ptr<goo_plan::Peer> peer;
+    if (const char *url = getenv("PETAFAB_LIVE"); !path && url && *url) {
+        const Uint32 wake = SDL_RegisterEvents(1);
+        if (!wake) return false;
+        try {
+            peer = std::make_unique<goo_plan::Peer>(scene.vm, url, "sculpt/program", goo_plan::hex(hash, 32), wake, scene.profile.get());
+        } catch (const std::exception& e) {
+            fprintf(stderr, "Pairing sculpt: %s\n", e.what());
+            return false;
+        }
+    }
+#endif
     bool redraw = true, resized = true;
     int w, h;
     if (!SDL_GetWindowSize(window, &w, &h)) return false;
@@ -417,6 +494,19 @@ static bool run(SDL_Window* window, LinuxWindow& native, Device* device, Wayland
         if (!redraw && !received) return false;
         while (received) {
             if (event.type == SDL_EVENT_QUIT) return true;
+#ifdef PETAFAB_SCULPT_LIVE
+            if (peer && event.type == peer->wake) {
+                using namespace goo_plan;
+                peer->take([&](const Json &request, const Json &) -> Json {
+                    if (request.at("method") != "describe") return {{"status", 403}};
+                    const Value reply = step(scene.vm, Inspect);
+                    if (!reply) return {{"status", 500}};
+                    return {{"session", peer->session}, {"entry", peer->entry}, {"pin", peer->pin},
+                            {"width", w}, {"height", h}, {"revision", goo_at(reply, 5)}, {"controls", Json::array()},
+                            {"dependencies", project(goo_at(goo_at(reply, 6), 0))}};
+                });
+            }
+#endif
             if (event.type == SDL_EVENT_WINDOW_RESIZED) {
                 w = event.window.data1;
                 h = event.window.data2;
@@ -440,6 +530,7 @@ static bool run(SDL_Window* window, LinuxWindow& native, Device* device, Wayland
 
 int main(int argc, char** argv) {
     trace = getenv("PETAFAB_MESH_TRACE") != nullptr;
+    set_error_callback([](const char *message, bool) noexcept { fprintf(stderr, "Sculpt GPU: %s\n", message); });
     if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     const char* path = nullptr;

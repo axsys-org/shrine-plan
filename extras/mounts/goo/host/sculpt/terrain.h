@@ -4,7 +4,7 @@
 struct Terrain {
     float4* positions;
     uint32 active;
-    uint32 normalOffset;
+    uint32 materialOrNormalOffset;
     float4 preview;
     float4x4 transform;
 };

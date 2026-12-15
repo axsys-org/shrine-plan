@@ -45,12 +45,12 @@
      ' representation.
      \ bytes=nat
      ^ str
-     | add bytes 0
+     bytes
    + to_atom
      ' The packed bytes, for APIs that still take a nat cord.
      \ text=str
      ^ nat
-     | add text 0
+     text
    ' cat is the runtime's weld (foil-builtins binds str/cat to strWeld:
    ' one allocation and one copy); a module law here shadowed it with
    ' four bignum operations, which was most of the cost of building a
@@ -89,28 +89,36 @@
      ? (eq pre s.slice(i pre.len)) (./some i.add(pre.len))
      ./none
    + cat_all
-     ' Merge pieces in a balanced tree, avoiding a growing accumulator.
+     ' Small fixed runs are common in keys. Avoid slicing short rows.
+     ' Balance longer runs so no growing prefix is repeatedly copied.
      \ xs=row[str]
+     ^ str
+     = n xs.len
+     ? (eq n 0) ""
+     ? (eq n 1) xs.at(0)
+     ? (eq n 2) xs.at(0).cat(xs.at(1))
+     ? (eq n 3) xs.at(0).cat(xs.at(1)).cat(xs.at(2))
+     ? (eq n 4) xs.at(0).cat(xs.at(1)).cat(xs.at(2).cat(xs.at(3)))
+     = half (div n 2)
+       left (_ xs.take(half))
+     | left.cat (_ xs.drop(half))
+   + join
+     ' Share the separator and keep the tree balanced even for long rows.
+     \ sep=str xs=row[str]
      ^ str
      ? (eq xs.len 0) ""
      ? (eq xs.len 1) xs.at(0)
-     = half | div xs.len 2
-       left | _ xs.take(half)
-     | left.cat | _ xs.drop(half)
-   + join
-     ' Join pieces with a separator.  Collect in constant-time conses,
-     ' then use the balanced merge rather than repeatedly appending.
-     \ sep=str xs=row[str]
-     ^ str
-     = parts
-       % i=nat 0 out=list[str] ./nil
-       ^ list[str]
-       ? (eq i xs.len) out
-       = tail
-         ? (eq i 0) out
-         | list/cons[str] sep out
-       | _ i.inc (list/cons[str] xs.at(i) tail)
-     | str/cat_all parts.row.rev
+     = glue (str_text sep)
+       tree
+         % lo=nat 0 hi=nat xs.len
+         ^ any
+         ? (eq lo.inc hi) (str_text xs.at(lo))
+         = mid (div (add lo hi) 2)
+           a (_ lo mid)
+           b (_ mid hi)
+         ? (eq sep "") (str_cat a b)
+         | str_cat a (str_cat glue b)
+     | str/from_atom (str_run tree)
    + split_byte
      ' Byte-separated runs, retaining empties, including empty input.
      \ sep=nat text=str
@@ -126,15 +134,17 @@
      ' entry.
      \ keep=bool sep=nat text=str
      ^ row[str]
-     % i=nat 0 start=nat 0 out=list[str] ./nil
-     ? (or (eq i text.len) (eq text.at(i) sep))
-       = next
-         ? (or keep (gt i start))
-           | list/cons[str] text.slice(start sub(i start)) out
+     = mask (? (lt sep 256) (bex sep) 0)
+       n text.len
+     % start=nat 0 out=list[str] ./nil
+     ^ row[str]
+     = end (scan8_end text start mask 0)
+       next
+         ? (or keep (gt end start))
+           | list/cons[str] text.slice(start sub(end start)) out
          out
-       ? (eq i text.len) next.row.rev
-       | _ i.inc i.inc next
-     | _ i.inc start out
+     ? (eq end n) next.row.rev
+     | _ end.inc next
    + ascii_lower
      ' Lowercase ASCII A..Z; leave other bytes unchanged.
      \ text=str
@@ -509,10 +519,18 @@
      > {./some x=_} (f r.at(i)) (_ i.inc out)
      | _ i.inc out.cons(x)
    + bind
-     ' Flat map.
+     ' For a small set of children join whole rows, without traversing
+     ' their elements. Bound the merge depth for large fan-outs.
      ! v w
      \ f={\ v ^ row[w]} r=row[v]
      ^ row[w]
+     ? (eq r.len 0) row[w]/empty
+     ? (le r.len 32)
+       % lo=nat 0 hi=nat r.len
+       ^ row[w]
+       ? (eq lo.inc hi) (f r.at(lo))
+       = mid (div (add lo hi) 2)
+       | row/weld[w] (_ mid hi) (_ lo mid)
      % i=nat 0 out=list[w] ./nil
      ? (eq i r.len) out.row.rev
      = sub (f r.at(i))
@@ -595,11 +613,12 @@
      ? (eq 0 xs.len) ./none
      | ./some (* xs.at(0) xs.drop(1))
    + put_at
-     ' Replace the element at an index.
+     ' Preserve the declared element type when a literal is used as a
+     ' replacement. The primitive copies only the outer row.
      ! v
      \ i=nat x=v xs=row[v]
      ^ row[v]
-     xs.take(i).snoc(x).weld(xs.drop(i.inc))
+     | row_put[v] i x xs
  + path
    ' A path: a row of iotas addressing a namespace node.  A type alias
    ' — the runtime rep IS row[iota], and the full row method set
@@ -858,9 +877,7 @@
      ^ nat
      | str/to_atom (str/cat (str/from_atom b) (str/from_atom a))
    + cat_all
-     ' Concatenate a row of cords.  Folding cat over the row rebuilds
-     ' the accumulator at every step, so the total is quadratic in the
-     ' output; merging in a balanced tree is n log k.
+     ' Use the same balanced concatenation as str/cat_all.
      ' ?= ((cord/cat_all ["ab" "cd" "ef"]) "abcdef")
      \ xs=row[nat]
      ^ nat

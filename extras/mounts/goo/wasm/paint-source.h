@@ -64,6 +64,22 @@ static inline __attribute__((pure)) int paint_rgb(PaintRow r,const char* key,int
     if(text[0]!='#' || strspn(text+1,"0123456789abcdefABCDEF")!=6) return -2;
     return (int)strtol(text+1,NULL,16);
 }
+// Resolve both edges from the original child, never from a previously
+// rounded frame. Foil owns the displacement table and its rounding rules.
+typedef struct { float x, w; } PaintSpan;
+static inline float paint_shift(uint64_t offsets,uint64_t key) {
+    uint64_t index=goo_at(key,1);
+    if (index>=goo_count(offsets)) return 0;
+    uint64_t v=goo_at(offsets,(unsigned)index), magnitude=goo_at(v,1);
+    if (magnitude>1000000) return 0;
+    return goo_at(v,0)?-(float)magnitude:(float)magnitude;
+}
+static inline PaintSpan paint_span(PaintRow r, uint64_t offsets) {
+    float a=paint_shift(offsets,paint_get(r,"fromX"));
+    float b=paint_shift(offsets,paint_get(r,"toX"));
+    PaintSpan span={paint_num(r,"x",0)+a, fmaxf(0,paint_num(r,"w",0)+b-a)};
+    return span;
+}
 #define GOO_EMIT 1
 #include "display-plan.h"
 #undef GOO_EMIT

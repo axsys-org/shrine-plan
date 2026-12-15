@@ -1,8 +1,16 @@
 // One stream per gallery reactor. The JS host takes an owned copy before
 // returning to the evaluator. Every record and inline label is word-aligned.
 #include "paint-source.h"
-static uint8_t *commands;
-static size_t used, capacity;
+static uint8_t *commands, *previous_commands;
+static size_t used, capacity, previous_capacity;
+// A changed command may grow over the next retained record before it is
+// visited. Read only the previous stream while writing the current one.
+static void begin_stream(void) {
+    uint8_t *data=commands;
+    size_t bytes=capacity;
+    commands=previous_commands; capacity=previous_capacity; used=0;
+    previous_commands=data; previous_capacity=bytes;
+}
 __attribute__((export_name("pin_bytes"))) size_t pin_bytes(void) {return used;}
 __attribute__((export_name("pin_list"))) const uint8_t *pin_list(void) {return commands;}
 

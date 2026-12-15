@@ -845,6 +845,13 @@ host objects for bindings, accessibility and input. A worker still uses
 structured cloning to send those values to the window. The explicit
 string-returning `program.call` API remains available for tools.
 
+For an ordinary item the adapter checks the previous rooted PLAN value at
+the same index. A hit copies its record and inline labels from the previous
+stream, adjusting the offset if a preceding item grew or shrank. Nested
+filter templates are regenerated when relocated. The two stream buffers
+belong to the WASM instance and are released on close. Bindings, clips and
+key lists returned to callers are separate from the cached objects.
+
 For a clipped group at the same stream offset, the adapter compares its
 child row by PLAN identity and checks the origin and pane. On a hit it
 keeps the command range, reapplies the parent clip and reuses the child
@@ -856,7 +863,11 @@ clips, row positions and binding suffixes when projecting cells.
 Ordinary frame replies omit paint-only properties. Inspection queries
 and observers receive full properties. [The session test](wasm/enki-test.mjs)
 checks direct value delivery, command and filter reuse, the public pin
-identity and equivalence with a full projection across width changes.
+identity and equivalence with a full projection across width and height
+changes. Run `node extras/mounts/goo/wasm/enki-test.mjs SITE/wasm --all`
+with the matching WASM and P6 package to discover the catalog, check
+every story's live graph and compare ten layouts per story. For Settings
+the comparison excludes the additional offscreen scroll buffer.
 
 In NoGraphicsAPI, `examples/goo_atlas/shrine/display.h` stores clipped commands
 and indexes eligible targets in up to 64 horizontal bands. A pick walks one
@@ -935,24 +946,315 @@ Native offsets are UTF-8 bytes. Carets on either side of a soft wrap remain
 distinct. Platform IME composition, clipboard, accessibility and event
 delivery still belong to the hosts.
 
-### Retained native preparation
+### Observing mounted properties
+
+[TextView](base_reading.foil) uses [derived](../../../src/foil/stdlib/derived.foil)
+on native and WASM. A mounted reader owns the document, visible runs and a
+small immutable scope. Selecting text updates the anchor and caret. The
+highlight pass uses the positioned runs and their UTF-8 stops without waking
+flow or the visible window. Scrolling updates the window. Changing the
+effective width runs flow again. A subscriber to height only wakes if the
+measured height changes.
+
+[The resident factory](../petafab-goo/catalog.foil) specializes the page
+programs, `goo_reading/fields` and `goo_chart/fields` before the exporter
+pins its result. Two definitions can use `system_vocabulary/goo/geometry` even when
+their port numbers differ. Shared names come from the
+[slot catalog](../../../slots/README.md). The chart's private properties
+use [Grove slots](chart.grove) under the mount-relative root
+`/gov/goo/chart`. Eden qualifies this root with the publisher when installing
+the records. The standalone gallery uses the relative names directly.
+
+Declare each input once, with a canonical key and a typed projection. For
+example, these two widths can vary independently even though both are
+numbers.
+
+```foil
++ widths
+  ^ maybe[[derived/source[goo_chart/input] derived/port]]
+  = col derived/field/of[goo_chart/input]
+    width (col system_vocabulary/goo/layout/width (\ p=goo_chart/input p.layout.width))
+    clip (col system_vocabulary/goo/clip/width (\ p=goo_chart/input p.area.w))
+  < bound (derived/source/bind[goo_chart/input] [width clip]
+      [[system_vocabulary/goo/transform]])
+  = [d source] bound
+  < size (derived/definition/resolve d width.key)
+  | ./some [source size]
+```
+
+1. During publication, `derived/source/bind` creates the name rows and the
+   input projection together. It rejects empty and duplicate paths across
+   all producers. Resolve dependency ports against `d` and retain `source`
+   and the ports in the pinned closure. Reordering fields changes their
+   local offsets and moves the projections with them. A new definition
+   gets a fresh scope. Never persist an ordinal as a record key.
+2. Give `derived/watch` the resolved ports for fixed inputs. For conditional
+   reads use `./need`. An overlay takes prebound candidates in priority
+   order. `derived/overlay` observes missing higher layers and stops at the
+   first present value, including zero.
+3. Call `derived/refresh` with the bound source, scope, state, typed input
+   and build function. The projection produces the source row directly.
+   The first call schedules every consumer. Subsequent calls notify only
+   subscribers of changed outputs. For independent sources or absent
+   properties use `derived/run` with `derived/pending` edits. Reserve missing
+   slots with `./none`. Keep the returned scope and typed state together.
+   The [sculpt editor](../geometry/README.md#inspect-a-stroke-from-eden)
+   uses this sparse path to separate a live vertex override from a
+   committed mesh update.
+4. Attach a `derived/snapshot` containing `source.names`, resulting scope and
+   previous clock to the prepared parts. Eden resolves the names only on
+   inspection. Foil can also read a resolved port with `derived/scope/read`
+   or query its current dependencies with `derived/explain`.
+
+Each evaluation reads current values. While the sequence of distinct
+ports matches, it reuses the previous list of reads. A changed branch
+replaces the suffix and updates subscriptions even if the output stays
+equal. Only changed output values wake downstream consumers. Explicit
+publishes and removals take precedence over those wakeups.
+
+Choose the input path by the size of the edit. `refresh` calls every
+declared reader. `run` accepts just the edited producers and follows
+their subscribers. The index is sparse, so a high node ID doesn't
+reserve space for the IDs below it.
+
+[Grove bindings](../../../src/foil/stdlib/runtime/goo/slots.foil) derive
+the names from published role fields and collect receiver references from
+the expanded view. [Explorer](../explorer/goo_bridge.foil) always checks the
+full role first. A summary reading only `note.lede` can reuse its paint on
+a body edit, even though a missing required body still rejects the record.
+Views containing inputs conservatively observe the full card because an
+input can dereference another slot. [The wire adapter](../explorer/goo_wire_browser.foil)
+passes the mounted result between pane widths and refreshes controls and
+publication evidence on each call. An independent request starts fresh.
+
+[The reordering test](../../../src/foil/tests/derived.foil) swaps width
+and clip width. It checks both the numeric port and the resulting wakeups.
+Run it alongside the reader and chart tests from the repository root.
+
+```sh
+extras/mounts/goo/host/export-pin --test tests/derived goo_app/base_tests goo_app/catalog_tests
+```
+
+See [dependency tests](../../../src/foil/tests/derived.foil),
+[reader tests](base_tests.foil) and [Grove tests](../explorer/test_goo_browser.foil).
+
+[Chart and Plot](styled_jz_charts.foil) share one implementation. For
+Cartesian marks the reference grid has one unit per data interval. The
+horizontal displacement at edge `i` is `floor(i * plotWidth / n) - i`.
+`goo_paint/anchor_x` attaches the two edges of a mark to entries in the
+group's `xOffsets` row. Using the same entry twice keeps a dot or stroke
+at fixed size. Native and WASM apply the offsets to the original bounds
+for both paint and hit testing. Circles and radar charts recenter when
+there is spare width and regenerate when their diameter actually changes.
+
+[Inspect the live graph from Eden](../petafab-live/README.md#inspect-mounted-dependencies)
+to distinguish geometry, placement and caption changes. The chart series
+are immutable in the program pin. Replacing the program drops the scope.
+
+### Retain a component in Foil
+
+Import [`goo_app/retain`](../goo-paint/retain.foil) from the `goo-paint`
+mount. For a single paint function, attach one of the two shared leaf
+programs to a string-backed definition. A typed component can use
+`goo_component/stored` at its session boundary.
+
+```foil
+= component (goo_component/automatic goo_retain/intrinsic definition)
+  child (goo_component/mount[str] component "sidebar")
+  frame (goo_component/render[str] component child bounds)
+```
+
+`goo_retain/intrinsic` observes the state token, x, y and width. Use it
+when the painter ignores the height in **every** state. The default
+`goo_retain/bounded` also observes height. The equivalent catalog
+constructors are `goo_catalog/line` and `goo_catalog/page`. Both share
+the compiled schema across instances. Each mount owns its own revisions
+and paint. A leaf rebuilds all its items when an observed input changes.
+
+Use `goo_component/constrain` to project the effective bounds. For
+example, [Command](styled_commands.foil) uses `goo_catalog/popup` to
+ignore height while its dialog is closed. Opening it reads the current
+window height. The cold preparation still receives the real bounds,
+so a differential test can detect a bad constraint.
+
+### Retain measurements across widths
+
+Use `goo_retain/fit[t]` for a value that stays valid across a range of
+available widths. For example, a paragraph with a 162 px line that rejected
+the next word at 194 px can reuse that line at every width from 162 through
+193. Start with `goo_retain/any_width`, use `require_width` for accepted
+candidates and `below` for rejected ones. The bounds apply to the whole
+measurement. Zero as the upper bound means unbounded. Use `exact` for a
+result that changes continuously, such as a scaled image.
+
+```foil
+= measure (goo_dashboard/wrap text size)
+  fit (goo_retain/reuse[row[str]] previous available measure)
+```
+
+Keep the returned fit on the mounted child. Pass `./none` when text,
+typeface, size or any other input to the measurement changes. Only the
+width check is automatic. Use the inner width in the same units as
+`measure`. Always place the result with the **current** bounds.
+
+[Input Group](styled_input_group.foil) uses `centered` and `place_center`
+to separate width-independent labels, validation and editor content from
+placement. A fixed child needs no annotation. Use `goo_retain/stretch`
+for the background, border and editable viewport, and
+`goo_retain/trailing` for suffix controls that move together. These
+helpers emit the same two edge slots used by the chart renderer.
+Apply them to children inside the measured group. The direct painter
+continues to emit ordinary absolute items.
+
+Intersect the valid intervals of siblings with `goo_retain/intersect`.
+Use `goo_retain/inset` to lift an interval through padding. The
+`line_count` helper accepts one intrinsic advance per hard line and
+models the integer division used by auto-growing editors. A line exactly
+as wide as the usable area starts another row in this model. For
+word wrapping, use the actual accepted and rejected words instead.
+[Typography](typography.foil) exposes this as `goo_type/fit_words` and
+`goo_type/fit_text`. Keep the result only for the same text, font and size.
+If the child receives a fraction of the available width, lift both
+thresholds through that fraction with `goo_retain/scaled`. For example,
+[Message Scroller](styled_jz_threads.foil) gives outgoing messages
+`floor(available * 8 / 10) - 26` pixels. It first lifts the word interval
+through the 26 pixels of padding, then through the 8/10 ratio. Both
+inverse bounds round up. A clamped bubble can still need fresh paint
+inside the interval where its words fit.
+
+For a stretching child use `goo_retain/inset_edges`. It requests an exact
+measurement while the padding exceeds the available width. This keeps a
+zero-width editor from expanding before its padding fits.
+
+[TextView](base_reading.foil) keeps each paragraph and table cell's breaks
+and applies alignment, row heights and hit geometry at the new width.
+Keep only the latest measurement per part.
+
+[Calendar](styled_calendar.foil) uses `goo_retain/viewport` to place
+the month body from local coordinates. Navigation icons have their own
+atlas crops and need individual clip intersections. For a scrolling row
+with several anchors, `viewport_at` accepts the vertical displacement
+and a row of horizontal edge shifts. Message Scroller uses leading,
+trailing and centered anchors. The parent supplies the viewport and pane
+identity even if the child itself stayed unchanged.
+
+[Settings](styled_settings.foil) projects the toolbar's wrap decisions
+into one bit per control and publishes the sidebar's effective width.
+An unchanged bit pattern, origin and model preserve the toolbar. The
+sidebar also observes its own width. The frame and scrolling content
+observe the complete bounds. Inspect the four parts under
+`/gov/goo/settings` to see which one ran.
+
+[Button](styled_buttons.foil) uses `goo_paint/run_at` to position
+a wrapped line. Give each line a unique group ID based on its first and
+last controls, and pass the previous lines only when their order, style
+and contents agree. The callback paints in local coordinates. A change
+of line membership replaces that line. A change of origin moves it.
+
+[Data Table](styled_stocks.foil) uses `goo_paint/bound` to attach
+current dimensions to a row of local control bindings. Rebind from
+the original child so a resize never appends a second suffix. The
+portable painter still emits absolute controls for comparison.
+
+For long sequences, keep the measured children and flatten them once.
+Foil's [row binding](../../../src/reaver/foil-builtins.rvr) uses PLAN
+`Weld` directly for `row/weld` and `row/append`. It still copies both
+rows. Appending every paragraph to a growing document in a loop makes
+the total amount copied quadratic.
+
+### Retain independent parts
+
+When different parts change independently, give them a typed input model
+and a more detailed program. [Live Region](live_region.foil) is a small example.
+
+1. Define each source with `derived/field/of`. `goo_retain/bounds` adds the
+   horizontal and vertical origins, layout width and clip height. Project
+   effective values where possible. Motion caps its width at 640 before
+   collecting inputs.
+2. Declare parts in paint order, with producers before consumers. Pass
+   their input paths to `paint` or `flow`. A part with a `gate` only
+   observes that input while closed. Opening subscribes to its other
+   inputs and reads their latest values.
+3. Call `goo_retain/bind` at publication. It resolves the paths and
+   rejects missing inputs, duplicate names, forward references and
+   invalid edge types. The resulting program takes the previous cache,
+   token and bounds. Keep its cache local to this mounted instance. Start
+   with `none` when switching pages or replacing the program.
+4. Attach the program to the [component definition](component.foil) with
+   `goo_component/retained`. The catalog convenience function
+   `goo_catalog/retained` does this for a story at publication. A resolver
+   hands back the same definition. Call `goo_component/render` with the
+   instance and bounds, paint `frame.items`, and keep `frame.after` for
+   subsequent dispatches. The instance owns the cache. `prepare` always
+   computes fresh paint for comparison or recovery.
+
+A parent reconciles child names with `goo_component/children` using the
+previous `derived/children` for that definition. Use unique local names
+that survive reordering. The returned order controls paint order and the
+immutable `bee` holds each child's state and prepared output. Duplicate
+names reject the reconciliation. A removed name loses its state. Changing
+the definition starts a fresh collection. For a sparse update, call
+`publish` with the affected keys and a function returning the next child.
+The [mount tests](component_tests.foil) exercise this with scoped drafts.
+
+Use `derived/delta` when a set of active keys changes. For instance, moving
+selection from day 2 to day 3 invalidates those two dates. [Calendar](styled_calendar.foil)
+maps the dates into every visible month, including copies in adjacent
+grids. A different month or size replaces the grid. The same calendar
+projection serves Date Picker, Form and Layers. The host owns placement,
+clipping and dismissal. Closing the popup releases its day paint.
+
+The [resident stage](../petafab-goo/catalog.foil) applies the theme and
+writing direction to mounted output. Specialized producers can still
+fall back to full projection, as do saved inspector variants. A producer
+that manages its own cache can expose its final paint as a leaf. Its
+reported revisions describe that boundary only. An overlay that replaces
+a definition's paint function must also replace or clear its plan.
+
+| Use | Example | What can stay retained |
+| --- | --- | --- |
+| `paint` with a gate | [Dialog, Sheet, Alert Dialog](base_overlays.foil) | A draft edit leaves the trigger, backdrop and actions alone. Closing releases the hidden paint. |
+| `flow` with a measured edge | [Live Region](live_region.foil) and [Motion](base_animation.foil) | The next section observes the preceding edge separately from its pixels. A clock tick leaves tab layout alone. |
+| `place` | [Scrollable](styled_scroll.foil) | A pixel scroll inside a row moves a clipped group. Crossing a row boundary rebuilds the visible row window. |
+| `sequence` | [Input](styled_inputs.foil), [Button](styled_buttons.foil), [Tabs](styled_jz_tabs.foil) | Each band observes its own projected state and publishes a bottom edge. The column only takes x, y and width. |
+| `sequence_with` | [Tabs](styled_jz_tabs.foil) | A stationary strip patches the old and new selection and keyboard focus. Structural changes use full strip layout. |
+| `incremental` | [Calendar](styled_calendar.foil) | A section can use its previous model, top edge and paint to replace individual days. |
+| `place` with document children | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
+| `stack` | [Textarea](styled_jz_textarea.foil) and [Questionnaire](styled_jz_questionnaire.foil) | Children paint in local coordinates. The column reads each child and places its siblings. Opening the size menu leaves the column alone. |
+
+Each form projects its actual text size separately from the menu state.
+Its section IDs supply the value and paint paths. For instance,
+`textarea/grow-nowrap` keeps its control ID and publishes
+`/gov/goo/textarea/section/grow_nowrap`. Hyphens become underscores at
+publication. Ambiguous or invalid section keys fail publication.
+
+The program tracks the declared reads, including conditional reads.
+Adding a new model read to a painter also requires declaring that input.
+Recomputation can produce identical paint. In that case the existing
+paint revision survives and subscribers to it stay asleep. The
+[Eden profiler](../petafab-live/README.md#profile-a-native-window)
+distinguishes a run from a changed result.
+
+### Retained native and WASM preparation
 
 The [gallery stage](../petafab-goo/catalog.foil) restores the public token on
 a cold start. Subsequent events reuse the typed session when the token matches.
 The stage can discard the cache at any time. It keeps one mounted page and
-reuses the parent chrome while its layout inputs are unchanged. A story still
-owns its update, effects and paint. Actions and effects run even when the
+reuses the parent chrome while its layout inputs are unchanged. The resident
+closure binds the theme and direction slots at publication. The frame stores
+the active story index and passes it to update, effects and viewport creation.
+An unchanged session reuses its public token. A story still owns its update,
+effects and paint. Actions and effects run even when the
 previous paint is reusable. The inspector and saved variants use full projection.
 
-Use [goo_paint/group](petafab_paint.foil) for a prepared child whose position
+Use [goo_paint/group](../goo-paint/paint.foil) for a prepared child whose position
 can change independently of its paint. Give each sibling a stable ID, keep
 children in local coordinates and pass the parent's translation separately.
 `goo_paint/column` accumulates measured child heights. In
 [Input Group](styled_input_group.foil) the auto-growing field changes the height
 of its section. Later controls move with the section origins, retaining their
-labels and input bindings. For a fixed set of sections, `goo_paint/arrange`
-compares the shared style and width, then each section's revision. Paint
-overlays after arranging the sections so they follow the current anchors.
+labels and input bindings. Paint overlays after arranging the sections so
+they follow the current anchors.
 
 [Data Table](styled_stocks.foil) keeps the parsed quotes for the visible rows.
 Foil builds one paint column per key, including the frozen lanes. One
@@ -1026,6 +1328,13 @@ MessageScroller edits in the same window. It checks every value, returns to
 Textarea and checks Undo. The timer surrounds the native input request and
 excludes rendering and presentation. Use the same build and machine for
 comparisons.
+
+Run `.check/test-retained .check/goo-host --charts` and
+`node extras/mounts/goo/wasm/enki-test.mjs SITE/wasm --charts` with matching
+drivers and gallery bundles. Each alternates widths 1000 ↔ 1001 and
+1001 ↔ 1002 at height 720 on both pages, warming up for 16 events before
+measuring 256. Times cover native window requests or WASM preparation
+through display-list delivery. GPU presentation is outside these tests.
 
 `--table` measures the same native request boundary at 937 × 1172. It
 checks the resulting offset after each of 64 one-pixel and 64 wheel-sized

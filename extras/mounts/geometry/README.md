@@ -163,7 +163,8 @@ The visible editor opens a 317 × 317 grid with 100,489 vertices, 199,712
 triangles and 64 entries per page. Drag a vertex vertically to change its
 height. Release to commit, press
 Escape to cancel or Ctrl+Z to undo the latest commit. Right-drag to orbit
-and scroll to zoom. Picking uses the nearest projected vertex within 28
+and scroll to zoom. Press **1** for terrain or **2** for clay. Picking uses
+the nearest projected vertex within 28
 logical pixels. Overlapping surfaces can obscure a selected vertex.
 
 [Pages](pages.foil) stores each bank in a `bee` keyed by page number.
@@ -182,6 +183,56 @@ expected hash from the current root at commit time would accept stale edits.
 Enki's embedded program bundle is read-only. In RPLAN, `PinHash` can
 materialize a new pin in the store. Keep that operation at the writable
 Shrine boundary. The demo has no save operation and closing it discards edits.
+
+### Inspect a stroke from Eden
+
+The editable terrain uses the [same graph](../../../src/foil/stdlib/derived.foil)
+as [Chart and TextView](../goo/README.md). `sculpt/prepare` resolves eight
+[Grove slots](sculpt.grove) once. Each session holds a scope and the
+typed values. `sculpt/step` sends sparse edits to `derived/run`. A drag
+sample after the initial pick publishes only a brush height. Neither a
+per-vertex reader array nor a mesh hash is needed.
+
+The [scene](sculpt.foil) mounts the position bank as `derived/children`.
+Its keys are page ordinals. The ordered view supplies the initial upload,
+and a preview looks up the selected page directly. A release or undo
+adopts the new bank's existing `bee` while keeping the ordering. It never
+copies each page into a second index. [Scene tests](tests.foil) compare
+the resulting pins with a full export, including the partial last page.
+
+| Derived slot | Inputs | Result |
+| --- | --- | --- |
+| `positions` | `geometry` | All pages on open, one position on a changed release or undo |
+| `preview` | `selection`, plus `geometry` and `brush` while selected | Optional vertex override |
+| `uniforms` | `preview`, `camera`, `material` | Parameters for the per-frame shader root |
+
+With pkg-config, libcurl, uuid and nlohmann_json installed, the native
+build supports optional inspection. Start a [private preview](../petafab-live/README.md)
+with `extras/mounts/petafab-engine/dev --live gallery`. In a second
+terminal give the editor the complete private URL printed by the preview.
+
+```sh
+PETAFAB_LIVE='http://127.0.0.1:8775/#live=…' extras/mounts/goo/bin/petafab-sculpt
+```
+
+Use the preview's printed Eden attach command in another terminal.
+
+```foil
+(surface/discover eden)
+(surface/dependencies (surface/open "sculpt/program"))
+(surface/explain (surface/open "sculpt/program") "/gov/sculpt/positions")
+(surface/explain (surface/open "sculpt/program") "/gov/sculpt/uniforms")
+```
+
+After an orbit, expect `camera` in the changed inputs of `uniforms`
+and an unchanged `positions` revision. A changed release advances
+`geometry` and `positions`. Undo restores the old root with a new
+revision. Cancel and an unchanged release clear the override without
+writing a position. Inspection describes the last Foil transition and
+leaves it intact. It exposes names, edges, revisions and program pins.
+The editor accepts no remote edits. The read-only STL viewer is separate.
+
+### Native rendering and measurement
 
 On open, the [native session](../goo/host/sculpt/session.hpp) calls
 [`goo_run_snapshot`](../goo/host/plan.c) once. Enki copies the normalized
@@ -219,7 +270,9 @@ Drivers without `VK_KHR_incremental_present` always use full frames.
 
 For a live trace, `PETAFAB_MESH_TRACE=1` logs the pointer position, edit
 start and finish, frame-slot availability, swapchain acquisition, submission
-and bytes written. `local` indicates a restricted redraw and `count` gives
+and bytes written. After initialization, `positions` counts writes to the
+committed bank, `indices` counts temporary stroke indices, and `root`
+counts per-frame shader data. `local` indicates a restricted redraw and `count` gives
 the number of indices drawn. Timestamps are monotonic nanoseconds on Linux. GPU times
 appear on reuse of a completed command pool when the driver and NoGraphicsAPI
 support timestamp queries.
@@ -244,6 +297,10 @@ Each session measures 1,024 preview and commit pairs after 64 warmups.
 The p50 and p95 exclude warmups. The maxima and `over_240Hz` include
 all 1,088 pairs. A pair sums the two calls for the same edit, excluding
 the benchmark's checks. A sum over 4.167 ms exceeds one 240 Hz refresh.
+Each session then measures 2,048 samples on one selected vertex, cancels
+the stroke and measures 2,048 orbit steps. Both loops reject any position
+upload or page export. These timings cover CPU preparation. Use the
+presentation trace above to measure visible frames.
 
 If opening a large mesh slows down, time `pl_gc_reserve_slow` and compare
 live cells with heap capacity after each collection. Repeatedly copying a

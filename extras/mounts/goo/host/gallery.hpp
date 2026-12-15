@@ -207,6 +207,7 @@ struct Filter {
 
 struct Gallery {
     PinSession *vm;
+    std::unique_ptr<Profile> profile;
     bool fullProjection = std::getenv("GOO_FULL_PROJECTION");
     string hovered;
     // One absolute translation over a Foil-declared interval. The next
@@ -253,6 +254,7 @@ struct Gallery {
     bool viewportOnly = false;
     const vector<Node> &model() const { return pending ? filtered : nodes; }
     Gallery(PinSession *vm, const char *route) : vm(vm) {
+        if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm);
         if (route) {
             page = route;
             compare = false; // The optional reference process follows the first window.
@@ -305,8 +307,14 @@ struct Gallery {
     void prepare(const string &op, const string &id, const string &value, bool bare = false) {
         ++calls;
         const string flags = string("00000000|") + (bare ? "projection" : "binding") + "||0|0|0|0|0|0|1000|0|" + id;
-        Value result = stage(vm, token, op, "0", "0", value, std::to_string(1 + (ns() - start) / 1000000),
-                             std::to_string(width), std::to_string(height), flags);
+        auto call = [&] { return stage(vm, token, op, "0", "0", value, std::to_string(1 + (ns() - start) / 1000000),
+                                        std::to_string(width), std::to_string(height), flags); };
+        Value result = profile ? profile->measure(call) : call();
+        consume(result, op, bare);
+        if (profile)
+            profile->save(op, project(stage(vm, token, "@dependencies", "", "", "", "", "", "", "sample")));
+    }
+    void consume(Value result, const string &op, bool bare) {
         require(goo_tag(result) == Object, "Expected a Foil scene");
         Value props = goo_at(result, 0), items = 0, scrollPanes = 0, changes = 0;
         Json next = Json::object();
@@ -384,6 +392,7 @@ struct Gallery {
             if (clipped) require(goo_scene::rect(record["clip"], clip), "Invalid group clip");
             string owner = record.value("pane", "");
             const Value suffix = record.lookup("bindingSuffix");
+            const Value offsets = goo_at(record.lookup("xOffsets"), 0);
             const string context = suffix ? Borrow{suffix}.get<string>() : "";
             auto mount = [&](const string &key, Borrow items, int slot, unsigned row, const Track &track) {
                 const float left = x + track.x;
@@ -394,15 +403,16 @@ struct Gallery {
                     throw std::runtime_error("Duplicate retained group " + key);
                 auto pos = previous.find(key);
                 const Group *prior = pos == previous.end() ? nullptr : &pos->second;
-                bool rebind = false;
+                bool rebind = false, refit = true;
                 if (prior) {
                     Borrow before{goo_at(old, prior->record)};
                     rebind = !goo_same(suffix, before.lookup("bindingSuffix"));
+                    if (offsets) refit = !goo_same(offsets, goo_at(before.lookup("xOffsets"), 0));
                     Borrow held = before["children"];
                     if (prior->track >= 0) held = held.at(prior->track).at(prior->row);
                     // Removing an override restores the child's own clip or pane.
                     if ((!clipped && before.contains("clip")) || (owner.empty() && before.contains("pane")) ||
-                        (prior->cropX && !cropX) || !goo_same(held.raw, items.raw))
+                        (!offsets && before.contains("xOffsets")) || (prior->cropX && !cropX) || !goo_same(held.raw, items.raw))
                         prior = nullptr;
                 }
                 unsigned child = 0;
@@ -417,7 +427,13 @@ struct Gallery {
                         if (retained) binding = data["bindingId"].get<string>();
                         binding += context;
                     }
-                    move_item(i, left - (retained ? prior->x : 0), y - (retained ? prior->y : 0));
+                    float dx = left - (retained ? prior->x : 0);
+                    if (offsets && (!retained || refit)) {
+                        auto span = emitted::paint_span({data.payload(), data.keys}, offsets);
+                        dx = left + span.x - i.x;
+                        i.w = span.w;
+                    }
+                    move_item(i, dx, y - (retained ? prior->y : 0));
                     if (!owner.empty()) i.pane = owner;
                     if (clipped) i.clip = clip;
                     if (cropX) {
@@ -701,6 +717,8 @@ struct Gallery {
                 item.w = r.w;
                 item.h = r.h;
                 item.clip = clip;
+                // The same retained child can acquire a scroll owner on resize.
+                if (item.pane != i.pane) item.pane = i.pane;
                 if (i.id == "catalog/divider") compareWidth = r.w;
             }
             if ((!modal || i.modal || i.interaction == dismiss) && i.enabled &&

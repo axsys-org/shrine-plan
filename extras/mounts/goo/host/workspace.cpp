@@ -1,19 +1,13 @@
 // Device and I/O side of goo_host. The evaluator runs on the renderer's
 // calling thread. Events and results stay in memory, including draft batches.
 #include "scene_items.hpp"
-#include <nlohmann/json.hpp>
-#include <thread>
-#include <condition_variable>
-#include <mutex>
-#include <atomic>
+#include "peer.hpp"
 #include <array>
 #include <algorithm>
 #include <ctime>
-#include <curl/curl.h>
 #include <libxml/HTMLparser.h>
 #include <libxml/xpath.h>
 #include <openssl/evp.h>
-#include <uuid/uuid.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -35,12 +29,9 @@ namespace fs = std::filesystem;
 using goo_scene::Item;
 using goo_scene::Rect;
 using goo_scene::ScrollPane;
-#include "plan.hpp"
 
 namespace {
-void require(bool ok, const string &detail) {
-    if (!ok) throw std::runtime_error(detail);
-}
+using namespace goo_plan;
 string env(const char *key) {
     const char *p = getenv(key);
     return p ? p : "";
@@ -54,37 +45,14 @@ string read_file(const fs::path &path) {
     require(file.good(), "Cannot open " + path.string());
     return {std::istreambuf_iterator<char>(file), {}};
 }
-string hex(const unsigned char *data, size_t n) {
-    string result;
-    const char *digits = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        result += digits[data[i] >> 4];
-        result += digits[data[i] & 15];
-    }
-    return result;
-}
 string digest(const string &input) {
     unsigned char hash[32];
     require(EVP_Digest(input.data(), input.size(), hash, nullptr, EVP_sha256(), nullptr) == 1, "SHA256 failed");
     return hex(hash, 32);
 }
-string new_id() {
-    uuid_t id;
-    char text[37];
-    uuid_generate_random(id);
-    uuid_unparse_lower(id, text);
-    return text;
-}
 const string &str(const Json &j) {
     return j.get_ref<const string &>();
 }
-unsigned integer(const Json &j) {
-    require(j.is_number_integer() && j >= 0 && j <= 0x7fffffff, "Invalid workspace integer");
-    return j.get<unsigned>();
-}
-
-// The stdlib/json constructors are PLAN values. There is no text codec here.
-enum { Array, Boolean, Null, Number, Object, Real, String };
 void push(PinSession *vm, const string &text) {
     require(text.find('\0') == string::npos, "NUL in a Foil text value");
     goo_str(vm, text.data(), text.size());
@@ -118,53 +86,8 @@ void push_doc(PinSession *vm, const Json &j, unsigned depth = 0) {
     }
     goo_wrap(vm, tag, 1);
 }
-string text(Value v) {
-    string out(goo_text(v, nullptr), '\0');
-    if (!out.empty()) goo_text(v, out.data());
-    return out;
-}
-double decimal(Value v) {
-    const string literal = text(v);
-    size_t n;
-    double value = std::stod(literal, &n);
-    require(n == literal.size() && std::isfinite(value), "Non-finite Foil number");
-    return value;
-}
 #include "borrow.hpp"
 
-// Only interfaces with a document contract need a materialized tree.
-Json project(Value v, unsigned depth = 0) {
-    require(depth < 64, "Invalid command depth");
-    Value x = goo_at(v, 0);
-    unsigned tag = goo_tag(v);
-    switch (tag) {
-    case Null:
-        return nullptr;
-    case Boolean:
-        return bool(x);
-    case String:
-        return text(x);
-    case Number:
-        if (x) return -int64_t(goo_at(v, 1));
-        return goo_at(v, 1);
-    case Real:
-        return decimal(x);
-    case Array:
-    case Object:
-        break;
-    default:
-        throw std::runtime_error("Invalid Foil host command");
-    }
-    Json out = tag == Object ? Json::object() : Json::array();
-    for (unsigned i = 0; i < goo_count(x); i++) {
-        Value p = goo_at(x, i);
-        if (tag == Object)
-            out[text(goo_at(p, 0))] = project(goo_at(p, 1), depth + 1);
-        else
-            out.push_back(project(p, depth + 1));
-    }
-    return out;
-}
 Borrow step(PinSession *vm, unsigned slot, const string &op, const string &key = "", const Json &doc = nullptr, unsigned x = 0,
             unsigned y = 0, unsigned z = 0, bool commit = true) {
     goo_begin(vm, slot);

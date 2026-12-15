@@ -6,7 +6,13 @@
 using Value = uint64_t;
 
 struct PinSession;
+// [node, evaluator entries, allocated PLAN bytes, monotonic elapsed ns].
+// Row zero is the complete call. Further rows are derived evaluation spans.
+using GooSpan = uint64_t[4];
 extern "C" {
+bool goo_profiling();
+void goo_meter_begin(PinSession *, GooSpan *, unsigned);
+unsigned goo_meter_end(PinSession *);
 PinSession *goo_create();
 void goo_destroy(PinSession *);
 Value goo_entry(PinSession *);
