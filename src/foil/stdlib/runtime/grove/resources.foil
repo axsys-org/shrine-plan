@@ -1,0 +1,1282 @@
+~~ next
+-* '/vanes
+-* '/stdlib/runtime/grove/model
+-* '/stdlib/runtime/grove/install
+
+ ' --- grove_resources ---
+
+ ' Generic typed resource export resolution, principal-scoped grants,
+ ' unified local/remote scoped admission with atomic serial allocation
+ ' and durable operation receipts, mounted read/range queries,
+ ' consumer-local draft/pending/cursor state, and Mesa transport
+ ' projection. Contains zero application-specific logic.
+ + grove_resources
+   + default_window
+     ^ nat
+     50
+
+   + state_path
+     ' Authority-private resource control record under the protected
+     ' /<host>/weft/resources tree, separate from public resource data.
+     \ host=iota resource_id=path
+     ^ path
+     = base=path [host 'weft 'resources]
+     base.weld(resource_id)
+
+   + peer_proj_root
+     ' Pairwise Mesa projection root under /<host>/our/<peer>/res/<res>.
+     \ host=iota peer=iota resource_id=path
+     ^ path
+     = base=path [host 'our peer 'res]
+     base.weld(resource_id)
+
+   + peer_revoked_path
+     \ host=iota peer=iota resource_id=path
+     ^ path
+     = base=path [host 'our peer 'res_revoked]
+     base.weld(resource_id)
+
+   + peer_inv_root
+     ' Pairwise Mesa invocation outbox under /<caller>/our/<host>/res_inv/<res>.
+     \ caller=iota host=iota resource_id=path
+     ^ path
+     = base=path [caller 'our host 'res_inv]
+     base.weld(resource_id)
+
+   + peer_page_req_root
+     \ caller=iota host=iota resource_id=path
+     ^ path
+     = base=path [caller 'our host 'res_page]
+     base.weld(resource_id)
+
+   + peek_live
+     ' Read a live record at exact path from local or peer store.
+     \ target=path state=namespace
+     ^ maybe[{* myth nat}]
+     = page | namespace/page ./x ./none target state
+     > {./known tree=_} page ./none
+     > {./some version=_} tree.fil ./none
+     = ver=nat
+       ? (state.owns target) (state.case(./x target)).fall(0)
+       version.aeon.yuga.x.data
+     | ./some (* (unpin version.myth) ver)
+
+   + load_state
+     \ host=iota resource_id=path state=namespace
+     ^ maybe[grove_resource_state]
+     = path_s | grove_resources/state_path host resource_id
+     > {./some pair=_} (grove_resources/peek_live path_s state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/resource_state)
+       ./none
+     > rs=grove_resource_state held ./none
+     | ./some rs
+
+   + load_binding
+     \ export_path=path state=namespace
+     ^ maybe[grove_export_binding]
+     > {./some pair=_} (grove_resources/peek_live export_path state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/export) ./none
+     > b=grove_export_binding held ./none
+     | ./some b
+
+   + load_interface
+     \ iface_path=path state=namespace
+     ^ maybe[grove_interface]
+     > {./some pair=_} (grove_resources/peek_live iface_path state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/interface) ./none
+     > i=grove_interface held ./none
+     | ./some i
+
+   + load_mount
+     \ mount_root=path state=namespace
+     ^ maybe[grove_mount_record]
+     > {./some pair=_} (grove_resources/peek_live mount_root state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/mount) ./none
+     > m=grove_mount_record held ./none
+     | ./some m
+
+   + load_pending
+     \ desk_root=path state=namespace
+     ^ maybe[grove_pending_op]
+     > {./some pair=_} (grove_resources/peek_live desk_root state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/pending_op) ./none
+     > p=grove_pending_op held ./none
+     | ./some p
+
+   + callable_revs
+     \ binding=grove_export_binding export_revision=nat
+     ^ row[grove_callable_revision]
+     | binding.bindings.map
+     \ b=_
+     | grove_callable_revision b.abstract_call_id export_revision
+       b.allocation
+
+   + export_descriptor
+     \ rs=grove_resource_state binding=grove_export_binding
+       iface=grove_interface
+     ^ grove_export_descriptor
+     = revs | grove_resources/callable_revs binding rs.export_revision
+     | grove_export_descriptor 1 rs.export_id rs.export_revision
+       rs.resource_id rs.occurrence_id rs.interface_id
+       rs.interface_revision iface revs binding.policy
+
+   + has_grant
+     \ rs=grove_resource_state caller=path grant_id=path need=iota
+     ^ bool
+     ? (eq_iota need 'none) ./false
+     | rs.grants.any
+     \ g=_
+     | and (and g.active (equal g.grant_id grant_id))
+       (and (equal g.principal caller) (eq_iota g.role_grant need))
+
+   + step_diffs
+     \ diffs=axal[note] state=namespace
+     ^ either[iota namespace]
+     ? (namespace/step diffs soul/empty state)
+       > {./err why=_} (./err why)
+       > {./ok done=_} (./ok done.state)
+
+   + project_initial_diffs
+     ' Build bounded admitted projection records for a newly granted
+     ' remote peer under /<host>/our/<peer>/res/<resource_id>.
+     \ host=iota peer=iota rs=grove_resource_state
+       binding=grove_export_binding iface=grove_interface
+       state=namespace diffs=axal[note]
+     ^ axal[note]
+     = p_root | grove_resources/peer_proj_root host peer rs.resource_id
+       rev_p  | grove_resources/peer_revoked_path host peer rs.resource_id
+       our_p=path [host 'our peer]
+       desc   | grove_resources/export_descriptor rs binding iface
+       exp_c  | myth/sing system_vocabulary/grove/export desc
+     = d_our=axal[note]
+       ? (grove_resources/peek_live our_p state).is_some diffs
+       | diffs.put our_p (note/make (myth/sing '/ready (pails/n 1)))
+     = d0     d_our.put(rev_p ./cull)
+       d1     d0.put(p_root.snoc('export) (note/make exp_c))
+       hw_c   | myth/sing system_vocabulary/grove/serial (pails/n rs.serial)
+       d2     d1.put(p_root.snoc('high_water) (note/make hw_c))
+     = d3=axal[note]
+       | iface.reads.fold d2
+       \ out=_ rc=_
+       = src | rs.resource_id.weld rc.relative
+       > {./some pair=_} (grove_resources/peek_live src state) out
+       = {* card=_ ignored=_} pair
+       = dst | p_root.weld rc.relative
+       | out.put dst (note/make card)
+     = win  (? (gt rs.projection_window 0) rs.projection_window grove_resources/default_window)
+       idx  rs.collection_index
+       skip (? (gt idx.len win) (sub idx.len win) 0)
+       kept=row[grove_serial_entry] idx.drop(skip)
+     | kept.fold d3
+     \ out=axal[note] se=grove_serial_entry
+     = src | rs.resource_id.weld se.relative_path
+     > {./some pair=_} (grove_resources/peek_live src state) out
+     = {* card=_ ignored=_} pair
+     = dst | p_root.weld se.relative_path
+     | out.put dst (note/make card)
+
+   + register
+     ' Register an installed resource with its export binding and owner.
+     ' Hosting does NOT automatically grant participant access.
+     \ resource_id=path export_path=path owner=path
+       projection_window=nat state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns resource_id)) (./err 'outside_authority)
+     ? (grove_resources/peek_live resource_id state).is_none
+       | ./err 'missing_resource
+     > {./some binding=_} (grove_resources/load_binding export_path state)
+       | ./err 'missing_export_binding
+     > {./some iface=_}
+       (grove_resources/load_interface binding.interface_id state)
+       | ./err 'missing_interface
+     = occ | add state.local.top 1
+       win (? (gt projection_window 0) projection_window grove_resources/default_window)
+       rs
+         | grove_resource_state resource_id occ owner binding.export_id
+           binding.export_revision export_path iface.contract_id
+           iface.contract_revision 0 row[grove_grant]/empty
+           row[grove_receipt_entry]/empty row[grove_serial_entry]/empty
+           win
+       sp   | grove_resources/state_path state.self resource_id
+       card | myth/sing system_vocabulary/grove/resource_state rs
+       diffs axal/empty[note].put(sp (note/make card))
+     | grove_resources/step_diffs diffs state
+
+   + grant_access
+     ' Issue a principal-scoped grant and pinned ResourceRef.
+     ' Requires owner authority (or valid delegated grant).
+     \ resource_id=path admin_caller=path grantee=path role_grant=iota
+       grant_id=path delegated_from=maybe[path] state=namespace
+     ^ either[iota {* namespace grove_resource_ref}]
+     ? (not (state.owns resource_id)) (./err 'outside_authority)
+     > {./some rs=_} (grove_resources/load_state state.self resource_id state)
+       | ./err 'unregistered_resource
+     = allowed=bool
+       ? (equal admin_caller rs.owner) ./true
+       ? delegated_from
+         > ./none ./false
+         > {./some parent_gid=_}
+           | grove_resources/has_grant rs admin_caller parent_gid role_grant
+     ? (not allowed) (./err 'not_authorized_to_grant)
+     > {./some binding=_}
+       (grove_resources/load_binding rs.export_path state)
+       | ./err 'missing_export_binding
+     > {./some iface=_}
+       (grove_resources/load_interface rs.interface_id state)
+       | ./err 'missing_interface
+     = kept   rs.grants.keep(\ g=_ (not (equal g.grant_id grant_id)))
+       grant  | grove_grant grant_id grantee role_grant ./true delegated_from
+       next_rs rs.set_grants(kept.snoc(grant))
+       sp     | grove_resources/state_path state.self resource_id
+       s_card | myth/sing system_vocabulary/grove/resource_state next_rs
+       d0     axal/empty[note].put(sp (note/make s_card))
+     = is_remote=bool
+       ? (gt grantee.len 0) (not (eq_iota grantee.at(0) state.self))
+       ./false
+     = diffs=axal[note]
+       ? is_remote
+         | grove_resources/project_initial_diffs state.self grantee.at(0)
+           next_rs binding iface state d0
+       d0
+     < committed=_ (grove_resources/step_diffs diffs state)
+     = ref
+       | grove_resource_ref resource_id rs.occurrence_id rs.interface_id
+         rs.interface_revision rs.export_id rs.export_revision grant_id
+         resource_id
+     | ./ok (* committed ref)
+
+   + revoke_access
+     ' Revoke a grant immediately and invalidate/cull any remote Mesa
+     ' projection for that grantee in one atomic commit.
+     \ resource_id=path admin_caller=path grant_id=path state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns resource_id)) (./err 'outside_authority)
+     > {./some rs=_} (grove_resources/load_state state.self resource_id state)
+       | ./err 'unregistered_resource
+     ? (not (equal admin_caller rs.owner)) (./err 'not_authorized_to_revoke)
+     = matches rs.grants.keep(\ g=_ equal(g.grant_id grant_id))
+     ? (eq matches.len 0) (./err 'grant_not_found)
+     = target_g matches.at(0)
+     = updated=row[grove_grant]
+       | rs.grants.map
+       \ g=_
+       ? (equal g.grant_id grant_id) g.set_active(./false)
+       g
+     = next_rs rs.set_grants(updated)
+       sp      | grove_resources/state_path state.self resource_id
+       s_card  | myth/sing system_vocabulary/grove/resource_state next_rs
+       d0      axal/empty[note].put(sp (note/make s_card))
+     = still_active=bool
+       | updated.any
+       \ g=_
+       | and g.active (equal g.principal target_g.principal)
+     = is_remote=bool
+       ? (gt target_g.principal.len 0)
+         | and (not (eq_iota target_g.principal.at(0) state.self))
+           (not still_active)
+       ./false
+     = diffs=axal[note]
+       ? is_remote
+         = peer   target_g.principal.at(0)
+           p_root | grove_resources/peer_proj_root state.self peer resource_id
+           rev_p  | grove_resources/peer_revoked_path state.self peer resource_id
+           r_card | myth/sing system_vocabulary/grove/serial (pails/n 1)
+           d1     d0.put(p_root ./cull)
+         | d1.put rev_p (note/make r_card)
+       d0
+     | grove_resources/step_diffs diffs state
+
+   + update_export
+     ' Update a resource export binding and bump its revision so stale
+     ' captured references must refresh rather than silently switching
+     ' implementations.
+     \ resource_id=path admin_caller=path new_export_path=path
+       state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns resource_id)) (./err 'outside_authority)
+     > {./some rs=_} (grove_resources/load_state state.self resource_id state)
+       | ./err 'unregistered_resource
+     ? (not (equal admin_caller rs.owner)) (./err 'not_authorized)
+     > {./some binding=_}
+       (grove_resources/load_binding new_export_path state)
+       | ./err 'missing_export_binding
+     ? (not (and (equal binding.interface_id rs.interface_id)
+                 (eq binding.interface_revision rs.interface_revision)))
+       | ./err 'incompatible_interface_revision
+     > {./some iface=_}
+       (grove_resources/load_interface rs.interface_id state)
+       | ./err 'missing_interface
+     = next_rev rs.export_revision.inc
+       rs1      rs.set_export_revision(next_rev)
+       rs2      rs1.set_export_path(new_export_path)
+       next_rs  rs2.set_export_id(binding.export_id)
+       sp       | grove_resources/state_path state.self resource_id
+       s_card   | myth/sing system_vocabulary/grove/resource_state next_rs
+       d0       axal/empty[note].put(sp (note/make s_card))
+       desc     | grove_resources/export_descriptor next_rs binding iface
+       exp_c    | myth/sing system_vocabulary/grove/export desc
+       diffs
+         | next_rs.grants.fold d0
+         \ out=_ g=_
+         ? (not g.active) out
+         ? (eq g.principal.len 0) out
+         = peer g.principal.at(0)
+         ? (eq_iota peer state.self) out
+         = p_root | grove_resources/peer_proj_root state.self peer resource_id
+         | out.put p_root.snoc('export) (note/make exp_c)
+     | grove_resources/step_diffs diffs state
+
+   + resolve_export
+     ' Resolve an authorized public export descriptor for local or
+     ' remote resource references. Never leaks private handlers or
+     ' module bundles.
+     \ ref=grove_resource_ref caller=path state=namespace
+     ^ either[iota grove_export_descriptor]
+     ? (eq ref.resource_id.len 0) (./err 'invalid_resource_ref)
+     = host ref.resource_id.at(0)
+     ? (eq_iota host state.self)
+       ? (grove_resources/peek_live ref.resource_id state).is_none
+         | ./err 'resource_absent
+       > {./some rs=_}
+         (grove_resources/load_state state.self ref.resource_id state)
+         | ./err 'unregistered_resource
+       ? (not (eq rs.occurrence_id ref.occurrence_id))
+         | ./err 'occurrence_mismatch
+       ? (not (and (equal rs.export_id ref.export_id)
+                   (eq rs.export_revision ref.export_revision)))
+         | ./err 'stale_export_revision
+       ? (not (and (equal rs.interface_id ref.interface_id)
+                   (eq rs.interface_revision ref.interface_revision)))
+         | ./err 'interface_revision_mismatch
+       > {./some binding=_}
+         (grove_resources/load_binding rs.export_path state)
+         | ./err 'missing_export_binding
+       ? (not (grove_resources/has_grant rs caller ref.grant_id
+                binding.policy.read_grant))
+         | ./err 'access_denied
+       > {./some iface=_}
+         (grove_resources/load_interface rs.interface_id state)
+         | ./err 'missing_interface
+       | ./ok (grove_resources/export_descriptor rs binding iface)
+     = rev_p | grove_resources/peer_revoked_path host state.self ref.resource_id
+     ? (grove_resources/peek_live rev_p state).is_some
+       | ./err 'access_revoked
+     = p_root | grove_resources/peer_proj_root host state.self ref.resource_id
+     > {./some pair=_} (grove_resources/peek_live p_root.snoc('export) state)
+       | ./err 'remote_unavailable
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/export)
+       | ./err 'invalid_remote_export
+     > desc=grove_export_descriptor held
+       | ./err 'invalid_remote_export
+     ? (not (eq desc.occurrence_id ref.occurrence_id))
+       | ./err 'occurrence_mismatch
+     ? (not (and (equal desc.export_id ref.export_id)
+                 (eq desc.export_revision ref.export_revision)))
+       | ./err 'stale_export_revision
+     ? (not (and (equal desc.interface_id ref.interface_id)
+                 (eq desc.interface_revision ref.interface_revision)))
+       | ./err 'interface_revision_mismatch
+     | ./ok desc
+
+   + resolve_facet
+     ' Authorized disclosure of a semantic contract facet declared in
+     ' the interface. Denies private handlers, module bundles, and
+     ' undeclared/hidden facets.
+     \ ref=grove_resource_ref caller=path facet_path=path state=namespace
+     ^ either[iota myth]
+     < desc=_ (grove_resources/resolve_export ref caller state)
+     = iface desc.interface
+     ? (equal facet_path iface.contract_id)
+       | ./ok (myth/sing system_vocabulary/grove/interface iface)
+     = r_hits iface.reads.keep(\ r=_ equal(r.role facet_path))
+     ? (gt r_hits.len 0)
+       = r  r_hits.at(0)
+         c0 | myth/sing system_vocabulary/grove/role r.schema
+       | ./ok c0.put(system_vocabulary/grove/role_contract r.contract)
+     = c_hits iface.collections.keep(\ c=_ equal(c.norm facet_path))
+     ? (gt c_hits.len 0)
+       = c c_hits.at(0)
+       | ./ok (myth/sing system_vocabulary/grove/norm c.schema)
+     = k_hits iface.calls.keep(\ k=_ equal(k.call_id facet_path))
+     ? (gt k_hits.len 0)
+       = k k_hits.at(0)
+       | ./ok (myth/sing system_vocabulary/grove/stencil k.schema)
+     | ./err 'facet_access_denied
+
+   + discover_callables
+     \ ref=grove_resource_ref caller=path relative_receiver=path
+       state=namespace
+     ^ either[iota row[{* grove_callable_clause grove_callable_revision}]]
+     < desc=_ (grove_resources/resolve_export ref caller state)
+     = matching
+       | desc.interface.calls.keep
+       \ c=_
+       | equal c.relative relative_receiver
+     = paired
+       | matching.map
+       \ c=_
+       = r_hits desc.callable_revisions.keep(\ r=_ equal(r.call_id c.call_id))
+         rev
+           ? (gt r_hits.len 0) r_hits.at(0)
+           | grove_callable_revision c.call_id desc.export_revision
+             ./fresh_child
+       (* c rev)
+     | ./ok paired
+
+   + fail_outcome
+     \ op_id=str status=grove_admission_status code=iota msg=str
+     ^ grove_admission_outcome
+     | grove_admission_outcome op_id status code msg ./none 0 0 0
+       row[iota]/empty
+
+   + normalize_args
+     ' Strictly validate public arguments against the callable schema.
+     ' Rejects unknown, extra, provider-forged, or missing arguments.
+     \ schema=grove_role_schema raw=myth
+     ^ either[iota myth]
+     = declared=row[path] schema.fields.map(\ f=_ f.slot)
+     = has_extra=bool
+       | raw.tap.any
+       \ entry=_
+       | not (declared.any(\ s=_ equal(s entry.key)))
+     ? has_extra (./err 'unexpected_argument)
+     = missing_req
+       | schema.fields.any
+       \ f=_
+       ? f.optional ./false
+       | not (raw.has f.slot)
+     ? missing_req (./err 'missing_argument)
+     = out
+       | schema.fields.fold myth/new
+       \ acc=_ f=_
+       > {./some v=_} raw.get(f.slot) acc
+       | acc.put f.slot v
+     | ./ok out
+
+   + fresh_child_name
+     \ base=path start=nat state=namespace
+     ^ iota
+     % n=nat start
+     ^ iota
+     = seg ($ts (str/cat_all ["entry_" n.show]))
+       cand base.snoc(seg)
+     ? (eq sovereign_peek_value(cand state).wyt 0) seg
+     | _ n.inc
+
+   + try_handler
+     \ handler_card=myth ctx=grove_provider_context args=myth
+       parent=myth
+     ^ either[str myth]
+     > {./some held=_}
+       handler_card.get(system_vocabulary/grove/stencil_handler)
+       | ./err "Missing concrete stencil handler."
+     ? held
+       > scoped=grove_scoped_stencil_handler
+         = invoke scoped.apply
+         ? (Try (invoke ctx args) parent)
+           > {./err err_v=_} (./err "Handler rejected invocation.")
+           > {./ok maybe_m=_}
+             > {./some created=_} maybe_m
+               | ./err "Handler rejected invocation arguments."
+             | ./ok created
+       > plain=grove_stencil_handler
+         = invoke plain.apply
+         ? (Try (invoke ctx.timestamp args) parent)
+           > {./err err_v=_} (./err "Handler rejected invocation.")
+           > {./ok maybe_m=_}
+             > {./some created=_} maybe_m
+               | ./err "Handler rejected invocation arguments."
+             | ./ok created
+     | ./err "Invalid stencil handler value."
+
+   + admit
+     ' Unified scoped admission pipeline for BOTH local and remote
+     ' invocations. Runs authentication/grant checks, revision checks,
+     ' argument normalization, durable dedup/receipt check, pure handler
+     ' evaluation, role validation, and a single atomic commit of child
+     ' record, serial advance, receipt journal, and remote projections.
+     \ caller=path inv=grove_invocation now=nat state=namespace
+     ^ {* namespace grove_admission_outcome}
+     = op_id inv.operation_id
+       ref   inv.resource_ref
+       fail
+         \ st=grove_admission_status code=iota msg=str
+         (* state (grove_resources/fail_outcome op_id st code msg))
+     ? (eq op_id "") (fail ./rejected 'empty_operation_id "Empty operation ID.")
+     ? (not (state.owns ref.resource_id))
+       | fail ./denied 'outside_authority "Resource outside this authority."
+     ? (grove_resources/peek_live ref.resource_id state).is_none
+       | fail ./stale 'resource_absent "Resource does not exist."
+     > {./some rs=_}
+       (grove_resources/load_state state.self ref.resource_id state)
+       | fail ./stale 'unregistered_resource "Resource is not registered."
+     ? (not (eq rs.occurrence_id ref.occurrence_id))
+       | fail ./stale 'occurrence_mismatch
+         "Resource occurrence does not match."
+     ? (not (and (equal rs.export_id ref.export_id)
+                 (eq rs.export_revision ref.export_revision)))
+       | fail ./stale 'stale_export_revision
+         "Export binding revision is stale."
+     ? (not (and (equal rs.interface_id ref.interface_id)
+                 (eq rs.interface_revision ref.interface_revision)))
+       | fail ./stale 'interface_revision_mismatch
+         "Interface revision mismatch."
+     ? (not (eq inv.binding_revision rs.export_revision))
+       | fail ./stale 'stale_binding_revision
+         "Callable binding revision is stale."
+     > {./some binding=_}
+       (grove_resources/load_binding rs.export_path state)
+       | fail ./stale 'missing_export_binding "Export binding unavailable."
+     > {./some iface=_}
+       (grove_resources/load_interface rs.interface_id state)
+       | fail ./stale 'missing_interface "Interface unavailable."
+     ? (not (grove_resources/has_grant rs caller ref.grant_id
+              binding.policy.invoke_grant))
+       | fail ./denied 'access_denied
+         "Caller lacks an active invocation grant for this export."
+     = c_hits
+       | iface.calls.keep
+       \ c=_
+       | and (equal c.call_id inv.call_id)
+         (equal c.relative inv.receiver_relative)
+     ? (not (eq c_hits.len 1))
+       | fail ./rejected 'undeclared_callable
+         "Callable is not declared at this receiver path."
+     = clause c_hits.at(0)
+       b_hits binding.bindings.keep(\ b=_ equal(b.abstract_call_id inv.call_id))
+     ? (not (eq b_hits.len 1))
+       | fail ./rejected 'unbound_callable
+         "Callable has no concrete binding."
+     = bind b_hits.at(0)
+     ? (grove_resources/normalize_args clause.schema.arguments inv.arguments)
+       > {./err why=_}
+         | fail ./rejected why "Invalid or unexpected invocation arguments."
+       > {./ok norm_args=_}
+         = prev_hits rs.receipts.keep(\ r=_ eq(r.operation_id op_id))
+         ? (gt prev_hits.len 0)
+           = prev prev_hits.at(0)
+             same
+               | and (equal prev.caller caller)
+                 (and (equal prev.resource_id ref.resource_id)
+                   (and (eq prev.occurrence_id ref.occurrence_id)
+                     (and (equal prev.call_id inv.call_id)
+                       (and (equal prev.receiver_relative inv.receiver_relative)
+                         (and (eq prev.binding_revision inv.binding_revision)
+                           (equal prev.arguments norm_args))))))
+           ? same (* state prev.outcome)
+           | fail ./conflict 'operation_id_conflict
+             "Operation ID reused with different request parameters."
+         = recv_path | ref.resource_id.weld inv.receiver_relative
+         > {./some recv_pair=_} (grove_resources/peek_live recv_path state)
+           | fail ./stale 'missing_receiver "Receiver record does not exist."
+         = {* recv_card=_ recv_x=_} recv_pair
+           cur_y (state.case(./y recv_path)).fall(0)
+           stale_case=bool
+             ? (eq inv.receiver_case 0) ./false
+             ? bind.allocation.is_append_serial ./false
+             | not (eq cur_y inv.receiver_case)
+         ? stale_case
+           | fail ./stale 'stale_receiver_case
+             "Receiver version changed before admission."
+         ? (fit_check recv_card.put(system_vocabulary/lash clause.receiver_contract)).is_some
+           | fail ./rejected 'invalid_receiver_role
+             "Receiver does not satisfy callable receiver role."
+         > {./some h_pair=_}
+           (grove_resources/peek_live bind.concrete_id state)
+           | fail ./stale 'missing_concrete_handler
+             "Concrete stencil declaration is unavailable."
+         = {* h_card=_ ignored_h=_} h_pair
+           next_serial rs.serial.inc
+           ctx | grove_provider_context now caller next_serial
+         ? (grove_resources/try_handler h_card ctx norm_args recv_card)
+           > {./err emsg=_} (fail ./rejected 'handler_rejected emsg)
+           > {./ok raw_created=_}
+             = c1 raw_created.put(system_vocabulary/lash clause.result_contract)
+               created
+                 ? bind.allocation.is_append_serial
+                   c1.put(system_vocabulary/grove/serial pails/n(next_serial))
+                 c1
+             ? (fit_check created).is_some
+               | fail ./rejected 'invalid_result_role
+                 "Handler output failed result role validation."
+             = start_n (? bind.allocation.is_append_serial next_serial 1)
+               seg     | grove_resources/fresh_child_name recv_path start_n state
+               c_rel   inv.receiver_relative.snoc(seg)
+               dest    | ref.resource_id.weld c_rel
+               sp      | grove_resources/state_path state.self ref.resource_id
+               rec_id  sp.snoc($ts(op_id))
+               epoch_n state.local.top.inc
+               outcome
+                 | grove_admission_outcome op_id ./admitted 'ok "admitted"
+                   (./some dest) next_serial epoch_n 1 rec_id
+               r_entry
+                 | grove_receipt_entry op_id caller ref.resource_id
+                   ref.occurrence_id inv.call_id inv.receiver_relative
+                   inv.binding_revision norm_args outcome
+               s_entry | grove_serial_entry next_serial c_rel
+               next_idx
+                 ? bind.allocation.is_append_serial
+                   rs.collection_index.snoc(s_entry)
+                 rs.collection_index
+               rs1 rs.set_serial(next_serial)
+               rs2 rs1.set_receipts(rs.receipts.snoc(r_entry))
+               next_rs rs2.set_collection_index(next_idx)
+               s_card  | myth/sing system_vocabulary/grove/resource_state next_rs
+               d0      axal/empty[note].put(dest (note/make created))
+               d1      d0.put(sp (note/make s_card))
+               win     (? (gt rs.projection_window 0) rs.projection_window grove_resources/default_window)
+               evict_rel=maybe[path]
+                 ? (and bind.allocation.is_append_serial (gt next_idx.len win))
+                   | ./some next_idx.at(sub(next_idx.len win).dec).relative_path
+                 ./none
+               diffs
+                 | next_rs.grants.fold d1
+                 \ out=_ g=_
+                 ? (not g.active) out
+                 ? (eq g.principal.len 0) out
+                 = peer g.principal.at(0)
+                 ? (eq_iota peer state.self) out
+                 = p_root | grove_resources/peer_proj_root state.self peer ref.resource_id
+                   p_dest | p_root.weld c_rel
+                   hw_c   | myth/sing system_vocabulary/grove/serial (pails/n next_serial)
+                   o1     out.put(p_dest (note/make created))
+                   o2     o1.put(p_root.snoc('high_water) (note/make hw_c))
+                   o3=axal[note]
+                     ? evict_rel
+                       > ./none o2
+                       > {./some er=_} o2.put(p_root.weld(er) ./cull)
+                 ? (equal g.principal caller)
+                   = r_c | myth/sing system_vocabulary/grove/receipt outcome
+                     r_p p_root.snoc('receipts).snoc($ts(op_id))
+                   | o3.put r_p (note/make r_c)
+                 o3
+             ? (grove_resources/step_diffs diffs state)
+               > {./err why=_} (fail ./conflict why "Atomic commit failed.")
+               > {./ok next_state=_} (* next_state outcome)
+
+   + path_allowed_by_interface
+     \ iface=grove_interface relative=path
+     ^ bool
+     ? (iface.reads.any(\ r=_ equal(r.relative relative))) ./true
+     ? (iface.collections.any(\ c=_ equal(c.relative relative))) ./true
+     | iface.collections.any
+     \ c=_
+     | and (pith_prefix c.relative relative)
+       (eq relative.len c.relative.len.inc)
+
+   + read_mounted
+     ' Read a relative path through an installed consumer mount.
+     ' Distinguishes live, absent, unavailable, stale, revoked, and denied.
+     \ mount_root=path relative=path caller=path state=namespace
+     ^ grove_observation
+     > {./some m=_} (grove_resources/load_mount mount_root state)
+       | grove_observation mount_root relative 0 ./none 'missing_mount
+     = ref m.resource_ref
+     ? (not (grove_resources/path_allowed_by_interface m.interface relative))
+       | grove_observation ref.resource_id relative 0 ./none 'denied
+     = host ref.resource_id.at(0)
+     ? (eq_iota host state.self)
+       ? (grove_resources/resolve_export ref caller state)
+         > {./err why=_}
+           = st=iota (? (eq_iota why 'access_revoked) 'revoked
+                        (? (eq_iota why 'occurrence_mismatch) 'stale
+                           (? (eq_iota why 'stale_export_revision) 'stale 'denied)))
+           | grove_observation ref.resource_id relative 0 ./none st
+         > {./ok ignored_d=_}
+           = target | ref.resource_id.weld relative
+           > {./some pair=_} (grove_resources/peek_live target state)
+             | grove_observation ref.resource_id relative 0 ./none 'absent
+           = {* card=_ ver=_} pair
+           | grove_observation ref.resource_id relative ver (./some card) 'live
+     = rev_p | grove_resources/peer_revoked_path host state.self ref.resource_id
+     ? (grove_resources/peek_live rev_p state).is_some
+       | grove_observation ref.resource_id relative 0 ./none 'revoked
+     = p_root | grove_resources/peer_proj_root host state.self ref.resource_id
+     > {./some e_pair=_} (grove_resources/peek_live p_root.snoc('export) state)
+       | grove_observation ref.resource_id relative 0 ./none 'unavailable
+     = {* e_card=_ ignored_ev=_} e_pair
+     > {./some e_held=_} e_card.get(system_vocabulary/grove/export)
+       | grove_observation ref.resource_id relative 0 ./none 'unavailable
+     > desc=grove_export_descriptor e_held
+       | grove_observation ref.resource_id relative 0 ./none 'unavailable
+     ? (not (and (eq desc.occurrence_id ref.occurrence_id)
+                 (eq desc.export_revision ref.export_revision)))
+       | grove_observation ref.resource_id relative 0 ./none 'stale
+     = target | p_root.weld relative
+     > {./some pair=_} (grove_resources/peek_live target state)
+       | grove_observation ref.resource_id relative 0 ./none 'absent
+     = {* card=_ ver=_} pair
+     | grove_observation ref.resource_id relative ver (./some card) 'live
+
+   + is_under_mount
+     \ target=path state=namespace
+     ^ bool
+     = rng | row/range 1 target.len.inc
+     | rng.any
+     \ n=_
+     = prefix target.take(n)
+     > {./some m=_} (grove_resources/load_mount prefix state) ./false
+     m.read_only
+
+   + write_mounted
+     ' Guarded write helper that always denies direct raw writes to
+     ' mounted resource paths.
+     \ target=path change=writ state=namespace
+     ^ either[iota namespace]
+     ? (grove_resources/is_under_mount target state)
+       | ./err 'mount_read_only
+     | grove_install/change target change state
+
+   + sort_entries
+     ' Insertion sort of bounded page entries by ascending serial.
+     \ items=row[grove_page_entry]
+     ^ row[grove_page_entry]
+     | items.fold row[grove_page_entry]/empty
+     \ sorted=_ item=_
+     = less sorted.keep(\ x=_ lt(x.serial item.serial))
+       more sorted.keep(\ x=_ ge(x.serial item.serial))
+     less.snoc(item).weld(more)
+
+   + read_collection_page
+     ' Bounded range read over a mounted collection in ascending serial
+     ' order. before_serial = 0 fetches the latest page; before_serial > 0
+     ' fetches entries strictly below before_serial (stable under live
+     ' appends). Never loads or scans unbounded history on local mounts.
+     \ mount_root=path collection_relative=path before_serial=nat
+       limit=nat caller=path state=namespace
+     ^ grove_collection_page
+     = empty
+       \ src=path st=iota
+       | grove_collection_page src collection_relative
+         row[grove_page_entry]/empty ./false 0 0 0 st
+     = lim (? (gt limit 0) limit grove_resources/default_window)
+     > {./some m=_} (grove_resources/load_mount mount_root state)
+       | empty mount_root 'missing_mount
+     = ref m.resource_ref
+     ? (not (m.interface.collections.any(\ c=_ equal(c.relative collection_relative))))
+       | empty ref.resource_id 'denied
+     = host ref.resource_id.at(0)
+     ? (eq_iota host state.self)
+       ? (grove_resources/resolve_export ref caller state)
+         > {./err why=_}
+           = st=iota (? (eq_iota why 'access_revoked) 'revoked 'denied)
+           | empty ref.resource_id st
+         > {./ok ignored_d=_}
+           > {./some rs=_}
+             (grove_resources/load_state state.self ref.resource_id state)
+             | empty ref.resource_id 'unregistered_resource
+           = matching
+             | rs.collection_index.keep
+             \ se=_
+             = under | and (pith_prefix collection_relative se.relative_path)
+                       (eq se.relative_path.len collection_relative.len.inc)
+               ok_s  (? (eq before_serial 0) ./true (lt se.serial before_serial))
+             | and under ok_s
+           = skip     (? (gt matching.len lim) (sub matching.len lim) 0)
+             has_more | gt matching.len lim
+             slice=row[grove_serial_entry] matching.drop(skip)
+           = entries=row[grove_page_entry]
+             | slice.fold row[grove_page_entry]/empty
+             \ out=row[grove_page_entry] se=grove_serial_entry
+             = target | ref.resource_id.weld se.relative_path
+             > {./some pair=_} (grove_resources/peek_live target state) out
+             = {* card=_ ver=_} pair
+             | out.snoc
+               (grove_page_entry se.serial se.relative_path
+                 rs.occurrence_id ver card)
+           = oldest (? (gt entries.len 0) entries.at(0).serial 0)
+             newest (? (gt entries.len 0) entries.at(entries.len.dec).serial 0)
+           | grove_collection_page ref.resource_id collection_relative
+             entries has_more oldest newest rs.serial 'live
+     = rev_p | grove_resources/peer_revoked_path host state.self ref.resource_id
+     ? (grove_resources/peek_live rev_p state).is_some
+       | empty ref.resource_id 'revoked
+     = p_root | grove_resources/peer_proj_root host state.self ref.resource_id
+     > {./some e_pair=_} (grove_resources/peek_live p_root.snoc('export) state)
+       | empty ref.resource_id 'unavailable
+     = {* e_card=_ ignored_ev=_} e_pair
+     > {./some e_held=_} e_card.get(system_vocabulary/grove/export)
+       | empty ref.resource_id 'unavailable
+     > desc=grove_export_descriptor e_held
+       | empty ref.resource_id 'unavailable
+     ? (not (and (eq desc.occurrence_id ref.occurrence_id)
+                 (eq desc.export_revision ref.export_revision)))
+       | empty ref.resource_id 'stale
+     = hw=nat
+       > {./some hp=_} (grove_resources/peek_live p_root.snoc('high_water) state) 0
+       = {* hc=_ ignored_hv=_} hp
+       hc.nat_at(system_vocabulary/grove/serial 0)
+     = c_path | p_root.weld collection_relative
+       page   | namespace/page ./y ./none c_path state
+       kids=row[grove_page_entry]
+         > {./known tree=_} page row[grove_page_entry]/empty
+         | tree.tap.fold row[grove_page_entry]/empty
+         \ out=_ {* k=_ sag=_}
+         ? (eq k.len 0) out
+         = card | unpin sag.myth
+           ser  card.nat_at(system_vocabulary/grove/serial 0)
+         ? (eq ser 0) out
+         = ok_s (? (eq before_serial 0) ./true (lt ser before_serial))
+         ? (not ok_s) out
+         | out.snoc
+           (grove_page_entry ser collection_relative.weld(k)
+             desc.occurrence_id sag.aeon.yuga.x.data card)
+       sorted   | grove_resources/sort_entries kids
+       skip     (? (gt sorted.len lim) (sub sorted.len lim) 0)
+       slice    sorted.drop(skip)
+       oldest   (? (gt slice.len 0) slice.at(0).serial 0)
+       newest   (? (gt slice.len 0) slice.at(slice.len.dec).serial 0)
+       has_more | gt oldest 1
+     | grove_collection_page ref.resource_id collection_relative slice
+       has_more oldest newest hw 'live
+
+   + save_draft
+     ' Update consumer-local draft text and strictly increment the
+     ' edit generation even when text is identical.
+     \ desk_root=path text=str state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns desk_root)) (./err 'outside_authority)
+     > {./some pair=_} (grove_resources/peek_live desk_root state)
+       | ./err 'missing_desk
+     = {* card=_ ignored=_} pair
+       gen card.nat_at(system_vocabulary/grove/draft_generation 0)
+       c1  | myth/sing system_vocabulary/content (pails/t text)
+       c2  c1.put(system_vocabulary/grove/draft_generation pails/n(gen.inc))
+       diffs axal/empty[note].put(desk_root (note/poke c2))
+     | grove_resources/step_diffs diffs state
+
+   + mark_read
+     ' Monotonically advance consumer-local read cursor; never writes
+     ' to the room.
+     \ desk_root=path serial=nat state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns desk_root)) (./err 'outside_authority)
+     > {./some pair=_} (grove_resources/peek_live desk_root state)
+       | ./err 'missing_desk
+     = {* card=_ ignored=_} pair
+       cur  card.nat_at(system_vocabulary/grove/read_cursor 0)
+       next (? (gt serial cur) serial cur)
+       c1   | myth/sing system_vocabulary/grove/read_cursor (pails/n next)
+       diffs axal/empty[note].put(desk_root (note/poke c1))
+     | grove_resources/step_diffs diffs state
+
+   + prepare_send
+     ' Capture draft generation, normalized args, and mount binding
+     ' into durable consumer-local pending_op before dispatching.
+     \ desk_root=path mount_relative=path op_id=str call_id=path
+       receiver_relative=path args=myth state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns desk_root)) (./err 'outside_authority)
+     ? (eq op_id "") (./err 'empty_operation_id)
+     > {./some pair=_} (grove_resources/peek_live desk_root state)
+       | ./err 'missing_desk
+     = {* card=_ ignored=_} pair
+     ? (grove_resources/load_pending desk_root state)
+       > {./some existing=_}
+         ? (or (eq_iota existing.status 'pending)
+               (eq_iota existing.status 'uncertain))
+           | ./err 'pending_operation_active
+         | grove_resources/prepare_send_new desk_root mount_relative op_id
+           call_id receiver_relative args card state
+       > ./none
+         | grove_resources/prepare_send_new desk_root mount_relative op_id
+           call_id receiver_relative args card state
+
+   + prepare_send_new
+     \ desk_root=path mount_relative=path op_id=str call_id=path
+       receiver_relative=path args=myth card=myth state=namespace
+     ^ either[iota namespace]
+     = m_root | desk_root.weld mount_relative
+     > {./some m=_} (grove_resources/load_mount m_root state)
+       | ./err 'missing_mount
+     = c_hits m.callable_revisions.keep(\ r=_ equal(r.call_id call_id))
+     ? (eq c_hits.len 0) (./err 'undeclared_callable)
+     = rev  c_hits.at(0)
+       gen  card.nat_at(system_vocabulary/grove/draft_generation 0)
+       obs  | grove_resources/read_mounted m_root receiver_relative [state.self] state
+       inv
+         | grove_invocation op_id m.resource_ref call_id receiver_relative
+           obs.actual_version args rev.binding_revision
+       pend | grove_pending_op op_id gen inv 'pending ""
+       c1   | myth/sing system_vocabulary/grove/pending_op pend
+       diffs axal/empty[note].put(desk_root (note/poke c1))
+     | grove_resources/step_diffs diffs state
+
+   + reconcile_outcome
+     ' Apply an authoritative outcome to consumer-local pending state.
+     ' Clears draft ONLY on positive admission AND unchanged draft
+     ' generation, in one atomic local commit.
+     \ desk_root=path outcome=grove_admission_outcome state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns desk_root)) (./err 'outside_authority)
+     > {./some pair=_} (grove_resources/peek_live desk_root state)
+       | ./err 'missing_desk
+     = {* card=_ ignored=_} pair
+     > {./some pend=_} (grove_resources/load_pending desk_root state)
+       | ./err 'no_pending_operation
+     ? (not (eq pend.operation_id outcome.operation_id))
+       | ./err 'operation_id_mismatch
+     = cur_gen card.nat_at(system_vocabulary/grove/draft_generation 0)
+       next_card=myth
+         ? outcome.status
+           > ./admitted
+             = c0 card.del(system_vocabulary/grove/pending_op)
+             ? (eq cur_gen pend.draft_generation)
+               c0.put(system_vocabulary/content pails/t(""))
+             c0
+           > ./rejected
+             = next_p pend.set_status('failed).set_last_error(outcome.message)
+             card.put(system_vocabulary/grove/pending_op next_p)
+           > ./denied
+             = next_p pend.set_status('failed).set_last_error(outcome.message)
+             card.put(system_vocabulary/grove/pending_op next_p)
+           > ./conflict
+             = next_p pend.set_status('failed).set_last_error(outcome.message)
+             card.put(system_vocabulary/grove/pending_op next_p)
+           > ./stale
+             = next_p pend.set_status('failed).set_last_error(outcome.message)
+             card.put(system_vocabulary/grove/pending_op next_p)
+       diffs axal/empty[note].put(desk_root (note/make next_card))
+     | grove_resources/step_diffs diffs state
+
+   + mark_uncertain
+     ' Record an uncertain transport outcome while keeping the exact
+     ' captured invocation retryable under its original operation ID.
+     \ desk_root=path reason=str state=namespace
+     ^ either[iota namespace]
+     ? (not (state.owns desk_root)) (./err 'outside_authority)
+     > {./some pend=_} (grove_resources/load_pending desk_root state)
+       | ./err 'no_pending_operation
+     = next_p pend.set_status('uncertain).set_last_error(reason)
+       c1     | myth/sing system_vocabulary/grove/pending_op next_p
+       diffs  axal/empty[note].put(desk_root (note/poke c1))
+     | grove_resources/step_diffs diffs state
+
+   + dispatch_pending
+     ' Dispatch the captured pending invocation:
+     ' - Local mount: calls grove_resources/admit directly (no loopback).
+     ' - Remote mount: writes the invocation to /<self>/our/<host>/res_inv
+     '   for authenticated Mesa delivery.
+     \ desk_root=path mount_relative=path now=nat state=namespace
+     ^ either[iota {* namespace maybe[grove_admission_outcome]}]
+     > {./some pend=_} (grove_resources/load_pending desk_root state)
+       | ./err 'no_pending_operation
+     ? (not (or (eq_iota pend.status 'pending) (eq_iota pend.status 'uncertain)))
+       | ./err 'operation_not_dispatchable
+     = inv  pend.invocation
+       ref  inv.resource_ref
+       host ref.resource_id.at(0)
+     ? (eq_iota host state.self)
+       = {* after=_ outcome=_}
+         | grove_resources/admit [state.self] inv now state
+       < rec=_ (grove_resources/reconcile_outcome desk_root outcome after)
+       | ./ok (* rec (./some outcome))
+     = inv_root | grove_resources/peer_inv_root state.self host ref.resource_id
+       inv_path | inv_root.snoc ($ts inv.operation_id)
+     = our_p=path [state.self 'our host]
+       i_card | myth/sing system_vocabulary/grove/invocation inv
+     = d0=axal[note]
+       ? (grove_resources/peek_live our_p state).is_some axal/empty[note]
+       | axal/empty[note].put(our_p (note/make (myth/sing '/ready (pails/n 1))))
+     = d1=axal[note]
+       ? (grove_resources/peek_live inv_root state).is_some d0
+       | d0.put(inv_root (note/make (myth/sing '/ready (pails/n 1))))
+     = diffs  d1.put(inv_path (note/make i_card))
+     < sent=_ (grove_resources/step_diffs diffs state)
+     | ./ok (* sent ./none)
+
+   + process_remote_invocations
+     ' Host-side Mesa handler: inspects replicated peer invocation
+     ' outboxes /<peer>/our/<self>/res_inv/<resource_id>, authenticates
+     ' caller directly from the peer authority <peer>, and routes
+     ' through the exact same grove_resources/admit pipeline.
+     \ resource_id=path now=nat state=namespace
+     ^ namespace
+     | state.peers.tap.fold state
+     \ st=_ {* p_key=_ ignored_s=_}
+     ? (eq p_key.len 0) st
+     = peer p_key.at(0)
+       inv_root | grove_resources/peer_inv_root peer st.self resource_id
+       page     | namespace/page ./y ./none inv_root st
+     > {./known tree=_} page st
+     | tree.tap.fold st
+     \ acc=_ {* rel=_ sag=_}
+     ? (eq rel.len 0) acc
+     = card | unpin sag.myth
+     > {./some held=_} card.get(system_vocabulary/grove/invocation) acc
+     > inv=grove_invocation held acc
+     = p_root | grove_resources/peer_proj_root acc.self peer resource_id
+       rev_p  | grove_resources/peer_revoked_path acc.self peer resource_id
+       r_path p_root.snoc('receipts).snoc($ts(inv.operation_id))
+     ? (grove_resources/peek_live rev_p acc).is_some acc
+     ? (grove_resources/peek_live r_path acc).is_some acc
+     = {* after=_ outcome=_}
+       | grove_resources/admit [peer] inv now acc
+     ? (grove_resources/peek_live r_path after).is_some after
+     = r_card | myth/sing system_vocabulary/grove/receipt outcome
+       diffs  axal/empty[note].put(r_path (note/make r_card))
+     ? (grove_resources/step_diffs diffs after)
+       > {./ok done=_} done
+       > {./err _} after
+
+   + request_remote_page
+     \ mount_root=path req=grove_page_request state=namespace
+     ^ either[iota namespace]
+     > {./some m=_} (grove_resources/load_mount mount_root state)
+       | ./err 'missing_mount
+     = ref  m.resource_ref
+       host ref.resource_id.at(0)
+     ? (eq_iota host state.self) (./err 'local_mount_no_remote_page)
+     = req_root | grove_resources/peer_page_req_root state.self host ref.resource_id
+       req_p    | req_root.snoc ($ts req.request_id)
+     = our_p=path [state.self 'our host]
+       card  | myth/sing system_vocabulary/grove/invocation req
+     = d0=axal[note]
+       ? (grove_resources/peek_live our_p state).is_some axal/empty[note]
+       | axal/empty[note].put(our_p (note/make (myth/sing '/ready (pails/n 1))))
+     = d1=axal[note]
+       ? (grove_resources/peek_live req_root state).is_some d0
+       | d0.put(req_root (note/make (myth/sing '/ready (pails/n 1))))
+     = diffs d1.put(req_p (note/make card))
+     | grove_resources/step_diffs diffs state
+
+   + process_remote_page_requests
+     ' Host-side bounded page server for remote peers requesting older
+     ' serial ranges without transferring full history.
+     \ resource_id=path state=namespace
+     ^ namespace
+     > {./some rs=_}
+       (grove_resources/load_state state.self resource_id state) state
+     > {./some binding=_}
+       (grove_resources/load_binding rs.export_path state) state
+     | rs.grants.fold state
+     \ st=_ g=_
+     ? (not g.active) st
+     ? (eq g.principal.len 0) st
+     = peer g.principal.at(0)
+     ? (eq_iota peer st.self) st
+     = req_root | grove_resources/peer_page_req_root peer st.self resource_id
+       page     | namespace/page ./y ./none req_root st
+     > {./known tree=_} page st
+     | tree.tap.fold st
+     \ acc=_ {* rel=_ sag=_}
+     ? (eq rel.len 0) acc
+     = card | unpin sag.myth
+     > {./some held=_} card.get(system_vocabulary/grove/invocation) acc
+     > req=grove_page_request held acc
+     = p_root | grove_resources/peer_proj_root acc.self peer resource_id
+       ans_p  p_root.snoc('pages).snoc($ts(req.request_id))
+     ? (grove_resources/peek_live ans_p acc).is_some acc
+     = lim (? (gt req.limit 0) req.limit grove_resources/default_window)
+     = matching=row[grove_serial_entry]
+       | rs.collection_index.keep
+       \ se=_
+       = under | and (pith_prefix req.collection_relative se.relative_path)
+                 (eq se.relative_path.len req.collection_relative.len.inc)
+         ok_s  (? (eq req.before_serial 0) ./true (lt se.serial req.before_serial))
+       | and under ok_s
+     = skip     (? (gt matching.len lim) (sub matching.len lim) 0)
+       has_more | gt matching.len lim
+       slice=row[grove_serial_entry] matching.drop(skip)
+     = entries=row[grove_page_entry]
+       | slice.fold row[grove_page_entry]/empty
+       \ out=row[grove_page_entry] se=grove_serial_entry
+       = target | resource_id.weld se.relative_path
+       > {./some pair=_} (grove_resources/peek_live target acc) out
+       = {* c=_ v=_} pair
+       | out.snoc
+         (grove_page_entry se.serial se.relative_path rs.occurrence_id v c)
+     = oldest (? (gt entries.len 0) entries.at(0).serial 0)
+       newest (? (gt entries.len 0) entries.at(entries.len.dec).serial 0)
+     = resp
+       | grove_collection_page resource_id req.collection_relative
+         entries has_more oldest newest rs.serial 'live
+     = r_card | myth/sing system_vocabulary/grove/receipt resp
+       diffs  axal/empty[note].put(ans_p (note/make r_card))
+     ? (grove_resources/step_diffs diffs acc)
+       > {./ok done=_} done
+       > {./err _} acc
+
+   + read_remote_page_response
+     \ mount_root=path request_id=str state=namespace
+     ^ maybe[grove_collection_page]
+     > {./some m=_} (grove_resources/load_mount mount_root state) ./none
+     = ref   m.resource_ref
+       host  ref.resource_id.at(0)
+       rev_p | grove_resources/peer_revoked_path host state.self ref.resource_id
+     ? (grove_resources/peek_live rev_p state).is_some ./none
+     = p_root | grove_resources/peer_proj_root host state.self ref.resource_id
+       ans_p  p_root.snoc('pages).snoc($ts(request_id))
+     > {./some pair=_} (grove_resources/peek_live ans_p state) ./none
+     = {* card=_ ignored=_} pair
+     > {./some held=_} card.get(system_vocabulary/grove/receipt) ./none
+     > pg=grove_collection_page held ./none
+     | ./some pg
+
+   + poll_remote_receipt
+     ' Consumer-side Mesa reconciliation: checks for the authoritative
+     ' receipt from host or revocation notice.
+     \ desk_root=path mount_relative=path state=namespace
+     ^ either[iota {* namespace maybe[grove_admission_outcome]}]
+     > {./some pend=_} (grove_resources/load_pending desk_root state)
+       | ./ok (* state ./none)
+     = inv  pend.invocation
+       ref  inv.resource_ref
+       host ref.resource_id.at(0)
+     ? (eq_iota host state.self) (./ok (* state ./none))
+     = rev_p  | grove_resources/peer_revoked_path host state.self ref.resource_id
+       p_root | grove_resources/peer_proj_root host state.self ref.resource_id
+       r_path p_root.snoc('receipts).snoc($ts(inv.operation_id))
+     ? (grove_resources/peek_live r_path state)
+       > {./some pair=_}
+         = {* card=_ ignored=_} pair
+         > {./some held=_} card.get(system_vocabulary/grove/receipt)
+           | ./err 'invalid_receipt
+         > outcome=grove_admission_outcome held (./err 'invalid_receipt)
+         < rec=_ (grove_resources/reconcile_outcome desk_root outcome state)
+         | ./ok (* rec (./some outcome))
+       > ./none
+         ? (grove_resources/peek_live rev_p state).is_some
+           < unc=_
+             | grove_resources/mark_uncertain desk_root
+               "Authorization revoked; prior outcome cannot be disclosed."
+               state
+           | ./ok (* unc ./none)
+         | ./ok (* state ./none)
+
+   + lookup_param
+     \ name=str params=row[{* str pail}]
+     ^ maybe[pail]
+     = hits params.keep(\ {* k=_ ignored_v=_} eq(k name))
+     ? (eq hits.len 0) ./none
+     = {* ignored_k=_ v=_} hits.at(0)
+     | ./some v
+
+   + validate_param
+     \ params=row[{* str pail}] caller=path state=namespace
+       decl=grove_param_decl
+     ^ either[iota {* str maybe[grove_export_descriptor]}]
+     > {./some val=_} (grove_resources/lookup_param decl.name params)
+       | ./err 'missing_template_param
+     ? decl.kind
+       > ./text
+         > t=pails/t val (./err 'invalid_param_type)
+         | ./ok (* decl.name ./none)
+       > ./nat
+         > n=pails/n val (./err 'invalid_param_type)
+         | ./ok (* decl.name ./none)
+       > ./bool
+         > b=pails/b val (./err 'invalid_param_type)
+         | ./ok (* decl.name ./none)
+       > ./path
+         > p=pails/p val (./err 'invalid_param_type)
+         | ./ok (* decl.name ./none)
+       > {./resource interface_id=_ interface_revision=_}
+         > ref=grove_resource_ref val (./err 'invalid_resource_param)
+         ? (not (and (equal ref.interface_id interface_id)
+                     (eq ref.interface_revision interface_revision)))
+           | ./err 'resource_interface_mismatch
+         < desc=_ (grove_resources/resolve_export ref caller state)
+         | ./ok (* decl.name (./some desc))
+
+   + substitute_seed
+     \ params=row[{* str pail}] target=path pair={* path myth}
+     ^ either[iota {* path myth}]
+     = {* name=_ rec=_} pair
+     < next_card=_
+       | rec.tap.fold_ok rec
+       \ out=myth entry=_
+       ^ either[iota myth]
+       ? entry.val
+         > pref=grove_param_ref
+           > {./some supplied=_}
+             (grove_resources/lookup_param pref.name params)
+             | ./err 'missing_template_param
+           | ./ok out.put(entry.key supplied)
+         > lref=grove_local_path_ref
+           | ./ok out.put(entry.key pails/p(target.weld(lref.path)))
+       | ./ok out
+     | ./ok (* name next_card)
+
+   + build_mount_record
+     \ params=row[{* str pail}]
+       resolved_exports=row[{* str maybe[grove_export_descriptor]}]
+       target=path mspec=grove_mount_spec
+     ^ either[iota {* path myth}]
+     > {./some rval=_} (grove_resources/lookup_param mspec.param_name params)
+       | ./err 'missing_mount_param
+     > ref=grove_resource_ref rval (./err 'invalid_mount_param)
+     = d_hits
+       | resolved_exports.keep
+       \ {* pn=_ ignored_d=_}
+       | eq pn mspec.param_name
+     ? (eq d_hits.len 0) (./err 'missing_mount_export)
+     = {* ignored_pn=_ mdesc=_} d_hits.at(0)
+     > {./some desc=_} mdesc (./err 'missing_mount_export)
+     = m_rec
+       | grove_mount_record ref desc.interface desc.export_revision
+         desc.callable_revisions ./true
+     = c0 | myth/sing system_vocabulary/grove/mount m_rec
+       c1 c0.put(system_vocabulary/grove/resource_ref ref)
+     | ./ok (* target.weld(mspec.relative) c1)
+
+   + instantiate_with_params
+     ' Typed consumer installation: validates every declared @param
+     ' (including resolving resource[interface] params against admitted
+     ' exports matching exact contract_id and contract_revision),
+     ' substitutes grove_param_ref and grove_local_path_ref, attaches
+     ' read-only grove_mount_record for every @mount, and commits
+     ' everything atomically (failed install creates no partial tree).
+     \ source=path version=nat params=row[{* str pail}]
+       target=path caller=path state=namespace
+     ^ either[iota namespace]
+     ? (not state.permitted(target)) (./err 'write_outside_authority)
+     = page | namespace/page ./x (./some version) source state
+     > {./some record=_} page.fall(axal/empty[saga]).fil
+       | ./err 'missing_grove_template
+     = card | unpin record.myth
+     > {./some held=_} card.get(grove_templates/slot)
+       | ./err 'missing_grove_template
+     > template=grove_template held (./err 'invalid_grove_template)
+     ? (not (eq template.version grove_templates/version))
+       | ./err 'grove_template_version
+     ? (not (grove_templates/resolved template))
+       | ./err 'unresolved_instance_reference
+     = tp=grove_template_params
+       ? card.get(system_vocabulary/grove/param)
+         > {./some p_held=_}
+           > p=grove_template_params p_held
+             | grove_template_params 1 row[grove_param_decl]/empty
+               row[grove_mount_spec]/empty
+           p
+         > ./none
+           | grove_template_params 1 row[grove_param_decl]/empty
+             row[grove_mount_spec]/empty
+     < resolved_exports=_
+       | row/map_ok[iota grove_param_decl {* str maybe[grove_export_descriptor]}]
+         (grove_resources/validate_param params caller state) tp.params
+     = base_records | grove_templates/records target template
+     < substituted=_
+       | row/map_ok[iota {* path myth} {* path myth}]
+         (grove_resources/substitute_seed params target) base_records
+     < mount_records=_
+       | row/map_ok[iota grove_mount_spec {* path myth}]
+         (grove_resources/build_mount_record params resolved_exports target)
+         tp.mounts
+     = combined=row[{* path myth}] substituted.weld(mount_records)
+       origin   | safe version ./x source
+       records=row[{* path myth}]
+         ? combined.any(\ {* name=_ ignored_c=_} equal(name target))
+           | combined.map
+           \ {* name=_ rec=_}
+           ? (not (equal name target)) (* name rec)
+           (* name rec.put(grove_templates/source_slot origin))
+         | combined.cons
+           (* target (myth/sing grove_templates/source_slot origin))
+     | grove_install/mount target records state
