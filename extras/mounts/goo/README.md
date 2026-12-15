@@ -1097,6 +1097,19 @@ typeface, size or any other input to the measurement changes. Only the
 width check is automatic. Use the inner width in the same units as
 `measure`. Always place the result with the **current** bounds.
 
+For fixed copy, call `goo_type/measure_words` when declaring the section.
+It keeps the words, face and unrounded advances together. Call
+`goo_type/reflow` with the current width and font size. Changing the text
+or face requires new measurements. [Input](styled_inputs.foil) uses this
+for descriptions. One-shot labels can still use `goo_type/fit_words`.
+
+For a left-aligned row, `goo_retain/strip widths gap width` returns the
+interval that preserves every wrap and child width. Supply the natural
+child widths after their individual caps, before clipping to the row.
+[Tabs](styled_jz_tabs.foil) reuses the triggers inside that interval and
+stretches the heading. Changed content, a new origin, trailing controls
+or evenly divided space require separate placement or a fresh layout.
+
 [Input Group](styled_input_group.foil) uses `centered` and `place_center`
 to separate width-independent labels, validation and editor content from
 placement. A fixed child needs no annotation. Use `goo_retain/stretch`
@@ -1138,12 +1151,31 @@ and a row of horizontal edge shifts. Message Scroller uses leading,
 trailing and centered anchors. The parent supplies the viewport and pane
 identity even if the child itself stayed unchanged.
 
-[Settings](styled_settings.foil) projects the toolbar's wrap decisions
-into one bit per control and publishes the sidebar's effective width.
-An unchanged bit pattern, origin and model preserve the toolbar. The
-sidebar also observes its own width. The frame and scrolling content
-observe the complete bounds. Inspect the four parts under
-`/gov/goo/settings` to see which one ran.
+Use `goo_retain/responsive` for a collection of independently measured
+children. Give each `goo_retain/section` a path, a reader for its content
+key and a local painter that returns `fit[goo_paint/child]`. The reader
+must cover all state used by the painter. The constructor checks these
+keys on model changes, checks width intervals on resize and keeps one
+measurement per section on the mounted instance. It builds the dependency
+graph and owns the previous frame. Writers of sections supply no cache.
+
+`goo_retain/arrange` places these children in a column. Mark a surface
+with `stretch`, a fixed accessory with `trailing` or a full-width frame
+with `surround`. All displacements are relative to the width used to
+measure the child, including after many consecutive one-pixel changes.
+The same offsets move paint and hit bounds. Below the declared minimum
+width, placement receives an empty row of shapes. Use the ordinary
+painter there to handle clamped coordinates. The graph remains mounted.
+Switching between a section graph and the absolute paint used by theme
+or direction overrides requires a fresh scope when their ports differ.
+
+[Settings](styled_settings.foil) uses a custom placement function.
+Its navigation depends on toolbar wrapping and sidebar width. Each
+visible settings row can reuse local controls while its description
+keeps the same line breaks. A height change updates the viewport.
+The atlas icons keep their own crops so scrolling can reveal them later.
+Inspect `/gov/goo/settings/toolbar`, `/gov/goo/settings/navigation`,
+the children of `/gov/goo/settings/field` and `/sys/goo/transform` in Eden.
 
 [Button](styled_buttons.foil) uses `goo_paint/run_at` to position
 a wrapped line. Give each line a unique group ID based on its first and
@@ -1163,6 +1195,20 @@ rows. Appending every paragraph to a growing document in a loop makes
 the total amount copied quadratic.
 
 ### Retain independent parts
+
+For a form, `goo_retain/stack` derives each section's dependencies from
+its name, value, shared size and usable width. Declare any extra reads
+such as a search query. Put the content rectangle in `goo_retain/form`.
+For example, [Questionnaire](styled_jz_questionnaire.foil) uses
+`goo_retain/column area 58 14 660` for a 58 px top inset, 14 px side
+padding and 660 px maximum width.
+
+The section painter takes an index, left, top and usable width. Use
+those arguments for all geometry. The retained path paints at the local
+origin and the parent places each child. The reference path passes
+absolute coordinates. The parent observes the content origin, and
+the overlay observes the outer viewport. In Eden a centered column can
+change `/sys/goo/transform` while `/sys/goo/layout/width` stays fixed.
 
 When different parts change independently, give them a typed input model
 and a more detailed program. [Live Region](live_region.foil) is a small example.
@@ -1216,11 +1262,12 @@ a definition's paint function must also replace or clear its plan.
 | `paint` with a gate | [Dialog, Sheet, Alert Dialog](base_overlays.foil) | A draft edit leaves the trigger, backdrop and actions alone. Closing releases the hidden paint. |
 | `flow` with a measured edge | [Live Region](live_region.foil) and [Motion](base_animation.foil) | The next section observes the preceding edge separately from its pixels. A clock tick leaves tab layout alone. |
 | `place` | [Scrollable](styled_scroll.foil) | A pixel scroll inside a row moves a clipped group. Crossing a row boundary rebuilds the visible row window. |
-| `sequence` | [Input](styled_inputs.foil), [Button](styled_buttons.foil), [Tabs](styled_jz_tabs.foil) | Each band observes its own projected state and publishes a bottom edge. The column only takes x, y and width. |
+| `sequence` | [Button](styled_buttons.foil), [Tabs](styled_jz_tabs.foil) | Each band observes its own projected state and publishes a bottom edge. The column only takes x, y and width. |
 | `sequence_with` | [Tabs](styled_jz_tabs.foil) | A stationary strip patches the old and new selection and keyboard focus. Structural changes use full strip layout. |
 | `incremental` | [Calendar](styled_calendar.foil) | A section can use its previous model, top edge and paint to replace individual days. |
 | `place` with document children | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
-| `stack` | [Textarea](styled_jz_textarea.foil) and [Questionnaire](styled_jz_questionnaire.foil) | Children paint in local coordinates. The column reads each child and places its siblings. Opening the size menu leaves the column alone. |
+| `stack` | [Questionnaire](styled_jz_questionnaire.foil) | The column reads each child and places its siblings. |
+| `responsive` | [Input](styled_inputs.foil), [Textarea](styled_jz_textarea.foil), [Settings](styled_settings.foil) | A child holds its local geometry across a range of widths. The parent can move, stretch or clip it. |
 
 Each form projects its actual text size separately from the menu state.
 Its section IDs supply the value and paint paths. For instance,

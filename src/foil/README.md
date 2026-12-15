@@ -63,6 +63,7 @@ A shared value can be cheap to retain and still expensive to reconstruct.
 | Text | Cords are little-endian packed bytes. `str/from_atom` and `str/to_atom` preserve the value. `str/len` uses `Bytes`. Slices use `LoadVar`. `str/split_byte` scans for delimiters with `scan8`. The input length excludes trailing NUL bytes. |
 | Building text | `str/cat_all` handles short rows directly and balances longer merges. `str/join` shares the separator in a balanced tree and uses `StrTree` to flatten the result. |
 | Ordered data | [`mop` and `bee`](sys/types.foil) share unchanged branches. A bee replaces slots along the search path. Converting the whole tree to a row before an edit loses that advantage. |
+| Namespace paths | `axal` walks a path by index. `fit` returns the suffix after the deepest stored value. Descending through empty intermediate nodes does not consume that suffix. Avoid copying a path with `drop(1)` on every edge. |
 | Equality | `equal` calls PLAN `Equal`, which can recognize shared values before structural comparison. Reconstructing equal data can require traversal. Numeric `eq` has a different contract. |
 | Pins | `pin`, `unpin`, hash observation and byte export are separate operations. Byte export can materialize the payload. Keep the original pin when only identity is needed. |
 
