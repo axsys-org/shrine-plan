@@ -91,19 +91,20 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         }
         dirty.clear();
         let result=runtime.prepare(next,op,id,value);
-        if (typeof result.platformBinding==='string' && result.platformBinding) {
-            result=runtime.prepare(next,'platform',result.platformBinding,platform);
-        }
-        if (result.notificationCapabilityBinding) result=runtime.prepare(next,'notification-capability',result.notificationCapabilityBinding,notifications?'true':'false');
-        if (typeof result.calendarDateBinding==='string' && result.calendarDateBinding) {
-            const today=new Date();
-            const iso=[today.getFullYear(),today.getMonth()+1,today.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
-            result=runtime.prepare(next,'clock-date',result.calendarDateBinding,iso);
-        }
-        if (typeof result.calendarLocalTimeBinding==='string' && result.calendarLocalTimeBinding) {
+        if (result.capability) {
             const now=new Date();
-            const time=[now.getHours(),now.getMinutes(),now.getSeconds()].map(n=>String(n).padStart(2,'0')).join(':');
-            result=runtime.prepare(next,'clock-time',result.calendarLocalTimeBinding,time);
+            const pair=n=>String(n).padStart(2,'0');
+            for (let count=0;count<4 && result.capability;count++) {
+                const {kind,binding}=result.capability;
+                if (typeof binding!=='string'||!binding) break;
+                let answer;
+                if (kind==='platform') answer=platform;
+                else if (kind==='notification-capability') answer=String(!!notifications);
+                else if (kind==='clock-date') answer=[now.getFullYear(),now.getMonth()+1,now.getDate()].map(pair).join('-');
+                else if (kind==='clock-time') answer=[now.getHours(),now.getMinutes(),now.getSeconds()].map(pair).join(':');
+                else break;
+                result=runtime.prepare(next,kind,binding,answer);
+            }
         }
         result=separatePanes(result);
         if (result.page!==source?.page) offset=0;

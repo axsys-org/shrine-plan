@@ -6,6 +6,8 @@
    + program
      ! t
      @ run={\ maybe[goo_retain/cache] t goo_paint/bounds ^ maybe[goo_retain/cache]}
+       owner=maybe[path] absolute=maybe[goo_retain/projector]
+       encode={\ t ^ str} decode={\ str ^ t}
    + definition
      ! t
      @ initial=t update={\ t str str str ^ t} items={\ t nat nat nat nat ^ row[json]} effects={\ t str str str ^ row[jkv]}
@@ -19,7 +21,13 @@
      \ plan=maybe[goo_retain/program] c=goo_component/definition[str]
      ^ goo_component/definition[str]
      = p (either/ok_val (maybe/ok_or "invalid component dependencies" plan))
-     | c.set_plan((./some (goo_component/program[str] p.run)))
+       identity (\ token=str token)
+     | c.set_plan((./some (goo_component/program[str] p.run p.owner ./none identity identity)))
+   + listening
+     \ local=maybe[goo_retain/projector] absolute=maybe[goo_retain/projector] c=goo_component/definition[str]
+     ^ goo_component/definition[str]
+     = mounted (goo_component/retained (goo_retain/local local) c)
+     | mounted.set_plan(mounted.plan.run((\ p=goo_component/program[str] p.set_absolute(absolute))))
    + automatic
      \ factory=maybe[goo_retain/factory[goo_retain/surface]] c=goo_component/definition[str]
      ^ goo_component/definition[str]
@@ -35,7 +43,7 @@
      > {./some p=_} c.plan c
      = run p.run
        prepare (\ old=maybe[goo_retain/cache] model=t b=goo_paint/bounds (run old model (project model b)))
-     | c.set_plan((./some (goo_component/program[t] prepare)))
+     | c.set_plan((./some p.set_run(prepare)))
    + instance
      ! t
      @ prefix=str state=t cache=maybe[goo_retain/cache]
@@ -54,8 +62,7 @@
      \ prefix=str prop=jkv
      ^ jkv
      = names=row[str] ["id" "focusFor" "bindingId" "binding" "group" "pane" "overlayPanel" "anchorId"
-                       "boundaryId" "focusTarget" "platformBinding" "notificationCapabilityBinding"
-                       "calendarLocalTimeBinding" "calendarDateBinding" "startAudioLevel" "partOf"]
+                       "boundaryId" "focusTarget" "startAudioLevel" "partOf" "before" "highlight"]
      ? (not (names.has(prop.k))) prop
      > {json/str name=_} prop.v prop
      ? (eq name "") prop
@@ -67,18 +74,56 @@
      =   field
          \ prop=jkv
          ^ jkv
-         ? (not (eq prop.k "children")) (goo_component/reference prefix prop)
+         ' Selection previews and reader spans point at other paint IDs.
+         ? (or (eq prop.k "capability") (or (eq prop.k "selectionPreview") (eq prop.k "readerGeometry")))
+           | jkv prop.k (goo_component/scope prefix prop.v)
+         ? (not (row/has[str] prop.k ["children" "selectionRows" "rows" "spans"]))
+           | goo_component/reference prefix prop
          > {json/arr kids=_} prop.v prop
          | jkv prop.k (json/arr kids.map((goo_component/scope prefix)))
      | json/obj fields.map(field)
-   + prepare
+   + active
+     ' Tokens can be shared by different components. Both owner and state
+     ' must match before a continuation may handle input or supply paint.
      ! t
-     \ definition=goo_component/definition[t] instance=goo_component/instance[t] area=goo_paint/bounds
-     ^ row[json]
-     = draw definition.items
-       items (draw instance.state area.x area.y area.w area.h)
-     ? (eq instance.prefix "") items
-     | items.map((goo_component/scope instance.prefix))
+     \ definition=goo_component/definition[t] state=t cache=maybe[goo_retain/cache]
+     ^ maybe[goo_component/program[t]]
+     < held=_ cache
+     < next=_ held.continuation
+     < plan=_ definition.plan
+     < owner=_ plan.owner
+     = encode plan.encode
+       valid
+         ? (equal owner next.owner) ./true
+         > {./some alternate=_} plan.absolute ./false
+         | equal alternate.owner next.owner
+     ? (and valid (eq held.token (encode state))) definition.plan ./none
+   + connect
+     ' Bind callbacks for this invocation only. The published definition stays unchanged.
+     ! t
+     \ definition=goo_component/definition[t] state=t cache=maybe[goo_retain/cache]
+     ^ goo_component/definition[t]
+     > {./some held=_} cache definition
+     > {./some next=_} held.continuation definition
+     > {./some hooks=_} next.handlers definition
+     > {./some plan=_} (goo_component/active[t] definition state cache) definition
+     = decode plan.decode
+       encode plan.encode
+       step hooks.update
+       notify hooks.effects
+       update (\ before=t op=str id=str value=str (decode (step (encode before) op id value)))
+       emit (\ before=t op=str id=str value=str (notify (encode before) op id value))
+     | definition.set_update(update).set_effects(emit)
+   + passive
+     ! t
+     \ definition=goo_component/definition[t] instance=goo_component/instance[t] area=goo_paint/bounds op=str id=str value=str
+     ^ maybe[goo_component/instance[t]]
+     ? (not (eq op "scroll")) ./none
+     < plan=_ (goo_component/active[t] definition instance.state instance.cache)
+     = encode plan.encode
+       decode plan.decode
+     < changed=_ (goo_retain/passive instance.cache (encode instance.state) area op id value)
+     | ./some instance.set_state((decode changed.token)).set_cache((./some changed))
    + refresh
      ! t
      \ definition=goo_component/definition[t] instance=goo_component/instance[t] area=goo_paint/bounds
@@ -90,15 +135,46 @@
      ! t
      @ after=goo_component/instance[t] items=row[json]
    + render
-     ' Dispatch preserves the previous cache for the next transition.
-     ' Only expose the new paint after refreshing that instance.
+     ' The first paint and all subsequent paints run the same program.
+     ' A dispatch may already have prepared the current local frame.
      ! t
      \ definition=goo_component/definition[t] instance=goo_component/instance[t] area=goo_paint/bounds
      ^ goo_component/frame[t]
-     = next (goo_component/refresh[t] definition instance area)
-     > {./some view=_} next.cache (goo_component/frame[t] next (goo_component/prepare[t] definition next area))
-     = items (? (eq next.prefix "") view.items view.items.map((goo_component/scope next.prefix)))
-     | goo_component/frame[t] next items
+     = ready=bool
+         > {./some held=_} instance.cache ./false
+         ? (not (equal area held.area)) ./false
+         > {./some next=_} held.continuation ./false
+         > {./some plan=_} (goo_component/active[t] definition instance.state instance.cache) ./false
+         | equal[maybe[path]] plan.owner (maybe/some[path] next.owner)
+       next (? ready instance (goo_component/refresh[t] definition instance area))
+       items=row[json]
+         > {./some view=_} next.cache
+           = draw definition.items
+           | draw next.state area.x area.y area.w area.h
+         view.items
+     | goo_component/frame[t] next (? (eq next.prefix "") items items.map((goo_component/scope next.prefix)))
+   + prepare
+     ! t
+     \ definition=goo_component/definition[t] instance=goo_component/instance[t] area=goo_paint/bounds
+     ^ row[json]
+     | (goo_component/render[t] definition instance.set_cache(./none) area).items
+   + transformed
+     ' Only transformed surfaces need the absolute coordinate convention.
+     ' The transform is an argument of this paint, never part of the resume.
+     \ definition=goo_component/definition[str] instance=goo_component/instance[str] area=goo_paint/bounds
+       transform={\ row[json] ^ row[json]} leaf=goo_retain/factory[goo_retain/surface]
+     ^ maybe[goo_retain/cache]
+     = direct=maybe[goo_retain/cache]
+         < plan=_ definition.plan
+         < absolute=_ plan.absolute
+         = run absolute.run
+           encode plan.encode
+         | run instance.cache (encode instance.state) area transform
+     ? direct.is_some direct
+     = full definition.items
+       draw (\ t=str x=nat y=nat w=nat h=nat (transform (full t x y w h)))
+       run (goo_retain/attach leaf draw).run
+     | run instance.cache instance.state area
    + response
      ! t
      @ after=goo_component/instance[t] effects=row[jkv]
@@ -111,18 +187,32 @@
        addressed (or (eq binding.slice(0 prefix.len) prefix) (and (eq binding "") (host_events.has(op))))
      ? (not addressed) (goo_component/response[t] instance row[jkv]/empty)
      = id binding.slice(prefix.len binding.len)
-       step definition.update
-       effects definition.effects
-       next (step instance.state op id value)
-       result (effects instance.state op id value)
+       before instance.state
+       previous instance.cache
+       warm (goo_component/active[t] definition before previous)
+       motion=maybe[goo_component/instance[t]]
+         > {./some held=_} previous ./none
+         | goo_component/passive[t] definition instance held.area op id value
+     ? motion.is_some (goo_component/response[t] motion.fall(instance) row[jkv]/empty)
+     = step (goo_component/connect[t] definition before previous).update
+       next (step before op id value)
+       changed instance.set_state(next)
+       after
+         > {./some held=_} previous changed
+         > {./some continuation=_} held.continuation changed
+         ? (not (and warm.is_some continuation.handlers.is_some)) changed
+         ? (equal[t] before next) changed
+         | goo_component/refresh[t] definition changed held.area
+       effects (goo_component/connect[t] definition next after.cache).effects
+       result (effects before op id value)
        namespace
          \ prop=jkv
          ^ jkv
-         ? (eq prop.k "saveFile") (jkv prop.k (goo_component/scope prefix prop.v))
+         ? (or (eq prop.k "capability") (eq prop.k "saveFile")) (jkv prop.k (goo_component/scope prefix prop.v))
          ? (not (eq prop.k "scrollPanes")) (goo_component/reference prefix prop)
          > {json/arr panes=_} prop.v prop
          | jkv prop.k (json/arr panes.map((goo_component/scope prefix)))
-     | goo_component/response[t] instance.set_state(next) (? (eq prefix "") result result.map(namespace))
+     | goo_component/response[t] after (? (eq prefix "") result result.map(namespace))
 
    + quiet
      ! t
@@ -145,7 +235,11 @@
          \ plan=goo_component/program[t]
          ^ goo_component/program[str]
          = run plan.run
-         | goo_component/program[str] (\ old=maybe[goo_retain/cache] token=str a=goo_paint/bounds (run old (read token) a))
+           encode plan.encode
+           decode plan.decode
+           paint (\ old=maybe[goo_retain/cache] token=str a=goo_paint/bounds (run old (read token) a))
+         | goo_component/program[str] paint plan.owner plan.absolute
+           (\ token=str (encode (read token))) (\ token=str (write (decode token)))
      | goo_component/definition[str] (write c.initial) update items emit c.plan.run(adapt)
 
    ' A part is a painted item with a named edge to its control, never a new hit target.

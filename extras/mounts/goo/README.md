@@ -775,6 +775,21 @@ A scope or layout without a matching template takes the full Foil path.
 Compare the retained output to independent pin calls with
 `node extras/mounts/goo/wasm/test-retained-filter.mjs SITE`.
 
+### Request a platform capability
+
+Use `goo_paint/request "clock-date" "today"` in the component effects to
+ask the host for a local date. The prepared surface contains a single
+`capability` record with `kind` and `binding`. The reducer receives that
+kind, the same binding and the answer as a string. Clear the request on
+receipt or advance to the next one.
+
+Both hosts support `platform` (native or web), `notification-capability`
+(true or false), `clock-date` (YYYY-MM-DD) and `clock-time` (HH:MM:SS).
+They sample the clock once per chain and answer at most four requests.
+Unknown kinds and empty bindings stop the chain without dispatch. Reading
+notification support has no side effects. Sending a notification or
+exporting a file still goes through the platform driver.
+
 ### Window interaction
 
 [Interaction](interaction.foil) owns the state transition. A window supplies
@@ -794,6 +809,12 @@ windows can share a pin without sharing a capture, focus or draft.
   first enabled choice. Other options keep their accessible controls and
   arrow navigation. See [the group preparation](styled_jz.foil).
 
+`goo_input/traits` declares which controls share an interaction rule.
+The browser and native adapters supply focus, scope, visibility and group
+membership. `goo_input/candidate` decides whether to skip a control, focus
+it or focus and invoke it. The adapter traverses the prepared order and
+applies the result. Keep these predicates in Foil when adding controls.
+
 [Placement](placement.foil) supplies hit bounds, caret midpoints, scroll
 geometry, atlas packing and the painted parts of Base choices and sliders.
 [Geometry](geometry.foil) evaluates the expressions in Foil tests and emits
@@ -811,6 +832,34 @@ transition arms. Changing the event list requires rebuilding both targets.
   the header differs, copy the generated file from the reported path, rebuild
   `example_goo_atlas`, and rerun the driver build. Keep the generated header
   with the renderer so standalone builds need no Shrine checkout.
+
+### Edit masked fields and navigate text
+
+[Text input](text_input.foil) defines the edit commands, mask transitions
+and caret decisions. The generated header is compiled into the SDL adapter
+and the WASM text module. Rebuild both whenever these rules change. The
+[text bridge](text_api.foil) exports the formatter alongside hit testing and
+movement. The browser can show the mapped caret before a worker replies.
+
+- Set `inputPattern` to a printable ASCII pattern up to 128 bytes. Use
+  `9` for a digit, `A` for a letter and `#` for either. Other characters
+  are literals. Replacing a selection updates the formatted caret.
+- Use `inputFraction` for numbers with grouped thousands and 0–12 decimal
+  places. Use one mask per field. Invalid edits leave the old value intact.
+- An `otp-input` defaults to six cells. Set `otpCells` for other lengths.
+  Digits append at the trailing edge, including full-width digits from a
+  paste. Shortening the limit allows an existing code to shrink one
+  character at a time.
+- Field positions are UTF-8 byte offsets on SDL and UTF-16 offsets in the
+  browser. The text engine supplies visual rows, grapheme stops and their
+  measured positions. Foil decides how to move, extend a selection, snap to
+  a token and keep a caret on the upstream side of a soft wrap. Masked
+  values contain only ASCII, so the resulting indices agree directly.
+
+The native [driver test](../petafab-goo/test-retained.cpp) and
+[browser test](wasm/test-browser.mjs) replay the same edits. The
+[painted selection test](wasm/test-browser-glyph-selection.mjs) checks row
+boundaries, drag selections and the visible caret at three display scales.
 
 ### Retained display list
 
@@ -956,9 +1005,9 @@ flow or the visible window. Scrolling updates the window. Changing the
 effective width runs flow again. A subscriber to height only wakes if the
 measured height changes.
 
-[The resident factory](../petafab-goo/catalog.foil) specializes the page
-programs, `goo_reading/fields` and `goo_chart/fields` before the exporter
-pins its result. Two definitions can use `system_vocabulary/goo/geometry` even when
+[Goo publishes the page programs](catalog_runtime.foil) with the reader and
+chart fields already bound. The [resident factory](../petafab-goo/catalog.foil)
+pins the resulting catalog and its session entry points. Two definitions can use `system_vocabulary/goo/geometry` even when
 their port numbers differ. Shared names come from the
 [slot catalog](../../../slots/README.md). The chart's private properties
 use [Grove slots](chart.grove) under the mount-relative root
@@ -1053,16 +1102,32 @@ are immutable in the program pin. Replacing the program drops the scope.
 
 ### Retain a component in Foil
 
-Import [`goo_app/retain`](../goo-paint/retain.foil) from the `goo-paint`
-mount. For a single paint function, attach one of the two shared leaf
-programs to a string-backed definition. A typed component can use
-`goo_component/stored` at its session boundary.
+Import [`goo_app/component`](component.foil). A standalone application
+can mount a definition, send an event and keep the resulting frame.
+For a single paint function, attach one of the two shared [leaf
+programs](../goo-paint/retain.foil) to a string-backed definition.
+A typed component can use `goo_component/stored` at its session boundary.
 
 ```foil
 = component (goo_component/automatic goo_retain/intrinsic definition)
   child (goo_component/mount[str] component "sidebar")
   frame (goo_component/render[str] component child bounds)
+  reply (goo_component/dispatch[str] component frame.after "activate" "sidebar/open" "")
+  next (goo_component/render[str] component reply.after bounds)
 ```
+
+Deliver `reply.effects` once. Draw `next.items` and keep `next.after`.
+The binding above assumes the component has an `open` control. The
+mount strips its own prefix before dispatch and scopes outgoing bindings.
+A sibling’s event leaves the instance unchanged. A tick with no binding
+can reach a mounted child.
+
+`goo_component/prepare` returns just the items from `render` with an
+empty cache. Both run the same plan, including constraints and placement
+groups. Compare cold and warm paint at the same state and bounds. The
+inspector, saved variants and independent reference checks also need an
+absolute-coordinate representation. They use `definition.items`, which
+is also the fallback for a definition without a plan or a declined paint.
 
 `goo_retain/intrinsic` observes the state token, x, y and width. Use it
 when the painter ignores the height in **every** state. The default
@@ -1074,8 +1139,68 @@ and paint. A leaf rebuilds all its items when an observed input changes.
 Use `goo_component/constrain` to project the effective bounds. For
 example, [Command](styled_commands.foil) uses `goo_catalog/popup` to
 ignore height while its dialog is closed. Opening it reads the current
-window height. The cold preparation still receives the real bounds,
-so a differential test can detect a bad constraint.
+window height. To check the constraint itself, compare the positioned
+result with the absolute painter at the original bounds.
+
+### Carry private state between paints
+
+Use `goo_retain/continued[c]` when a component needs a typed cache such
+as a window of chart cards or a partially prepared column. Attach the
+program to the component at publication. Each mount supplies its own
+previous cache to `goo_component/render`.
+
+```foil
+| goo_catalog/retained (goo_retain/continued[goo_stocks/cache] '/gov/goo/data_table goo_stocks/project)
+| goo_catalog/page "component/data-table" "component/data-table" "DataTable" "" goo_stocks/update goo_stocks/items goo_stocks/effects
+```
+
+The step receives an optional `c`, the public token, bounds and an
+optional event. For a regular paint, reconstruct from the token when
+the cache is absent. Return `goo_retain/output[c]` with the current
+cache, token, items and an optional Eden snapshot. The default snapshot
+tracks the bounded paint. [Chart and Plot](styled_jz_charts.foil)
+supply their own geometry graph. They share a public token and use
+distinct owner paths so switching definitions starts a fresh graph.
+
+The next function captures the publication bindings and the new `c`.
+Keep only data needed by the next step in `c`. Storing the previous
+mount or a closure over it would keep every preceding frame reachable.
+The private function stays in the mounted PLAN value. Only the public
+token is needed to restore a session.
+
+For a mounted scroll, `goo_component/dispatch` first offers an
+effect-free transition to the matching continuation. [Data Table](styled_stocks.foil)
+checks the binding and pending work before accepting it. Acceptance
+commits the new token and paint together. A declined event goes through
+the ordinary reducer and effects.
+
+When input needs prepared state, use `goo_retain/listening[c]` to bind
+a pair of handlers to the current `c`. Attach the local and optional
+absolute plans to the definition. [TextView](base_reading.foil) can use
+one projector for both.
+
+```foil
+= plan (goo_reading/program slug)
+| goo_component/listening plan plan definition
+```
+
+A handler can run only when its owner and public token match. Update
+reads the previous paint. If the state changes, dispatch refreshes the
+listening component at the last painted bounds before collecting effects.
+The following render can reuse that frame. [Message Scroller](styled_jz_threads.foil)
+schedules its wake from the new stream state. A cold dispatch uses
+the definition's own callbacks until a frame is available.
+
+For absolute transforms, pass a second projector that accepts the same
+token and emits ungrouped items, or pass `./none` to use the absolute
+painter. The transform is supplied for that call only. The [catalog
+adapter](catalog_runtime.foil) asks the same component API to apply
+theme and right-to-left transforms.
+
+[Input Group](styled_input_group.foil) keeps its observation clock while
+a menu or tooltip needs absolute anchors. It releases the local panels
+and reconstructs them on dismissal. [Theme](styled_theme.foil) keeps the
+current palette and the two panes' independent scroll positions.
 
 ### Retain measurements across widths
 
@@ -1152,8 +1277,8 @@ trailing and centered anchors. The parent supplies the viewport and pane
 identity even if the child itself stayed unchanged.
 
 Use `goo_retain/responsive` for a collection of independently measured
-children. Give each `goo_retain/section` a path, a reader for its content
-key and a local painter that returns `fit[goo_paint/child]`. The reader
+children. Build a section with `goo_retain/measured` by passing a path, a
+content key reader and a local painter returning `fit[goo_paint/child]`. The reader
 must cover all state used by the painter. The constructor checks these
 keys on model changes, checks width intervals on resize and keeps one
 measurement per section on the mounted instance. It builds the dependency
@@ -1196,19 +1321,31 @@ the total amount copied quadratic.
 
 ### Retain independent parts
 
-For a form, `goo_retain/stack` derives each section's dependencies from
-its name, value, shared size and usable width. Declare any extra reads
-such as a search query. Put the content rectangle in `goo_retain/form`.
-For example, [Questionnaire](styled_jz_questionnaire.foil) uses
-`goo_retain/column area 58 14 660` for a 58 px top inset, 14 px side
-padding and 660 px maximum width.
+[Questionnaire](styled_jz_questionnaire.foil) projects the available
+rectangle through `goo_retain/column area 58 14 660` and then
+`goo_retain/horizontal`. The column has a 58 px top inset, 14 px side
+padding and a 660 px maximum width. The horizontal projection drops height.
+Use it when height cannot affect placement. Keep the height for a clipped
+pane like Settings. Pass `watch` as true if placement also reads state beyond
+the measured children, as Settings does for navigation.
 
-The section painter takes an index, left, top and usable width. Use
-those arguments for all geometry. The retained path paints at the local
-origin and the parent places each child. The reference path passes
-absolute coordinates. The parent observes the content origin, and
-the overlay observes the outer viewport. In Eden a centered column can
-change `/sys/goo/transform` while `/sys/goo/layout/width` stays fixed.
+For a variable number of children, use `goo_retain/collection` as a section.
+Supply a path, the ordered keys to mount, a content revision per key, a
+measurement function and an arrangement function. Keys must be unique.
+Reordering preserves measurements, insertion measures the new key, and
+omitting a key releases its entry from the next frame. A changed revision
+or an invalid width interval remeasures just that child. The collection
+still scans the supplied keys. For a virtual list, supply the visible range
+plus any overscan and keep drafts in the model. The
+[component tests](component_tests.foil) show a collection in a clipped
+viewport, including reordering, editing and removal.
+
+Use `goo_retain/overlay` for an optional layer with its own reader and
+painter. The reader must cover every input used to draw the layer beyond
+the projected rectangle. Include the original height in the reader if an
+open menu uses it and the projection drops height. Pass `none` for components
+without a layer. In Eden, inspect the anchor and overlay independently of
+`/sys/goo/transform` and the measured sections.
 
 When different parts change independently, give them a typed input model
 and a more detailed program. [Live Region](live_region.foil) is a small example.
@@ -1266,7 +1403,7 @@ a definition's paint function must also replace or clear its plan.
 | `sequence_with` | [Tabs](styled_jz_tabs.foil) | A stationary strip patches the old and new selection and keyboard focus. Structural changes use full strip layout. |
 | `incremental` | [Calendar](styled_calendar.foil) | A section can use its previous model, top edge and paint to replace individual days. |
 | `place` with document children | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
-| `stack` | [Questionnaire](styled_jz_questionnaire.foil) | The column reads each child and places its siblings. |
+| `responsive` with `overlay` | [Questionnaire](styled_jz_questionnaire.foil) | A menu edit can leave the column and its children alone. |
 | `responsive` | [Input](styled_inputs.foil), [Textarea](styled_jz_textarea.foil), [Settings](styled_settings.foil) | A child holds its local geometry across a range of widths. The parent can move, stretch or clip it. |
 
 Each form projects its actual text size separately from the menu state.
@@ -1287,9 +1424,10 @@ distinguishes a run from a changed result.
 The [gallery stage](../petafab-goo/catalog.foil) restores the public token on
 a cold start. Subsequent events reuse the typed session when the token matches.
 The stage can discard the cache at any time. It keeps one mounted page and
-reuses the parent chrome while its layout inputs are unchanged. The resident
-closure binds the theme and direction slots at publication. The frame stores
-the active story index and passes it to update, effects and viewport creation.
+reuses the parent chrome while its layout inputs are unchanged. Goo binds
+the theme and direction slots at publication. The stage holds the active
+story index and one `goo_catalog/projection` with paint, an optional cache
+and the inspection snapshot.
 An unchanged session reuses its public token. A story still owns its update,
 effects and paint. Actions and effects run even when the
 previous paint is reusable. The inspector and saved variants use full projection.

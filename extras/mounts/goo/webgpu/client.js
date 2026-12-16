@@ -32,6 +32,7 @@ const encoder = new TextEncoder();
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const inside = (r,x,y) => foilScene.geometry.inside(x,y,r.x,r.y,r.w,r.h);
 const rules=()=>foilScene.geometry;
+const segmented=n=>!!n && rules().bindings.segmented.includes(n.kind);
 const editable=n=>n && isEditable(n,rules().bindings);
 const byId=new Map();
 let indexedItems, hasModal=false;
@@ -146,7 +147,7 @@ function syncAccessibleControls(current) {
         else accessibleChoices.insertBefore(el,cursor);
         if (el.textContent!==(n.label??'')) el.textContent=n.label??'';
         const role=editable(n)?'textbox':roles.includes(n.role)?n.role:roles.includes(n.kind)?n.kind:'button';
-        const tab=!!canTab(n);
+        const tab=!!candidate(n);
         if (el.tabIndex!==(tab?0:-1)) el.tabIndex=tab?0:-1;
         if (el.disabled!==(n.enabled===false)) el.disabled=n.enabled===false;
         attribute(el,'role',role);
@@ -211,24 +212,25 @@ async function savePreparedFile(file) {
     setTimeout(()=>URL.revokeObjectURL(href),30000);
 }
 let phase=0, dismiss, armed;
-const controls=new Map(), radios=new Map(), byPane=new Map();
+const controls=new Map(), byPane=new Map();
 function step(type,...facts) {
     const {bindings:b,step:advance}=rules();
     const [next,op,focus,close]=advance(b.events.indexOf(type),phase,...facts);
     phase=next;
     return {command:b.operations[op],focus,close};
 }
-function canTab(n,current) {
+function candidate(n,current,command) {
     const c=n.clip;
     const visible=!c || (n.x+n.w>c.x && n.y+n.h>c.y && n.x<c.x+c.w && n.y<c.y+c.h);
-    return rules().candidate(!!focusable(n),n.tabStop!==false,n.kind==='combo-option',hasModal,!!n.modal,visible,
-        current?.tabStop===false && !!current.group && current.kind===n.kind && current.group===n.group);
+    const k=rules(), same=!!current?.group && current.kind===n.kind && current.group===n.group;
+    return k.candidate(!!focusable(n),n.tabStop!==false,k.bindings.option.includes(n.kind),hasModal,!!n.modal,visible,
+        same,current?.tabStop===false,command==='peer',command==='members',k.bindings.entry.includes(n.kind));
 }
 function indexScene(items) {
     indexedItems=items;
     hasModal=items.some(n=>n.modal);
     dismiss=undefined;
-    byId.clear(); controls.clear(); radios.clear();
+    byId.clear(); controls.clear();
     const order=new Uint32Array(items.length), patches=[];
     for (let at=0;at<items.length;at++) {
         const n=items[at];
@@ -239,11 +241,7 @@ function indexScene(items) {
         if (n.interaction==='dismiss' && n.enabled!==false) dismiss=n;
         if (focusable(n)||n.observeHover||n.interaction==='hover') order[at]|=1;
         if (hasModal && !n.modal) continue;
-        if (n.kind==='radio' && focusable(n)) {
-            if (!radios.has(n.group)) radios.set(n.group,[]);
-            radios.get(n.group).push(n);
-        }
-        if ((n.tabStop!==false || n.kind==='radio'||n.role==='tab'||n.role==='treeitem') && (n.action||checkedRoles.includes(n.kind))) controls.set(n.id,n);
+        if ((n.tabStop!==false || rules().bindings.exclusive.includes(n.kind)||n.role==='tab'||n.role==='treeitem') && (n.action||checkedRoles.includes(n.kind))) controls.set(n.id,n);
     }
     painter.index(scene,byId,{order,patches});
 }
@@ -263,7 +261,7 @@ function reconcile(next,wasModal) {
         case 'target': return target;
         case 'restore': return origin;
         case 'retain': return current;
-        case 'first': return indexedItems.find(n=>canTab(n));
+        case 'first': return indexedItems.find(n=>candidate(n));
     }
 }
 let restoringFocus=false;
@@ -360,6 +358,11 @@ async function drain() {
 }
 function selection() {
     if (!editing) return;
+    const k=rules(), tail=segmented(find(editing));
+    if (!composing && tail && input.selectionStart!==input.value.length) {
+        const end=k.endpoint(input.selectionStart,input.value.length,tail);
+        input.setSelectionRange(end,end);
+    }
     const backward = input.selectionDirection === 'backward';
     const anchor = backward ? input.selectionEnd : input.selectionStart;
     const caret=backward ? input.selectionStart : input.selectionEnd;
@@ -397,7 +400,8 @@ function focus(n, keyboardAction, requestInput = keyboardAction) {
         }
         if (changed || !wasEditing) {
             input.focus({preventScroll:true});
-            input.setSelectionRange(input.value.length,input.value.length);
+            const at=rules().focusAt(text.length,n.kind==='textarea' && n.style==='base');
+            input.setSelectionRange(at,at);
             selection();
         } else if (requestInput && document.activeElement!==input) {
             input.focus({preventScroll:true});
@@ -423,7 +427,17 @@ function updateValue(n, text, extra = {}) {
 function commitText() {
     const n = find(editing);
     if (!n || composing) return;
-    const before = value(n), after = input.value;
+    const before=value(n);
+    let after=input.value;
+    const cells=rules().cells(segmented(n),n.otpCells??0);
+    if (before!==after && (cells || n.inputPattern || n.inputFraction!=null)) {
+        const edit=painter.formatEdit(after,input.selectionEnd,n.inputPattern??'',n.inputFraction??-1,
+            rules().capacity(cells,before.length,after.length));
+        after=edit?.value??before;
+        if (input.value!==after) input.value=after;
+        if (edit) input.setSelectionRange(edit.caret,edit.caret);
+        else setRange(state.anchor,state.caret);
+    }
     selection();
     if (before === after) return;
     let extra = {};
@@ -484,9 +498,23 @@ function setCaret(n,x,y,extend=false) {
     // (for example a segmented OTP input) keeps its focused caret.
     if (hit) applyCaret(hit,extend);
 }
-function applyCaret(hit,extend) {
-    const pos=hit.index, anchor=rules().anchor(state.anchor,pos,extend);
+function setRange(anchor,pos) {
     input.setSelectionRange(Math.min(pos,anchor),Math.max(pos,anchor),pos<anchor?'backward':'forward');
+}
+function applyCaret(hit,extend,direction=0) {
+    const n=find(editing), k=rules(), text=input.value;
+    let pos=k.endpoint(hit.index,text.length,segmented(n));
+    if (n?.annotations?.length) {
+        const byte=byteIndex(text,pos);
+        for (const span of n.annotations) if(span.kind==='token') {
+            const adjusted=k.tokenEdge(byte,span.begin,span.end,direction);
+            if(adjusted!==byte) {
+                pos=new TextDecoder().decode(encoder.encode(text).subarray(0,adjusted)).length;
+                break;
+            }
+        }
+    }
+    setRange(k.anchor(state.anchor,pos,extend),pos);
     selection();
     state.caretUpstream=hit.upstream;
     state.arrowColumn=hit.column;
@@ -512,8 +540,8 @@ function dragCaret(g,p) {
 function primary(n) {
     if (!n || n.enabled===false) return;
     const k=rules(),on=value(n)==='true';
-    const command=k.press(n.interaction==='dismiss',n.kind==='combobox',!!n.activateOnClick,
-        k.bindings.toggle.includes(n.kind),n.kind==='radio',on);
+    const command=k.press(n.interaction==='dismiss',k.bindings.picker.includes(n.kind),!!n.activateOnClick,
+        k.bindings.toggle.includes(n.kind),k.bindings.exclusive.includes(n.kind),on);
     switch(k.bindings.press[command]) {
         case 'activate': send({type:'activate',id:n.id});break;
         case 'open': send({type:'combo',id:n.id,action:'open'});break;
@@ -634,9 +662,10 @@ function contact(e) {
         const prior=find(state.focus);
         n=hit(p.x,p.y);
         const panes=touch?panesAt(p):[];
+        const k=rules(), b=k.bindings;
         const edge=step('down',!!n,n?.interaction==='drag',!!n?.textSelection,!!n?.maximum,!!editable(n),
-            !!panes.length,n?.kind==='combo-option'||n?.interaction==='dismiss'||n?.interaction==='modal-padding',
-            prior?.kind==='combobox' && !!prior.expanded && n?.id!==prior.id && n?.group!==prior.id);
+            !!panes.length,k.keep(b.option.includes(n?.kind),b.keepFocus.includes(n?.interaction)),
+            k.outside(b.picker.includes(prior?.kind),!!prior?.expanded,n?.id===prior?.id,n?.group===prior?.id));
         if (g) return;
         if (edge.close) send({type:'combo',id:prior.id,action:'dismiss'});
         if (edge.focus) {
@@ -721,7 +750,7 @@ window.addEventListener('blur',()=>{
     armed=undefined;
     const n=find(state.focus);
     if (gesture) contact({type:'pointercancel',pointerId:gesture.pointer});
-    const {command}=step('blur',n?.kind==='combobox' && !!n.expanded,!!dismiss?.dismissOnBlur);
+    const {command}=step('blur',rules().bindings.picker.includes(n?.kind) && !!n.expanded,!!dismiss?.dismissOnBlur);
     if (command==='closeCombo') send({type:'combo',id:n.id,action:'dismiss'});
     if (command==='dismiss') send({type:'dismiss',id:dismiss.id,focus:state.focus});
 });
@@ -775,18 +804,41 @@ listen('wheel',e=>{
     const x=!!rules().wheelAxis(Math.abs(e.deltaX),Math.abs(e.deltaY),e.shiftKey);
     scrollAt(panesAt(point(e)),x,x?e.deltaX||e.deltaY:e.deltaY,e.deltaMode);
 },{passive:false});
-function navigate(items,backwards,radio=false) {
-    if (!items?.length) return;
-    const current=find(state.focus), k=rules();
-    let pos=items.indexOf(current);
+function navigate(command,backwards) {
+    const current=find(state.focus), k=rules(), items=indexedItems;
+    let pos=byId.get(state.focus)??-1;
     if (pos<0) pos=backwards?0:items.length-1;
     for (let left=items.length;left;left--) {
         const n=items[pos=k.cycle(pos,backwards,items.length)];
-        if (!radio && !canTab(n,current)) continue;
+        const action=candidate(n,current,command);
+        if (!action) continue;
         focus(n,true);
         if (!editable(n)) proxies.get(n.id)?.focus({preventScroll:true});
-        if (radio) primary(n);
+        if (action===2) primary(n);
         return;
+    }
+}
+const graphemes=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+function editKey(e,n,key,ctrl) {
+    if(!editing || n?.id!==editing || composing || e.isComposing || e.altKey) return;
+    const k=rules(), b=k.bindings;
+    const index=b.editKeys.indexOf(key.length===1?key.toUpperCase():key);
+    const action=b.edits[k.editKey(index<0?b.editKeys.length:index,ctrl,segmented(n))];
+    if(action==='block') { e.preventDefault();return; }
+    if(ctrl || action==='device') return;
+    const text=input.value;
+    if(action==='start'||action==='end'){
+        e.preventDefault();
+        applyCaret({index:action==='start'?0:text.length},e.shiftKey);
+    } else if(action==='left'||action==='right') {
+        // Native bidi navigation of the device textarea supplies visual stops.
+        if(n.rtl || /[\u0590-\u08ff]/u.test(text)) return;
+        e.preventDefault();
+        const right=action==='right', at=state.caret;
+        const step=graphemes.segment(text).containing(right?at:at-1);
+        const adjacent=step?step.index+(right?step.segment.length:0):at;
+        const index=k.horizontal(input.selectionStart,input.selectionEnd,right,e.shiftKey,adjacent);
+        applyCaret({index},e.shiftKey,right?2:1);
     }
 }
 const keys={Enter:'Return',' ':'Space',ArrowDown:'Down',ArrowUp:'Up',ArrowLeft:'Left',ArrowRight:'Right'};
@@ -800,11 +852,13 @@ function keydown(e) {
     const bound=Array.isArray(n?.keys) ? n.keys.includes(binding)||(e.shiftKey&&n.keys.includes('Shift+'+binding)) :
         (n?.keys===true || n?.interaction==='key' || n?.interaction==='drag') && bindings.generic.includes(binding) && (key!=='Escape'||!dismiss);
     const arrow=bindings.controls.indexOf(key);
-    const {command,focus:ring}=step('key',arrow<0?bindings.controls.length:arrow,bound,e.shiftKey,ctrl||e.altKey,
-        composing||e.isComposing||e.key==='Process',n?.kind==='radio',n?.kind==='combobox',!!n?.maximum,
-        !!editable(n),!!multiline(n),!!n?.action,e.repeat,!!chord && !!scene.windowKeys?.includes(chord),bindings.toggle.includes(n?.kind));
+    const {command,focus:ring,close}=step('key',arrow<0?bindings.controls.length:arrow,bound,e.shiftKey,ctrl||e.altKey,
+        composing||e.isComposing||e.key==='Process',bindings.exclusive.includes(n?.kind),bindings.picker.includes(n?.kind),!!n?.maximum,
+        !!editable(n),!!multiline(n),!!n?.action,e.repeat,!!chord && !!scene.windowKeys?.includes(chord),bindings.toggle.includes(n?.kind),
+        bindings.entry.includes(n?.kind),!!n?.expanded);
     if (ring && !state.keyboard) {state.keyboard=true;draw();}
-    if (command==='device'||(command==='dismiss'&&!dismiss)) return;
+    if (command==='device') return editKey(e,n,key,ctrl);
+    if (command==='dismiss'&&!dismiss) return;
     e.preventDefault();
     if (binding==='Ctrl+C' && previewPaint && gesture?.readerPoint) send(dragEvent(gesture,gesture.readerPoint,'move'));
     switch(command) {
@@ -824,17 +878,16 @@ function keydown(e) {
         }
         case 'dismiss': send({type:'dismiss',id:dismiss.id,focus:state.focus});break;
         case 'binding': send({type:'key',id:n.id,key:binding,shift:e.shiftKey,ctrl});break;
-        case 'tab':
-            if (n?.kind==='combobox' && n.expanded) send({type:'combo',id:n.id,action:'dismiss'});
-            navigate(indexedItems,e.shiftKey);break;
+        case 'tab': case 'peer': case 'members':
+            if (close) send({type:'combo',id:n.id,action:'dismiss'});
+            navigate(command,command==='tab'?e.shiftKey:!k.direction(arrow,!!n?.rtl));break;
         case 'move': {
-            const hit=painter.moveCaret(n.id,input.value,state.caret,state.caretUpstream,bindings.field.indexOf(key),state.arrowColumn);
+            const hit=painter.moveCaret(n.id,input.value,state.caret,state.caretUpstream,arrow,state.arrowColumn);
             if (hit) applyCaret(hit,e.shiftKey);
             break;
         }
-        case 'radio': navigate(radios.get(n.group),!k.direction(arrow,!!n.rtl),true);break;
         case 'combo': {
-            const action=k.combo(bindings.combo.indexOf(key),!!n.expanded);
+            const action=k.combo(arrow,!!n.expanded);
             if (action) send({type:'combo',id:n.id,action:bindings.actions[action]});
             break;
         }

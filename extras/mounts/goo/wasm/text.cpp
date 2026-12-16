@@ -10,6 +10,7 @@
 #include <fribidi.h>
 #include <utf8proc.h>
 #include "text.h"
+#include "input_mask.hpp"
 #include "raster.h"
 #include "display.h"
 
@@ -19,7 +20,7 @@ using Bytes = unsigned char*;
 using Color = goo_display::Tint;
 using Quad = goo_display::Tile;
 struct Field;
-struct Stop;
+using Stop = goo_text::Caret;
 #include "text-api.h"
 #include "paths.h"
 
@@ -65,6 +66,30 @@ Unit* reserve(int n) {
         source=(Unit*)realloc(source,reserved*sizeof(Unit));
     }
     return source;
+}
+// The input and pattern share the UTF-16 staging buffer. A negative result
+// rejects the edit. The first two units return the mapped caret on success.
+int formatEdit(int length,int cursor,int pattern,int fraction,int cells) {
+    if(length<0 || length>65536 || pattern<0 || pattern>128 || length+pattern>reserved) return -1;
+    struct Units {
+        const Unit* data;
+        size_t remaining;
+        unsigned read() { --remaining; return *data++; }
+    };
+    std::string mask;
+    for(int i=0;i<pattern;++i) {
+        const Unit c=source[length+i];
+        if(c<32 || c>126) return -1;
+        mask.push_back(char(c));
+    }
+    std::string text;
+    size_t at;
+    if(!format_edit(Units{source,size_t(length)},cursor,mask,fraction,cells,text,at)) return -1;
+    reserve(int(text.size())+2);
+    source[0]=Unit(at);
+    source[1]=Unit(at>>16);
+    for(size_t i=0;i<text.size();++i) source[i+2]=Unit(text[i]);
+    return int(text.size());
 }
 Color* colors() { return paint; }
 Quad* batch() {return lastBatch;}
@@ -154,7 +179,6 @@ struct Encoded {
     }
 };
 static Encoded encoded;
-struct Stop { int index,upstream; float column; };
 
 struct Field : Rows {
     std::vector<Unit> value;
@@ -213,31 +237,16 @@ int scroll(Field* f,int lines) {
 }
 
 static Stop result;
-static Stop* locate(const Field& f,int row,int at,float column=-1) {
-    result={at,f.soft(row) && at==f.end(row),column};
-    return &result;
-}
 Stop* hit(Field* f,float x,float y,float top,float bottom) {
     if(!f->count) return nullptr;
-    int last=int(fminf(f->count-1,f->first+f->visible-1));
-    if(y<top) return locate(*f,f->first,f->rows[f->first]);
-    if(y>=bottom) return locate(*f,last,f->end(last));
-    int row=int(fmaxf(f->first,fminf(last,f->first+floorf((y-f->top)/f->pitch))));
-    f->ensure(row);
-    return locate(*f,row,f->nearest(row,x-f->x));
+    result=hit_caret(*f,x-f->x,y,f->top,f->pitch,top,bottom);
+    return &result;
 }
 Stop* move(Field* f,int n,int caret,int upstream,int key,float column) {
-    if(!f->multi || key<0 || key>3) return nullptr;
+    if(!f->multi || key<foil_input::Up || key>foil_input::End || caret<0 || caret>n) return nullptr;
     f->layout(n,f->font,f->width,f->no_wrap,true);
-    if(caret<0 || caret>n) return nullptr;
-    int row=f->row_for(caret,upstream);
-    if(key==2 || key==3) return locate(*f,row,key==2?f->rows[row]:f->end(row));
-    f->ensure(row);
-    if(column<0) column=f->column(row,caret);
-    int target=row+(key==0?-1:1);
-    if(target<0 || target>=f->count) return locate(*f,row,key==0?0:n,column);
-    f->ensure(target);
-    return locate(*f,target,f->nearest(target,column),column);
+    result=move_caret(*f,caret,upstream,key,column);
+    return &result;
 }
 
 struct Line {

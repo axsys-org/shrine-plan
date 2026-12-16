@@ -18,6 +18,7 @@ in runtime.overrideAttrs (_: {
     cp ${./display-list.h} display-list.h
     cp ${include "display.h"} display.h
     cp ${include "text.h"} text.h
+    cp ${include "input_mask.hpp"} input_mask.hpp
     cp ${include "outline.h"} outline.h
     cp ${include "font_outline.h"} font_outline.h
     cp ${include "scene_bidi.hpp"} scene_bidi.hpp

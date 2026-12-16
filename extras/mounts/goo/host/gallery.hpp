@@ -513,20 +513,23 @@ struct Gallery {
             scroll.reset();
         }
         prepare(op, id, value);
-        if (meta.contains("platformBinding")) prepare("platform", meta.at("platformBinding"), "native");
-        if (meta.contains("notificationCapabilityBinding"))
-            prepare("notification-capability", meta.at("notificationCapabilityBinding"),
-                    access("/usr/bin/notify-send", X_OK) ? "false" : "true");
-        for (auto key : {"calendarDateBinding", "calendarLocalTimeBinding"})
-            if (meta.contains(key)) {
-                auto t = time(nullptr);
-                tm local;
-                localtime_r(&t, &local);
-                char date[32];
-                bool day = string(key) == "calendarDateBinding";
-                strftime(date, sizeof(date), day ? "%Y-%m-%d" : "%H:%M:%S", &local);
-                prepare(day ? "clock-date" : "clock-time", meta.at(key), date);
-            }
+        if (!meta.contains("capability")) return;
+        // Sample once so a date and time requested in sequence agree at midnight.
+        const time_t now = time(nullptr);
+        tm local{};
+        localtime_r(&now, &local);
+        for (unsigned count = 0; count < 4 && meta.contains("capability"); ++count) {
+            const auto &query = meta.at("capability");
+            const string kind = query.value("kind", ""), binding = query.value("binding", "");
+            if (binding.empty()) break;
+            if (kind == "platform") prepare(kind, binding, "native");
+            else if (kind == "notification-capability") prepare(kind, binding, access("/usr/bin/notify-send", X_OK) ? "false" : "true");
+            else if (kind == "clock-date" || kind == "clock-time") {
+                char value[32];
+                if (!strftime(value, sizeof(value), kind == "clock-date" ? "%Y-%m-%d" : "%H:%M:%S", &local)) break;
+                prepare(kind, binding, value);
+            } else break;
+        }
     }
     struct Panel {
         Rect rect, anchor;

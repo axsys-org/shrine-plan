@@ -133,6 +133,55 @@ try {
         console.log(name+': pointer, keyboard, rendered mark and offline Foil transitions passed');
         await context.close();
     }
+    // Drive real text events through the same Foil program as the SDL test.
+    {
+        const page=await browser.newPage({viewport:{width:1100,height:2550}});
+        const text=page.locator('textarea');
+        const go=async story=>{
+            const url=new URL(base);
+            url.search=new URLSearchParams({renderer:backend,page:'component/'+story});
+            await page.goto(url.href);
+            await page.locator('canvas[data-page="catalog/component/'+story+'"]').waitFor();
+        };
+        const field=async id=>{
+            await page.locator('[id="'+id+'"]').focus();
+            await page.waitForFunction(()=>document.activeElement===document.querySelector('textarea'));
+        };
+        const check=async (value,caret)=>{
+            assert.deepEqual(await text.evaluate(t=>[t.value,t.selectionStart,t.selectionEnd]),[value,caret,caret]);
+        };
+        await go('input');
+        await field('component-field/input/phone');
+        await page.keyboard.insertText('1234567890');
+        await check('(123)-456-7890',14);
+        await text.evaluate(t=>t.setSelectionRange(6,9));
+        await page.keyboard.insertText('987');
+        await check('(123)-987-7890',9);
+        await page.keyboard.insertText('z');
+        await check('(123)-987-7890',9);
+        await field('component-field/input/currency');
+        await page.keyboard.insertText('−１２３４５。６７８９');
+        await check('-12,345.678',11);
+        await text.evaluate(t=>t.setSelectionRange(2,2));
+        await page.keyboard.insertText('0');
+        await check('-102,345.678',3);
+        await go('otp-input');
+        await field('component-otp/default');
+        await page.keyboard.insertText('a０12');
+        await page.keyboard.insertText('3 4567');
+        await check('012345',6);
+        await page.keyboard.press('ArrowLeft');
+        await check('012345',6);
+        await page.keyboard.press('Backspace');
+        await check('01234',5);
+        await field('component-otp/custom');
+        await page.keyboard.insertText('7');
+        await check('654321',6);
+        await page.keyboard.press('Backspace');
+        await check('65432',5);
+        await page.close();
+        console.log('Masked edits, numeric grouping, OTP and caret offsets passed');
+    }
     const context=await browser.newContext({viewport:{width:800,height:600}});
     const page=await context.newPage();
     const errors=[], requests=[];

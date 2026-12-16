@@ -53,6 +53,17 @@ export async function openText(device) {
         clear() {for(const field of fields.values()) api.drop(field);fields.clear();},
         reset() {api.reset();device.destroyTexture(texture);layers=1;texture=device.createGlyphTexture(1,null,0);},
         scrollField(id,rows) {return fields.has(id) && api.scroll(fields.get(id),rows);},
+        formatEdit(text,caret,pattern,fraction,cells) {
+            if(text.length>65536 || pattern.length>128) return;
+            store(text+pattern);
+            const n=api.formatEdit(text.length,caret,pattern.length,fraction,cells);
+            if(n<0) return;
+            const units=new Uint16Array(api.memory.buffer,api.reserve(0),n+2);
+            let value='';
+            for(let i=2;i<units.length;i+=4096)
+                value+=String.fromCharCode(...units.subarray(i,i+4096));
+            return {value,caret:units[0]+65536*units[1]};
+        },
         moveCaret(id,text,caret,upstream,key,column) {
             if(fields.has(id)) return stop(api.move(fields.get(id),store(text),caret,upstream,key,column??-1));
         },

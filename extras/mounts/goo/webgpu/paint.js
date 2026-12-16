@@ -2,10 +2,10 @@ import {flags as F} from './wasm/text-api.mjs';
 import {PAGE, openText, Images, slug} from './atlas.js';
 
 export function editable(i,bindings) {
-    return i && (bindings.edit.includes(i.kind)||(i.kind==='combobox'&&i.searchable!==false&&i.expanded));
+    return i && (bindings.edit.includes(i.kind)||(bindings.picker.includes(i.kind)&&i.searchable!==false&&i.expanded));
 }
 export function sliderInset(k,n) {
-    return k.thumbInset(n.w,n.h,n.style==='base'||n.style==='component-slider');
+    return k.thumbInset(n.w,n.h,k.bindings.inset.includes(n.style));
 }
 async function shader(device,name) {
     const res=await fetch('./'+name+'.wgsl');
@@ -303,7 +303,7 @@ export async function createPainter(canvas, preference='auto') {
         canvas,
         index,pick:display.pick,displayStats:display.stats,
         draw(state,marks) {model=state;patches=marks;render();},
-        scrollField:glyphs.scrollField,moveCaret:glyphs.moveCaret,caretHit:glyphs.caretHit,
+        formatEdit:glyphs.formatEdit,scrollField:glyphs.scrollField,moveCaret:glyphs.moveCaret,caretHit:glyphs.caretHit,
         destroy() {
             destroyed=true;glyphs.clear();
             window.removeEventListener('online',schedule);
