@@ -82,7 +82,15 @@ typedef struct PinSession {
 } PinSession;
 
 #ifdef ENKI_WASM
-size_t goobase_store_capacity;
+// In this reactor pl_store_new_bundle opens its destination first, then
+// verification scratch for the encoded byte strings. Only the destination
+// needs room for the expanded PLAN graph. The two regions coexist at load.
+static size_t next_region, scratch_region;
+size_t goobase_store_capacity(void) {
+    size_t bytes = next_region;
+    next_region = scratch_region;
+    return bytes;
+}
 #endif
 
 static void goo_close(PinSession *s) {
@@ -103,11 +111,21 @@ static int pin_open_sized(PinSession *s, const uint8_t *payload, size_t len, con
     s->base = s->current = 0;
     s->error[0] = 0;
 #ifdef ENKI_WASM
-    // Only the WASM allocator has a configurable region cap.
-    for (goobase_store_capacity = (len > (10u << 20) ? 64u : 8u) << 20; ; goobase_store_capacity *= 2) {
+    // GC2 requires powers of two. Estimate four bytes per packed byte,
+    // retry only a capacity failure and never relax bundle validation.
+    const size_t limit = 128u << 20;
+    size_t region = 8u << 20;
+    while (region < limit && len > region / 4) region *= 2;
+    scratch_region = region > (8u << 20) ? region / 2 : region;
+    for (;;) {
+        next_region = region;
         s->store = pl_store_new_bundle(payload, len, hash, &s->entry, s->error, sizeof(s->error));
         if (s->store) break;
-        if (goobase_store_capacity >= (64u << 20) || !strstr(s->error, "exceeds gc2 capacity")) return 1;
+        if (scratch_region == limit || !strstr(s->error, "exceeds gc2 capacity")) return 1;
+        if (region < limit) region *= 2;
+        scratch_region *= 2;
+        s->entry = 0;
+        s->error[0] = 0;
     }
 #else
     s->store = pl_store_new_bundle(payload, len, hash, &s->entry, s->error, sizeof(s->error));

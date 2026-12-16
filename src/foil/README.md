@@ -11,6 +11,7 @@ dependency layers:
 | 2 | `stdlib/rex.foil` | Typed Rex construction, parsing, and traversal. |
 | 2 | `stdlib/lint.foil` | Style diagnostics and rules; imports Rex. |
 | 2 | `stdlib/base.foil` | Container operations, record helpers, vocabulary, reference indexing, pure view/graph policies, standalone utilities, and imports of the three modules above. |
+| 2 | [`stdlib/packed.foil`](stdlib/packed.foil) | Typed, fixed-width little-endian pages over PLAN bars. |
 | 2 | `runtime_context.foil` | The compiling world's node identity; imported explicitly by node-dependent applications. |
 | 3 | `namespace.foil` | Versioned storage, namespace composition, reads, transactions, dispatch, reactions, and publication primitives. |
 | 4 | `vanes.foil` | Pact, HTTP, fetch, chore, filesystem sync, and schema behaviors. |
@@ -45,6 +46,33 @@ using the publication owners in `modules.tsv`. Modules that import
 constructors such as `pact/card`, `fetch/cfg`, and `chore/cfg` take that identity
 as an explicit argument. `EDEN_LIBRARY=world` selects local library compilation;
 `--wire-port` selects it automatically so live core reload can republish the kernel.
+
+## Packed collections
+
+Import `-* '/stdlib/packed` to store a bounded page of homogeneous records.
+A `packing/codec[t]` lists consecutive fields in byte order. Its writer
+returns a raw little-endian natural or `./none`. Its reader must invert
+the writer for every accepted record. Use the same codec for every
+operation on a page. The page stores data only, so a byte stream needs
+its layout supplied by the caller.
+
+```foil
+ + edit
+   ! t
+   \ fmt=packing/codec[t] items=row[t] index=nat update={\ t ^ t}
+   ^ maybe[packed[t]]
+   = page (packed/from_row[t] fmt items)
+   < old=_ page.get(fmt index)
+   page.put(fmt index (update old))
+```
+
+A dense page uses one bar with a trailing sentinel. `packed/open[t]`
+checks the sentinel and record alignment. The codec owns field semantics.
+If a write cannot fit, the whole page retains the exact typed row.
+An edit that brings all values back into range repacks it. Random reads
+use `loadvar`. A write copies at most one page, and `page.row(fmt)`
+materializes all its records. Keep page sizes bounded for frequent edits.
+See [byte tests](tests/packed.foil) and [point and triangle layouts](../../extras/mounts/geometry/pages.foil).
 
 ## Cost of common operations
 

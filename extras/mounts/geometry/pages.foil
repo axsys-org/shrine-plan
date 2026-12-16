@@ -1,19 +1,86 @@
 ~~ next
 -* '/geometry/core
+-* '/stdlib/packed
+
+ ' Three little-endian words. Signed ticks keep the s aura's zigzag payload.
+ + mesh_words
+   + pack
+     \ a=nat b=nat c=nat
+     ^ maybe[nat]
+     ? (or (gt (wid a) 4) (or (gt (wid b) 4) (gt (wid c) 4))) ./none
+     | ./some (add a (add (lsh b 32) (lsh c 64)))
+   + point
+     ^ packing/codec[geometry/point]
+     = field (\ name=str (packing/field name "zigzag" 4))
+       write
+         \ p=geometry/point
+         ^ maybe[nat]
+         ? (not (geometry/valid_point ./false p)) ./none
+         | mesh_words/pack (quip_val p.x) (quip_val p.y) (quip_val p.z)
+       read
+         \ n=nat
+         ^ geometry/point
+         | geometry/point ($s (loadvar 0 4 n)) ($s (loadvar 4 4 n)) ($s (rsh n 64))
+     | packing/codec[geometry/point] [(field "x") (field "y") (field "z")] write read
+   + face
+     ^ packing/codec[geometry/triangle]
+     = field (\ name=str (packing/field name "uint" 4))
+       write (\ f=geometry/triangle (mesh_words/pack f.a f.b f.c))
+       read (\ n=nat (geometry/triangle (loadvar 0 4 n) (loadvar 4 4 n) (rsh n 64)))
+     | packing/codec[geometry/triangle] [(field "a") (field "b") (field "c")] write read
 
  ' Keys are page ordinals. Vertex and triangle indices stay global.
  + page
   !! v
-   @ held=pin[row[v]]
+   & ,/direct[v] ,/compact[v]
+   + direct
+     @ items=pin[row[v]]
+   + compact
+     @ data=pin[packed[v]]
+   + make
+     \ dense=bool fmt=packing/codec[v] items=row[v]
+     ^ page[v]
+     ? (not dense) (./direct (pin items))
+     = data (packed/from_row[v] fmt items)
+     ; (DeepSeq[nat] data 0)
+     | ./compact (pin data)
+   + export
+     \ fmt=packing/codec[v] p=page[v]
+     ^ pin[row[v]]
+     ? p
+       > d=page/direct[v] d.items
+       > c=page/compact[v] (pin (unpin c.data).row(fmt))
+   + get
+     \ fmt=packing/codec[v] index=nat p=page[v]
+     ^ maybe[v]
+     ? p
+       > d=page/direct[v]
+         = row (unpin d.items)
+         ? (ge index row.len) ./none
+         | ./some row.at(index)
+       > c=page/compact[v] (unpin c.data).get(fmt index)
+   + put
+     \ fmt=packing/codec[v] index=nat value=v p=page[v]
+     ^ maybe[page[v]]
+     ? p
+       > d=page/direct[v]
+         = items (unpin d.items)
+         ? (ge index items.len) ./none
+         ? (equal items.at(index) value) (./some p)
+         | ./some (./direct (pin (row/put_at[v] index value items)))
+       > c=page/compact[v]
+         < changed=_ (unpin c.data).put(fmt index value)
+         | ./some (./compact (pin changed))
+
  + bank
   !! v
    @ width=nat count=nat pages=bee[page[v]]
    + generate
      \ width=nat count=nat at={\ nat ^ v}
      ^ maybe[bank[v]]
-     | bank/checked[v] width count at (\ ignored=v ./true)
+     | bank/checked[v] (\ items=row[v] (page/direct[v] (pin items))) width count at (\ ignored=v ./true)
    + checked
-     \ width=nat count=nat at={\ nat ^ v} valid={\ v ^ bool}
+     \ store={\ row[v] ^ page[v]} width=nat count=nat at={\ nat ^ v} valid={\ v ^ bool}
      ^ maybe[bank[v]]
      ? (eq width 0) ./none
      % first=nat 0 pages=bee[page[v]] bee[page[v]]/empty
@@ -31,29 +98,28 @@
      < items=_ page_items
      ' Finish the page here so the mesh does not retain all the generator inputs.
      ; (DeepSeq[nat] items 0)
-     | _ end pages.put($u((div first width)) (page[v] (pin items)))
+     = ;next (store items)
+     | _ end pages.put($u((div first width)) next)
    + get
-     \ index=nat b=bank[v]
+     \ fmt=packing/codec[v] index=nat b=bank[v]
      ^ maybe[v]
      ? (ge index b.count) ./none
      < found=_ b.pages.get($u((div index b.width)))
-     | ./some (unpin found.held).at((mod index b.width))
+     found.get(fmt (mod index b.width))
    + put
-     \ index=nat value=v b=bank[v]
+     \ fmt=packing/codec[v] index=nat value=v b=bank[v]
      ^ maybe[bank[v]]
      ? (ge index b.count) ./none
      = key $u((div index b.width))
      < found=_ b.pages.get(key)
-     = items (unpin found.held)
-       slot (mod index b.width)
-     ? (equal items.at(slot) value) (./some b)
-     = changed (row/put_at[v] slot value items)
-     | ./some b.set_pages(b.pages.put(key (page[v] (pin changed))))
+     < changed=_ found.put(fmt (mod index b.width) value)
+     ? (equal found changed) (./some b)
+     | ./some b.set_pages(b.pages.put(key changed))
    + ordered
      ' Only for the initial upload or a full export.
-     \ b=bank[v]
+     \ fmt=packing/codec[v] b=bank[v]
      ^ row[pin[row[v]]]
-     | b.pages.tap.map (\ pair=bee/kv[page[v]] pair.val.held)
+     | b.pages.tap.map (\ pair=bee/kv[page[v]] pair.val.export(fmt))
 
  + paged
    + mesh
@@ -62,9 +128,14 @@
      \ width=nat units=nat vertices=nat faces=nat
        vertex={\ nat ^ geometry/point} triangle={\ nat ^ geometry/triangle}
      ^ maybe[pin[paged/mesh]]
+     | paged/create ./true width units vertices faces vertex triangle
+   + create
+     \ compact=bool width=nat units=nat vertices=nat faces=nat
+       vertex={\ nat ^ geometry/point} triangle={\ nat ^ geometry/triangle}
+     ^ maybe[pin[paged/mesh]]
      ? (or (eq units 0) (or (eq vertices 0) (eq faces 0))) ./none
-     < points=_ (bank/checked[geometry/point] width vertices vertex (geometry/valid_point ./false))
-     < indices=_ (bank/checked[geometry/triangle] width faces triangle (geometry/indexed vertices))
+     < points=_ (bank/checked[geometry/point] (page/make[geometry/point] compact mesh_words/point) width vertices vertex (geometry/valid_point ./false))
+     < indices=_ (bank/checked[geometry/triangle] (page/make[geometry/triangle] ./true mesh_words/face) width faces triangle (geometry/indexed vertices))
      | ./some (pin (paged/mesh units (pin points) (pin indices)))
    + replace
      ' A local edit already holds the immutable input version.
@@ -72,7 +143,7 @@
      ^ maybe[pin[paged/mesh]]
      ? (not (geometry/valid_point ./false point)) ./none
      = data (unpin root)
-     < points=_ (unpin data.points).put(index point)
+     < points=_ (unpin data.points).put(mesh_words/point index point)
      | ./some (pin data.set_points(pin(points)))
    + apply
      ' The Shrine boundary checks externally supplied version hashes.

@@ -84,6 +84,31 @@ static void exercise(const std::string& mode) {
               "wrong owner");
         check(std::stoull(eval("(memory/explain eden \"terrain\").reachable")) > 0, "missing terrain roots");
         check(eval("(memory/compare eden \"terrain\" \"independent\").available") == "1", "pair trace failed");
+        check(eval("(memory/causes (memory/compare eden \"terrain\" \"independent\")).replies") == "0",
+              "completed callback still retains the opening mesh");
+        auto monitor = [&](const char* cmd, unsigned key) {
+            const auto previous = app.sequence;
+            check(app.request("", cmd, key, 0, 0), "observer busy");
+            check(!app.request("", "sample", 0, 0, 0), "queued redundant sample");
+            const auto deadline = SDL_GetTicks() + 15000;
+            while (app.sequence == previous && SDL_GetTicks() < deadline) {
+                app.inspect();
+                app.poll();
+                SDL_Delay(1);
+            }
+            check(app.sequence == previous + 1, "observer timeout");
+            SDL_Log("memory %s -> %s", cmd, app.latest.c_str());
+            return app.latest;
+        };
+        const auto sample = monitor("sample", 0);
+        const auto start = sample.find(',', sample.rfind(';'));
+        check(start != std::string::npos, "missing observer");
+        const auto observer = std::stoul(sample.substr(start + 1));
+        check(monitor("trace", observer).find(";1," + std::to_string(observer) + ",") != std::string::npos,
+              "inspector cannot trace itself");
+        check(monitor("trace", std::stoul(id)).find(";1," + id + ",") != std::string::npos, "observer trace");
+        check(monitor("trim", 0).find(";gone;") != std::string::npos, "stale observer request accepted");
+        check(eval("(shared/discover eden)") == "\"terrain, independent\"", "observer leaked into survey");
         check(eval("(memory/trim eden \"terrain\" 1000000000)") == "0", "unnecessary trim");
         // Control the last-reader boundary in this GPU-independent test.
         struct Bank { uint64_t instance; petafab::MeshResidency status; };

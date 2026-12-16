@@ -5,6 +5,7 @@ namespace browser_list {
 using namespace goo_display;
 struct Label { int offset,length; float x,baseline,width; };
 struct Detail {
+    Effect effect;
     unsigned flags;
     int focusFor,ink,hoverInk,hoverFill,maximum,value;
     Field* field;
@@ -42,7 +43,7 @@ static void span(Box clip,int first,int resource=0) {
     if (!length) return;
     if (!draws.empty()) {
         auto& p=draws.back();
-        if (p.resource==resource && p.clip.x==clip.x && p.clip.y==clip.y && p.clip.w==clip.w && p.clip.h==clip.h) {
+        if (resource!=-1 && p.resource==resource && p.clip.x==clip.x && p.clip.y==clip.y && p.clip.w==clip.w && p.clip.h==clip.h) {
             p.count+=length;
             return;
         }
@@ -53,7 +54,8 @@ static void model(const Command& c,const Detail& d,float turns) {
     const Box b=c.box, v=list.viewport;
     auto color=rgba(d.ink);
     auto linear=[](float x){return x<=.04045f?x/12.92f:powf((x+.055f)/1.055f,2.4f);};
-    draws.push_back({c.visible,0,0,float(d.image),
+    // -1 is a color snapshot. Models use the remaining negative slots.
+    draws.push_back({c.visible,0,0,float(d.image-1),
         {turns*6.28318530718f,d.pitch*.01745329252f,d.zoom,b.w/b.h,linear(color.r),linear(color.g),linear(color.b),d.film,
          (2*b.x+b.w)/v.w-1,1-(2*b.y+b.h)/v.h,b.w/v.w,-b.h/v.h}});
 }
@@ -122,6 +124,7 @@ static bool append(int index,int focusFor,int caption,const Box* position=nullpt
     c->background(p.fill,p.stroke,p.focusStroke,p.pressedFill,p.endFill,p.fillOpacity,p.endOpacity,p.fillStop,
                   p.radius,p.border,p.shadowSigma,p.brush,p.startTurn,p.endTurn,edges);
     auto& d=details.emplace_back();
+    d.effect={p.effectMode,p.effectStop,p.effectAngle,p.effectPeriod,p.effectWidth,p.effectOpacity,p.effectFrom,p.effectVia,p.effectTo,p.effectProgram};
     d.flags=p.flags; d.ink=p.ink; d.hoverFill=p.hoverFill; d.hoverInk=p.hoverInk; d.focusFor=focusFor;
     d.first=int(labels.size()); d.cachedFirst=-1;
     d.face=p.face; d.align=p.align; d.size=p.size; d.spacing=p.letterSpacing; d.row=p.row;
@@ -138,7 +141,7 @@ static bool append(int index,int focusFor,int caption,const Box* position=nullpt
         memcpy(&line,stream.data()+pos,sizeof line);
         pos+=sizeof line;
         if(line.bytes>payload-pos) return false;
-        float x=line.x+(box.x-p.x), y=line.baseline+(box.y-p.y);
+        float x=line.x+goo_label_shift(box.x-p.x,box.w-p.w,p.flags&End), y=line.baseline+(box.y-p.y);
         if(p.flags&Editable) {
             d.left=p.flags&Multi?box.x+(p.flags&Editor?56:8):std::isfinite(x)?x:box.x+8;
             d.baseline=p.flags&Multi?box.y+(p.flags&Editor?10:6)+p.size:std::isfinite(y)?y:box.y+(box.h+p.size*.72f)/2;
@@ -222,8 +225,11 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             info={b.w,b.h,d.material>0?1.f:0.f,d.flags&SurfaceInk?0.f:down?-1.f:hot?1.f:0.f};
         }
         auto bg=c.resolve(keyboard && focus>=0 && focus==d.focusFor,down,hot?d.hoverFill:-1);
+        const double ms=reduce?0:now;
+        if(d.effect.period>0 && !reduce) moving=true;
+        if(d.effect.mode && !d.effect.ink()) d.effect.apply(bg,b,ms);
         const int material=d.material>0?d.material:0;
-        if(bg.fill.a || bg.stroke.a) {
+        if(bg.fill.a || bg.stroke.a || bg.kind==19) {
             if(d.material && !(d.flags&SurfaceInk)) {
                 bg.kind=12; bg.fill=pose;
                 bg.u0=info.r; bg.v0=info.g; bg.u1=info.b; bg.v1=info.a;
@@ -239,7 +245,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             Quad q=c.base; q.kind=6; q.fill=rgba(ink,c.opacity); q.stroke={};
             output.push_back(q);
         }
-        span(c.clip,first,bg.kind==12?material:0);
+        span(c.clip,first,bg.kind==19?-1:bg.kind==12?material:0);
         first=int(output.size());
         if(c.op==Op::image && d.image) {
             const bool poster=(d.flags&Model) && d.image>0;
@@ -259,7 +265,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             continue;
         }
         if(!d.labels && !d.field) continue;
-        const bool stable=!d.field && !d.shimmer && !d.material;
+        const bool stable=!d.field && !d.shimmer && !d.material && !d.effect.period;
         if(stable && d.cachedFirst>=0) {
             auto begin=retained.begin()+d.cachedFirst;
             output.insert(output.end(),begin,begin+d.cachedCount);
@@ -307,6 +313,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             const Label l=labels[d.first+k];
             if(l.length && !line(nullptr,text.data()+l.offset,l.length,d.field?d.left:l.x,d.field?d.baseline:l.baseline,l.width)) return false;
         }
+        if(d.effect.ink()) for(int j=first;j<int(output.size());++j) d.effect.apply(output[j],b,ms);
         if(stable) {
             d.cachedFirst=int(retained.size()); d.cachedCount=int(output.size())-first; d.cachedInk=ink;
             retained.insert(retained.end(),output.begin()+first,output.end());

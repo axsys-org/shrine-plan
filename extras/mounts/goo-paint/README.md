@@ -9,4 +9,145 @@ in place and passes the gesture to the parent. [The loupe](loupe.foil)
 demonstrates independent controls over one live texture. See the
 [device check](../geometry/README.md#composite-a-camera-texture).
 
+## Paint effects
+
+Import `goo_app/effects`. A ramp has three RGB stops. The middle position
+uses thousandths, angles are clockwise degrees, and a zero period is static.
+Paint coordinates follow the final bounds. Apply the same ramp to an input
+with `goo_fx/ink`, to a background with `goo_fx/fill`, or to a ring with
+`goo_fx/outline`. The ring width and corner radius use logical pixels.
+
+```foil
+= ramp (goo_fx/linear "#67e8f9" "#ae92ff" "#ff9178").set_stop(420).set_degrees(30)
+  edge (goo_fx/outline ramp.set_period(6000) 2)
+  round (goo_paint/n "radius" 16)
+[(goo_fx/shadow "card/drop" b.set_y((add b.y 5)) 16 "#101828" 240 9)
+ (goo_paint/box "card/glass" b "#ffffff" (goo_fx/glass "#ffffff" 200 8).snoc(round))
+ (goo_paint/box "card/edge" b "#ffffff" edge.snoc(round))]
+```
+
+Use `radial` for an elliptical falloff or `conic` for an angular sweep.
+Match the first and last colors of a conic ramp for a continuous seam.
+For a drop shadow, offset or expand the supplied bounds. For an inner
+shadow, attach `goo_fx/inset color opacity sigma` to a separate overlay.
+Opacity is in thousandths and sigma is capped at 64 logical pixels.
+`goo_fx/clip` restricts a layer to a rectangle.
+
+Glass samples the paint beneath it in display order, including other glass.
+The blur approximates a Gaussian with 64 samples. Each visible glass layer
+introduces a pass boundary and a window-sized snapshot. Share one layer
+across related controls. Regular gradients and shadows require no snapshot.
+
+## Publish a color function
+
+Import `goo_app/shader`. Write a Foil function over symbolic pixel values.
+For example, this one cycles two palette colors along the horizontal axis.
+
+```foil
++ silk
+  \ p=goo_shader/pixel
+  ^ goo_shader/rgb
+  = t (goo_shader/add (goo_shader/scale 8 p.x) p.phase)
+  | goo_shader/mix p.a p.b (goo_shader/add p.stop (goo_shader/sin t))
+```
+
+Pair the function with a palette using `goo_shader/definition palette silk`.
+Keep one ordered row of definitions per package. Pass it to
+`goo_shader/source` at publication and `goo_shader/brushes` to obtain the
+corresponding ramps. Use each ramp with `goo_fx/fill`, `ink` or `outline`.
+See [Aurora](aurora.foil), the [controls](../goo/effects_lab.foil) and the
+[gallery entry](../petafab-goo/catalog.foil).
+
+The origin is at the upper left of a box. Its center is (0.5, 0.5).
+Ink uses one square centered on the field with sides equal to the field
+width, so the pattern continues across glyphs. Phase is in radians and
+wraps once per period. The stop ranges from 0 to 1. Mix clamps its weight.
+
+Foil runs these functions on symbolic inputs at publication. Slang compiles
+the resulting expressions into the atlas fragment shader. Palette, phase
+and stop are runtime data. Publish the package and shader together for
+release. During development, [Eden can replace a function live](../goo/README.md#edit-aurora-live).
+`goo_shader/publish` emits the full library. Preserve slot order and palettes
+so existing brushes keep their meaning. The quad supports 29 custom functions in addition to
+the three gradients. This path computes RGB within existing coverage.
+Texture reads, new render passes and arbitrary PLAN code are outside its scope.
+
+## Size a row or column
+
+[Retain](retain.foil) distributes integer pixels along one axis. A
+`flex` declares minimum, basis, maximum (zero means uncapped), grow
+weight and shrink weight. Shrink is weighted by the clamped basis.
+The solver freezes children that exceed a bound before rounding the
+remaining shares. For example, three ten-pixel children with equal growth
+in 35 pixels and a maximum of 11 on the last child get 12, 12 and 11.
+If the minimums cannot
+fit, choose wrapping or clipping in the parent.
+
+```foil
+= specs [(goo_retain/rigid 32) (goo_retain/fluid 96 1) (goo_retain/rigid 80)]
+| goo_retain/arrange_line width 8 ./start specs 0
+```
+
+The result gives each item an offset, extent and line number. For
+wrapping, retain `goo_retain/wrap gap minima width` with `goo_retain/reuse`
+while the gap, minimums and order stay fixed. Pass its exclusive end
+indices to `goo_retain/layout` at each new width. Line membership stays
+valid over the measured interval. Placement may still change each pixel.
+Use `goo_retain/tracks` for equal growth with wrapping. If you also need
+the interval, `goo_retain/equal_tracks` returns it alongside the tracks in
+one pass over the line breaks. An oversized singleton is clipped on this
+path. The validity interval certifies line membership only. Integer prefix
+rounding conserves pixels but an individual child can lose a pixel as the
+parent grows.
+
+## Compose a layout
+
+Import `goo_app/box`. A [node](box.foil) is a Foil value. A component can
+return a node, accept one as a child or capture its content in a leaf
+measurement function. For example, this column moves the footer down
+when the second action wraps.
+
+```foil
+= save (goo_box/item "save" (goo_retain/rigid 72) 30)
+  cancel (goo_box/item "cancel" (goo_retain/rigid 88) 30)
+  actions (goo_box/wrap "actions" 8 [save cancel]).set_align(./center)
+  footer (goo_box/item "footer" (goo_retain/fluid 0 1) 20)
+  tree (goo_box/pad 12 4 (goo_box/column "form" 10 [actions footer]))
+  plan (goo_box/prepare tree width)
+| goo_box/draw plan x y
+```
+
+* `row` has one line. `wrap` breaks on minimum widths and uses the
+  tallest child in each line. `set_line_gap` changes the gap between
+  lines. `column` uses the same bounded solver vertically. `overlay`
+  shares the parent rectangle in declaration order.
+* `pad` adds symmetric horizontal and vertical insets. Use
+  `set_justify` for start, center, end or between on the main axis and
+  `set_align` for start, center, end or stretch across it. Stretch
+  respects bounds. An explicit `set_height((./some spec))` overrides
+  natural height. If minimums cannot fit, the caller owns clipping.
+* `leaf` accepts a function from inner width to `goo_retain/fit[nat]`.
+  Its value is content height and its interval says which widths can
+  reuse that height. `prepare` assigns widths downward and collects
+  heights upward. Pass the resulting plan to `resize plan next_width`
+  on a width change. Prepare a new tree when content, constraints,
+  ordering or other captured inputs change.
+* `draw` places a plan at its natural height. For a fixed viewport use
+  `place plan x y height 0`. Each frame contains the key, absolute bounds,
+  zero-based line and child frames. Use the same bounds for paint, hit
+  testing and popup anchors. Moving the origin needs only placement.
+* Use unique sibling keys. `goo_box/explain plan ["actions" "cancel"]`
+  returns an optional report at the natural height relative to the root
+  origin. The report includes the resolved rectangle, sizing constraints,
+  measurement and line-break intervals, and child keys. An empty path
+  inspects the root. Inspection builds no persistent lookup table.
+
+## Inherit properties
+
+[Properties](properties.foil) binds named fields and ordered layer indices
+once. Source zero holds defaults. A resolver observes absent overrides and
+stops at the first present value, including zero. Clearing it reveals the
+next layer. [Goo](../goo/skin.foil) uses this for appearance and direction.
+[FORMA](../render/README.md) uses the same resolver for material parameters.
+
 The original Goo file path is a compatibility symlink. Change the canonical source here and run `extras/mounts/petafab-engine/check unit` from the Shrine root. The two drivers use different sets of paint commands. The [stage API](../petafab-engine/API.md) documents the vector subset.

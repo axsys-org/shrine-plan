@@ -5,12 +5,12 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-typedef struct { uint64_t row, keys; } PaintRow;
+typedef struct { uint64_t row, keys, colors; } PaintRow;
 // The native decoder keeps some fields in its existing typed Item. Let
 // the compiler discard reads of members that target does not consume.
 static inline __attribute__((pure)) PaintRow paint_row(uint64_t obj) {
     uint64_t fields=obj?goo_at(obj,0):0;
-    PaintRow r={fields,fields?goo_keys(fields):0};
+    PaintRow r={fields,fields?goo_keys(fields):0,0};
     return r;
 }
 static inline __attribute__((pure)) uint64_t paint_get(PaintRow r,const char* name) {
@@ -52,8 +52,20 @@ static inline __attribute__((pure)) float paint_num(PaintRow r,const char* key,f
     float value=strtof(text,&end);
     return end==text+n?value:NAN;
 }
-static inline __attribute__((pure)) int paint_rgb(PaintRow r,const char* key,int def) {
-    uint64_t v=paint_get(r,key);
+static inline uint64_t paint_alias(PaintRow r,uint64_t v,unsigned family,const char *token) {
+    if (goo_tag(v)!=String) return v;
+    uint64_t name=goo_at(paint_get(r,token),0);
+    uint64_t key=name?name:goo_at(v,0);
+    char text[96];
+    size_t n=goo_text(key,NULL);
+    if (!n || n>=sizeof text || (!name && n!=7)) return v;
+    goo_text(key,text);
+    text[n]=0;
+    uint64_t aliases=goo_at(goo_at(r.colors,name?3:family),0);
+    uint64_t color=goo_lookup(aliases,text,UINT64_MAX);
+    return color?color:v;
+}
+static inline __attribute__((pure)) int paint_rgb(uint64_t v,int def) {
     if(!v) return def;
     if(goo_count(v)==2) return (int)goo_at(v,1);
     uint64_t atom=goo_at(v,0);
@@ -74,12 +86,45 @@ static inline float paint_shift(uint64_t offsets,uint64_t key) {
     if (magnitude>1000000) return 0;
     return goo_at(v,0)?-(float)magnitude:(float)magnitude;
 }
-static inline PaintSpan paint_span(PaintRow r, uint64_t offsets) {
-    float a=paint_shift(offsets,paint_get(r,"fromX"));
-    float b=paint_shift(offsets,paint_get(r,"toX"));
-    PaintSpan span={paint_num(r,"x",0)+a, fmaxf(0,paint_num(r,"w",0)+b-a)};
-    return span;
-}
 #define GOO_EMIT 1
 #include "display-plan.h"
 #undef GOO_EMIT
+
+// Borrow a Foil scope during one decode. Only the numeric identity and
+// geometry may be used for invalidation across calls into Enki.
+typedef struct { unsigned first,id; float edge; uint64_t colors; } PaintScope;
+static inline PaintScope paint_scope(uint64_t value) {
+    PaintRow r=paint_row(value);
+    PaintScope s={(unsigned)paint_num(r,"first",0),(unsigned)paint_num(r,"id",0),
+                  paint_num(r,"edge",0),goo_at(paint_get(r,"colors"),0)};
+    return s;
+}
+static inline uint64_t paint_colors(PaintRow r,PaintScope s) {
+    return s.colors && !paint_bool(paint_get(r,"isolatedTheme"),0)?s.colors:0;
+}
+typedef struct { float x,origin; int field,align; } PaintMirror;
+static inline PaintMirror paint_mirror(PaintRow r,float edge,float x,float w) {
+    uint64_t kind=paint_get(r,"kind");
+    int field=goo_field(kind);
+    float left=goo_mirror(edge,x,w);
+    if (paint_is(kind,"image")) {
+        PaintRow clip=paint_row(paint_get(r,"clip"));
+        float a=paint_num(clip,"x",0), width=paint_num(clip,"w",0);
+        if (clip.row && w>width && x<=a) left=goo_relative(edge,a,width,x);
+    }
+    uint64_t align=field?paint_get(r,"inputAlignment"):0;
+    PaintMirror m={left,field?goo_relative(edge,x,w,0):edge,field,
+                   paint_is(align,"center")?1:paint_is(align,"right")?0:2};
+    return m;
+}
+static inline float paint_line_x(PaintMirror m,float x) {
+    return m.field ? m.origin+x : m.origin-x;
+}
+static inline PaintSpan paint_placed(PaintRow r,uint64_t offsets,int mirror) {
+    float x=paint_num(r,"x",0), w=paint_num(r,"w",0);
+    float a=paint_shift(offsets,paint_get(r,"fromX"));
+    float b=paint_shift(offsets,paint_get(r,"toX"));
+    // Reflect sprites about their visible clip before applying the far anchor.
+    PaintSpan span={mirror?paint_mirror(r,0,x,w).x-b:x+a, fmaxf(0,w+b-a)};
+    return span;
+}

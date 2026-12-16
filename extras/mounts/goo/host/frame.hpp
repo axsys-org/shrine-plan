@@ -9,8 +9,8 @@ int pigment(const auto &j, const char *key, int fallback = -1) {
     require(goo_scene::color(j, key, color, fallback), "Invalid paint");
     return color;
 }
-void move_item(Item &i, float dx, float dy) {
-    if (!dx && !dy) return;
+void move_item(Item &i, float dx, float dy, float dw = 0) {
+    if (!dx && !dy && !dw) return;
     i.x += dx;
     i.y += dy;
     if (i.clip) {
@@ -18,7 +18,7 @@ void move_item(Item &i, float dx, float dy) {
         i.clip->y += dy;
     }
     for (auto &line : i.lines) {
-        line.x += dx;
+        line.x += emitted::goo_label_shift(dx, dw, i.text_end);
         line.baseline += dy;
     }
 }

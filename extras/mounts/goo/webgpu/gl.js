@@ -82,6 +82,7 @@ export async function webglDevice(canvas,slug) {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     const textures = new Set();
     let capacity = 0;
+    let backdrop, snapshotWidth, snapshotHeight;
     const viewport = new Float32Array(4);
 
     function lost() {
@@ -179,6 +180,10 @@ export async function webglDevice(canvas,slug) {
         gl.disable(gl.SCISSOR_TEST);
         gl.clearColor(...clearRGBA);
         gl.clear(gl.COLOR_BUFFER_BIT);
+        if (backdrop && (pw!==snapshotWidth || ph!==snapshotHeight || !frame.runs.some(r=>r.snapshot))) {
+            destroyTexture(backdrop);
+            backdrop=null;
+        }
         if (!frame.runs.length) return;
         viewport[0] = 2 / width;
         viewport[1] = 2 / height;
@@ -216,7 +221,15 @@ export async function webglDevice(canvas,slug) {
                 gl.disable(gl.DEPTH_TEST);
                 continue;
             }
-            gl.bindTexture(gl.TEXTURE_2D, run.image || blankImage);
+            if (run.snapshot) {
+                if (!backdrop) {
+                    backdrop=texture(gl.TEXTURE_2D);
+                    snapshotWidth=pw;
+                    snapshotHeight=ph;
+                    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,pw,ph);
+                } else gl.bindTexture(gl.TEXTURE_2D,backdrop);
+                gl.copyTexSubImage2D(gl.TEXTURE_2D,0,0,0,0,0,pw,ph);
+            } else gl.bindTexture(gl.TEXTURE_2D, run.image || blankImage);
             // WebGL 2 has no base-instance argument. Offset the instance attributes
             // to this draw's first record; the buffer upload stays shared by all runs.
             const base = run.start * QUAD_BYTES;

@@ -49,9 +49,10 @@ static void shrine_roots(pl_root_visit visit, void *gc, void *ctx) {
     for (size_t i = 0; i < r->count; ++i) {
         ShrinePort *p = r->ports[i];
         if (!p) continue;
-        visit(&p->reply, gc);
-        visit(&p->current, gc);
-        for (Publication *v = p->first; v; v = v->next) visit(&v->value, gc);
+        pl_visit_delivery(visit, gc, PL_ROOT_REPLY, &p->reply);
+        pl_visit_delivery(visit, gc, PL_ROOT_CURRENT, &p->current);
+        for (Publication *v = p->first; v; v = v->next)
+            pl_visit_delivery(visit, gc, PL_ROOT_QUEUED, &v->value);
     }
     pthread_mutex_unlock(&r->lock);
 }
@@ -88,7 +89,9 @@ static void *shrine_reader(void *ctx) {
                     // Preserve the cut between publications preceding a
                     // synchronous host response and later edits.
                     p->before_reply = p->last;
-                    p->reply = value;
+                    // The passive inbox roots the envelope through the callback.
+                    // Only a synchronous borrower needs it after the next take.
+                    p->reply = p->done ? 0 : value;
                     p->waiting = false;
                     callback = p->done;
                     p->done = NULL;

@@ -1,0 +1,88 @@
+~~ next
+-* '/stdlib/base
+
+ ' A codec is supplied by the reader. Page pins contain data only.
+ ' Fields are consecutive in declaration order, starting at byte zero.
+ + packing
+   + field
+     @ name=str encoding=str bytes=nat
+   + codec
+    !! t
+     @ fields=row[packing/field] write={\ t ^ maybe[nat]} read={\ nat ^ t}
+     + stride
+       \ fmt=packing/codec[t]
+       ^ nat
+       | fmt.fields.fold 0 (\ acc=nat f=packing/field (add acc f.bytes))
+
+ + packed
+  !! t
+   ' A wide page preserves exact values outside the codec's domain.
+   & ,/dense ,/wide[t]
+   + dense
+     @ bytes=nat
+   + wide
+     @ items=row[t]
+   + open
+     \ fmt=packing/codec[t] bytes=nat
+     ^ maybe[packed[t]]
+     ? (or (eq fmt.stride 0) (not (bar/is_bar bytes))) ./none
+     ? (ne (mod (bar/len bytes) fmt.stride) 0) ./none
+     | ./some (./dense bytes)
+   + from_row
+     \ fmt=packing/codec[t] items=row[t]
+     ^ packed[t]
+     = stride fmt.stride
+     ? (eq stride 0) (./wide items)
+     ? (eq items.len 0) (./dense bar/empty)
+     = bits (mul 8 stride)
+       ' Balanced joins bound copying. The sentinel preserves trailing zeros.
+       build
+         \ start=nat count=nat
+         ^ maybe[nat]
+         ? (eq count 1)
+           < raw=_ (fmt..write items.at(start))
+           ? (gt (wid raw) stride) ./none
+           | ./some raw
+         = split (div count 2)
+         < lo=_ (_ start split)
+         < hi=_ (_ (add start split) (sub count split))
+         | ./some (add lo (lsh hi (mul bits split)))
+     > {./some raw=_} (build 0 items.len) (./wide items)
+     | ./dense (add raw (bex (mul bits items.len)))
+   + get
+     \ fmt=packing/codec[t] index=nat p=packed[t]
+     ^ maybe[t]
+     ? p
+       > w=packed/wide[t]
+         ? (ge index w.items.len) ./none
+         | ./some w.items.at(index)
+       > d=packed/dense
+         = stride fmt.stride
+         ? (or (eq stride 0) (ge index (div (bar/len d.bytes) stride))) ./none
+         | ./some (fmt..read (loadvar (mul index stride) stride d.bytes))
+   + row
+     \ fmt=packing/codec[t] p=packed[t]
+     ^ row[t]
+     ? p
+       > w=packed/wide[t] w.items
+       > d=packed/dense
+         = stride fmt.stride
+           count (div (bar/len d.bytes) stride)
+         | (row/range 0 count).map (\ i=nat (fmt..read (loadvar (mul i stride) stride d.bytes)))
+   + put
+     \ fmt=packing/codec[t] index=nat value=t p=packed[t]
+     ^ maybe[packed[t]]
+     < old=_ p.get(fmt index)
+     ? (equal old value) (./some p)
+     = rebuild
+         \ ignored=nat
+         ^ maybe[packed[t]]
+         | ./some (packed/from_row[t] fmt (row/put_at[t] index value p.row(fmt)))
+     > d=packed/dense p (rebuild 0)
+     > {./some raw=_} (fmt..write value) (rebuild 0)
+     = stride fmt.stride
+     ? (gt (wid raw) stride) (rebuild 0)
+     = off (mul index stride)
+       shift (mul 8 off)
+       before (loadvar off stride d.bytes)
+     | ./some (./dense (add (sub d.bytes (lsh before shift)) (lsh raw shift)))

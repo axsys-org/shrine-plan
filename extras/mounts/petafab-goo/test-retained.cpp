@@ -90,6 +90,10 @@ static Json snapshot(const View &view) {
                         i.end_fill,     i.fill_stop,    i.arc_start,   i.arc_end, i.shadow_sigma,
                         i.group,        i.focus_for,    i.tab_entry,   i.keys,    i.accessible_name,
                         i.latest_drag,  i.read_only,    i.maximum,     i.live,    i.placeholder});
+        if (i.effect.mode) {
+            const auto &e = i.effect;
+            rows.back().push_back({e.mode, e.stop, e.angle, e.period, e.width, e.opacity, e.from, e.via, e.to});
+        }
     }
     return {view.modal, view.focus, effects, panes, rows, view.window_keys, view.background};
 }
@@ -496,6 +500,21 @@ static void replay(Frames &frames, bool full) {
     check(view.event(arrow, redraw), "OTP overlong backspace");
     expect_edit(shorter, "65432", 5);
     viewport(1200, 840);
+    visit("effects");
+    check_hit("fx/play");
+    check_hit("fx/word");
+    check(item("fx/play").effect.program == 1 && item("fx/word").effect.program == 1 &&
+        !item("fx/play").effect.ink() && item("fx/word").effect.ink(), "Shared published paint on fill and ink");
+    click("fx/mode/2");
+    click("fx/play");
+    check(item("fx/stage").effect.mode == 3 && item("fx/word").effect.mode == 8 &&
+        item("fx/play").effect.period > 0 && item("fx/word").effect.program == 0 &&
+        item("fx/ring").effect.width > 0, "Shared animated conic ramp and independent outline");
+    viewport(390, 844);
+    send({{"type", "input"}, {"id", "fx/blur"}, {"value", "0"}});
+    check(item("fx/glass").effect.width == 0 && item("fx/word").read_only, "Glass and selectable ink");
+    click("fx/reset");
+    viewport(1200, 840);
     visit("component/button");
     click("component/button/options");
     click("component/button/options/Selected");
@@ -629,6 +648,22 @@ static void replay(Frames &frames, bool full) {
     scroll(chart, 630);
     visit("component/plot");
     check(scroller(chart).offset == 630, "Shared plot scroll position");
+    // Exercise both edges of a stretched label with a local atlas clip,
+    // then reverse the resize. The reference emits absolute paint.
+    visit("component/theme");
+    send({{"type", "combo"}, {"id", "component/theme/theme"}, {"action", "open"}});
+    click("component/theme/choice/11");
+    click("component/theme/apply");
+    visit("component/layout-direction");
+    click("direction/toggle");
+    for (string page : {"component/plot", "component/input", "component/textarea", "component/data-table"}) {
+        visit(page);
+        for (int width : {1001, 1002, 1001, 390, 391}) viewport(width, 720);
+        if (page == "component/textarea")
+            check(item("textarea/main").value == draft, "Appearance change lost the draft");
+    }
+    viewport(1001, 720);
+    scroll("component/data-table/xscroll", 1);
     if (!full) check(frame == frames.size(), "Missing replay frames");
 }
 

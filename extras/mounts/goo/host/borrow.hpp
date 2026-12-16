@@ -6,6 +6,7 @@ namespace emitted {
 struct Borrow {
     Value raw;
     uint64_t keys = UINT64_MAX;
+    Value colors = 0;
     unsigned tag() const { return goo_tag(raw); }
     bool is_array() const { return tag() == Array; }
     bool is_boolean() const { return tag() == Boolean; }
@@ -21,10 +22,13 @@ struct Borrow {
         if (!is_array() || i >= size()) throw std::runtime_error("Invalid Foil row index");
         return {goo_at(payload(), i)};
     }
-    Value lookup(const char *key) const { return is_object() ? goo_lookup(payload(), key, keys) : 0; }
+    Value lookup(const char *key) const {
+        auto v = is_object() ? goo_lookup(payload(), key, keys) : 0;
+        return colors && v ? emitted::goo_color({payload(), keys, colors}, key, v) : v;
+    }
     bool contains(const char *key) const { return lookup(key) != 0; }
     bool paint(Item &out) const {
-        const auto p = emitted::goo_emit({payload(), keys});
+        const auto p = emitted::goo_emit({payload(), keys, colors});
         out.x=p.x; out.y=p.y; out.w=p.w; out.h=p.h; out.size=p.size;
         out.radius=p.radius; out.border=p.border; out.spacing=p.letterSpacing;
         out.fill_opacity=p.fillOpacity; out.fill=p.fill; out.stroke=p.stroke;

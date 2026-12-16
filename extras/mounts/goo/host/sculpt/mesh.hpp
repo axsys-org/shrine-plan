@@ -1,6 +1,7 @@
 #pragma once
 #include "../plan.hpp"
 #include "../petafab/mesh.h"
+#include <atomic>
 #include <string>
 #include <unordered_map>
 
@@ -21,14 +22,24 @@ class Models {
     void* device = nullptr;
     petafab::MeshProbe probe = nullptr;
     static unsigned sample(void*, PinSession*, Value);
+    void start(const std::string& directory);
+    bool sampling = false;
+    const bool local;
+    std::string incoming;
+    std::atomic<bool> delivered{false};
+    std::unique_ptr<GooActor, decltype(&goo_actor_close)> observer{nullptr, goo_actor_close};
 public:
     const unsigned wake;
-    Models();
+    explicit Models(bool windowLocal = false);
     ~Models();
     Model& mount(const std::string& binding, const std::string& directory, const std::string& asset);
     void poll();
+    unsigned sequence = 0;
+    std::string latest;
+    bool request(const std::string& directory, const std::string& command, unsigned id,
+                 unsigned generation, unsigned revision);
     void inspect() { if (runtime) goo_runtime_poll(runtime.get()); }
-    unsigned inspectionWake() const { return wake + 1; }
+    unsigned inspectionWake() const { return local ? wake : wake + 1; }
     void observe(void* context, petafab::MeshProbe read) { device = context; probe = read; }
     std::string evaluate(const std::string& source);
     void collect() { if (runtime) goo_runtime_collect(runtime.get()); }

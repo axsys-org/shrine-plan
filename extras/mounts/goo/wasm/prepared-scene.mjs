@@ -47,7 +47,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
             controls.push(parts.has(item.id)?{...item,parts:parts.get(item.id)}:item);
         }
         return {pin:runtime.pin,entry:runtime.stage?.entry,protocol:runtime.stage?.manifest.protocol,
-            dependencies:runtime.dependencies?.(),
+            dependencies:runtime.dependencies?.(),projection:runtime.dependencies?.('projection'),
             ...viewport,page:scene.page,title:scene.title,focus:scene.focusTarget,controls};
     },(id,type,value)=>dispatch({type,id,value}));
     function project() {

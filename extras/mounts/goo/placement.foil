@@ -333,6 +333,37 @@
  ' Only these closed names enter source. Offsets refer to a window's byte
  ' stream, never to the evaluating heap. Text follows its owning command.
  + goo_packet
+   ' Horizontal reflection operates in the parent's coordinate system.
+   ' A sprite keeps its origin relative to its clip, as does an editor's
+   ' text relative to its field. Normal labels use their far edge.
+   + mirror
+     \ edge=geom/value x=geom/value width=geom/value
+     ^ geom/value
+     | geom/minus edge (geom/plus x width)
+   + relative
+     \ edge=geom/value x=geom/value width=geom/value pos=geom/value
+     ^ geom/value
+     | geom/plus (goo_packet/mirror edge x width) (geom/minus pos x)
+   + projection
+     ^ str
+     = arg geom/argument
+       q str/quote
+       family
+         \ id=nat names=str
+         ^ str
+         = entry (\ key=str (str/cat_all ["if(!strcmp(key," q key q "))return paint_alias(r,v," id.show "," q key "Token" q ");"]))
+         | str/join str/nl (goo_packet/names names).map(entry)
+     | str/join str/nl
+       [(str/cat_all ["static inline float goo_mirror(float x0,float x1,float x2){return "
+         (goo_packet/mirror (arg 0) (arg 1) (arg 2)).expr ";}"])
+        (str/cat_all ["static inline float goo_relative(float x0,float x1,float x2,float x3){return "
+         (goo_packet/relative (arg 0) (arg 1) (arg 2) (arg 3)).expr ";}"])
+        "static inline uint64_t goo_color(PaintRow r,const char* key,uint64_t v){"
+        "if(!v||!r.colors)return v;"
+        (family 0 "fill pressedFill hoverFill") (family 1 "ink hoverInk") (family 2 "stroke focusStroke")
+        "return v;}"
+        (str/cat_all ["static inline int goo_field(uint64_t k){return "
+          (str/join "||" (goo_packet/names "editor input textarea otp-input").map(\ name=str (str/cat_all ["paint_is(k," q name q ")"]))) ";}"])]
    + scalars
      ^ str
      "x y w h size letterSpacing radius border fillOpacity endOpacity fillStop shadowSigma startTurn endTurn topLeft topRight bottomLeft bottomRight rotateTurns lightAngle lightPeriodMs surfaceScale modelPitch modelScale modelFilm"
@@ -354,7 +385,7 @@
      ^ str
      = ink=str "(range?0x828882:((p.flags&(Check|ImageMask))?0x171717:0x273128))"
        default=str (? (eq key "ink") ink (? (eq key "focusStroke") "0x638052" "-1"))
-     | str/cat_all ["p." key "=paint_rgb(r," str/quote key str/quote "," default ");"]
+     | str/cat_all ["p." key "=paint_rgb(goo_color(r," str/quote key str/quote ",paint_get(r," str/quote key str/quote "))," default ");"]
    + choices
      \ source=str names=row[str] fallback=str
      ^ str
@@ -365,15 +396,19 @@
      | str/cat_all [(str/cat_all (row/range 0 names.len).map(match)) fallback]
    + recipe
      ^ str
+     ' A mirrored non-editable label follows the trailing anchor through
+     ' stretch. Editors keep their own alignment inside the viewport.
      = test (\ expr=str (geom/value geom/bias row[nat]/empty expr))
        flag (\ name=str (test (str/cat_all ["((p.flags&" name ")!=0)"])))
        op (goo_display/command (flag "Image") (flag "Check") (flag "Prepared") (flag "Choice") (flag "Range") (flag "Editable"))
        brush (goo_display/brush (test "(p.shadowSigma>0)") (flag "Band") (flag "Arc") (test "(p.endFill>=0)"))
        numbers (goo_packet/names goo_packet/scalars)
        colors (goo_packet/names goo_packet/colors)
+       effects (goo_packet/names "effectProgram effectStop effectAngle effectPeriod effectWidth effectOpacity")
+       tints (goo_packet/names "effectFrom effectVia effectTo")
        ' Bounds and hover affordances also participate in input routing.
        shared (goo_packet/names "x y w h hoverFill hoverInk")
-       private (goo_packet/names "lines font spin textEnd shapeText surfaceInk").weld(numbers).weld(colors)
+       private (goo_packet/names "lines font spin textEnd shapeText surfaceInk effectMode").weld(numbers).weld(colors).weld(effects).weld(tints)
        omit private.filter((\ key=str (? (shared.any((\ name=str (eq name key)))) ./false ./true)))
        q str/quote
        get (\ key=str (str/cat_all ["paint_get(r," q key q ")"]))
@@ -387,13 +422,16 @@
        "typedef struct { unsigned flags, op, brush, lines;"
        (str/cat_all ["float " (str/join "," numbers) ";"])
        (str/cat_all ["int " (str/join "," colors) ";"])
+       (str/cat_all ["float effectMode," (str/join "," effects) "; int " (str/join "," tints) ";"])
        "float cx,cy,cw,ch,half; int face,align,row,curve,spin,highlight,period,mode; } GooPaint;"
        "typedef struct {float x,baseline,width; unsigned bytes;} GooLabel;"
+       "static inline float goo_label_shift(float dx,float dw,int end) { return end ? dx+dw : dx; }"
        "#ifdef GOO_FIELDS"
        (str/cat_all ["static int paint_only(uint64_t name) {return "
          (str/join "||" omit.map(\ key=str (str/cat_all ["named(name," q key q ")"]))) ";}"])
        "#endif"
        "#ifdef GOO_EMIT"
+       goo_packet/projection
        (str/cat_all ["enum {" (goo_text_api/values "=") "};"])
        "static inline GooPaint goo_emit(PaintRow r) { GooPaint p; memset(&p,0,sizeof p);"
        (str/cat_all ["uint64_t kind=" (get "kind") ",style=" (get "style") ",font=" (get "font") ";"])
@@ -416,6 +454,11 @@
        (rule "End" (has "textEnd")) (rule "SurfaceInk|Material" (has "surfaceInk"))
        (str/join str/nl numbers.map(goo_packet/number))
        (str/join str/nl colors.map(goo_packet/tint))
+       (goo_packet/number "effectMode")
+       "if(p.effectMode){"
+       (str/join str/nl effects.map(goo_packet/number))
+       (str/join str/nl tints.map(goo_packet/tint))
+       "if(p.effectMode==9)p.fillOpacity=p.effectOpacity*.001f;}"
        (str/cat_all ["p.op=" op.expr ";p.brush=" brush.expr ";"])
        (str/cat_all ["PaintRow clip=paint_row(" (get "clip") "),spin=paint_row(" (get "spin") "),shimmer=paint_row(" (get "shimmer") ");"])
        (str/cat_all ["p.cx=paint_num(clip," q "x" q ",0);p.cy=paint_num(clip," q "y" q ",0);p.cw=paint_num(clip," q "w" q ",-1);p.ch=paint_num(clip," q "h" q ",-1);"])
@@ -423,6 +466,6 @@
        (str/cat_all ["uint64_t align=" (get "inputAlignment") ";p.align=!align?0:" (match "align" "center") "?1:2;"])
        (str/cat_all ["p.row=paint_num(r," q "documentRow" q ",0);"])
        (str/cat_all ["if(spin.row){uint64_t curve=paint_get(spin," q "curve" q ");p.curve=" (goo_packet/choices "curve" (goo_packet/names "linear ease bounce quint") "-1") ";p.spin=paint_num(spin," q "periodMs" q ",0);}"])
-       (str/cat_all ["if(shimmer.row){p.half=paint_num(shimmer," q "halfWidth" q ",0);p.period=paint_num(shimmer," q "periodMs" q ",0);p.highlight=paint_rgb(shimmer," q "highlight" q ",-1);"])
+       (str/cat_all ["if(shimmer.row){p.half=paint_num(shimmer," q "halfWidth" q ",0);p.period=paint_num(shimmer," q "periodMs" q ",0);p.highlight=paint_rgb(paint_get(shimmer," q "highlight" q "),-1);"])
        (str/cat_all ["p.mode=paint_bool(paint_get(shimmer," q "once" q "),0)+2*paint_bool(paint_get(shimmer," q "reverse" q "),0);}"])
        "return p;}" "#endif" ""]

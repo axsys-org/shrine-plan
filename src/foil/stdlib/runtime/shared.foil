@@ -116,16 +116,31 @@
      \ create={\ str nat nat ^ nat} prompts=row[{\ compiler_services/session str ^ either[str str]}]
        host=nat ignored=nat
      ^ nat
+     | shared/hosted create row[{\ nat nat ^ nat}]/empty prompts host ignored
+   + ticket
+     @ request=shared/request reply=nat
+   + probe
+     \ host=nat req=shared/request
+     ^ nat
+     ? (eq req.action "resources") (shared/publish host 0 ./true 1)
+     | shared/publish host 0 ./true req
+   + hosted
+     ' The optional observer is also a client. It uses its own reply lane
+     ' and never participates in the enumeration it is waiting for.
+     \ create={\ str nat nat ^ nat} observer=row[{\ nat nat ^ nat}]
+       prompts=row[{\ compiler_services/session str ^ either[str str]}] host=nat ignored=nat
+     ^ nat
      = ;console (? prompts.len (Spawn (shared/prompt prompts.at(0))) 0)
-       ;tracer (? prompts.len (Spawn actor/tracer) 0)
+       ;tracer (? (add prompts.len observer.len) (Spawn actor/tracer) 0)
+       client (\ name=str and((ne observer.len 0) eq(name "$memory")))
      ; (? prompts.len (SendCaps console 0 [0 host]) 0)
-     % members=row[shared/binding] row[shared/binding]/empty observing=bool ./false waiting=maybe[nat] ./none
+     % members=row[shared/binding] row[shared/binding]/empty observing=bool ./false waiting=row[shared/ticket] row[shared/ticket]/empty
      = ;{* raw=_ caps=_} (Recv[any] 0)
      ? caps.len
        = req=shared/request raw
          reply caps.at(0)
        ? (or (eq req.action "list") (eq req.action "names"))
-         = names members.filter(\ b=shared/binding b.member.active).map(\ b=shared/binding b.name)
+         = names members.filter(\ b=shared/binding and(b.member.active not(client(b.name)))).map(\ b=shared/binding b.name)
          ; (? (eq req.action "names") (shared/answer reply names) (shared/answer reply (str/join ", " names)))
          | _ members observing waiting
        ' A probe borrows the host thread only for the numeric sample. Keep
@@ -134,11 +149,9 @@
          ? (not observing)
            ; (shared/answer reply 0)
            | _ members observing waiting
-         ? waiting.is_some
-           ; (actor/reply reply (either/err[str any] "inspection in progress"))
-           | _ members observing waiting
-         ; (? (eq req.action "resources") (shared/publish host 0 ./true 1) (shared/publish host 0 ./true req))
-         | _ members observing (./some reply)
+         ' Console and inspector can each have one outstanding request.
+         ; (? waiting.len 0 (shared/probe host req))
+         | _ members observing waiting.snoc((shared/ticket req reply))
        = hits members.filter(\ b=shared/binding and(b.member.active eq(b.name req.name)))
        ? (eq hits.len 0)
          ; (actor/reply reply (either/err[str any] "unknown binding"))
@@ -151,15 +164,19 @@
            | _ members observing waiting
          ; (actor/trace tracer hits.at(0).member peers.at(0).member reply)
          | _ members observing waiting
+       ? (client req.name)
+         ; (actor/reply reply (either/err[str any] "observer only supports tracing"))
+         | _ members observing waiting
        ; (actor/forward hits.at(0).member req reply)
        | _ members observing waiting
      = event=shared/input raw
      ? (eq event.slot 0)
        ? (eq event.name "observe") (_ members ./true waiting)
        ? (eq event.name "resources")
-         > {./some reply=_} waiting (_ members observing waiting)
-         ; (shared/answer reply event.value)
-         | _ members observing ./none
+         ? (eq waiting.len 0) (_ members observing waiting)
+         ; (shared/answer waiting.at(0).reply event.value)
+         ; (? (gt waiting.len 1) (shared/probe host waiting.at(1).request) 0)
+         | _ members observing waiting.drop(1)
        ? (and prompts.len (eq event.name "stdin"))
          = ;reader (Spawn shared/terminal)
          ; (SendCaps reader 0 [console])
@@ -176,7 +193,13 @@
      ? (or (not event.name.len) members.any(\ b=shared/binding eq(b.name event.name)))
        ; (shared/publish host event.slot ./false 0)
        | _ members observing waiting
-     = ;item (actor/mount (create event.name event.slot) event.slot)
-     ; (SendCaps item.handle 0 [host])
+     = watch (client event.name)
+       boot
+         ? watch
+           = start observer.at(0)
+           | start event.slot
+         | create event.name event.slot
+       ;item (actor/mount boot event.slot)
+     ; (SendCaps item.handle 0 (? watch [host 0] [host]))
      ; (Send item.handle event.value)
      | _ (shared/install event.slot (shared/binding event.name item) members) observing waiting

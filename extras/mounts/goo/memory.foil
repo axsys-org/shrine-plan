@@ -1,0 +1,242 @@
+- goo_app/studio
+
++ goo_memory
+  ' A window keeps only scalar samples, an optional baseline and its last explicit trace.
+  + state
+    \ token=str
+    ^ row[str]
+    | goo_form/unpack token ["0,0,0,0,0,0,0,0,0,0" "" "" "" "" "" "" "0" "0" ""]
+  + number
+    \ s=str
+    ^ nat
+    | (nat/parse s).fall(0)
+  + columns
+    \ s=str
+    ^ row[nat]
+    | (str/split_byte 44 s).map(goo_memory/number)
+  + rows
+    \ s=str
+    ^ row[row[nat]]
+    ? (eq s "") []
+    | (str/split_byte 59 s).map(goo_memory/columns)
+  + total
+    \ rows=row[row[nat]] i=nat
+    ^ nat
+    | rows.fold(0 (\ sum=nat r=row[nat] (add sum r.at(i))))
+  + bytes
+    \ n=nat
+    ^ str
+    ? (lt n 1024) n.show.cat(" B")
+    = unit=nat (? (ge n 1048576) 1048576 1024)
+      tenth (div (mul n 10) unit)
+    | str/cat_all [(nat/show (div tenth 10)) "." (nat/show (mod tenth 10)) (? (eq unit 1024) " KiB" " MiB")]
+  + delta
+    \ base=nat now=nat
+    ^ str
+    ? (lt now base) "-".cat((goo_memory/bytes (sub base now)))
+    | "+".cat((goo_memory/bytes (sub now base)))
+  + selected
+    \ f=row[str] rows=row[row[nat]]
+    ^ row[nat]
+    = id (goo_memory/number f.at(1))
+      hits rows.filter(\ r=row[nat] (eq r.at(1) id))
+    ? hits.len hits.at(0)
+    ? rows.len rows.at(0)
+    [0 0 0 0 0 0 0 0 0 0 0 0]
+  + update
+    \ token=str op=str id=str value=str
+    ^ str
+    = f (goo_memory/state token)
+      pack goo_form/pack
+    ? (eq op "memory")
+      ? (eq value "busy") (pack f.put_at(3 "Request in progress"))
+      = parts (str/split_byte 59 value)
+      ? (lt parts.len 3) token
+      = data (str/join ";" parts.drop(2))
+        rows (goo_memory/rows data)
+        now (goo_memory/columns parts.at(0))
+      ? (or (ne now.len 10) rows.any(\ r=row[nat] (ne r.len 12))) token
+      = old (goo_memory/columns f.at(0))
+        elapsed (sub (goo_memory/number id) (goo_memory/number f.at(7)))
+        rate=nat (? (and old.at(0) elapsed) (div (mul 1000 (sub now.at(4) old.at(4))) elapsed) 0)
+        selected (goo_memory/selected f rows).at(1).show
+        point (str/join "," [(nat/show (goo_memory/total rows 2)) (nat/show (goo_memory/total rows 4))
+          now.at(1).show now.at(2).show (nat/show (goo_memory/total rows 6))])
+        prev=row[str] (? (eq f.at(5) "") [] (str/split_byte 59 f.at(5)))
+        history (str/join ";" prev.drop((sub prev.len 31)).snoc(point))
+        next f.put_at(0 parts.at(0)).put_at(1 selected).put_at(5 history).put_at(7 id).put_at(8 rate.show).put_at(9 data)
+        result parts.at(1)
+        reply (goo_memory/columns result)
+      ? (eq result "") (pack next)
+      ? (lt reply.len 3) (pack next.put_at(3 "Actor or trace unavailable"))
+      ? (ne reply.at(1).show selected) (pack next)
+      ? (and (eq reply.at(0) 1) (eq reply.len 16)) (pack next.put_at(2 result).put_at(3 ""))
+      = note=str (? (eq reply.at(0) 2) "Heap trimmed by " "Released ")
+      | pack next.put_at(3 note.cat((goo_memory/bytes reply.at(2))))
+    ? !(eq op "activate") token
+    ? (eq id "memory/live") (pack f.put_at(6 (? (eq f.at(6) "") "pause" "")))
+    ? (eq id "memory/base")
+      = h (str/split_byte 59 f.at(5))
+      | pack f.put_at(4 (? (eq f.at(4) "") h.at(h.len.dec) ""))
+    ? (eq id.slice(0 12) "memory/pick/") (pack f.put_at(1 id.slice(12 id.len)).put_at(3 ""))
+    token
+  + effects
+    \ token=str op=str id=str value=str
+    ^ row[jkv]
+    = f (goo_memory/state token)
+      r (goo_memory/selected f (goo_memory/rows f.at(9)))
+      live (eq f.at(6) "")
+      command
+        \ cmd=str
+        ^ row[jkv]
+        = n goo_paint/n
+          s goo_paint/s
+        [(jkv "capability" (json/obj [(s "kind" "memory") (s "binding" "observer") (s "command" cmd)
+          (n "actor" r.at(1)) (n "generation" r.at(7)) (n "revision" r.at(8))]))]
+      click (\ key=str (and (eq op "activate") (eq id "memory/".cat(key))))
+    ? (or (eq op "view") (eq op "init")) (command "sample")
+    ' Effects receive the pre-event token. Arm the first wake on delivery.
+    ? (click "live") (? live [] (command "sample"))
+    ? (or (click "refresh") (and live (eq op "tick"))) (command "sample")
+    ? (click "trace") (command "trace")
+    ? (click "trim") (command "trim")
+    ? (and (click "release") r.at(11)) (command "release")
+    ? (and live (or (eq op "memory") (ne r.at(1) 0))) [(goo_paint/n "wakeAfterMs" 750)]
+    []
+  + panel
+    \ key=str x=nat y=nat w=nat h=nat fill=str
+    ^ json
+    | goo_paint/box key (goo_paint/bounds x y w h) fill [(goo_paint/n "radius" 12)]
+  + plot
+    \ h=row[row[nat]] i=nat label=str subhead=str ink=str x=nat y=nat w=nat
+    ^ row[json]
+    = text goo_paint/text
+      prefix "memory/plot/".cat(i.show)
+      last h.at(h.len.dec)
+      peak h.fold(1 (\ p=nat r=row[nat] (? (gt p r.at(i)) p r.at(i))))
+      step (div (sub w 22) 32)
+      head=row[json] [(goo_memory/panel prefix x y w 134 "#20293c")
+        (text prefix.cat("/title") label (add x 12) (add y 12) (sub w 18) 12 "goo-Sans620" ink)
+        (text prefix.cat("/used") (goo_memory/bytes last.at(i)) (add x 12) (add y 31) (sub w 18) 19 "goo-Sans620" "#ffffff")
+        (text prefix.cat("/sub") subhead (add x 12) (add y 57) (sub w 18) 12 "goo-Sans550" "#c4ccde")]
+    % j=nat 0 out=row[json] head
+    ? (eq j h.len) out
+    = r h.at(j)
+      bar (add 2 (div (mul 37 r.at(i)) peak))
+      gc (and j (gt r.at(i.inc) h.at(j.dec).at(i.inc)))
+      left (add (add x 12) (mul (add (sub 32 h.len) j) step))
+      top (sub (add y 122) bar)
+    | _ j.inc out.snoc((goo_paint/box prefix.cat("/").cat(j.show) (goo_paint/bounds left top (? (gt step 1) step.dec 1) bar) (? gc "#ffca80" ink) []))
+  + actors
+    \ rows=row[row[nat]] selected=nat x=nat y=nat w=nat
+    ^ row[json]
+    = text goo_paint/text
+      bytes goo_memory/bytes
+    % j=nat 0 out=row[json] []
+    ? (eq j rows.len) out
+    = a rows.at(j)
+      key "memory/pick/".cat(a.at(1).show)
+      label (str/from_atom a.at(0))
+      name=str (? (eq label "observer") "Inspector" label)
+      top (add y (mul j 49))
+      bw=nat (? (gt w 420) 140 (div w 3))
+      pill (goo_studio/pill key name (goo_paint/bounds x top bw 39) (eq selected a.at(1)) .true)
+      l (add x (add 12 bw))
+      wide (ge w 460)
+      info (str/cat_all ["Heap  " (bytes a.at(2)) "    Mail  " a.at(3).show])
+      host (str/cat_all ["CPU  " (bytes a.at(5)) "    GPU  " (bytes a.at(6))])
+      views=str (? (eq a.at(9) 1) "1 view" a.at(9).show.cat(" views"))
+      device=str (? a.at(6) (? a.at(10) "In flight" (? a.at(11) "Idle" views)) "")
+      detail=row[json] [(text key.cat("/status") info l (add top 1) (sub w (sub l x)) 12 "goo-Sans550" "#f1f5ff")
+        (text key.cat("/host") host l (add top 20) (sub w (sub l x)) 12 "goo-Sans550" "#aebbd2")]
+      right=row[json] (? wide [(text key.cat("/gpu") device (sub (add x w) 70) (add top 12) 70 12 "goo-Sans620" "#85edc4")] [])
+    | _ j.inc out.snoc(pill).weld(detail).weld(right)
+  + trace
+    \ trace=str id=nat x=nat y=nat w=nat
+    ^ row[json]
+    = t (goo_memory/columns trace)
+      text goo_paint/text
+    ? !(and (eq t.len 16) (eq t.at(1) id))
+      [(text "memory/hint" "Trace the selected actor to inspect shared roots." x y w 13 "goo-Sans550" "#bdc9dc")]
+    = bytes goo_memory/bytes
+      wide (ge w 420)
+      split (div w 2)
+      col=nat (? wide split w)
+      labels=row[str] ["Reachable" "Exclusive" "Shared" "Other actors" "Host roots" "Compiled code" "Host replies"
+        "Current publication" "Queued publications" "Promotions" "Multiple sources"]
+      width=nat (? t.at(2) (div (mul w t.at(3)) t.at(2)) 0)
+      header=row[json] [(goo_paint/box "memory/shared" (goo_paint/bounds x y w 6) "#90acf8" [])
+        (goo_paint/box "memory/exclusive" (goo_paint/bounds x y width 6) "#85edc4" [])]
+    % j=nat 0 k=nat 0 out=row[json] header
+    ? (eq j labels.len) out
+    = n t.at((add j 2))
+    ? (and (ge j 3) (eq n 0)) (_ j.inc k out)
+    = left (add x (? (and wide (mod k 2)) split 0))
+      top (add y (add 19 (mul 24 (? wide (div k 2) k))))
+      key "memory/line/".cat(j.show)
+      ink=str (? (eq j 1) "#85edc4" (? (eq j 2) "#90acf8" "#e4edff"))
+      line=row[json] [(text key labels.at(j) left top (sub col 78) 12 "goo-Sans550" "#bdc9dc")
+        (text key.cat("/n") (bytes n) (add left (sub col 82)) top 82 12 "goo-Sans620" ink)]
+    | _ j.inc k.inc out.weld(line)
+  + items
+    \ token=str x=nat y=nat w=nat height=nat
+    ^ row[json]
+    = f (goo_memory/state token)
+      s (goo_memory/columns f.at(0))
+      rows (goo_memory/rows f.at(9))
+      text goo_paint/text
+      pill goo_studio/pill
+      l (add x 16)
+      inner (sub w 32)
+      live (eq f.at(6) "")
+    ? (eq rows.len 0)
+      [(goo_memory/panel "memory/stage" x y w 104 "#141b2c")
+       (text "memory/start" "Waiting for the native actor runtime" l (add y 18) inner 14 "goo-Sans620" "#ffffff")
+       (pill "memory/refresh" "Connect" (goo_paint/bounds l (add y 52) 86 32) .true .true)]
+    = h (goo_memory/rows f.at(5))
+      a (goo_memory/selected f rows)
+      base (goo_memory/columns f.at(4))
+      marked (eq base.len 5)
+      wide (ge inner 392)
+      full (ge inner 526)
+      half (div (sub inner 10) 2)
+      bw=nat (? wide half inner)
+      right (add l half.inc)
+      header (add y 14)
+      controls=nat (? full header (add y 46))
+      top (add controls 45)
+      bottom (add top (? wide 148 291))
+      list_y (add bottom 52)
+      actions (add list_y (mul rows.len 49))
+      trace_y (add actions 78)
+      bars (add top (? wide 0 144))
+      pause (nat/show (div s.at(3) 1000))
+      note (str/cat_all ["GC1  " (nat/show (goo_memory/total rows 4)) "   /   GC2  " s.at(2).show "   /   " pause " us pause"])
+      per (goo_memory/bytes (goo_memory/number f.at(8))).cat("/s allocated")
+      diff goo_memory/delta
+      changes=str
+        ? marked
+          | str/cat_all ["Heap " (diff base.at(0) (goo_memory/total rows 2)) "   Store " (diff base.at(2) s.at(1))
+             "   GPU " (diff base.at(4) (goo_memory/total rows 6))]
+        "Amber marks collections"
+      btn (sub (add l inner) 280)
+      btnx=nat (? full btn l)
+      main=row[json] [(goo_memory/panel "memory/stage" x y w (add (sub trace_y y) (? wide 184 296)) "#141b2c")
+       (text "memory/title" "Runtime memory" l (add header 4) inner 18 "goo-Sans620" "#ffffff")
+       (pill "memory/live" (? live "Live" "Paused") (goo_paint/bounds btnx controls 69 31) live .true)
+       (pill "memory/refresh" "Sample" (goo_paint/bounds (add btnx 76) controls 77 31) .false .true)
+       (pill "memory/base" (? marked "Clear baseline" "Set baseline") (goo_paint/bounds (add btnx 160) controls 120 31) marked .true)
+       (text "memory/gc" note l bottom inner 13 "goo-Sans620" "#eef3ff")
+       (text "memory/delta" changes l (add bottom 21) inner 12 "goo-Sans550" "#bac7da")
+       (pill "memory/trace" "Trace" (goo_paint/bounds l actions 71 32) .true .true)
+       (pill "memory/trim" "Trim heap" (goo_paint/bounds (add l 78) actions 92 32) .false .true)
+       (pill "memory/release" "Release GPU" (goo_paint/bounds (add l 177) actions 103 32) .false (ne a.at(11) 0))
+       (text "memory/note" f.at(3) l (add actions 44) inner 13 "goo-Sans620" "#ffca80")]
+      heap (goo_memory/plot h 0 "Actor heaps" "Mounted actors + inspector" "#85edc4" l top bw)
+      shared (goo_memory/plot h 2 "Shared store" per "#a6bdff" (? wide (add right 9) l) bars bw)
+      actors (goo_memory/actors rows a.at(1) l list_y inner)
+      trace (goo_memory/trace f.at(2) a.at(1) l trace_y inner)
+    | main.weld(heap).weld(shared).weld(actors).weld(trace)
+  + story
+    ^ goo_catalog/story
+    | goo_catalog/page "memory" "memory" "Memory" "" goo_memory/update goo_memory/items goo_memory/effects

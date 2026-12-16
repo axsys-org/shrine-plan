@@ -632,9 +632,59 @@ NoGraphicsAPI checkout when upgrading from the single-window driver.
 
 Open **All files** and choose **Inspect** to edit a color on a real prepared item. Compare the two views, apply the change and try the checkbox again. [Save or reuse the variant from Foil](../petafab-goo/README.md#inspect-and-reuse-a-variant).
 
-Browse 49 Base entries, 92 styled entries and seven examples. Search by name or route, filter by collection, or pick a category such as Forms or Overlays. On narrow screens the category picker sits above the results. Ctrl+K (⌘K on macOS) focuses search from a component. Return opens the first match. The index supports the scroll wheel, touch and paging. Back returns to the same part of the list.
+Browse Base, Styled and Examples. Search by name or route, filter by collection, or pick a category such as Forms or Overlays. On narrow screens the category picker sits above the results. Ctrl+K (⌘K on macOS) focuses search from a component. Return opens the first match. The index supports the scroll wheel, touch and paging. Back returns to the same part of the list.
 
 The [Foil registry](catalog_runtime.foil) supplies state, layout, input bindings and effects to both targets. Use [typed components](../petafab-goo/README.md#typed-components) directly or look up a gallery entry with [`goo_library/resolve`](component_library.foil). Each mount owns its state and scopes its bindings and parts. The [component tests](component_tests.foil) mount the same checkbox group twice, tint one copy and dispatch an action to that copy alone.
+
+### Effects
+
+Open **Examples → Effects** or launch `bin/petafab-gallery --page effects`.
+Aurora uses one [Foil color function](../goo-paint/aurora.foil) for the selectable
+word, the Animate button and the background. Drag across Prism to select
+letters. Animate advances the phase and Angle takes manual control.
+Switch to a gradient or drag Blur to zero to reveal the clipped stripes.
+See [publishing a color function](../goo-paint/README.md#publish-a-color-function).
+Rebuild both the atlas renderer and the Foil package after changing the
+display format. Browser builds also need the matching text WASM and shaders.
+
+#### Edit Aurora live
+
+On Linux, run `extras/mounts/goo/bin/petafab-gallery --paint-repl` from
+the Shrine root. This starts the native gallery on Effects and an Eden
+console with the `goo-paint` mount. Enter one expression at a time.
+
+```foil
+(aurora/live (\ p=goo_shader/pixel p.a))
+(aurora/live (\ p=goo_shader/pixel (goo_shader/mix p.c p.b p.x)))
+(aurora/live aurora/original)
+```
+
+The first paints Prism, Animate and the backdrop mint. The second blends
+pink into violet across each surface. The third restores motion when
+Animate is active. Select some letters before a swap to see the selection
+survive. Eden returns `0` when it emits the source. Wait for
+`Paint installed.` before checking the result. Compilation errors leave
+the previous paint active. Closing the gallery or exiting Eden ends the
+session. Edit [aurora.foil](../goo-paint/aurora.foil) to keep a change.
+
+Use trusted local expressions only. The [launcher](host/live-paint) builds
+the [live compiler](host/paint-slang.cpp) on first use. It shares
+`tools/shader_compiler.hpp` in the NoGraphicsAPI checkout with the Vulkan
+compiler that CMake builds for [offline packages](host/build-workspace).
+Both use C++20, the Slang SDK and the SPIRV-Tools development libraries.
+The offline tool also links the optimizer. Neither shader path requires Python.
+Set `PETAFAB_ROOT` to the companion checkout and `SLANG_SDK` to the SDK root
+if the live launcher cannot infer them.
+
+`goo_shader/publish` emits a complete Slang module through Eden’s
+diagnostic stream. The bridge calls libslang directly with separate warm
+sessions for the descriptor heap and buffer variants. It validates both
+in memory and atomically publishes one NGAS package in a private directory.
+The timings printed by the bridge end before pipeline installation.
+Live edits reuse the compiler process.
+The renderer creates a pipeline on a worker, waits for each window’s last
+use of the old pipeline and swaps both views together. Ordinary launches
+have no watcher. This console and the model console (`--eden`) each own stdin.
 
 ### Material Lab
 
@@ -674,6 +724,32 @@ glyph masks after layout, leaving selection, copy and caret stops intact.
 For large display type, glyphs above 96 physical pixels share masks in
 64-pixel increments up to 448 pixels. The renderer scales the mask to the
 requested size and keeps the texture repeat distance independent of type size.
+
+### Memory
+
+Open **Examples → Memory** alongside a model in the same native application.
+
+```sh
+extras/mounts/goo/bin/petafab-gallery --eden --page studio --second memory
+```
+
+With no terminal, use `--share-models` instead of `--eden`. The inspector
+samples the shared model runtime, including its own observer actor. The
+gallery's separate rendering session and process RSS are outside this scope.
+The two plots show the latest 32 samples, each scaled to its own peak.
+Amber marks a change in the GC1 evacuation or GC2 collection count.
+The allocation rate uses shared allocation bytes and elapsed time between
+replies. **Paused** stops automatic samples. **Sample** takes one reading.
+**Set baseline** compares heap, shared store and GPU bytes to that reading.
+
+Pick an actor, including **Inspector**, and choose **Trace** for an
+on-demand GC2 collection. The ownership breakdown stays at that cut until
+you trace again. **Trim heap** asks that actor to run GC1 and shows the
+decrease in used heap bytes. **Release GPU** becomes available for an idle
+bank only. The owner checks generation, revision, views and completion
+again before freeing anything. Reopening the model uploads it from the
+retained host copy. See [memory ownership](../actors/README.md#trace-retention-and-trim-scratch)
+for the Eden queries and counting rules.
 
 ### Terrain Studio
 
@@ -804,8 +880,23 @@ Advances accumulate in font units until the line break or final placement.
 For a control with a fixed height, `goo_type/baseline` returns the baseline
 offset from its top using the Inter cap height.
 
+Use `goo_type/centered face label size bounds` for a single caption, or
+`goo_form/command` for a standard 12 px action with its own binding.
+Both use the advance of the painted face and preserve the full hit box.
+Keep `goo_form/press` for leading labels with a separate icon or accessory.
+
+For a row of controls, assign tracks before placing the text. In
+[Stepper](styled_jz_stepper.foil), each indicator and its wrapped caption
+share a track center. The connector spans the gap between two indicators.
+In [Description List](styled_summaries.foil), `goo_type/measure_lines`
+measures both cells before either is placed. Use `goo_type/paint_lines`
+to draw those lines at their final origin without wrapping them again.
+When drawing a card, measure from the same caption edge used for placement.
+[Bubble](styled_bubble.foil) adds the bottom padding after its final child.
+
 The gallery uses the pinned profile for printable ASCII and the bundled
-Inter fallback for common punctuation. Other widths are estimates. Use the
+Inter fallback for common punctuation. It also knows the advances of the
+bundled reaction symbols. Other fallback widths are estimates. Use the
 [shaped text path](#native-shaped-text) when glyph clusters or direction
 affect placement. The ASCII profile contract stays unchanged.
 
@@ -1289,13 +1380,12 @@ commits the new token and paint together. A declined event goes through
 the ordinary reducer and effects.
 
 When input needs prepared state, use `goo_retain/listening[c]` to bind
-a pair of handlers to the current `c`. Attach the local and optional
-absolute plans to the definition. [TextView](base_reading.foil) can use
-one projector for both.
+a pair of handlers to the current `c`. Attach the program once, as in
+[TextView](base_reading.foil).
 
 ```foil
 = plan (goo_reading/program slug)
-| goo_component/listening plan plan definition
+| goo_component/retained plan definition
 ```
 
 A handler can run only when its owner and public token match. Update
@@ -1305,11 +1395,36 @@ The following render can reuse that frame. [Message Scroller](styled_jz_threads.
 schedules its wake from the new stream state. A cold dispatch uses
 the definition's own callbacks until a frame is available.
 
-For absolute transforms, pass a second projector that accepts the same
-token and emits ungrouped items, or pass `./none` to use the absolute
-painter. The transform is supplied for that call only. The [catalog
-adapter](catalog_runtime.foil) asks the same component API to apply
-theme and right-to-left transforms.
+The [catalog adapter](catalog_runtime.foil) feeds the same mounted program
+to [scoped projection](skin.foil) in every theme and writing direction.
+The program retains original paint, handlers and subscriptions. Foil resolves
+palette aliases when the scope changes. The resident reply carries one
+`paintScope` after the component has prepared its items. It identifies the
+first styled row, the palette and direction, the reflection edge and the
+resolved color tables. Default light LTR and local resets need no packet.
+The [Foil display recipe](placement.foil) applies these rules while decoding
+the original rows. Neither target builds a second tree of styled items.
+
+An appearance change invalidates decoded records. A change of reflection
+edge moves retained groups and invalidates absolute coordinates. Never
+retain a borrowed palette pointer across a call to Enki. Full preparation
+still expands the style in Foil for inspection and comparison tests.
+An RTL group reflects its origin about the container, then reflects child
+coordinates about local zero. The same operation reverses track clips,
+signed displacements and stretch anchors. A clipped sprite's texture
+origin can be negative even when its visible pixels lie inside the group.
+Mirror the visible crop before applying the far anchor. When an item adds
+overrides to a base record, the last width and control kind win.
+
+The shared [property resolver](../goo-paint/properties.foil) observes
+local overrides, the application and defaults in that order. Base stories
+reset both values locally. The direction demo owns its own mirror.
+Use `goo_type/label` with a `goo_type/role` to measure the chosen face
+and size before layout. Chart and Plot supply semantic ink names this way.
+Paint can also specify e.g. `fillToken` or `strokeToken`. Existing paint
+without tokens still uses the original palette mapping. A palette change
+cannot change font metrics. Supply new metric inputs to the component when
+changing a face or size.
 
 [Input Group](styled_input_group.foil) keeps its observation clock while
 a menu or tooltip needs absolute anchors. It releases the local panels
@@ -1365,6 +1480,15 @@ Recompute the tracks on resize. [Sidebar](styled_jz_sidebar.foil) uses
 one set for its cards. [Table](styled_jz_table.foil) shares a set across
 the header and all rows so cells stay aligned when a column wraps.
 
+For nested rows, columns, wrapping groups and overlays, compose
+[`goo_box/node` values](../goo-paint/README.md#compose-a-layout).
+[Notification](styled_jz_notifications.foil) places the selectors and each
+group of commands in a padded column and anchors the menu to the resulting
+field bounds. `goo_type/paragraph_box key face text size leading` supplies
+a measured text leaf with the same line breaks as `paragraph_face`. Retain
+the plan while its declaration is unchanged. Repositioning a measured
+tree does not call the text measurement function.
+
 For a variable-height label, `goo_type/paragraph id text x y width size
 leading ink` returns a `goo_paint/child`. Append `child.items` and advance
 by `child.height`. All lines share one item ID. Use `paragraph_face` with
@@ -1395,7 +1519,9 @@ helpers emit the same two edge slots used by the chart renderer.
 Apply them to children inside the measured group. The direct painter
 continues to emit ordinary absolute items.
 
-Intersect the valid intervals of siblings with `goo_retain/intersect`.
+Intersect two valid intervals with `goo_retain/intersect` or combine a row
+of sibling intervals with `goo_retain/common`. The empty row permits any
+width. Convert each child interval to parent coordinates before combining.
 Use `goo_retain/inset` to lift an interval through padding. The
 `line_count` helper accepts one intrinsic advance per hard line and
 models the integer division used by auto-growing editors. A line exactly
@@ -1403,6 +1529,12 @@ as wide as the usable area starts another row in this model. For
 word wrapping, use the actual accepted and rejected words instead.
 [Typography](typography.foil) exposes this as `goo_type/fit_words` and
 `goo_type/fit_text`. Keep the result only for the same text, font and size.
+Use `goo_type/paragraph_fit` to get both the painted child and its interval.
+The first word on each line sets a lower bound too. When a word splits
+internally, reuse only at the measured width. For a stable set of labels,
+`goo_type/measure_words` stores advances in font units. Apply
+`goo_type/advance` at the current pixel size. It checks the label at the
+requested index and measures a replacement if the label has changed.
 If the child receives a fraction of the available width, lift both
 thresholds through that fraction with `goo_retain/scaled`. For example,
 [Message Scroller](styled_jz_threads.foil) gives outgoing messages
@@ -1442,8 +1574,7 @@ measure the child, including after many consecutive one-pixel changes.
 The same offsets move paint and hit bounds. Below the declared minimum
 width, placement receives an empty row of shapes. Use the ordinary
 painter there to handle clamped coordinates. The graph remains mounted.
-Switching between a section graph and the absolute paint used by theme
-or direction overrides requires a fresh scope when their ports differ.
+Palette and direction changes leave the section graph mounted.
 
 [Settings](styled_settings.foil) uses a custom placement function.
 Its navigation depends on toolbar wrapping and sidebar width. Each
@@ -1491,10 +1622,22 @@ plus any overscan and keep drafts in the model. The
 [component tests](component_tests.foil) show a collection in a clipped
 viewport, including reordering, editing and removal.
 
+For uniform rows, `goo_retain/coverage pitch count end` gives the exclusive
+prepared row index and the interval of viewport ends that reuse it.
+At a 384 px end with 32 px rows and enough data, prepare rows 0 through 12.
+Only rows 0 through 11 are visible. [Data Table](styled_stocks.foil)
+keeps row 12 ready for the next pixel. Compute visibility and clipping
+from the actual viewport so an offscreen row has no active controls.
+
 For known keys, `goo_retain/fixed` specializes the collection at publication.
 It emits a measured section per name. [Questionnaire](styled_jz_questionnaire.foil)
 uses this form so Eden can still address `/gov/goo/questions/section/main`
 and siblings independently. Only the open dialog observes the original height.
+Each section combines its paragraph, inset and action-row intervals.
+Within that range, `goo_retain/arrange` moves the edges of the retained
+items. A change from 660 to 659 px can move controls without measuring
+any text. Compare the placed items with the full painter when testing
+this path, since two equivalent frames can use different local origins.
 
 Use `goo_retain/overlay` for an optional layer with its own reader and
 painter. The reader must cover every input used to draw the layer beyond
@@ -1571,12 +1714,12 @@ grids. A different month or size replaces the grid. The same calendar
 projection serves Date Picker, Form and Layers. The host owns placement,
 clipping and dismissal. Closing the popup releases its day paint.
 
-The [resident stage](../petafab-goo/catalog.foil) applies the theme and
-writing direction to mounted output. Specialized producers can still
-fall back to full projection, as do saved inspector variants. A producer
-that manages its own cache can expose its final paint as a leaf. Its
-reported revisions describe that boundary only. An overlay that replaces
-a definition's paint function must also replace or clear its plan.
+Use `goo_component/decorate` to transform final items on both full and
+retained paints. Named part overlays and `goo_variant/project` compose
+their decorations in order and keep the underlying cache unstyled.
+The catalog's interactive inspector still uses full projection for its
+address and stale-value checks. A producer that manages its own cache
+can expose final paint as a leaf. Its revisions describe that boundary only.
 
 | Use | Example | What can stay retained |
 | --- | --- | --- |

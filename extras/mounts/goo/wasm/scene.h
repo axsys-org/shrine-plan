@@ -26,11 +26,19 @@ static bool named(pl_val v, const char *name) {
 #include "paint-stream.h"
 #undef GOO_FIELDS
 
+// A copied command can move without visiting the PLAN fields again. Keep
+// only numeric placement, relative to the first projection of this group.
+typedef struct { unsigned offset; float x,cx,cy,cw,ch; } Record;
+
 // Group coordinates are local. A table band adds a shared track layout
 // to this same transform. Never mutate the retained children to place them.
 typedef struct {
     float x, y, start, width;
     pl_val clip, pane, suffix, offsets;
+    PaintScope scope;
+    PaintMirror line;
+    bool grouped;
+    Record *record;
 } Placement;
 enum Context { Plain, Scene, Items, Item, Templates, Lines, Line, RootItems };
 static Ref visit(pl_val v, enum Context context, const Placement *at, int mode);
@@ -49,7 +57,7 @@ static struct Span {
     unsigned origin;
     // Child command offsets are relative to the group. A longer label
     // earlier in the stream can move the group without changing its bytes.
-    unsigned *records;
+    Record *records;
     unsigned column, line;
     float x, y, start, width;
 } *spans;
@@ -86,10 +94,11 @@ static void replay(struct Span *span) {
 // Root indices address the traced previous reply. Inline labels move
 // with their record. A filter can own several different paint offsets,
 // so rebuild it on relocation. Only the first span contains defaults.
-static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index) {
+static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index, const Placement *at) {
     unsigned slot=next_span();
     struct Span *span=spans+slot;
-    if (slot<held && span->flat && span->row==index &&
+    float edge=at?at->scope.edge:0;
+    if (slot<held && span->x==edge && span->flat && span->row==index &&
         previous && item==goo_at(previous,index) &&
         (span->begin==used || (used && span->begin && !paint_get(paint_row(item),"retainedFilter")))) {
         replay(span);
@@ -97,10 +106,10 @@ static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index) {
     } else {
         unsigned begin=used;
         Ref one=value(Array,0);
-        push(one,visit(item,Item,NULL,1));
+        push(one,visit(item,Item,at,1));
         __builtin_wasm_table_set(templates,slot,one);
         if (slot<held) free(span->records);
-        *span=(struct Span){.row=index,.begin=begin,.end=used,.flat=true,.origin=begin};
+        *span=(struct Span){.row=index,.begin=begin,.end=used,.flat=true,.origin=begin,.x=edge};
     }
     Ref node=copy(__builtin_wasm_table_get(templates,slot),0);
     if (span->begin!=span->origin) put(node,literal("paintAt"),value(Number,span->begin));
@@ -131,8 +140,8 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
     unsigned slot=next_span();
     struct Span *cached=spans+slot;
     bool hit=false, refit=false, rebind=false;
-    if (slot<held && !cached->flat && cached->x==p.x && cached->y==p.y &&
-        cached->start==p.start && cached->width==p.width &&
+    if (slot<held && !cached->flat && (cached->records || (cached->x==p.x && cached->start==p.start)) && cached->y==p.y &&
+        cached->width==p.width &&
         (cached->begin==used || (cached->begin && used && cached->records))) {
         PaintRow before=paint_row(goo_at(old,cached->row));
         pl_val shifts=goo_at(paint_get(before,"xOffsets"),0);
@@ -143,13 +152,13 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
             (!!p.offsets==!!shifts) && (!!p.clip==!!paint_get(before,"clip")) &&
             pl_nat_eq(goo_at(p.pane,0),goo_at(paint_get(before,"pane"),0));
         rebind=hit && !pl_nat_eq(goo_at(p.suffix,0),goo_at(paint_get(before,"bindingSuffix"),0));
-        refit=hit && !same_offsets(p.offsets,shifts);
+        refit=hit && p.offsets && (cached->x!=p.x || !same_offsets(p.offsets,shifts));
     }
     if (!hit) {
         unsigned begin=used;
         Ref batch=value(Array,0);
         if (slot<held) free(cached->records);
-        unsigned *records=malloc(goo_count(row)*sizeof(unsigned));
+        Record *records=malloc(goo_count(row)*sizeof *records);
         for (unsigned i=0;i<goo_count(row);++i) {
             pl_val child=goo_at(row,i);
             // A nested filter owns additional command offsets.
@@ -157,7 +166,8 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
                 free(records);
                 records=NULL;
             }
-            if (records) records[i]=used-begin;
+            p.record=records?records+i:NULL;
+            if (p.record) p.record->offset=used-begin;
             push(batch,visit(child,Item,&p,1));
         }
         __builtin_wasm_table_set(templates,slot,batch);
@@ -166,6 +176,7 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
         reused+=goo_count(row);
         replay(cached);
         cached->row=index;
+        if (refit) cached->x=p.x;
         cached->column=column;
         cached->line=line;
         // Keep the projected template in sync with the rooted Foil row.
@@ -180,15 +191,20 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
                     if (base) put(node,literal("bindingId"),join(string_ref(base),string_ref(goo_at(p.suffix,0))));
                 }
                 if (!refit) { push(next,node); continue; }
-                PaintSpan span=paint_span(item,p.offsets);
+                PaintSpan span=paint_placed(item,p.offsets,p.scope.id&1);
                 // An item's own clip moves with its leading edge. Resolve
                 // from the original row to avoid drift on a reversed resize.
                 pl_val own=p.clip ? 0 : paint_get(item,"clip");
                 if (own) {
                     PaintRow c=paint_row(own);
-                    float dx=p.x+span.x-paint_num(item,"x",0);
+                    float x=paint_num(item,"x",0),cx=paint_num(c,"x",0);
+                    if (p.scope.id&1) {
+                        x=paint_mirror(item,0,x,paint_num(item,"w",0)).x;
+                        cx=goo_mirror(0,cx,paint_num(c,"w",0));
+                    }
+                    float dx=p.x+span.x-x;
                     put(node,literal("clip"),placed_clip(
-                        paint_num(c,"x",0)+dx,paint_num(c,"y",0)+p.y,
+                        cx+dx,paint_num(c,"y",0)+p.y,
                         paint_num(c,"w",0),paint_num(c,"h",0)));
                 }
                 put(node,literal("x"),value(Number,p.x+span.x));
@@ -202,6 +218,10 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
     // A plain group preserves its children's individual clips. Only a
     // shared viewport needs projection onto each returned host object.
     Ref clip=p.clip ? visit(p.clip,Plain,NULL,1) : __builtin_wasm_ref_null_extern();
+    if (p.clip && (p.scope.id&1) && !p.width) {
+        PaintRow c=paint_row(p.clip);
+        put(clip,literal("x"),value(Number,goo_mirror(p.scope.edge,paint_num(c,"x",0),paint_num(c,"w",0))));
+    }
     if (p.clip && p.width>0) {
         put(clip,literal("x"),value(Number,p.start));
         put(clip,literal("w"),value(Number,p.width));
@@ -209,30 +229,43 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
     for (unsigned i=0;i<goo_count(row);++i) {
         Ref node=copy(batch,i);
         if (cached->origin!=cached->begin)
-            put(node,literal("paintAt"),value(Number,cached->begin+cached->records[i]));
+            put(node,literal("paintAt"),value(Number,cached->begin+cached->records[i].offset));
+        // Translation leaves the immutable template and byte stream alone.
+        // A track crops at its own edge even when its contents move farther.
+        if (hit && !p.offsets && cached->records && (cached->x!=p.x || cached->start!=p.start)) {
+            Record r=cached->records[i];
+            float dx=p.x-cached->x;
+            put(node,literal("x"),value(Number,r.x+dx));
+            if (!p.clip && r.cw>=0)
+                put(node,literal("clip"),placed_clip(p.width?p.start:r.cx+dx,r.cy,r.cw,r.ch));
+        }
         if (p.clip) put(node,literal("clip"),clip);
-        if (hit && (p.clip || p.offsets)) put(node,literal("moved"),value(Boolean,1));
+        if (hit) put(node,literal("moved"),value(Boolean,1));
         push(out,node);
     }
 }
 
-static void mount_row(Ref out, pl_val item, unsigned index, int mode, bool root, pl_val previous) {
+static void mount_row(Ref out, pl_val item, unsigned index, int mode, bool root, pl_val previous, const Placement *style) {
     if (root && previous && item==goo_at(previous,index) &&
         groups<held && spans[groups].flat && spans[groups].row==index) {
-        flat_item(out,item,previous,index);
+        flat_item(out,item,previous,index,style);
         return;
     }
     PaintRow r=paint_row(item);
     pl_val kids=paint_get(r,"children");
     if (!kids) {
-        if (root) return flat_item(out,item,previous,index);
-        push(out,visit(item,Item,NULL,mode));
+        if (root) return flat_item(out,item,previous,index,style);
+        push(out,visit(item,Item,style,mode));
         return;
     }
     pl_val columns=goo_at(kids,0), tracks=goo_at(paint_get(r,"tracks"),0);
     Placement p={paint_num(r,"x",0),paint_num(r,"y",0)-paint_num(r,"offset",0),0,0,
                  paint_get(r,"clip"),paint_get(r,"pane"),paint_get(r,"bindingSuffix"),
                  goo_at(paint_get(r,"xOffsets"),0)};
+    p.grouped=true;
+    if (style) p.scope=style->scope;
+    bool mirror=p.scope.id&1;
+    if (mirror) p.x=p.scope.edge-p.x;
     if (!tracks) {
         if (root) return retained_group(out,columns,p,index,previous,0,0);
         return children(out,columns,&p,mode);
@@ -243,9 +276,10 @@ static void mount_row(Ref out, pl_val item, unsigned index, int mode, bool root,
         for (unsigned j=0;j<goo_count(tracks);++j) {
             PaintRow track=paint_row(goo_at(tracks,j));
             Placement t=p;
-            t.x+=paint_num(track,"x",0);
-            t.start+=p.x+paint_num(track,"start",0);
+            float x=paint_num(track,"x",0), start=paint_num(track,"start",0);
+            t.x+=mirror?-x:x;
             t.width=paint_num(track,"width",0);
+            t.start=mirror?goo_mirror(p.x,start,t.width):p.x+start;
             pl_val rows=goo_at(goo_at(columns,j),0);
             pl_val cells=goo_at(goo_at(rows,row+i),0);
             if (root && goo_count(cells)) retained_group(out,cells,t,index,previous,j+1,row+i);
@@ -271,10 +305,17 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
     case Array: {
         Ref out=value(Array,0);
         bool root=context==RootItems && mode==1 && module.thread->vsp==3;
-        pl_val previous=root ? goo_at(paint_get(paint_row(module.thread->vstack[0]),"items"),0) : 0;
+        PaintRow before=paint_row(root?module.thread->vstack[0]:0);
+        pl_val previous=goo_at(paint_get(before,"items"),0);
+        PaintScope now=at?at->scope:(PaintScope){0};
+        if (root) {
+            PaintScope old=paint_scope(paint_get(before,"paintScope"));
+            if (old.id!=now.id || old.first!=now.first) clear_groups(0);
+        }
         for (unsigned i=0;i<goo_count(arg);++i) {
             pl_val child=goo_at(arg,i);
-            if (context==RootItems || context==Items) mount_row(out,child,i,mode,root,previous);
+            if (context==RootItems || context==Items) mount_row(out,child,i,mode,root,previous,
+                context==RootItems && now.id && i>=now.first?at:NULL);
             else push(out,visit(child,context==Lines?Line:Plain,at,mode));
         }
         return out;
@@ -283,14 +324,45 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
     default: return failed();
     }
     Ref out=value(Object,0);
+    Placement placed;
+    PaintRow r={0};
+    bool mirror=at && (at->scope.id&1);
+    if (context==Scene) {
+        placed=(Placement){.scope=paint_scope(paint_get(paint_row(v),"paintScope"))};
+        at=&placed;
+    }
     if (context==Item) {
-        PaintRow r={arg,goo_keys(arg)};
+        r=(PaintRow){arg,goo_keys(arg),0};
+        if (at) r.colors=paint_colors(r,at->scope);
         GooPaint p=goo_emit(r);
         float dx=at?at->x:0,dy=at?at->y:0;
         if (at) {
+            placed=*at;
+            at=&placed;
+            if (mirror) {
+                float edge=at->grouped?0:at->scope.edge;
+                placed.line=paint_mirror(r,edge,p.x,p.w);
+                p.x=placed.line.x;
+                if (p.cw>=0) p.cx=goo_mirror(edge,p.cx,p.cw);
+                p.flags^=Rtl;
+                put(out,literal("rtl"),value(Boolean,!!(p.flags&Rtl)));
+                put(out,literal("reflectedInput"),value(Boolean,1));
+                if (paint_get(r,"lines")) {
+                    p.flags=(p.flags&~End)|(placed.line.field?0:End);
+                    if (mode!=1) put(out,literal("textEnd"),value(Boolean,!placed.line.field));
+                }
+                if (placed.line.field) {
+                    p.align=placed.line.align;
+                    p.flags|=Shaped;
+                    put(out,literal("inputAlignment"),p.align==1?literal("center"):p.align?literal("right"):literal(""));
+                    if (mode!=1) put(out,literal("shapeText"),value(Boolean,1));
+                }
+            }
             if (at->offsets) {
-                PaintSpan span=paint_span(r,at->offsets);
+                PaintSpan span=paint_placed(r,at->offsets,mirror);
                 dx+=span.x-p.x;
+                float label=goo_label_shift(dx,span.w-p.w,p.flags&End);
+                placed.x=label;
                 p.w=span.w;
                 put(out,literal("w"),value(Number,p.w));
             }
@@ -302,15 +374,19 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
                 PaintRow c=paint_row(at->clip);
                 p.cx=paint_num(c,"x",0); p.cy=paint_num(c,"y",0);
                 p.cw=paint_num(c,"w",0); p.ch=paint_num(c,"h",0);
+                if (mirror) p.cx=goo_mirror(at->scope.edge,p.cx,p.cw);
             } else { p.cx+=dx; p.cy+=dy; }
             if (at->width>0) {p.cx=at->start; p.cw=at->width;}
             if (p.cw>=0) put(out,literal("clip"),placed_clip(p.cx,p.cy,p.cw,p.ch));
         }
-        put(out,literal("paintAt"),value(Number,paint_record(r,p,dx,dy)));
+        if (at && at->record)
+            *at->record=(Record){at->record->offset,p.x,p.cx,p.cy,p.cw,p.ch};
+        put(out,literal("paintAt"),value(Number,paint_record(r,p,at?at->x:dx,dy,mirror?&placed.line:NULL)));
     }
     for (unsigned i=0;i<goo_count(arg);++i) {
         pl_val pair=goo_at(arg,i),key=goo_at(pair,0),child=goo_at(pair,1);
         enum Context next=Plain;
+        if (context==Scene && named(key,"paintScope")) continue;
         if (context==Scene && named(key,"items")) next=RootItems;
         if (context==Templates) {
             if (named(key,"empty")) next=Item;
@@ -318,6 +394,16 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
         }
         if (context==Item) {
             if (mode==1 && paint_only(key)) continue;
+            if (mirror && (named(key,"rtl") || named(key,"reflectedInput") || named(key,"textEnd") ||
+                (at->line.field && (named(key,"inputAlignment") || named(key,"shapeText"))))) continue;
+            if (r.colors && goo_tag(child)==String) {
+                char name[16];
+                size_t length=pl_nat_byte_len(key);
+                if (length<sizeof name) {
+                    goo_text(key,name); name[length]=0;
+                    child=goo_color(r,name,child);
+                }
+            }
             if (at && at->offsets && (named(key,"w") || named(key,"fromX") || named(key,"toX"))) continue;
             if (at && (named(key,"x")||named(key,"y")||named(key,"clip")||
                        (at->pane && named(key,"pane")))) continue;
@@ -330,8 +416,10 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
         }
         if (at && context==Line && (named(key,"x") || named(key,"baseline"))) {
             bool x=named(key,"x");
-            put(out,string_ref(key),value(Number,paint_num((PaintRow){arg,UINT64_MAX},x?"x":"baseline",0)+(x?at->x:at->y)));
-        } else put(out,string_ref(key),visit(child,next,at,mode));
+            float pos=paint_num((PaintRow){arg,UINT64_MAX,0},x?"x":"baseline",0);
+            if (mirror && x) pos=paint_line_x(at->line,pos);
+            put(out,string_ref(key),value(Number,pos+(x?at->x:at->y)));
+        } else put(out,string_ref(key),visit(child,next,next==RootItems || next==Lines?at:NULL,mode));
     }
     return out;
 }

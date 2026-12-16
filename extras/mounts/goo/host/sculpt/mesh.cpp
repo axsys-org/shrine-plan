@@ -318,7 +318,9 @@ public:
     }
 };
 
-Models::Models() : wake(SDL_RegisterEvents(2)) { require(wake, "Missing model wake event"); }
+Models::Models(bool windowLocal) : local(windowLocal), wake(SDL_RegisterEvents(local ? 1 : 2)) {
+    require(wake, "Missing model wake event");
+}
 Models::~Models() = default;
 
 string Models::evaluate(const string& source) {
@@ -367,12 +369,40 @@ unsigned Models::sample(void* context, PinSession* vm, Value request) {
 }
 
 void Models::poll() {
+    // An isolated window has no application-level device event handler.
+    if (local) inspect();
+    if (delivered.exchange(false, std::memory_order_acquire)) {
+        latest = std::move(incoming);
+        ++sequence;
+        sampling = false;
+    }
     for (auto& [_, model] : models) model->poll();
 }
 
-Model& Models::mount(const string& binding, const string& directory, const string& asset) {
-    const bool opening = !runtime;
-    if (opening) {
+bool Models::request(const string& directory, const string& command, unsigned id, unsigned generation, unsigned revision) {
+    if (sampling) return false;
+    start(directory);
+    if (!observer) observer.reset(goo_actor_open(runtime.get(), "$memory", this, nullptr));
+    require(bool(observer), "Cannot open the memory observer");
+    PinSession* vm = goo_actor_begin(observer.get());
+    goo_str(vm, command.data(), command.size());
+    goo_nat(vm, id);
+    goo_nat(vm, generation);
+    goo_nat(vm, revision);
+    sampling = true;
+    goo_actor_send(observer.get(), 4, [](void* ctx, Value value) {
+        auto& app = *static_cast<Models*>(ctx);
+        app.incoming = text(value);
+        app.delivered.store(true, std::memory_order_release);
+        SDL_Event event{};
+        event.type = app.wake;
+        SDL_PushEvent(&event);
+    });
+    return true;
+}
+
+void Models::start(const string& directory) {
+    if (!runtime) {
         size_t size = 0;
         const auto path = directory.empty() ? "viewport.p6" : directory + "/viewport.p6";
         std::unique_ptr<void, decltype(&SDL_free)> bytes(SDL_LoadFile(path.c_str(), &size), SDL_free);
@@ -384,12 +414,16 @@ Model& Models::mount(const string& binding, const string& directory, const strin
             event.type = static_cast<Models*>(ctx)->inspectionWake();
             SDL_PushEvent(&event);
         });
+        if (SDL_getenv("GOO_EDEN_STDIN"))
+            require(text(goo_runtime_eval(runtime.get(), nullptr)) == "ready", "Build the gallery with Eden enabled");
     }
+}
+
+Model& Models::mount(const string& binding, const string& directory, const string& asset) {
+    start(directory);
     auto& slot = models[binding];
     if (!slot) slot = std::make_unique<Model>(runtime.get(), binding, wake, directory, asset);
     require(slot->matches(asset), "Cannot change the asset of a bound model");
-    if (opening && SDL_getenv("GOO_EDEN_STDIN"))
-        require(text(goo_runtime_eval(runtime.get(), nullptr)) == "ready", "Build the gallery with Eden enabled");
     return *slot;
 }
 

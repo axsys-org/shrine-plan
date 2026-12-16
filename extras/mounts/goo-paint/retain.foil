@@ -61,6 +61,22 @@
    + fit
      ! t
      @ widths=goo_retain/widths value=t
+   + common
+     ' Siblings measured at the same width can be placed together until
+     ' the first child reaches a different layout decision.
+     \ spans=row[goo_retain/widths]
+     ^ goo_retain/widths
+     | spans.fold(goo_retain/any_width goo_retain/intersect)
+   ' Reserve the last intersecting cell, including a cell whose leading
+   ' edge is exactly at the viewport end. Visibility stays half-open.
+   + coverage
+     \ pitch=nat limit=nat end=nat
+     ^ goo_retain/fit[nat]
+     ? (not pitch) (goo_retain/fit[nat] goo_retain/any_width 0)
+     = index (div end pitch)
+     ? (ge index limit.dec)
+       | goo_retain/fit[nat] (goo_retain/widths (mul limit.dec pitch) 0) limit
+     | goo_retain/fit[nat] (goo_retain/widths (mul index pitch) (mul index.inc pitch)) index.inc
    + reuse
      ! t
      \ prior=maybe[goo_retain/fit[t]] width=nat measure={\ nat ^ goo_retain/fit[t]}
@@ -68,47 +84,177 @@
      > {./some cached=_} prior (measure width)
      ? (goo_retain/allows cached.widths width) cached
      | measure width
-   ' Break on the first track that cannot keep its intrinsic minimum.
-   ' Share the remaining pixels across the tracks in each line. Offsets
-   ' and line numbers are independent of height, origin and paint.
+   ' Main-axis sizing is identical for rows and columns. Zero maximum is
+   ' unbounded. A frozen item has no weight in the next distribution.
+   + flex
+     @ minimum=nat basis=nat maximum=nat grow=nat shrink=nat
+   + rigid
+     \ size=nat
+     ^ goo_retain/flex
+     | goo_retain/flex size size size 0 0
+   + fluid
+     \ minimum=nat weight=nat
+     ^ goo_retain/flex
+     | goo_retain/flex minimum minimum 0 weight 1
+   + clamp
+     \ f=goo_retain/flex size=nat
+     ^ nat
+     = capped (? (and f.maximum (gt size f.maximum)) f.maximum size)
+     ? (lt capped f.minimum) f.minimum capped
+   + distribute
+     ' Compare exact shares against each limit before assigning pixels.
+     ' Only frozen children move on a retry. Round the final prefix once.
+     \ available=nat specs=row[goo_retain/flex]
+     ^ row[nat]
+     = basis specs.map(\ f=goo_retain/flex (goo_retain/clamp f f.basis))
+       sum (\ values=row[nat] values.fold(0 (\ a=nat b=nat (add a b))))
+       total (sum basis)
+       more (ge available total)
+       distance (add (sub available total) (sub total available))
+       index (row/range 0 specs.len)
+     % sizes=row[nat] basis left=nat distance
+     ^ row[nat]
+     ? (not left) sizes
+     =   weight
+       \ i=nat
+       ^ nat
+       = f specs.at(i)
+         w sizes.at(i)
+       ? more (? (and f.maximum (ge w f.maximum)) 0 f.grow)
+       ? (le w f.minimum) 0 (mul f.shrink basis.at(i))
+     = weights index.map(weight)
+       mass (sum weights)
+     ? (not mass) sizes
+     =   binds
+       \ i=nat
+       ^ bool
+       = f specs.at(i)
+         w sizes.at(i)
+         room (? more (sub f.maximum w) (sub w f.minimum))
+       ? (and more (not f.maximum)) ./false
+       | gt (mul left weights.at(i)) (mul room mass)
+     ? index.any(binds)
+       = freeze
+           \ i=nat
+           ^ nat
+           ? (not (binds i)) sizes.at(i)
+           = f specs.at(i)
+           ? more f.maximum f.minimum
+         frozen index.map(freeze)
+         total (sum frozen)
+       | _ frozen (? more (sub available total) (sub total available))
+     % i=nat 0 used=nat 0 assigned=nat 0 out=list[nat] ./nil
+     ^ row[nat]
+     ? (eq i specs.len) out.row.rev
+     = n (add used weights.at(i))
+       edge (div (mul left n) mass)
+       step (sub edge assigned)
+       w sizes.at(i)
+       value (? more (add w step) (sub w step))
+     | _ i.inc n edge (list/cons[nat] value out)
    + track
      @ x=nat w=nat line=nat
+   + justify
+     & ,/start ,/center ,/end ,/between
+     + start
+       @
+     + center
+       @
+     + end
+       @
+     + between
+       @
+   + arrange_line
+     \ width=nat gap=nat alignment=goo_retain/justify specs=row[goo_retain/flex] line=nat
+     ^ row[goo_retain/track]
+     ? (not specs.len) row[goo_retain/track]/empty
+     = available (sub width (mul gap specs.len.dec))
+       sizes (goo_retain/distribute available specs)
+       extra (sub available sizes.fold(0 (\ a=nat b=nat (add a b))))
+       inset
+         \ i=nat
+         ^ nat
+         ? alignment
+          > ./center (div extra 2)
+          > ./end extra
+          > ./between (? specs.len.dec (div (mul extra i) specs.len.dec) 0)
+         0
+     % i=nat 0 x=nat 0 out=list[goo_retain/track] ./nil
+     ^ row[goo_retain/track]
+     ? (eq i specs.len) out.row.rev
+     = w sizes.at(i)
+       item (goo_retain/track (add x (inset i)) w line)
+     | _ i.inc (add x (add w gap)) (list/cons[goo_retain/track] item out)
+   ' Only a second or later item requires a minimum line width. A first
+   ' child always gets its own line, even if the parent must clip it.
+   + run_line
+     @ start=nat spare=nat
+   + breaks
+     \ gap=nat minima=row[nat] width=nat
+     ^ goo_retain/fit[list[goo_retain/run_line]]
+     ? (not minima.len) (goo_retain/fit[list[goo_retain/run_line]] goo_retain/any_width ./nil)
+     % i=nat 1 first=nat 0 used=nat minima.at(0) low=nat 0 high=nat 0 lines=list[goo_retain/run_line] ./nil
+     ^ goo_retain/fit[list[goo_retain/run_line]]
+     = close (list/cons[goo_retain/run_line] (goo_retain/run_line first (sub width used)) lines)
+     ? (eq i minima.len)
+       | goo_retain/fit[list[goo_retain/run_line]] (goo_retain/widths low high) close
+     = size minima.at(i)
+       need (add (add used gap) size)
+     ? (gt need width)
+       | _ i.inc i size low (? (and high (lt high need)) high need) close
+     | _ i.inc first need (? (gt need low) need low) high lines
+   + wrap
+     ' The fit certifies line membership only. End indices are exclusive.
+     \ gap=nat minima=row[nat] width=nat
+     ^ goo_retain/fit[row[nat]]
+     = rows (goo_retain/breaks gap minima width)
+     % lines=list[goo_retain/run_line] rows.value end=nat minima.len ends=list[nat] ./nil
+     ^ goo_retain/fit[row[nat]]
+     ? lines.is_nil (goo_retain/fit[row[nat]] rows.widths ends.row)
+     | _ lines.tail lines.head.start (list/cons[nat] end ends)
+   + layout
+     \ width=nat gap=nat alignment=goo_retain/justify specs=row[goo_retain/flex] ends=row[nat]
+     ^ row[goo_retain/track]
+     =   line
+       \ i=nat
+       = from (? i ends.at(i.dec) 0)
+       | goo_retain/arrange_line width gap alignment (row/range from ends.at(i)).map(\ j=nat specs.at(j)) i
+     | row/bind[nat goo_retain/track] line (row/range 0 ends.len)
+   + equal_tracks
+     ' Lines arrive last first. Allocate backwards from the right edge
+     ' to produce declaration order without a second output traversal.
+     \ width=nat gap=nat minima=row[nat]
+     ^ goo_retain/fit[row[goo_retain/track]]
+     = plan (goo_retain/breaks gap minima width)
+     % lines=list[goo_retain/run_line] plan.value n=nat plan.value.len end=nat minima.len out=list[goo_retain/track] ./nil
+     ^ goo_retain/fit[row[goo_retain/track]]
+     ? lines.is_nil (goo_retain/fit[row[goo_retain/track]] plan.widths out.row)
+     = first lines.head.start
+       extra lines.head.spare
+       count (sub end first)
+       line n.dec
+       cells
+         % j=nat end right=nat width assigned=nat extra acc=list[goo_retain/track] out
+         ^ list[goo_retain/track]
+         ? (eq j first) acc
+         = k j.dec
+           share (div (mul extra (sub k first)) count)
+           left (sub right (add minima.at(k) (sub assigned share)))
+           cell (goo_retain/track left (sub right left) line)
+         | _ k (sub left gap) share (list/cons[goo_retain/track] cell acc)
+     | _ lines.tail line first cells
    + tracks
      \ width=nat gap=nat minima=row[nat]
      ^ row[goo_retain/track]
-     % i=nat 0 start=nat 0 used=nat 0 line=nat 0 out=list[goo_retain/track] ./nil
-     ^ row[goo_retain/track]
-     ? (eq start minima.len) out.row.rev
-     = first (eq i start)
-       end (eq i minima.len)
-       need (add (add used (? first 0 gap)) (? end 0 minima.at(i)))
-     ? (and (not end) (or first (le need width))) (_ i.inc start need line out)
-     = extra (sub width used)
-       count (sub i start)
-       next
-         % j=nat start left=nat 0 assigned=nat 0 cells=list[goo_retain/track] out
-         ^ list[goo_retain/track]
-         ? (eq j i) cells
-         = share (div (mul extra (sub j.inc start)) count)
-           w (add minima.at(j) (sub share assigned))
-           clipped (? (gt w width) width w)
-         | _ j.inc (add (add left clipped) gap) share (list/cons[goo_retain/track] (goo_retain/track left clipped line) cells)
-     | _ i i 0 line.inc next
+     | (goo_retain/equal_tracks width gap minima).value
    ' A left-aligned strip wraps before a child that no longer fits.
    ' A clipped child is continuously sized. Otherwise the largest row
    ' and smallest rejected extension certify the whole arrangement.
    + strip
      \ widths=row[nat] gap=nat width=nat
      ^ goo_retain/widths
-     % i=nat 0 x=nat 0 span=goo_retain/widths goo_retain/any_width
-     ^ goo_retain/widths
-     ? (eq i widths.len) span
-     = w widths.at(i)
-       end (add x w)
-     ? (gt w width) (goo_retain/exact width)
-     ? (gt end width)
-       | _ i.inc (add w gap) (goo_retain/require_width (goo_retain/below span end) w)
-     | _ i.inc (add end gap) (goo_retain/require_width span end)
+     ? widths.any(\ w=nat (gt w width)) (goo_retain/exact width)
+     | (goo_retain/wrap gap widths width).widths
    ' The intrinsic advance of each hard line is independent of the
    ' viewport. A soft row starts at each full multiple of the usable
    ' width. For quotient q, the same answer holds for L/(q+1) < w <= L/q.
@@ -240,7 +386,7 @@
    + continuation
      ! a
      @ owner=path handlers=maybe[goo_retain/handlers]
-       resume={\ maybe[a] str goo_paint/bounds maybe[goo_retain/event] {\ row[json] ^ row[json]} ^ maybe[a]}
+       resume={\ maybe[a] str goo_paint/bounds maybe[goo_retain/event] ^ maybe[a]}
    + cache
      @ blocks=row[goo_paint/child] inspection=derived/snapshot items=row[json] token=str area=goo_paint/bounds
        shapes=row[goo_retain/shape] continuation=maybe[goo_retain/continuation[goo_retain/cache]]
@@ -643,7 +789,7 @@
        edges=row[json] [(shift l b) (shift (add l w) (add b old))
          (json/num ./false 0) (shift width basis)]
        more (tracks w)
-       prior (tracks old)
+       prior (? (eq old w) more (tracks old))
      ? (eq more.len 0) edges
      | edges.weld ((row/range 0 more.len).map((\ i=nat (shift (add l more.at(i)) (add b prior.at(i))))))
    + arrange
@@ -694,33 +840,18 @@
    + output
      ! c
      @ state=c token=str items=row[json] inspection=maybe[derived/snapshot]
-   + projector
-     ' An outer transform belongs to this paint only. Compare final items
-     ' for the leaf revision and keep the transform out of the closure.
-     @ owner=path run={\ maybe[goo_retain/cache] str goo_paint/bounds {\ row[json] ^ row[json]} ^ maybe[goo_retain/cache]}
-   + unchanged
-     \ items=row[json]
-     ^ row[json]
-     items
-   + local
-     \ plan=maybe[goo_retain/projector]
-     ^ maybe[goo_retain/program]
-     < p=_ plan
-     = run p.run
-     | ./some (goo_retain/program (./some p.owner) (\ prior=maybe[goo_retain/cache] token=str b=goo_paint/bounds (run prior token b goo_retain/unchanged)))
    + advance
      ! c
      \ owner=path listen={\ c ^ maybe[goo_retain/handlers]} leaf=goo_retain/factory[goo_retain/surface]
        step={\ maybe[c] str goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/output[c]]}
        held=maybe[c] previous=maybe[goo_retain/cache] token=str area=goo_paint/bounds event=maybe[goo_retain/event]
-       transform={\ row[json] ^ row[json]}
      ^ maybe[goo_retain/cache]
      < result=_ (step held token area event)
      ' Partially apply only the publication constants and fresh typed state.
      ' Never close over previous, the input event or the old continuation.
      = resume (goo_retain/advance[c] owner listen leaf step (./some result.state))
        next (goo_retain/continuation[goo_retain/cache] owner (listen result.state) resume)
-       items (transform result.items)
+       items result.items
        painted=maybe[goo_retain/cache]
          > {./some snapshot=_} result.inspection
            = draw (\ t=str x=nat y=nat w=nat h=nat items)
@@ -733,17 +864,16 @@
      ! c
      \ owner=path step={\ maybe[c] str goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/output[c]]}
      ^ maybe[goo_retain/program]
-     | goo_retain/local
      | goo_retain/listening[c] owner (\ state=c ./none) step
    + listening
      ! c
      \ owner=path listen={\ c ^ maybe[goo_retain/handlers]}
        step={\ maybe[c] str goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/output[c]]}
-     ^ maybe[goo_retain/projector]
+     ^ maybe[goo_retain/program]
      < leaf=_ goo_retain/bounded
      = start (goo_retain/advance[c] owner listen leaf step ./none ./none)
        run
-         \ prior=maybe[goo_retain/cache] token=str area=goo_paint/bounds transform={\ row[json] ^ row[json]}
+         \ prior=maybe[goo_retain/cache] token=str area=goo_paint/bounds
          ^ maybe[goo_retain/cache]
          = choose
              > {./some old=_} prior start
@@ -751,8 +881,8 @@
              ? (not (equal owner current.owner)) start
              = resume current.resume
              | resume prior
-         | choose token area ./none transform
-     | ./some (goo_retain/projector owner run)
+         | choose token area ./none
+     | ./some (goo_retain/program (./some owner) run)
    + passive
      \ prior=maybe[goo_retain/cache] token=str area=goo_paint/bounds op=str id=str value=str
      ^ maybe[goo_retain/cache]
@@ -760,7 +890,7 @@
      < current=_ old.continuation
      ? (not (and (eq old.token token) (equal old.area area))) ./none
      = resume current.resume
-     | resume prior token area (./some (goo_retain/event op id value)) goo_retain/unchanged
+     | resume prior token area (./some (goo_retain/event op id value))
    ' A vertical layout has one semantic key per section. Its bottom edge
    ' is independent of paint. Parent height is never an implicit input.
    + band
@@ -830,7 +960,7 @@
      | goo_paint/bounds left (add area.y top) width (sub area.h top)
    + form
      @ area=goo_paint/bounds values=row[str] size=nat content=goo_paint/bounds
-       section={\ nat nat nat nat ^ goo_paint/child} overlay={\ unit ^ row[json]}
+       section={\ bool nat nat nat nat ^ goo_retain/fit[goo_paint/child]} overlay={\ unit ^ row[json]}
    + flat
      \ form=goo_retain/form count=nat
      ^ row[json]
@@ -840,7 +970,7 @@
      % i=nat 0 y=nat b.y out=row[json] row[json]/empty
      ^ row[json]
      ? (eq i count) out.weld(overlay(./unit))
-     = child (draw i b.x y b.w)
+     = child (draw ./false i b.x y b.w).value
      | _ i.inc (add y child.height) out.weld(child.items)
    + names
      \ root=path names=row[str]

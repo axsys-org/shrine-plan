@@ -176,6 +176,29 @@ as it fills the page. Only opening the mesh requests all ordered pages.
 A stroke replaces only changed point pages and their tree paths. The
 triangle bank stays shared.
 
+### Choose storage by edit frequency
+
+`(sculpt/prepare 0).run` is the interactive default. It keeps editable
+points in row pins and packs the static triangle pages. Use
+`(sculpt/prepare 1).run` to pack both banks when sharing many mostly
+read-only models. Both kernels emit the same initial rows and brush
+patches. A wide brush on compact points must decode and repack each
+changed page. Choose the mode when opening the model. Undo keeps the
+original version and its page representation. The low-level `sculpt/grid` constructor now
+accepts the compact-points flag before the page width and side length.
+
+`paged/build` packs both banks. For an editing workload use
+`paged/create ./false` with the same arguments. The layouts are ordinary
+Foil values available as `mesh_words/point.fields` and `mesh_words/face.fields`.
+Each point stores three signed zigzag payloads, each face three unsigned
+indices. All words are little-endian and 32 bits wide. Use
+`points.get(mesh_words/point index)` for a point and
+`faces.ordered(mesh_words/face)` for a full index export. Low-level
+`bank/checked` takes a page constructor first. `bank/get`, `bank/put` and
+`bank/ordered` take the bank's codec first. Never exchange
+expected pin hashes between storage formats. Reopen the original root or
+obtain a fresh version when converting.
+
 [Sculpt](sculpt.foil) pins a height generator, terrace modifier and lift
 brush. A preview returns the center, target point and radius while retaining
 the current root. On release, `sculpt/stamp` visits the clipped brush area

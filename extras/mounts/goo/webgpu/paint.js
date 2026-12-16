@@ -75,8 +75,8 @@ function displayList(atlas,images) {
         const runs=[], packed=new Float32Array(api.memory.buffer,api.passes(),19*api.passCount());
         for(let p=0;p<packed.length;p+=19) {
             const clip={x:packed[p],y:packed[p+1],w:packed[p+2],h:packed[p+3]}, key=packed[p+6];
-            runs.push(key<0?{clip,mesh:resources[-key],root:packed.subarray(p+7,p+19)}:
-                {clip,start:packed[p+4],count:packed[p+5],image:resources[key]});
+            runs.push(key< -1?{clip,mesh:resources[-key-1],root:packed.subarray(p+7,p+19)}:
+                {clip,start:packed[p+4],count:packed[p+5],image:resources[key],snapshot:key===-1});
         }
         return {count,runs,memory:new Uint8Array(api.memory.buffer,api.batch(),count*80),animated:api.animated()};
     }
@@ -109,7 +109,7 @@ async function webgpuDevice(canvas,retry) {
 async function configureWebGPU(canvas,device) {
     const [vert,frag]=await Promise.all([shader(device,'vertex'),shader(device,'fragment')]);
     const context=canvas.getContext('webgpu'),format=navigator.gpu.getPreferredCanvasFormat();
-    context.configure({device,format,alphaMode:'premultiplied'});
+    context.configure({device,format,alphaMode:'premultiplied',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
     const over={operation:'add',srcFactor:'one',dstFactor:'one-minus-src-alpha'};
     const pipeline=await device.createRenderPipelineAsync({label:'Goobase atlas',layout:'auto',
         vertex:{module:vert,entryPoint:'vertexMain'},fragment:{module:frag,entryPoint:'fragmentMain',
@@ -120,7 +120,7 @@ async function configureWebGPU(canvas,device) {
     const uniform=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
     const sampler=device.createSampler({minFilter:'linear',magFilter:'linear'});
     let storage=null, storageSize=0, bindingAtlas=null;
-    let modelPipeline, depth;
+    let modelPipeline, depth, backdrop;
     const poses=[];
     async function createMesh(vertices,indices) {
         if(!modelPipeline) {
@@ -158,7 +158,12 @@ async function configureWebGPU(canvas,device) {
         if(frame.count) device.queue.writeBuffer(storage,0,frame.memory,0,frame.count*80);
         const encoder=device.createCommandEncoder();
         const [r,g,b,a]=clear;
-        const view=context.getCurrentTexture().createView();
+        const target=context.getCurrentTexture(),view=target.createView();
+        if(backdrop && (backdrop.texture.width!==pw || backdrop.texture.height!==ph || !frame.runs.some(r=>r.snapshot))) {
+            groups.delete(backdrop);
+            backdrop.texture.destroy();
+            backdrop=null;
+        }
         const color={view,loadOp:'load',storeOp:'store'};
         let pass=encoder.beginRenderPass({colorAttachments:[{...color,clearValue:{r,g,b,a},loadOp:'clear'}]});
         let slot=0;
@@ -195,7 +200,17 @@ async function configureWebGPU(canvas,device) {
                 pass.setPipeline(pipeline);
                 continue;
             }
-            const image=run.image||blank;
+            if(run.snapshot) {
+                pass.end();
+                if(!backdrop) {
+                    const texture=device.createTexture({size:[pw,ph],format,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+                    backdrop={texture,view:texture.createView()};
+                }
+                encoder.copyTextureToTexture({texture:target},{texture:backdrop.texture},[pw,ph]);
+                pass=encoder.beginRenderPass({colorAttachments:[color]});
+                pass.setPipeline(pipeline);
+            }
+            const image=run.snapshot?backdrop:run.image||blank;
             if(!groups.has(image)) {
                 const resources=[{buffer:uniform},{buffer:storage},atlas.view,sampler,image.view,sampler,pathView];
                 groups.set(image,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),

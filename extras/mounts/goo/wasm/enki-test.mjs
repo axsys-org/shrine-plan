@@ -284,6 +284,53 @@ try {
     assert.deepEqual(picked.display,restored.display);
     assert.deepEqual(picked.items.map(n=>n.paintAt),restored.items.map(n=>n.paintAt));
   }
+  // A style override must keep the same passive scroll handler and expose
+  // the resolver's current reads, including the local reset on Base pages.
+  {
+    const app=createGalleryInstance({...program,frame},'catalog',undefined,'component/theme');
+    const darkRTL=instance=>{
+      const step=(...args)=>instance.prepare({width:1001,height:720},...args);
+      step();
+      step('combo','component/theme/theme','open');
+      step('activate','component/theme/choice/11');
+      step('activate','component/theme/apply');
+      step('activate','catalog/go/component/layout-direction');
+      step('activate','direction/toggle');
+      const pane=step('activate','catalog/go/component/data-table').items.find(n=>n.id==='component/data-table/xscroll');
+      assert.equal(step('scroll',pane.bindingId,'1').items.find(n=>n.id===pane.id).offset,1);
+      return step;
+    };
+    const step=darkRTL(app);
+    const go=page=>step('activate','catalog/go/'+page);
+    const view=app.dependencies('projection');
+    assert.equal(view.path,'passive');
+    assert.equal(view.rtl,true);
+    assert.equal(view.palette,11);
+    assert.deepEqual(view.style.find(d=>d.slot==='/surface/palette').reads,['/local/palette','/application/palette']);
+    // Translating a mirrored viewport must keep the mounted cells. Compare
+    // the warm path with Foil's absolute layout, including reversed motion.
+    const oracle=createGalleryInstance({...program,query:undefined},'catalog',undefined,'component/theme');
+    const reference=darkRTL(oracle);
+    for (const slug of ['input','button','theme','data-table']) {
+      const page='component/'+slug;
+      go(page);
+      reference('activate','catalog/go/'+page);
+      for (const width of [1002,1001,390,391,390]) {
+        const vp={width,height:720};
+        const actual=app.prepare(vp);
+        if (slug==='data-table' && width>=1001) assert.ok(pin_reused()>100);
+        const expected=oracle.prepare(vp);
+        assert.equal(actual.items.length,expected.items.length,page);
+        for (const [i,{paintAt,moved,...node}] of actual.items.entries())
+          for (const key of Object.keys(node))
+            assert.deepEqual(node[key],expected.items[i][key],page+' '+width+' '+i+' '+key);
+      }
+    }
+    go('base/dialog');
+    const reset=app.dependencies('projection');
+    assert.equal(reset.localReset,true);
+    assert.deepEqual(reset.style.find(d=>d.slot==='/surface/palette').reads,['/local/palette']);
+  }
   // Interleave full projection calls with updates. This exercises both GC
   // roots and forces the record cache to validate across evaluator reentry.
   const pages=['component/chart','component/plot','component/data-table','live-region',

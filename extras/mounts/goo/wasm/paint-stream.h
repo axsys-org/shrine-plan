@@ -49,7 +49,7 @@ static size_t append_record(const GooPaint *p) {
     memcpy(out+8,body,4*n);
     return offset;
 }
-static size_t paint_record(PaintRow r,GooPaint p,float dx,float dy) {
+static size_t paint_record(PaintRow r,GooPaint p,float dx,float dy,const PaintMirror *mirror) {
     uint64_t lines=goo_at(paint_get(r,"lines"),0);
     int field=(p.flags&Editable)!=0;
     p.lines=field?1:goo_count(lines);
@@ -57,7 +57,8 @@ static size_t paint_record(PaintRow r,GooPaint p,float dx,float dy) {
     for(unsigned i=0;i<p.lines;++i) {
         PaintRow line=paint_row(goo_at(lines,i));
         uint64_t atom=goo_at(field?paint_get(r,"placeholder"):paint_get(line,"text"),0);
-        GooLabel l={paint_num(line,"x",NAN)+dx,paint_num(line,"baseline",NAN)+dy,paint_num(line,"width",-1),goo_text(atom,NULL)};
+        float x=paint_num(line,"x",NAN);
+        GooLabel l={(mirror?paint_line_x(*mirror,x):x)+dx,paint_num(line,"baseline",NAN)+dy,paint_num(line,"width",-1),goo_text(atom,NULL)};
         memcpy(append_bytes(sizeof l),&l,sizeof l);
         if(l.bytes) {
             char *dst=append_bytes(l.bytes);

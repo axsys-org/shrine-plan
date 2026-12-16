@@ -119,7 +119,6 @@ static void probe_wake(void *ctx, pl_val ignored) {
 }
 
 void goo_runtime_observe(GooRuntime *r, void *ctx, unsigned (*sample)(void *, PinSession *, pl_val), void (*wake)(void *)) {
-    if (!goo_count(goo_at(goo_at(r->input->entry, 0), 1))) return;
     r->context = ctx;
     r->sample = sample;
     r->wake = wake;

@@ -20,6 +20,9 @@ add_custom_command(OUTPUT indexed.cpp
     DEPENDS indexed.slang indexed.h terrain.h "${CMAKE_BINARY_DIR}/indexed-args.h" VERBATIM)
 set_source_files_properties(indexed.cpp PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter")
 if(ONLY_MESH)
+    NoGraphicsAPI_compile_slang(paints.frag "${CMAKE_BINARY_DIR}/paints.slang" fragmentMain fragment
+        INCLUDE_DIRECTORIES "${PETAFAB_ROOT}/examples/goo_atlas")
+    add_custom_target(gallery-paint DEPENDS paints.frag)
     NoGraphicsAPI_compile_slang(indexed.vert terrain.slang vertexMain vertex DEFINES GOO_INDEXED DEPENDS terrain.h brush.h)
     NoGraphicsAPI_compile_slang(indexed.frag terrain.slang fragmentMain fragment DEFINES GOO_INDEXED DEPENDS terrain.h brush.h)
     add_library(mesh STATIC mesh.cpp indexed.cpp indexed.vert indexed.frag)

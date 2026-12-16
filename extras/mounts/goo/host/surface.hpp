@@ -123,8 +123,10 @@ struct Live : Peer {
     Json answer(const Surface &s, Command &cmd, const Json &request, const Json &args) {
         if (request.at("method") == "describe") {
             auto doc = describe(s);
-            if (gallery && !gallery->fullProjection)
+            if (gallery && !gallery->fullProjection) {
                 doc["dependencies"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "inspect"));
+                doc["projection"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "projection"));
+            }
             if (gallery && gallery->mounted && gallery->meta.at("page") == gallery->meshPage)
                 if (Value value = gallery->mounted->inspect())
                     for (auto &node : project(value)) doc["dependencies"].push_back(std::move(node));
@@ -197,7 +199,7 @@ struct Window {
         string entry = catalog ? "goo_stage/program" : "goo_stage/workspace";
         string pin = open_pin(vm.get(), env("GOO_WORKSPACE_PIN"), entry);
         if (catalog) {
-            if (!shared) local = std::make_unique<Models>();
+            if (!shared) local = std::make_unique<Models>(true);
             gallery = std::make_unique<Gallery>(vm.get(), route, shared ? *shared : *local);
         } else
             workspace = std::make_unique<Host>(vm.get());

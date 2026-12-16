@@ -235,10 +235,9 @@ actor waits for it so the directory can continue routing messages.
 Use this on demand, away from frame preparation. Ordinary captures
 never request this work. The classic collector reports `available = 0`.
 
-GC2 records five paths for this collection only. They are the two
-actors' heaps, their mailboxes including saved results, and all other
-roots. The last group includes host references, store-owned code and
-late weak promotions. For every newly discovered path the collector
+GC2 records paths for this collection only. The summary distinguishes
+two actors' heaps, their mailboxes including saved results, and other
+roots. For every newly discovered path the collector
 propagates that path through the immutable descendants. Each object
 contributes its allocator slot size to one bucket. Only the numeric
 buckets cross into Foil.
@@ -251,6 +250,22 @@ buckets cross into Foil.
 | `shared` | Remaining reachable bytes, including objects held by the host |
 | `with_peer` | Intersection with a distinct second actor, including objects also held elsewhere |
 | `total` | Whole traced store, counting each allocation once |
+
+Use `(memory/causes (memory/explain eden "terrain"))` to break down
+the shared bytes. For a pair trace, this breaks down only the portion
+outside `with_peer`. Each named field counts bytes held through just
+that class in addition to the selected actor. `multiple` counts the
+intersections once. Keep the trace if you want to inspect several
+fields at the same cut.
+
+The trace's `sources` row preserves exact combinations. Add the bits
+for other actors (1), host roots (2), compiled programs (4), synchronous
+host replies (8), current publications (16), queued publications (32)
+and late promotions (64). For example, `trace.sources.at(12)` counts
+objects shared with both compiled programs and host replies, with no
+other outside path. A callback borrows its message from the passive
+inbox. Only a synchronous caller keeps a separate reply root until
+the next request. Older 32-bin traces have no source row.
 
 This measures GC2 slots, excluding private heaps, memory-mapped code,
 external allocations and objects allocated after the cut. Late
@@ -272,7 +287,18 @@ A host can register once with a slot-zero `observe` input. Eden's
 lane. On the owning thread return a slot-zero `resources` input with
 a row of `memory/resource` values. A host without a provider returns
 an empty inventory directly from Foil. The directory keeps the reply
-capability while sampling and continues routing other messages.
+capability while sampling and continues routing other messages. When
+Eden and the live inspector sample concurrently, the directory sends
+the next probe only after answering the previous one.
+
+Applications can opt into a second client with
+`(shared/hosted create [memory/watch])` in place of `(shared/serve create)`.
+The reserved `$memory` binding starts on the host's first request. It
+uses the same directory as the prompt, even without a terminal. It
+samples itself locally to avoid a request to its own mailbox. It is
+excluded from discovery but supports `(memory/explain eden "$memory")`
+once opened. The host receives only scalar data. No PLAN geometry
+or actor handle needs to enter a UI token.
 
 The sample payload is `1`. An explicit `evict` uses a `shared/request`
 on that lane with the owner, generation in `slot` and device revision.

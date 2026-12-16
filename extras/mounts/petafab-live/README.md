@@ -164,6 +164,8 @@ expressions read the latest retained Foil preparation in that window.
 (surface/dependencies (surface/open "goo_stage/program"))
 (surface/explain (surface/open "goo_stage/program") "/sys/goo/geometry")
 (surface/explain (surface/open "goo_stage/program") "/sys/goo/transform")
+(surface/projection (surface/open "goo_stage/program"))
+(surface/explain (surface/open "goo_stage/program") "/surface/palette")
 ```
 
 For a 1001 to 1002 px resize at height 720, the card gets one pixel wider.
@@ -172,6 +174,20 @@ stays fixed. `reads` and `subscribers` come from the mounted graph.
 `updated` indicates a new output revision since the preceding derivation.
 A revision belongs to one mount. Compare snapshots from the same session
 and page, and start again after remounting.
+
+`surface/projection` reports the latest preparation path, continuation
+owner when present, area, palette, direction, local reset and any retained
+shape constraints. Each constraint records the child, measurement basis,
+height and valid width interval. The upper bound is exclusive and zero
+means unbounded. An empty constraint list is normal for a producer with
+its own layout. The query returns an empty list without a mounted story.
+
+For a styled story, `/surface/palette` observes the missing local override
+and the application palette. Switch to a Base story. Its local reset
+shadows the application, so only `/local/palette` remains in `reads`.
+The same rule applies to `/surface/direction`. The projection path describes
+how the frame was prepared. Use the profiler below for execution counts,
+including computations whose outputs stayed equal.
 
 On either **TextView** page or **Text Selection**, extend a selection within
 the visible text, then inspect the same surface again.

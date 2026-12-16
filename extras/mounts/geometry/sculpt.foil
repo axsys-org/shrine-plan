@@ -40,7 +40,7 @@
      ^ pin[{\ nat geometry/point ^ geometry/point}]
      | pin sculpt/lift
    + grid
-     \ width=nat side=nat
+     \ compact=bool width=nat side=nat
      ^ maybe[pin[paged/mesh]]
      ? (lt side 2) ./none
      = gen (unpin sculpt/generator)
@@ -54,12 +54,16 @@
            b (add a side)
          ? (mod i 2) (geometry/triangle a.inc b b.inc)
          | geometry/triangle a b a.inc
-     | paged/build width 1024 (mul side side) (mul 2 (mul side.dec side.dec)) vertex face
+     | paged/create compact width 1024 (mul side side) (mul 2 (mul side.dec side.dec)) vertex face
 
    + imported
+     \ data=nat bytes=nat
+     ^ maybe[pin[paged/mesh]]
+     | sculpt/load ./false data bytes
+   + load
      ' PFM1 contains normalized binary32 positions, normals and uint32 indices.
      ' Recover local ticks directly from the asset. Discard the baked normals.
-     \ data=nat bytes=nat
+     \ compact=bool data=nat bytes=nat
      ^ maybe[pin[paged/mesh]]
      = word (stl/word data)
        count (word 4)
@@ -91,8 +95,8 @@
          ^ geometry/triangle
          = off (add start (mul 12 i))
          | geometry/triangle (word off) (word (add off 4)) (word (add off 8))
-     < points=_ (bank/checked[geometry/point] 64 count vertex valid)
-     < faces=_ (bank/checked[geometry/triangle] 64 (div indices 3) face (geometry/indexed count))
+     < points=_ (bank/checked[geometry/point] (page/make[geometry/point] compact mesh_words/point) 64 count vertex valid)
+     < faces=_ (bank/checked[geometry/triangle] (page/make[geometry/triangle] ./true mesh_words/face) 64 (div indices 3) face (geometry/indexed count))
      | ./some (pin (paged/mesh 4096 (pin points) (pin faces)))
 
    + tile
@@ -196,7 +200,8 @@
      = key (div start bank.width)
        base (mul key bank.width)
      < stored=_ pages.get($u(key))
-     = points (unpin stored.held)
+     = original stored.export(mesh_words/point)
+       points (unpin original)
        end (add base points.len)
        col (mod end stride)
        line (sub end col)
@@ -208,9 +213,13 @@
        prefix (sub start base)
        before points.drop(prefix).take(updated.len)
      ? (equal before updated) (_ next pages writes restores)
-     = fresh (pin points.take(prefix).weld(updated).weld(points.drop((sub stop base))))
-     | _ next pages.put($u(key) (page[geometry/point] fresh))
-       writes.cons((sculpt/tile base fresh)) restores.cons((sculpt/tile base stored.held))
+     = changed points.take(prefix).weld(updated).weld(points.drop((sub stop base)))
+       tile (pin changed)
+       fresh=page[geometry/point]
+         > c=page/compact[geometry/point] stored (./direct tile)
+         | page/make[geometry/point] ./true mesh_words/point changed
+     | _ next pages.put($u(key) fresh)
+       writes.cons((sculpt/tile base tile)) restores.cons((sculpt/tile base original))
    + previous
      @ root=pin[paged/mesh] restore=sculpt/patch
    + camera
@@ -233,11 +242,11 @@
        ^ maybe[geometry/point]
        ? (ge i scene.count) ./none
        < page=_ scene.pages.get((div i scene.width))
-       | ./some (unpin page.held).at((mod i scene.width))
+       page.get(mesh_words/point (mod i scene.width))
      + vertices
        \ scene=sculpt/scene
        ^ row[pin[row[geometry/point]]]
-       | scene.pages.values.map (\ page=page[geometry/point] page.held)
+       | scene.pages.values.map (\ page=page[geometry/point] page.export(mesh_words/point))
      + publish
        ' paged/replace already wrote the dirty key. Adopt its immutable bee
        ' directly and retain the order. Undo swaps back the old root.
@@ -323,7 +332,7 @@
        \ version=maybe[nat]
        ? out.clock (done out.set_upload(patch))
        = data (unpin out.root)
-       | done out.set_vertices(scene.vertices).set_faces((unpin data.triangles).ordered)
+       | done out.set_vertices(scene.vertices).set_faces((unpin data.triangles).ordered(mesh_words/face))
      ? (eq id f.preview.node)
        | ./need f.selection
        \ selected=maybe[nat]
@@ -351,7 +360,12 @@
      ^ mop[nat derived/edit lt]
      | edits.put port.node (./publish [value])
    + advance
+     ' Interactive brushes need direct point rows. Static topology stays packed.
      \ f=sculpt/bindings state=maybe[sculpt/session] action=nat arg=nat height=nat
+     ^ sculpt/result
+     | sculpt/execute ./false f state action arg height
+   + execute
+     \ compact=bool f=sculpt/bindings state=maybe[sculpt/session] action=nat arg=nat height=nat
      ^ sculpt/result
      = op=nat (? (eq action 13) 2 (? (eq action 14) 4 action))
        index=nat (? (eq action 13) state.run((\ s=sculpt/session s.focus)).fall(0) arg)
@@ -360,7 +374,7 @@
        start (or imported (eq op 0))
        open=maybe[sculpt/session]
          ? (not start) state
-         < root (? imported (sculpt/imported index height) (sculpt/grid index height))
+         < root (? imported (sculpt/load compact index height) (sculpt/grid compact index height))
          = scene (sculpt/scene/mount (? imported 0 height) root)
            camera (? imported (sculpt/camera 5715953 590000) (sculpt/camera 5733185 550000))
            params (sculpt/uniforms ./none camera 0)
@@ -449,14 +463,18 @@
      = before (sculpt/previous s.root edit.reverse)
        owner s.set_root(edit.root).set_undo(./some(before))
      | run (put f.geometry stamp clear) owner (./some edit.forward) view
-   + step
+   + kernel
+     \ compact=bool
      ' Specialize before the first event. The native pin and REPL share it.
      ^ {\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
      = fields (either/ok_val (maybe/ok_or "Invalid sculpt slots" sculpt/fields))
-     | sculpt/advance fields
+     | sculpt/execute compact fields
+   + step
+     ^ {\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
+     | sculpt/kernel ./false
    + program
      @ run={\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
    + prepare
-     \ ignored=nat
+     \ compact=nat
      ^ sculpt/program
-     | sculpt/program sculpt/step
+     | sculpt/program (sculpt/kernel (ne compact 0))

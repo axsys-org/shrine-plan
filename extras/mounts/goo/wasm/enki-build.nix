@@ -28,7 +28,7 @@ in runtime.overrideAttrs (_: {
       -lsetjmp -Wl,-z,stack-size=8388608 -Wl,--export-memory \
       -Wl,--export=malloc,--export=free,--export=pin_open,--export=pin_close \
       -Wl,--export=pin_inspect,--export=pin_call,--export=pin_error,--export=pin_output,--export=pin_output_size \
-      -include ${./store-capacity.h} -DPL_STORE_REGION_BYTES=goobase_store_capacity -I${runtime}/include -I${runtime.src}/pkg/plan/src "$src" ${./foil-json.c} \
+      -include ${./store-capacity.h} '-DPL_STORE_REGION_BYTES=goobase_store_capacity()' -I${runtime}/include -I${runtime.src}/pkg/plan/src "$src" ${./foil-json.c} \
       ${runtime.src}/pkg/plan/src/store.c ${if display == null then "" else "silo.c"} ${runtime}/lib/libplan.a ${runtime}/lib/libaxsys.a -o wisp.wasm
   '';
   installPhase = "install -Dm644 wisp.wasm $out/wisp.wasm";

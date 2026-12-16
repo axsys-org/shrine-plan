@@ -32,7 +32,7 @@ struct Node {
     std::optional<Rect> scrollClip;
     Node() = default;
     explicit Node(Borrow j, bool paneRecord = false) {
-        j.keys = goo_keys(j.payload());
+        if (j.keys == UINT64_MAX) j.keys = goo_keys(j.payload());
         if (!goo_scene::decode_item(j, item)) throw std::runtime_error("Invalid prepared item " + j.value("id", ""));
         if (paneRecord) item.kind = "scroll-pane";
         // Foil permits coalescing only when no other property depends on this value.
@@ -211,6 +211,8 @@ struct Gallery {
     unordered_map<string, std::unique_ptr<Mesh>> meshes;
     Mesh* mounted = nullptr;
     string meshPage, meshKey;
+    string observerPage;
+    unsigned seenReport = 0;
     std::unique_ptr<Profile> profile;
     bool fullProjection = std::getenv("GOO_FULL_PROJECTION");
     string hovered;
@@ -249,6 +251,8 @@ struct Gallery {
         bool cropX;
     };
     unordered_map<string, Group> groups;
+    unsigned paintId = 0, paintFirst = 0;
+    float paintEdge = 0;
     vector<Node> nodes, filtered, scratch;
     unordered_map<string, Binding> bindings;
     std::unique_ptr<Filter> filter;
@@ -326,6 +330,7 @@ struct Gallery {
         require(goo_tag(result) == Object, "Expected a Foil scene");
         Value props = goo_at(result, 0), items = 0, scrollPanes = 0, changes = 0;
         Json next = Json::object();
+        emitted::PaintScope scope{};
         bool gotToken = false;
         for (unsigned k = 0; k < goo_count(props); k++) {
             Value pair = goo_at(props, k), v = goo_at(pair, 1);
@@ -335,6 +340,8 @@ struct Gallery {
                 gotToken = true;
             } else if (name == "changes" && op == "input-patch")
                 changes = v;
+            else if (name == "paintScope")
+                scope = emitted::paint_scope(v);
             else if (name == "items")
                 items = goo_at(v, 0);
             else if (name == "scrollPanes")
@@ -347,6 +354,10 @@ struct Gallery {
         if (changes) return applyChanges(Borrow{changes});
         if (meta.empty() || next.at("page") != meta.at("page")) offset = 0;
         meta = std::move(next);
+        if (mounted && meta.at("page") != meshPage) {
+            mounted = nullptr;
+            meshes.clear();
+        }
         const unsigned n = goo_count(items);
         require(n <= 8192, "Too many paint nodes");
         Value old = goo_previous(vm);
@@ -354,20 +365,43 @@ struct Gallery {
         size_t pane = 0;
         auto previous = std::move(groups);
         groups.clear();
+        const bool stable = scope.id == paintId && scope.first == paintFirst;
+        const bool fixedEdge = stable && scope.edge == paintEdge;
+        paintId = scope.id;
+        paintFirst = scope.first;
+        paintEdge = scope.edge;
         // After flattening the first group, record indices no longer address nodes.
-        unsigned plain = goo_count(old);
+        unsigned plain = fixedEdge ? goo_count(old) : 0;
         for (const auto &entry : previous) plain = std::min(plain, entry.second.record);
         if (!previous.empty()) scratch.swap(nodes);
         nodes.reserve(std::max(scratch.size(), size_t(n)));
         size_t written = 0;
-        auto append = [&](Borrow record, Node *match) -> Item & {
+        bool styled = false, mirror = false;
+        auto append = [&](Borrow record, Node *match, float edge) -> Item & {
             if (written == nodes.size()) nodes.emplace_back();
             auto &out = nodes[written++];
             if (match && match->stamp) {
                 if (&out != match) out = std::move(*match);
                 ++reused;
             } else {
+                record.keys = goo_keys(record.payload());
+                emitted::PaintRow r{record.payload(), record.keys, 0};
+                if (styled) record.colors = emitted::paint_colors(r, scope);
                 out = Node(record);
+                if (mirror) {
+                    auto &i = out.item;
+                    const auto m = emitted::paint_mirror(r, edge, i.x, i.w);
+                    i.x = m.x;
+                    if (i.clip) i.clip->x = emitted::goo_mirror(edge, i.clip->x, i.clip->w);
+                    for (auto &line : i.lines) line.x = emitted::paint_line_x(m, line.x);
+                    i.rtl = !i.rtl;
+                    out.bind.reflected = true;
+                    if (record.contains("lines")) i.text_end = !m.field;
+                    if (m.field) {
+                        i.shaped_text = true;
+                        i.input_alignment = m.align == 1 ? "center" : m.align ? "right" : "";
+                    }
+                }
                 out.stamp = ++decoded;
             }
             if (!out.scope.empty()) pane = written - 1;
@@ -382,13 +416,15 @@ struct Gallery {
         Value layout = 0;
         vector<Track> tracks;
         for (unsigned k = 0; k < n; k++) {
+            styled = scope.id && k >= scope.first;
+            mirror = styled && (scope.id & 1);
             Borrow record{goo_at(items, k)};
             if (!record.contains("children")) {
                 auto &src = previous.empty() ? nodes : scratch;
                 Node *match = written == k && k < plain && k < src.size() && goo_same(goo_at(old, k), record.raw)
                                   ? &src[k] : nullptr;
                 if (record.contains("retainedFilter")) index = k;
-                append(record, match);
+                append(record, match, scope.edge);
                 continue;
             }
             auto id = record["id"].get<string>();
@@ -398,19 +434,23 @@ struct Gallery {
             Rect clip{};
             bool clipped = record.contains("clip");
             if (clipped) require(goo_scene::rect(record["clip"], clip), "Invalid group clip");
+            if (mirror) {
+                x = scope.edge - x;
+                if (clipped) clip.x = emitted::goo_mirror(scope.edge, clip.x, clip.w);
+            }
             string owner = record.value("pane", "");
             const Value suffix = record.lookup("bindingSuffix");
             const Value offsets = goo_at(record.lookup("xOffsets"), 0);
             const string context = suffix ? Borrow{suffix}.get<string>() : "";
             auto mount = [&](const string &key, Borrow items, int slot, unsigned row, const Track &track) {
-                const float left = x + track.x;
+                const float left = x + (mirror ? -track.x : track.x);
                 const bool cropX = track.width > 0;
                 if (!items.is_array()) throw std::runtime_error("Missing children in " + key + " at row " + std::to_string(row));
                 require(written + items.size() + n - k - 1 <= 8192, "Too many retained paint nodes");
                 if (!groups.emplace(key, Group{k, written, left, y, slot, row, cropX}).second)
                     throw std::runtime_error("Duplicate retained group " + key);
                 auto pos = previous.find(key);
-                const Group *prior = pos == previous.end() ? nullptr : &pos->second;
+                const Group *prior = !stable || pos == previous.end() ? nullptr : &pos->second;
                 bool rebind = false, refit = true;
                 if (prior) {
                     Borrow before{goo_at(old, prior->record)};
@@ -427,7 +467,7 @@ struct Gallery {
                 for (Borrow data : items) {
                     Node *held = prior ? &scratch.at(prior->first + child) : nullptr;
                     bool retained = held && held->stamp;
-                    auto &i = append(data, held);
+                    auto &i = append(data, held, 0);
                     // Rebind from the original child. A viewport change must
                     // never append to a previous frame's decorated binding.
                     auto &binding = nodes[written - 1].bind.id;
@@ -435,18 +475,19 @@ struct Gallery {
                         if (retained) binding = data["bindingId"].get<string>();
                         binding += context;
                     }
-                    float dx = left - (retained ? prior->x : 0);
+                    float dx = left - (retained ? prior->x : 0), dw = 0;
                     if (offsets && (!retained || refit)) {
-                        auto span = emitted::paint_span({data.payload(), data.keys}, offsets);
+                        auto span = emitted::paint_placed({data.payload(), data.keys, 0}, offsets, mirror);
                         dx = left + span.x - i.x;
+                        dw = span.w - i.w;
                         i.w = span.w;
                     }
-                    move_item(i, dx, y - (retained ? prior->y : 0));
+                    move_item(i, dx, y - (retained ? prior->y : 0), dw);
                     if (!owner.empty()) i.pane = owner;
                     if (clipped) i.clip = clip;
                     if (cropX) {
                         require(i.clip.has_value(), "Missing track clip");
-                        i.clip->x = x + track.start;
+                        i.clip->x = mirror ? emitted::goo_mirror(x, track.start, track.width) : x + track.start;
                         i.clip->w = track.width;
                     }
                     ++child;
@@ -530,7 +571,15 @@ struct Gallery {
             const auto &query = meta.at("capability");
             const string kind = query.value("kind", ""), binding = query.value("binding", "");
             if (binding.empty()) break;
-            if (kind == "mesh") {
+            if (kind == "memory") {
+                observerPage = meta.at("page");
+                const auto command = query.value("command", "");
+                if (!models.request(fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(), command,
+                                    integer(query.at("actor")), integer(query.at("generation")),
+                                    integer(query.at("revision"))) && command != "sample")
+                    prepare(kind, binding, "busy");
+                break;
+            } else if (kind == "mesh") {
                 auto& slot = meshes[binding];
                 if (!slot) slot = models.attach(binding, fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(),
                                                 query.value("asset", ""));
@@ -733,7 +782,7 @@ struct Gallery {
                         for (auto &line : item.lines) line.paint.reset();
                     }
                 }
-                move_item(item, r.x - item.x, r.y - item.y);
+                move_item(item, r.x - item.x, r.y - item.y, r.w - item.w);
                 item.w = r.w;
                 item.h = r.h;
                 item.clip = clip;
@@ -761,6 +810,10 @@ struct Gallery {
         string op = e.at("type"), id = e.value("id", ""), value;
         if (op == "ready") {
             models.poll();
+            if (!observerPage.empty() && meta.at("page") == observerPage && seenReport != models.sequence) {
+                seenReport = models.sequence;
+                dispatch("memory", std::to_string((ns() - start) / 1000000), models.latest);
+            }
             if (mounted && meta.at("page") == meshPage)
                 dispatch("geometry", meshKey, mounted->send());
             return;
