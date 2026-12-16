@@ -80,8 +80,7 @@ weight and shrink weight. Shrink is weighted by the clamped basis.
 The solver freezes children that exceed a bound before rounding the
 remaining shares. For example, three ten-pixel children with equal growth
 in 35 pixels and a maximum of 11 on the last child get 12, 12 and 11.
-If the minimums cannot
-fit, choose wrapping or clipping in the parent.
+If the minimums cannot fit, choose wrapping or clipping in the parent.
 
 ```foil
 = specs [(goo_retain/rigid 32) (goo_retain/fluid 96 1) (goo_retain/rigid 80)]
@@ -141,6 +140,29 @@ when the second action wraps.
   origin. The report includes the resolved rectangle, sizing constraints,
   measurement and line-break intervals, and child keys. An empty path
   inspects the root. Inspection builds no persistent lookup table.
+
+### Mount the same tree across frames
+
+A component can supply one builder to the fresh and retained paths.
+The builder takes a state token and outer width, then returns a
+`goo_retain/fit[goo_box/content]`. Content pairs a tree with a paint
+function that receives the current area and placed frame. Read the
+origin and height from that area when painting. Capturing them in the
+builder would leave a moved component painting at its old origin.
+
+* `goo_box/items make` is the fresh projection.
+* `goo_box/program owner make` keeps one mounted plan per instance using
+  Goo's existing typed continuation. A different token or a width outside
+  the declaration interval runs the builder again. Otherwise Goo resizes
+  the existing plan. Leading-aligned fixed rows can retain all their
+  child slots until a line break changes. Growing slots still resize.
+
+The declaration interval only describes when the builder would produce
+the same tree and paint function. Start with `goo_retain/any_width` if
+content never depends on width, or `goo_retain/exact width` for continuous
+dependence. In [Notification](../goo/styled_jz_notifications.foil), a
+clipped button needs an exact width. Once every button fits individually,
+the tree survives changes in the number of lines.
 
 ## Inherit properties
 
