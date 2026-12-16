@@ -1,0 +1,250 @@
+(#bind grove_fixture (#module foil-grove-fixture))
+(#bind quip (#module quip))
+(#bind abi (#module foil-abi))
+;;;; End-to-end compilation and negative checks for Grove resource interfaces,
+;;;; abstract stencils, provider-aware concrete stencils, exports, params,
+;;;; mounts, chat fixtures, alternate consumer, and non-chat audit resource.
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind backend (#module foil-grove-backend))
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(define (path xs) (map (lambda (x) (quip:IOTA-TS x)) xs))
+(define (ok result)
+  (If (Eq "ok" (Hd result)) (_0 result)
+    (error ["resource-build" result])))
+(define (check local)
+  (define code (_1 local))
+  (define prepared (backend:prepare code))
+  (define policy (_1 prepared))
+  (define (parse text)
+    (ok ((driver:get-perc ["grove" "parse"] policy) text)))
+  (define (missing key) (grove_fixture:lookup local [] key))
+  (define (compile lookup root text)
+    (backend:compile prepared grove_fixture:previous lookup
+      (grove_fixture:qualified (path root)) (parse text)))
+  ;; 1. Compile shared value codecs.
+  (define types (ok (compile missing ["lib" "grove" "types"]
+    (read-text-file "grove/fixtures/value_codecs.grove"))))
+  (define lookup_types (grove_fixture:lookup local types))
+  ;; 2. Compile chat_contract.grove (portable contract only).
+  (define contract (ok (compile lookup_types ["gov" "chat" "contract"]
+    (read-text-file "grove/fixtures/chat_contract.grove"))))
+  (define lookup_contract (grove_fixture:lookup local (Weld types contract)))
+  ;; Verify abstract send stencil has /sys/grove/stencil and NO handler.
+  (define send_rec (grove_fixture:record local contract (path ["gov" "chat" "contract" "send"])))
+  (define (has_slot rec slot)
+    (If (Eq 5 (Sz rec))
+      (If (Equal slot (_1 rec)) 1
+        (If (has_slot (_3 rec) slot) 1 (has_slot (_4 rec) slot)))
+      0))
+  (define stencil_slot (path ["sys" "grove" "stencil"]))
+  (define handler_slot (path ["sys" "grove" "stencil_handler"]))
+  (define iface_slot (path ["sys" "grove" "interface"]))
+  (define export_slot (path ["sys" "grove" "export"]))
+  (define provider_slot (path ["sys" "grove" "stencil_provider"]))
+  (define param_slot (path ["sys" "grove" "param"]))
+  (define template_slot (path ["sys" "grove" "template"]))
+  assert(Eq 1 (has_slot send_rec stencil_slot))
+  assert(Eq 0 (has_slot send_rec handler_slot))
+  ;; Verify participant interface record exists with /sys/grove/interface.
+  (define iface_rec (grove_fixture:record local contract (path ["gov" "chat" "contract" "participant"])))
+  assert(Eq 1 (has_slot iface_rec iface_slot))
+  ;; 3. Compile chat_room.grove against contract.
+  (define room (ok (compile lookup_contract ["gov" "chat" "room"]
+    (read-text-file "grove/fixtures/chat_room.grove"))))
+  (define post_rec (grove_fixture:record local room (path ["gov" "chat" "room" "post_message"])))
+  assert(Eq 1 (has_slot post_rec stencil_slot))
+  assert(Eq 1 (has_slot post_rec handler_slot))
+  assert(Eq 1 (has_slot post_rec provider_slot))
+  (define exp_rec (grove_fixture:record local room (path ["gov" "chat" "room" "participant"])))
+  assert(Eq 1 (has_slot exp_rec export_slot))
+  (define room_root (grove_fixture:record local room (path ["gov" "chat" "room"])))
+  assert(Eq 1 (has_slot room_root template_slot))
+  ;; 4. Compile chat_desk.grove using ONLY types + contract (NO chat_room!).
+  (define desk (ok (compile lookup_contract ["gov" "chat" "desk"]
+    (read-text-file "grove/fixtures/chat_desk.grove"))))
+  (define desk_root (grove_fixture:record local desk (path ["gov" "chat" "desk"])))
+  assert(Eq 1 (has_slot desk_root template_slot))
+  assert(Eq 1 (has_slot desk_root param_slot))
+  (define view_slot (path ["sys" "grove" "view"]))
+  (define composer_rec (grove_fixture:record local desk (path ["gov" "chat" "desk" "composer"])))
+  assert(Eq 1 (has_slot composer_rec view_slot))
+  (define entry_rec (grove_fixture:record local desk (path ["gov" "chat" "desk" "entry"])))
+  assert(Eq 1 (has_slot entry_rec view_slot))
+  (define workspace_rec (grove_fixture:record local desk (path ["gov" "chat" "desk" "workspace"])))
+  assert(Eq 1 (has_slot workspace_rec view_slot))
+  ;; 5. Compile independently authored alternate consumer using ONLY contract!
+  (define alt_consumer (ok (compile lookup_contract ["gov" "chat" "alt_consumer"]
+    (read-text-file "grove/fixtures/chat_alt_consumer.grove"))))
+  (define alt_root (grove_fixture:record local alt_consumer (path ["gov" "chat" "alt_consumer"])))
+  assert(Eq 1 (has_slot alt_root template_slot))
+  assert(Eq 1 (has_slot alt_root param_slot))
+  ;; 6. Compile tiny non-chat exported resource (audit_log.grove).
+  (define audit (ok (compile lookup_types ["gov" "audit" "log"]
+    (read-text-file "grove/fixtures/audit_log.grove"))))
+  (define audit_iface (grove_fixture:record local audit (path ["gov" "audit" "log" "auditor"])))
+  assert(Eq 1 (has_slot audit_iface iface_slot))
+  (define audit_rec (grove_fixture:record local audit (path ["gov" "audit" "log" "record_event"])))
+  assert(Eq 1 (has_slot audit_rec handler_slot))
+  assert(Eq 1 (has_slot audit_rec provider_slot))
+  ;; 7. Negative compile-time tests (all must fail closed at parse or compile).
+  (define (reject lookup text)
+    (define parsed ((driver:get-perc ["grove" "parse"] policy) text))
+    (If (Eq "err" (Hd parsed)) 1
+      (Seq
+        assert(Eq "err" (Hd (backend:compile prepared grove_fixture:previous lookup
+          (grove_fixture:qualified (path ["gov" "bad" "unit"])) (_0 parsed))))
+        1)))
+  ;; 7a. Abstract stencil with ! foil body -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import timeline=gov/chat/contract/timeline
+#import message=gov/chat/contract/message
+#import text=lib/grove/types/text
+#import content=sys/content
+bad =
+  @stencil
+  #on ; timeline
+  #for ; message
+  content: text
+  #abstract ;
+  ! foil
+  \ body=str parent=timeline stamp=nat
+  ^ message
+  | message body '/a 1 stamp myth/new
+"))
+  ;; 7b. Concrete stencil #implements with mismatched receiver -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import room=gov/chat/contract/room
+#import message=gov/chat/contract/message
+#import send=gov/chat/contract/send
+#import text=lib/grove/types/text
+#import content=sys/content
+bad =
+  @stencil
+  #implements ; send
+  #on ; room
+  #for ; message
+  content: text
+  ! foil
+  \ body=str parent=room stamp=nat
+  ^ message
+  | message body '/a 1 stamp myth/new
+"))
+  ;; 7c. Concrete stencil #implements with extra public arg -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import timeline=gov/chat/contract/timeline
+#import message=gov/chat/contract/message
+#import send=gov/chat/contract/send
+#import text=lib/grove/types/text
+#import content=sys/content
+#import lede=sys/lede
+bad =
+  @stencil
+  #implements ; send
+  #on ; timeline
+  #for ; message
+  content: text
+  lede: text
+  ! foil
+  \ body=str title=str parent=timeline stamp=nat
+  ^ message
+  | message body '/a 1 stamp myth/new
+"))
+  ;; 7d. Export binding an abstract stencil -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import send=gov/chat/contract/send
+#import chat_participant=gov/chat/contract/participant
+bad =
+  @export
+  #implements ; chat_participant
+  #bind ;
+    send: send
+  #policy ;
+    read: member
+    invoke: member
+    write: none
+"))
+  ;; 7e. Export missing required callable binding -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import chat_participant=gov/chat/contract/participant
+bad =
+  @export
+  #implements ; chat_participant
+  #bind ;
+  #policy ;
+    read: member
+    invoke: member
+    write: none
+"))
+  ;; 7f. @param resource[...] targeting non-interface -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import room=gov/chat/contract/room
+bad =
+  @param
+  #of ; resource[room]
+"))
+  ;; 7g. @mount referencing non-resource @param -> rejected.
+  (define bad_mount_src
+    (strcat ["label =
+  @param
+  #of ; text
+
+" 34 "/room" 34 " =
+  @mount
+  #from ; ;/label
+"]))
+  assert(Eq 1 (reject lookup_contract bad_mount_src))
+  ;; 7h. @norm with #allocate ; serial on non-@u capture -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import message=gov/chat/contract/message
+bad =
+  @norm
+  #here ; '/[entry=@tas]
+  #with ; message
+  #allocate ; serial
+"))
+  ;; 7i. @norm with unknown #order -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import message=gov/chat/contract/message
+bad =
+  @norm
+  #here ; '/[seq=@u]
+  #with ; message
+  #order ; sideways
+"))
+  ;; 7j. Retired #allocation block on @export -> rejected.
+  assert(Eq 1 (reject lookup_contract
+"#import send=gov/chat/contract/send
+#import chat_participant=gov/chat/contract/participant
+#import timeline=gov/chat/contract/timeline
+#import message=gov/chat/contract/message
+#import text=lib/grove/types/text
+#import content=sys/content
+post =
+  @stencil
+  #implements ; send
+  #on ; timeline
+  #for ; message
+  content: text
+  ! foil
+  \ body=str parent=timeline stamp=nat
+  ^ message
+  | message body '/a 1 stamp myth/new
+
+bad =
+  @export
+  #implements ; chat_participant
+  #bind ;
+    send: ;/post
+  #policy ;
+    read: member
+    invoke: member
+    write: none
+  #allocation ;
+    send: append_serial
+"))
+  1)
+(#export check)
