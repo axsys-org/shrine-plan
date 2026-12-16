@@ -50,6 +50,14 @@
        = base=path [caller 'our host 'res_page]
        base.weld(resource_id)
 
+     + pending_path
+       ' Consumer-side control record for an in-flight invocation, stored
+       ' under /<self>/weft/pending/<desk>/<mount> instead of on desk_root.
+       \ host=iota desk_root=path mount_relative=path
+       ^ path
+       = base=path [host 'weft 'pending]
+       base.weld(desk_root).weld(mount_relative)
+
      + receipt_path
        \ host=iota resource_id=path occurrence=nat op_id=str
        ^ path
@@ -118,9 +126,10 @@
        | ./some m
 
      + load_pending
-       \ desk_root=path state=namespace
+       \ desk_root=path mount_relative=path state=namespace
        ^ maybe[:/pending]
-       > {./some card=_} (:/peek_card desk_root state) ./none
+       = pp | :/pending_path state.self desk_root mount_relative
+       > {./some card=_} (:/peek_card pp state) ./none
        > {./some held=_} card.get(system_vocabulary/grove/pending_op) ./none
        > p=:/pending held ./none
        | ./some p
@@ -790,8 +799,7 @@
        | rng.any
        \ n=_
        = prefix target.take(n)
-       > {./some m=_} (:/load_mount prefix state) ./false
-       m.read_only
+       | (:/load_mount prefix state).is_some
 
      + write_mounted
        ' Guarded write helper that always denies direct raw writes to
@@ -850,14 +858,14 @@
            | pg.set_has_more(more)
 
      + save_draft
-       ' Update consumer-local draft text and strictly increment the
-       ' edit generation even when text is identical.
-       \ desk_root=path text=str state=namespace
+       ' Update a consumer-local draft slot and strictly increment the
+       ' edit generation even when the new value is identical.
+       \ desk_root=path slot=path value=pail state=namespace
        ^ either[iota namespace]
        ? (not (state.owns desk_root)) (./err 'outside_authority)
        > {./some card=_} (:/peek_card desk_root state) (./err 'missing_desk)
        = gen card.nat_at(system_vocabulary/grove/draft_generation 0)
-         c1  | myth/sing system_vocabulary/content (pails/t text)
+         c1  | myth/sing slot value
          c2  c1.put(system_vocabulary/grove/draft_generation pails/n(gen.inc))
          diffs axal/empty[note].put(desk_root (note/poke c2))
        | :/step_diffs diffs state
@@ -876,27 +884,31 @@
        | :/step_diffs diffs state
 
      + prepare_send
-       ' Capture draft generation, normalized args, and mount binding
-       ' into durable consumer-local pending op before dispatching.
+       ' Capture draft generation, normalized args, optional clear-on-admit
+       ' draft reset, and mount binding into consumer control state at
+       ' /<self>/weft/pending/<desk>/<mount> (never mutating desk_root).
        \ desk_root=path mount_relative=path op_id=str call_id=path
-         receiver_relative=path args=myth state=namespace
+         receiver_relative=path args=myth
+         clear_on_admit=maybe[:/pending/clear] state=namespace
        ^ either[iota namespace]
        ? (not (state.owns desk_root)) (./err 'outside_authority)
        ? (eq op_id "") (./err 'empty_operation_id)
        > {./some card=_} (:/peek_card desk_root state) (./err 'missing_desk)
-       ? (:/load_pending desk_root state)
+       ? (:/load_pending desk_root mount_relative state)
          > {./some existing=_}
            ? (or existing.status.is_pending existing.status.is_uncertain)
              | ./err 'pending_operation_active
            | :/prepare_send_new desk_root mount_relative op_id
-             call_id receiver_relative args card state
+             call_id receiver_relative args clear_on_admit card state
          > ./none
            | :/prepare_send_new desk_root mount_relative op_id
-             call_id receiver_relative args card state
+             call_id receiver_relative args clear_on_admit card state
 
      + prepare_send_new
        \ desk_root=path mount_relative=path op_id=str call_id=path
-         receiver_relative=path args=myth card=myth state=namespace
+         receiver_relative=path args=myth
+         clear_on_admit=maybe[:/pending/clear]
+         card=myth state=namespace
        ^ either[iota namespace]
        = m_root | desk_root.weld mount_relative
        > {./some m=_} (:/load_mount m_root state) (./err 'missing_mount)
@@ -908,45 +920,49 @@
          inv
            | :/invocation op_id m.ref call_id receiver_relative
              obs.actual_version args rev.binding_revision
-         pend | :/pending op_id gen inv ./pending ""
+         pend | :/pending op_id gen inv clear_on_admit ./pending ""
+         pp   | :/pending_path state.self desk_root mount_relative
          c1   | myth/sing system_vocabulary/grove/pending_op pend
-         diffs axal/empty[note].put(desk_root (note/poke c1))
+         diffs axal/empty[note].put(pp (note/make c1))
        | :/step_diffs diffs state
 
      + reconcile_outcome
-       ' Apply an authoritative outcome to consumer-local pending state.
-       ' Clears draft ONLY on positive admission AND unchanged draft
-       ' generation, in one atomic local commit.
-       \ desk_root=path outcome=:/outcome state=namespace
+       ' Apply an authoritative outcome to consumer control pending state.
+       ' On positive admission, culls pending_path and (if draft generation
+       ' is unchanged and clear_on_admit is set) resets that draft slot in
+       ' one atomic commit.
+       \ desk_root=path mount_relative=path outcome=:/outcome state=namespace
        ^ either[iota namespace]
        ? (not (state.owns desk_root)) (./err 'outside_authority)
        > {./some card=_} (:/peek_card desk_root state) (./err 'missing_desk)
-       > {./some pend=_} (:/load_pending desk_root state)
+       > {./some pend=_} (:/load_pending desk_root mount_relative state)
          | ./err 'no_pending_operation
        ? (not (eq pend.op_id outcome.op_id)) (./err 'operation_id_mismatch)
-       = cur_gen card.nat_at(system_vocabulary/grove/draft_generation 0)
-         next_card=myth
-           ? outcome.status.is_admitted
-             = c0 card.del(system_vocabulary/grove/pending_op)
-             ? (eq cur_gen pend.draft_generation)
-               c0.put(system_vocabulary/content pails/t(""))
-             c0
-           = next_p pend.set_status(./failed).set_last_error(outcome.message)
-           card.put(system_vocabulary/grove/pending_op next_p)
-         diffs axal/empty[note].put(desk_root (note/make next_card))
+       = pp      | :/pending_path state.self desk_root mount_relative
+         cur_gen card.nat_at(system_vocabulary/grove/draft_generation 0)
+       = diffs=axal[note]
+         ? outcome.status.is_admitted
+           = d0 axal/empty[note].put(pp ./cull)
+           ? (not (eq cur_gen pend.draft_generation)) d0
+           > {./some clr=_} pend.clear_on_admit d0
+           | d0.put desk_root (note/poke (myth/sing clr.slot clr.value))
+         = next_p pend.set_status(./failed).set_last_error(outcome.message)
+           p_card | myth/sing system_vocabulary/grove/pending_op next_p
+         | axal/empty[note].put(pp (note/make p_card))
        | :/step_diffs diffs state
 
      + mark_uncertain
-       ' Record an uncertain transport outcome while keeping the exact
-       ' captured invocation retryable under its original operation ID.
-       \ desk_root=path reason=str state=namespace
+       ' Record an uncertain transport outcome in consumer control state
+       ' while keeping the exact captured invocation retryable.
+       \ desk_root=path mount_relative=path reason=str state=namespace
        ^ either[iota namespace]
        ? (not (state.owns desk_root)) (./err 'outside_authority)
-       > {./some pend=_} (:/load_pending desk_root state)
+       > {./some pend=_} (:/load_pending desk_root mount_relative state)
          | ./err 'no_pending_operation
-       = next_p pend.set_status(./uncertain).set_last_error(reason)
+       = pp     | :/pending_path state.self desk_root mount_relative
+         next_p pend.set_status(./uncertain).set_last_error(reason)
          c1     | myth/sing system_vocabulary/grove/pending_op next_p
-         diffs  axal/empty[note].put(desk_root (note/poke c1))
+         diffs  axal/empty[note].put(pp (note/make c1))
        | :/step_diffs diffs state
 
      + dispatch_pending
@@ -956,7 +972,7 @@
        '   for authenticated Mesa delivery.
        \ desk_root=path mount_relative=path now=nat state=namespace
        ^ either[iota {* namespace maybe[:/outcome]}]
-       > {./some pend=_} (:/load_pending desk_root state)
+       > {./some pend=_} (:/load_pending desk_root mount_relative state)
          | ./err 'no_pending_operation
        ? (not (or pend.status.is_pending pend.status.is_uncertain))
          | ./err 'operation_not_dispatchable
@@ -965,7 +981,7 @@
          host ref.pin.id.at(0)
        ? (eq_iota host state.self)
          = {* after=_ outcome=_} (:/admit [state.self] inv now state)
-         < rec=_ (:/reconcile_outcome desk_root outcome after)
+         < rec=_ (:/reconcile_outcome desk_root mount_relative outcome after)
          | ./ok (* rec (./some outcome))
        = inv_root | :/peer_inv_root state.self host ref.pin.id
          inv_path | inv_root.snoc ($ts inv.op_id)
@@ -1084,7 +1100,8 @@
        ' receipt from host or revocation notice.
        \ desk_root=path mount_relative=path state=namespace
        ^ either[iota {* namespace maybe[:/outcome]}]
-       > {./some pend=_} (:/load_pending desk_root state) (./ok (* state ./none))
+       > {./some pend=_} (:/load_pending desk_root mount_relative state)
+         | ./ok (* state ./none)
        = inv  pend.invocation
          ref  inv.ref
          host ref.pin.id.at(0)
@@ -1097,12 +1114,12 @@
            > {./some held=_} card.get(system_vocabulary/grove/receipt)
              | ./err 'invalid_receipt
            > outcome=:/outcome held (./err 'invalid_receipt)
-           < rec=_ (:/reconcile_outcome desk_root outcome state)
+           < rec=_ (:/reconcile_outcome desk_root mount_relative outcome state)
            | ./ok (* rec (./some outcome))
          > ./none
            ? (:/peek_card rev_p state).is_some
              < unc=_
-               | :/mark_uncertain desk_root
+               | :/mark_uncertain desk_root mount_relative
                  "Authorization revoked; prior outcome cannot be disclosed."
                  state
              | ./ok (* unc ./none)
@@ -1175,10 +1192,9 @@
        ? (eq d_hits.len 0) (./err 'missing_mount_export)
        = {* ignored_pn=_ mdesc=_} d_hits.at(0)
        > {./some desc=_} mdesc (./err 'missing_mount_export)
-       = m_rec | :/mount ref desc ./true
+       = m_rec | :/mount ref desc
          c0    | myth/sing system_vocabulary/grove/mount m_rec
-         c1    c0.put(system_vocabulary/grove/resource_ref ref)
-       | ./ok (* target.weld(mspec.relative) c1)
+       | ./ok (* target.weld(mspec.relative) c0)
 
      + instantiate_with_params
        ' Typed consumer installation: validates every declared @param,
