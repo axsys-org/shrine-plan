@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Use the sibling runtime until the Enki flake pin includes the actor ops.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/../../.." && pwd)
+export ENKI_WORKERS=${ENKI_WORKERS:-4}
+if [[ -z ${WISP:-} ]]; then
+    enki=${ENKI_ROOT:-$root/../enki}
+    build=$root/.check/actors
+    export WISP=$build/bin/wisp
+    if [[ ! -f $enki/Makefile ]] || ! grep -q '"ActorTrace"' "$enki/pkg/plan/src/op.c"; then
+        echo 'Set ENKI_ROOT to Enki with ActorTrace and ActorTrim, or set WISP.' >&2
+        exit 1
+    fi
+    prefix=${SECP256K1_PREFIX:-}
+    if [[ -z $prefix ]] && ! pkg-config --exists libsecp256k1; then
+        for header in /nix/store/*-secp256k1-*/include/secp256k1.h; do
+            if [[ -f $header ]]; then prefix=${header%/include/*}; break; fi
+        done
+    fi
+    if [[ -n $prefix ]]; then
+        export CPPFLAGS="${CPPFLAGS:-} -I$prefix/include"
+        export LDFLAGS="${LDFLAGS:-} -L$prefix/lib -Wl,-rpath,$prefix/lib"
+    fi
+    mkdir -p "$build"
+    flock "$build/build.lock" make -s -C "$enki" -j4 BUILD_TYPE=release BUILD_DIR="$build" \
+        CC="${CC:-clang}" CFLAGS="${CFLAGS:-} -fPIC" MESA=0 "$WISP" >&2
+fi
+# Wisp links the primitive table into the executable. Older builds can
+# compile a call to an unknown op and then strand the requesting actor.
+if ! grep -aFq 'ActorTrace' "$(command -v "$WISP")"; then
+    echo 'This Wisp lacks live actor operations. Unset WISP to build from ENKI_ROOT.' >&2
+    exit 1
+fi
+exec "$root/x/eden-foil" --mount actors --repl --services

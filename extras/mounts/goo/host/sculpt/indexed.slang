@@ -61,7 +61,7 @@ void indexedFrame(uniform IndexedFrame* f) {
     if (f->width == 0) {
         // Build immutable one-ring links once, in the tail of the vertex allocation.
         // Each corner keeps its two oriented neighbours and the previous link.
-        if (f->args[2] == 0 && f->extra == n)
+        if (f->args.side == 0 && f->extra == n)
             for (uint k = 0; k < n; k += 3)
                 for (uint j = 0; j < 3; ++j) {
                     uint id = indices[k+j], link = count+k+j;
@@ -71,16 +71,16 @@ void indexedFrame(uniform IndexedFrame* f) {
         return;
     }
     float2 size = float2(f->width,f->height);
-    bool grid = f->args[2] != 0;
-    float4x4 m = camera(f->args[6]*1e-6, f->args[7]*1e-6, size.x / size.y, grid);
-    f->root.active = f->args[0];
-    f->root.materialOrNormalOffset = f->args[1];
-    f->root.side = f->args[2];
-    f->root.radius = f->args[3];
-    f->root.highlight = f->args[4];
-    f->root.lift = asint(f->args[5]);
+    bool grid = f->args.side != 0;
+    float4x4 m = camera(f->args.yaw*1e-6, f->args.zoom*1e-6, size.x / size.y, grid);
+    f->root.active = f->args.active;
+    f->root.materialOrNormalOffset = f->args.material;
+    f->root.side = f->args.side;
+    f->root.radius = f->args.radius;
+    f->root.highlight = f->args.highlight;
+    f->root.lift = asint(f->args.lift);
     f->root.transform = m;
-    f->scale = uint(round((-2e6 * f->args[8]) / (m[1].y * size.y)));
+    f->scale = uint(round((-2e6 * f->args.units) / (m[1].y * size.y)));
     if (f->query != 0)
-        f->hit = hit(points,indices,count,n,m,f->args[8],grid,size,float2(f->x,f->y));
+        f->hit = hit(points,indices,count,n,m,f->args.units,grid,size,float2(f->x,f->y));
 }

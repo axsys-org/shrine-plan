@@ -675,6 +675,93 @@ For large display type, glyphs above 96 physical pixels share masks in
 64-pixel increments up to 448 pixels. The renderer scales the mask to the
 requested size and keeps the texture repeat distance independent of type size.
 
+### Terrain Studio
+
+Run the native gallery with the companion NoGraphicsAPI checkout. Its
+`build-goo` configuration supplies the Slang compiler and Vulkan headers.
+
+```sh
+cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
+extras/mounts/goo/bin/petafab-gallery --page studio
+```
+
+Drag vertically on the terrain to sculpt. Choose **Orbit** for horizontal
+camera rotation. The inspector follows the picked vertex. **Height Y** edits
+that one point, while **Brush radius** controls the next stroke. A radius of
+zero moves one point. **Undo** restores the last committed edit.
+Try **Stats** during a large stroke to see the
+overlay change while the geometry worker is busy.
+
+For two independent cameras on the same editable model, run
+
+```sh
+extras/mounts/goo/bin/petafab-gallery --page studio --second studio --share-models
+```
+
+Sculpt in either window. Each view keeps its own camera and selection.
+Brush settings, material and undo history are shared. Orbit can continue
+while a wide stroke commits. Close either window, edit the survivor and
+press **Ctrl+N** to reopen the second route at the latest revision.
+The gallery supports two simultaneous windows and exits when both close.
+Omit `--share-models` to keep edits private to each window.
+
+Choose **Bunny** to sculpt the same local `bunny.mesh` used by
+[Bunny Market](#bunny-market). The packing command below creates it from a
+binary STL. If the asset is missing, the terrain remains editable. Each
+model stays resident for the lifetime of its owning window or shared
+application. Sculpting leaves the source file untouched.
+
+[The story](studio.foil) chooses a mesh key and emits commands from Goo
+events. Each key mounts a [Foil viewport](../geometry/viewport.foil) on
+first use. Its inspector, sliders and [live Eden controls](../geometry/README.md#edit-the-mounted-terrain-from-eden)
+share one sculpt session. The story token carries the visible fields and
+local preferences. Mesh pages stay in Enki. The [native adapter](host/sculpt/mesh.cpp)
+passes the draw to the window's GPU device. The browser gallery does not
+implement this capability.
+
+The shared application opens one `viewport.p6` bundle, store, scheduler
+and pool of four Enki workers. Each name addresses one serial Foil actor.
+A view owns its lens and borrows the model. Dropping the last view keeps
+that model alive until application shutdown. The [checkpoint helper](../geometry/README.md#checkpoint-a-serial-actor)
+keeps committed versions in the store and temporary gestures on the working
+heap. A wide release prepares its inverse while other actors can run.
+Picking and previewing wait for their own replies. Opening a model, finishing
+a wide brush and receiving an Eden edit wake SDL through one application
+mailbox. Loading the bundle and reading a local asset remain synchronous.
+
+To start a local Eden prompt in that same application, run
+
+```sh
+extras/mounts/goo/bin/petafab-gallery --page studio --second studio --eden
+```
+
+`--eden` implies `--share-models`. It builds a separate development package
+in `.check/goo-host-eden`. At `eden>` use one Foil expression per line.
+
+```foil
+(shared/discover eden)
+(shared/read eden "terrain")
+(shared/edit eden (shared/read eden "terrain") "height" 380)
+(shared/inspect eden "terrain")
+```
+
+Both windows should show the edit. For headless use, run
+`(cd .check/goo-host-eden && ./mesh-check --repl)` after the development
+build. This starts its own application with two mounted actors and zero
+views. See [runtime ownership and guards](../actors/README.md#shared-native-runtime).
+The native build uses the adjacent Enki checkout or `ENKI_ROOT` until
+the locked release includes the mailbox and resident executor APIs.
+
+Run `GOO_TEST_ACTOR=1 extras/mounts/goo/host/build-workspace` to exercise
+the native mailbox and SDL wake path during a build. The check needs no
+display. It verifies camera isolation, exact vertex restoration after wide
+and single-point edits, late attachment, missed revisions and closing
+while another stroke is committing. Add `PETAFAB_ORBIT_STRESS=1` to sample
+camera preparation at 240 Hz during 32 wide releases. Add `GOO_EDEN=1`
+to include the live expression, terminal, guarded edit and GC checks.
+See [the stroke trace](../geometry/README.md#edit-the-mounted-terrain-from-eden)
+to compare the worker and GUI timelines.
+
 ### Bunny Market
 
 [Bunny Market](market.foil) puts an indexed 3D draw between ordinary Goo items.
@@ -815,11 +902,26 @@ windows can share a pin without sharing a capture, focus or draft.
   arrow navigation. See [the group preparation](styled_jz.foil).
 
 `goo_input/binds` decides which enabled controls and panes may receive
-events. `goo_input/semantic` resolves the accessibility role. The browser
-creates DOM proxies and the native announcement adapter maps button,
-checkbox, radio and switch roles to ATK. The native bridge currently
-exposes only that subset. Platform text services still own IME and
-grapheme boundaries.
+events. Both drivers use `goo_input/expose` and `goo_input/semantic` to
+choose accessible controls and roles. The browser creates DOM proxies.
+The Linux ATK bridge maps buttons, checkboxes, radios, switches, tabs,
+tree items, list options, menu items, sliders, comboboxes and text fields.
+Give the action a `label` even if a separate item paints its caption.
+For checks with surrounding labels, use [goo_styled_check/named](styled_check.foil).
+Unnamed secondary hit areas can set `tabStop` to false. Radios and roving
+selections stay discoverable outside the Tab sequence. Native ATK also
+keeps named actions such as calendar days when their parent owns Tab.
+
+ATK exposes text, caret and selection in Unicode character offsets. The
+native editor keeps UTF-8 byte offsets. Password, sensitive and OTP fields
+expose a protected role without their contents. The bridge supports focus
+and selection requests. Typing and IME still use the platform input path.
+For a [custom slider](styled_jz_slider.foil), publish `role` as `slider`,
+the integer position as `valueNow`, the upper limit as `maximum` and the
+human-readable value as `value`. Handle absolute changes through `input`.
+The lower limit is zero. Native actions carry the control snapshot version.
+Changing a selection, opening a modal or replacing a control can invalidate
+queued actions.
 
 `goo_input/traits` declares which controls share an interaction rule.
 The browser and native adapters supply focus, scope, visibility and group
@@ -1247,6 +1349,43 @@ child widths after their individual caps, before clipping to the row.
 stretches the heading. Changed content, a new origin, trailing controls
 or evenly divided space require separate placement or a fresh layout.
 
+For flexible columns, pass intrinsic minimum widths, including padding,
+to `goo_retain/tracks`. Each line fills the available width. Tracks wrap
+in declaration order, share the extra pixels and shrink to the available
+width when a single minimum is too large. The returned `x` and `line` are
+relative to the parent and start at zero.
+
+```foil
+= tracks (goo_retain/tracks width 8 [120 120 120])
+  slot tracks.at(i)
+  bounds (goo_paint/bounds (add left slot.x) (add top (mul slot.line 94)) slot.w 86)
+```
+
+Recompute the tracks on resize. [Sidebar](styled_jz_sidebar.foil) uses
+one set for its cards. [Table](styled_jz_table.foil) shares a set across
+the header and all rows so cells stay aligned when a column wraps.
+
+For a variable-height label, `goo_type/paragraph id text x y width size
+leading ink` returns a `goo_paint/child`. Append `child.items` and advance
+by `child.height`. All lines share one item ID. Use `paragraph_face` with
+the face as the first argument to change the default Sans400.
+[Questionnaire](styled_jz_questionnaire.foil) uses this for validation
+messages and the event history. [Data Table](styled_stocks.foil) stacks
+its counters when their measured widths exceed the footer. An oversized
+word breaks at UTF-8 code point boundaries. Use the editor's text
+services for grapheme-aware editing.
+
+The short-label path skips measuring a line only when it has no hard
+break and even the widest possible advance for each byte fits. The
+[font check](base_tests.foil) verifies this bound against every face.
+If the bound fails, Goo measures the text at its requested size.
+
+For a captioned control use [caption](styled_surfaces.foil) once. Its
+`y` locates the card and `inset` locates the first control inside it.
+Use that same origin for the hit target, menu anchor and following
+section. [Date Picker](styled_date_picker.foil) shows how the popup
+stays attached after the description wraps.
+
 [Input Group](styled_input_group.foil) uses `centered` and `place_center`
 to separate width-independent labels, validation and editor content from
 placement. A fixed child needs no annotation. Use `goo_retain/stretch`
@@ -1622,7 +1761,7 @@ zero transfer bytes on the repeat and recycling at the 25-page limit.
 c++ -std=c++20 -O1 -shared -fPIC -I../NoGraphicsAPI/examples/goo_atlas/shrine \
     extras/mounts/petafab-goo/test-atlas.cpp $(pkg-config --cflags --libs sdl3) -o .check/test-atlas.so
 GOO_WINDOW_DRIVER="$PWD/.check/test-atlas.so" PETAFAB_FONT_DIR="$PWD/extras/mounts/explorer" \
-    PETAFAB_PATH_TRACE=1 ../NoGraphicsAPI/build-goo/examples/goo_atlas/example_goo_atlas --scene \
+    PETAFAB_TEXT_RENDERER=bitmap PETAFAB_PATH_TRACE=1 ../NoGraphicsAPI/build-goo/examples/goo_atlas/example_goo_atlas --scene \
     2>.check/test-atlas.log &&
     grep -Eq 'transfers=[1-9][0-9]* .*glyphs=62 ' .check/test-atlas.log &&
     grep -q 'transfers=0 .*glyphs=62 ' .check/test-atlas.log &&
@@ -1633,15 +1772,16 @@ Run the same Foil story with either native renderer from the Shrine root.
 
 ```sh
 extras/mounts/goo/bin/petafab-gallery --page component/layout-direction
-PETAFAB_TEXT_RENDERER=slug extras/mounts/goo/bin/petafab-gallery --page component/layout-direction
+PETAFAB_TEXT_RENDERER=bitmap extras/mounts/goo/bin/petafab-gallery --page component/layout-direction
 ```
 
-Bitmap text is the default. Use `?page=component/textarea&text=slug` for
-analytical outlines in WebGPU or WebGL 2. The [Slug](https://github.com/EricLengyel/Slug)
+Native, WebGPU and WebGL 2 prefer analytical outlines for ordinary and
+material text. Use `?page=component/textarea&text=bitmap` to force browser
+bitmap rendering. The [Slug](https://github.com/EricLengyel/Slug)
 shader reads native GPU pointers or a browser texture containing the same
-ordered bands. Both paths reuse shaping and hit testing. The native switch
-applies to shaped text. Unsupported outlines, material masks and paths over
-budget keep using the bitmap atlas. See the [outline design](../petafab-engine/OUTLINES.md).
+ordered bands. Both paths reuse shaping and hit testing. Unsupported outlines,
+shimmer and paths over budget keep using the bitmap atlas.
+See the [outline design](../petafab-engine/OUTLINES.md).
 
 Both packages include [Inter and Noto fallbacks](fonts/fallback.nix) for
 Hebrew, Arabic, Devanagari, symbols and monochrome emoji. Each build stages
@@ -1720,6 +1860,29 @@ engine=extras/mounts/petafab-engine
 ```
 
 The [Base guide and interaction checks](base_tests.foil) exercise actual prepared bindings with deterministic dates and gestures. [Goo unit cases](tests.foil) also cover the plain compiler, retained list and mixed controls. [The catalog suite](catalog_tests.foil) exercises scoped sibling bindings, drafts and styled choices. [Styled interactions](styled_tests.foil) use [Foil story fixtures](styled_fixture_tests.foil) to exercise the prepared controls, including shared theme settings, editor folds, CSV chunks, nested panels and timed effects. The exported gallery checks cover Enki instance sharing, async iteration during navigation, retained projections and host input delivery. With a WebGPU-capable Chromium build, `PETAFAB_TEST_WEBGPU=1` also requires the [cross-renderer pixel check](scripts/check_webgpu_gallery.mjs).
+
+To check the native ATK bridge without a GPU or a Wayland session, compile
+the focused [control probe](scripts/bench_accessible_controls.cpp) and run
+it on a private bus. It checks role exposure, protected content, multibyte
+selection, text change notifications, slider values and stale modal actions.
+
+```sh
+goo=extras/mounts/goo
+ng=../NoGraphicsAPI
+scene=$ng/examples/goo_atlas/shrine
+mkdir -p .check
+cc -O2 -c "$scene/live_announcements.c" $(pkg-config --cflags atk-bridge-2.0 atk gio-2.0) -o .check/atk.o
+c++ -std=c++20 -O2 -DGOO_LIVE_ANNOUNCEMENTS -I"$scene" -I"$ng/include" \
+  "$goo/scripts/bench_accessible_controls.cpp" .check/atk.o \
+  $(pkg-config --cflags --libs sdl3 atk-bridge-2.0 atk gio-2.0) -o .check/atk-controls
+dbus-run-session -- sh -ec '
+  unset NO_AT_BRIDGE
+  export AT_SPI_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+  /usr/lib/at-spi2-registryd &
+  trap "kill $!" EXIT
+  .check/atk-controls --verify
+'
+```
 
 To inspect the accessibility tree on a private Linux Wayland output, use the native renderer built with its accessibility bridge and the existing input probe. The probe supplies a seat with keyboard focus. The test checks registration, disabled actions, stable object identity, focus and disposal after leaving the story.
 

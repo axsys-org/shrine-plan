@@ -15,6 +15,15 @@ async function check(base,dpr,verifyEdits) {
     const context=await browser.newContext({viewport:{width:840,height:720},deviceScaleFactor:dpr,reducedMotion:'reduce'});
     try {
         const page=await context.newPage();
+        if (verifyEdits && dpr===1) await page.addInitScript(id=>{
+            window.addEventListener('petafab:boot',e=>{
+                window.edits=[];
+                e.detail.observer={
+                    dispatch(event) { if(event.type==='input' && event.id===id) window.edits.push(event); },
+                    paint(_,state) { window.preview=state.preedit; }
+                };
+            },{once:true});
+        },id);
         const url=new URL(base);
         url.search=new URLSearchParams({page:'component/textarea',renderer:backend});
         await page.goto(url.href);
@@ -28,19 +37,31 @@ async function check(base,dpr,verifyEdits) {
                 const text=await openText({createGlyphTexture(){},destroyTexture(){},writeGlyph(){++uploads;}});
                 const {api}=text,field=text.field('test');
                 api.viewport(1,1);
-                const line='a مرحباً שָׁלוֹם नमस्ते e\u0301 🙂';
+                const line='a مرحباً שָׁלוֹם नमस्ते e\u0301 🙂 👩🏽‍🚀 1️⃣ 🇯🇵';
                 function paint(value,caret,mode=0,size=18) {
-                    if(api.draw(field,text.store(value),0,size,1,0,8,23,-1,0,650,130,0,mode,caret,0,1,0,0)<1)
-                        throw Error('Missing glyph batch');
+                    const count=api.draw(field,text.store(value),0,size,1,0,8,23,-1,0,650,130,0,mode,caret,0,1,0,0);
+                    if(count<1) throw Error('Missing glyph batch');
+                    return count;
                 }
+                // One selection quad, one indivisible cluster, then a caret at its far edge.
+                for (const cluster of ['1️⃣','❤️','👩🏽‍🚀','🇯🇵','e\u0301','क्‍ष']) {
+                    const count=paint(cluster,cluster.length);
+                    const tiles=new Float32Array(api.memory.buffer,api.batch(),20*count);
+                    if(tiles[2]<=tiles[0] || Math.abs(tiles[2]-tiles.at(-20))>.01)
+                        throw Error('Broken cluster advance for '+cluster);
+                }
+                paint(line,0,flags.Rtl);
                 paint(line,0);
                 const valid=new Set([...new Intl.Segmenter().segment(line)].map(g=>g.index));
                 valid.add(line.length);
                 const initial=api.shapes(),cold=uploads;
-                for(let i=0;i<2048;i++) {
-                    const {index}=text.caretHit('test',i%500,10,{y:0,h:130});
-                    if(!valid.has(index)) throw Error('Caret inside grapheme at '+index);
-                    paint(line,index);
+                for(const direction of [0,flags.Rtl]) {
+                    paint(line,0,direction);
+                    for(let i=0;i<2048;i++) {
+                        const {index}=text.caretHit('test',i%500,10,{y:0,h:130});
+                        if(!valid.has(index)) throw Error('Caret inside grapheme at '+index);
+                        paint(line,index,direction);
+                    }
                 }
                 const drag=[api.shapes()-initial,uploads-cold];
                 paint(line+'Ω',line.length+1);
@@ -87,6 +108,20 @@ async function check(base,dpr,verifyEdits) {
         }
         await page.locator('[id="'+id+'"]').focus();
         const input=page.locator('textarea');
+        if (verifyEdits && dpr===1) {
+            const ime=await context.newCDPSession(page);
+            await input.fill('a😀b');
+            await page.waitForFunction(()=>window.edits.at(-1)?.value==='a😀b');
+            await input.evaluate(el=>{window.edits=[];el.setSelectionRange(1,3);});
+            await ime.send('Input.imeSetComposition',{text:'中🙂文',selectionStart:1,selectionEnd:3});
+            await page.waitForFunction(()=>window.preview==='a中🙂文b');
+            assert.equal(await page.evaluate(()=>window.edits.length),0,'Preedit published a draft');
+            await ime.send('Input.insertText',{text:'😁'});
+            await page.waitForFunction(()=>window.preview===undefined && window.edits.length);
+            const edits=await page.evaluate(()=>window.edits.map(e=>[e.value,e.editBegin,e.editEnd]));
+            assert.deepEqual(edits,[['a😁b',1,5]],'One committed edit at UTF-8 boundaries');
+            await ime.detach();
+        }
         await input.fill(text);
         const {lines,bounds}=await page.evaluate(async ({id,text})=>{
             // Read geometry/font from the actual component through its public prepared-scene API.

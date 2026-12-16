@@ -4,8 +4,8 @@
 
 The [Goo renderer](../goo/README.md#native-shaped-text) has two ways to
 paint shaped lines. Both use the same glyph IDs, positions, grapheme stops and
-selection spans. The default rasterizes glyphs into an atlas. The experimental
-Slug path reads quadratic outlines from FreeType, converts straight edges to
+selection spans. The default Slug path reads quadratic outlines from
+FreeType, converts straight edges to
 quadratics and builds horizontal and vertical bands. Slang evaluates coverage
 inside the existing quad pass. The implementation adapts [Eric Lengyel's
 reference shaders](https://github.com/EricLengyel/Slug).
@@ -17,7 +17,9 @@ Instances reuse the same outline at different sizes. Unsupported cubic and
 even-odd outlines and capacity misses use bitmap glyphs. Pointers stay valid
 until the device drains.
 
-The WASM gallery enables the same solver with `?text=slug`. WebGPU and
+The WASM gallery uses the same solver by default. Set `?text=bitmap` in the
+browser or `PETAFAB_TEXT_RENDERER=bitmap` on native to compare atlas rendering.
+Material glyphs use the same outline coverage as ordinary text. WebGPU and
 WebGL 2 fetch band offsets and quadratic points from a 1,024 × 512
 RGBA32UI texture. Each band uses one texel and each curve two texels.
 The [browser adapter](../goo/wasm/paths.h) appends only the new ranges

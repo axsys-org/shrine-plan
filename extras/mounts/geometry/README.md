@@ -190,6 +190,318 @@ Enki's embedded program bundle is read-only. In RPLAN, `PinHash` can
 materialize a new pin in the store. Keep that operation at the writable
 Shrine boundary. The demo has no save operation and closing it discards edits.
 
+### How Terrain Studio draws a stroke
+
+[The viewport pin](viewport.foil) projects [sculpt](sculpt.foil) into
+draw parameters, changed pages, inspector text and an optional next command.
+With a PFM1 asset it reads normalized float positions directly and validates
+the triangle indices. Without one it generates a grid. Each mounted key
+has its own `viewport/serve` actor. Its mailbox serializes edits. The
+actor keeps the current and undo roots and sends only the projection
+back to the window.
+
+* [Host Slang](../goo/host/sculpt/indexed.slang) computes the camera and
+  vertical scale. Pointer down queries the nearest projected grid point or
+  the frontmost triangle on a welded surface. The hit is one-based so zero
+  can mean a miss. Both native viewers use this code. Slang compiles it to
+  C++ at build time, so picking needs no GPU readback.
+* Foil interprets total pointer displacement and clamps the height. On a
+  changed wide release it publishes the final preview and requests
+  `settle`. The [window adapter](../goo/host/sculpt/mesh.cpp) sends this
+  command to Enki without waiting. The completion callback stages the
+  changed positions and posts an SDL event. Only the window thread
+  publishes the patch to the renderer.
+* [GPU Slang](../goo/host/sculpt/terrain.slang) evaluates the deformation
+  and lighting. For a welded surface, each position's fourth component
+  points to a chain of incident triangle corners in the same allocation.
+  Host Slang builds the links once. The vertex shader sums the oriented
+  face normals using the deformed neighbours during both preview and commit.
+  Normal changes require no extra host writes.
+
+The first renderer trace counts all `float4` records, including one link
+per triangle corner for a welded surface. **Stats** counts actual vertices.
+Later patches write only changed positions and preserve their links.
+
+### Share geometry across views
+
+[Terrain Studio](../goo/README.md#terrain-studio) can attach several
+views to one model. A binding names a model within one application.
+The model owns its actor, CPU positions, topology and latest changed indices.
+Each view owns a pick transform and a [Foil lens](lens.foil) with its own
+camera and selected vertex. The lens reads published points during a
+commit and can orbit without sending the model a message. A captured stroke has
+one writer. Detaching cancels a drag in progress, while a released stroke
+finishes even if its view closes.
+
+The renderer borrows a `petafab::MeshView` on the UI thread. Consume it
+before the next publication. Never retain a pointer into the actor heap.
+The native gallery keeps four device-wide geometry slots. All windows
+submit to the same general queue. A slot remembers the timeline point of
+its latest reader. A CPU write or eviction waits for that point. Closing
+a window clears its timeline references before destroying its semaphore.
+Camera constants and depth attachments remain local to each window.
+
+| Renderer state | Transfer |
+| --- | --- |
+| New instance | Positions and indices |
+| Same instance and revision | None |
+| One revision behind with a patch | Changed positions |
+| Missed a revision or missing patch | All positions, reuse indices |
+
+Topology stays fixed for an instance. A change of topology needs a new
+instance. [The Foil field list](sculpt.foil) supplies both the ordered
+32-bit arguments and the `IndexedArgs` declaration for C++ and host Slang.
+The GPU kernel receives the resulting draw constants.
+
+### Run the headless simulation
+
+Run `extras/mounts/geometry/device/check` from the repository root with
+the same NoGraphicsAPI build and Slang compiler as Terrain Studio.
+An optional first argument selects the output directory. The default is
+`.check/geometry-device`. The test opens a GPU device without a window.
+
+[Scene](scene.foil) defines the following values.
+
+* A resource has a Shrine path, generation, revision, count and byte stride.
+  Supply a strictly increasing generation when rebinding a path. Revision
+  zero is allocated storage. Only the exact next tick can advance it.
+* A view holds camera yaw, drag origin and a one-based selection.
+* A dispatch advances the shared bank. A draw reads an exact published
+  version and supplies its own shader arguments. A late reader asks for
+  the current version and skips intervening draws.
+
+[The particle fixture](particles.foil) publishes `/sim/spiral/points`.
+Its embedded Slang updates 100,000 records at a fixed 1/240-second step.
+The test injects logical ticks independently of paint callbacks. At each
+64-tick boundary it reads back every record's update counter. The four
+phases have zero, one, four and zero offscreen views. Compare `front.ppm`
+and `orbit.ppm` for independent cameras. `caught-up.ppm` must match
+`front.ppm` byte for byte.
+
+[Device residency](device/residency.hpp) uses one queue timeline. Last
+use covers uploads, compute, draws and readback. View destruction retires
+its target independently of the resource owner. A gated transfer tests
+closing a view and retiring a generation before the GPU can finish.
+The producer uses a storage pointer and 32-bit argument words.
+
+### Composite a camera texture
+
+On Linux run `(cd .check/geometry-device && ./scene-live --compose)`.
+Add `--eden` for an Eden-enabled build. Omit `--compose` for the direct path.
+Each camera renders once into a square RGBA texture. The
+[Foil loupe](../goo-paint/loupe.foil) places that texture twice in one
+instanced draw, with a 4× center detail over the main image. The
+[surface shader](../goo-paint/surface.foil) clips and rounds the layers,
+applies tint and opacity and emits premultiplied color. This first pass
+accepts one opaque source texture per display list.
+
+Click the inset to alternate between a wide view and 4× detail. The
+press belongs to that view. Releasing outside or losing focus cancels
+it. Dragging outside the inset still orbits the camera. The input path
+converts SDL coordinates to surface pixels, then Foil tests the same
+clip and rounded corners it supplied to Slang. An unhandled event returns
+an empty row and keeps the current layout buffer.
+
+The [device adapter](device/composite.hpp) uploads the twelve words per
+layer on first use, extent changes and changes to the button state. It keeps descriptors with their
+source texture and layout buffers with their destination. The queue
+timeline covers the final sample of each texture, including when a view
+is detached. Native swapchain destruction still requires device idle.
+The check compares interior pixels in both regions of `composite.ppm`
+against bilinear samples of `front.ppm` and checks the rounded corner.
+The test checks that one view can toggle and restore its original pixels
+without changing the other view. Readback only runs in the test.
+
+The scheduled pass composites each rendered view using a [live Shrine clock](../actors/README.md#schedule-a-simulation-independently-of-its-views).
+It holds one offer while a second clock progresses on the same executor.
+It then checks 128 ticks per view configuration, rejects obsolete owners
+and verifies the replacement generation on the GPU. The producer owns
+the update cadence. Cameras only read the latest submitted version.
+
+On Linux, launch the two native views with `(cd .check/geometry-device && ./scene-live)`.
+Drag to orbit, scroll to zoom and press R to reset a camera. Space pauses
+or resumes the shared clock. Closing the last window exits this demo.
+For a trusted local Eden prompt and the longer headless check, run
+
+```sh
+GOO_EDEN=1 SHRINE_TICK_STRESS=poll extras/mounts/geometry/device/check .check/geometry-eden
+(cd .check/geometry-eden && ./scene-live --eden)
+```
+
+The extra check schedules 2,048 ticks and reads back all 100,000
+counters every 128 ticks. It requests GC every 32 ticks. Enki can merge
+requests during an active cycle, so the test reports cycles separately.
+Use `SHRINE_TICK_STRESS=control` for the same sequence with no explicit
+GC requests. Use `SHRINE_TICK_STRESS=force` to synchronously wait for a full trace
+and sweep each time. This deliberately blocks the consumer and can be
+especially costly with the embedded compiler. Intervals measure delivery
+to the host, excluding physical presentation.
+
+To exercise repeated mounts, run from the device build directory.
+
+```sh
+SHRINE_TICK_STRESS=poll SHRINE_VIEW_CYCLES=256 ./scene-check --eden
+```
+
+Each cycle schedules 128 ticks with zero, one, four and zero views in
+successive groups of 32. The output size changes between mounts. At the
+end of each cycle the check verifies every particle counter, the original
+storage allocation and an empty retirement queue. Omit `--eden` for a
+build made without the compiler. Compare with `SHRINE_TICK_STRESS=control`
+to isolate the extra collection requests. To exercise an hour of logical
+simulation time, set `SHRINE_VIEW_CYCLES=6750` (864,000 ticks). The test
+waits for each delivery, so wall time increases when the consumer falls
+behind. Compare these three runs to separate the cost of packaging the
+compiler from exercising the prompt.
+
+1. Build with the default `GOO_EDEN=0` and run `scene-check`.
+2. Build a separate directory with `GOO_EDEN=1` and run `scene-check` there.
+3. Use the second directory again and run `scene-check --eden`.
+
+### Inspect simulation residency
+
+In `./scene-live --compose --eden`, run
+
+```foil
+(memory/residency (memory/capture eden) "simulation")
+(memory/profile (memory/capture eden))
+(memory/reclaimable (memory/capture eden))
+```
+
+The device thread samples the timeline once per report. The simulation
+owns the particle bank (`device`), command arguments (`frames`), camera
+textures (`surfaces`) and button buffers (`layers`). Each reported row
+groups allocations of one kind. A group is pending while any member is
+still in use. Detached heaps belong to the queue, with an empty owner
+and the domain `retired`. Ready and waiting heaps are counted separately.
+Keeping a report in Eden retains no device handles. Driver memory, shader
+objects, descriptors, transient readback and swapchain images are outside
+these figures.
+
+### Checkpoint a serial actor
+
+Import `/stdlib/checkpoint` and pass the transition result, including the
+reply, to [`checkpoint/retain`](../../../src/foil/stdlib/checkpoint.foil).
+`Snapshot` retains a normalized value without sending a message. The
+native driver still limits each model to one outstanding request so a
+reply always belongs to the pending operation.
+
+```foil
+= ;saved=viewport/version (checkpoint/retain[viewport/version] (viewport/changed next.current) next)
+; (Send window saved.current.output)
+| _ saved.current.state saved.inverse
+```
+
+The predicate describes the result. In Terrain Studio the positions
+computation produces a vertex bank on open and a patch on a changed
+release, height edit or undo. Those transitions move the normalized
+result into Enki's nonmoving store. Existing store pages remain shared.
+Camera motion, previews, inspection and unchanged edits force the result
+locally. Always continue from the returned state so earlier working-heap
+values can be collected. This checkpoint lives only for the session.
+
+During a wide commit Foil prepares the exact inverse transition alongside
+the new version. Inspection preserves it. Any other intervening input
+expires it so a fresh undo preserves the latest camera and material.
+Foil marks a restored patch as the inverse of the last publication. The
+window can swap the displaced positions out of its existing staging buffer.
+The complete restore patch is still available to a reader without that buffer.
+
+### Edit the mounted terrain from Eden
+
+[Terrain Studio](../goo/README.md#terrain-studio) and the standalone editor
+use the same sculpt program. For a live session, follow the
+[native pairing instructions](../petafab-live/README.md#attach-goobase-or-a-published-workspace)
+and launch the paired gallery with `--page studio`. In the Eden REPL, run
+each expression on its own line.
+
+```foil
+(surface/text "label" (surface/control (surface/open "goo_stage/program") "studio/view"))
+(surface/text "value" (surface/control (surface/open "goo_stage/program") "studio/height"))
+(surface/invoke (surface/action (surface/open "goo_stage/program") "studio/radius" "input") "64")
+(surface/explain (surface/open "goo_stage/program") "/gov/sculpt/positions")
+```
+
+Drag a vertex and read the height again. The live height follows the preview.
+The positions revision advances on a changed release. After release, edit
+the same point and undo the edit through its ordinary controls.
+
+```foil
+(surface/invoke (surface/action (surface/open "goo_stage/program") "studio/height" "input") "371")
+(surface/invoke (surface/action (surface/open "goo_stage/program") "studio/undo" "activate") "")
+```
+
+The last picked point survives release. The active brush subscriptions end
+there. While the actor commits a disk, the gallery evaluator continues
+serving other controls and the renderer keeps drawing the final preview.
+Geometry controls and live dependency reads resume when the window takes
+the completed patch. Each model admits one outstanding native request.
+With a shared application, the model survives closing its last view.
+The [in-process Eden prompt](../goo/README.md#terrain-studio) can read
+and edit it directly even without a current view. Application shutdown
+joins active callbacks and stops the shared worker pool.
+
+Set `PETAFAB_MESH_TRACE=1` to compare `gui` events with `mesh task=settle`
+in monotonic nanoseconds. `start` precedes submission, `settled` marks
+mailbox delivery and `ready` includes staging the patch.
+The `mesh revision` lines count GPU writes. These times exclude presentation.
+
+### Inspect Terrain memory
+
+Start `extras/mounts/goo/bin/petafab-gallery --eden --page studio --second studio`.
+In its attached Eden prompt run
+
+```foil
+(memory/residency (memory/capture eden) "terrain")
+(memory/profile (memory/capture eden))
+(memory/reclaimable (memory/capture eden))
+```
+
+Read the generation in the first result. For generation 1, run
+`(memory/owners (memory/capture eden) 1)`. This finds the published
+owner of the native bank. The generation is the model instance, not a
+pin hash. The host row counts the allocated capacity of the position
+and index vectors. The device row counts the mesh heap's usable range.
+Scratch, window depth attachments, driver overhead and atlas pages are
+outside this inventory. The actor and GC2 have their own counters.
+
+Both windows share the same two banks. Edit one vertex and check that
+the revisions advance while the generation and byte counts stay put.
+The device can lag a host edit until the next draw. To inspect the last
+detach, use `--second catalog` and close the Studio window. A completed
+device bank with zero attached views is eligible for eviction. The
+application still owns the model and its undo state.
+
+Use these operations individually when the application needs memory.
+Byte limits are soft and supplied by the caller.
+
+```foil
+(memory/explain eden "terrain")
+(shared/edit eden (shared/read eden "terrain") "discard" 0).status
+(memory/trim eden "terrain" 1048576)
+(memory/relieve eden (memory/capture eden) 0)
+```
+
+After a wide stroke, `discard` drops only the prepared inverse.
+It returns 204 on release, 304 when the cache is empty and 409 for
+a stale snapshot. The geometry actor keeps the undo version, so the
+next undo may have to recompute its patch. Trimming the actor's
+working heap is a separate turn. A later full GC2 can reclaim the
+unreachable shared data.
+
+`memory/relieve` tries to reduce the reported `device` banks to the
+given byte limit. It returns the bytes actually released. A single
+bank may be larger than the excess. The owner thread checks the
+binding, instance, revision, current views and last GPU reader.
+It skips busy or stale banks without waiting for the GPU. Reopening
+Studio uploads the current host geometry in full. Simulation storage
+that holds authoritative GPU state is ineligible. Its retirement
+queue still drains through the normal completion path.
+
+The [shared report](../actors/README.md#inspect-memory-from-foil)
+contains no GPU handles. A dedicated application wake samples the
+existing reader timeline without preparing a frame.
+
 ### Inspect a stroke from Eden
 
 The editable terrain uses the [same graph](../../../src/foil/stdlib/derived.foil)
@@ -242,7 +554,7 @@ The editor accepts no remote edits. The read-only STL viewer is separate.
 
 ### Native rendering and measurement
 
-On open, the [native session](../goo/host/sculpt/session.hpp) calls
+On open, the [standalone editor](../goo/host/sculpt/session.hpp) calls
 [`goo_run_snapshot`](../goo/host/plan.c) once. Enki copies the normalized
 state and reply together into its non-moving store region, preserving
 shared pages. This in-memory snapshot neither hashes nor publishes a root.

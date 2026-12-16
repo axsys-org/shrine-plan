@@ -6,6 +6,8 @@
 using Value = uint64_t;
 
 struct PinSession;
+struct GooActor;
+struct GooRuntime;
 // [node, evaluator entries, allocated PLAN bytes, monotonic elapsed ns].
 // Row zero is the complete call. Further rows are derived evaluation spans.
 using GooSpan = uint64_t[4];
@@ -16,6 +18,19 @@ unsigned goo_meter_end(PinSession *);
 const char *goo_meter_site(unsigned);
 PinSession *goo_create();
 void goo_destroy(PinSession *);
+GooRuntime *goo_runtime_open(const unsigned char *, size_t, const unsigned char *);
+void goo_runtime_close(GooRuntime *);
+Value goo_runtime_eval(GooRuntime *, const char *);
+void goo_runtime_observe(GooRuntime *, void *, unsigned (*)(void *, PinSession *, Value), void (*)(void *));
+void goo_runtime_poll(GooRuntime *);
+void goo_runtime_collect(GooRuntime *);
+void goo_runtime_request_gc(GooRuntime *);
+uint64_t goo_runtime_drain_gc(GooRuntime *);
+GooActor *goo_actor_open(GooRuntime *, const char *, void *, void (*)(void *, Value));
+PinSession *goo_actor_begin(GooActor *);
+Value goo_actor_next(GooActor *, bool prior);
+void goo_actor_close(GooActor *);
+Value goo_actor_send(GooActor *, unsigned fields, void (*done)(void *, Value));
 Value goo_entry(PinSession *);
 Value goo_unpin(Value);
 Value goo_run_snapshot(PinSession *);

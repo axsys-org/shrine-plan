@@ -56,7 +56,7 @@ function displayList(atlas,images) {
         api.highlight(-1,0,0,0,0,0);
         for(const [before,r] of patches||[]) api.highlight(before,r?.x,r?.y,r?.w,r?.h,rgb(r?.fill));
         for(const {slot,i,field,range} of inputs) {
-            const v=state.drafts.get(i.id)??i.value??'';
+            const v=(i.id===state.focus?state.preedit:undefined)??state.drafts.get(i.id)??i.value??'';
             if(field) api.draft(slot,atlas.store(String(v)));
             else api.control(slot,i.maximum||0,range?v===''?-1:Number(v):v==='mixed'?2:+(v==='true'));
         }

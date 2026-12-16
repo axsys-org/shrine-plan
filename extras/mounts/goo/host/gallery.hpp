@@ -207,6 +207,10 @@ struct Filter {
 
 struct Gallery {
     PinSession *vm;
+    Models& models;
+    unordered_map<string, std::unique_ptr<Mesh>> meshes;
+    Mesh* mounted = nullptr;
+    string meshPage, meshKey;
     std::unique_ptr<Profile> profile;
     bool fullProjection = std::getenv("GOO_FULL_PROJECTION");
     string hovered;
@@ -253,7 +257,7 @@ struct Gallery {
     std::ofstream trace;
     bool viewportOnly = false;
     const vector<Node> &model() const { return pending ? filtered : nodes; }
-    Gallery(PinSession *vm, const char *route) : vm(vm) {
+    Gallery(PinSession *vm, const char *route, Models& models) : vm(vm), models(models) {
         if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm, nullptr, placement::profile_symbols);
         if (route) {
             page = route;
@@ -526,7 +530,16 @@ struct Gallery {
             const auto &query = meta.at("capability");
             const string kind = query.value("kind", ""), binding = query.value("binding", "");
             if (binding.empty()) break;
-            if (kind == "platform") prepare(kind, binding, "native");
+            if (kind == "mesh") {
+                auto& slot = meshes[binding];
+                if (!slot) slot = models.attach(binding, fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(),
+                                                query.value("asset", ""));
+                meshPage = meta.at("page");
+                meshKey = binding;
+                mounted = slot.get();
+                prepare("geometry", binding, mounted->send(query.value("command", ""), integer(query.at("a")),
+                                                            integer(query.at("b")), query.value("query", false)));
+            } else if (kind == "platform") prepare(kind, binding, "native");
             else if (kind == "notification-capability") prepare(kind, binding, access("/usr/bin/notify-send", X_OK) ? "false" : "true");
             else if (kind == "clock-date" || kind == "clock-time") {
                 char value[32];
@@ -746,6 +759,12 @@ struct Gallery {
     bool compare = !env("GOO_COMPARE").empty();
     void handle(const Json &e) {
         string op = e.at("type"), id = e.value("id", ""), value;
+        if (op == "ready") {
+            models.poll();
+            if (mounted && meta.at("page") == meshPage)
+                dispatch("geometry", meshKey, mounted->send());
+            return;
+        }
         if (!hovered.empty() && (op == "scroll" || op == "key" || op == "activate"))
             for (const auto &n : model())
                 if (n.hoverText.contains(hovered)) {

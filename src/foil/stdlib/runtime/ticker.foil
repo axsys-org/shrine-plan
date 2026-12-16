@@ -1,0 +1,98 @@
+~~ next
+-* '/stdlib/runtime/memory
+
+ ' A producer owns one named clock. The consumer receives at most one
+ ' delivery and acknowledges it after submission, even with no views.
+ + ticker
+   + tick
+     @ generation=nat serial=nat
+   + state
+     ' Revision guards controls. Ticks advance completed independently.
+     @ generation=nat revision=nat completed=nat pending=bool running=bool hz=nat
+   + command
+     @ action=str generation=nat revision=nat value=nat
+   + result
+     @ state=ticker/state status=nat
+   + initial
+     ^ ticker/state
+     | ticker/state 0 0 0 ./false ./false 0
+   + change
+     \ s=ticker/state cmd=ticker/command
+     ^ ticker/result
+     = conflict (ticker/result s 409)
+       action cmd.action
+     ? (eq action "read") (ticker/result s 200)
+     ? (ne s.generation cmd.generation) conflict
+     ? (eq action "ack")
+       ? (or (not s.pending) (ne cmd.value s.completed.inc)) conflict
+       | ticker/result s.set_completed(cmd.value).set_pending(./false) 200
+     ? (ne cmd.revision s.revision) conflict
+     ? (eq action "open")
+       ? s.generation conflict
+       ? (or (eq cmd.value 0) (gt cmd.value 1000)) (ticker/result s 422)
+       | ticker/result (ticker/state 1 1 0 ./false ./false cmd.value) 200
+     ? (eq s.generation 0) conflict
+     = changed s.set_revision(s.revision.inc)
+     ? (eq action "replace")
+       ' Drain the last issued tick before retiring its generation.
+       ? (or s.pending s.running) conflict
+       | ticker/result changed.set_generation(s.generation.inc).set_completed(0) 200
+     ? (eq action "pause") (ticker/result changed.set_running(./false) 200)
+     ? (eq action "resume") (ticker/result changed.set_running(./true) 200)
+     | ticker/result s 400
+   + read
+     \ eden=compiler_services/session name=str
+     ^ ticker/state
+     | shared/call eden (shared/request name "clock" 0 0 0)
+   + describe
+     \ name=str slot=nat r=ticker/result
+     ^ shared/snapshot
+     = s r.state
+       summary (str/join " " [(? s.running "running" "paused") s.generation.show s.completed.show
+         (? s.pending "pending" "idle") s.hz.show])
+     | shared/snapshot name slot s.revision summary r.status
+   + serve
+     \ name=str slot=nat ignored=nat
+     ^ nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+       host endpoints.at(0)
+     % s=ticker/state ticker/initial due=nat 0 fraction=nat 0
+     ' Until returns monotonic nanoseconds or zero for incoming mail.
+     ' Keep the fractional remainder. Rebase after a stall instead of
+     ' accumulating a burst of updates to make up for elapsed wall time.
+     = armed (and s.running (not s.pending))
+       ;wake (? armed (Until due) 0)
+     ? wake
+       = step (add fraction 1000000000)
+         period (div step s.hz)
+         base (? (gt wake (add due period)) wake due)
+       ; (shared/publish host slot ./true (ticker/tick s.generation s.completed.inc))
+       | _ s.set_pending(./true) (add base period) (mod step s.hz)
+     = ;{* raw=_ caps=_} (Recv[any] 0)
+       remote (ne caps.len 0)
+       req=shared/request raw
+     ? (and remote (eq req.action "stats"))
+       ; (shared/answer caps.at(0) (actor/observe 0))
+       | _ s due fraction
+     ? (and remote (eq req.action "trim"))
+       ; (shared/answer caps.at(0) (ActorTrim req.value))
+       | _ s due fraction
+     ? (and remote (eq req.action "clock"))
+       ; (shared/answer caps.at(0) s)
+       | _ s due fraction
+     = local=ticker/command raw
+       result=ticker/result
+         ? (not remote) (ticker/change s local)
+         ? (and (ne req.action "read") (ne req.slot slot)) (ticker/result s 409)
+         ? (or (eq req.action "ack") (eq req.action "open")) (ticker/result s 403)
+         | ticker/change s (ticker/command req.action s.generation req.revision req.value)
+       next result.state
+     ; (? remote (shared/answer caps.at(0) (ticker/describe name slot result))
+         (shared/publish host slot ./false result))
+     | _ next (? next.running due 0) (? next.running fraction 0)
+   + program
+     @ start={\ row[{\ compiler_services/session str ^ either[str str]}] nat nat ^ nat}
+   + prepare
+     \ ignored=nat
+     ^ ticker/program
+     | ticker/program (shared/serve ticker/serve)

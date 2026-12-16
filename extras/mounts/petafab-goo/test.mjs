@@ -1,5 +1,7 @@
 // Inspect the same verified closure and projected bindings that the native gallery uses.
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {galleryFixture} from '../goo/wasm/gallery-fixture.mjs';
 import {openGalleryRuntime} from '../goo/wasm/enki.mjs';
 import {createPreparedScene} from '../goo/wasm/prepared-scene.mjs';
@@ -10,7 +12,10 @@ const host=createPreparedScene(runtime);
 try {
     host.dispatch({type:'viewport',width:1050,height:760});
     const snapshot=host.describe(),root=host.inspectPin();
-    assert.equal(root.hash,JSON.parse(assets.pin).root);
+    // The packed P6 session must reflect the original portable pin.
+    const manifest=assets.pin.subarray(0,4).toString()==='SILO'
+        ? await readFile(join(process.argv[2],'wasm','checkbox.pin.json')) : assets.pin;
+    assert.equal(root.hash,JSON.parse(manifest).root);
     assert.equal(root.hash,snapshot.pin);
     assert.equal(root.arity,9);
     assert.ok(root.count>32);

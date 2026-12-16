@@ -14,10 +14,14 @@ else
     tests=0
     out=$(realpath -m "$1")
     mode=${4:-}
-    case $mode in ''|--factory|--workspace|--kernel|--native-kernel) ;; *) exit 2;; esac
+    case $mode in ''|--factory|--workspace|--kernel|--native-kernel|--actor) ;; *) exit 2;; esac
 fi
 build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
 if (( ! tests )); then
+    if [[ $mode == --actor ]]; then
+        [[ ${GOO_EDEN:-0} == 0 || ${GOO_EDEN:-0} == 1 ]] || exit 2
+        export PL_CODE_WARMUP=${PL_CODE_WARMUP:-1000}
+    fi
     runtime=${GOO_RUNTIME:-$("${build[@]}" --impure --file "$here/session.nix" --arg native true)}
 fi
 if [[ -z ${WISP:-} ]]; then
@@ -69,7 +73,7 @@ if (( tests )); then
     echo "$(grep -c '^("TEST" "pass"' tests.log) native Foil checks passed in $*"
     exit 0
 fi
-gallery=0 stage=0 shader=0 bridge=0
+gallery=0 stage=0 shader=0 bridge=0 layout=0
 if [[ -n ${GOO_BRIDGE_OUTPUT:-} && $2 == petafab_goo/catalog ]]; then bridge=1; fi
 if [[ -n ${GOO_PACK_OUTPUT:-} ]]; then
     [[ $2 == petafab_goo/catalog && $mode == --factory ]] || exit 2
@@ -77,7 +81,8 @@ if [[ -n ${GOO_PACK_OUTPUT:-} ]]; then
 fi
 if [[ -n ${FOIL_STAGE:-} ]]; then stage=1; fi
 if [[ -n ${FOIL_SLANG:-} ]]; then shader=1; fi
-cp "$runtime/share/p6.rvr" src/reaver/viewport-p6.rvr
+if [[ ${FOIL_LAYOUT:-0} == 1 ]]; then layout=1; fi
+install -m644 "$runtime/share/p6.rvr" src/reaver/viewport-p6.rvr
 modules=
 if (( gallery )) || [[ -n ${GOO_EMBED:-} && $mode == --*kernel ]]; then
     # A staged module can live in another mount and have a different file name.
@@ -96,6 +101,8 @@ cat >src/export.rvr <<EOF
 (#bind export-gallery $gallery)
 (#bind export-bridge $bridge)
 (#bind export-shader $shader)
+(#bind export-layout $layout)
+(#bind export-eden $([[ ${GOO_EDEN:-0} == 1 ]] && echo 1 || echo 0))
 EOF
 cat "$here/export.rvr" >>src/export.rvr
 # The one-shot actor saves its deep result before parking on an empty mailbox.
@@ -103,6 +110,7 @@ status=0
 timeout 600 "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2>&1 || status=$?
 if [[ $status != 1 ]] || ! grep -q deadlock export.log; then tail -c 6000 export.log >&2; exit 1; fi
 if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
+if (( layout )); then cp src/layout.h "$(dirname "$out")/indexed-args.h"; fi
 if (( bridge )); then cp src/display-plan.h src/text-api.{h,mjs} "$GOO_BRIDGE_OUTPUT/"; fi
 if [[ $mode == --native-kernel ]]; then
     "$runtime/bin/pack" snap portable --native-kernel > roots
@@ -136,9 +144,13 @@ if (( gallery )); then
 fi
 if [[ -n ${GOO_EMBED:-} ]]; then
     {
-        echo 'static const unsigned char bundle[] = {'
-        od -An -v -tu1 portable | awk '{ for (i=1;i<=NF;i++) printf "%s,", $i; print "" }'
-        echo '};'
+        if [[ $mode == --actor ]]; then
+            cp portable "${out%.h}.p6"
+        else
+            echo 'static const unsigned char bundle[] = {'
+            od -An -v -tu1 portable | awk '{ for (i=1;i<=NF;i++) printf "%s,", $i; print "" }'
+            echo '};'
+        fi
         printf 'static const unsigned char hash[] = {'
         printf '%s' "$hash" | sed 's/../0x&,/g'
         echo '};'

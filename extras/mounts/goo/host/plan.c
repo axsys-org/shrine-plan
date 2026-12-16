@@ -196,6 +196,16 @@ void goo_wrap(PinSession *s, unsigned tag, unsigned n) {
     pl_vpush(s->thread, value);
 }
 
+// After the initial snapshot the model lives in the store. Release generation
+// scratch and keep enough space for the first interactive edits.
+static const size_t edit_cells = (2u << 20) / sizeof(pl_cell);
+static void begin_edits(pl_thread *t) {
+    pl_gc_trim(t);
+    pl_gc_reserve(t, edit_cells);
+}
+
+#include "goo-actor.h"
+
 static pl_val stage(PinSession *s, pl_val result) {
     pl_cell *pair = pl_as(PL_TAG_APP, pl_resolve(result));
     if (!pair || pl_app_n(pair) != 2 || pl_app_head(pair)) return 0;
@@ -209,16 +219,13 @@ uint64_t goo_run(PinSession *s) {
 // Snapshot the normalized opening result once. Copy state and reply together
 // so exported pages and the retained tree share the same non-moving values.
 uint64_t goo_run_snapshot(PinSession *s) {
-    const size_t edit_cells = (2u << 20) / sizeof(pl_cell);
     if (pin_apply(s, pl_app_args(pl_ptr(s->entry))[0], s->base)) return 0;
     // Release generation scratch before the snapshot builds its sharing table.
     pl_gc_collect_if_pressure(s->thread, edit_cells);
     s->thread->result = pl_store_snapshot_normal(s->thread, pl_thread_result(s->thread));
     // The completed normalizer also rooted its input. Drop it before trimming.
     s->thread->resume_val = 0;
-    pl_gc_trim(s->thread);
-    // Ask for at least 2 MiB to avoid repeated growth on the first edit.
-    pl_gc_reserve(s->thread, edit_cells);
+    begin_edits(s->thread);
     return stage(s, pl_thread_result(s->thread));
 }
 

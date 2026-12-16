@@ -392,6 +392,11 @@ function focus(n, keyboardAction, requestInput = keyboardAction) {
     const id = focusable(n) ? n.id : '';
     const changed = state.focus !== id;
     if (changed) armed=undefined;
+    if (composing && (changed || n?.readOnly || n?.readonly || scene.inputsLocked)) {
+        composing=false;
+        state.preedit=undefined;
+        input.blur();
+    }
     const wasEditing = editing;
     state.focus = id;
     editing = editable(n) && id ? id : '';
@@ -439,7 +444,14 @@ function updateValue(n, text, extra = {}) {
 }
 function commitText() {
     const n = find(editing);
-    if (!n || composing) return;
+    if (!n) return;
+    if (composing) {
+        // The device owns this preview. Only compositionend may publish it to Foil.
+        state.preedit=input.value;
+        selection();
+        draw();
+        return;
+    }
     const before=value(n);
     let after=input.value;
     const cells=rules().cells(segmented(n),n.otpCells??0);
@@ -454,10 +466,13 @@ function commitText() {
     selection();
     if (before === after) return;
     let extra = {};
-    if (n.editingModel) {
+    if (n.detailedInput) {
         let start=0, oldEnd=before.length, newEnd=after.length;
-        while (start<oldEnd && start<newEnd && before[start]===after[start]) start++;
+        // Two different emoji can share either surrogate. Keep both edges on scalar boundaries.
+        while (start<oldEnd && start<newEnd && before.codePointAt(start)===after.codePointAt(start))
+            start+=before.codePointAt(start)>0xffff?2:1;
         while (oldEnd>start && newEnd>start && before[oldEnd-1]===after[newEnd-1]) { oldEnd--; newEnd--; }
+        if (oldEnd && before.codePointAt(oldEnd-1)>0xffff) oldEnd++;
         extra = {anchor:byteIndex(after,state.anchor),caret:byteIndex(after,state.caret),
             editBegin:byteIndex(before,start),editEnd:byteIndex(before,oldEnd)};
     }
@@ -472,8 +487,14 @@ input.addEventListener('paste',e=>{
     for (const file of images) send({type:'paste-image',id:n.id,mime:file.type,bytes:file.size});
 });
 input.addEventListener('input', commitText);
-input.addEventListener('compositionstart', () => { composing=true; });
-input.addEventListener('compositionend', () => { composing=false; commitText(); });
+input.addEventListener('compositionstart', () => { composing=!!editing && !input.readOnly; });
+input.addEventListener('compositionend', () => {
+    if (!composing) return;
+    composing=false;
+    state.preedit=undefined;
+    commitText();
+    draw();
+});
 input.addEventListener('select', selection);
 document.addEventListener('selectionchange', () => {
     if (document.activeElement !== input || !editing) return;

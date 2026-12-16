@@ -1,6 +1,7 @@
 // Device and I/O side of goo_host. The evaluator runs on the renderer's
 // calling thread. Events and results stay in memory, including draft batches.
 #include "scene_items.hpp"
+#include "sculpt/mesh.hpp"
 #include "peer.hpp"
 #include <array>
 #include <algorithm>
@@ -1106,17 +1107,31 @@ struct Host {
 #include "surface.hpp"
 } // namespace
 
-extern "C" void *goo_window_open_at(int version, size_t size, size_t itemSize, Uint32 wake, const char *route) {
+extern "C" void *goo_application_open() {
+    try { return new Models(); }
+    catch (const std::exception &e) { SDL_Log("%s", e.what()); return nullptr; }
+}
+extern "C" void goo_application_close(void *app) { delete static_cast<Models*>(app); }
+extern "C" Uint32 goo_application_memory_v2(void *app, void *context, petafab::MeshProbe read) {
+    auto& models = *static_cast<Models*>(app);
+    models.observe(context, read);
+    return models.inspectionWake();
+}
+extern "C" void goo_application_sample(void *app) { static_cast<Models*>(app)->inspect(); }
+extern "C" void *goo_window_attach(int version, size_t size, size_t itemSize, Uint32 wake, const char *route, void *app) {
     try {
         require(version == NLOHMANN_JSON_VERSION_MAJOR * 10000 + NLOHMANN_JSON_VERSION_MINOR * 100 +
                                NLOHMANN_JSON_VERSION_PATCH &&
                     size == sizeof(Json) && itemSize == sizeof(Item),
                 "Rebuild the Petafab renderer and driver together");
-        return new Window(wake, route);
+        return new Window(wake, route, static_cast<Models*>(app));
     } catch (const std::exception &e) {
         std::cerr << "Opening Goo window: " << e.what() << '\n';
         return nullptr;
     }
+}
+extern "C" void *goo_window_open_at(int version, size_t size, size_t itemSize, Uint32 wake, const char *route) {
+    return goo_window_attach(version, size, itemSize, wake, route, nullptr);
 }
 extern "C" void *goo_window_open(int version, size_t size, size_t itemSize, Uint32 wake) {
     return goo_window_open_at(version, size, itemSize, wake, nullptr);
@@ -1125,7 +1140,12 @@ extern "C" bool goo_window_step(Window *w, const Json *event, Json *out, vector<
                                 Item *old, size_t count) {
     try {
         Frame frame{*items, *panes, old, count};
+        static const bool trace = std::getenv("PETAFAB_MESH_TRACE");
+        const auto begin = trace ? ns() : 0;
         *out = w->gallery ? w->gallery->event(*event, frame) : w->workspace->event(*event, frame);
+        if (trace && w->gallery && w->gallery->mounted)
+            fprintf(stderr, "gui op=%s id=%s begin=%llu end=%llu\n", event->value("type", "").c_str(),
+                    event->value("id", "").c_str(), (unsigned long long)begin, (unsigned long long)ns());
         return true;
     } catch (const std::exception &e) {
         std::cerr << "Preparing Goo window: " << e.what() << '\n';
@@ -1140,4 +1160,14 @@ extern "C" void goo_surface_finish(Window *w, bool ok) {
 }
 extern "C" void goo_window_close(Window *w) {
     delete w;
+}
+extern "C" Uint32 goo_window_wake(Window *w) {
+    return w->gallery ? w->gallery->models.wake : 0;
+}
+extern "C" const goo_scene::MeshView *goo_window_mesh(Window *w, const char *id) {
+    if (w->gallery && w->gallery->mounted && w->gallery->meta.at("page") == w->gallery->meshPage)
+        for (const auto &node : w->gallery->nodes)
+            if (node.item.id == id && node.item.value == w->gallery->meshKey)
+                return w->gallery->mounted->draw(node.item.w, node.item.h);
+    return nullptr;
 }

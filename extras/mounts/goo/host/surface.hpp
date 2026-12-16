@@ -125,6 +125,9 @@ struct Live : Peer {
             auto doc = describe(s);
             if (gallery && !gallery->fullProjection)
                 doc["dependencies"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "inspect"));
+            if (gallery && gallery->mounted && gallery->meta.at("page") == gallery->meshPage)
+                if (Value value = gallery->mounted->inspect())
+                    for (auto &node : project(value)) doc["dependencies"].push_back(std::move(node));
             return doc;
         }
         if (request.at("method") != "invoke" || args.empty() || args.size() > 2) return {{"status", 400}};
@@ -185,16 +188,18 @@ struct Live : Peer {
 
 struct Window {
     Plan vm{goo_create()};
+    std::unique_ptr<Models> local;
     std::unique_ptr<Host> workspace;
     std::unique_ptr<Gallery> gallery;
     std::unique_ptr<Live> live;
-    Window(Uint32 wake, const char *route) {
+    Window(Uint32 wake, const char *route, Models *shared) {
         bool catalog = !env("GOO_STORY").empty();
         string entry = catalog ? "goo_stage/program" : "goo_stage/workspace";
         string pin = open_pin(vm.get(), env("GOO_WORKSPACE_PIN"), entry);
-        if (catalog)
-            gallery = std::make_unique<Gallery>(vm.get(), route);
-        else
+        if (catalog) {
+            if (!shared) local = std::make_unique<Models>();
+            gallery = std::make_unique<Gallery>(vm.get(), route, shared ? *shared : *local);
+        } else
             workspace = std::make_unique<Host>(vm.get());
         if (wake) live = std::make_unique<Live>(vm.get(), gallery.get(), env("PETAFAB_LIVE"), entry, pin, wake);
     }

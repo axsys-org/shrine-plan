@@ -1,0 +1,133 @@
+~~ next
+-* '/stdlib/runtime/shared
+
+ ' No actor handles, PLAN payloads, device pointers or borrowed closures
+ ' escape into an Eden history entry.
+ + memory
+   + worker
+     @ name=str id=nat slices=nat queued=nat heap_bytes=nat
+   + local
+     \ name=str a=actor/metrics
+     ^ memory/worker
+     | memory/worker name a.id a.slices a.queued a.heap_bytes
+   + resource
+     ' One row per allocation group. Revisions can reuse the same bank.
+     @ owner=str domain=str generation=nat revision=nat bytes=nat views=nat
+       evictable=bool pending=bool
+   + report
+     @ observer=memory/worker actors=row[memory/worker] resources=row[memory/resource]
+       collections=nat store_live_bytes=nat gc=actor/collector
+   + survey
+     ! key
+     \ keys=row[key] name={\ key ^ str} inspect={\ key ^ actor/metrics}
+       resources=row[memory/resource]
+     ^ memory/report
+     ' Staggered samples. Count the shared store only once.
+     % i=nat 0 out=list[memory/worker] ./nil
+     ? (eq i keys.len)
+       = ;store (actor/observe 0)
+         result (memory/report (memory/local "observer" store) out.row.rev resources
+           store.collections store.store_live_bytes store.gc)
+       ' Finish projections here, so even an unevaluated field in a saved
+       ' report cannot close over the session or a traversal.
+       | DeepSeq[memory/report] result result
+     = k keys.at(i)
+       ;a (inspect k)
+       worker (memory/local (name k) a)
+     | _ i.inc out.cons(worker)
+   + capture
+     \ eden=compiler_services/session
+     ^ memory/report
+     = ;names=row[str] (shared/call eden (shared/request "" "names" 0 0 0))
+       ;banks=row[memory/resource] (shared/call eden (shared/request "" "resources" 0 0 0))
+     | memory/survey[str] names (\ name=str name) (shared/inspect eden) banks
+   + retention
+     ' GC2 allocation bytes at one cut. Mail includes saved actor results.
+     @ available=bool reachable=nat exclusive=nat shared=nat with_peer=nat
+       heap_only=nat mail_only=nat both=nat total=nat
+   + split
+     \ bins=row[nat]
+     ^ memory/retention
+     ? (ne bins.len 32) (memory/retention ./false 0 0 0 0 0 0 0 0)
+     ' Bits 0/2 are this actor's heap/mail, 1/3 its peer, 4 all other
+     ' roots. A shared object contributes to exactly one histogram bin.
+     = exclusive (add bins.at(1) (add bins.at(4) bins.at(5)))
+     % i=nat 1 heap=nat 0 mail=nat 0 both=nat 0 overlap=nat 0 total=nat 0
+     ? (eq i bins.len)
+       = live (add heap (add mail both))
+       | memory/retention ./true live exclusive (sub live exclusive) overlap heap mail both total
+     = n bins.at(i)
+       h (get_bit 0 i)
+       m (get_bit 2 i)
+       peer (add (get_bit 1 i) (get_bit 3 i))
+     | _ i.inc (? h (? m heap (add heap n)) heap) (? m (? h mail (add mail n)) mail)
+       (? h (? m (add both n) both) both)
+       (? peer (? (add h m) (add overlap n) overlap) overlap) (add total n)
+   + compare
+     \ eden=compiler_services/session name=str peer=str
+     ^ memory/retention
+     = ;bins=row[nat] (shared/call eden (shared/request name "trace" 0 0 (str/to_atom peer)))
+     | memory/split bins
+   + explain
+     \ eden=compiler_services/session name=str
+     ^ memory/retention
+     | memory/compare eden name name
+   + trim
+     ' The owning actor decides what it can discard on its next turn.
+     \ eden=compiler_services/session name=str threshold=nat
+     ^ nat
+     | shared/call eden (shared/request name "trim" 0 0 threshold)
+   + residency
+     \ r=memory/report owner=str
+     ^ row[memory/resource]
+     | r.resources.filter (\ b=memory/resource eq(b.owner owner))
+   + owners
+     \ r=memory/report generation=nat
+     ^ row[memory/worker]
+     | r.actors.filter
+       \ a=memory/worker
+       | r.resources.any (\ b=memory/resource and(eq(b.generation generation) eq(b.owner a.name)))
+   + bytes
+     \ banks=row[memory/resource]
+     ^ nat
+     | banks.fold 0 (\ n=nat b=memory/resource add(n b.bytes))
+   + reclaimable
+     \ r=memory/report
+     ^ nat
+     | memory/bytes (r.resources.filter (\ b=memory/resource and(b.evictable (not b.pending))))
+   + idle
+     \ b=memory/resource
+     ^ bool
+     | and (and (eq b.domain "device") (eq b.views 0)) (and b.evictable (not b.pending))
+   + evict
+     ' The owner rechecks identity, active views and completion at execution.
+     \ eden=compiler_services/session b=memory/resource
+     ^ nat
+     ? (not (memory/idle b)) 0
+     = ;freed=row[nat] (shared/call eden (shared/request b.owner "evict" b.generation b.revision 0))
+     ? freed.len freed.at(0) 0
+   + relieve
+     ' A soft cap. An unsuccessful attempt must not consume the budget.
+     \ eden=compiler_services/session r=memory/report device_limit=nat
+     ^ nat
+     = banks r.resources.filter(\ b=memory/resource eq(b.domain "device"))
+       target (sub (memory/bytes banks) device_limit)
+     % i=nat 0 freed=nat 0
+     ? (or (eq i banks.len) (ge freed target)) freed
+     = ;n (memory/evict eden banks.at(i))
+     | _ i.inc (add freed n)
+   + usage
+     @ heaps=nat store=nat external=nat resources=nat reclaimable=nat
+   + profile
+     \ r=memory/report
+     ^ memory/usage
+     = heaps (r.actors.fold 0 (\ n=nat a=memory/worker add(n a.heap_bytes)))
+     | memory/usage heaps r.gc.used_bytes r.gc.external_bytes (memory/bytes r.resources) (memory/reclaimable r)
+   + change
+     @ before=memory/usage after=memory/usage allocated=nat reclaimed=nat collections=nat
+   + diff
+     \ a=memory/report b=memory/report
+     ^ memory/change
+     | memory/change (memory/profile a) (memory/profile b)
+       (sub b.gc.allocated_bytes a.gc.allocated_bytes) (sub b.gc.reclaimed_bytes a.gc.reclaimed_bytes)
+       (sub b.collections a.collections)

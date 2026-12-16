@@ -20,7 +20,7 @@ async function exercise(mode) {
     if(mode==='blocked') await page.addInitScript(()=>Object.defineProperty(navigator,'gpu',{value:undefined}));
     const errors=[],downloads=[];
     page.on('request',request=>{
-        if(/\/(checkbox\.pin\.json|wisp\.wasm)$/.test(request.url())) downloads.push(request.url());
+        if(/\/(checkbox\.pin\.json|gallery\.p6|wisp\.wasm)$/.test(request.url())) downloads.push(request.url().split('/').pop());
     });
     page.on('pageerror',e=>errors.push(e.message));
     const url=new URL(process.env.GOO_WASM_URL);
@@ -29,7 +29,7 @@ async function exercise(mode) {
     await page.waitForFunction(()=>!!window.petafab);
     const execution=await page.locator('#gallery').getAttribute('data-execution');
     assert.equal(execution,mode==='worker'?'worker':'main');
-    assert.equal(downloads.length,2,'Fetch the interpreter and pin once');
+    assert.deepEqual(downloads.sort(),['gallery.p6','wisp.wasm'],'Fetch the interpreter and compiled pin once');
     const describe=()=>page.evaluate(()=>window.petafab.describe());
     const initial=await describe();
     const root=await page.evaluate(()=>window.petafab.inspectPin());

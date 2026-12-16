@@ -3,7 +3,8 @@
 
 // The native driver checks the bundle against its build-time root before
 // entering here. P6 operands borrow verified, store-lifetime literals.
-static bool attach_code(PinSession *s, pl_cell *rows, pl_val target, unsigned arity, const char *name) {
+static bool attach_code_from(PinSession *s, pl_cell *rows, pl_val target, unsigned arity, const char *name,
+                             uintptr_t first) {
     // A Foil closure may already have its captured environment applied.
     pl_cell *closure = pl_as(PL_TAG_APP, target);
     if (closure) {
@@ -20,6 +21,8 @@ static bool attach_code(PinSession *s, pl_cell *rows, pl_val target, unsigned ar
         pl_cell *pin = pl_as(PL_TAG_PIN, pl_app_args(pair)[0]);
         pl_cell *law = pin ? pl_as(PL_TAG_LAW, pl_pin_body(pin)) : NULL;
         if (!law) return false;
+        // An embedding host owns the compiler policy of its pre-existing laws.
+        if ((uintptr_t)pin < first) continue;
         pl_code *code = pl_bytecode_from_val_in(s->store, pl_app_args(pair)[1]);
         if (!code) continue; // Primitives and PL_NO_BYTECODE retain their normal execution path.
         code->arity = pl_law_arity(law);
@@ -37,14 +40,11 @@ static bool attach_code(PinSession *s, pl_cell *rows, pl_val target, unsigned ar
     return pl_pin_code(kernel) != NULL;
 }
 
-int goo_gallery_open(PinSession *s, const uint8_t *payload, size_t len, const uint8_t *hash, uint8_t *program) {
-#ifdef __linux__
-    // Match the reusable prefix in session.nix. A 2 MiB space can fit the
-    // retained table but collect twice midway through a single scroll.
-    if (pin_open_sized(s, payload, len, hash, (4u << 20) / sizeof(pl_cell))) return 1;
-#else
-    if (goo_open(s, payload, len, hash)) return 1;
-#endif
+static bool attach_code(PinSession *s, pl_cell *rows, pl_val target, unsigned arity, const char *name) {
+    return attach_code_from(s, rows, target, arity, name, 0);
+}
+
+static int gallery_install(PinSession *s, uint8_t *program, uintptr_t first) {
     pl_cell *bundle = pl_as(PL_TAG_APP, s->entry);
     if (bundle && !pl_app_head(bundle) && pl_app_n(bundle) == 2) {
         pl_cell *rows = pl_as(PL_TAG_APP, pl_app_args(bundle)[1]);
@@ -56,7 +56,7 @@ int goo_gallery_open(PinSession *s, const uint8_t *payload, size_t len, const ui
         pl_cell *resident = pl_as(PL_TAG_PIN, pl_app_args(programs)[1]);
         if (pin && resident && rows && !pl_app_head(rows)) {
             s->entry = pl_pin_body(pin);
-            if (attach_code(s, rows, pl_pin_body(resident), 10, "gallery")) {
+            if (attach_code_from(s, rows, pl_pin_body(resident), 10, "gallery", first)) {
                 memcpy(program, pl_pin_hash_bytes(pin), 32);
                 // The portable entry remains the identity exposed to reflection.
                 // Root both the previous projection and the private Foil state.
@@ -69,6 +69,17 @@ int goo_gallery_open(PinSession *s, const uint8_t *payload, size_t len, const ui
     }
 invalid:
     snprintf(s->error, sizeof(s->error), "Invalid gallery or missing stage bytecode");
+    return 1;
+}
+
+int goo_gallery_open(PinSession *s, const uint8_t *payload, size_t len, const uint8_t *hash, uint8_t *program) {
+#ifdef __linux__
+    // Give the native gallery 4 MiB for retained editing and scrolling.
+    if (pin_open_sized(s, payload, len, hash, (4u << 20) / sizeof(pl_cell))) return 1;
+#else
+    if (goo_open(s, payload, len, hash)) return 1;
+#endif
+    if (!gallery_install(s, program, 0)) return 0;
     goo_close(s);
     return 1;
 }

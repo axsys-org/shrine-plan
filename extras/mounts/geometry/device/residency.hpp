@@ -1,0 +1,143 @@
+#pragma once
+#include <NoGraphicsAPI/NoGraphicsAPI.hpp>
+#include <map>
+#include <string>
+#include <vector>
+#include <stdexcept>
+#include <utility>
+
+namespace scene {
+using namespace gpu;
+
+inline void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+struct Version {
+    std::string address;
+    uint64 generation, revision;
+};
+
+struct Storage {
+    GpuHeap buffer{};
+    TextureHeap textures{};
+    Texture* texture = nullptr;
+    RenderView* color = nullptr;
+    TextureDescriptorHeap* sampled = nullptr;
+    uint64 last = 0;
+
+    uint64 bytes() const { return buffer.range.size + textures.size; }
+
+    void destroy() {
+        if (sampled) destroy_texture_descriptor_heap(sampled);
+        if (color) destroy_render_view(color);
+        if (texture) destroy_texture(texture);
+        if (textures.owner) destroy_texture_heap(textures);
+        if (buffer.owner) destroy_gpu_heap(buffer);
+        *this = {};
+    }
+};
+
+// One externally serialized general queue. Every submission signals the
+// same clock, so the maximum submitted serial covers all prior consumers.
+class Residency {
+    struct Binding {
+        uint64 generation = 0, revision = 0, published = 0;
+        Storage storage;
+    };
+    std::map<std::string,Binding> bindings;
+    std::vector<Storage> retired;
+    uint64 submitted = 0;
+public:
+    Device* const device;
+    TimelineSemaphore* const clock;
+    explicit Residency(Device* d) : device(d), clock(create_timeline_semaphore(d)) {
+        check(clock, "timeline allocation");
+    }
+    Residency(const Residency&) = delete;
+    ~Residency() {
+        wait(submitted);
+        for (auto& [key,b] : bindings) b.storage.destroy();
+        for (auto& item : retired) item.destroy();
+        destroy_timeline_semaphore(clock);
+    }
+
+    void wait(uint64 serial) const {
+        if (serial) wait_timeline({clock,serial});
+    }
+    uint64 submit_one(CommandBuffer* cmd, std::initializer_list<Storage*> used, TimelinePoint gate = {}, bool present=false) {
+        end_commands(cmd);
+        const auto serial = ++submitted;
+        for (auto* item : used) item->last = serial;
+        if (present) submit_and_present(device,{.commands={cmd},.completion={clock,serial}});
+        else submit(device,{.commands={cmd}, .waits={&gate,gate.semaphore ? 1u : 0u}, .completion={clock,serial}});
+        return serial;
+    }
+    void retire(Storage& storage) {
+        if (storage.last) retired.push_back(std::exchange(storage,{}));
+        else storage.destroy();
+    }
+    // Owner-thread observation only. No device wait, allocation or collection.
+    struct Pending {
+        uint64 bytes=0, count=0;
+    };
+    struct Deferred {
+        uint64 completed;
+        Pending waiting, ready;
+    };
+    Deferred deferred() const {
+        Deferred result{timeline_completed_value(clock),{},{}};
+        for (const auto& item : retired) {
+            auto& bucket=item.last>result.completed ? result.waiting : result.ready;
+            bucket.bytes+=item.bytes();
+            ++bucket.count;
+        }
+        return result;
+    }
+    size_t collect() {
+        const auto complete = timeline_completed_value(clock);
+        for (size_t i=0; i<retired.size();) {
+            if (retired[i].last > complete) { ++i; continue; }
+            retired[i].destroy();
+            retired[i] = retired.back();
+            retired.pop_back();
+        }
+        return retired.size();
+    }
+
+    // Keep a tombstone after release. A delayed publication cannot
+    // reinstall an obsolete generation even after its GPU memory is gone.
+    bool mount(const Version& id, uint64 bytes) {
+        if (id.address.empty() || !id.generation || id.revision || !bytes) return false;
+        auto& b = bindings[id.address];
+        if (id.generation <= b.generation) return false;
+        auto heap = create_gpu_heap(device,bytes,MemoryType::gpu_only);
+        check(heap.owner,"device bank allocation");
+        retire(b.storage);
+        b = {.generation=id.generation,.storage={.buffer=heap}};
+        return true;
+    }
+    Storage* resolve(const Version& id) {
+        const auto it = bindings.find(id.address);
+        if (it == bindings.end()) return nullptr;
+        auto& b = it->second;
+        if (b.generation != id.generation || b.revision != id.revision || !b.storage.buffer.owner) return nullptr;
+        return &b.storage;
+    }
+    bool publish(const Version& id, uint64 serial) {
+        auto it = bindings.find(id.address);
+        if (it == bindings.end()) return false;
+        auto& b = it->second;
+        if (b.generation != id.generation || !b.storage.buffer.owner || id.revision != b.revision+1 ||
+            serial != b.storage.last || serial <= b.published) return false;
+        b.published = serial;
+        b.revision = id.revision;
+        return true;
+    }
+    bool release(const Version& id) {
+        auto* storage = resolve(id);
+        if (storage) retire(*storage);
+        return storage;
+    }
+};
+}

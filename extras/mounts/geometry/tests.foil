@@ -3,8 +3,38 @@
 -* '/geometry/pages
 -* '/geometry/sculpt
 -* '/geometry/stl
+-* '/geometry/viewport
+-* '/geometry/particles
+-* '/geometry/lens
 
  + geometry_tests
+   + residency
+     \ ignored=unit
+     ^ row[testing/check]
+     = bank (particles/bank 7)
+       v bank.version
+       fail [(testing/true "scene fixture" ./false)]
+       view (scene/view 10 10 5)
+       other (scene/move view "select" 9 0)
+       moved (scene/move other "orbit" 1 1)
+       old (scene/move moved "orbit" 0 0)
+       panel (lens/step (./some moved) "" 0 0 0 0 90 100 110 "4,1,2,3,16,0,1,1,512,800")
+     > {./some next=_} (scene/advance bank v 1) fail
+     = job (particles/compute next)
+       draw (particles/render next moved)
+     *
+       | testing/false "wrong path" (scene/advance bank v.set_address('/sim/other) 1).is_some
+       | testing/false "replaced generation" (scene/advance bank v.set_generation(6) 1).is_some
+       | testing/false "stale writer" (scene/advance next v 2).is_some
+       | testing/false "skipped tick" (scene/advance next next.version 3).is_some
+       | testing/false "duplicate tick" (scene/advance next next.version 1).is_some
+       | testing/nat "workgroups cover tail" 782 job.groups
+       | testing/true "draw and dispatch agree" (equal draw.source job.target.version)
+       | testing/nat "instances" 100000 draw.instances
+       | testing/nat "independent selection" 5 view.selection
+       | testing/nat "negative orbit wraps" 6275195 moved.yaw
+       | testing/true "absolute orbit returns" (equal other old)
+       | testing/true "selection during commit" (eq panel.output.inspector "8,90,100,110,16,0,1,1,512,800")
    + tetra
      ^ maybe[geometry/asset]
      = points [(geometry/point '0s-2 '0s-2 '0s0) (geometry/point '0s2 '0s-2 '0s0)
@@ -208,6 +238,98 @@
        | testing/true "undo restores mesh root" (eq (PinHash a.root) (PinHash d.root))
        | testing/true "off-stroke pins unchanged" (equal a.scene.pages.get(3) b.scene.pages.get(3))
 
+   + imported
+     \ ignored=unit
+     ^ row[testing/check]
+     ' The third point is behind the center in Z, outside the sphere.
+     = triple (\ x=nat y=nat z=nat (add x (add (lsh y 32) (lsh z 64))))
+       vertex (\ x=nat z=nat (triple x 3163553792 z))
+       points (add (vertex 3158310912 3158310912)
+         (add (lsh (vertex 3155165184 3158310912) 128) (lsh (vertex 3158310912 0) 256)))
+       prefix (add (triple 827147856 3 3) (lsh points 96))
+       pack (\ i=nat (add prefix (lsh (triple 0 1 i) 864)))
+       model (pack 2)
+       fail [(testing/true "Open indexed mesh" ./false)]
+       step sculpt/step
+       start (step ./none 15 model 120)
+       event (viewport/advance step)
+       mounted (event ./none "open" model 120 0)
+       sized (step start.state 12 2 0)
+       pick (step sized.state 14 0 0)
+       drag (step pick.state 1 0 3400)
+       commit (step drag.state 2 0 3400)
+       undo (step commit.state 3 0 0)
+     > {./some a=_} start.state fail
+     > {./some b=_} commit.state fail
+     > {./some c=_} undo.state fail
+     = sizedView (event mounted.state "radius" 2 0 0)
+       hit (event sizedView.state "pick" 1 0 0)
+       moved (event hit.state "move" 1 1 10000000)
+       release (event moved.state "end" 40 1 10000000)
+       done (event release.state "settle" 0 0 0)
+       restored (event done.state "undo" 0 0 0)
+       version (viewport/advance_version event)
+       saved (version release.state ./none (viewport/message "settle" 0 0 0))
+       read (version saved.current.state saved.inverse (viewport/message "inspect" 0 0 0))
+       immediate (version read.current.state read.inverse (viewport/message "undo" 0 0 0))
+       tinted (version saved.current.state saved.inverse (viewport/message "material" 1 0 0))
+       later (version tinted.current.state tinted.inverse (viewport/message "undo" 0 0 0))
+       edited (event restored.state "height" 3400 0 0)
+       unchanged (event edited.state "height" 3400 0 0)
+       fine (event restored.state "radius" 0 0 0)
+       vertex (event fine.state "pick" 1 0 0)
+       pointEdit (event vertex.state "end" 40 1 10000000)
+       cancel (event moved.state "cancel" 0 0 0)
+       orbit (event cancel.state "anchor" 0 0 0)
+       turn (event orbit.state "orbit" 30 1 0)
+       back (event turn.state "orbit" 0 0 0)
+       other (event back.state "anchor" 1000001 0 0)
+       resumed (event other.state "orbit" 30 1 0)
+     > {./some separate=_} resumed.output fail
+     > {./some pending=_} release.output fail
+     > {./some settled=_} done.state fail
+     > {./some forward=_} done.output fail
+     > {./some inverse=_} restored.output fail
+     > {./some clear=_} cancel.state fail
+     > {./some view=_} turn.output fail
+     > {./some home=_} back.output fail
+     > {./some tip=_} b.scene.point(0) fail
+     > {./some near=_} b.scene.point(1) fail
+     > {./some far=_} b.scene.point(2) fail
+     *
+       | testing/true "release schedules the exact preview" (and (eq pending.later "settle") (eq pending.args.at(5) 400))
+       | testing/true "checkpoint the initial bank" (viewport/changed mounted)
+       | testing/true "checkpoint every committed geometry publication"
+         (and (viewport/changed done) (and (viewport/changed restored) (and (viewport/changed edited) (viewport/changed pointEdit))))
+       | testing/false "transient operations stay local"
+         (or (viewport/changed moved) (or (viewport/changed release) (or (viewport/changed turn) (viewport/changed cancel))))
+       | testing/false "unchanged height keeps the checkpoint" (viewport/changed unchanged)
+       | testing/false "new positions replace the staged patch" forward.reverse
+       | testing/true "undo can replay the staged inverse or its own patch" (and inverse.reverse inverse.patch.is_some)
+       | testing/true "inspection preserves the prepared inverse" read.inverse.is_some
+       | testing/true "prepared undo equals a fresh transition" (equal immediate.current restored)
+       | testing/false "material input expires the prepared inverse" tinted.inverse.is_some
+       | testing/true "undo after input uses the latest state"
+         (equal later.current (event (event done.state "material" 1 0 0).state "undo" 0 0 0))
+       | testing/false "release waits for the stamp before writing" pending.patch.is_some
+       | testing/true "deferred release agrees with direct commit" (eq (PinHash settled.model.root) (PinHash b.root))
+       | testing/true "cancel keeps version" (eq (PinHash clear.model.root) (PinHash a.root))
+       | testing/false "cancel clears selection preview" clear.model.params.preview.is_some
+       | testing/false "orbit needs no upload" view.patch.is_some
+       | testing/nat "orbit tracks displacement from capture" 5475953 view.args.at(6)
+       | testing/nat "coalesced return to capture" 5715953 home.args.at(6)
+       | testing/nat "a second view orbits from its own yaw" 760000 separate.args.at(6)
+       | testing/false "camera handover needs no upload" (viewport/changed resumed)
+       | testing/nat "a deferred commit keeps the preview without the highlight" 0 pending.args.at(4)
+       | testing/false "reject nonfinite position" (sculpt/imported (add model (lsh 2139095040 416)) 120).is_some
+       | testing/nat "indexed brush center" 3400 (sculpt/ticks tip)
+       | testing/nat "same parabolic falloff" 3300 (sculpt/ticks near)
+       | testing/nat "depth separates surfaces" 3000 (sculpt/ticks far)
+       | testing/true "undo recovers imported mesh" (eq (PinHash a.root) (PinHash c.root))
+       | testing/true "topology shared" (equal (unpin a.root).triangles (unpin b.root).triangles)
+       | testing/false "reject short mesh" (sculpt/imported model 119).is_some
+       | testing/false "reject invalid index" (sculpt/imported (pack 3) 120).is_some
+
    + inspector
      \ ignored=unit
      ^ row[testing/check]
@@ -337,10 +459,12 @@
  + tests
    ^ row[testing/case]
    [(testing/case "Pinned geometry" geometry_tests/checks)
+    (testing/case "Scene residency" geometry_tests/residency)
     (testing/case "Closed outlines" geometry_tests/contours)
     (testing/case "Paged meshes" geometry_tests/paging)
     (testing/case "Sculpt" geometry_tests/stroke)
     (testing/case "Wide brush" geometry_tests/wide)
+    (testing/case "Indexed brush" geometry_tests/imported)
     (testing/case "Terrain inspector" geometry_tests/inspector)
     (testing/case "Sculpt dependencies" geometry_tests/dependencies)
     (testing/case "Binary STL" geometry_tests/binary)]

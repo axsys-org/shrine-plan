@@ -163,9 +163,9 @@ struct TerrainEditor {
         IndexedFrame frame{};
         frame.points = vertices.data();
         frame.indices = indices.data();
-        frame.args[2] = gridSide;
-        frame.args[6] = uint32(lroundf(angle * 1e6f));
-        frame.args[7] = uint32(lroundf(zoom * 1e6f));
+        frame.args.side = gridSide;
+        frame.args.yaw = uint32(lroundf(angle * 1e6f));
+        frame.args.zoom = uint32(lroundf(zoom * 1e6f));
         frame.count = uint32(vertices.size());
         frame.width = w;
         frame.height = h;

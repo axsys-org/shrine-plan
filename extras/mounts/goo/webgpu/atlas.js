@@ -1,5 +1,5 @@
 import {openFontEngine,faces} from './wasm/text-api.mjs';
-export const slug=new URLSearchParams(location.search).get('text')==='slug';
+export const slug=new URLSearchParams(location.search).get('text')!=='bitmap';
 export const PAGE = 1024;
 export async function openText(device) {
     let texture,layers=1,published=0;

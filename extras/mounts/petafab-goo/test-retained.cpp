@@ -445,7 +445,24 @@ static void replay(Frames &frames, bool full) {
               id + " got " + item(id).value + " at " + std::to_string(view.caret));
     };
     const string phone = "component-field/input/phone", money = "component-field/input/currency";
+    const string plain = "component-field/input/default";
+    view.focus_on(&item(plain));
+    view.anchor = 2;
+    view.caret = 1;
+    SDL_Event composing{};
+    composing.type = SDL_EVENT_TEXT_EDITING;
+    composing.edit.text = "中🙂文";
+    composing.edit.start = composing.edit.length = 1;
+    check(view.event(composing, redraw) && item(plain).value == "abc" && view.caret == 1 && view.anchor == 2,
+          "Preedit changed the committed selection");
+    check(view.paint_selection().caret == 4 && view.paint_selection().anchor == 8, "IME character offsets must map to UTF-8");
+    insert("字");
+    expect_edit(plain, "a字c", 4);
+    check(view.preedit.empty(), "Commit left stale preedit");
+    composing.edit.start = -1;
+    check(view.event(composing, redraw) && view.paint_selection().caret == 14, "Unset IME caret goes at the end");
     view.focus_on(&item(phone));
+    check(view.preedit.empty() && item(plain).value == "a字c", "Preedit survived a change of field");
     insert("1234567890");
     expect_edit(phone, "(123)-456-7890", 14);
     view.anchor = 6;

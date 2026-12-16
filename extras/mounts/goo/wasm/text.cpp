@@ -255,7 +255,7 @@ struct Line {
     unsigned mode;
     bool slug;
     bool glyph(FT_Face face,unsigned id,float x,float base,float ratio,const Glyph* cached=nullptr) const {
-        if(slug && mode==1) {
+        if(slug && (mode==1 || mode==13)) {
             if(const OutlineGlyph* outline=outlines.get(store,face,id)) {
                 float4 b=outline->bounds;
                 if(b.x>=b.z || b.y>=b.w) return true;
@@ -267,6 +267,10 @@ struct Line {
                 float sx=pathBands/(b.z-b.x),sy=pathBands/(b.w-b.y);
                 q.stroke={sx,sy,-b.x*sx,-b.y*sy};
                 q.radius=size; q.border=em; q.page=outline->first; q.kind=11;
+                if(mode==13) {
+                    q.kind=14; q.radius=paint[1].r; q.border=paint[1].g;
+                    q.page|=unsigned(paint[1].b)<<20;
+                }
                 return true;
             }
         }
@@ -292,7 +296,7 @@ struct Line {
         else for(int i=0;i<n;) {
             int at=i;
             unsigned cp=scalar(text,i,n);
-            const Glyph* g=font.get(cp,!slug || mode!=1);
+            const Glyph* g=font.get(cp,!slug || (mode!=1 && mode!=13));
             if(!g) return false;
             run.add(at,g,font.scale,i==n?0:font.spacing);
             if(cp=='\t' && !font.masked) {
@@ -326,7 +330,7 @@ struct Line {
         } else for(const Placed& p:run) {
             FT_Face face=font.face;
             unsigned id=0;
-            if(slug && mode==1) {
+            if(slug && (mode==1 || mode==13)) {
                 int i=int(p.byte);
                 unsigned cp=scalar(text,i,n);
                 id=fonts.resolve_glyph(face,font.masked?0x2022:cp=='\t'?' ':cp);

@@ -104,6 +104,22 @@ try {
     assert.equal(await invoke(rail,'input','-1'),'400');
     assert.equal(await invoke(rail,'input','3199810'),'200');
     assert.match(await evaluate(parts(rail)),/customer\/99999\/label/);
+    await visit('studio');
+    const height=()=>evaluate('(surface/text "value" '+control('studio/height')+')');
+    const positions=()=>evaluate('(surface/explain '+stage+' "/gov/sculpt/positions").revision');
+    await waitFor(gallery,async()=>/^"[1-9]\d*"$/.test(await height()));
+    const original=await height(), before=await positions();
+    assert.match(before,/^\d+$/);
+    assert.equal(await invoke('studio/radius','input','65'),'400');
+    assert.equal(await invoke('studio/radius','input','64'),'200');
+    assert.equal(await invoke('studio/clay','activate'),'200');
+    assert.equal(await positions(),before);
+    assert.equal(await invoke('studio/height','input','769'),'400');
+    assert.equal(await invoke('studio/height','input','371'),'200');
+    assert.equal(await height(),'"371"');
+    assert.ok(Number(await positions())>Number(before));
+    assert.equal(await invoke('studio/undo','activate'),'200');
+    assert.equal(await height(),original);
     device('swaymsg','[title="Goobase"] kill');
     await gallery.ended;
 
