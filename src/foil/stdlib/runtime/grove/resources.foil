@@ -50,10 +50,21 @@
        = base=path [caller 'our host 'res_page]
        base.weld(resource_id)
 
-     + high_water_path
-       \ proj_root=path collection=path
+     + receipt_path
+       \ host=iota resource_id=path occurrence=nat op_id=str
        ^ path
-       proj_root.snoc('high_water).weld(collection)
+       = sp    | :/state_path host resource_id
+         occ_k | $u occurrence
+       = tail=path [occ_k 'receipts ($ts op_id)]
+       sp.weld(tail)
+
+     + collection_serial
+       ' Read the authoritative high-water serial stored directly on the
+       ' collection root record (/sys/grove/serial).
+       \ target=path state=namespace
+       ^ nat
+       > {./some card=_} (:/peek_card target state) 0
+       card.nat_at(system_vocabulary/grove/serial 0)
 
      + peek_live
        ' Read a live record and version at exact path from local or peer store.
@@ -113,6 +124,15 @@
        > {./some held=_} card.get(system_vocabulary/grove/pending_op) ./none
        > p=:/pending held ./none
        | ./some p
+
+     + load_receipt
+       \ host=iota resource_id=path occurrence=nat op_id=str state=namespace
+       ^ maybe[:/receipt]
+       = rp | :/receipt_path host resource_id occurrence op_id
+       > {./some card=_} (:/peek_card rp state) ./none
+       > {./some held=_} card.get(system_vocabulary/grove/receipt) ./none
+       > r=:/receipt held ./none
+       | ./some r
 
      + find_collection
        \ iface=grove/interface relative=path
@@ -233,10 +253,11 @@
        \ out=axal[note] coll=grove/interface/collection
        = pol    coll.schema.policy
          win    | :/effective_window rs pol
-         hw     rs.counters.get(coll.relative).fall(0)
-         hw_c   | myth/sing system_vocabulary/grove/serial (pails/n hw)
-         o0     out.put((:/high_water_path p_root coll.relative) (note/make hw_c))
          target | rs.pin.id.weld coll.relative
+         hw     | :/collection_serial target state
+         o0=axal[note]
+           > {./some card=_} (:/peek_card target state) out
+           | out.put p_root.weld(coll.relative) (note/make card)
          pg
            | :/btree_page rs.pin.id target coll.relative rs.pin.occurrence
              pol.order ./none win hw state.local
@@ -259,10 +280,7 @@
        = occ | add state.local.top 1
          win (? (gt projection_window 0) projection_window :/default_window)
          pin | :/pin resource_id occ iface.id binding.id
-         ctrs=mop[path nat lt_pith] mop/empty
-         rs
-           | :/state pin owner export_path ctrs row[:/grant]/empty
-             row[:/receipt]/empty win
+         rs  | :/state pin owner export_path row[:/grant]/empty win
          sp    | :/state_path state.self resource_id
          card  | myth/sing system_vocabulary/grove/resource_state rs
          diffs axal/empty[note].put(sp (note/make card))
@@ -341,7 +359,7 @@
            = peer   target_g.principal.at(0)
              p_root | :/peer_proj_root state.self peer resource_id
              rev_p  | :/peer_revoked_path state.self peer resource_id
-             r_card | myth/sing system_vocabulary/grove/serial (pails/n 1)
+             r_card | myth/sing '/revoked (pails/n 1)
              d1     d0.put(p_root ./cull)
            | d1.put rev_p (note/make r_card)
          d0
@@ -621,98 +639,95 @@
        < norm_args=_
          | (:/normalize_args clause.schema.arguments inv.arguments).map_err
            (\ why=_ :/fail_outcome(op_id ./rejected why "Invalid or unexpected invocation arguments."))
-       = prev_hits rs.receipts.keep(\ r=_ eq(r.invocation.op_id op_id))
-       ? (gt prev_hits.len 0)
-         = prev prev_hits.at(0)
-         ? (:/receipt_matches prev caller inv norm_args) (./ok (* state prev.outcome))
-         | fail ./conflict 'operation_id_conflict
-           "Operation ID reused with different request parameters."
-       = recv_path | ref.pin.id.weld inv.receiver
-       > {./some recv_card=_} (:/peek_card recv_path state)
-         | fail ./stale 'missing_receiver "Receiver record does not exist."
-       = cur_y (state.case(./y recv_path)).fall(0)
-         stale_case=bool
-           ? (eq inv.receiver_case 0) ./false
-           ? is_ser ./false
-           | not (eq cur_y inv.receiver_case)
-       ? stale_case
-         | fail ./stale 'stale_receiver_case
-           "Receiver version changed before admission."
-       ? (fit_check recv_card.put(system_vocabulary/lash clause.receiver_contract)).is_some
-         | fail ./rejected 'invalid_receiver_role
-           "Receiver does not satisfy callable receiver role."
-       > {./some h_card=_} (:/peek_card bind.concrete.id state)
-         | fail ./stale 'missing_concrete_handler
-           "Concrete stencil declaration is unavailable."
-       = cur_seq     rs.counters.get(inv.receiver).fall(0)
-         next_serial cur_seq.inc
-         ctx         | grove/provider/context now caller next_serial
-       < raw_created=_
-         | (:/try_handler h_card ctx norm_args recv_card).map_err
-           (\ emsg=_ :/fail_outcome(op_id ./rejected 'handler_rejected emsg))
-       = c1 raw_created.put(system_vocabulary/lash clause.result_contract)
-         created
-           ? is_ser
-             c1.put(system_vocabulary/grove/serial pails/n(next_serial))
-           c1
-       ? (fit_check created).is_some
-         | fail ./rejected 'invalid_result_role
-           "Handler output failed result role validation."
-       = start_n  (? is_ser next_serial 1)
-         seg      | :/allocate_key recv_path start_n use_u state
-         c_rel    inv.receiver.snoc(seg)
-         dest     | ref.pin.id.weld c_rel
-         sp       | :/state_path state.self ref.pin.id
-         rec_id   sp.snoc($ts(op_id))
-         epoch_n  state.local.top.inc
-         outcome
-           | :/outcome op_id ./admitted 'ok "admitted"
-             (./some dest) next_serial epoch_n 1 rec_id
-         norm_inv inv.set_arguments(norm_args)
-         r_entry  | :/receipt caller norm_inv outcome
-         next_ctrs rs.counters.put(inv.receiver next_serial)
-         rs1      rs.set_counters(next_ctrs)
-         next_rs  rs1.set_receipts(rs.receipts.snoc(r_entry))
-         s_card   | myth/sing system_vocabulary/grove/resource_state next_rs
-         d0       axal/empty[note].put(dest (note/make created))
-         d1       d0.put(sp (note/make s_card))
-         win      | :/effective_window rs policy
-         keep_proj=bool
-           ? (not is_ser) ./true
-           ? policy.order.is_desc ./true
-           | le next_serial win
-         evict_rel=maybe[path]
-           ? (and (and is_ser policy.order.is_desc) (gt next_serial win))
-             = ev_k | $u (sub next_serial win)
-             | ./some inv.receiver.snoc(ev_k)
-           ./none
-         diffs
-           | next_rs.grants.fold d1
-           \ out=_ g=_
-           ? (not g.active) out
-           ? (eq g.principal.len 0) out
-           = peer g.principal.at(0)
-           ? (eq_iota peer state.self) out
-           = p_root | :/peer_proj_root state.self peer ref.pin.id
-             hw_p   | :/high_water_path p_root inv.receiver
-             hw_c   | myth/sing system_vocabulary/grove/serial (pails/n next_serial)
-             o1     out.put(hw_p (note/make hw_c))
-             o2=axal[note]
-               ? keep_proj o1.put(p_root.weld(c_rel) (note/make created))
-               o1
-             o3=axal[note]
-               ? evict_rel
-                 > ./none o2
-                 > {./some er=_} o2.put(p_root.weld(er) ./cull)
-           ? (equal g.principal caller)
-             = r_c | myth/sing system_vocabulary/grove/receipt outcome
-               r_p p_root.snoc('receipts).snoc($ts(op_id))
-             | o3.put r_p (note/make r_c)
-           o3
-       < next_state=_
-         | (:/step_diffs diffs state).map_err
-           (\ why=_ :/fail_outcome(op_id ./conflict why "Atomic commit failed."))
-       | ./ok (* next_state outcome)
+       ? (:/load_receipt state.self ref.pin.id rs.pin.occurrence op_id state)
+         > {./some prev=_}
+           ? (:/receipt_matches prev caller inv norm_args) (./ok (* state prev.outcome))
+           | fail ./conflict 'operation_id_conflict
+             "Operation ID reused with different request parameters."
+         > ./none
+           = recv_path | ref.pin.id.weld inv.receiver
+           > {./some recv_card=_} (:/peek_card recv_path state)
+             | fail ./stale 'missing_receiver "Receiver record does not exist."
+           = cur_y (state.case(./y recv_path)).fall(0)
+             stale_case=bool
+               ? (eq inv.receiver_case 0) ./false
+               ? is_ser ./false
+               | not (eq cur_y inv.receiver_case)
+           ? stale_case
+             | fail ./stale 'stale_receiver_case
+               "Receiver version changed before admission."
+           ? (fit_check recv_card.put(system_vocabulary/lash clause.receiver_contract)).is_some
+             | fail ./rejected 'invalid_receiver_role
+               "Receiver does not satisfy callable receiver role."
+           > {./some h_card=_} (:/peek_card bind.concrete.id state)
+             | fail ./stale 'missing_concrete_handler
+               "Concrete stencil declaration is unavailable."
+           = cur_seq     recv_card.nat_at(system_vocabulary/grove/serial 0)
+             next_serial cur_seq.inc
+             ctx         | grove/provider/context now caller next_serial
+           < raw_created=_
+             | (:/try_handler h_card ctx norm_args recv_card).map_err
+               (\ emsg=_ :/fail_outcome(op_id ./rejected 'handler_rejected emsg))
+           = c1 raw_created.put(system_vocabulary/lash clause.result_contract)
+             created
+               ? is_ser
+                 c1.put(system_vocabulary/grove/serial pails/n(next_serial))
+               c1
+           ? (fit_check created).is_some
+             | fail ./rejected 'invalid_result_role
+               "Handler output failed result role validation."
+           = start_n   (? is_ser next_serial 1)
+             seg       | :/allocate_key recv_path start_n use_u state
+             c_rel     inv.receiver.snoc(seg)
+             dest      | ref.pin.id.weld c_rel
+             rec_id    | :/receipt_path state.self ref.pin.id rs.pin.occurrence op_id
+             epoch_n   state.local.top.inc
+             outcome
+               | :/outcome op_id ./admitted 'ok "admitted"
+                 (./some dest) next_serial epoch_n 1 rec_id
+             norm_inv  inv.set_arguments(norm_args)
+             r_entry   | :/receipt caller norm_inv outcome
+             r_card_l  | myth/sing system_vocabulary/grove/receipt r_entry
+             ser_poke  | myth/sing system_vocabulary/grove/serial (pails/n next_serial)
+             recv_next recv_card.put(system_vocabulary/grove/serial pails/n(next_serial))
+             d0        axal/empty[note].put(dest (note/make created))
+             d1        d0.put(recv_path (note/poke ser_poke))
+             d2        d1.put(rec_id (note/make r_card_l))
+             win       | :/effective_window rs policy
+             keep_proj=bool
+               ? (not is_ser) ./true
+               ? policy.order.is_desc ./true
+               | le next_serial win
+             evict_rel=maybe[path]
+               ? (and (and is_ser policy.order.is_desc) (gt next_serial win))
+                 = ev_k | $u (sub next_serial win)
+                 | ./some inv.receiver.snoc(ev_k)
+               ./none
+             diffs
+               | rs.grants.fold d2
+               \ out=_ g=_
+               ? (not g.active) out
+               ? (eq g.principal.len 0) out
+               = peer g.principal.at(0)
+               ? (eq_iota peer state.self) out
+               = p_root | :/peer_proj_root state.self peer ref.pin.id
+                 o1     out.put(p_root.weld(inv.receiver) (note/make recv_next))
+                 o2=axal[note]
+                   ? keep_proj o1.put(p_root.weld(c_rel) (note/make created))
+                   o1
+                 o3=axal[note]
+                   ? evict_rel
+                     > ./none o2
+                     > {./some er=_} o2.put(p_root.weld(er) ./cull)
+               ? (equal g.principal caller)
+                 = r_c | myth/sing system_vocabulary/grove/receipt outcome
+                   r_p p_root.snoc('receipts).snoc($ts(op_id))
+                 | o3.put r_p (note/make r_c)
+               o3
+           < next_state=_
+             | (:/step_diffs diffs state).map_err
+               (\ why=_ :/fail_outcome(op_id ./conflict why "Atomic commit failed."))
+           | ./ok (* next_state outcome)
 
      + admit
        ' Unified scoped admission pipeline for BOTH local and remote
@@ -813,15 +828,13 @@
            ? (eq_iota host state.self)
              > {./some rs=_} (:/load_state state.self ref.pin.id state)
                | empty ref.pin.id ord ./stale
-             = hw     rs.counters.get(collection).fall(0)
-               target | ref.pin.id.weld collection
+             = target | ref.pin.id.weld collection
+               hw     | :/collection_serial target state
              | :/btree_page ref.pin.id target collection rs.pin.occurrence
                ord cursor limit hw state.local
            = p_root | :/peer_proj_root host state.self ref.pin.id
-           = hw=nat
-             > {./some hc=_} (:/peek_card (:/high_water_path p_root collection) state) 0
-             hc.nat_at(system_vocabulary/grove/serial 0)
-           = target | p_root.weld collection
+             target | p_root.weld collection
+             hw     | :/collection_serial target state
            > {./some hist=_} state.history(target)
              | empty ref.pin.id ord ./unavailable
            = pg
@@ -1040,8 +1053,8 @@
        ? (:/peek_card ans_p acc).is_some acc
        > {./some coll=_} (:/find_collection iface req.collection) acc
        = ord    req.order.fall(coll.schema.policy.order)
-         hw     rs.counters.get(req.collection).fall(0)
          target | resource_id.weld req.collection
+         hw     | :/collection_serial target acc
          resp
            | :/btree_page resource_id target req.collection
              rs.pin.occurrence ord req.cursor req.limit hw acc.local
