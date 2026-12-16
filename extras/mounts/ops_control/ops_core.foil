@@ -1,0 +1,909 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/mesa_peers
+
+ ' Native Shrine ops namespace model, policy guardrails, cryptographic
+ ' enrolment verification, outbox herald, and pure command planners.
+ '
+ ' All authoritative operational state lives under /<self>/ops/...:
+ '   /<self>/ops/config
+ '   /<self>/ops/providers/<provider-id>
+ '   /<self>/ops/releases/<release-id>
+ '   /<self>/ops/hosts/<host-id>/{desired, provider, enrolment, observed}
+ '   /<self>/ops/instances/<instance-id>
+ '   /<self>/ops/operations/<op-id>
+ '   /<self>/ops/checkpoints/<instance-id>/<ckpt-id>
+ '   /<self>/ops/audit/<seq>
+ '
+ ' Desired state is strictly separated from provider and application
+ ' observations. Four identities are never conflated: instance_id (0x...),
+ ' host_id, provider_ref (droplet id), and release_id (immutable digest).
+
+ + ops_core
+   ' --- Canonical /<self>/ops paths ---
+
+   + root_path
+     \ self=iota
+     ^ path
+     [self 'ops]
+
+   + config_path
+     \ self=iota
+     ^ path
+     [self 'ops 'config]
+
+   + providers_path
+     \ self=iota
+     ^ path
+     [self 'ops 'providers]
+
+   + seg_id
+     \ s=str
+     ^ iota
+     ($ta s)
+
+   + seg_str
+     \ k=iota
+     ^ str
+     (iota/text k).fall(ns_util/show_seg(k))
+
+   + provider_path
+     \ self=iota id=str
+     ^ path
+     [self 'ops 'providers (:/seg_id id)]
+
+   + releases_path
+     \ self=iota
+     ^ path
+     [self 'ops 'releases]
+
+   + release_path
+     \ self=iota id=str
+     ^ path
+     [self 'ops 'releases (:/seg_id id)]
+
+   + hosts_path
+     \ self=iota
+     ^ path
+     [self 'ops 'hosts]
+
+   + host_path
+     \ self=iota host_id=str
+     ^ path
+     [self 'ops 'hosts (:/seg_id host_id)]
+
+   + host_desired_path
+     \ self=iota host_id=str
+     ^ path
+     [self 'ops 'hosts (:/seg_id host_id) 'desired]
+
+   + host_provider_path
+     \ self=iota host_id=str
+     ^ path
+     [self 'ops 'hosts (:/seg_id host_id) 'provider]
+
+   + host_enrolment_path
+     \ self=iota host_id=str
+     ^ path
+     [self 'ops 'hosts (:/seg_id host_id) 'enrolment]
+
+   + host_observed_path
+     \ self=iota host_id=str
+     ^ path
+     [self 'ops 'hosts (:/seg_id host_id) 'observed]
+
+   + instances_path
+     \ self=iota
+     ^ path
+     [self 'ops 'instances]
+
+   + instance_path
+     \ self=iota inst_id=str
+     ^ path
+     [self 'ops 'instances (:/seg_id inst_id)]
+
+   + ops_dir_path
+     \ self=iota
+     ^ path
+     [self 'ops 'operations]
+
+   + op_path
+     \ self=iota op_id=str
+     ^ path
+     [self 'ops 'operations (:/seg_id op_id)]
+
+   + checkpoints_path
+     \ self=iota
+     ^ path
+     [self 'ops 'checkpoints]
+
+   + checkpoint_path
+     \ self=iota inst_id=str ckpt_id=str
+     ^ path
+     [self 'ops 'checkpoints (:/seg_id inst_id) (:/seg_id ckpt_id)]
+
+   + audit_dir_path
+     \ self=iota
+     ^ path
+     [self 'ops 'audit]
+
+   + audit_path
+     \ self=iota seq=nat
+     ^ path
+     [self 'ops 'audit ($u seq)]
+
+   + do_home_path
+     \ self=iota
+     ^ path
+     [self 'io 'do]
+
+   + do_horn_path
+     \ self=iota
+     ^ path
+     [self 'kook 'do_herald]
+
+   ' --- Outbox herald for /<self>/ops/operations -> /<self>/out/do ---
+
+   + do_hear
+     ' Emit an atomic /<self>/out/do/ops wake card whenever an operation
+     ' record under /<self>/ops/operations changes. Helm materializes it
+     ' before Save and delivers it to the /<self>/io/do foot (including
+     ' after a controller crash/restart via boot_fact).
+     \ b=bowl cur=myth changed=row[dep]
+     ^ yell
+     = none     row[{* p=path q=writ}]/empty
+       self     b.here.at(0)
+       ops_root | :/ops_dir_path self
+       moved    changed.any(\ d=dep pith_prefix(ops_root d.p))
+     ? (not moved) (yell none cur)
+     = dst=path [self 'out 'do 'ops]
+       card     | writ/make (myth/sing '/kind (pails/t "ops"))
+     = told=row[{* p=path q=writ}] [(* dst card)]
+     | yell told cur
+
+   + do_herald
+     ^ form
+     def_form.set_hear(:/do_hear)
+
+   + ops_watch_record
+     \ self=iota
+     ^ myth
+     = ops_root | :/ops_dir_path self
+       crew     | crew/sing ['ops_ops] (dep ./z ops_root)
+       hand     | myth/sing limb_slot (kook [(:/do_horn_path self)])
+     hand.put(crew_slot crew/pail(crew))
+
+   ' --- Domain types ---
+
+   + ops_config
+     @ max_hosts=nat
+       allowed_sizes=str
+       allowed_regions=str
+       env_tag=str
+       default_ttl_s=nat
+       release_pubkey=str
+       ops_short_id=str
+
+   + provider_rec
+     @ id=str
+       kind=str
+       api_base=str
+       region=str
+       project_id=str
+       ssh_key_ids=str
+       firewall_id=str
+       enabled=bool
+       rate_limit_rem=nat
+       rate_limit_reset=nat
+       last_error=str
+
+   + release_rec
+     @ id=str
+       digest=str
+       label=str
+       url=str
+       manifest_sig=str
+       runtime_abi=str
+       persistence_format=str
+       sovereign_shape=str
+       min_ram_mb=nat
+       verified=bool
+
+   + host_desired
+     @ host_id=str
+       lifecycle=str
+       provider_id=str
+       region=str
+       size=str
+       image=str
+       release_id=str
+       role=str
+       mounts=str
+       run_id=str
+       expires_at=nat
+       created_at=nat
+
+   + host_provider
+     @ external_id=str
+       status=str
+       ipv4_public=str
+       ipv4_private=str
+       last_observed_at=nat
+       raw_diag=str
+       last_error=str
+
+   + host_enrolment
+     @ state=str
+       token_hash=str
+       expires_at=nat
+       expected_release_id=str
+       host_pubkey=str
+       instance_id=str
+       mesa_pubkey=str
+       mesa_host=str
+       mesa_port=nat
+       enrolled_at=nat
+       reject_reason=str
+
+   + host_observed
+     @ instance_id=str
+       observed_release_id=str
+       runtime_abi=str
+       persistence_format=str
+       health=str
+       uptime_s=nat
+       last_heartbeat_at=nat
+       epoch=nat
+       mesa_rift=nat
+
+   + host_view
+     @ host_id=str
+       desired=ops_core/host_desired
+       provider=ops_core/host_provider
+       enrolment=ops_core/host_enrolment
+       observed=ops_core/host_observed
+
+   + op_rec
+     @ op_id=str
+       kind=str
+       target_host_id=str
+       provider_id=str
+       actor=str
+       intent_tag=str
+       state=str
+       provider_ref=str
+       action_ref=str
+       attempt_count=nat
+       next_poll_at=nat
+       created_at=nat
+       updated_at=nat
+       error_code=str
+       error_detail=str
+       user_data=str
+
+   + enrol_claim
+     @ host_id=str
+       host_pubkey_hex=str
+       instance_id=str
+       mesa_pubkey_hex=str
+       mesa_host=str
+       mesa_port=nat
+       release_id=str
+       token=str
+       signature_hex=str
+       now=nat
+
+   + ops_snapshot
+     @ self=iota
+       epoch=nat
+       config=ops_core/ops_config
+       providers=row[ops_core/provider_rec]
+       releases=row[ops_core/release_rec]
+       hosts=row[ops_core/host_view]
+       operations=row[ops_core/op_rec]
+
+   ' --- Small pure helpers ---
+
+   + csv_contains
+     ' True if needle matches one comma-separated trimmed item in csv.
+     \ csv=str needle=str
+     ^ bool
+     ? (eq needle.len 0) ./false
+     = parts | str/split_byte 44 csv
+     | parts.any
+     \ item=str
+     ^ bool
+     | equal[str] item.trim_ascii needle
+
+   + is_safe_id
+     ' Allow lowercase/uppercase ASCII letters, digits, _, -, . (1..80).
+     \ s=str
+     ^ bool
+     ? (or (eq s.len 0) (gt s.len 80)) ./false
+     % i=nat 0
+     ^ bool
+     ? (eq i s.len) ./true
+     = c  s.at(i)
+       ok
+         | or (and (ge c 97) (le c 122))
+           (or (and (ge c 65) (le c 90))
+             (or (and (ge c 48) (le c 57))
+               (or (eq c 45) (or (eq c 95) (eq c 46)))))
+     ? (not ok) ./false
+     | _ i.inc
+
+   + is_pinned_release_id
+     ' Reject mutable references like "latest" or empty strings.
+     \ id=str
+     ^ bool
+     = low id.trim_ascii.ascii_lower
+     ? (eq low.len 0) ./false
+     ? (equal[str] low "latest") ./false
+     ? (equal[str] low "main") ./false
+     ? (equal[str] low "head") ./false
+     | :/is_safe_id id
+
+   + sha256_hex
+     \ text=str
+     ^ str
+     = h | sha256 (bar/from_str text)
+     | bar/to_hex h
+
+   + short_node_tag
+     ' Stable 8-char suffix from sovereign node ID for DO ownership tags.
+     \ self=iota
+     ^ str
+     = s | ns_util/show_seg self
+     ? (gt s.len 10) (s.slice 2 8)
+     ? (gt s.len 2) (s.slice 2 (sub s.len 2))
+     "00000000"
+
+   + default_config_myth
+     \ self=iota
+     ^ myth
+     = m | myth/sing '/max_hosts (pails/n 4)
+       m m.put('/allowed_sizes pails/t("s-1vcpu-2gb,s-2vcpu-2gb,s-2vcpu-4gb"))
+       m m.put('/allowed_regions pails/t("nyc3"))
+       m m.put('/env_tag pails/t("shrine-testnet"))
+       m m.put('/default_ttl_s pails/n(3600))
+       m m.put('/release_pubkey pails/t(""))
+     m.put('/ops_short_id pails/t(:/short_node_tag(self)))
+
+   ' --- Readers ---
+
+   + read_config
+     \ self=iota state=namespace
+     ^ :/ops_config
+     = rec (ns_util/rec (:/config_path self) state).fall(:/default_config_myth(self))
+       short_id rec.txt_at('/ops_short_id)
+       sid (? (eq short_id.len 0) (:/short_node_tag self) short_id)
+     | :/ops_config
+       (rec.nat_at '/max_hosts 4)
+       rec.txt_at('/allowed_sizes)
+       rec.txt_at('/allowed_regions)
+       rec.txt_at('/env_tag)
+       (rec.nat_at '/default_ttl_s 3600)
+       rec.txt_at('/release_pubkey)
+       sid
+
+   + decode_provider
+     \ id=str rec=myth
+     ^ :/provider_rec
+     | :/provider_rec
+       id
+       rec.txt_at('/kind)
+       rec.txt_at('/api_base)
+       rec.txt_at('/region)
+       rec.txt_at('/project_id)
+       rec.txt_at('/ssh_key_ids)
+       rec.txt_at('/firewall_id)
+       (gt (rec.nat_at '/enabled 1) 0)
+       (rec.nat_at '/rate_limit_rem 0)
+       (rec.nat_at '/rate_limit_reset 0)
+       rec.txt_at('/last_error)
+
+   + read_providers
+     \ self=iota state=namespace
+     ^ row[ops_core/provider_rec]
+     = tree | ns_util/tree (:/providers_path self) state
+     | tree.kid_tap.fold row[ops_core/provider_rec]/empty
+     \ out=row[ops_core/provider_rec] {* key=_ child=_}
+     ^ row[ops_core/provider_rec]
+     > {./some rec=_} child.fil out
+     out.snoc(:/decode_provider(:/seg_str(key) rec))
+
+   + decode_release
+     \ id=str rec=myth
+     ^ :/release_rec
+     | :/release_rec
+       id
+       rec.txt_at('/digest)
+       rec.txt_at('/label)
+       rec.txt_at('/url)
+       rec.txt_at('/manifest_sig)
+       rec.txt_at('/runtime_abi)
+       rec.txt_at('/persistence_format)
+       rec.txt_at('/sovereign_shape)
+       (rec.nat_at '/min_ram_mb 2048)
+       (gt (rec.nat_at '/verified 0) 0)
+
+   + read_releases
+     \ self=iota state=namespace
+     ^ row[ops_core/release_rec]
+     = tree | ns_util/tree (:/releases_path self) state
+     | tree.kid_tap.fold row[ops_core/release_rec]/empty
+     \ out=row[ops_core/release_rec] {* key=_ child=_}
+     ^ row[ops_core/release_rec]
+     > {./some rec=_} child.fil out
+     out.snoc(:/decode_release(:/seg_str(key) rec))
+
+   + read_release
+     \ self=iota id=str state=namespace
+     ^ maybe[ops_core/release_rec]
+     < rec=_ (ns_util/rec (:/release_path self id) state)
+     | ./some (:/decode_release id rec)
+
+   + decode_host
+     \ host_id=str child=axal[myth]
+     ^ :/host_view
+     = d child.dip('/desired).fil.fall(myth/new)
+       p child.dip('/provider).fil.fall(myth/new)
+       e child.dip('/enrolment).fil.fall(myth/new)
+       o child.dip('/observed).fil.fall(myth/new)
+     = desired
+       | :/host_desired
+         host_id
+         d.txt_at('/lifecycle)
+         d.txt_at('/provider_id)
+         d.txt_at('/region)
+         d.txt_at('/size)
+         d.txt_at('/image)
+         d.txt_at('/release_id)
+         d.txt_at('/role)
+         d.txt_at('/mounts)
+         d.txt_at('/run_id)
+         (d.nat_at '/expires_at 0)
+         (d.nat_at '/created_at 0)
+     = prov
+       | :/host_provider
+         p.txt_at('/external_id)
+         p.txt_at('/status)
+         p.txt_at('/ipv4_public)
+         p.txt_at('/ipv4_private)
+         (p.nat_at '/last_observed_at 0)
+         p.txt_at('/raw_diag)
+         p.txt_at('/last_error)
+     = enrol
+       | :/host_enrolment
+         e.txt_at('/state)
+         e.txt_at('/token_hash)
+         (e.nat_at '/expires_at 0)
+         e.txt_at('/expected_release_id)
+         e.txt_at('/host_pubkey)
+         e.txt_at('/instance_id)
+         e.txt_at('/mesa_pubkey)
+         e.txt_at('/mesa_host)
+         (e.nat_at '/mesa_port 0)
+         (e.nat_at '/enrolled_at 0)
+         e.txt_at('/reject_reason)
+     = obs
+       | :/host_observed
+         o.txt_at('/instance_id)
+         o.txt_at('/observed_release_id)
+         o.txt_at('/runtime_abi)
+         o.txt_at('/persistence_format)
+         o.txt_at('/health)
+         (o.nat_at '/uptime_s 0)
+         (o.nat_at '/last_heartbeat_at 0)
+         (o.nat_at '/epoch 0)
+         (o.nat_at '/mesa_rift 0)
+     | :/host_view host_id desired prov enrol obs
+
+   + read_hosts
+     \ self=iota state=namespace
+     ^ row[ops_core/host_view]
+     = tree | ns_util/tree (:/hosts_path self) state
+     | tree.kid_tap.fold row[ops_core/host_view]/empty
+     \ out=row[ops_core/host_view] {* key=_ child=_}
+     ^ row[ops_core/host_view]
+     ? (not child.dip('/desired).fil.is_some) out
+     out.snoc(:/decode_host(:/seg_str(key) child))
+
+   + read_host
+     \ self=iota host_id=str state=namespace
+     ^ maybe[ops_core/host_view]
+     = tree | ns_util/tree (:/host_path self host_id) state
+     ? (not tree.dip('/desired).fil.is_some) ./none
+     | ./some (:/decode_host host_id tree)
+
+   + decode_op
+     \ op_id=str rec=myth
+     ^ :/op_rec
+     | :/op_rec
+       op_id
+       rec.txt_at('/kind)
+       rec.txt_at('/target_host_id)
+       rec.txt_at('/provider_id)
+       rec.txt_at('/actor)
+       rec.txt_at('/intent_tag)
+       rec.txt_at('/state)
+       rec.txt_at('/provider_ref)
+       rec.txt_at('/action_ref)
+       (rec.nat_at '/attempt_count 0)
+       (rec.nat_at '/next_poll_at 0)
+       (rec.nat_at '/created_at 0)
+       (rec.nat_at '/updated_at 0)
+       rec.txt_at('/error_code)
+       rec.txt_at('/error_detail)
+       rec.txt_at('/user_data)
+
+   + read_operations
+     \ self=iota state=namespace
+     ^ row[ops_core/op_rec]
+     = tree | ns_util/tree (:/ops_dir_path self) state
+     | tree.kid_tap.fold row[ops_core/op_rec]/empty
+     \ out=row[ops_core/op_rec] {* key=_ child=_}
+     ^ row[ops_core/op_rec]
+     > {./some rec=_} child.fil out
+     out.snoc(:/decode_op(:/seg_str(key) rec))
+
+   + next_audit_seq
+     \ self=iota state=namespace
+     ^ nat
+     = tree | ns_util/tree (:/audit_dir_path self) state
+     = mx
+       | tree.kid_tap.fold 0
+       \ acc=nat {* key=_ child=_}
+       ^ nat
+       = n (nat/parse (ns_util/show_seg key)).fall(0)
+       | nmax acc n
+     mx.inc
+
+   + count_active_hosts
+     \ self=iota state=namespace
+     ^ nat
+     = hs | :/read_hosts self state
+     | hs.fold 0
+     \ acc=nat h=:/host_view
+     ^ nat
+     ? (equal[str] h.desired.lifecycle "decommissioned") acc
+     acc.inc
+
+   + read_snapshot
+     \ state=namespace
+     ^ :/ops_snapshot
+     = self state.self
+     | :/ops_snapshot
+       self
+       state.local.top
+       (:/read_config self state)
+       (:/read_providers self state)
+       (:/read_releases self state)
+       (:/read_hosts self state)
+       (:/read_operations self state)
+
+   ' --- Guardrails & Validation ---
+
+   + audit_cmd
+     \ self=iota seq=nat ts=nat actor=str action=str target=str op_id=str
+       outcome=str detail=str
+     ^ foot_command
+     = m | myth/sing '/ts (pails/n ts)
+       m m.put('/actor pails/t(actor))
+       m m.put('/action pails/t(action))
+       m m.put('/target pails/t(target))
+       m m.put('/op_id pails/t(op_id))
+       m m.put('/outcome pails/t(outcome))
+       m m.put('/detail pails/t(detail))
+     | task/vine (:/audit_path self seq) (writ/make m)
+
+   + plan_register_provider
+     \ id=str kind=str api_base=str region=str project_id=str
+       ssh_key_ids=str firewall_id=str ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (:/is_safe_id id)) (./err "invalid provider id")
+     ? (not (equal[str] kind "digitalocean"))
+       | ./err "only digitalocean provider kind is supported in this milestone"
+     ? (eq api_base.len 0) (./err "api_base required")
+     ? (eq region.len 0) (./err "region required")
+     = p    | :/provider_path self id
+       live | ns_util/live p state
+       m    | myth/sing '/kind (pails/t kind)
+       m    m.put('/api_base pails/t(api_base))
+       m    m.put('/region pails/t(region))
+       m    m.put('/project_id pails/t(project_id))
+       m    m.put('/ssh_key_ids pails/t(ssh_key_ids))
+       m    m.put('/firewall_id pails/t(firewall_id))
+       m    m.put('/enabled pails/n(1))
+       seq  | :/next_audit_seq self state
+       ac   | :/audit_cmd self seq ts actor "register_provider" id "" "ok" api_base
+     | ./ok [(ns_util/upsert p m live) ac]
+
+   + plan_register_release
+     \ id=str digest=str label=str url=str manifest_sig=str
+       runtime_abi=str persistence_format=str sovereign_shape=str
+       min_ram_mb=nat verified=bool ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (:/is_pinned_release_id id))
+       | ./err "release_id must be a pinned immutable identifier (never latest)"
+     ? (lt digest.len 16) (./err "immutable sha256 digest required")
+     ? (eq url.len 0) (./err "release url required")
+     ? (eq runtime_abi.len 0) (./err "runtime_abi required")
+     ? (eq persistence_format.len 0) (./err "persistence_format required")
+     = p    | :/release_path self id
+       live | ns_util/live p state
+       m    | myth/sing '/digest (pails/t digest)
+       m    m.put('/label pails/t(label))
+       m    m.put('/url pails/t(url))
+       m    m.put('/manifest_sig pails/t(manifest_sig))
+       m    m.put('/runtime_abi pails/t(runtime_abi))
+       m    m.put('/persistence_format pails/t(persistence_format))
+       m    m.put('/sovereign_shape pails/t(sovereign_shape))
+       m    m.put('/min_ram_mb pails/n(min_ram_mb))
+       m    m.put('/verified pails/n((? verified 1 0)))
+       seq  | :/next_audit_seq self state
+       ac   | :/audit_cmd self seq ts actor "register_release" id "" "ok" digest
+     | ./ok [(ns_util/upsert p m live) ac]
+
+   + plan_provision_host
+     \ host_id=str op_id=str provider_id=str region=str size=str image=str
+       release_id=str role=str mounts=str run_id=str token_hash=str
+       enrol_expires_at=nat host_expires_at=nat user_data=str
+       ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+       cfg  | :/read_config self state
+     ? (not (:/is_safe_id host_id)) (./err "invalid host_id")
+     ? (not (:/is_safe_id op_id)) (./err "invalid op_id")
+     ? (not (:/is_pinned_release_id release_id))
+       | ./err "release_id must be pinned (mutable latest rejected)"
+     ? (ns_util/live (:/host_desired_path self host_id) state)
+       | ./err "host_id already exists"
+     ? (ns_util/live (:/op_path self op_id) state)
+       | ./err "op_id already exists"
+     ? (not (ns_util/live (:/provider_path self provider_id) state))
+       | ./err "unknown provider_id"
+     > {./some rel=_} (:/read_release self release_id state)
+       | ./err "unknown release_id; register pinned release first"
+     ? (not rel.verified) (./err "release is not marked verified")
+     = active | :/count_active_hosts self state
+     ? (ge active cfg.max_hosts)
+       | ./err "host cap reached (max_hosts)"
+     ? (not (:/csv_contains cfg.allowed_sizes size))
+       | ./err "size rejected by ops policy guardrail"
+     ? (not (:/csv_contains cfg.allowed_regions region))
+       | ./err "region rejected by ops policy guardrail"
+     ? (eq token_hash.len 0)
+       | ./err "enrolment token_hash required"
+     = intent_tag | str/cat_all ["shrine-intent:" op_id]
+       d_rec      | myth/sing '/lifecycle (pails/t "active")
+       d_rec      d_rec.put('/provider_id pails/t(provider_id))
+       d_rec      d_rec.put('/region pails/t(region))
+       d_rec      d_rec.put('/size pails/t(size))
+       d_rec      d_rec.put('/image pails/t(image))
+       d_rec      d_rec.put('/release_id pails/t(release_id))
+       d_rec      d_rec.put('/role pails/t(role))
+       d_rec      d_rec.put('/mounts pails/t(mounts))
+       d_rec      d_rec.put('/run_id pails/t(run_id))
+       d_rec      d_rec.put('/expires_at pails/n(host_expires_at))
+       d_rec      d_rec.put('/created_at pails/n(ts))
+     = e_rec      | myth/sing '/state (pails/t "pending")
+       e_rec      e_rec.put('/token_hash pails/t(token_hash))
+       e_rec      e_rec.put('/expires_at pails/n(enrol_expires_at))
+       e_rec      e_rec.put('/expected_release_id pails/t(release_id))
+     = p_rec      | myth/sing '/status (pails/t "pending")
+     = o_rec      | myth/sing '/kind (pails/t "provision")
+       o_rec      o_rec.put('/target_host_id pails/t(host_id))
+       o_rec      o_rec.put('/provider_id pails/t(provider_id))
+       o_rec      o_rec.put('/actor pails/t(actor))
+       o_rec      o_rec.put('/intent_tag pails/t(intent_tag))
+       o_rec      o_rec.put('/state pails/t("requested"))
+       o_rec      o_rec.put('/attempt_count pails/n(0))
+       o_rec      o_rec.put('/next_poll_at pails/n(0))
+       o_rec      o_rec.put('/created_at pails/n(ts))
+       o_rec      o_rec.put('/updated_at pails/n(ts))
+       o_rec      o_rec.put('/user_data pails/t(user_data))
+     = seq        | :/next_audit_seq self state
+       ac         | :/audit_cmd self seq ts actor "provision" host_id op_id "requested" size
+     = cmds=row[foot_command]
+       [(task/vine (:/host_desired_path self host_id) (writ/make d_rec))
+        (task/vine (:/host_provider_path self host_id) (writ/make p_rec))
+        (task/vine (:/host_enrolment_path self host_id) (writ/make e_rec))
+        (task/vine (:/op_path self op_id) (writ/make o_rec))
+        ac]
+     | ./ok cmds
+
+   + plan_reboot_host
+     \ host_id=str op_id=str ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (:/is_safe_id op_id)) (./err "invalid op_id")
+     ? (ns_util/live (:/op_path self op_id) state)
+       | ./err "op_id already exists"
+     > {./some h=_} (:/read_host self host_id state)
+       | ./err "unknown host_id"
+     ? (equal[str] h.desired.lifecycle "decommissioned")
+       | ./err "cannot reboot decommissioned host"
+     ? (eq h.provider.external_id.len 0)
+       | ./err "host has no provider external_id yet"
+     = o_rec | myth/sing '/kind (pails/t "reboot")
+       o_rec o_rec.put('/target_host_id pails/t(host_id))
+       o_rec o_rec.put('/provider_id pails/t(h.desired.provider_id))
+       o_rec o_rec.put('/actor pails/t(actor))
+       o_rec o_rec.put('/intent_tag pails/t(str/cat_all(["shrine-host:" host_id])))
+       o_rec o_rec.put('/state pails/t("requested"))
+       o_rec o_rec.put('/provider_ref pails/t(h.provider.external_id))
+       o_rec o_rec.put('/attempt_count pails/n(0))
+       o_rec o_rec.put('/next_poll_at pails/n(0))
+       o_rec o_rec.put('/created_at pails/n(ts))
+       o_rec o_rec.put('/updated_at pails/n(ts))
+     = seq   | :/next_audit_seq self state
+       ac    | :/audit_cmd self seq ts actor "reboot" host_id op_id "requested" h.provider.external_id
+     | ./ok [(task/vine (:/op_path self op_id) (writ/make o_rec)) ac]
+
+   + plan_decommission_host
+     ' Explicit authorized teardown: requires exact tracked host_id AND
+     ' matching external_id so foreign/untracked resources are never touched.
+     \ host_id=str confirm_external_id=str op_id=str ts=nat actor=str
+       state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (:/is_safe_id op_id)) (./err "invalid op_id")
+     ? (ns_util/live (:/op_path self op_id) state)
+       | ./err "op_id already exists"
+     > {./some h=_} (:/read_host self host_id state)
+       | ./err "unknown host_id"
+     ? (eq confirm_external_id.len 0)
+       | ./err "confirm_external_id is required for explicit teardown"
+     ? (not (equal[str] h.provider.external_id confirm_external_id))
+       | ./err "confirm_external_id does not match tracked provider external_id"
+     = d_upd | myth/sing '/lifecycle (pails/t "decommissioning")
+       o_rec | myth/sing '/kind (pails/t "decommission")
+       o_rec o_rec.put('/target_host_id pails/t(host_id))
+       o_rec o_rec.put('/provider_id pails/t(h.desired.provider_id))
+       o_rec o_rec.put('/actor pails/t(actor))
+       o_rec o_rec.put('/intent_tag pails/t(str/cat_all(["shrine-host:" host_id])))
+       o_rec o_rec.put('/state pails/t("requested"))
+       o_rec o_rec.put('/provider_ref pails/t(confirm_external_id))
+       o_rec o_rec.put('/attempt_count pails/n(0))
+       o_rec o_rec.put('/next_poll_at pails/n(0))
+       o_rec o_rec.put('/created_at pails/n(ts))
+       o_rec o_rec.put('/updated_at pails/n(ts))
+     = seq   | :/next_audit_seq self state
+       ac    | :/audit_cmd self seq ts actor "decommission" host_id op_id "requested" confirm_external_id
+     = cmds=row[foot_command]
+       [(task/vine (:/host_desired_path self host_id) (writ/poke d_upd))
+        (task/vine (:/op_path self op_id) (writ/make o_rec))
+        ac]
+     | ./ok cmds
+
+   ' --- Cryptographic Enrolment Verification ---
+
+   + canonical_enrol_msg
+     ' Exact signed byte string for enrolment proof:
+     '   shrine-enrol-v1|<host_id>|<instance_id>|<release_id>|<token_sha256>
+     \ host_id=str instance_id=str release_id=str token_hash=str
+     ^ str
+     | str/cat_all
+       ["shrine-enrol-v1|" host_id "|" instance_id "|" release_id "|"
+        token_hash]
+
+   + verify_enrolment_claim
+     ' Validate a worker enrolment claim against the pending enrolment
+     ' record: rejects unknown host, already-enrolled/reused token,
+     ' expired token, token mismatch, release mismatch, invalid Ed25519
+     ' signature, or invalid peer ID.
+     \ claim=:/enrol_claim state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     > {./some h=_} (:/read_host self claim.host_id state)
+       | ./err "unknown host_id"
+     = e h.enrolment
+     ? (not (equal[str] e.state "pending"))
+       | ./err "enrolment already used or not pending"
+     ? (and (gt e.expires_at 0) (gt claim.now e.expires_at))
+       | ./err "enrolment token expired"
+     = got_hash | :/sha256_hex claim.token
+     ? (not (equal[str] got_hash e.token_hash))
+       | ./err "invalid enrolment token"
+     ? (not (equal[str] claim.release_id e.expected_release_id))
+       | ./err "release_id mismatch"
+     > {./some peer=_} (mesa_peers/parse_peer claim.instance_id)
+       | ./err "invalid instance_id"
+     > {./ok pk_bar=_} (bar/from_hex claim.host_pubkey_hex)
+       | ./err "invalid host_pubkey hex"
+     ? (ne (bar/len pk_bar) 32)
+       | ./err "host_pubkey must be 32 bytes"
+     > {./ok sig_bar=_} (bar/from_hex claim.signature_hex)
+       | ./err "invalid signature hex"
+     ? (ne (bar/len sig_bar) 64)
+       | ./err "signature must be 64 bytes"
+     = msg_str | :/canonical_enrol_msg claim.host_id claim.instance_id claim.release_id got_hash
+       msg_bar | bar/from_str msg_str
+     ? (not (ed25519_verify pk_bar msg_bar sig_bar))
+       | ./err "ed25519 enrolment signature verification failed"
+     = e_upd | myth/sing '/state (pails/t "enrolled")
+       e_upd e_upd.put('/token_hash pails/t(""))
+       e_upd e_upd.put('/host_pubkey pails/t(claim.host_pubkey_hex))
+       e_upd e_upd.put('/instance_id pails/t(claim.instance_id))
+       e_upd e_upd.put('/mesa_pubkey pails/t(claim.mesa_pubkey_hex))
+       e_upd e_upd.put('/mesa_host pails/t(claim.mesa_host))
+       e_upd e_upd.put('/mesa_port pails/n(claim.mesa_port))
+       e_upd e_upd.put('/enrolled_at pails/n(claim.now))
+       e_upd e_upd.put('/reject_reason pails/t(""))
+     = i_rec | myth/sing '/host_id (pails/t claim.host_id)
+       i_rec i_rec.put('/desired_release_id pails/t(e.expected_release_id))
+       i_rec i_rec.put('/observed_release_id pails/t(claim.release_id))
+       i_rec i_rec.put('/role pails/t(h.desired.role))
+       i_rec i_rec.put('/status pails/t("enrolled"))
+       i_rec i_rec.put('/last_seen_at pails/n(claim.now))
+     = ip    | :/instance_path self claim.instance_id
+       i_liv | ns_util/live ip state
+       seq   | :/next_audit_seq self state
+       ac    | :/audit_cmd self seq claim.now claim.instance_id "enrol" claim.host_id "" "enrolled" claim.release_id
+     = base_cmds=row[foot_command]
+       [(task/vine (:/host_enrolment_path self claim.host_id) (writ/poke e_upd))
+        (ns_util/upsert ip i_rec i_liv)
+        ac]
+     ' If mesa_pubkey & host & port are present, also admit the worker peer card on Mesa.
+     = mkey (mesa_peers/parse_key claim.mesa_pubkey_hex).fall(0)
+     ? (and (gt mkey 0) (and (gt claim.mesa_host.len 0) (gt claim.mesa_port 0)))
+       = req | mesa_peers/admission_req peer mkey claim.mesa_host claim.mesa_port 1 0 0 ./false
+       = lc  | ns_util/live (mesa_peers/card_path self peer) state
+         lr  | ns_util/live (mesa_peers/our_peer_path self peer) state
+         mc  | mesa_peers/build_add_peer_cmds self req ./false lc lr
+       | ./ok base_cmds.weld(mc)
+     | ./ok base_cmds
+
+   + plan_record_heartbeat
+     \ host_id=str instance_id=str release_id=str runtime_abi=str
+       persistence_format=str health=str uptime_s=nat epoch=nat
+       mesa_rift=nat now=nat state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     > {./some h=_} (:/read_host self host_id state)
+       | ./err "unknown host_id"
+     ? (not (equal[str] h.enrolment.state "enrolled"))
+       | ./err "host is not enrolled"
+     ? (not (equal[str] h.enrolment.instance_id instance_id))
+       | ./err "instance_id does not match enrolled host identity"
+     = op   | :/host_observed_path self host_id
+       live | ns_util/live op state
+       m    | myth/sing '/instance_id (pails/t instance_id)
+       m    m.put('/observed_release_id pails/t(release_id))
+       m    m.put('/runtime_abi pails/t(runtime_abi))
+       m    m.put('/persistence_format pails/t(persistence_format))
+       m    m.put('/health pails/t(health))
+       m    m.put('/uptime_s pails/n(uptime_s))
+       m    m.put('/last_heartbeat_at pails/n(now))
+       m    m.put('/epoch pails/n(epoch))
+       m    m.put('/mesa_rift pails/n(mesa_rift))
+     | ./ok [(ns_util/upsert op m live)]
+
+   + plan_record_checkpoint
+     \ instance_id=str ckpt_id=str host_id=str release_id=str
+       persistence_format=str arena_sha256=str scry_root_hash=str
+       mesa_rift=nat mesa_top=nat location=str ts=nat actor=str
+       state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (or (not (:/is_safe_id instance_id)) (not (:/is_safe_id ckpt_id)))
+       | ./err "invalid instance_id or ckpt_id"
+     = cp   | :/checkpoint_path self instance_id ckpt_id
+       live | ns_util/live cp state
+       m    | myth/sing '/host_id (pails/t host_id)
+       m    m.put('/release_id pails/t(release_id))
+       m    m.put('/persistence_format pails/t(persistence_format))
+       m    m.put('/arena_sha256 pails/t(arena_sha256))
+       m    m.put('/scry_root_hash pails/t(scry_root_hash))
+       m    m.put('/mesa_rift pails/n(mesa_rift))
+       m    m.put('/mesa_top pails/n(mesa_top))
+       m    m.put('/location pails/t(location))
+       m    m.put('/created_at pails/n(ts))
+       m    m.put('/verified pails/n(1))
+       seq  | :/next_audit_seq self state
+       ac   | :/audit_cmd self seq ts actor "checkpoint" instance_id ckpt_id "ok" arena_sha256
+     | ./ok [(ns_util/upsert cp m live) ac]

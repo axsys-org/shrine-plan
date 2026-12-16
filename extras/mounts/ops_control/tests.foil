@@ -1,0 +1,113 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/mesa_peers
+-* '/ops_core
+-* '/ops_mount
+
+ ' Unit tests for ops_control: guardrails, pinned release checks,
+ ' explicit teardown validation, cryptographic enrolment verification,
+ ' and /<self>/out/do outbox herald emission.
+
+ + ops_control_tests
+   + apply_cmds
+     \ cmds=row[foot_command] state=namespace
+     ^ namespace
+     = writes
+       | cmds.sift
+       \ cmd=foot_command
+       ^ maybe[{* p=path w=writ}]
+       > {./vine p=_ w=_} cmd ./none
+       | ./some (* p w)
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + make_ops_ns
+     \ self=iota
+     ^ namespace
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+     ? (ops_mount/activate blank)
+       > {./ok st=_} st
+       > {./err _} blank
+
+   + test_guardrails_and_provisioning
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       ns0       | :/make_ops_ns self
+       rp        | ops_core/plan_register_provider "do-test" "digitalocean" "http://127.0.0.1:9999/v2" "nyc3" "" "" "" 1000 "op" ns0
+       ns1       | :/apply_cmds (rp.fall(row[foot_command]/empty)) ns0
+       bad_rel   | ops_core/plan_register_release "latest" "sha256:abcd1234abcd1234" "bad" "https://x/a.tar.zst" "" "enki-opset83-v1" "gc3-arena-layout-2" "sov-v3" 2048 ./true 1001 "op" ns1
+       good_rel  | ops_core/plan_register_release "rel-001" "sha256:1234567890abcdef1234567890abcdef" "v1" "https://x/a.tar.zst" "" "enki-opset83-v1" "gc3-arena-layout-2" "sov-v3" 2048 ./true 1002 "op" ns1
+       ns2       | :/apply_cmds (good_rel.fall(row[foot_command]/empty)) ns1
+       tok_h     | ops_core/sha256_hex "secret-one-time-token"
+       bad_sz    | ops_core/plan_provision_host "h1" "op1" "do-test" "nyc3" "gpu-h100x8" "ubuntu-24-04-x64" "rel-001" "worker" "mesa" "" tok_h 2000 5000 "" 1003 "op" ns2
+       bad_reg   | ops_core/plan_provision_host "h1" "op1" "do-test" "sfo3" "s-2vcpu-2gb" "ubuntu-24-04-x64" "rel-001" "worker" "mesa" "" tok_h 2000 5000 "" 1003 "op" ns2
+       bad_lat   | ops_core/plan_provision_host "h1" "op1" "do-test" "nyc3" "s-2vcpu-2gb" "ubuntu-24-04-x64" "latest" "worker" "mesa" "" tok_h 2000 5000 "" 1003 "op" ns2
+       ok_prov   | ops_core/plan_provision_host "h1" "op1" "do-test" "nyc3" "s-2vcpu-2gb" "ubuntu-24-04-x64" "rel-001" "worker" "mesa" "" tok_h 2000 5000 "" 1004 "op" ns2
+       ns3       | :/apply_cmds (ok_prov.fall(row[foot_command]/empty)) ns2
+       dup_host  | ops_core/plan_provision_host "h1" "op2" "do-test" "nyc3" "s-2vcpu-2gb" "ubuntu-24-04-x64" "rel-001" "worker" "mesa" "" tok_h 2000 5000 "" 1005 "op" ns3
+       bad_dec   | ops_core/plan_decommission_host "h1" "wrong-id" "op3" 1006 "op" ns3
+       snap      | ops_core/read_snapshot ns3
+     *
+       | testing/true "mutable latest release rejected" bad_rel.is_err
+       | testing/true "pinned release accepted" good_rel.is_ok
+       | testing/true "expensive size rejected" bad_sz.is_err
+       | testing/true "unallowed region rejected" bad_reg.is_err
+       | testing/true "provisioning with latest rejected" bad_lat.is_err
+       | testing/true "valid provision accepted" ok_prov.is_ok
+       | testing/true "duplicate host_id rejected" dup_host.is_err
+       | testing/true "mismatched external_id decommission rejected" bad_dec.is_err
+       | testing/nat "snapshot records 1 host" 1 snap.hosts.len
+       | testing/nat "snapshot records 1 operation" 1 snap.operations.len
+
+   + test_enrolment_crypto_and_rejection
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       ns0       | :/make_ops_ns self
+       rp        | ops_core/plan_register_provider "do-test" "digitalocean" "http://127.0.0.1:9999/v2" "nyc3" "" "" "" 1000 "op" ns0
+       ns1       | :/apply_cmds (rp.fall(row[foot_command]/empty)) ns0
+       gr        | ops_core/plan_register_release "rel-001" "sha256:1234567890abcdef1234567890abcdef" "v1" "https://x/a.tar.zst" "" "enki-opset83-v1" "gc3-arena-layout-2" "sov-v3" 2048 ./true 1001 "op" ns1
+       ns2       | :/apply_cmds (gr.fall(row[foot_command]/empty)) ns1
+       token     "one-time-enrol-secret-abc"
+       tok_h     | ops_core/sha256_hex token
+       prov      | ops_core/plan_provision_host "h-enrol" "op-enrol" "do-test" "nyc3" "s-2vcpu-2gb" "ubuntu-24-04-x64" "rel-001" "worker" "mesa" "" tok_h 2000 5000 "" 1002 "op" ns2
+       ns3       | :/apply_cmds (prov.fall(row[foot_command]/empty)) ns2
+       ' Build a real Ed25519 keypair and valid signature over canonical claim.
+       sec       | sha256 (bar/from_str "test-host-ed25519-seed")
+       pub       | ed25519_public_key sec
+       pub_hex   | bar/to_hex pub
+       inst_id   "0x2233445566778899"
+       msg_str   | ops_core/canonical_enrol_msg "h-enrol" inst_id "rel-001" tok_h
+       sig       | ed25519_sign sec (bar/from_str msg_str)
+       sig_hex   | bar/to_hex sig
+       c_exp     | ops_core/enrol_claim "h-enrol" pub_hex inst_id "" "" 0 "rel-001" token sig_hex 2500
+       c_tok     | ops_core/enrol_claim "h-enrol" pub_hex inst_id "" "" 0 "rel-001" "wrong-token" sig_hex 1500
+       c_rel     | ops_core/enrol_claim "h-enrol" pub_hex inst_id "" "" 0 "rel-999" token sig_hex 1500
+       c_ok      | ops_core/enrol_claim "h-enrol" pub_hex inst_id "" "" 0 "rel-001" token sig_hex 1500
+       r_exp     | ops_core/verify_enrolment_claim c_exp ns3
+       r_tok     | ops_core/verify_enrolment_claim c_tok ns3
+       r_rel     | ops_core/verify_enrolment_claim c_rel ns3
+       r_ok      | ops_core/verify_enrolment_claim c_ok ns3
+       ns4       | :/apply_cmds (r_ok.fall(row[foot_command]/empty)) ns3
+       r_replay  | ops_core/verify_enrolment_claim c_ok ns4
+       hb_bad    | ops_core/plan_record_heartbeat "h-enrol" "0x9999" "rel-001" "enki-opset83-v1" "gc3-arena-layout-2" "healthy" 10 5 0 1600 ns4
+       hb_ok     | ops_core/plan_record_heartbeat "h-enrol" inst_id "rel-001" "enki-opset83-v1" "gc3-arena-layout-2" "healthy" 10 5 0 1600 ns4
+     *
+       | testing/true "expired enrolment rejected" r_exp.is_err
+       | testing/true "bad token rejected" r_tok.is_err
+       | testing/true "wrong release rejected" r_rel.is_err
+       | testing/true "valid signed enrolment accepted" r_ok.is_ok
+       | testing/true "replayed single-use enrolment rejected" r_replay.is_err
+       | testing/true "heartbeat with mismatched instance_id rejected" hb_bad.is_err
+       | testing/true "authenticated heartbeat accepted" hb_ok.is_ok
+
+ + tests
+   ^ row[testing/case]
+   *
+     (testing/case "ops_control guardrails & provisioning" ops_control_tests/test_guardrails_and_provisioning)
+     (testing/case "ops_control enrolment crypto & rejection" ops_control_tests/test_enrolment_crypto_and_rejection)

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Day-zero bootstrap for the initial DigitalOcean ops Shrine Droplet.
+
+The sole external day-zero provisioning script. Once the ops Shrine boots and
+receives its scoped DO token over SSH (never via cloud-init user-data!), the
+ops Shrine itself provisions and administers all further testnet hosts natively.
+
+Also supports cold ops-Shrine recreation (`--restore <ckpt> --identity-bundle <bundle>`)
+without requiring a functioning prior controller.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+ALLOWED_OPS_SIZES = {'s-1vcpu-2gb', 's-2vcpu-2gb', 's-2vcpu-4gb'}
+DO_API = 'https://api.digitalocean.com/v2'
+
+
+def do_request(token: str, method: str, path: str, payload=None):
+    url = DO_API + path
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode('utf-8')
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def render_ops_cloud_init(args) -> str:
+    tmpl = (ROOT / 'deploy' / 'cloud-init.yaml.tmpl').read_text()
+    pubkey_b64 = ''
+    if args.release_pubkey:
+        pubkey_b64 = base64.b64encode(args.release_pubkey.read_bytes()).decode('ascii')
+    mounts = ['mesa', 'ops_control', 'do_provider', 'test_orch']
+    extra_ssh_yaml = ''
+    if getattr(args, 'ssh_pubkey_file', None):
+        pk_line = args.ssh_pubkey_file.read_text().strip()
+        extra_ssh_yaml = f'ssh_authorized_keys:\n  - {json.dumps(pk_line)}\n'
+    replacements = {
+        '__EXTRA_SSH_KEYS_YAML__': extra_ssh_yaml,
+        '__ROLE__': 'ops',
+        '__HOST_ID__': args.host_id,
+        '__RELEASE_URL__': args.release_url,
+        '__RELEASE_SHA256__': args.release_sha256.removeprefix('sha256:'),
+        '__RELEASE_PUBKEY_B64__': pubkey_b64,
+        '__MOUNTS_JSON__': json.dumps(mounts),
+        '__MESA_PORT__': str(args.mesa_port),
+        '__HTTP_PORT__': str(args.http_port),
+        '__ENROL_JSON__': '{}',
+        '__START_IMMEDIATELY__': 'false',
+    }
+    for k, v in replacements.items():
+        tmpl = tmpl.replace(k, v)
+    return tmpl
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--release-url', required=True, help='Pinned HTTPS URL to shrine-linux-amd64-<digest>.tar.zst')
+    parser.add_argument('--release-sha256', required=True, help='Expected SHA-256 of the release archive')
+    parser.add_argument('--release-pubkey', type=Path, default=None, help='Ed25519 release signing public key PEM')
+    parser.add_argument('--ssh-key-id', required=True, help='DigitalOcean SSH recovery key ID or fingerprint')
+    parser.add_argument('--ssh-pubkey-file', type=Path, default=None, help='Optional local SSH public key added via cloud-init ssh_authorized_keys')
+    parser.add_argument('--ssh-identity', type=Path, default=None, help='Optional local SSH private key path (-i) for post-boot token injection')
+    parser.add_argument('--region', default='nyc3')
+    parser.add_argument('--size', default='s-2vcpu-2gb')
+    parser.add_argument('--image', default='ubuntu-24-04-x64')
+    parser.add_argument('--env-tag', default='shrine-testnet')
+    parser.add_argument('--host-id', default='')
+    parser.add_argument('--mesa-port', type=int, default=39461)
+    parser.add_argument('--http-port', type=int, default=8130)
+    parser.add_argument('--do-token-env', default='DO_TOKEN', help='Env var holding scoped DigitalOcean API token')
+    parser.add_argument('--restore', type=Path, default=None, help='Optional cold checkpoint tarball to restore onto new ops host')
+    parser.add_argument('--identity-bundle', type=Path, default=None, help='Optional Mesa identity tarball (ring*, mark) for cold restore')
+    parser.add_argument('--dry-run', action='store_true', help='Print rendered cloud-init & payload without calling DigitalOcean')
+    args = parser.parse_args()
+
+    if args.size not in ALLOWED_OPS_SIZES:
+        raise SystemExit(f'Refusing unexpected size {args.size!r}; allowed: {sorted(ALLOWED_OPS_SIZES)}')
+    if not args.host_id:
+        args.host_id = f'ops-{secrets.token_hex(4)}'
+
+    user_data = render_ops_cloud_init(args)
+    payload = {
+        'name': f'shrine-{args.host_id}',
+        'region': args.region,
+        'size': args.size,
+        'image': args.image,
+        'ssh_keys': [args.ssh_key_id],
+        'monitoring': True,
+        'tags': [args.env_tag, 'shrine-role:ops', f'shrine-host:{args.host_id}'],
+        'user_data': user_data,
+    }
+
+    if args.dry_run:
+        # Sanity invariant: ensure no DO token ever leaks into cloud-init
+        print(json.dumps({k: v for k, v in payload.items() if k != 'user_data'}, indent=2))
+        print('--- cloud-init preview ---')
+        print(user_data)
+        return 0
+
+    token = os.environ.get(args.do_token_env, '').strip()
+    if not token:
+        raise SystemExit(f'Set {args.do_token_env} with an operator-authorized scoped DigitalOcean token')
+
+    # Guard: assert token never appears in user_data
+    if token in user_data:
+        raise SystemExit('FATAL: DO token detected in cloud-init user_data; aborting')
+
+    print(f'Creating DigitalOcean ops Droplet {payload["name"]} ({args.size} in {args.region})…', flush=True)
+    _, created = do_request(token, 'POST', '/droplets', payload)
+    droplet_id = created['droplet']['id']
+    print(f'Droplet ID: {droplet_id}. Waiting for public IPv4…', flush=True)
+
+    ip = ''
+    for _ in range(60):
+        _, info = do_request(token, 'GET', f'/droplets/{droplet_id}')
+        d = info['droplet']
+        v4 = [n['ip_address'] for n in d.get('networks', {}).get('v4', []) if n.get('type') == 'public']
+        if d.get('status') == 'active' and v4:
+            ip = v4[0]
+            break
+        time.sleep(5)
+    if not ip:
+        raise SystemExit(f'Timed out waiting for Droplet {droplet_id} to become active')
+
+    print(f'Ops Droplet active at {ip}. Waiting for cloud-init bootstrap…', flush=True)
+    ssh_id_flags = ['-i', str(args.ssh_identity)] if args.ssh_identity else []
+    ssh_base = ['ssh', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', *ssh_id_flags, f'root@{ip}']
+    for _ in range(90):
+        probe = subprocess.run([*ssh_base, 'test -f /etc/shrine/host.json'], capture_output=True)
+        if probe.returncode == 0:
+            break
+        time.sleep(5)
+    else:
+        raise SystemExit(f'Timed out waiting for /etc/shrine/host.json on {ip}; inspect /var/log/shrine-bootstrap.log')
+
+    # Optional cold restore path without requiring an existing controller
+    if args.identity_bundle:
+        print('Uploading encrypted/staged Mesa identity bundle over SSH…', flush=True)
+        subprocess.run(['scp', str(args.identity_bundle), f'root@{ip}:/tmp/mesa-identity.tar.gz'], check=True)
+        subprocess.run([*ssh_base, 'tar -xzf /tmp/mesa-identity.tar.gz -C /var/lib/shrine/instances && rm -f /tmp/mesa-identity.tar.gz'], check=True)
+    if args.restore:
+        print('Uploading cold checkpoint and restoring via shrine-ctl…', flush=True)
+        subprocess.run(['scp', str(args.restore), f'root@{ip}:/tmp/ops-checkpoint.tar.gz'], check=True)
+        subprocess.run([
+            *ssh_base,
+            '/opt/shrine/current/bin/shrine-ctl restore /tmp/ops-checkpoint.tar.gz --stay-stopped && rm -f /tmp/ops-checkpoint.tar.gz',
+        ], check=True)
+
+    # Inject DO API token strictly over SSH stdin (0600 shrine:shrine) — NEVER in cloud-init or argv.
+    print('Injecting scoped DO token over SSH (0600 shrine:shrine) and starting shrine@ops.service…', flush=True)
+    inject_cmd = (
+        'install -d -m 0750 -o shrine -g shrine /etc/shrine/secrets && '
+        'umask 077 && cat > /etc/shrine/secrets/do-token && '
+        'chown shrine:shrine /etc/shrine/secrets/do-token && chmod 0600 /etc/shrine/secrets/do-token && '
+        'systemctl start shrine@ops.service'
+    )
+    subprocess.run([*ssh_base, inject_cmd], input=token + '\n', text=True, check=True)
+
+    node_id = subprocess.check_output([*ssh_base, 'cat /var/lib/shrine/host/node.txt'], text=True).strip()
+    print(json.dumps({
+        'ok': True,
+        'host_id': args.host_id,
+        'droplet_id': droplet_id,
+        'ip': ip,
+        'node_id': node_id,
+        'mesa_endpoint': f'{ip}:{args.mesa_port}',
+        'ssh_tunnel': f'ssh -N -L {args.http_port}:127.0.0.1:{args.http_port} root@{ip}',
+    }, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

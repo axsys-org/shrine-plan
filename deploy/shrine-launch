@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""Headless Shrine launcher for installed immutable release bundles.
+
+Runs directly from an installed release directory (/opt/shrine/current) with
+no Nix, no git checkout, and no build toolchain. Enforces:
+  - Strict separation of immutable release, genesis template, and mutable state
+  - Compatibility validation (runtime_abi, persistence_format, sovereign_shape)
+    before opening an existing snap/arena.dat for mutation
+  - Preservation of mesa/{ring*,mark} outside snap/arena.dat across restarts
+  - Automatic retry on Linux ASLR fixed-VA-window collision prior to open
+  - Clean shutdown on SIGTERM/SIGINT by closing wisp stdin before terminating
+"""
+import argparse
+from contextlib import ExitStack
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+WARMUP = '1000'
+CHECKPOINT_FILE = '.eden-checkpoint'
+NATIVE_WINDOW_COLLISION = re.compile(r'native address window 0x[0-9a-fA-F]+ is unavailable')
+STARTUP_ERROR = re.compile(r'^\("ERROR"(?:\s|\))|^\("EDEN-LAUNCH-RETURNED"\s+\(1(?:\s|\))|pump: listen failed|bind/listen failed', re.M)
+
+
+def runtime_literal(value):
+    if isinstance(value, str):
+        data = value.encode('utf-8')
+        if b'\0' in data:
+            raise ValueError('Launch argument cannot contain NUL')
+        chunks = [str(int.from_bytes(data[i:i + 256], 'little'))
+                  for i in range(0, len(data), 256)]
+        return '(strcat [' + ' '.join(chunks) + '])'
+    if isinstance(value, (tuple, list)):
+        return '[' + ' '.join(runtime_literal(item) for item in value) + ']'
+    if isinstance(value, int):
+        return str(value)
+    raise ValueError(f'Unsupported literal type: {type(value).__name__}')
+
+
+def parse_node_identity(text):
+    clean = str(text).strip()
+    if not clean.startswith('0x') or len(clean) < 4:
+        raise ValueError(f'Invalid node identity (expected 0x...): {text!r}')
+    raw = bytes.fromhex(clean[2:])
+    return int.from_bytes(raw, 'little'), clean.lower()
+
+
+def load_manifest(release_dir: Path) -> dict:
+    manifest_path = release_dir / 'manifest.json'
+    if not manifest_path.is_file():
+        raise RuntimeError(f'Missing release manifest: {manifest_path}')
+    return json.loads(manifest_path.read_text())
+
+
+def check_compatibility(world_desc: dict, manifest: dict):
+    """Refuse to open an arena whose format/ABI is incompatible with this release."""
+    compat = manifest.get('compatibility', {})
+    world_compat = world_desc.get('compatibility')
+    if not world_compat:
+        return
+    fmt = world_compat.get('persistence_format')
+    allowed_fmts = compat.get('compatible_from_persistence', [compat.get('persistence_format')])
+    if fmt and fmt not in allowed_fmts:
+        raise RuntimeError(
+            f'Incompatible persistence format: arena is {fmt!r}, '
+            f'release supports {allowed_fmts!r}. Restore a compatible checkpoint or switch release.'
+        )
+    abi = world_compat.get('runtime_abi')
+    if abi and compat.get('runtime_abi') and abi != compat['runtime_abi']:
+        raise RuntimeError(
+            f'Incompatible runtime ABI: arena is {abi!r}, '
+            f'release requires {compat["runtime_abi"]!r}.'
+        )
+    shape = world_compat.get('sovereign_shape')
+    if shape and compat.get('sovereign_shape') and shape != compat['sovereign_shape']:
+        raise RuntimeError(
+            f'Incompatible sovereign shape: arena is {shape!r}, '
+            f'release requires {compat["sovereign_shape"]!r}.'
+        )
+
+
+def atomic_write_json(path: Path, data: dict):
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with tmp.open('w') as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def read_world(instance_dir: Path, work_src: Path):
+    wpath = instance_dir / 'world.json'
+    if not wpath.is_file():
+        return None
+    saved = json.loads(wpath.read_text())
+    state = saved.get('state', 'ready')
+    if state == 'initializing':
+        attempt = saved.get('attempt', '')
+        receipt = work_src / CHECKPOINT_FILE
+        if attempt and receipt.is_file() and receipt.read_text().strip() == attempt:
+            saved['state'] = 'ready'
+            saved.pop('attempt', None)
+            atomic_write_json(wpath, saved)
+    return saved
+
+
+def detect_reachable_ip(configured_host: str) -> str:
+    if configured_host and configured_host != 'auto':
+        return configured_host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('1.1.1.1', 53))
+            return s.getsockname()[0]
+    except OSError:
+        return '127.0.0.1'
+
+
+def resolve_mounts(extras_root: Path, names: list):
+    """Import x/eden_mounts logic inline-compatibly from installed release."""
+    mounts_dir = extras_root / 'mounts'
+    catalog = {}
+    for mp in sorted(mounts_dir.glob('*/mount.json')):
+        data = json.loads(mp.read_text())
+        catalog[data['name']] = (mp.parent, data)
+    order = []
+    seen = set()
+    active = set()
+
+    def visit(name):
+        if name in active:
+            raise ValueError(f'Cyclic mount dependency: {name}')
+        if name in seen:
+            return
+        if name not in catalog:
+            raise ValueError(f'Unknown mount in release: {name}')
+        active.add(name)
+        for dep in catalog[name][1].get('dependencies', []):
+            visit(dep)
+        active.remove(name)
+        seen.add(name)
+        order.append((name, catalog[name][0], catalog[name][1]))
+
+    for n in names:
+        visit(n)
+    return order
+
+
+def build_runtime_specs(selected, work_src: Path):
+    """Populate work_src/mounts/<name> with frozen mount sources (no live ScanBridge needed for static files)."""
+    mounts_root = work_src / 'mounts'
+    if mounts_root.exists():
+        shutil.rmtree(mounts_root)
+    mounts_root.mkdir(parents=True, exist_ok=True)
+    specs = []
+    by_name = {name: data for name, _, data in selected}
+
+    def deps_of(name):
+        out = []
+
+        def walk(cur):
+            for p in by_name[cur].get('dependencies', []):
+                walk(p)
+            if cur != name and cur not in out:
+                out.append(cur)
+
+        walk(name)
+        return out
+
+    for name, folder, data in selected:
+        dst = mounts_root / name
+        shutil.copytree(folder, dst)
+        def hook(key):
+            val = data.get(key)
+            return [val['module'], val['entry']] if val else []
+        modules = [[k, v] for k, v in sorted(data.get('modules', {}).items())]
+        grove = [[u['root'], u['files'], u.get('prelude', 'stdlib/runtime')] for u in data.get('grove', [])]
+        req_assets = sorted(data.get('assets', {}).values())
+        routes = list(data.get('routes', []))
+        specs.append([
+            name,
+            'mounts/' + name,
+            json.dumps(data, sort_keys=True),
+            modules,
+            grove,
+            hook('activate'),
+            hook('http'),
+            hook('start'),
+            [],
+            deps_of(name),
+            req_assets,
+            routes,
+            hook('publish'),
+            hook('terminal'),
+            hook('install'),
+            list(data.get('pinned_modules', [])),
+        ])
+    return specs
+
+
+def start_local_scan_bridge(selected, work_src: Path, cleanup: ExitStack):
+    """Loopback raw-TCP ScanBridge matching x/eden_mounts.py (token\\nmount\\n -> OK)."""
+    import hmac
+    import secrets
+    import socketserver
+    import threading
+
+    token = secrets.token_hex(32)
+    known = {'mounts/' + name for name, _, _ in selected}
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(30)
+            got_tok = self.rfile.readline(66).rstrip(b'\n')
+            name = self.rfile.readline(256).rstrip(b'\n').decode('utf-8', errors='replace')
+            if not hmac.compare_digest(got_tok, token.encode()):
+                self.wfile.write(b'Unauthorized scan')
+                return
+            if name not in known or not (work_src / name / 'mount.json').is_file():
+                self.wfile.write(b'Unknown source mount')
+                return
+            self.wfile.write(b'OK')
+
+    class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Server(('127.0.0.1', 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    cleanup.callback(srv.shutdown)
+    cleanup.callback(srv.server_close)
+    return port, token
+
+
+def sync_mesa_dir(mesa_dir: Path, work_mesa: Path):
+    """Ensure work_src/io/mesa symlinks or points cleanly to persistent mesa_dir.
+
+    Note: wisp forbids symlinks escaping --file-root, so we keep a real directory
+    inside work_src/io/mesa synchronized with instance_dir/mesa/ at boot and exit,
+    OR when mesa_dir is inside work_src we never wipe it on src refresh.
+    """
+    work_mesa.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if mesa_dir.is_dir():
+        if work_mesa.exists():
+            shutil.rmtree(work_mesa)
+        shutil.copytree(mesa_dir, work_mesa)
+        os.chmod(work_mesa, 0o700)
+
+
+def persist_mesa_back(work_mesa: Path, mesa_dir: Path):
+    if not work_mesa.is_dir():
+        return
+    mesa_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for item in work_mesa.iterdir():
+        if item.is_file():
+            tmp = mesa_dir / (item.name + '.tmp')
+            shutil.copy2(item, tmp)
+            if item.name.startswith('ring'):
+                os.chmod(tmp, 0o600)
+            tmp.replace(mesa_dir / item.name)
+
+
+def stage_secret_files(host_cfg: dict, work_src: Path, kept: bool = False):
+    """Stage operator-controlled process-local secrets into work_src/io/do/ (never in snap)."""
+    do_token_path = host_cfg.get('do_token_file')
+    dst_dir = work_src / 'io' / 'do'
+    dst_file = dst_dir / 'token'
+    if do_token_path and Path(do_token_path).is_file():
+        dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token_bytes = Path(do_token_path).read_text().strip().encode('utf-8')
+        fd = os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(token_bytes)
+    else:
+        dst_file.unlink(missing_ok=True)
+
+    enrol_path = host_cfg.get('enrol_file')
+    enrol_dst = work_src / 'io' / 'ops' / 'enrol.json'
+    if enrol_path and Path(enrol_path).is_file():
+        if kept:
+            Path(enrol_path).unlink(missing_ok=True)
+            enrol_dst.unlink(missing_ok=True)
+        else:
+            enrol_dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(enrol_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(Path(enrol_path).read_bytes())
+    else:
+        enrol_dst.unlink(missing_ok=True)
+
+
+def scrub_source_enrol_if_consumed(host_cfg: dict, work_src: Path):
+    enrol_path = host_cfg.get('enrol_file')
+    if not enrol_path:
+        return
+    src_enrol = Path(enrol_path)
+    dst_enrol = work_src / 'io' / 'ops' / 'enrol.json'
+    if src_enrol.is_file() and dst_enrol.is_file() and dst_enrol.stat().st_size <= 1:
+        src_enrol.unlink(missing_ok=True)
+
+
+def run_wisp_command(release_dir: Path, work_dir: Path, work_src: Path, extra_args: list,
+                     env: dict, stdin_script: str, log_path: Path, max_aslr_retries: int = 5):
+    wisp = release_dir / 'bin' / 'wisp'
+    if not wisp.is_file():
+        raise RuntimeError(f'Missing wisp binary: {wisp}')
+    cmd = [str(wisp), '--file-root', str(work_src), 'snap', 'root', '_', *extra_args]
+
+    for attempt in range(1, max_aslr_retries + 1):
+        with log_path.open('w') as log:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=work_dir,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=log,
+                text=True,
+                restore_signals=False,
+                env=env,
+            )
+            if stdin_script:
+                proc.stdin.write(stdin_script)
+                proc.stdin.flush()
+            # Give wisp a brief window to open the arena and catch immediate ASLR collisions.
+            for _ in range(20):
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if proc.poll() is not None:
+                text = log_path.read_text(errors='replace')
+                if NATIVE_WINDOW_COLLISION.search(text) and attempt < max_aslr_retries:
+                    print(f'shrine-launch: Linux ASLR VA window collision (attempt {attempt}/{max_aslr_retries}), retrying…',
+                          file=sys.stderr, flush=True)
+                    continue
+                return proc, text
+            return proc, ''
+    raise RuntimeError('Exhausted ASLR retry attempts launching wisp')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, required=True, help='Path to /etc/shrine/host.json')
+    parser.add_argument('--release-dir', type=Path, default=None,
+                        help='Override release directory (default: parent of bin/shrine-launch)')
+    parser.add_argument('--startup-timeout', type=int, default=600)
+    args = parser.parse_args()
+
+    release_dir = (args.release_dir or Path(__file__).resolve().parent.parent).resolve()
+    manifest = load_manifest(release_dir)
+    host_cfg = json.loads(args.config.resolve().read_text())
+
+    node_text = host_cfg['node']
+    number, node = parse_node_identity(node_text)
+    http_port = int(host_cfg.get('http_port', 8130))
+    mesa_port = int(host_cfg.get('mesa_port', 39461))
+    mesa_host = detect_reachable_ip(host_cfg.get('mesa_host', 'auto'))
+    mounts = list(host_cfg.get('mounts', ['mesa', 'mcp']))
+    compiler = host_cfg.get('compiler', 'P1')
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine')).resolve()
+    instance_dir = state_root / 'instances' / node
+    snap_dir = instance_dir / 'snap'
+    mesa_dir = instance_dir / 'mesa'
+    work_dir = instance_dir / 'work'
+    work_src = work_dir / 'src'
+
+    instance_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    work_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    mesa_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def handle_term(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    with ExitStack() as cleanup:
+        lock_file = cleanup.enter_context((instance_dir / 'world.lock').open('a'))
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f'Instance {node} is already running ({instance_dir})')
+
+        world_desc = read_world(instance_dir, work_src)
+        kept = bool(world_desc and world_desc.get('state') == 'ready')
+        if world_desc:
+            check_compatibility(world_desc, manifest)
+
+        # Refresh immutable genesis src into work_src while preserving mesa/ and secrets
+        if work_src.exists():
+            persist_mesa_back(work_src / 'io' / 'mesa', mesa_dir)
+            shutil.rmtree(work_src)
+        shutil.copytree(release_dir / 'genesis' / 'src', work_src)
+        sync_mesa_dir(mesa_dir, work_src / 'io' / 'mesa')
+        (work_src / 'io' / 'mesa' / 'address').write_text(f'{mesa_host} {mesa_port}')
+        stage_secret_files(host_cfg, work_src, kept=kept)
+        cleanup.callback(persist_mesa_back, work_src / 'io' / 'mesa', mesa_dir)
+
+        # Keep snap symlinked/located at work_dir/snap -> instance_dir/snap
+        work_snap = work_dir / 'snap'
+        if not kept:
+            if snap_dir.exists():
+                shutil.rmtree(snap_dir)
+            snap_dir.mkdir(parents=True, mode=0o750)
+            template_arena = release_dir / 'genesis' / 'template' / 'arena.dat'
+            if not template_arena.is_file():
+                raise RuntimeError(f'Missing genesis template arena: {template_arena}')
+            shutil.copy2(template_arena, snap_dir / 'arena.dat')
+            import secrets
+            attempt = secrets.token_hex(16)
+            world_desc = {
+                'node': node,
+                'port': http_port,
+                'mounts': mounts,
+                'state': 'initializing',
+                'attempt': attempt,
+                'release_id': manifest['release_id'],
+                'compatibility': manifest.get('compatibility', {}),
+            }
+            atomic_write_json(instance_dir / 'world.json', world_desc)
+            checkpoint_token = attempt
+        else:
+            if not (snap_dir / 'arena.dat').is_file():
+                raise RuntimeError(f'Saved world {instance_dir} is missing snap/arena.dat')
+            checkpoint_token = ''
+
+        selected = resolve_mounts(release_dir / 'genesis' / 'extras', mounts)
+        specs = build_runtime_specs(selected, work_src)
+        scan_port, scan_token = start_local_scan_bridge(selected, work_src, cleanup)
+
+        log_path = work_dir / 'out.log'
+        runtime_env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', WARMUP))
+        runtime_env.pop('LD_LIBRARY_PATH', None)
+
+        def stop_proc(proc):
+            if proc is not None and proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+        if kept:
+            print(f'shrine-launch: resuming {node} (release {manifest["release_id"][:19]})', flush=True)
+            extra = [
+                str(scan_port),
+                scan_token,
+                json.dumps([[name, []] for name, _, _ in selected]),
+                str(http_port),
+            ]
+            proc, early = run_wisp_command(release_dir, instance_dir, work_src, extra, runtime_env, '', log_path)
+            cleanup.callback(stop_proc, proc)
+            if early:
+                sys.stderr.write(early[-4000:])
+                return proc.returncode or 1
+        else:
+            print(f'shrine-launch: booting fresh genesis for {node} (release {manifest["release_id"][:19]})', flush=True)
+            install = ''
+            installer = '0'
+            if compiler != 'none':
+                install = f'(#bind opt (#module plangrm))\n(Install opt:compile{compiler})\n'
+                installer = f'(Install opt:compile{compiler})'
+            script = install + f'''(#bind eden (#module eden))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind source (#module foil-source))
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind newtype (#module newtype))
+(#import newtype)
+(define RunningWorld eden:RunningWorld)
+(#bind quip (#module quip))
+(define eden-node {number})
+(define (launch ignored)
+  (define (resolve name) (Weld [["x" {number}] ["ts" "lib"]] (source:module-segments name)))
+  (define slot [(quip:IOTA-X {number}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
+  (define system staged_library)
+  (define (install ignored) {installer})
+  (define eden-started (eden:start-session (quip:IOTA-X {number}) system resolve slot {http_port} {runtime_literal(specs)} {scan_port} {runtime_literal(scan_token)} install {runtime_literal(checkpoint_token)}))
+  (define _announced (Seq eden-started (print ("EDEN-LAUNCH-RETURNED" (0 1)))))
+  (Seq _announced (Seq (eden:wait-stop 0) 0)))
+(#run (begin
+  (define eden-result (Try launch 0))
+  (If (Eq 1 (Hd eden-result)) (print ("EDEN-LAUNCH-RETURNED" eden-result)) 0)))
+'''
+            proc, early = run_wisp_command(release_dir, instance_dir, work_src, [], runtime_env, script, log_path)
+            cleanup.callback(stop_proc, proc)
+            if early:
+                sys.stderr.write(early[-4000:])
+                return proc.returncode or 1
+
+        deadline = time.monotonic() + args.startup_timeout
+        ready_marker = 'EDEN-RESUMED' if kept else 'EDEN-LAUNCH-RETURNED'
+        while True:
+            read_world(instance_dir, work_src)
+            out = log_path.read_text(errors='replace') if log_path.is_file() else ''
+            if proc.poll() is not None:
+                sys.stderr.write(out[-6000:])
+                return proc.returncode or 1
+            if STARTUP_ERROR.search(out):
+                sys.stderr.write(out[-6000:])
+                return 1
+            if ready_marker in out and 'HTTP foot listening' in out:
+                try:
+                    with socket.create_connection(('127.0.0.1', http_port), timeout=0.5):
+                        break
+                except OSError:
+                    pass
+            if time.monotonic() > deadline:
+                sys.stderr.write(f'shrine-launch: startup timed out after {args.startup_timeout}s\n')
+                sys.stderr.write(out[-4000:])
+                return 1
+            time.sleep(0.25)
+
+        # Record updated release_id once running cleanly
+        wd = read_world(instance_dir, work_src)
+        if wd and wd.get('state') == 'ready':
+            wd['release_id'] = manifest['release_id']
+            wd['compatibility'] = manifest.get('compatibility', {})
+            atomic_write_json(instance_dir / 'world.json', wd)
+        persist_mesa_back(work_src / 'io' / 'mesa', mesa_dir)
+        print(f'shrine-launch: READY node={node} http=127.0.0.1:{http_port} mesa={mesa_host}:{mesa_port}', flush=True)
+
+        # Stay foreground for systemd supervision; periodically sync mesa mark/authority back.
+        while proc.poll() is None:
+            time.sleep(5.0)
+            persist_mesa_back(work_src / 'io' / 'mesa', mesa_dir)
+            scrub_source_enrol_if_consumed(host_cfg, work_src)
+        return proc.returncode or 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
