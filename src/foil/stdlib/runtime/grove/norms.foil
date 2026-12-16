@@ -8,7 +8,8 @@
  ' --- grove_norms ---
 
  ' A path pattern constrains occupied paths; roles assert minimum
- ' slots and types.
+ ' slots and types. Optional #order, #allocate, and #window directives
+ ' declare native B-tree collection semantics directly on the @norm.
  + grove_norms
    + segment
      \ span=rex/source_span text=str
@@ -22,7 +23,7 @@
        ? (not (eq parts.len 2))
          | grove/fail_span[grove_norm_segment] span
            "Norm captures use [name=@aura]."
-       | grove_norms/capture span parts.at(0) parts.at(1)
+       | :/capture span parts.at(0) parts.at(1)
      > {./some parts=_} (path_parse (str/cat_all ["/" text]))
        | grove/fail_span[grove_norm_segment] span
          "Invalid literal norm path segment."
@@ -75,7 +76,7 @@
        = {* out=_ names=_} acc
        ? raw.is_empty
          | ./err (grove/error/syntax span "Empty norm path segment.")
-       < segment=_ (grove_norms/segment span raw)
+       < segment=_ (:/segment span raw)
        ? (not segment.name.is_empty)
          ? names.has(segment.name)
            = msg=str "Duplicate norm capture name."
@@ -85,27 +86,124 @@
      = {* out=_ names=_} res
      | ./ok out.reverse
 
+   + parse_order
+     \ span=rex/source_span tree=rex
+     ^ either[grove/error grove/norm/order]
+     < w=_ (grove/word tree)
+     ? (eq w "asc")
+       = o=grove/norm/order ./asc
+       | ./ok o
+     ? (eq w "desc")
+       = o=grove/norm/order ./desc
+       | ./ok o
+     | grove/fail_span[grove/norm/order] span
+       "Unknown #order; expected asc or desc."
+
+   + parse_allocate
+     \ span=rex/source_span tree=rex
+     ^ either[grove/error grove/norm/allocate]
+     < w=_ (grove/word tree)
+     ? (eq w "fresh")
+       = a=grove/norm/allocate ./fresh
+       | ./ok a
+     ? (eq w "serial")
+       = a=grove/norm/allocate ./serial
+       | ./ok a
+     | grove/fail_span[grove/norm/allocate] span
+       "Unknown #allocate; expected fresh or serial."
+
+   + parse_window
+     \ span=rex/source_span tree=rex
+     ^ either[grove/error nat]
+     < w=_ (grove/word tree)
+     > {./some n=_} (nat/parse w)
+       | grove/fail_span[nat] span
+         "#window requires a non-negative integer."
+     | ./ok n
+
+   + check_policy
+     \ span=rex/source_span segments=list[grove_norm_segment]
+       policy=grove/norm/policy
+     ^ either[grove/error unit]
+     ? (not policy.allocate.is_serial) (./ok unit/unit)
+     = segs segments.row
+     ? (eq segs.len 0)
+       | grove/fail_span[unit] span
+         "#allocate ; serial requires a @u capture as the final #here segment."
+     = last segs.at(segs.len.dec)
+     ? last.pattern
+       > {zeta/var aura=_}
+         ? (eq aura (str/to_atom "u")) (./ok unit/unit)
+         | grove/fail_span[unit] span
+           "#allocate ; serial requires a @u capture as the final #here segment."
+       > {zeta/lit _}
+         | grove/fail_span[unit] span
+           "#allocate ; serial requires a @u capture as the final #here segment."
+
    + body
      \ span=rex/source_span body=list[grove/statement]
-     ^ either[grove/error rex]
-     = init=maybe[rex] ./none
-     < target=_
+     ^ either[grove/error {* rex grove/norm/policy}]
+     = init={* maybe[rex] maybe[grove/norm/order]
+               maybe[grove/norm/allocate] maybe[nat]}
+       (* ./none ./none ./none ./none)
+     < res=_
        | body.fold_ok init
-       \ target=maybe[rex] stmt=grove/statement
-       ^ either[grove/error maybe[rex]]
+       \ acc={* maybe[rex] maybe[grove/norm/order]
+                maybe[grove/norm/allocate] maybe[nat]}
+         stmt=grove/statement
+       ^ either[grove/error
+           {* maybe[rex] maybe[grove/norm/order]
+              maybe[grove/norm/allocate] maybe[nat]}]
+       = {* target=_ ord=_ alc=_ win=_} acc
        ? stmt
          > {grove/tag at=_ kind=_}
-           ? (or kind.is_norm kind.is_slot) (./ok target)
-           | grove/fail_span[maybe[rex]] at "Incompatible norm tag."
+           ? (or kind.is_norm kind.is_slot) (./ok acc)
+           | grove/fail_span[
+               {* maybe[rex] maybe[grove/norm/order]
+                  maybe[grove/norm/allocate] maybe[nat]}] at
+             "Incompatible norm tag."
          > {grove/directive at=_ kind=_ tree=_}
-           ? (not kind.is_here) (./ok target)
-           ? target.is_some
-             | grove/fail_span[maybe[rex]] at
-               "Duplicate norm path pattern."
-           | ./ok (./some tree)
-       | ./ok target
-     = msg=str "Norm requires one #here pattern."
-     target.ok_or(grove/error/syntax(span msg))
+           ? kind.is_here
+             ? target.is_some
+               | grove/fail_span[
+                   {* maybe[rex] maybe[grove/norm/order]
+                      maybe[grove/norm/allocate] maybe[nat]}] at
+                 "Duplicate norm path pattern."
+             | ./ok (* (./some tree) ord alc win)
+           ? kind.is_order
+             ? ord.is_some
+               | grove/fail_span[
+                   {* maybe[rex] maybe[grove/norm/order]
+                      maybe[grove/norm/allocate] maybe[nat]}] at
+                 "Duplicate #order directive on @norm."
+             < o=_ (:/parse_order at tree)
+             | ./ok (* target (./some o) alc win)
+           ? kind.is_allocate
+             ? alc.is_some
+               | grove/fail_span[
+                   {* maybe[rex] maybe[grove/norm/order]
+                      maybe[grove/norm/allocate] maybe[nat]}] at
+                 "Duplicate #allocate directive on @norm."
+             < a=_ (:/parse_allocate at tree)
+             | ./ok (* target ord (./some a) win)
+           ? kind.is_window
+             ? win.is_some
+               | grove/fail_span[
+                   {* maybe[rex] maybe[grove/norm/order]
+                      maybe[grove/norm/allocate] maybe[nat]}] at
+                 "Duplicate #window directive on @norm."
+             < w=_ (:/parse_window at tree)
+             | ./ok (* target ord alc (./some w))
+           | ./ok acc
+       | ./ok acc
+     = {* target=_ ord=_ alc=_ win=_} res
+     > {./some t=_} target
+       | grove/fail_span[{* rex grove/norm/policy}] span
+         "Norm requires one #here pattern."
+     = o_val=grove/norm/order (ord.fall(./asc))
+       a_val=grove/norm/allocate (alc.fall(./fresh))
+       w_val=nat (win.fall(0))
+     | ./ok (* t (grove/norm/policy o_val a_val w_val))
 
    + role_body
      \ body=list[grove/statement]
@@ -114,7 +212,10 @@
      \ stmt=_
      ? stmt
        > {grove/tag span=_ kind=_} ./false
-       > {grove/directive span=_ kind=_ target=_} (not kind.is_here)
+       > {grove/directive span=_ kind=_ target=_}
+         | and (not kind.is_here)
+           (and (not kind.is_order)
+             (and (not kind.is_allocate) (not kind.is_window)))
      ./true
 
    + segment_code
@@ -135,12 +236,23 @@
        nm   | rex/cord segment.name
      | rex/paren [word nm pattern]
 
+   + policy_code
+     \ policy=grove/norm/policy
+     ^ rex
+     = o_rx (? policy.order.is_desc (grove_emit/rel "desc") (grove_emit/rel "asc"))
+       a_rx (? policy.allocate.is_serial (grove_emit/rel "serial") (grove_emit/rel "fresh"))
+     | rex/paren
+       [(rex/path ["grove" "norm" "policy"]) o_rx a_rx
+        (rex/word policy.window.show)]
+
    + code_schema
      \ span=rex/source_span seg_rex=rex shape=grove_roles/shape
+       policy=grove/norm/policy
      ^ rex
      = word   | rex/word "grove_norm_schema"
        s_code | grove_roles/schema_code shape
-       val    | rex/paren [word seg_rex s_code]
+       p_code | :/policy_code policy
+       val    | rex/paren [word seg_rex s_code p_code]
      | grove_emit/located span (grove_emit/cast word val)
 
    + code_check
@@ -160,13 +272,14 @@
    + code
      \ span=rex/source_span name=str
        segments=list[grove_norm_segment] shape=grove_roles/shape
+       policy=grove/norm/policy
      ^ row[rex]
      = self     | rex/path [name]
        item     | grove_roles/member ["item"] self
        seg_ty   | rex/word "grove_norm_segment"
-       seg_rows segments.map(grove_norms/segment_code).row
+       seg_rows segments.map(:/segment_code).row
        seg_rex  | grove_emit/row_of seg_ty seg_rows
-       schema   | grove_norms/code_schema span seg_rex shape
+       schema   | :/code_schema span seg_rex shape policy
        from_m   | grove_roles/member ["from_myth"] item
        f_card   | rex/paren [from_m (rex/word "card")]
        is_some  | rex/path ["maybe" "is_some"]
@@ -178,7 +291,7 @@
        acc_m    | grove_roles/member ["accepts"] self
        v_call   | rex/paren [v_path seg_rex acc_m]
        validate | grove_emit/located span v_call
-       check    | grove_norms/code_check span self
+       check    | :/code_check span self
        s_path   | rex/path ["grove_norm_runtime" "spec"]
        spec_m   | grove_roles/member ["spec"] item
        s_call   | rex/paren [s_path seg_rex spec_m]
@@ -198,11 +311,11 @@
    + wrap_decl
      \ span=rex/source_span name=grove/name text=str
        body=list[grove/statement] segments=list[grove_norm_segment]
-       shape=grove_roles/shape
+       shape=grove_roles/shape policy=grove/norm/policy
      ^ grove/item
      = schema | grove_roles/member ["schema"] (rex/path [text])
        n_key  | rex/cord (path_show system_vocabulary/grove/norm)
-       trees  | grove_norms/code span text segments shape
+       trees  | :/code span text segments shape policy
        loc    trees.map(grove_roles/located(span))
        prop   | grove/property span n_key schema
      | grove/wrap_decl span name body (list/one prop) loc
@@ -214,19 +327,21 @@
        \ span=rex/source_span name=grove/name text=str
          body=list[grove/statement]
        ^ either[grove/error grove/item]
-       < target=_ (grove_norms/body span body)
-       < segments=_ (grove_norms/pattern target)
-       = r_body | grove_norms/role_body body
+       < parsed=_ (:/body span body)
+       = {* target=_ policy=_} parsed
+       < segments=_ (:/pattern target)
+       < ok_p=_ (:/check_policy span segments policy)
+       = r_body | :/role_body body
        < shape=_
          | grove_roles/analyze root doc lookup row[str]/empty text
            r_body
        = wrapped
-         | grove_norms/wrap_decl span name text body segments shape
+         | :/wrap_decl span name text body segments shape policy
        | ./ok wrapped
      | grove/prepare_tagged ./norm "Norms need a name." pass doc
 
    + prepare_all
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
      ^ either[grove/error grove/document]
-     < doc=_ (grove_norms/prepare root doc lookup)
+     < doc=_ (:/prepare root doc lookup)
      | grove_stencils/prepare_all root doc lookup
