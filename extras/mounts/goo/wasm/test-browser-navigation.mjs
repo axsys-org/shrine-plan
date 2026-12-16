@@ -74,8 +74,17 @@ try {
         await id('catalog/go/component/dialog').waitFor({state:'attached'});
         assert.ok(!(await ids()).includes('catalog/go/base/table'));
         await activate('catalog/go/component/dialog');
+        // Replay a Tab immediately after focus, before the dialog's first paint.
+        await page.evaluate(()=>{
+            const field=document.querySelector('textarea');
+            field.addEventListener('focus',()=>queueMicrotask(()=>{
+                field.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',code:'Tab',bubbles:true,cancelable:true}));
+                field.dataset.firstTab=document.activeElement.id;
+            }),{once:true});
+        });
         await activate('component/dialog/open/basic');
-        await page.waitForFunction(()=>document.activeElement?.tagName==='TEXTAREA');
+        await page.waitForFunction(()=>document.querySelector('textarea').hasAttribute('data-first-tab'));
+        assert.equal(await page.locator('textarea').getAttribute('data-first-tab'),'component/dialog/select');
         for(let i=0;i<10;i++){
             await page.keyboard.press(i<6?'Tab':'Shift+Tab');
             assert.ok(await page.evaluate(()=>document.activeElement.tagName==='TEXTAREA' ||

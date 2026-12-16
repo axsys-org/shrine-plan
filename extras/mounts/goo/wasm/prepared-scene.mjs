@@ -28,7 +28,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
     let source,scene,bindings,body,offset=0;
     const tickStart=performance.now();
     const scrollScene=createScrollProjection(runtime.project);
-    const input=runtime.project && geometry(runtime.project);
+    const input=geometry(runtime.project);
     // Resolve against the projected bindings: modal scope, clips, enabled
     // state and filter projections must match the scene the user is operating.
     const reflection=createReflection(runtime.stage?.query,()=>{
@@ -55,17 +55,15 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         const active=new Map();
         const panes=scene.scrollPanes || [];
         const modal=scene.items.some(item=>item.modal);
-        function bind(item) {
-            if (item.enabled===false || item===body) return;
-            if (modal && !input?.scope(true,!!item.modal,item.interaction==='dismiss')) return;
+        function bind(item,pane) {
+            if (item===body || !input.binds(item.enabled!==false,!!item.action,!!item.observeHover || item.interaction==='hover',
+                pane,modal,!!item.modal,item.interaction==='dismiss')) return;
             if (!item.id || !item.bindingId || active.has(item.id))
                 throw new Error('Missing or ambiguous input binding for '+item.id);
             active.set(item.id,item);
         }
-        for (const item of scene.items) {
-            if (item.action || item.observeHover || item.interaction==='hover') bind(item);
-        }
-        for (const pane of panes) bind(pane);
+        for (const item of scene.items) bind(item,false);
+        for (const pane of panes) bind(pane,true);
         bindings=active;
         reflection.advance();
     }

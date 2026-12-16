@@ -803,11 +803,23 @@ windows can share a pin without sharing a capture, focus or draft.
   through release. A different pointer cannot finish it.
 - A held toggle commits on a matching key release with the same focus.
   Composition takes priority. A child's Escape binding precedes dismissal.
-- On a new scene the driver resolves IDs again. Foil drops unmounted
-  capture and chooses explicit focus, restoration or an eligible fallback.
+- On a new scene the driver resolves IDs again. A press survives movement
+  while its enabled ID, kind, binding and modal scope still match. The native
+  gallery compares only the active binding, including its projected suffix.
+  Foil chooses explicit focus, restoration or an eligible fallback.
+- A scroll pane can name a previously declared `parent`. An edge forwards
+  motion along that chain. Each pane keeps the fraction left over after
+  rounding to a pixel. Unmounting the pane releases that fraction.
 - Prepare one `tabStop` per radio group, on the enabled selection or the
   first enabled choice. Other options keep their accessible controls and
   arrow navigation. See [the group preparation](styled_jz.foil).
+
+`goo_input/binds` decides which enabled controls and panes may receive
+events. `goo_input/semantic` resolves the accessibility role. The browser
+creates DOM proxies and the native announcement adapter maps button,
+checkbox, radio and switch roles to ATK. The native bridge currently
+exposes only that subset. Platform text services still own IME and
+grapheme boundaries.
 
 `goo_input/traits` declares which controls share an interaction rule.
 The browser and native adapters supply focus, scope, visibility and group
@@ -1340,12 +1352,42 @@ plus any overscan and keep drafts in the model. The
 [component tests](component_tests.foil) show a collection in a clipped
 viewport, including reordering, editing and removal.
 
+For known keys, `goo_retain/fixed` specializes the collection at publication.
+It emits a measured section per name. [Questionnaire](styled_jz_questionnaire.foil)
+uses this form so Eden can still address `/gov/goo/questions/section/main`
+and siblings independently. Only the open dialog observes the original height.
+
 Use `goo_retain/overlay` for an optional layer with its own reader and
 painter. The reader must cover every input used to draw the layer beyond
 the projected rectangle. Include the original height in the reader if an
 open menu uses it and the projection drops height. Pass `none` for components
 without a layer. In Eden, inspect the anchor and overlay independently of
 `/sys/goo/transform` and the measured sections.
+
+### Compose retained layers
+
+`goo_retain/compose` takes shared fields, ordered layers and a model reader.
+Each `layer[s]` owns its additional fields and paint jobs. Publication
+resolves the combined graph once. Names must be unique and each producer
+must precede its consumers. Declare shared fields on the parent and pass
+their paths to the layers that read them. `scrolling` uses the canonical
+window and transform slots. Mount independent scrolling panes in separate
+component scopes.
+
+| Constructor | Behavior | Example |
+|---|---|---|
+| `document` | Retain content independently of the selection and viewport. | [Editor Diff](styled_code.foil) |
+| `scrolling` | Read the data and visible range for rows, then offsets and clip for placement. | [Scrollable](styled_scroll.foil) |
+| `gated` | Subscribe to visibility switches from the outside in. A closed layer releases inner subscriptions and paint. | [Dialog and Sheet](base_overlays.foil) |
+| `motion` | Position sampled paint after a measured edge without subscribing the preceding controls to time. | [Motion](base_animation.foil) |
+
+For dense ranges, `goo_retain/window[t]` takes the new first index and count,
+the old first index and rows, and a builder receiving a **local** index.
+Pass an empty old row when the dataset or its content changes. [Data
+Table](styled_stocks.foil) uses this for visible lines and the partially
+prepared cells on either side. The [nested document test](component_tests.foil)
+shows how to mount the same graph outside the gallery and check which
+subscriptions survive when a parent closes.
 
 When different parts change independently, give them a typed input model
 and a more detailed program. [Live Region](live_region.foil) is a small example.
@@ -1355,11 +1397,14 @@ and a more detailed program. [Live Region](live_region.foil) is a small example.
    effective values where possible. Motion caps its width at 640 before
    collecting inputs.
 2. Declare parts in paint order, with producers before consumers. Pass
-   their input paths to `paint` or `flow`. A part with a `gate` only
-   observes that input while closed. Opening subscribes to its other
-   inputs and reads their latest values.
-3. Call `goo_retain/bind` at publication. It resolves the paths and
-   rejects missing inputs, duplicate names, forward references and
+   their input paths to `paint` or `flow`. Wrap an optional layer in
+   `goo_retain/gated` for each visibility switch. The first closed switch
+   stops observation. Opening it reads the latest values further inside.
+   Low-level parts now take a `gates` row in outermost-first order. Use
+   `[]` for an always-visible part.
+3. Call `goo_retain/compose` for layers or `goo_retain/bind` for a flat
+   list of parts at publication. Both resolve the paths and
+   reject missing inputs, duplicate names, forward references and
    invalid edge types. The resulting program takes the previous cache,
    token and bounds. Keep its cache local to this mounted instance. Start
    with `none` when switching pages or replacing the program.
@@ -1396,14 +1441,14 @@ a definition's paint function must also replace or clear its plan.
 
 | Use | Example | What can stay retained |
 | --- | --- | --- |
-| `paint` with a gate | [Dialog, Sheet, Alert Dialog](base_overlays.foil) | A draft edit leaves the trigger, backdrop and actions alone. Closing releases the hidden paint. |
-| `flow` with a measured edge | [Live Region](live_region.foil) and [Motion](base_animation.foil) | The next section observes the preceding edge separately from its pixels. A clock tick leaves tab layout alone. |
-| `place` | [Scrollable](styled_scroll.foil) | A pixel scroll inside a row moves a clipped group. Crossing a row boundary rebuilds the visible row window. |
+| `gated` | [Dialog, Sheet, Alert Dialog](base_overlays.foil) | A draft edit leaves the trigger, backdrop and actions alone. Closing releases the hidden paint. |
+| `flow` and `motion` | [Live Region](live_region.foil) and [Motion](base_animation.foil) | The next section observes the preceding edge separately from its pixels. A clock tick leaves tab layout alone. |
+| `scrolling` | [Scrollable](styled_scroll.foil) | A pixel scroll inside a row moves a clipped group. Crossing a row boundary rebuilds the visible row window. |
 | `sequence` | [Button](styled_buttons.foil), [Tabs](styled_jz_tabs.foil) | Each band observes its own projected state and publishes a bottom edge. The column only takes x, y and width. |
 | `sequence_with` | [Tabs](styled_jz_tabs.foil) | A stationary strip patches the old and new selection and keyboard focus. Structural changes use full strip layout. |
 | `incremental` | [Calendar](styled_calendar.foil) | A section can use its previous model, top edge and paint to replace individual days. |
-| `place` with document children | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
-| `responsive` with `overlay` | [Questionnaire](styled_jz_questionnaire.foil) | A menu edit can leave the column and its children alone. |
+| `document` | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
+| `fixed` with `overlay` | [Questionnaire](styled_jz_questionnaire.foil) | A menu edit can leave the column and its children alone. |
 | `responsive` | [Input](styled_inputs.foil), [Textarea](styled_jz_textarea.foil), [Settings](styled_settings.foil) | A child holds its local geometry across a range of widths. The parent can move, stretch or clip it. |
 
 Each form projects its actual text size separately from the menu state.

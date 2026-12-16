@@ -1,6 +1,6 @@
 import {readerHit,projectReader} from './wasm/prepared-scene.mjs';
 import {openGallery} from './wasm/browser-scene.mjs';
-import {createPainter,editable as isEditable,sliderInset} from './paint.js';
+import {createPainter,sliderInset} from './paint.js';
 
 let canvas = document.querySelector('#gallery');
 const status = document.querySelector('#status');
@@ -26,20 +26,24 @@ const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
 motionPreference.addEventListener('change',()=>{if (scene?.watchMotionPreference) send({type:'motionPreference',reduced:motionPreference.matches});});
 let timer, inFlight = false, lastViewport = '', modalOrigin = '', lastSelection = '';
 const queue = [];
-const offsets = new Map();
+const offsets = new Map(), fractions = new Map();
 const revisions = new Map();
 const encoder = new TextEncoder();
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 const inside = (r,x,y) => foilScene.geometry.inside(x,y,r.x,r.y,r.w,r.h);
 const rules=()=>foilScene.geometry;
 const segmented=n=>!!n && rules().bindings.segmented.includes(n.kind);
-const editable=n=>n && isEditable(n,rules().bindings);
+function editable(n) {
+    if (!n) return false;
+    const k=rules(), b=k.bindings;
+    return !!k.editable(b.edit.includes(n.kind),b.picker.includes(n.kind),n.searchable!==false,!!n.expanded);
+}
 const byId=new Map();
 let indexedItems, hasModal=false;
 let pendingFocus;
 const find = id => pendingFocus && id===pendingFocus.field.id ? pendingFocus.field : indexedItems?.[byId.get(id)];
 const multiline = n => n && (n.multiline || rules().bindings.document.includes(n.kind));
-const focusable = n => n && n.enabled !== false && (n.action || editable(n));
+const focusable = n => n && !!rules().focusable(n.enabled!==false,!!n.action,editable(n));
 const value = n => String(state.drafts.get(n.id) ?? n.value ?? '');
 const byteIndex = (s, index) => encoder.encode(s.slice(0, index)).length;
 
@@ -95,8 +99,12 @@ async function paintFrame() {
 // Screen readers consume the Foil controls alongside the canvas. Keeping
 // native buttons in tab order also lets keyboard users leave the group normally.
 const proxies=new Map();
-const checkedRoles=['checkbox','switch','radio'];
-const roles=['tab','treeitem','option','menuitem',...checkedRoles,'slider','combobox'];
+function semantic(n) {
+    const k=rules(), b=k.bindings, field=editable(n);
+    if (!k.expose(n.tabStop!==false,b.exclusive.includes(n.kind),b.roving.includes(n.role),!!n.action,b.checked.includes(n.kind),field)) return;
+    const index=name=>{const i=b.roles.indexOf(name);return i<0?b.roles.length:i};
+    return b.roles[k.semantic(index(n.kind),index(n.role),field,b.silent.includes(n.interaction))-1];
+}
 function attribute(el,key,value) {
     if (el.getAttribute(key)===value) return;
     if (value==null) el.removeAttribute(key);
@@ -134,7 +142,7 @@ function syncAccessibleControls(current) {
         proxies.delete(id);
     }
     let cursor=accessibleChoices.firstElementChild;
-    for (const [id,n] of controls) {
+    for (const [id,{n,role}] of controls) {
         let el=proxies.get(id);
         if (!el) {
             el=document.createElement('button');
@@ -146,7 +154,6 @@ function syncAccessibleControls(current) {
         else if (el.isConnected && accessibleChoices.moveBefore) accessibleChoices.moveBefore(el,cursor);
         else accessibleChoices.insertBefore(el,cursor);
         if (el.textContent!==(n.label??'')) el.textContent=n.label??'';
-        const role=editable(n)?'textbox':roles.includes(n.role)?n.role:roles.includes(n.kind)?n.kind:'button';
         const tab=!!candidate(n);
         if (el.tabIndex!==(tab?0:-1)) el.tabIndex=tab?0:-1;
         if (el.disabled!==(n.enabled===false)) el.disabled=n.enabled===false;
@@ -154,7 +161,7 @@ function syncAccessibleControls(current) {
         attribute(el,'aria-label',role==='textbox'?n.label || n.placeholder || id:null);
         attribute(el,'aria-selected',role==='tab'?String(tab):null);
         attribute(el,'aria-pressed',typeof n.pressed==='boolean'?String(n.pressed):null);
-        attribute(el,'aria-checked',checkedRoles.includes(n.kind)?n.value:null);
+        attribute(el,'aria-checked',rules().bindings.checked.includes(role)?n.value:null);
         attribute(el,'aria-valuemin',n.kind==='slider'?'0':null);
         attribute(el,'aria-valuemax',n.kind==='slider'?String(n.maximum):null);
         attribute(el,'aria-valuenow',n.kind==='slider'?n.value:null);
@@ -241,7 +248,8 @@ function indexScene(items) {
         if (n.interaction==='dismiss' && n.enabled!==false) dismiss=n;
         if (focusable(n)||n.observeHover||n.interaction==='hover') order[at]|=1;
         if (hasModal && !n.modal) continue;
-        if ((n.tabStop!==false || rules().bindings.exclusive.includes(n.kind)||n.role==='tab'||n.role==='treeitem') && (n.action||checkedRoles.includes(n.kind))) controls.set(n.id,n);
+        const role=semantic(n);
+        if (role) controls.set(n.id,{n,role});
     }
     painter.index(scene,byId,{order,patches});
 }
@@ -249,8 +257,8 @@ function reconcile(next,wasModal) {
     const valid=n=>!!focusable(n) && !!rules().scope(hasModal,!!n.modal,false);
     const target=find(next.focusTarget), origin=find(modalOrigin), current=find(state.focus);
     const held=gesture?.item, live=held && indexedItems[byId.get(held.id)];
-    const capture=live && live.enabled!==false && held.kind===live.kind && held.bindingId===live.bindingId &&
-        rules().scope(hasModal,!!live.modal,live.interaction==="dismiss");
+    const capture=live && rules().survives(live.enabled!==false,held.kind===live.kind,held.bindingId===live.bindingId,
+        hasModal,!!live.modal,live.interaction==="dismiss");
     const mounted=gesture?.panes.some(p=>byPane.has(p.id) && rules().scope(hasModal,!!byPane.get(p.id).modal,false));
     const {command}=step('project',!!capture,typeof next.focusTarget==='string',valid(target),
         wasModal&&!hasModal,valid(origin),valid(current),hasModal,!!mounted);
@@ -273,13 +281,18 @@ function setScene(next,event) {
     if (!Array.isArray(next.items)) throw new Error('Foil returned no prepared items.');
     if (next.items!==indexedItems) indexScene(next.items);
     byPane.clear();
-    for (const pane of next.scrollPanes||[]) byPane.set(pane.id,pane);
+    for (const pane of next.scrollPanes||[]) {
+        if (!pane.id || byPane.has(pane.id)) throw Error('Missing or duplicate pane ID '+pane.id);
+        if (pane.parent && !byPane.has(pane.parent)) throw Error('Unknown parent pane '+pane.parent);
+        byPane.set(pane.id,pane);
+    }
+    for (const id of fractions.keys()) if (!byPane.has(id)) fractions.delete(id);
     if (oldPage && scene.page !== oldPage) {
         const pendingId=pendingFocus?.field.id;
         const draft=state.drafts.get(pendingId);
         state.drafts.clear();
         if (draft!==undefined) state.drafts.set(pendingId,draft);
-        offsets.clear();
+        offsets.clear(); fractions.clear();
         hover = '';
         state.hover = '';
     }
@@ -781,9 +794,13 @@ listen('contextmenu', e => {
     if (editable(n)) setCaret(n,p.x,p.y);
     send({type:'contextMenu',id:n.id,x:p.x-n.x,y:p.y-n.y,windowX:p.x,windowY:p.y,caret:editable(n)?byteIndex(input.value,state.caret):0});
 });
-function scroll(p,delta) {
-    const offset=rules().scroll(offsets.get(p.id)??p.offset??0,delta,p.maxOffset);
-    if (offset===(offsets.get(p.id) ?? p.offset ?? 0)) return false;
+function scroll(p,delta,horizontal=false) {
+    const k=rules(), old=offsets.get(p.id)??p.offset??0, position=old+(fractions.get(p.id)??0);
+    const target=k.travel(position,delta,p.maxOffset,!!p.horizontal===horizontal,hasModal,!!p.modal);
+    if (target===position) return false;
+    const offset=k.scroll(target,0,p.maxOffset);
+    fractions.set(p.id,target-offset);
+    if (offset===old) return true;
     offsets.set(p.id,offset);
     send({type:'scroll',id:p.id,offset},'scroll/'+p.id);
     return true;
@@ -792,10 +809,9 @@ function panesAt({x,y}) {
     return (scene.scrollPanes||[]).filter(n=>rules().scope(hasModal,!!n.modal,false)&&inside(n,x,y)).reverse();
 }
 function scrollAt(panes,horizontal,delta,mode) {
-    for (const original of panes) {
-        const pane=byPane.get(original.id);
-        if (!pane || !!pane.horizontal!==horizontal) continue;
-        if (scroll(pane,rules().wheel(delta,mode,pane.lineStep||24,horizontal?pane.w:pane.h))) return;
+    const first=panes.find(p=>!!p.horizontal===horizontal);
+    for (let pane=first && byPane.get(first.id);pane;pane=byPane.get(pane.parent)) {
+        if (scroll(pane,rules().wheel(delta,mode,pane.lineStep||24,horizontal?pane.w:pane.h),horizontal)) return;
     }
 }
 listen('wheel',e=>{
@@ -805,6 +821,8 @@ listen('wheel',e=>{
     scrollAt(panesAt(point(e)),x,x?e.deltaX||e.deltaY:e.deltaY,e.deltaMode);
 },{passive:false});
 function navigate(command,backwards) {
+    // A key can arrive after projection but before the next animation frame.
+    syncAccessibleControls(scene);
     const current=find(state.focus), k=rules(), items=indexedItems;
     let pos=byId.get(state.focus)??-1;
     if (pos<0) pos=backwards?0:items.length-1;

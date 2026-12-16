@@ -724,8 +724,7 @@ struct Gallery {
                 if (item.pane != i.pane) item.pane = i.pane;
                 if (i.id == "catalog/divider") compareWidth = r.w;
             }
-            if ((!modal || i.modal || i.interaction == dismiss) && i.enabled &&
-                (i.action || i.observe_hover || i.interaction == "hover" || pane)) {
+            if (foil_input::binds(i.enabled, i.action, i.observe_hover || i.interaction == "hover", pane, modal, i.modal, i.interaction == dismiss)) {
                 require(!i.id.empty() && !n.bind.id.empty() && bindings.emplace(i.id, n.bind).second,
                         "Ambiguous binding " + i.id);
             }
@@ -850,6 +849,13 @@ struct Gallery {
         dispatch(op, bind.id, value);
     }
     Json event(Json e, Frame frame) {
+        // Check only the captured binding, including any projected group suffix.
+        string capture, previous;
+        if (e.contains("captureFor")) {
+            capture = str(e.at("captureFor"));
+            e.erase("captureFor");
+            if (auto at = bindings.find(capture); at != bindings.end()) previous = at->second.id;
+        }
         if (e.contains("drafts")) {
             for (auto &[id, value] : e.at("drafts").items()) {
                 const auto &binding = bindings.at(id);
@@ -878,6 +884,10 @@ struct Gallery {
         paint(frame);
         if (moving && preview.mark(frame.items)) stamps.clear();
         Json out = meta;
+        if (!capture.empty()) {
+            const auto at = bindings.find(capture);
+            out["sameBinding"] = at != bindings.end() && at->second.id == previous;
+        }
         out["draftBatchVersion"] = 1;
         out["draftsApplied"] = true;
         for (auto k : {"announcement", "focusTarget", "openUrl", "copyText", "consoleMessage", "saveFile",

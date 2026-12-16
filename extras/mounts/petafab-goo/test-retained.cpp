@@ -507,7 +507,20 @@ static void replay(Frames &frames, bool full) {
     viewport(1200, 840);
 
     visit("component/data-table");
-    for (int w : {1001, 1002, 1001, 1200}) viewport(w, 840);
+    // The toolbar keeps the same visible ID while its binding acquires new dimensions.
+    const auto& trigger = item("component/data-table/size");
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    pointer.button.which = 7;
+    pointer.button.x = trigger.x + trigger.w / 2;
+    pointer.button.y = trigger.y + trigger.h / 2;
+    check(view.event(pointer, redraw) && view.pressed == "component/data-table/size", "Toolbar capture");
+    viewport(1200, 840);
+    check(view.phase && !view.pressed.empty(), "Stable projection cancelled capture");
+    viewport(1001, 840);
+    check(!view.phase && view.pressed.empty(), "Rebound toolbar kept capture");
+    pointer.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    check(view.event(pointer, redraw), "Release of replaced control");
+    for (int w : {1002, 1001, 1200}) viewport(w, 840);
     const string cell = "component/data-table/cell/0/symbol";
     // Cross a column boundary with both edge rows clipped, then reverse.
     scroll("component/data-table/yscroll", 1);

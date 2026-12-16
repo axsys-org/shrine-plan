@@ -159,34 +159,49 @@
    + part
      ! s
      @ name=path reads=row[path] draw={\ s nat row[goo_paint/child] maybe[goo_retain/prior[s]] ^ goo_paint/child}
-       edge=maybe[path] after=maybe[path] gate=maybe[path] children=row[path]
+       edge=maybe[path] after=maybe[path] gates=row[path] children=row[path]
    + paint
      ! s
      \ name=path reads=row[path] draw={\ s ^ row[json]}
      ^ goo_retain/part[s]
      | goo_retain/part[s] name reads
-       (\ model=s top=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (goo_retain/block (draw model) 0)) ./none ./none ./none row[path]/empty
+       (\ model=s top=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (goo_retain/block (draw model) 0)) ./none ./none row[path]/empty row[path]/empty
    + flow
      ! s
      \ name=path reads=row[path] draw={\ s nat ^ goo_paint/child}
        edge=maybe[path] after=maybe[path]
      ^ goo_retain/part[s]
      | goo_retain/part[s] name reads
-       (\ model=s top=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (draw model top)) edge after ./none row[path]/empty
+       (\ model=s top=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (draw model top)) edge after row[path]/empty row[path]/empty
    + place
      ! s
      \ name=path reads=row[path] child=path draw={\ s row[json] ^ row[json]}
      ^ goo_retain/part[s]
      | goo_retain/part[s] name reads
        (\ model=s top=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (goo_retain/block (draw model kids.at(0).items) 0))
-       ./none ./none ./none [child]
+       ./none ./none row[path]/empty [child]
    + incremental
      ! s
      \ name=path reads=row[path] draw={\ s nat maybe[goo_retain/prior[s]] ^ goo_paint/child}
        edge=maybe[path] after=maybe[path]
      ^ goo_retain/part[s]
      | goo_retain/part[s] name reads
-       (\ m=s y=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (draw m y prior)) edge after ./none row[path]/empty
+       (\ m=s y=nat kids=row[goo_paint/child] prior=maybe[goo_retain/prior[s]] (draw m y prior)) edge after row[path]/empty row[path]/empty
+   ' A window keeps exactly the overlap. Never use take beyond the old
+   ' extent. Padding there would make a missing row look prepared.
+   + window
+     ! t
+     \ first=nat count=nat previous=nat rows=row[t] make={\ nat ^ t}
+     ^ row[t]
+     ? (and (eq previous first) (eq rows.len count)) rows
+     = skip (sub first previous)
+       start (sub previous first)
+       end (add start (sub rows.len skip))
+       low (? (lt start count) start count)
+       high (? (lt end count) end count)
+       tail (? skip rows.drop(skip) rows)
+       overlap (? (eq high end) tail tail.take((sub high low)))
+     | (row/range 0 low).map(make).weld(overlap).weld((row/range high count).map(make))
    + member
      @ key=nat fit=goo_retain/fit[goo_paint/child]
    + shape
@@ -208,7 +223,7 @@
    + job
      ! s
      @ reads=list[derived/port] draw={\ s nat row[goo_paint/child] maybe[goo_retain/prior[s]] ^ goo_paint/child}
-       edge=bool after=maybe[derived/port] gate=maybe[derived/port] children=row[nat]
+       edge=bool after=maybe[derived/port] gates=list[derived/port] children=row[nat]
    + factory
      ! s
      @ attach={\ {\ str goo_paint/bounds ^ s} ^ goo_retain/program}
@@ -257,11 +272,11 @@
              < port=_ (lookup key)
              | ./some (./some port)
          < after=_ (optional (earlier 1) p.after)
-         < gate=_ (optional input p.gate)
+         < gates=_ p.gates.stream.traverse_maybe(input)
          < children=_ p.children.stream.traverse_maybe((earlier 0))
          = watched reads.row.weld(children.row).stream
            slots children.row.map((\ port=derived/port port.node.dec))
-         | ./some (goo_retain/job[s] watched p.draw p.edge.is_some after gate slots)
+         | ./some (goo_retain/job[s] watched p.draw p.edge.is_some after gates slots)
      < bound_jobs=_ (list/range 0 parts.len).traverse_maybe(specialize)
      = jobs bound_jobs.row
        consumed (row/bind[goo_retain/job[s] nat] (\ j=_ j.children) jobs)
@@ -269,6 +284,66 @@
        run (goo_retain/prepare[s] source jobs roots)
        attach (\ restore={\ str goo_paint/bounds ^ s} (goo_retain/program ./none (run restore)))
      | ./some (goo_retain/factory[s] attach)
+   ' Each layer contributes its own typed input readers and paint jobs.
+   ' Resolve paths and edges once, after the parent has joined the layers.
+   + layer
+     ! s
+     @ fields=row[derived/field[s]] parts=row[goo_retain/part[s]]
+   + compose
+     ! s
+     \ fields=row[derived/field[s]] layers=row[goo_retain/layer[s]] restore={\ str goo_paint/bounds ^ s}
+     ^ maybe[goo_retain/program]
+     = inputs (row/bind[goo_retain/layer[s] derived/field[s]] (\ l=_ l.fields) layers)
+       parts (row/bind[goo_retain/layer[s] goo_retain/part[s]] (\ l=_ l.parts) layers)
+     | goo_retain/bind[s] fields.weld(inputs) parts restore
+   + gated
+     ' Every child watches the same switch. A closed layer drops its
+     ' subscriptions to content, placement and any inherited layout edges.
+     ! s
+     \ open=derived/field[s] layer=goo_retain/layer[s]
+     ^ goo_retain/layer[s]
+     = gate (\ part=goo_retain/part[s] part.set_gates((row/cons[path] open.key part.gates)))
+     | goo_retain/layer[s] layer.fields.snoc(open) layer.parts.map(gate)
+   + document
+     ' Changes to the view (selection, caret or scroll) reuse content.
+     ' Shared formatting inputs are declared once in the enclosing scope.
+     ! s
+     \ source=path target=path content=derived/field[s] view=derived/field[s] shared=row[path]
+       read={\ s ^ row[json]} render={\ s row[json] ^ row[json]}
+     ^ goo_retain/layer[s]
+     | goo_retain/layer[s] [content view]
+       [(goo_retain/paint[s] source shared.snoc(content.key) read)
+        (goo_retain/place[s] target goo_retain/box.snoc(view.key) source render)]
+   + motion
+     ' A moving child follows a measured edge. Its samples are private to
+     ' this layer, so a tick cannot invalidate the controls measuring it.
+     ! s
+     \ name=path reads=row[path] after=path samples=row[derived/field[s]] draw={\ s nat ^ goo_paint/child}
+     ^ goo_retain/layer[s]
+     = keys samples.map((\ sample=derived/field[s] sample.key))
+     | goo_retain/layer[s] samples [(goo_retain/flow[s] name reads.weld(keys) draw ./none (./some after))]
+   + scrolling
+     ' Rows depend on the data and visible range. Only placement reads
+     ' the pixel offsets and clip. Rails can subscribe to the same offsets.
+     ! s
+     \ data=path range=row[derived/field[s]] offsets=row[derived/field[s]]
+       rows={\ s ^ row[json]} move={\ s row[json] ^ row[json]}
+     ^ goo_retain/layer[s]
+     = name system_vocabulary/goo/window
+       key (\ f=derived/field[s] f.key)
+       read (row/cons[path] data range.map(key))
+     | goo_retain/layer[s] range.weld(offsets)
+       [(goo_retain/paint[s] name read rows)
+        (goo_retain/place[s] system_vocabulary/goo/transform goo_retain/box.weld(offsets.map(key)) name move)]
+   + guard
+     \ gates=list[derived/port] visible={\ unit ^ derived/plan[row[goo_paint/child]]}
+       hidden={\ unit ^ derived/plan[row[goo_paint/child]]}
+     ^ derived/plan[row[goo_paint/child]]
+     ? gates.is_nil (visible ./unit)
+     | ./need gates.head
+     \ open=maybe[nat]
+     ? open.fall(0) (goo_retain/guard gates.tail visible hidden)
+     | hidden ./unit
    + prepare
      ! s
      \ source=derived/source[s] jobs=row[goo_retain/job[s]] roots=row[nat]
@@ -319,11 +394,8 @@
              | ./need edge
              \ top=maybe[nat]
              | finish (draw model top.fall(0) kids)
-         > {./some key=_} job.gate (visible ./unit)
-         | ./need key
-         \ open=maybe[nat]
-         ? open.fall(0) (visible ./unit)
-         | finish empty
+         ? job.gates.is_nil (visible ./unit)
+         | goo_retain/guard job.gates visible (\ ignored=unit (finish empty))
      < frame=_ (derived/refresh[s row[goo_paint/child]] source scope seed model build)
      = items=row[json]
          ? (eq roots.len 1) frame.state.at(roots.at(0)).items
@@ -382,6 +454,18 @@
          = fresh (measure model width)
          | ./some (goo_retain/shape key width fresh.widths fresh.value ./none)
      | goo_retain/section[s] name prepare
+   ' A fixed collection specializes to one semantic output per key. This
+   ' avoids a per-frame index and keeps each child addressable in Eden.
+   + fixed
+     ! s
+     \ root=path keys=row[str] read={\ s nat ^ nat} measure={\ s nat nat ^ goo_retain/fit[goo_paint/child]}
+     ^ maybe[row[goo_retain/section[s]]]
+     < names=_ (goo_retain/names root keys)
+     =   build
+         \ i=nat
+         ^ goo_retain/section[s]
+         | goo_retain/measured[s] names.at(i) (\ model=s (read model i)) (\ model=s width=nat (measure model i width))
+     | ./some ((row/range 0 names.len).map(build))
    + collection
      ' Supply only mounted keys. Omitted keys lose their children. Arrange
      ' receives the rows in the new order and never closes over the last frame.
@@ -465,7 +549,7 @@
          = placed=row[goo_retain/shape] (? (lt sheet.area.w minimum) row[goo_retain/shape]/empty sheet.shapes)
          | goo_retain/block (place sheet.model sheet.area placed) 0
        layout (goo_retain/part[goo_retain/sheet[s]] system_vocabulary/goo/transform
-         goo_retain/box.snoc(token.key) draw ./none ./none ./none sections.map((\ section=goo_retain/section[s] section.name)))
+         goo_retain/box.snoc(token.key) draw ./none ./none row[path]/empty sections.map((\ section=goo_retain/section[s] section.name)))
        fields area.snoc(token).weld((row/bind[nat derived/field[goo_retain/sheet[s]]] inputs indices))
        parts indices.map(geometry).snoc(layout)
        compile goo_retain/compile[goo_retain/sheet[s]]

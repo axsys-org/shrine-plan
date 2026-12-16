@@ -1,9 +1,6 @@
 import {flags as F} from './wasm/text-api.mjs';
 import {PAGE, openText, Images, slug} from './atlas.js';
 
-export function editable(i,bindings) {
-    return i && (bindings.edit.includes(i.kind)||(bindings.picker.includes(i.kind)&&i.searchable!==false&&i.expanded));
-}
 export function sliderInset(k,n) {
     return k.thumbInset(n.w,n.h,k.bindings.inset.includes(n.style));
 }

@@ -8,42 +8,6 @@ import {mock} from 'node:test';
 import {createPreparedScene,readerHit,projectReader} from './prepared-scene.mjs';
 import {openPlanProgram, createGalleryInstance} from './enki.mjs';
 
-// Transport rejects unbound IDs before they reach the Foil action.
-const actions = [];
-const example = {items:[
-  {id:'root/allowed', action:true, bindingId:'allowed'},
-  {id:'root/locked', action:true, enabled:false, bindingId:'locked'},
-  {id:'label', bindingId:'allowed'},
-]};
-const host = createPreparedScene({prepare: (...args) => { actions.push(args); return example; }});
-host.dispatch({type:'viewport', width:320, height:480});
-for (const id of ['root/locked','label','allowed','missing'])
-  assert.equal(host.dispatch({type:'activate', id}), example);
-assert.equal(actions.length, 1);
-host.dispatch({type:'input', id:'root/allowed', value:'false'});
-assert.deepEqual(actions[1], [{width:320, height:480},'input','allowed','false']);
-for (const invalid of [[{id:'blank',action:true}], [example.items[0],example.items[0]]]) {
-  const pane = createPreparedScene({prepare: () => ({items:invalid})});
-  assert.throws(() => pane.dispatch({type:'viewport'}), /input binding/);
-}
-
-// The host may only answer declared queries, even when a request resembles an event.
-const answers=[];
-const probes=['platform','notification-capability','clock-date','clock-time','activate'];
-const device=createPreparedScene({prepare:(_,op,id,value)=>{
-  if (answers.length || id) answers.push([op,id,value]);
-  return {items:[],capability:{kind:probes[answers.length],binding:'probe/value'}};
-}}, {platform:'browser',notifications:true});
-device.dispatch({type:'viewport',width:320,height:240});
-assert.deepEqual(answers.map(([op,id])=>[op,id]),probes.slice(0,4).map(op=>[op,'probe/value']));
-assert.deepEqual(answers.slice(0,2).map(a=>a[2]),['browser','true']);
-assert.match(answers[2][2],/^\d{4}-\d\d-\d\d$/);
-assert.match(answers[3][2],/^\d\d:\d\d:\d\d$/);
-let requests=0;
-createPreparedScene({prepare(){requests++;return {items:[],capability:{kind:'activate',binding:'forbidden'}};}})
-  .dispatch({type:'viewport'});
-assert.equal(requests,1);
-
 const dir = process.argv[2];
 if (!dir) throw new Error('Pass the directory containing the built WASM and Foil pin');
 const [wasm, pin] = await Promise.all(['wisp.wasm', 'gallery.p6'].map(name => readFile(join(dir, name))));
@@ -65,6 +29,43 @@ const {frame, ...program} = await openPlanProgram({wasm, pin, display:true});
 const opened = performance.now();
 const {memory,pin_reused,pin_retained} = (await instantiations.mock.calls[0].result).exports;
 const openedBytes = memory.buffer.byteLength;
+// Transport rejects unbound IDs before they reach the Foil action.
+const actions = [];
+const example = {items:[
+  {id:'root/allowed', action:true, bindingId:'allowed'},
+  {id:'root/locked', action:true, enabled:false, bindingId:'locked'},
+  {id:'label', bindingId:'allowed'},
+]};
+const host = createPreparedScene({project:program.project,prepare: (...args) => { actions.push(args); return example; }});
+host.dispatch({type:'viewport', width:320, height:480});
+for (const id of ['root/locked','label','allowed','missing'])
+  assert.equal(host.dispatch({type:'activate', id}), example);
+assert.equal(actions.length, 1);
+host.dispatch({type:'input', id:'root/allowed', value:'false'});
+assert.deepEqual(actions[1], [{width:320, height:480},'input','allowed','false']);
+for (const invalid of [[{id:'blank',action:true}], [example.items[0],example.items[0]]]) {
+  const pane = createPreparedScene({project:program.project,prepare: () => ({items:invalid})});
+  assert.throws(() => pane.dispatch({type:'viewport'}), /input binding/);
+}
+
+// The host may only answer declared queries, even when a request resembles an event.
+const answers=[];
+const probes=['platform','notification-capability','clock-date','clock-time','activate'];
+const device=createPreparedScene({project:program.project,prepare:(_,op,id,value)=>{
+  if (answers.length || id) answers.push([op,id,value]);
+  return {items:[],capability:{kind:probes[answers.length],binding:'probe/value'}};
+}}, {platform:'browser',notifications:true});
+device.dispatch({type:'viewport',width:320,height:240});
+assert.deepEqual(answers.map(([op,id])=>[op,id]),probes.slice(0,4).map(op=>[op,'probe/value']));
+assert.deepEqual(answers.slice(0,2).map(a=>a[2]),['browser','true']);
+assert.match(answers[2][2],/^\d{4}-\d\d-\d\d$/);
+assert.match(answers[3][2],/^\d\d:\d\d:\d\d$/);
+let requests=0;
+createPreparedScene({project:program.project,prepare(){requests++;return {items:[],capability:{kind:'activate',binding:'forbidden'}};}})
+  .dispatch({type:'viewport'});
+assert.equal(requests,1);
+
+
 if (process.argv.includes('--charts')) {
   for (const page of ['component/chart','component/plot']) {
     const app=createGalleryInstance({...program,frame},'catalog',undefined,page);
