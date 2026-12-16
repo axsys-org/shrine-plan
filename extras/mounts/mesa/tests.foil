@@ -1,0 +1,158 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/mesa_peers
+
+ ' Deterministic unit tests for Mesa-generic peer identity/key parsing,
+ ' direct & Groundwire admission planning, knock handling, and world
+ ' peer scanning.
+
+ + mesa_peers_tests
+   + apply_cmds
+     \ cmds=row[foot_command] state=namespace
+     ^ namespace
+     = writes
+       | cmds.sift
+       \ cmd=foot_command
+       ^ maybe[{* p=path w=writ}]
+       > {./vine p=_ w=_} cmd ./none
+       | ./some (* p w)
+     ? (eden_store/changes writes state)
+       > {./ok next=_} next
+       > {./err _} state
+
+   + make_ns
+     \ self=iota cmds=row[foot_command]
+     ^ namespace
+     = fx    fixture/namespace_tests/initial
+       blank | namespace self sov/new fx.system mop/empty
+     | :/apply_cmds cmds blank
+
+   + cmds_or_empty
+     \ res=either[str row[foot_command]]
+     ^ row[foot_command]
+     ? res
+       > {./ok cs=_} cs
+       > {./err _} row[foot_command]/empty
+
+   + sample_key
+     ^ nat
+     = h0=str "c1a15a626afe84e7a8464ba664aa180b"
+       h1=str "7c4cf246dd4f938d5c9a8f5be500845a"
+     > {./ok b=_} (bar/from_hex h0.cat(h1)) (bar/zeros 32)
+     b
+
+   + test_parsing
+     \ ignored=unit
+     ^ row[testing/check]
+     = p1  | mesa_peers/parse_peer "0xe86d2ba06050b3b34cb5ecda14e41909"
+       p2  | mesa_peers/parse_peer "e86d2ba06050b3b34cb5ecda14e41909"
+       p3  | mesa_peers/parse_peer "not-hex"
+       p4  | mesa_peers/parse_peer "0x00"
+       s1  | ns_util/show_seg p1.fall(($x 1))
+       s2  | ns_util/show_seg p2.fall(($x 2))
+       k   :/sample_key
+       kh  | bar/to_hex k
+       k1  | mesa_peers/parse_key kh
+       k2  | mesa_peers/parse_key (str/cat_all ["0x" kh])
+       k3  | mesa_peers/parse_key (nat/show k)
+       k4  | mesa_peers/parse_key "deadbeef"
+       ps1 | mesa_peers/parse_pass "0x01020304"
+       ps2 | mesa_peers/parse_pass ""
+     *
+       | testing/true "parse_peer accepts canonical 0x..." p1.is_some
+       | testing/true "parse_peer accepts bare hex" p2.is_some
+       | testing/true "parse_peer matches 0x and bare"
+         (equal[str] s1 s2)
+       | testing/true "parse_peer rejects invalid hex" p3.is_none
+       | testing/true "parse_peer rejects zero id" p4.is_none
+       | testing/true "parse_key accepts 64-char hex"
+         (eq k1.fall(0) k)
+       | testing/true "parse_key accepts 0x hex" (eq k2.fall(0) k)
+       | testing/true "parse_key accepts bar decimal"
+         (eq k3.fall(0) k)
+       | testing/true "parse_key rejects short hex" k4.is_none
+       | testing/true "parse_pass parses hex" ps1.is_some
+       | testing/true "parse_pass rejects empty" ps2.is_none
+
+   + test_admission_and_knocks
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       k         :/sample_key
+       ns0       | :/make_ns self row[foot_command]/empty
+       pass_b    (mesa_peers/parse_pass "010203040506").fall(0)
+     = d_req
+       | mesa_peers/admission_req peer k "127.0.0.1" 39882 1 0 0
+         ./false
+     = g_req
+       | mesa_peers/admission_req peer 0 "" 0 1 0 pass_b ./true
+     = s_req
+       | mesa_peers/admission_req self k "127.0.0.1" 39881 1 0 0
+         ./false
+     = dc     | :/cmds_or_empty (mesa_peers/plan_add_peer d_req ns0)
+       ns1    | :/apply_cmds dc ns0
+       gc     | :/cmds_or_empty (mesa_peers/plan_add_peer g_req ns1)
+       ns2    | :/apply_cmds gc ns1
+       s_err  (mesa_peers/plan_add_peer s_req ns0).is_err
+       cp     | mesa_peers/card_path self peer
+       rp     | mesa_peers/our_peer_path self peer
+       vp     | mesa_peers/gw_verify_path self peer
+       wp     | mesa_peers/read_world_peers ns1
+       rm_res | mesa_peers/plan_remove_peer peer ns1
+       ns3    | :/apply_cmds (:/cmds_or_empty rm_res) ns1
+     *
+       | testing/true "direct peer card written" (ns_util/live cp ns1)
+       | testing/true "peer /our root ensured" (ns_util/live rp ns1)
+       | testing/true "gw verify written" (ns_util/live vp ns2)
+       | testing/true "adding self rejected" s_err
+       | testing/true "read_world_peers finds 1 peer"
+         (eq wp.peers.len 1)
+       | testing/true "remove_peer culls card"
+         (not (ns_util/live cp ns3))
+
+   + test_knock_lifecycle
+     \ ignored=unit
+     ^ row[testing/check]
+     = self=iota ($x 17)
+       peer=iota ($x 34)
+       k         :/sample_key
+       m         | myth/sing '/key (pails/n k)
+       m         m.put('/host pails/t("127.0.0.1"))
+       m         m.put('/port pails/n(39881))
+       kr        | myth/sing '/key (pails/n k)
+       kr        kr.put('/host pails/t("127.0.0.1"))
+       kr        kr.put('/port pails/n(39882)).put('/life pails/n(1))
+       mp        | mesa_peers/home_path self
+       kp        | mesa_peers/knock_path self peer
+       cp        | mesa_peers/card_path self peer
+       rp        | mesa_peers/our_peer_path self peer
+     = ns0
+       | :/make_ns self
+         [(task/vine mp (writ/make m)) (task/vine kp (writ/make kr))]
+     = wp0    | mesa_peers/read_world_peers ns0
+       ac_res | mesa_peers/plan_accept_knock peer ns0
+       ns1    | :/apply_cmds (:/cmds_or_empty ac_res) ns0
+       dm_res | mesa_peers/plan_dismiss_knock peer ns0
+       ns2    | :/apply_cmds (:/cmds_or_empty dm_res) ns0
+     *
+       | testing/true "world scan sees 1 knock" (eq wp0.knocks.len 1)
+       | testing/true "accept_knock culls knock"
+         (not (ns_util/live kp ns1))
+       | testing/true "accept_knock writes card" (ns_util/live cp ns1)
+       | testing/true "accept_knock ensures /our/<peer>"
+         (ns_util/live rp ns1)
+       | testing/true "dismiss_knock culls knock"
+         (not (ns_util/live kp ns2))
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "mesa_peers identity, key, and pass parsing"
+       mesa_peers_tests/test_parsing
+     | testing/case "mesa_peers direct/groundwire admission and removal"
+       mesa_peers_tests/test_admission_and_knocks
+     | testing/case "mesa_peers knock accept and dismiss lifecycle"
+       mesa_peers_tests/test_knock_lifecycle
