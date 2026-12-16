@@ -254,7 +254,7 @@ struct Gallery {
     bool viewportOnly = false;
     const vector<Node> &model() const { return pending ? filtered : nodes; }
     Gallery(PinSession *vm, const char *route) : vm(vm) {
-        if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm);
+        if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm, nullptr, placement::profile_symbols);
         if (route) {
             page = route;
             compare = false; // The optional reference process follows the first window.
@@ -311,8 +311,12 @@ struct Gallery {
                                         std::to_string(width), std::to_string(height), flags); };
         Value result = profile ? profile->measure(call) : call();
         consume(result, op, bare);
-        if (profile)
-            profile->save(op, project(stage(vm, token, "@dependencies", "", "", "", "", "", "", "sample")));
+        if (profile) {
+            auto snapshot = [&](bool compact) {
+                return stage(vm, token, "@dependencies", "", "", "", "", "", "", compact ? "compact" : "sample");
+            };
+            profile->save(op, snapshot, 0, meta.value("page", string{}));
+        }
     }
     void consume(Value result, const string &op, bool bare) {
         require(goo_tag(result) == Object, "Expected a Foil scene");

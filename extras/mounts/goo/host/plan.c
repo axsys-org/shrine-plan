@@ -15,6 +15,30 @@ static _Thread_local struct {
     bool evaluating;
     uint64_t entries, carried, start;
 } meter;
+// Copy a bounded symbol while the law is borrowed. Enki may move it on
+// the very next allocation. Do not carry a PLAN reference out of the hook.
+static _Thread_local char sites[65][128];
+
+static void observe_site(pl_val v, unsigned index) {
+    static const char prefix[] = "/foil-module//";
+    const size_t skip = sizeof(prefix) - 1;
+    if (index >= 65 || sites[index][0]) return;
+    if (pl_tag(v) == PL_TAG_PIN) v = pl_pin_body(pl_ptr(v));
+    pl_cell *law = pl_as(PL_TAG_LAW, v);
+    if (!law) return;
+    pl_val name = pl_law_name(law);
+    if (!pl_is_nat(name)) return;
+    const size_t n = pl_nat_byte_len(name);
+    if (n <= skip || n - skip >= sizeof(sites[index])) return;
+    for (size_t i=0; i<skip; ++i)
+        if (pl_nat_byte_at(name,i) != prefix[i]) return;
+    for (size_t i=skip; i<n; ++i) sites[index][i-skip] = pl_nat_byte_at(name,i);
+    sites[index][n-skip] = 0;
+    if (strncmp(sites[index], "derived/", 8) == 0) sites[index][0] = 0;
+}
+const char *goo_meter_site(unsigned index) {
+    return index && index < meter.count && index < 65 ? sites[index] : "";
+}
 
 static uint64_t timestamp_ns(void) {
     struct timespec now;
@@ -51,6 +75,7 @@ static bool measure_entry(pl_thread *t, size_t base, uint32_t argc, pl_val *out)
         if (meter.evaluating || meter.count == meter.limit) {
             meter.thread = NULL; // fail closed on unsupported or nested graphs
         } else {
+            if (meter.count < 65) sites[meter.count][0] = 0;
             uint64_t *p = meter.rows[meter.count++];
             p[1] = meter.entries;
             p[2] = meter.carried + nursery(t->heap);
@@ -68,6 +93,8 @@ static bool measure_entry(pl_thread *t, size_t base, uint32_t argc, pl_val *out)
         p[2] = meter.carried + nursery(t->heap) - p[2];
         p[3] = timestamp_ns() - p[3];
         meter.evaluating = false;
+    } else if (meter.evaluating) {
+        observe_site(t->vstack[base], meter.count-1);
     }
     ++meter.entries;
     return false;

@@ -157,26 +157,32 @@ needs the native Foil build tools, CMake and a C++20 compiler.
 extras/mounts/goo/bin/petafab-sculpt
 extras/mounts/goo/bin/petafab-sculpt --bench 129
 extras/mounts/goo/bin/petafab-sculpt --bench 317
+extras/mounts/goo/bin/petafab-sculpt --brush 317
 ```
 
 The visible editor opens a 317 × 317 grid with 100,489 vertices, 199,712
-triangles and 64 entries per page. Drag a vertex vertically to change its
-height. Release to commit, press
-Escape to cancel or Ctrl+Z to undo the latest commit. Right-drag to orbit
-and scroll to zoom. Press **1** for terrain or **2** for clay. Picking uses
-the nearest projected vertex within 28
-logical pixels. Overlapping surfaces can obscure a selected vertex.
+triangles and 64 entries per page. Drag vertically to raise or lower the
+terrain around the picked vertex. Use **]** to grow the brush and **[** to
+shrink it through radii of 2, 4, 8, 16, 32 and 64 grid cells. **0** restores
+the default single vertex. The center and radius stay fixed during a drag.
+Release to commit, press Escape to cancel or Ctrl+Z to undo the latest
+commit. Right-drag to orbit and scroll to zoom. Press **1** for terrain or
+**2** for clay. Picking uses the nearest projected vertex within 28 logical
+pixels. Overlapping surfaces can obscure a selected vertex.
 
 [Pages](pages.foil) stores each bank in a `bee` keyed by page number.
 Both banks use global indices. `paged/build` checks each point and triangle
 as it fills the page. Only opening the mesh requests all ordered pages.
-A move replaces one point page and its tree path. The triangle bank stays
-shared.
+A stroke replaces only changed point pages and their tree paths. The
+triangle bank stays shared.
 
 [Sculpt](sculpt.foil) pins a height generator, terrace modifier and lift
-brush. A preview returns a vertex patch and keeps the current root. On
-release the local editor calls `paged/replace` on that immutable root and
-keeps one undo version in memory. For edits from another writer, pass the
+brush. A preview returns the center, target point and radius while retaining
+the current root. On release, `sculpt/stamp` visits the clipped brush area
+in page order. It pins each changed page once and returns the new root and
+two sets of page references for applying and undoing the stroke. A single
+vertex still uses `paged/replace`. The editor keeps one undo version in
+memory. For edits from another writer, pass the
 hash from the caller's earlier read to `paged/apply` in Eden. Computing the
 expected hash from the current root at commit time would accept stale edits.
 
@@ -187,11 +193,13 @@ Shrine boundary. The demo has no save operation and closing it discards edits.
 ### Inspect a stroke from Eden
 
 The editable terrain uses the [same graph](../../../src/foil/stdlib/derived.foil)
-as [Chart and TextView](../goo/README.md). `sculpt/prepare` resolves eight
+as [Chart and TextView](../goo/README.md). `sculpt/prepare` resolves nine
 [Grove slots](sculpt.grove) once. Each session holds a scope and the
-typed values. `sculpt/step` sends sparse edits to `derived/run`. A drag
-sample after the initial pick publishes only a brush height. Neither a
-per-vertex reader array nor a mesh hash is needed.
+typed values. `sculpt/step` sends sparse edits to `derived/run`. Select
+with `(4, vertex, radius)` where the radius is 0–64 cells. Preview with
+`(1, vertex, height)` and commit with `(2, vertex, height)`. Disk heights
+range from 0 to 768 ticks at 1,024 ticks per unit. Each drag sample after
+the initial pick publishes only a brush height.
 
 The [scene](sculpt.foil) mounts the position bank as `derived/children`.
 Its keys are page ordinals. The ordered view supplies the initial upload,
@@ -202,8 +210,8 @@ the resulting pins with a full export, including the partial last page.
 
 | Derived slot | Inputs | Result |
 | --- | --- | --- |
-| `positions` | `geometry` | All pages on open, one position on a changed release or undo |
-| `preview` | `selection`, plus `geometry` and `brush` while selected | Optional vertex override |
+| `positions` | `geometry` | All pages on open, one position or changed page pins on release or undo |
+| `preview` | `selection`, plus `radius`, `geometry` and `brush` while selected | Optional brush parameters |
 | `uniforms` | `preview`, `camera`, `material` | Parameters for the per-frame shader root |
 
 With pkg-config, libcurl, uuid and nlohmann_json installed, the native
@@ -244,9 +252,26 @@ increase as a stroke touches more of the mesh.
 
 [Native drawing](../goo/host/sculpt/view.cpp) uses a depth attachment and
 one indexed draw. The [Slang vertex shader](../goo/host/sculpt/terrain.slang)
-reads the retained position array and substitutes one preview vertex from
-the per-frame root. Release and undo wait for the last reader before
-writing the changed position.
+reads the retained position array and a 96-byte per-frame root. Previewing
+a disk writes no positions. At squared grid distance `d² < r²`, the
+[shader](../goo/host/sculpt/brush.h) and Foil apply the center's signed
+height change scaled by `(r² - d²) / r²`. Both round the magnitude to the
+nearest tick with ties up, then clamp the result to 0–768.
+
+Releasing a changed disk submits the final lift without the highlight.
+The shader applies that lift to the old bank, so the frame can go out as
+soon as the button rises, even if the release height differs from the last
+motion. A single worker takes exclusive ownership of the Enki session for
+the Foil commit and decodes the changed pages. Point edits, unchanged
+releases and undo stay synchronous.
+
+SDL continues to handle window events while the worker runs. The next
+pick, undo and Eden inspection wait for the committed version. Adjacent
+pointer motions coalesce between button edges. The editor defers at most
+64 events before leaving further input in SDL. On completion the window
+thread consumes the reply before calling Enki again, waits for the last GPU
+reader and writes the changed positions. This handoff needs no second
+presentation. Closing joins the worker before releasing the session.
 
 The editor requests mailbox presentation on Wayland. Set
 `PETAFAB_PRESENT_MODE=fifo` for the FIFO comparison. With `wayland-client`,
@@ -254,8 +279,9 @@ The editor requests mailbox presentation on Wayland. Set
 [Wayland subsurface](../goo/host/sculpt/wayland_layer.hpp) separates Vulkan
 damage from SDL's full-window damage. SDL still handles all input.
 
-At the start of a stroke the editor projects the triangles touching the
-picked vertex and both height limits. This bounds all changes, even if
+At the start of a stroke the editor projects eight corners covering the
+brush, one extra grid cell for incident triangles and both height limits.
+This bounds all changes under the fixed orthographic projection, even if
 intermediate presentations are discarded. A swapchain image can be older
 than the previous frame. Redraw only this rectangle when the image's
 submission age places it within this stroke. Otherwise draw the full mesh.
@@ -277,6 +303,13 @@ the number of indices drawn. Timestamps are monotonic nanoseconds on Linux. GPU 
 appear on reuse of a completed command pool when the driver and NoGraphicsAPI
 support timestamp queries.
 
+For disk releases, match `release`, `edit op=2` and `settled` by `input`.
+The first frame after `release` is the visible result. Its `positions`
+can be zero because the shader still uses the old bank. `settled` records
+the later position writes, the window thread's time from `begin` to
+`end`, and the number of deferred events. Use these timestamps to measure
+the cost of making the next edit possible independently of visible latency.
+
 To measure presentation, set `PETAFAB_PRESENT_LIBRARY` to the built
 [Wayland feedback hook](../goo/scripts/bench-presentation-trace.c) and
 `PETAFAB_PRESENT_TRACE` to a fresh JSONL path. Match the last preview before
@@ -286,7 +319,7 @@ previews in a batch separately from buffers marked `discarded`. Use
 The editor's `input` timestamp starts at event handling. Measuring delivery
 delay also requires a timestamp at the input source.
 
-The benchmark argument is the grid side. It runs 128, 64, 64 and 128
+The benchmark argument is the grid side. `--bench` runs 128, 64, 64 and 128
 entries per page with fresh sessions. Each timed call includes the compiled
 Foil transition and normalized reply. Open includes bundle verification,
 generation, validation, ordered export, the snapshot and heap resizing.
@@ -301,6 +334,14 @@ Each session then measures 2,048 samples on one selected vertex, cancels
 the stroke and measures 2,048 orbit steps. Both loops reject any position
 upload or page export. These timings cover CPU preparation. Use the
 presentation trace above to measure visible frames.
+
+`--brush` uses 64-entry pages and sweeps the interactive radii plus 20,
+24 and 28 cells. Each size runs 2,048 preview samples, eight warmups and
+64 measured center strokes with a 384-tick lift and undo. Warmups include
+the four corners, lowering and the upper height limit. Each release checks
+every height against the shared Slang/C++ formula and each undo checks
+the initial mesh. Release and undo timings include reading the changed
+pages. They exclude the full-mesh checks, GPU upload and presentation.
 
 If opening a large mesh slows down, time `pl_gc_reserve_slow` and compare
 live cells with heap capacity after each collection. Repeatedly copying a

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Private, native viewer. Both kernels and all source sites are embedded.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../.." && pwd)
+host=$here/../goo/host
+gpu=${PETAFAB_ROOT:-$root/../NoGraphicsAPI}
+out=${PETAFAB_PROFILER_BUILD:-$root/.check/profiler-view}/native
+case "${1:-}" in
+    --bench) export PETAFAB_PROFILER_BENCH=1; shift ;;
+    --build) build_only=1; shift ;;
+esac
+(( $# == 0 )) || { echo "Usage: watch --sculpt [--bench]" >&2; exit 2; }
+mkdir -p "$out"
+out=$(realpath "$out")
+export PL_HEAP_HUGE=${PL_HEAP_HUGE:-0} PETAFAB_PROFILE=1
+unset GOO_PACK_OUTPUT GOO_BRIDGE_OUTPUT FOIL_STAGE FOIL_SLANG
+common=("$host"/{export-pin,export.rvr,pack.c,session.nix,plan.c,plan.hpp} "$root/flake.lock" "$here/native"
+        "$root"/src/foil/stdlib/derived.foil "$here"/../geometry/{core,pages,sculpt}.foil "$here"/producer.foil)
+publish() {
+    local target=$1 module=$2 src
+    shift 2
+    for src in "${common[@]}" "$@"; do
+        [[ -s $out/plan.so && -s $out/$target.h && ! $src -nt $out/$target.h ]] && continue
+        (
+            stage=$(mktemp -d "$out/.publish.XXXXXXXX")
+            trap 'rm -rf -- "$stage"' EXIT
+            export GOO_RUNTIME=${GOO_RUNTIME:-$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/session.nix" --arg native true)}
+            if [[ $target == stl ]]; then export FOIL_SLANG="$stage/stl.slang"; fi
+            FOIL_MOUNT=profiler-view GOO_EMBED=1 GOO_SOURCE_TABLE=1 "$host/export-pin" \
+                "$stage/$target.h" "$module" "${module##*/}/prepare" --native-kernel
+            install -m755 "$GOO_RUNTIME/lib/session.so" "$stage/plan.so"
+            if [[ $target == stl ]]; then mv "$stage/stl.slang" "$out/"; fi
+            mv "$stage/plan.so" "$stage/$target.h" "$out/"
+        )
+        break
+    done
+}
+publish sculpt profiler_sculpt
+publish native profiler_native "$here"/{view,native}.foil "$here"/../{profiler,petafab-live,petafab-engine}/*.foil
+publish stl geometry/stl "$here/../geometry/stl.foil"
+opts=()
+if [[ -f $gpu/build-goo/CMakeCache.txt ]]; then
+    while IFS= read -r arg; do opts+=("-D$arg"); done < <(grep -E '^(NOGRAPHICSAPI_SLANGC|Vulkan_INCLUDE_DIR):' "$gpu/build-goo/CMakeCache.txt")
+fi
+cmake -S "$host/sculpt" -B "$out" -DCMAKE_BUILD_TYPE=Release -DPETAFAB_ROOT="$gpu" -DPETAFAB_PROFILER=ON "${opts[@]}" >&2
+cmake --build "$out" --target sculpt -j3 >&2
+if [[ -z ${build_only:-} ]]; then exec "$out/sculpt"; fi

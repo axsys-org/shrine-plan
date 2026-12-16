@@ -14,7 +14,7 @@ else
     tests=0
     out=$(realpath -m "$1")
     mode=${4:-}
-    case $mode in ''|--factory|--workspace|--kernel) ;; *) exit 2;; esac
+    case $mode in ''|--factory|--workspace|--kernel|--native-kernel) ;; *) exit 2;; esac
 fi
 build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
 if (( ! tests )); then
@@ -78,7 +78,17 @@ fi
 if [[ -n ${FOIL_STAGE:-} ]]; then stage=1; fi
 if [[ -n ${FOIL_SLANG:-} ]]; then shader=1; fi
 cp "$runtime/share/p6.rvr" src/reaver/viewport-p6.rvr
+modules=
+if (( gallery )) || [[ -n ${GOO_EMBED:-} && $mode == --*kernel ]]; then
+    # A staged module can live in another mount and have a different file name.
+    awk -F '\t' '$1 ~ /^src\/foil\/.*\.foil$/ && $2 ~ /\.foil$/ {
+        sub(/^src\/foil\//,"",$1); sub(/\.foil$/,"",$1); sub(/\.foil$/,"",$2)
+        mount=FILENAME; sub(/\.files$/,"",mount); print $1 "\t" mount "/" $2
+    }' *.files > sources.tsv
+    modules=$(cut -f1 sources.tsv | LC_ALL=C sort -u | jq -Rr 'tojson')
+fi
 cat >src/export.rvr <<EOF
+(#bind export-modules [$modules])
 (#bind export-name "$2")
 (#bind export-entry "$3")
 (#bind export-mode "$mode")
@@ -94,14 +104,34 @@ timeout 600 "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2
 if [[ $status != 1 ]] || ! grep -q deadlock export.log; then tail -c 6000 export.log >&2; exit 1; fi
 if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
 if (( bridge )); then cp src/display-plan.h src/text-api.{h,mjs} "$GOO_BRIDGE_OUTPUT/"; fi
-"$runtime/bin/pack" snap portable ${GOO_PACK_OUTPUT:+"$GOO_PACK_OUTPUT"} > roots
+if [[ $mode == --native-kernel ]]; then
+    "$runtime/bin/pack" snap portable --native-kernel > roots
+else
+    "$runtime/bin/pack" snap portable ${GOO_PACK_OUTPUT:+"$GOO_PACK_OUTPUT"} > roots
+fi
 read -r hash < roots
 [[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1
+symbols() {
+    # An ambiguous local law name must never point to the wrong definition.
+    local table
+    table=$(jq -ac --rawfile paths sources.tsv '
+        ($paths | split("\n") | map(select(length>0) | split("\t") | {key:.[0],value:.[1]}) | from_entries) as $src
+        | group_by(.[0]) | map(select(length == 1 and .[0][2] > 0) | .[0]
+            | {key:.[0],value:[$src[.[1]],.[2],.[3]]}) | from_entries | tojson' src/locations.json)
+    if [[ -n ${GOO_SOURCE_TABLE:-} ]]; then
+        echo 'struct ProfileLocation { const char *name, *module; unsigned line, column; }; static constexpr ProfileLocation profile_locations[] = {'
+        jq -r 'fromjson | to_entries[] | "{\(.key|@json),\(.value[0]|@json),\(.value[1]),\(.value[2])},"' <<<"$table"
+        echo '};'
+    else
+        printf 'static constexpr char profile_symbols[] = %s;\n' "$table"
+    fi
+}
 if (( gallery )); then
     target=$(dirname "$GOO_PACK_OUTPUT")
     tail -1 roots > "$GOO_PACK_OUTPUT.root"
     sha=$(sha256sum src/geometry.wasm)
     printf 'namespace placement { constexpr char hash[]="%s"; }\n' "${sha%% *}" >>src/placement.hpp
+    { echo 'namespace placement {'; symbols; echo '}'; } >>src/placement.hpp
     cp src/{placement.hpp,foil_input.h,display-plan.h} "$target/"
 fi
 if [[ -n ${GOO_EMBED:-} ]]; then
@@ -112,6 +142,7 @@ if [[ -n ${GOO_EMBED:-} ]]; then
         printf 'static const unsigned char hash[] = {'
         printf '%s' "$hash" | sed 's/../0x&,/g'
         echo '};'
+        if [[ -n $modules ]]; then symbols; fi
     } > "$out"
 else
     {

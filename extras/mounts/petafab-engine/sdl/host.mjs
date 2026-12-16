@@ -162,7 +162,7 @@ export async function openWindow({program,assets,driver,width=1280,height=800,hi
         device({op:'swap'});
         return image;
     }
-    function pump() {
+    function pump(wait=true) {
         const animated=()=>stage.state.tick || (shader && stage.state.animate);
         const waiting=suspended || !animated();
         let pending,changed=false;
@@ -173,7 +173,7 @@ export async function openWindow({program,assets,driver,width=1280,height=800,hi
         // Bound input work between swaps. Only applications requesting latest
         // positions opt in. Preserve button changes and pointer boundaries.
         for(let i=0;i<64;i++) {
-            const event=device({op:'poll',wait:i===0 && waiting});
+            const event=device({op:'poll',wait:wait && i===0 && waiting});
             if(!event) break;
             const moving=coalesceMoves && event.op==='move';
             if(pending && (!moving || pending.device!==event.device ||

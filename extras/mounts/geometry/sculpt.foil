@@ -1,5 +1,6 @@
 ~~ next
 -* '/geometry/pages
+-* '/geometry/stl
 
  + sculpt
    ' A height field in 1024 ticks per side. All three operations are PLAN values.
@@ -55,8 +56,161 @@
          | geometry/triangle a b a.inc
      | paged/build width 1024 (mul side side) (mul 2 (mul side.dec side.dec)) vertex face
 
+   + imported
+     ' PFM1 contains normalized binary32 positions, normals and uint32 indices.
+     ' Recover local ticks directly from the asset. Discard the baked normals.
+     \ data=nat bytes=nat
+     ^ maybe[pin[paged/mesh]]
+     = word (stl/word data)
+       count (word 4)
+       indices (word 8)
+       start (add 12 (mul 32 count))
+     ? (or (ne (word 0) 827147856) (ne bytes (add start (mul 4 indices)))) ./none
+     ? (or (eq count 0) (or (eq indices 0) (ne (mod indices 3) 0))) ./none
+     ? (or (gt count 65535) (gt indices 196605)) ./none
+     = axis
+         \ i=nat center=nat
+         ^ iota
+         = bits (word i)
+           e (mod (rsh bits 23) 256)
+           m (add 8388608 (mod bits 8388608))
+           n (rsh (add m (bex (sub 137 e))) (sub 138 e))
+         ? (gt (mod bits 2147483648) 1056964776) (sculpt/coord 8192)
+         | sculpt/coord (? (rsh bits 31) (sub center n) (add center n))
+       vertex
+         \ i=nat
+         ^ geometry/point
+         = off (add 12 (mul 16 i))
+         | geometry/point (axis off 2048) (axis (add off 4) 3072) (axis (add off 8) 2048)
+       valid
+         \ v=geometry/point
+         ^ bool
+         | and (le (quip_val v.x) 8192) (and (le (quip_val v.y) 10240) (le (quip_val v.z) 8192))
+       face
+         \ i=nat
+         ^ geometry/triangle
+         = off (add start (mul 12 i))
+         | geometry/triangle (word off) (word (add off 4)) (word (add off 8))
+     < points=_ (bank/checked[geometry/point] 64 count vertex valid)
+     < faces=_ (bank/checked[geometry/triangle] 64 (div indices 3) face (geometry/indexed count))
+     | ./some (pin (paged/mesh 4096 (pin points) (pin faces)))
+
+   + tile
+     @ first=nat held=pin[row[geometry/point]]
    + patch
-     @ index=nat point=geometry/point
+     ' A preview carries only the tip. A wide release and its inverse
+     ' reference the changed page pins directly, without a second point bank.
+     @ index=nat point=geometry/point radius=nat tiles=row[sculpt/tile]
+   + tip
+     \ index=nat point=geometry/point radius=nat
+     ^ sculpt/patch
+     | sculpt/patch index point radius row[sculpt/tile]/empty
+   + ticks
+     \ p=geometry/point
+     ^ nat
+     | div (quip_val p.y) 2
+   + band
+     ' Remaining squared radius at this scan line.
+     \ z=nat square=nat line=nat
+     ^ nat
+     = dy (add (sub z line) (sub line z))
+     | sub square (mul dy dy)
+   + weighted
+     ' Integer parabola with nearest-tick rounding, shared with brush.h.
+     \ square=nat rise=bool magnitude=nat limit=nat weight=nat point=geometry/point
+     ^ geometry/point
+     ? (eq weight 0) point
+     = amount (div (add (mul magnitude weight) (div square 2)) square)
+     ? (eq amount 0) point
+     = old (sculpt/ticks point)
+       y (? rise (add old amount) (sub old amount))
+     | point.set_y((sculpt/coord (? (gt y limit) limit y)))
+   + sphere
+     ' A welded mesh has no grid adjacency. Measure in the undeformed frame
+     ' for the entire stroke so the footprint cannot move during a drag.
+     \ origin=geometry/point square=nat rise=bool delta=nat p=geometry/point
+     ^ geometry/point
+     = dist
+         \ a=iota b=iota
+         ^ nat
+         = x (quip_val a)
+           y (quip_val b)
+           v (div (add (sub x y) (sub y x)) 2)
+         | mul v v
+       remaining (sub square (dist p.x origin.x))
+     ? (eq remaining 0) p
+     = weight (sub (sub remaining (dist p.y origin.y)) (dist p.z origin.z))
+     | sculpt/weighted square rise delta 6144 weight p
+   + falloff
+     ' Walk backwards once through a page slice. Division by the grid
+     ' stride belongs to scan lines, never individual samples.
+     \ side=nat x=nat z=nat square=nat rise=bool magnitude=nat
+       points=row[geometry/point] base=nat start=nat stop=nat
+     ^ row[geometry/point]
+     = line (div stop.dec side)
+       band (sculpt/band z square)
+     % i=nat stop column=nat (mod stop.dec side) remaining=nat (band line)
+       out=list[geometry/point] ./nil
+     ^ row[geometry/point]
+     ? (eq i start) out.row
+     = at i.dec
+       point points.at((sub at base))
+       dx (add (sub x column) (sub column x))
+       weight (sub remaining (mul dx dx))
+       changed (sculpt/weighted square rise magnitude 768 weight point)
+     ? column (_ at column.dec remaining out.cons(changed))
+     | _ at side.dec (band (div at.dec side)) out.cons(changed)
+   + stroke
+     @ root=pin[paged/mesh] forward=sculpt/patch reverse=sculpt/patch
+   + stamp
+     ' Enumerate the clipped square in page order. Visit a page once even
+     ' when it straddles rows. Skip untouched pages between scan lines.
+     \ root=pin[paged/mesh] side=nat old=geometry/point tip=sculpt/patch
+     ^ maybe[sculpt/stroke]
+     = r tip.radius
+       reverse (sculpt/tip tip.index old r)
+     ? (eq r 0)
+       < next=_ (paged/replace root tip.index tip.point)
+       | ./some (sculpt/stroke next tip reverse)
+     = mesh (unpin root)
+       bank (unpin mesh.points)
+       grid (ne side 0)
+       stride (? grid side bank.count)
+       x (mod tip.index stride)
+       z (div tip.index stride)
+       left (? grid (sub x r) 0)
+       right (? (and grid (lt (add x r) stride)) (add x r).inc stride)
+       first (add (mul (sub z r) stride) left)
+       last (? grid (add (mul (? (lt (add z r) side) (add z r) side.dec) side) right) bank.count)
+       from (sculpt/ticks old)
+       to (sculpt/ticks tip.point)
+       delta (add (sub to from) (sub from to))
+       lift (sculpt/falloff stride x z (mul r r) (gt to from) delta)
+       radial (sculpt/sphere old (mul 144 (mul r r)) (gt to from) delta)
+     % start=nat first pages=bee[page[geometry/point]] bank.pages
+       writes=list[sculpt/tile] ./nil restores=list[sculpt/tile] ./nil
+     ^ maybe[sculpt/stroke]
+     ? (ge start last)
+       = next (pin mesh.set_points((pin bank.set_pages(pages))))
+       | ./some (sculpt/stroke next tip.set_tiles(writes.row.rev) reverse.set_tiles(restores.row.rev))
+     = key (div start bank.width)
+       base (mul key bank.width)
+     < stored=_ pages.get($u(key))
+     = points (unpin stored.held)
+       end (add base points.len)
+       col (mod end stride)
+       line (sub end col)
+       stop (? (ge end last) last
+              (? (gt col right) (add line right)
+                (? (le col left) (add (sub line stride) right) end)))
+       next (? (ge col right) (add (add line stride) left) (? (lt col left) (add line left) end))
+       updated (? grid (lift points base start stop) points.map(radial))
+       prefix (sub start base)
+       before points.drop(prefix).take(updated.len)
+     ? (equal before updated) (_ next pages writes restores)
+     = fresh (pin points.take(prefix).weld(updated).weld(points.drop((sub stop base))))
+     | _ next pages.put($u(key) (page[geometry/point] fresh))
+       writes.cons((sculpt/tile base fresh)) restores.cons((sculpt/tile base stored.held))
    + previous
      @ root=pin[paged/mesh] restore=sculpt/patch
    + camera
@@ -67,13 +221,13 @@
    ' The renderer consumes a dense row of page pins exactly once. Thereafter
    ' page keys select the same immutable slices for previews and patches.
    + scene
-     @ width=nat count=nat pages=derived/children[page[geometry/point]]
+     @ side=nat width=nat count=nat pages=derived/children[page[geometry/point]]
      + mount
-       \ root=pin[paged/mesh]
+       \ side=nat root=pin[paged/mesh]
        ^ sculpt/scene
        = bank (unpin (unpin root).points)
          keys (row/range 0 bank.pages.size)
-       | sculpt/scene bank.width bank.count (derived/children[page[geometry/point]] keys bank.pages)
+       | sculpt/scene side bank.width bank.count (derived/children[page[geometry/point]] keys bank.pages)
      + point
        \ i=nat scene=sculpt/scene
        ^ maybe[geometry/point]
@@ -93,6 +247,16 @@
    + session
      @ root=pin[paged/mesh] undo=maybe[sculpt/previous]
        params=sculpt/uniforms scope=derived/scope since=nat scene=sculpt/scene
+       focus=nat radius=nat
+   + inspector
+     ' The stroke's capture ends on release. The inspected point survives it.
+     \ s=sculpt/session
+     ^ maybe[str]
+     < p=_ s.scene.point(s.focus)
+     = tip s.params.preview.run((\ t=sculpt/patch t.point)).fall(p)
+       fields=row[nat] [s.focus (div (quip_val p.x) 2) (sculpt/ticks tip) (div (quip_val p.z) 2)
+         s.radius s.params.material (? s.undo.is_some 1 0)]
+     | ./some (str/join "," fields.map(nat/show))
    + reply
      ' The next transition retains the root and uniforms, never an upload.
      @ root=pin[paged/mesh] upload=maybe[sculpt/patch]
@@ -101,7 +265,7 @@
    + result
      @ state=maybe[sculpt/session] output=maybe[sculpt/reply]
    + bindings
-     @ names=row[row[path]] geometry=derived/port selection=derived/port
+     @ names=row[row[path]] geometry=derived/port selection=derived/port radius=derived/port
        brush=derived/port camera=derived/port material=derived/port
        positions=derived/port preview=derived/port uniforms=derived/port
    + fields
@@ -109,23 +273,25 @@
      ^ maybe[sculpt/bindings]
      = mesh=path '/gov/sculpt/geometry
        pick=path '/gov/sculpt/selection
+       size=path '/gov/sculpt/radius
        lift=path '/gov/sculpt/brush
        view=path '/gov/sculpt/camera
        ink=path '/gov/sculpt/material
        bank=path '/gov/sculpt/positions
        tip=path '/gov/sculpt/preview
        draw=path '/gov/sculpt/uniforms
-     < d (derived/definition/bind [[mesh] [pick] [lift] [view] [ink] [bank] [tip] [draw]])
+     < d (derived/definition/bind [[mesh] [pick size] [lift] [view] [ink] [bank] [tip] [draw]])
      = bind (derived/definition/resolve d)
      < geometry (bind mesh)
      < selection (bind pick)
+     < radius (bind size)
      < brush (bind lift)
      < camera (bind view)
      < material (bind ink)
      < positions (bind bank)
      < preview (bind tip)
      < uniforms (bind draw)
-     | ./some (sculpt/bindings d.names geometry selection brush camera
+     | ./some (sculpt/bindings d.names geometry selection radius brush camera
          material positions preview uniforms)
    + build
      \ f=sculpt/bindings scene=sculpt/scene patch=maybe[sculpt/patch] camera=sculpt/camera
@@ -146,14 +312,16 @@
        \ selected=maybe[nat]
        = show (\ p=maybe[sculpt/patch] (done out.set_params(out.params.set_preview(p))))
        > {./some i=_} selected (show ./none)
-       ' Drop both subscriptions when the stroke ends.
+       ' Drop the stroke subscriptions when the stroke ends.
+       | ./need f.radius
+       \ radius=maybe[nat]
        | ./need f.geometry
        \ version=maybe[nat]
        | ./need f.brush
        \ height=maybe[nat]
        > {./some old=_} scene.point(i) ./fail
        = value height.run((\ y=nat ((unpin sculpt/brush) y old))).fall(old)
-       | show (./some (sculpt/patch i value))
+       | show (./some (sculpt/tip i value radius.fall(0)))
      ? (ne id f.uniforms.node) ./fail
      | derived/watch[sculpt/reply] [f.preview f.camera].stream
      \ ignored=unit
@@ -166,18 +334,23 @@
      ^ mop[nat derived/edit lt]
      | edits.put port.node (./publish [value])
    + advance
-     \ f=sculpt/bindings state=maybe[sculpt/session] op=nat index=nat height=nat
+     \ f=sculpt/bindings state=maybe[sculpt/session] action=nat arg=nat height=nat
      ^ sculpt/result
-     = reject (sculpt/result state ./none)
-       start (eq op 0)
+     = op=nat (? (eq action 13) 2 (? (eq action 14) 4 action))
+       index=nat (? (eq action 13) state.run((\ s=sculpt/session s.focus)).fall(0) arg)
+       reject (sculpt/result state ./none)
+       imported (eq op 15)
+       start (or imported (eq op 0))
        open=maybe[sculpt/session]
          ? (not start) state
-         < root (sculpt/grid index height)
-         = scene (sculpt/scene/mount root)
-           params (sculpt/uniforms ./none (sculpt/camera 5733185 550000) 0)
-         | ./some (sculpt/session root ./none params derived/scope/empty 0 scene)
+         < root (? imported (sculpt/imported index height) (sculpt/grid index height))
+         = scene (sculpt/scene/mount (? imported 0 height) root)
+           camera (? imported (sculpt/camera 5715953 590000) (sculpt/camera 5733185 550000))
+           params (sculpt/uniforms ./none camera 0)
+         | ./some (sculpt/session root ./none params derived/scope/empty 0 scene (div scene.count 2) 16)
      > {./some s=_} open reject
-     = scope s.scope
+     = limit (? s.scene.side 768 6144)
+       scope s.scope
        clock scope.clock
        blank (sculpt/reply s.root ./none row[pin[row[geometry/point]]]/empty
          row[pin[row[geometry/triangle]]]/empty s.params clock ./none)
@@ -191,19 +364,29 @@
            build (sculpt/build f scene patch view)
          > {./some frame=_} (derived/run[sculpt/reply] scope blank.set_root(owner.root) edits build) reject
          = out frame.state.set_clock(frame.scope.clock)
-           next (sculpt/session owner.root owner.undo out.params frame.scope clock scene)
+           next (sculpt/session owner.root owner.undo out.params frame.scope clock scene owner.focus owner.radius)
          | sculpt/result (./some next) (./some out)
        view s.params.camera
        send (\ edits=mop[nat derived/edit lt] (run edits s ./none view))
        stamp (maybe/some[nat] clock.inc)
-       clear (put f.selection ./none (put f.brush ./none empty))
+       select (\ i=nat radius=nat empty.put(f.selection.node (./publish [(./some i) (./some radius)])))
+       idle (\ r=nat empty.put(f.selection.node (./publish [./none (./some r)])))
+       clear (put f.brush ./none (idle s.radius))
      ? start
        = inputs (put f.geometry stamp (put f.camera stamp (put f.material (./some 0) clear)))
        | send inputs.put(f.positions.node ./invalidate).put(f.preview.node ./invalidate).put(f.uniforms.node ./invalidate)
+     ? (eq op 11)
+       > {./some text=str} (sculpt/inspector s) reject
+       | sculpt/result state (./some blank.set_inspection((./some (json/str text))))
+     ? (eq op 12)
+       ? (or s.params.preview.is_some (gt index 64)) reject
+       | run (idle index) s.set_radius(index) ./none view
+     ? (and (eq action 13) (or s.params.preview.is_some (gt height limit))) reject
      ? (ge op 9)
        ? (gt op 10) reject
        = snapshot (derived/snapshot f.names scope s.since)
-         doc (? (eq op 10) (derived/sample snapshot) (derived/dependencies snapshot))
+         doc (? (eq op 9) (derived/dependencies snapshot)
+              (? index (derived/compact snapshot) (derived/sample snapshot)))
        | sculpt/result state (./some blank.set_inspection(./some(doc)))
      ? (eq op 5) (send clear)
      ? (eq op 8)
@@ -228,20 +411,23 @@
        > {./some prev=_} s.undo reject
        | run (put f.geometry stamp empty) s.set_root(prev.root).set_undo(./none) (./some prev.restore) view
      ? (eq op 4)
-       ? active.is_some reject
-       | send (put f.selection (./some index) empty)
+       = size (? (eq action 14) s.radius height)
+       ? (or active.is_some (gt size 64)) reject
+       | run (select index size) s.set_focus(index).set_radius(size) ./none view
      ? (not (or (eq op 1) (eq op 2))) reject
      ? active.run((\ p=sculpt/patch (ne p.index index))).fall(./false) reject
+     = radius active.run((\ p=sculpt/patch p.radius)).fall(0)
+     ? (and radius (gt height limit)) reject
      ? (eq op 1)
-       = picks (? active.is_some empty (put f.selection (./some index) empty))
+       = picks (? active.is_some empty (select index 0))
        | send (put f.brush (./some height) picks)
      > {./some old=_} s.scene.point(index) reject
      = value ((unpin sculpt/brush) height old)
      ? (equal old value) (send clear)
-     > {./some root=_} (paged/replace s.root index value) reject
-     = before (sculpt/previous s.root (sculpt/patch index old))
-       owner s.set_root(root).set_undo(./some(before))
-     | run (put f.geometry stamp clear) owner (./some (sculpt/patch index value)) view
+     > {./some edit=_} (sculpt/stamp s.root s.scene.side old (sculpt/tip index value radius)) reject
+     = before (sculpt/previous s.root edit.reverse)
+       owner s.set_root(edit.root).set_undo(./some(before))
+     | run (put f.geometry stamp clear) owner (./some edit.forward) view
    + step
      ' Specialize before the first event. The native pin and REPL share it.
      ^ {\ maybe[sculpt/session] nat nat nat ^ sculpt/result}

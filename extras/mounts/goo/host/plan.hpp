@@ -13,6 +13,7 @@ extern "C" {
 bool goo_profiling();
 void goo_meter_begin(PinSession *, GooSpan *, unsigned);
 unsigned goo_meter_end(PinSession *);
+const char *goo_meter_site(unsigned);
 PinSession *goo_create();
 void goo_destroy(PinSession *);
 Value goo_entry(PinSession *);

@@ -1,4 +1,7 @@
 #include "session.hpp"
+#include "brush.h"
+#include <cstring>
+#include <vector>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -82,7 +85,92 @@ static bool measure(unsigned width, unsigned side) {
     return true;
 }
 
+// Compare the Slang preview equation against actual Foil releases. The
+// full-mesh comparison is outside both the release and undo timers.
+static bool brush(unsigned side) {
+    constexpr unsigned samples = 64, warmups = 8, drag = 2048;
+    Plan runtime{goo_create()};
+    PinSession* vm = runtime.get();
+    Value reply = start(vm, 64, side);
+    if (!reply) return false;
+    std::vector<unsigned> initial;
+    const Value pages = goo_at(reply, 2);
+    for (unsigned i = 0; i < goo_count(pages); ++i) {
+        Value page = goo_unpin(goo_at(pages, i));
+        for (unsigned j = 0; j < goo_count(page); ++j) initial.push_back(point_height(goo_at(page, j)));
+    }
+    if (initial.size() != side*side) return false;
+    auto current = initial;
+    unsigned writes = 0;
+    auto apply = [&](Value r) {
+        if (!r || override_vertex(r) || goo_count(goo_at(r,2)) || goo_count(goo_at(r,3))) return false;
+        Value patch = upload_vertex(r);
+        writes = 0;
+        return patch && visit_positions(patch, current.size(), [&](unsigned i, Value point) {
+            const unsigned y = point_height(point);
+            writes += current[i] != y;
+            current[i] = y;
+        });
+    };
+    for (unsigned radius : {0u, 2u, 4u, 8u, 16u, 20u, 24u, 28u, 32u, 64u}) {
+        const unsigned center = side*(side/2) + side/2;
+        if (!step(vm,Select,center,radius)) return false;
+        double motion[drag], commit[samples], undo[samples];
+        for (unsigned n = 0; n < drag; ++n) {
+            auto begin = Clock::now();
+            Value frame = step(vm, Preview, center, n%769);
+            motion[n] = micros(begin);
+            if (!frame || upload_vertex(frame) || goo_count(goo_at(frame,2)) || goo_count(goo_at(frame,3))) return false;
+            Value tip = override_vertex(frame);
+            if (!matches(tip,center,n%769) || goo_at(tip,2)!=radius || goo_count(goo_at(tip,3))) return false;
+        }
+        if (!step(vm,Cancel)) return false;
+        unsigned misses = 0;
+        for (unsigned n = 0; n < warmups + samples; ++n) {
+            // Include all four grid edges, a downward stroke and saturation.
+            const unsigned edge[] = {0, side-1, side*(side-1), side*side-1, center, center, center, center};
+            const unsigned index = n < warmups ? edge[n] : center;
+            const unsigned from = initial[index];
+            const unsigned to = n == 4 && from ? 0 : (n == 5 ? 768 : from + 384);
+            if (!step(vm,Select,index,radius) || !step(vm,Preview,index,to)) return false;
+            auto begin = Clock::now();
+            if (!apply(step(vm,Commit,index,to))) return false;
+            const double elapsed = micros(begin);
+            const unsigned changed = writes;
+            for (unsigned i = 0; i < current.size(); ++i) {
+                const int x = int(i%side) - int(index%side), z = int(i/side) - int(index/side);
+                const unsigned y = i == index ? to : brush_height(initial[i],int(to)-int(from),radius*radius,x*x+z*z);
+                if (current[i] != y) {
+                    fprintf(stderr,"radius=%u center=%u vertex=%u preview=%u committed=%u\n",radius,index,i,y,current[i]);
+                    return false;
+                }
+            }
+            begin = Clock::now();
+            if (!apply(step(vm,Undo))) return false;
+            const double back = micros(begin);
+            if (current != initial || writes != changed) return false;
+            if (n < warmups) continue;
+            commit[n-warmups] = elapsed;
+            undo[n-warmups] = back;
+            misses += elapsed > 1e6/240;
+        }
+        std::sort(motion,motion+drag);
+        std::sort(commit,commit+samples);
+        std::sort(undo,undo+samples);
+        constexpr unsigned p95=(samples*95+99)/100-1;
+        printf("radius=%u changed=%u drag_p95=%.2fus drag_max=%.2fus commit_p95=%.2fus commit_max=%.2fus undo_p95=%.2fus over_240Hz=%u/%u\n",
+               radius,writes,motion[(drag*95+99)/100-1],motion[drag-1],commit[p95],commit[samples-1],undo[p95],misses,samples);
+        fflush(stdout);
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "--brush")) {
+        const unsigned side = argc == 3 ? std::atoi(argv[2]) : 317;
+        if (argc > 3 || side < 33 || side > 513) return 2;
+        return brush(side) ? 0 : 1;
+    }
     unsigned side = argc == 2 ? std::atoi(argv[1]) : 129;
     if (side < 33 || side > 513) return 2;
     for (unsigned width : {128u, 64u, 64u, 128u}) {

@@ -3,7 +3,7 @@
 #include <cstdio>
 #include "sculpt.h"
 
-#include "../plan.hpp"
+#include "patch.hpp"
 
 enum Action { Open, Preview, Commit, Undo, Select, Cancel, Orbit, Zoom, Material, Inspect, Sample };
 
@@ -18,6 +18,11 @@ inline Value step(PinSession *vm, Action op, unsigned a = 0, unsigned b = 0) {
     Value reply = goo_at(result, 0);
     if (reply && op < Inspect) goo_commit(vm, 0);
     return reply;
+}
+
+// Terrain heights are nonnegative PLAN signed integers in mesh-local ticks.
+inline unsigned point_height(Value point) {
+    return unsigned(goo_at(goo_at(point, 1), 0) / 2);
 }
 
 inline Value override_vertex(Value reply) {

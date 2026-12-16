@@ -3,6 +3,7 @@
 -* '/stdlib/runtime
 -* '/stdlib/json [at=json_source]
 -* '/surface_ticket
+-* '/profile_session
 
  + surface
    + receive
@@ -74,14 +75,18 @@
      ^ row[str]
      = sessions (surface/sessions ignored)
      | sessions.map surface/label
-   + open
+   + locate
      ' An entry name is convenient when unambiguous. Use an exact session for multiple windows.
      \ name=str
      ^ json
      = sessions (surface/sessions 0)
        matches sessions.keep(\ item=json (or (eq name (surface/handle item)) (or (eq name (surface/text "entry" item)) (eq name (surface/text "session" item)))))
      ? (not (eq matches.len 1)) (repl/fail[json] "Expected one live surface")
-     | surface/resume (surface/identity matches.at(0))
+     matches.at(0)
+   + open
+     \ name=str
+     ^ json
+     | surface/resume (surface/identity (surface/locate name))
    + identity
      \ doc=json
      ^ surface/window
@@ -151,10 +156,11 @@
      @ added=row[str] removed=row[str]
    + work
      @ slot=str status=str revision=nat updated=bool cost=surface/cost
-       reads=row[str] causes=row[str] edges=surface/edges
+       reads=row[str] causes=row[str] edges=surface/edges node=nat
    + transition
      @ sequence=nat event=str total=surface/cost
        geometry_bytes=nat index_bytes=nat pending=bool slots=row[surface/work]
+       snapshot=profiler/snapshot
    + scalar
      \ item=json
      ^ nat
@@ -169,14 +175,36 @@
      ? (not (eq r.len 4)) (repl/fail[surface/observation] "Invalid profile slot")
      | surface/observation (surface/scalar r.at(0)) (grove_dev/text r.at(1))
          (surface/scalar r.at(2)) (grove_dev/items r.at(3)).map(grove_dev/text)
-   + compare
+   + snapshot
+     \ frame=json slots=row[surface/work]
+     ^ profiler/snapshot
+     = sites=row[row[json]] (grove_dev/items (grove_dev/field "sources" frame)).map(grove_dev/items)
+       action (grove_dev/items (grove_dev/field "action" frame)).map(surface/scalar)
+       locate
+         \ node=nat
+         ^ maybe[profiler/definition]
+         = hits sites.keep((\ r=row[json] (and (eq r.len 3) (eq node (surface/scalar r.at(0))))))
+         ? (not hits.len) ./none
+         = site hits.at(0)
+           loc (grove_dev/items site.at(2))
+         ? (or (ne loc.len 3) hits.keep((\ h=row[json] (not (equal[row[json]] h site)))).len) ./none
+         | ./some (profiler/definition (grove_dev/text site.at(1)) (grove_dev/text loc.at(0))
+           (surface/scalar loc.at(1)) (surface/scalar loc.at(2)))
+     | profiler/snapshot (surface/properties slots locate) action
+   + properties
+     \ slots=row[surface/work] locate={\ nat ^ maybe[profiler/definition]}
+     ^ row[profiler/property]
+     = describe
+         \ w=surface/work
+         | profiler/property w.slot w.revision w.reads w.edges.added w.edges.removed (locate w.node)
+     slots.map(describe)
+   + reconcile
      ' A consumer can change its reads while producing the same value.
      ' Its old subscriptions determine which changes woke it.
      \ before=row[surface/observation] now=row[surface/observation]
-       spans=row[json] frame=json
-     ^ surface/transition
+       costs=mop[nat surface/cost lt]
+     ^ row[surface/work]
      = initial=mop[nat surface/observation lt] (mop/empty)
-       empty=mop[nat surface/cost lt] (mop/empty)
      = put (\ tree=mop[nat surface/observation lt] item=surface/observation tree.put(item.slot.to_atom item))
        previous (row/fold[surface/observation mop[nat surface/observation lt]] initial put before)
      = old
@@ -186,6 +214,22 @@
          \ item=surface/observation
          | ne item.revision (old item).revision
        changed=row[str] now.keep(updated).map(\ item=surface/observation item.slot)
+     | now.map
+     \ item=surface/observation
+     = prior (old item).reads
+       current item.reads
+       work costs.gut(item.node surface/cost/zero)
+       status=str (? work.runs "recomputed" (? (updated item) "published" "retained"))
+       causes=row[str] (? work.runs prior.keep((\ s=str (row/has[str] s changed))) row[str]/empty)
+       added current.keep(\ s=str not(row/has[str](s prior)))
+       removed prior.keep(\ s=str not(row/has[str](s current)))
+     | surface/work item.slot status item.revision (updated item) work current causes
+         (surface/edges added removed) item.node
+   + compare
+     \ before=row[surface/observation] now=row[surface/observation]
+       spans=row[json] frame=json
+     ^ surface/transition
+     = empty=mop[nat surface/cost lt] (mop/empty)
        cost
          \ span=row[json]
          | surface/cost 1 (surface/scalar span.at(1)) (surface/scalar span.at(2)) (surface/scalar span.at(3))
@@ -196,26 +240,18 @@
            node (surface/scalar span.at(0))
          | tree.put node (surface/cost/plus tree.gut(node surface/cost/zero) (cost span))
        costs (row/fold[json mop[nat surface/cost lt]] empty insert spans.drop(1))
-       slots
-         | now.map
-         \ item=surface/observation
-         = prior (old item).reads
-           current item.reads
-           work costs.gut(item.node surface/cost/zero)
-           status=str (? work.runs "recomputed" (? (updated item) "published" "retained"))
-           causes=row[str] (? work.runs prior.keep((\ s=str (row/has[str] s changed))) row[str]/empty)
-           added current.keep(\ s=str not(row/has[str](s prior)))
-           removed prior.keep(\ s=str not(row/has[str](s current)))
-         | surface/work item.slot status item.revision (updated item) work current causes
-             (surface/edges added removed)
+       slots (surface/reconcile before now costs)
      | surface/transition (surface/number "sequence" frame) (surface/text "event" frame)
        total (surface/number "geometryBytes" frame) (surface/number "indexBytes" frame)
-       (equal (grove_dev/field "pending" frame) (json/boo ./true)) slots
+       (equal (grove_dev/field "pending" frame) (json/boo ./true)) slots (surface/snapshot frame slots)
    + recording
      \ doc=json all=bool
      ^ row[surface/transition]
-     = reply (surface/request (surface/text "session" doc) "profile" [(json/boo all)])
-       status (surface/number "status" reply)
+     | surface/decode (surface/request (surface/text "session" doc) "profile" [(json/boo all)])
+   + decode
+     \ reply=json
+     ^ row[surface/transition]
+     = status (surface/number "status" reply)
      ? (eq status 501) (repl/fail[row[surface/transition]] "Start a native stage with PETAFAB_PROFILE=1")
      ? (eq status 204) (repl/fail[row[surface/transition]] "No recorded transitions yet")
      ? (not (eq status 200)) (repl/fail[row[surface/transition]] "Profile unavailable or incomplete")
@@ -232,6 +268,59 @@
      \ doc=json
      ^ surface/transition
      | (surface/recording doc ./false).at 0
+   + sample
+     ' Collapse sibling ports only after decoding the previous subscriptions.
+     ' Keep surface/history and surface/why available at full slot resolution.
+     \ item=surface/transition
+     ^ profiler/sample
+     = cost (\ x=surface/cost (profiler/cost x.runs x.entries x.bytes x.ns))
+       slots item.slots.map((\ w=surface/work (profiler/slot w.node w.slot w.updated w.causes (cost w.cost))))
+       kept item.slots.keep((\ w=surface/work (eq w.status "retained")))
+     | profiler/sample item.sequence item.event (cost item.total) (profiler/group slots)
+       kept.map((\ w=surface/work w.slot)) item.geometry_bytes item.index_bytes item.pending item.snapshot
+   + trace
+     ' Use the directory identity and the existing profile read. Never
+     ' request the control tree, draft contents or invocation tickets.
+     \ name=str
+     ^ profiler/capture
+     = doc (surface/locate name)
+       owner (surface/identity doc)
+     | profiler/capture owner.entry owner.pin ./true ((surface/recording doc ./true).map surface/sample)
+   + watch
+     ' Follow one exact owner. Keep the whole window through the first
+     ' failure (including events outside the filter, needed for replay).
+     \ live=compiler_services/session name=str key=path rule=profiler/rule polls=nat
+     ^ nat
+     ? (or (ne key.len 1) (or (not polls) (gt polls 3600))) 400
+     = ;owner (surface/identity (surface/locate name))
+     % left=nat polls last=nat 0
+     ^ nat
+     ? (not left) 204
+     ; (? (eq left polls) 0 (Sleep 1))
+     = ;reply (surface/request owner.session "profile" [(json/boo ./true)])
+     ? (eq (surface/number "status" reply) 204) (_ left.dec last)
+     = samples (surface/decode reply).map(surface/sample)
+       log (profiler/capture owner.entry owner.pin ./true samples)
+       fresh samples.keep((\ item=profiler/sample (gt item.sequence last)))
+     ? (not fresh.len) (_ left.dec last)
+     = first fresh.at(0).sequence
+       end fresh.at(fresh.len.dec)
+       gap (sub first last.inc)
+       stats (profiler/summary log 0)
+       summary (str/cat_all ["#" first.show ".." end.sequence.show "  " (profiler/bars log 0 stats)
+         "  p95 " stats.p95_ns.show " ns  " end.event (? gap "  missed ".cat(gap.show) "")])
+       pending fresh.keep((\ s=profiler/sample s.pending))
+       ready (? pending.len pending.at(0).sequence.dec end.sequence)
+       complete fresh.keep((\ s=profiler/sample (le s.sequence ready)))
+       check (profiler/check log.set_samples(complete) rule)
+     ; (profiler/output [summary])
+     ? (and check.checked check.failures.len)
+       = failure check.failures.at(0)
+         prefix samples.keep((\ s=profiler/sample (le s.sequence failure.sequence)))
+       ; (profiler/output [(str/cat_all ["#" failure.sequence.show "  " failure.slot "  " failure.metric])])
+       | profiler/save live key log.set_samples(prefix)
+     ? (and (not pending.len) (equal (grove_dev/field "frozen" reply) (json/boo ./true))) 204
+     | _ left.dec ready
    + why
      \ frame=surface/transition key=path
      ^ surface/work

@@ -6,6 +6,7 @@
 #include "plan/store.h"
 #include "axsys/ds.h"
 #include <stdio.h>
+#include <string.h>
 
 static struct visited {
     pl_val key;
@@ -58,21 +59,28 @@ int main(int argc, char **argv) {
         if (!write_pin(program, argv[2], error, sizeof(error))) goto failed;
         goto done;
     }
+    const bool kernel = !strcmp(argv[3], "--native-kernel");
     pl_cell *entries = pl_as(PL_TAG_APP, pl_pin_body(root));
-    if (!entries || pl_app_n(entries) != 2) return 1;
-    if (!pl_as(PL_TAG_PIN, pl_app_args(entries)[0]) ||
-        !write_pin(pl_app_args(entries)[0], argv[2], error, sizeof(error))) goto failed;
-    for (unsigned i = 0; i < 2; ++i) {
-        pl_val fn = pl_app_args(entries)[i];
-        if (!pl_as(PL_TAG_PIN, fn)) return 1;
-        compile(t, fn);
+    if (kernel) {
+        if (!entries || pl_app_n(entries) != 1) goto failed;
+        compile(t, program);
+    } else {
+        if (!entries || pl_app_n(entries) != 2) return 1;
+        if (!pl_as(PL_TAG_PIN, pl_app_args(entries)[0]) ||
+            !write_pin(pl_app_args(entries)[0], argv[2], error, sizeof(error))) goto failed;
+        for (unsigned i = 0; i < 2; ++i) {
+            pl_val fn = pl_app_args(entries)[i];
+            if (!pl_as(PL_TAG_PIN, fn)) return 1;
+            compile(t, fn);
+        }
     }
     ax_hmfree(seen);
     pl_gc_reserve(t, PL_APP_CELLS(t->vsp) + PL_APP_CELLS(2));
     pl_val rows = pl_mk_app_from(t, 0, t->vsp, t->vstack);
-    pl_val bundle = pl_pin(t, pl_mk_app_from(t, 0, 2, (pl_val[]){program, rows}));
+    pl_val ops = kernel ? pl_pin_body(root) : program;
+    pl_val bundle = pl_pin(t, pl_mk_app_from(t, 0, 2, (pl_val[]){ops, rows}));
     if (!pl_store_save_pin(s, bundle, hash, error, sizeof(error)) ||
-        !write_pin(bundle, argv[3], error, sizeof(error))) goto failed;
+        !write_pin(bundle, argv[kernel ? 2 : 3], error, sizeof(error))) goto failed;
 done:
     pl_thread_free(t);
     pl_heap_free(h);

@@ -219,6 +219,16 @@ vertex is selected. The editor exposes inspection only.
 
 ## Profile a native window
 
+For a timeline, hotspots and per-sample costs use the [Shrine profiler](../profiler/README.md).
+It is included in this mount. Once paired, capture a window by its entry or
+handle and inspect the frozen data on subsequent prompt lines.
+
+```foil
+(profiler/save eden '/chart (surface/trace "goo_stage/program"))
+(profiler/show (profiler/load eden '/chart) 240)
+(profiler/zoom (profiler/load eden '/chart) 0)
+```
+
 Start `extras/mounts/petafab-engine/dev --live gallery`. Copy the private URL
 into one of these commands, then use the preview's printed Eden attach command.
 
@@ -242,8 +252,9 @@ entry. Move a vertex before asking for a sample.
 
 Each window keeps its last 32 completed Foil transitions and the preceding
 slot observations. History is oldest first and includes retained samples.
-Inspection doesn't advance the recording. No edit contents, vertex data,
-or PLAN roots are kept in it. The existing `surface/explain` accepts a
+Inspection doesn't advance the recording. By default the recorder omits
+command payloads. It never keeps editor text, a mesh, or a PLAN root.
+The existing `surface/explain` accepts a
 string and works with recording disabled. `surface/why` and `surface/history`
 take a Foil path.
 
@@ -259,7 +270,9 @@ take a Foil path.
   measures the interval from entering `derived/evaluate` to entering
   `derived/commit`. Lazy work forced outside that interval appears only
   in the total. Outputs of one computation share its cost. Hotspots rank
-  slots by accumulated interval time over the recording.
+  slots by accumulated interval time over the recording. These per-slot
+  figures overlap. Use `profiler/hotspots` on a capture to count each
+  producer once across its outputs.
 * `geometry_bytes` counts actual writes to the sculpt position bank.
   `pending` means a patch is waiting for a draw. `index_bytes` counts
   temporary stroke indices separately. A drag can update shader parameters
@@ -268,15 +281,58 @@ take a Foil path.
 The native [meter](../goo/host/plan.c) installs Enki's process-wide enter
 hook only at launch with `PETAFAB_PROFILE=1`. Each measured interval belongs
 to one evaluator on the calling thread. The [recorder](../goo/host/profile.hpp)
-reads a value-free Foil snapshot after timing. Recording adds work, including
-the snapshot itself. Benchmark normal latency with the flag unset. GPU time,
+reads a value-free Foil snapshot after timing. Each publication supplies
+the names once. Later observations carry numeric revisions and read ports
+per node, including edge changes that leave a revision untouched. A page
+switch or a mismatched port layout refreshes the schema. Older frames keep
+their own names until the ring rolls over. Only an inspection expands the
+numeric records into the existing wire format. Recording still adds work.
+Benchmark normal latency with the flag unset. GPU time,
 presentation latency and driver-only translations are outside the timer.
 The recorder supports up to 64 sequential derived evaluations per transition.
+
+See [budget checks](../profiler/README.md#check-a-performance-budget) for
+per-event thresholds and retention assertions. The optional [Goo report](../profiler-view/README.md)
+mount includes these same Eden commands and renders a saved recording offline.
 An incomplete sample returns an error. WASM and full projections retain
 their existing inspection capabilities without the native meter.
 
 Run `FOIL_MOUNT=petafab-live extras/mounts/goo/host/export-pin --test live_surface_tests`
 to exercise a branch that switches dependencies without changing its result.
+
+## Catch a slow transition
+
+With `PETAFAB_PROFILE=1`, set `PETAFAB_PROFILE_TRIGGER_NS=4166666` at launch
+to freeze the 32-event ring on the first Foil call above one 240 Hz period.
+Optionally add `PETAFAB_PROFILE_EVENT=preview` to target just that event.
+The native producer stops recording immediately. Interaction continues.
+Pending position writes can still finish. Relaunch to arm another capture.
+
+Use the Eden console to follow one window. The example waits up to 30 polls
+and saves the available history through the first slow preview.
+
+```foil
+(surface/watch eden "sculpt/program" '/spike (profiler/timing 4166666).set_event("preview") 30)
+(profiler/show (profiler/load eden '/spike) 240)
+```
+
+The live timeline prints on new observations, with a one-second pause between
+requests. The number range describes new samples. The bars and p95 describe
+the current ring. A gap reports events lost before the read. Use the native
+trigger for short bursts. Polling alone can miss an overwritten event.
+`watch` checks the first window it resolves and never switches sessions.
+It accepts 1–3600 polls and a single local name. It returns 200 after saving,
+204 if no completed event failed the rule, 400 for invalid arguments or 409
+for a conflicting name. It waits for pending writes before checking an event.
+The native trigger covers the entire measured call. Eden can also check
+individual producers, allocations and retention using a `profiler/budget`.
+
+The compiler supplies source locations for mounted declarations. The meter
+records the first named Foil law outside the derived scheduler in each span.
+The inspector omits unresolved or ambiguous names. The location names a
+declaration. Its producer cost can include callees and multiple code paths.
+See [replay and source inspection](../profiler-view/README.md#replay-a-sculpt-stroke)
+for the opt-in numeric command recording.
 
 ## Inspect types and pins
 
