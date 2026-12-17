@@ -1,9 +1,14 @@
 ~~ next
 -* '/goo_app/petafab_paint
+-* '/stdlib/runtime/grove/access
 
  ' A paint section can publish a measured edge separately from its pixels.
  ' Only the edge flows down the layout. Paint order is declaration order.
  + goo_retain
+   + role_name
+     \ slug=str
+     ^ str
+     | str/join "_" (str/split_byte 45 (str/join "_" (str/split_byte 47 slug)))
    ' Record the interval of widths that would make the same decisions.
    ' The lower bound is inclusive. Zero for the exclusive upper bound
    ' means unbounded. A continuous dependency can always use exact.
@@ -412,18 +417,41 @@
      ! a
      @ owner=path handlers=maybe[goo_retain/handlers]
        resume={\ maybe[a] str goo_paint/bounds maybe[goo_retain/event] ^ maybe[a]}
+   + record_handlers
+     @ update={\ myth str str str ^ myth} effects={\ myth str str str ^ row[jkv]}
+   + record_continuation
+     ! a
+     @ owner=path state=myth revision=nat handlers=maybe[goo_retain/record_handlers]
+       resume={\ maybe[a] myth goo_paint/bounds maybe[goo_retain/event] ^ maybe[a]}
    + cache
      @ blocks=row[goo_paint/child] inspection=derived/snapshot items=row[json] token=str area=goo_paint/bounds
        shapes=row[goo_retain/shape] continuation=maybe[goo_retain/continuation[goo_retain/cache]]
+       record=maybe[goo_retain/record_continuation[goo_retain/cache]]
+   + record_program
+     @ owner=maybe[path] run={\ maybe[goo_retain/cache] myth goo_paint/bounds ^ maybe[goo_retain/cache]}
    + program
      @ owner=maybe[path] run={\ maybe[goo_retain/cache] str goo_paint/bounds ^ maybe[goo_retain/cache]}
    + job
      ! s
-     @ reads=list[derived/port] draw={\ s nat row[goo_paint/child] maybe[goo_retain/prior[s]] ^ goo_paint/child}
+     @ reads={\ s ^ list[derived/port]} draw={\ s nat row[goo_paint/child] maybe[goo_retain/prior[s]] ^ goo_paint/child}
        edge=bool after=maybe[derived/port] gates=list[derived/port] children=row[nat]
+   + interests
+     {\ myth ^ row[nat]}
+   + subscriptions
+     ! s
+     @ source=grove_access/observations[s] slots=row[row[path]] active=row[goo_retain/interests]
+   + observers
+     ! s f
+     \ owner=path select={\ s ^ myth} calls=row[derived/call[f]]
+     ^ goo_retain/subscriptions[s]
+     = slots calls.map((\ call=derived/call[f] call.slots))
+       keys (row/bind[row[path] path] (\ names=_ names) slots)
+       source (grove_access/observations[s] select owner.snoc('record) keys)
+     | goo_retain/subscriptions[s] source slots calls.map((\ call=derived/call[f] call.active))
    + factory
      ! s
      @ attach={\ {\ str goo_paint/bounds ^ s} ^ goo_retain/program}
+       with_record={\ path {\ myth goo_paint/bounds ^ s} ^ goo_retain/record_program}
    + bind
      ! s
      \ fields=row[derived/field[s]] parts=row[goo_retain/part[s]] restore={\ str goo_paint/bounds ^ s}
@@ -437,12 +465,21 @@
      ! s
      \ fields=row[derived/field[s]] parts=row[goo_retain/part[s]]
      ^ maybe[goo_retain/factory[s]]
+     | goo_retain/assemble[s] fields parts ./none
+   + assemble
+     ! s
+     \ fields=row[derived/field[s]] parts=row[goo_retain/part[s]] live=maybe[goo_retain/subscriptions[s]]
+     ^ maybe[goo_retain/factory[s]]
      =   names
        \ p=goo_retain/part[s]
        ^ row[path]
        > {./some key=_} p.edge [p.name]
        [p.name key]
-     < bound=_ (derived/source/bind[s] fields parts.map(names))
+     = outputs parts.map(names)
+       bind
+         > {./some plan=_} live (derived/source/bind[s] fields outputs)
+         | plan.source.bind fields outputs
+     < bound=_ bind
      = {* d=_ source=_} bound
        resolve (derived/definition/resolve d)
        input
@@ -471,16 +508,53 @@
          < after=_ (optional (earlier 1) p.after)
          < gates=_ p.gates.stream.traverse_maybe(input)
          < children=_ p.children.stream.traverse_maybe((earlier 0))
-         = watched reads.row.weld(children.row).stream
+         = shared reads.row.weld(children.row)
            slots children.row.map((\ port=derived/port port.node.dec))
+           listen=maybe[{\ s ^ list[derived/port]}]
+             > {./some plan=_} live (./some (\ model=s shared.stream))
+             = select plan.source.select
+               active plan.active.at(i)
+               key (\ k=path (? k.len k plan.source.whole))
+             < resolved=_ plan.slots.at(i).map(key).stream.traverse_maybe(input)
+             = ports resolved.row
+             | ./some
+             \ model=s
+             | shared.weld((active (select model)).map((\ j=nat ports.at(j)))).stream
+         < watched=_ listen
          | ./some (goo_retain/job[s] watched p.draw p.edge.is_some after gates slots)
      < bound_jobs=_ (list/range 0 parts.len).traverse_maybe(specialize)
      = jobs bound_jobs.row
        consumed (row/bind[goo_retain/job[s] nat] (\ j=_ j.children) jobs)
        roots (row/range 0 jobs.len).keep((\ i=nat (not (consumed.has i))))
-       run (goo_retain/prepare[s] source jobs roots)
-       attach (\ restore={\ str goo_paint/bounds ^ s} (goo_retain/program ./none (run restore)))
-     | ./some (goo_retain/factory[s] attach)
+       selector live.run((\ p=goo_retain/subscriptions[s] p.source.select))
+       run (goo_retain/prepare[s] source jobs roots selector)
+       attach
+         \ restore={\ str goo_paint/bounds ^ s}
+         ^ goo_retain/program
+         = previous
+             \ c=goo_retain/cache
+             ^ maybe[s]
+             | ./some (restore c.token c.area)
+         | goo_retain/program ./none (run previous restore)
+       with_record
+         \ owner=path restore={\ myth goo_paint/bounds ^ s}
+         ^ goo_retain/record_program
+         = previous
+             \ c=goo_retain/cache
+             ^ maybe[s]
+             < prior=_ c.record
+             | ./some (restore prior.state c.area)
+           refresh
+             \ old=maybe[goo_retain/cache] state=myth area=goo_paint/bounds
+             ^ maybe[goo_retain/cache]
+             = same=maybe[goo_retain/cache]
+                 < cached=_ old
+                 < prior=_ cached.record
+                 ? (equal prior.owner owner) old ./none
+             < frame=_ (run previous (\ unused=str bounds=goo_paint/bounds (restore state bounds)) same "" area)
+             | ./some (goo_retain/with_state owner state frame.inspection.scope.clock frame)
+         | goo_retain/record_program (./some owner) refresh
+     | ./some (goo_retain/factory[s] attach with_record)
    ' Each layer contributes its own typed input readers and paint jobs.
    ' Resolve paths and edges once, after the parent has joined the layers.
    + layer
@@ -493,6 +567,15 @@
      = inputs (row/bind[goo_retain/layer[s] derived/field[s]] (\ l=_ l.fields) layers)
        parts (row/bind[goo_retain/layer[s] goo_retain/part[s]] (\ l=_ l.parts) layers)
      | goo_retain/bind[s] fields.weld(inputs) parts restore
+   + record_compose
+     ! s
+     \ owner=path fields=row[derived/field[s]] layers=row[goo_retain/layer[s]] restore={\ myth goo_paint/bounds ^ s}
+     ^ maybe[goo_retain/record_program]
+     = inputs (row/bind[goo_retain/layer[s] derived/field[s]] (\ l=_ l.fields) layers)
+       parts (row/bind[goo_retain/layer[s] goo_retain/part[s]] (\ l=_ l.parts) layers)
+     < factory=_ (goo_retain/compile[s] fields.weld(inputs) parts)
+     = attach factory.with_record
+     | ./some (attach owner restore)
    + gated
      ' Every child watches the same switch. A closed layer drops its
      ' subscriptions to content, placement and any inherited layout edges.
@@ -544,7 +627,8 @@
    + prepare
      ! s
      \ source=derived/source[s] jobs=row[goo_retain/job[s]] roots=row[nat]
-       restore={\ str goo_paint/bounds ^ s} cached=maybe[goo_retain/cache]
+       selector=maybe[{\ s ^ myth}]
+       recover={\ goo_retain/cache ^ maybe[s]} restore={\ str goo_paint/bounds ^ s} cached=maybe[goo_retain/cache]
        token=str area=goo_paint/bounds
      ^ maybe[goo_retain/cache]
      ' Numeric node IDs belong to a particular published set of ports.
@@ -554,7 +638,13 @@
          > {./some prior=_} cached ./none
          ? (equal prior.inspection.names source.names) cached ./none
        model (restore token area)
-       previous=maybe[s] old.run((\ c=goo_retain/cache (restore c.token c.area)))
+       previous=maybe[s]
+         < last=_ old
+         | recover last
+       keep=bool
+         > {./some select=_} selector ./false
+         > {./some before=_} previous ./false
+         | equal (select before) (select model)
        empty (goo_retain/block row[json]/empty 0)
        scope=derived/scope old.run((\ c=goo_retain/cache c.inspection.scope)).fall(derived/scope/empty)
        seed=row[goo_paint/child] old.run((\ c=_ c.blocks)).fall(jobs.map((\ j=_ empty)))
@@ -581,19 +671,23 @@
                  ? (eq old.height block.height) blocks
                  | blocks.put_at i old.set_height(block.height)
              | ./done next (derived/present values)
-           visible
+           paint
              \ ignored=unit
              ^ derived/plan[row[goo_paint/child]]
-             | derived/watch[row[goo_paint/child]] job.reads
-             \ ignored=unit
              = kids job.children.map((\ n=nat blocks.at(n)))
              > {./some edge=_} job.after (finish (draw model 0 kids))
              | ./need edge
              \ top=maybe[nat]
              | finish (draw model top.fall(0) kids)
+           visible
+             \ ignored=unit
+             ^ derived/plan[row[goo_paint/child]]
+             ? (and keep job.gates.is_nil) (./keep (paint ./unit))
+             = listen job.reads
+             | derived/watch[row[goo_paint/child]] (listen model) paint
          ? job.gates.is_nil (visible ./unit)
          | goo_retain/guard job.gates visible (\ ignored=unit (finish empty))
-     < frame=_ (derived/refresh[s row[goo_paint/child]] source scope seed model build)
+     < frame=_ (derived/refresh_from[s row[goo_paint/child]] source previous scope seed model build)
      = items=row[json]
          ? (eq roots.len 1) frame.state.at(roots.at(0)).items
          > {./some last=_} old (goo_retain/flatten roots frame.state)
@@ -603,7 +697,7 @@
          = changed (\ i=nat (gt (derived/revision (derived/port i.inc 0) frame.scope) scope.clock))
          ? roots.any(changed) (goo_retain/flatten roots frame.state)
          last.items
-     | ./some (goo_retain/cache frame.state (derived/snapshot source.names frame.scope scope.clock) items token area row[goo_retain/shape]/empty ./none)
+     | ./some (goo_retain/cache frame.state (derived/snapshot source.names frame.scope scope.clock) items token area row[goo_retain/shape]/empty ./none ./none)
    + flatten
      \ roots=row[nat] blocks=row[goo_paint/child]
      ^ row[json]
@@ -633,7 +727,8 @@
    ' the previous measurement. Collection identities are independent of order.
    + section
      ! s
-     @ name=path prepare={\ s nat bool maybe[goo_retain/shape] ^ maybe[goo_retain/shape]}
+     @ name=path prepare={\ s nat bool maybe[goo_retain/shape] ^ maybe[goo_retain/shape]} slots=row[path]
+       active=maybe[goo_retain/interests]
    + measured
      ! s
      \ name=path read={\ s ^ nat} measure={\ s nat ^ goo_retain/fit[goo_paint/child]}
@@ -650,7 +745,47 @@
          ? valid prior
          = fresh (measure model width)
          | ./some (goo_retain/shape key width fresh.widths fresh.value ./none)
-     | goo_retain/section[s] name prepare
+     | goo_retain/section[s] name prepare row[path]/empty ./none
+   + watched
+     ' Advance a local revision only when an observed input changes.
+     ' Width changes still consult the last measurement interval.
+     ! s
+     \ name=path slots=row[path] measure={\ s nat ^ goo_retain/fit[goo_paint/child]}
+     ^ goo_retain/section[s]
+     =   prepare
+       \ model=s width=nat same=bool prior=maybe[goo_retain/shape]
+       ^ maybe[goo_retain/shape]
+       = key=nat
+           > {./some last=_} prior 1
+           ? same last.key last.key.inc
+         valid=bool
+           > {./some last=_} prior ./false
+           | and same (goo_retain/allows last.span width)
+       ? valid prior
+       ' Compare in the retained coordinate system. A stretched surface can
+       ' still be using its desktop measurement after a mobile resize.
+       = basis=nat
+           > {./some last=_} prior width
+           ? (goo_retain/allows last.span width) last.basis width
+         fresh (measure model basis)
+         matches=bool
+           > {./some last=_} prior ./false
+           | and (eq last.basis basis) (and (equal last.span fresh.widths) (equal last.child fresh.value))
+       ? matches prior
+       = result (? (eq width basis) fresh (measure model width))
+       | ./some (goo_retain/shape key width result.widths result.value ./none)
+     | goo_retain/section[s] name prepare slots ./none
+   + measure_at
+     {\ myth bool nat nat nat ^ goo_retain/fit[goo_paint/child]}
+   + measured_call
+     ! s
+     \ name=path select={\ s ^ myth} reader=derived/call[goo_retain/measure_at]
+     ^ goo_retain/section[s]
+     = draw reader.run
+       local (\ model=s width=nat (draw (select model) ./true 0 0 width))
+       slots (? (reader.slots.has row[iota]/empty) row[path]/empty reader.slots)
+       part (goo_retain/watched[s] name slots local)
+     | part.set_active (./some reader.active)
    ' A fixed collection specializes to one semantic output per key. This
    ' avoids a per-frame index and keeps each child addressable in Eden.
    + fixed
@@ -698,7 +833,7 @@
            | ./some (goo_retain/assembled width revision rows arrange)
          ? (and (eq width last.basis) (eq revision last.key)) prior
          | ./some (goo_retain/assembled width revision rows arrange)
-     | goo_retain/section[s] name prepare
+     | goo_retain/section[s] name prepare row[path]/empty ./none
    + assembled
      \ width=nat revision=nat rows=derived/children[goo_retain/member] arrange={\ nat row[goo_paint/child] ^ goo_paint/child}
      ^ goo_retain/shape
@@ -709,7 +844,7 @@
      @ read={\ s ^ nat} draw={\ s ^ row[json]}
    + sheet
      ! s
-     @ model=s token=str area=goo_paint/bounds shapes=row[goo_retain/shape]
+     @ model=s revision=nat area=goo_paint/bounds shapes=row[goo_retain/shape]
    + horizontal
      \ area=goo_paint/bounds
      ^ goo_paint/bounds
@@ -720,13 +855,81 @@
        viewport={\ goo_paint/bounds ^ goo_paint/bounds} watch=bool
        place={\ s goo_paint/bounds row[goo_retain/shape] ^ row[json]} overlay=maybe[goo_retain/overlay[s]]
      ^ maybe[goo_retain/program]
+     < layout=_ (goo_retain/responsive_plan[s] root minimum sections viewport watch place overlay)
+     = prepare layout.prepare
+       run
+         \ old=maybe[goo_retain/cache] text=str box=goo_paint/bounds
+         ^ maybe[goo_retain/cache]
+         = same old.run((\ c=goo_retain/cache (eq c.token text))).fall(./false)
+         | prepare old (restore text box) (\ i=nat same) text (str/to_atom text) box
+     | ./some (goo_retain/program ./none run)
+   + record_responsive
+     ! s
+     \ root=path minimum=nat sections=row[goo_retain/section[s]] restore={\ myth goo_paint/bounds ^ s}
+       viewport={\ goo_paint/bounds ^ goo_paint/bounds} watch=bool
+       place={\ s goo_paint/bounds row[goo_retain/shape] ^ row[json]} overlay=maybe[goo_retain/overlay[s]]
+     ^ maybe[goo_retain/record_program]
+     < layout=_ (goo_retain/responsive_plan[s] root minimum sections viewport watch place overlay)
+     = prepare layout.prepare
+       changes (grove_access/watch sections.map(\ sec=goo_retain/section[s] sec.slots))
+       run
+         \ old=maybe[goo_retain/cache] state=myth box=goo_paint/bounds
+         ^ maybe[goo_retain/cache]
+         = prior=maybe[goo_retain/record_continuation[goo_retain/cache]]
+             < c=_ old
+             < p=_ c.record
+             ? (equal root p.owner) c.record ./none
+           same prior.run((\ p=goo_retain/record_continuation[goo_retain/cache] (equal p.state state))).fall(./false)
+           revision prior.run((\ p=goo_retain/record_continuation[goo_retain/cache] (? same p.revision p.revision.inc))).fall(1)
+           edits=maybe[nat]
+             < p=_ prior
+             | changes p.state state
+           unchanged
+             \ i=nat
+             ^ bool
+             ? same ./true
+             = clean=bool
+                 > {./some bits=_} edits ./false
+                 | eq 0 (get_bit i bits)
+             ? clean ./true
+             > {./some before=_} prior ./false
+             = section sections.at(i)
+             > {./some active=_} section.active ./false
+             ? (not section.slots.len) ./false
+             ' A changed guard is itself an active input. Checking the
+             ' previous branch is sufficient even for simultaneous edits.
+             | (active before.state).all
+             \ j=nat
+             = key section.slots.at(j)
+             | equal before.state.lookup(key) state.lookup(key)
+         < frame=_ (prepare old (restore state box) unchanged "" revision box)
+         | ./some (goo_retain/with_state root state revision frame)
+     | ./some (goo_retain/record_program (./some root) run)
+   + with_state
+     \ owner=path state=myth revision=nat frame=goo_retain/cache
+     ^ goo_retain/cache
+     = passive
+         \ held=maybe[goo_retain/cache] m=myth b=goo_paint/bounds event=maybe[goo_retain/event]
+         ^ maybe[goo_retain/cache]
+         ./none
+       record (goo_retain/record_continuation[goo_retain/cache] owner state revision ./none passive)
+     | frame.set_record((./some record))
+   + responsive_layout
+     ! s
+     @ prepare={\ maybe[goo_retain/cache] s {\ nat ^ bool} str nat goo_paint/bounds ^ maybe[goo_retain/cache]}
+   + responsive_plan
+     ! s
+     \ root=path minimum=nat sections=row[goo_retain/section[s]]
+       viewport={\ goo_paint/bounds ^ goo_paint/bounds} watch=bool
+       place={\ s goo_paint/bounds row[goo_retain/shape] ^ row[json]} overlay=maybe[goo_retain/overlay[s]]
+     ^ maybe[goo_retain/responsive_layout[s]]
      = indices=row[nat] (row/range 0 sections.len)
        field derived/field/of[goo_retain/sheet[s]]
        area (goo_retain/bounds[goo_retain/sheet[s]] (\ sheet=goo_retain/sheet[s] sheet.area))
        state
          \ sheet=goo_retain/sheet[s]
          ^ nat
-         ? (or watch (lt sheet.area.w minimum)) (str/to_atom sheet.token) 0
+         ? (or watch (lt sheet.area.w minimum)) sheet.revision 0
        token (field root.snoc('state) state)
        inputs
          \ i=nat
@@ -763,16 +966,14 @@
        ports (? overlay.is_some fixed.snoc(root.snoc('anchor)) fixed)
        attach factory.attach
        run
-         \ old=maybe[goo_retain/cache] text=str box=goo_paint/bounds
+         \ old=maybe[goo_retain/cache] model=s same={\ nat ^ bool} text=str revision=nat box=goo_paint/bounds
          ^ maybe[goo_retain/cache]
-         = model (restore text box)
-           view (viewport box)
+         = view (viewport box)
            width view.w
            held=row[goo_retain/shape]
              > {./some c=_} old row[goo_retain/shape]/empty
              ? (not (eq c.shapes.len sections.len)) row[goo_retain/shape]/empty
              ? (equal c.inspection.names.at(0) ports) c.shapes row[goo_retain/shape]/empty
-           same old.run((\ c=goo_retain/cache (eq c.token text))).fall(./false)
            prepare
              \ i=nat
              ^ maybe[goo_retain/shape]
@@ -783,14 +984,14 @@
                  ? (lt held.at(i).basis minimum) ./none
                  | ./some held.at(i)
                build sections.at(i).prepare
-             | build model width same prior
+             | build model width (same i) prior
          < ready=_ indices.stream.traverse_maybe(prepare)
          = shapes ready.row
-           sheet (goo_retain/sheet[s] model text view shapes)
+           sheet (goo_retain/sheet[s] model revision view shapes)
            step (attach (\ ignored=str b=goo_paint/bounds sheet)).run
          < result=_ (step old text box)
          | ./some result.set_shapes(shapes)
-     | ./some (goo_retain/program ./none run)
+     | ./some (goo_retain/responsive_layout[s] run)
 
    ' A centered child and its full-width surround share one local row.
    ' Slots 0 and 1 are the child edges. Slots 2 and 3 are the outer edges.
@@ -882,7 +1083,7 @@
            = draw (\ t=str x=nat y=nat w=nat h=nat items)
              run (goo_retain/attach leaf draw).run
            | run previous result.token area
-         | ./some (goo_retain/cache row[goo_paint/child]/empty snapshot items result.token area row[goo_retain/shape]/empty ./none)
+         | ./some (goo_retain/cache row[goo_paint/child]/empty snapshot items result.token area row[goo_retain/shape]/empty ./none ./none)
      < cache=_ painted
      | ./some cache.set_continuation((./some next))
    + continued
@@ -916,16 +1117,90 @@
      ? (not (and (eq old.token token) (equal old.area area))) ./none
      = resume current.resume
      | resume prior token area (./some (goo_retain/event op id value))
+   ' The mounted record travels intact. Only its revision enters the numeric
+   ' dependency graph. Clips and edits can reuse the same frame without
+   ' serializing a record or retaining the previous continuation.
+   + record_surface
+     @ revision=nat area=goo_paint/bounds items=row[json]
+   + record_leaf
+     ^ maybe[goo_retain/factory[goo_retain/record_surface]]
+     = box (goo_retain/bounds[goo_retain/record_surface] (\ v=goo_retain/record_surface v.area))
+       state (derived/field/of[goo_retain/record_surface] '/gov/goo/component/state (\ v=goo_retain/record_surface v.revision))
+       inputs box.snoc(state)
+       paint (goo_retain/paint[goo_retain/record_surface] '/gov/goo/component/paint
+         inputs.map(\ f=derived/field[goo_retain/record_surface] f.key) (\ v=goo_retain/record_surface v.items))
+     | goo_retain/compile[goo_retain/record_surface] inputs [paint]
+   + record_output
+     ! c
+     @ state=c record=myth items=row[json] inspection=maybe[derived/snapshot]
+   + record_advance
+     ! c
+     \ owner=path listen={\ c ^ maybe[goo_retain/record_handlers]} leaf=goo_retain/factory[goo_retain/record_surface]
+       step={\ maybe[c] myth goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/record_output[c]]}
+       held=maybe[c] previous=maybe[goo_retain/cache] state=myth area=goo_paint/bounds event=maybe[goo_retain/event]
+     ^ maybe[goo_retain/cache]
+     < result=_ (step held state area event)
+     = revision=nat
+         > {./some old=_} previous 1
+         > {./some prior=_} old.record 1
+         ? (equal prior.state result.record) prior.revision prior.revision.inc
+       resume (goo_retain/record_advance[c] owner listen leaf step (./some result.state))
+       next (goo_retain/record_continuation[goo_retain/cache] owner result.record revision (listen result.state) resume)
+       painted=maybe[goo_retain/cache]
+         > {./some snapshot=_} result.inspection
+           = attach leaf.attach
+             restore (\ unused=str bounds=goo_paint/bounds (goo_retain/record_surface revision bounds result.items))
+             run (attach restore).run
+           | run previous "" area
+         | ./some (goo_retain/cache row[goo_paint/child]/empty snapshot result.items "" area row[goo_retain/shape]/empty ./none ./none)
+     < cache=_ painted
+     | ./some cache.set_record((./some next))
+   + record_continued
+     ! c
+     \ owner=path step={\ maybe[c] myth goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/record_output[c]]}
+     ^ maybe[goo_retain/record_program]
+     | goo_retain/record_listening[c] owner (\ state=c ./none) step
+   + record_listening
+     ! c
+     \ owner=path listen={\ c ^ maybe[goo_retain/record_handlers]}
+       step={\ maybe[c] myth goo_paint/bounds maybe[goo_retain/event] ^ maybe[goo_retain/record_output[c]]}
+     ^ maybe[goo_retain/record_program]
+     < leaf=_ goo_retain/record_leaf
+     = start (goo_retain/record_advance[c] owner listen leaf step ./none ./none)
+       run
+         \ prior=maybe[goo_retain/cache] state=myth area=goo_paint/bounds
+         ^ maybe[goo_retain/cache]
+         = fresh (start state area ./none)
+         > {./some old=_} prior fresh
+         > {./some current=_} old.record fresh
+         ? (not (equal owner current.owner)) fresh
+         ? (and (equal old.area area) (equal current.state state)) prior
+         = resume current.resume
+         | resume prior state area ./none
+     | ./some (goo_retain/record_program (./some owner) run)
+   + record_passive
+     \ prior=maybe[goo_retain/cache] state=myth area=goo_paint/bounds op=str id=str value=str
+     ^ maybe[goo_retain/cache]
+     < old=_ prior
+     < current=_ old.record
+     ? (not (and (equal old.area area) (equal current.state state))) ./none
+     = resume current.resume
+     | resume prior state area (./some (goo_retain/event op id value))
    ' A vertical layout has one semantic key per section. Its bottom edge
    ' is independent of paint. Parent height is never an implicit input.
    + band
      ! s
-     @ name=path read={\ s ^ nat} draw={\ s nat ^ goo_paint/child}
+     @ name=path inputs=row[derived/field[s]] draw={\ s nat ^ goo_paint/child}
      + of
        ! s
        \ name=path read={\ s ^ nat} draw={\ s nat ^ goo_paint/child}
        ^ goo_retain/band[s]
-       | goo_retain/band[s] name read draw
+       | goo_retain/band[s] name [(derived/field/of[s] name.snoc('input) read)] draw
+     + via
+       ! s a
+       \ select={\ s ^ a} name=path read={\ a ^ nat} draw={\ s nat ^ goo_paint/child}
+       ^ goo_retain/band[s]
+       | goo_retain/band[s] name [(derived/field/via[s a] select name.snoc('input) read)] draw
    + linear
      ! s
      \ bands=row[goo_retain/band[s]] model=s y=nat
@@ -936,28 +1211,27 @@
      = draw bands.at(i).draw
        child (draw model top)
      | _ i.inc child.height out.weld(child.items)
+   + record_sequence_with
+     ! s
+     \ owner=path bands=row[goo_retain/band[s]] area={\ s ^ goo_paint/bounds}
+       restore={\ myth goo_paint/bounds ^ s}
+       adjust=maybe[{\ nat s nat goo_retain/prior[s] ^ maybe[goo_paint/child]}]
+     ^ maybe[goo_retain/record_program]
+     | goo_retain/sequence[s] owner bands area restore adjust ./none
    + sequence
      ! s
-     \ bands=row[goo_retain/band[s]] area={\ s ^ goo_paint/bounds}
-       restore={\ str goo_paint/bounds ^ s}
-     ^ maybe[goo_retain/program]
-     | goo_retain/sequence_with[s] bands area restore ./none
-   + sequence_with
-     ! s
-     \ bands=row[goo_retain/band[s]] area={\ s ^ goo_paint/bounds}
-       restore={\ str goo_paint/bounds ^ s}
+     \ owner=path bands=row[goo_retain/band[s]] area={\ s ^ goo_paint/bounds}
+       restore={\ myth goo_paint/bounds ^ s}
        adjust=maybe[{\ nat s nat goo_retain/prior[s] ^ maybe[goo_paint/child]}]
-     ^ maybe[goo_retain/program]
-     =   field
-         \ b=goo_retain/band[s]
-         | derived/field/of[s] b.name.snoc('input) b.read
-       fields bands.map(field)
+       live=maybe[goo_retain/subscriptions[s]]
+     ^ maybe[goo_retain/record_program]
+     = fields (row/bind[goo_retain/band[s] derived/field[s]] (\ b=_ b.inputs) bands)
        section
          \ i=nat
          ^ goo_retain/part[s]
          = b bands.at(i)
            draw b.draw
-           use goo_retain/line.snoc(fields.at(i).key)
+           use goo_retain/line.weld(b.inputs.map((\ f=derived/field[s] f.key)))
            prev=maybe[path] (? i (./some bands.at(i.dec).name.snoc('bottom)) ./none)
            edge=maybe[path] (./some b.name.snoc('bottom))
            paint (\ m=s top=nat (draw m (? i top (area m).y)))
@@ -970,10 +1244,71 @@
              > {./some changed=_} (patch i m y prior) (draw m y)
              changed
          | goo_retain/incremental[s] b.name use update edge prev
-     | goo_retain/bind[s] (goo_retain/line_fields[s] area).weld(fields)
-       (row/range 0 bands.len).map(section) restore
+     < factory=_ (goo_retain/assemble[s] (goo_retain/line_fields[s] area).weld(fields) (row/range 0 bands.len).map(section) live)
+     = attach factory.with_record
+     | ./some (attach owner restore)
    + controls
-     @ area=goo_paint/bounds values=row[str]
+     @ area=goo_paint/bounds values=myth
+   + painter
+     {\ myth nat nat nat nat ^ row[json]}
+   + record_bounded
+     \ owner=path reader=derived/call[goo_retain/painter]
+     ^ maybe[goo_retain/record_program]
+     = fields (goo_retain/bounds[goo_retain/controls] (\ v=goo_retain/controls v.area))
+       live (goo_retain/observers[goo_retain/controls goo_retain/painter] owner (\ v=goo_retain/controls v.values) [reader])
+       draw reader.run
+       paint
+         \ v=goo_retain/controls
+         ^ row[json]
+         = b v.area
+         | draw v.values b.x b.y b.w b.h
+       part (goo_retain/paint[goo_retain/controls] '/gov/goo/component/paint goo_retain/box paint)
+     < factory=_ (goo_retain/assemble[goo_retain/controls] fields [part] (./some live))
+     = attach factory.with_record
+     | ./some (attach owner (\ m=myth b=goo_paint/bounds (goo_retain/controls b m)))
+   + draw_part
+     {\ myth goo_paint/bounds row[json] ^ row[json]}
+   + observed_part
+     @ name=path layout=row[path] child=maybe[path] painter=derived/call[goo_retain/draw_part]
+   + observed_parts
+     ' Layout inputs and edges between parts are explicit. Infer model
+     ' subscriptions from the same function that draws each part.
+     \ owner=path layers=row[goo_retain/observed_part]
+     ^ maybe[goo_retain/record_program]
+     = fields (goo_retain/bounds[goo_retain/controls] (\ v=goo_retain/controls v.area))
+       live (goo_retain/observers[goo_retain/controls goo_retain/draw_part] owner (\ v=goo_retain/controls v.values)
+         layers.map((\ layer=goo_retain/observed_part layer.painter)))
+       part
+         \ layer=goo_retain/observed_part
+         ^ goo_retain/part[goo_retain/controls]
+         = draw layer.painter.run
+           place (\ v=goo_retain/controls items=row[json] (draw v.values v.area items))
+         > {./some child=_} layer.child
+           | goo_retain/paint[goo_retain/controls] layer.name layer.layout (\ v=goo_retain/controls (place v row[json]/empty))
+         | goo_retain/place[goo_retain/controls] layer.name layer.layout child place
+     < factory=_ (goo_retain/assemble[goo_retain/controls] fields layers.map(part) (./some live))
+     = attach factory.with_record
+     | ./some (attach owner (\ m=myth b=goo_paint/bounds (goo_retain/controls b m)))
+   + strip_paint
+     {\ goo_paint/bounds nat ^ goo_paint/child}
+   + observed
+     @ name=path painter=derived/call[{\ myth ^ goo_retain/strip_paint}]
+     + band
+       \ section=goo_retain/observed
+       ^ goo_retain/band[goo_retain/controls]
+       = paint section.painter.run
+       | goo_retain/band[goo_retain/controls] section.name row[derived/field[goo_retain/controls]]/empty
+       \ model=goo_retain/controls top=nat
+       ' A flow consumes the line constraints. Height belongs to its parent.
+       | (paint model.values) model.area.set_h(0) top
+   + observed_sequence
+     \ owner=path sections=row[goo_retain/observed]
+       adjust=maybe[{\ nat goo_retain/controls nat goo_retain/prior[goo_retain/controls] ^ maybe[goo_paint/child]}]
+     ^ maybe[goo_retain/record_program]
+     = live (goo_retain/observers[goo_retain/controls {\ myth ^ goo_retain/strip_paint}] owner (\ v=goo_retain/controls v.values)
+               sections.map((\ b=goo_retain/observed b.painter)))
+     | goo_retain/sequence[goo_retain/controls] owner sections.map(goo_retain/observed/band)
+       (\ v=goo_retain/controls v.area) (\ m=myth area=goo_paint/bounds (goo_retain/controls area m)) adjust (./some live)
    ' A section sees its usable width and a local origin. The same painter
    ' receives absolute coordinates in flat, the independent reference path.
    + column
@@ -984,7 +1319,7 @@
        left (add area.x (div (sub area.w width) 2))
      | goo_paint/bounds left (add area.y top) width (sub area.h top)
    + form
-     @ area=goo_paint/bounds values=row[str] size=nat content=goo_paint/bounds
+     @ area=goo_paint/bounds values=myth size=nat content=goo_paint/bounds
        section={\ bool nat nat nat nat ^ goo_retain/fit[goo_paint/child]} overlay={\ unit ^ row[json]}
    + flat
      \ form=goo_retain/form count=nat

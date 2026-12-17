@@ -21,7 +21,7 @@ console.table((await app.describe()).controls)
 
 ## Typed components
 
-A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, full paint function, effects and an optional retained program. [Mounting and keyed children](../goo/README.md#retain-a-component-in-foil) describes how to keep a separate cache for each instance. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The heterogeneous gallery uses `goo_component/stored[t]` to adapt a typed definition to its existing string sessions.
+A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, full paint function, effects and an optional retained program. [Mounting and keyed children](../goo/README.md#retain-a-component-in-foil) describes how to keep a separate cache for each instance. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The gallery holds an immutable Shrine record (`myth`) per story. New components use `goo_catalog/record_page` or `record_line` and receive that record in update, paint and effect functions. See the [Files example](../goo/catalog_runtime.foil).
 
 Compare **All files** and **All layers** in the gallery. [All layers](../goo/mixed_checkbox_renderer.foil) tints the active indicators blue. The empty boxes stay white. The [component test](../goo/component_tests.foil) applies the same overlay to one of two copies of **All files**.
 
@@ -68,12 +68,70 @@ For a correctness check, compare the frame with
 
 Run `extras/mounts/goo/bin/petafab-gallery --page files` or open `?page=files` in the WASM gallery. Choose **Inspect** in the story header.
 
+### Inspect the component model
+
+Choose **Model** to see the mounted story's receiver. Each slot shows its declaring role. Select a slot to see both canonical paths. These come from [Grove declarations](../goo/models.grove) resolved through `#with` during publication. They are independent of which paint item you picked.
+
+- In **Files**, select **first · mixed**, toggle it to 0 and apply. The parent checkbox recomputes from the three children. Change another child, reopen **Model**, select **first** and revert. The sibling change survives.
+- In **Base Editor**, type a draft. Apply **state**, edit through the ordinary editor, then revert that slot. This discards the local copy and restores the draft. **draft · editing** instead masks just that field.
+- In **Effects**, override **depth · material**. The same value drives the control and the shadow calculations.
+
+Each receiver in [models.grove](../goo/models.grove) inherits the heading (`/sys/lede`) and the interaction gate (`enabled`). The inspector adds a **state** command to fork the current record. Only fields with an editing rule appear beside the common controls. An unlisted slot can still carry live data, such as an editor selection or a scroll anchor.
+
+#### How a read works
+
+Files uses `/o/1/3/gov/goo/overlay/3/goo/window/files`. [Shrine's resolver](../../../src/foil/namespace.foil) looks up case 1 of the definition at `/gov/goo/overlay` and applies its `felt` weft to the live input subtree at `/goo/window/files`. The root contains the base record and its `local` child holds just the validated replacements. Revert removes a local value. An empty string and zero are explicit replacements.
+
+The [window reader](../goo/models.foil) supplies these two pages through a scoped namespace reader. The same path resolves against each window's own model. No global namespace publication or persistent write occurs. Edits target the window's source data. The derived `/o` address is read-only. For a state fork, the lens resolves the window checkpoint before applying field overrides. Edits made to unmasked fields flow back through the component's own reducer. Paint variant pins remain separate.
+
+#### Publishing a field
+
+```grove
+files =
+  @role
+  #with ; ;/mixed
+  #meta ;
+    ;/first: "1"
+    ;/second: "1"
+    ;/third: "1"
+
+"/files" =
+  @tree
+  ;/first: "1"
+  ;/second: "0"
+  ;/third: "0"
+```
+
+A role name follows the story ID with dashes and slashes replaced by underscores. Here the three slots come from `mixed`. The `@tree` provides initial values. The numbers in `#meta` are inclusive upper bounds. Use `text`, `bool`, `otp` or a closed set such as `48px|Large|Medium|Small|XSmall` for other editors. Metadata never specifies storage offsets.
+
+[Publication](../goo/host/export.rvr) compiles the role schemas, contracts and template with the Grove backend. [Goo](../goo/roles.foil) checks declaration order and validates each initial record before binding it to a story. The catalog publishes the owner of each inherited field and the editing rules with the pin. Ordinary frames use the resident record. A direct reducer reads `card.field_text('/gov/goo/models/first)` and changes one slot with `goo_models/write`.
+
+The [session checkpoint](../goo/catalog.foil) records each modified story by slug and saves only its differences from the published seed. Each difference names a slot by its canonical path. Removing the last edit drops that story from the checkpoint. Replaying a checkpoint uses the current seed for omitted fields. A checkpoint does not preserve a historical version of the gallery.
+
+Use `record_page` or `record_line` for compound models. The single-value constructors bind one text field at publication. Both the inspector's whole-state fork and the session loader read named slots. Legacy positional `catalog:+` sessions reset to the initial state. To preserve one, load it in the previous build and save a named `catalog:@` checkpoint before upgrading.
+
+The retained stage can reuse effective content on view and resize. Its public token still identifies the original state and layer. Edits go through full dispatch. Heading, interaction gate and paint overrides use full preparation when they change the chrome or controls. The inspector itself also uses full preparation.
+
+### Inspect a paint part
+
 1. Click the edge of the **All files** checkbox in either preview. If you hit the mark, press **‹** to select the indicator underneath. **‹** and **›** traverse the prepared paint order. The property button cycles through available color channels.
 2. Pick a swatch or enter a six-digit hex color starting with `#`. **Original** and **Preview** share the current story state. The [Foil inspector](../goo/inspector.foil) routes clicks to the picker and suppresses story effects during preview.
-3. **Apply** replaces the active edit for this story. **Cancel** drops the draft. **Reset** clears the applied edit and keeps the story state. Uncheck the box and check it again. The tint applies only while the original color matches.
+3. **Apply** commits just the selected property to this window's session. Reopen **Inspect**, choose **Radius**, type `0` and apply again. The tint remains. Uncheck the box and check it again. The tint applies only while the original color matches. **Revert** removes one property. **Cancel** discards the preview. **Reset** clears this story's edits and theme override without resetting the component state.
 4. **Copy pin** and **Save pin** export the draft without applying it. To reopen in a fresh session, open the same story, paste the copied text or the contents of `variant.goo` into the pin field, then choose **Load** and **Apply**.
 
-The [variant API](../goo/variant.foil) stores a `pin[goo_variant/edit]`. The file is a portable text encoding of its data. It contains the format version, story, item ID, color channel, original color and replacement. The gallery does not write to the Enki bundle store. Reconstructing the pin in a writable Foil runtime produces the same `PinHash`, as checked by [the Foil tests](../goo/component_tests.foil). A mismatched story, missing or ambiguous item, or changed source color leaves the paint alone.
+The inspector shows the selected paint ID, bounds and, where available, its owning control and binding. A palette path starts at the winning source and continues through the lower priority layers it shadows. This describes the surface palette. Individual paints can also use literal colors. A tagged radius exposes the corresponding corner slot. **Use app** inherits application styling and direction. **Isolate** uses local defaults. Both switches take effect immediately and close the inspector.
+
+Declare a decorative text child with `(goo_component/optional_part owner "label" item)` to let the user **Hide** it. Try this on the All files label. The owner keeps its layout, accessible name and interaction. Reopen the inspector and **Revert** to restore the label. The original pane always remains available as a picker. Hidden paint does not remove children from the application model.
+
+The slot buttons pair each editable property with its declaring Grove role. In **Files**, select the indicator. `fill · surface` comes through `part → control → surface`. Select **lede · labelled**, type a caption and choose **Apply**. The caption and accessible name change together. The check state stays put. Try this on an existing draft in **Base Editor** too. **Reset** removes the story's overrides.
+
+Every gallery story mounts the same [Grove edit view](../goo/controls.grove) over its prepared parts. The [publisher](../goo/roles.foil) takes the receiver from `#on`, walks `#with` and keeps only declared fields with matching lowered `input` controls. The receiver belongs to the part, not the story's private state. Adding a story requires no inspector registration. Palette origin is a separate question from slot ownership.
+
+The picker projects only values present on the selected part with a supported codec. A label requires one unambiguous optional caption linked to the owning control. A saved override must still match the story, unique target, field and original value. These window-local overlays do not mutate a published role, replace reducers or grant access to the entire model. See [the Eden example](../petafab-card/README.md) for application record views.
+
+`node extras/mounts/goo/wasm/enki-test.mjs "$output/wasm" --all` enumerates the gallery, exercises preview, apply and revert on each story and checks that reverting restores the exact state token.
+
+The [variant API](../goo/variant.foil) stores a `pin[goo_variant/edit]`. The file is a portable text encoding of its data. It contains the format version, story, item ID, property, original value and replacement. The gallery does not write to the Enki bundle store. Reconstructing the pin in a writable Foil runtime produces the same `PinHash`, as checked by [the Foil tests](../goo/component_tests.foil). A mismatched story, missing or ambiguous item, or changed source value leaves the paint alone.
 
 Use a variant on an existing typed definition before mounting it. This example imports `goo_app/variant` and `goo_app/base_fields`.
 

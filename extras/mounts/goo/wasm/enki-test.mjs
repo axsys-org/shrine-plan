@@ -319,6 +319,10 @@ try {
     assert.equal(view.rtl,true);
     assert.equal(view.palette,11);
     assert.deepEqual(view.style.find(d=>d.slot==='/surface/palette').reads,['/local/palette','/application/palette']);
+    const palette = projection => projection.origins.find(d => d.slot === '/surface/palette');
+    assert.equal(palette(view).winner, '/application/palette');
+    assert.deepEqual(palette(view).waiting, ['/local/palette']);
+    assert.deepEqual(palette(view).shadowed, ['/defaults/palette']);
     // Translating a mirrored viewport must keep the mounted cells. Compare
     // the warm path with Foil's absolute layout, including reversed motion.
     const oracle=createGalleryInstance({...program,query:undefined},'catalog',undefined,'component/theme');
@@ -341,6 +345,8 @@ try {
     go('base/dialog');
     const reset=app.dependencies('projection');
     assert.equal(reset.localReset,true);
+    assert.equal(palette(reset).winner, '/local/palette');
+    assert.deepEqual(palette(reset).shadowed, ['/application/palette','/defaults/palette']);
     assert.deepEqual(reset.style.find(d=>d.slot==='/surface/palette').reads,['/local/palette']);
   }
   // Interleave full projection calls with updates. This exercises both GC
@@ -365,6 +371,154 @@ try {
     }
     assert.equal(new Set(pages).size,pages.length);
     assert.ok(pages.length>=148);
+  }
+  // Pick a real component part. Compare full controls on both sides so
+  // retained overscan cannot appear as a change to application state.
+  function checkInheritedEdit(retained,page) {
+    const vp={width:1220,height:1000};
+    const send=(op='view',id='',value='')=>retained.prepare(vp,op,id,value);
+    const click=id=>send('activate',id);
+    const item=(s,id)=>s.items.find(n=>n.id===id);
+    const projected=()=>program.project(retained.stage.state.token,'view','','',String(vp.width),String(vp.height)).scene;
+    let original=send();
+    if(page==='base/calendar') original=send('clock-date','base-form/calendar','2026-12-17');
+    const source=projected();
+    const state=s=>s.items.filter(n=>n.action && !n.id.startsWith('catalog/')).map(n=>[n.id,n.value,n.checked,n.enabled]);
+    const values=state(source);
+    const token=retained.stage.state.token;
+    const open=click('catalog/inspect');
+    const picks=open.items.filter(n=>n.id?.startsWith('pick/source/'));
+    assert.equal(new Set(picks.map(n=>n.id)).size,picks.length,page+' unique inspector bindings');
+    const pick=picks.find(n=>item(original,n.id.slice(12)));
+    assert.ok(pick,page+' has a mounted receiver');
+    const id=pick.id.slice(12);
+    const selected=click(pick.bindingId ?? 'pick/'+id);
+    const slot=selected.items.find(n=>n.id?.startsWith('catalog/slot/') && /surface|control/.test(n.label) && !n.id.endsWith('/radius'));
+    assert.ok(slot,page+' inherited paint');
+    click(slot.id);
+    const key=slot.id.split('/').at(-1);
+    const old=item(source,id)[key];
+    const color=old==='#5856d6'?'#007aff':'#5856d6';
+    click('catalog/paint/color/'+color);
+    assert.equal(item(projected(),'variant/'+id)?.[key],color,page+' preview '+id);
+    click('catalog/paint/apply');
+    const applied=projected();
+    assert.equal(item(applied,id)?.[key],color,page+' applied '+id);
+    assert.deepEqual(state(applied),values,page+' state');
+    click('catalog/inspect');
+    click('catalog/paint/unset');
+    const restored=projected();
+    assert.equal(item(restored,id)?.[key],old,page+' restore '+id);
+    assert.deepEqual(state(restored),values,page+' restored state');
+    assert.equal(retained.stage.state.token,token,page+' exact state after revert');
+    const tool='catalog/paint/';
+    const model=key=>{
+      click('catalog/inspect');
+      click(tool+'model');
+      const slot=tool+'model/gov/goo/models/'+key;
+      const scene=click(slot);
+      assert.ok(item(scene,slot),page+' mounted model slot '+key);
+      return scene;
+    };
+    const resizeOverride=()=>{
+      let captured=retained.stage.state.token;
+      for(const width of [1001,1002,vp.width]){
+        const view=retained.prepare({...vp,width});
+        // A first view can expand an implicit default inside the fork.
+        const {state:next,scene:oracle}=program.project(captured,'view','','',String(width),String(vp.height));
+        assert.equal(retained.stage.state.token,next,page+' preserved base and overrides');
+        captured=next;
+        const byId=new Map(view.items.map(n=>[n.id,n]));
+        for(const n of oracle.items.filter(n=>n.action)){
+          const actual=byId.get(n.id);
+          assert.ok(actual,page+' missing '+n.id);
+          for(const k of ['x','y','w','h','value','checked'])
+            if(k in actual) assert.deepEqual(actual[k],n[k],page+' '+n.id+' '+k);
+        }
+      }
+    };
+    model('state');
+    click(tool+'apply');
+    if(page==='component/data-table'||page==='base/editor') resizeOverride();
+    if(page==='base/editor'){
+      send('input','base-form/editor','forked draft');
+      assert.equal(item(projected(),'base-form/editor').value,'forked draft');
+    }
+    model('state');
+    click(tool+'unset');
+    assert.equal(retained.stage.state.token,token,page+' model revert');
+    model('enabled');
+    click(tool+'toggle');
+    click(tool+'apply');
+    assert.deepEqual(state(projected()),[],page+' disabled');
+    model('enabled');
+    click(tool+'unset');
+    assert.equal(retained.stage.state.token,token,page+' enabled revert');
+    // Observe the actual mounted controls, independently of inspector readback.
+    const binding={
+      'component/input':['draft','component-field/input/default','value'],
+      'component/message-scroller':['draft','thread/main/input','value'],
+      'component/toolbar':['filter','component/toolbar/market','value'],
+      'base/getting-started':['caption','getting-started/save','label'],
+    }[page];
+    if(binding){
+      const [field,id,key]=binding;
+      model(field);
+      send('input',tool+'model-input','Grove edit');
+      click(tool+'apply');
+      assert.equal(item(projected(),id)[key],'Grove edit',page);
+      model(field);
+      click(tool+'unset');
+      assert.equal(retained.stage.state.token,token,page+' restore');
+    }
+    if(page==='component/data-table'){
+      model('density');
+      click(tool+'toggle');
+      click(tool+'apply');
+      assert.equal(item(projected(),'component/data-table/size').label,'Size: Small');
+      resizeOverride();
+      model('density');
+      click(tool+'unset');
+      assert.equal(retained.stage.state.token,token,page+' density restore');
+    }
+    if(page==='files'){
+      const parent=()=>item(projected(),'component-choice/checkbox/all-files').value;
+      model('first');
+      const inspected=projected();
+      const owner=item(inspected,tool+'model/owner');
+      assert.match(owner.lines[0].text,/\/first.*\/mixed$/);
+      assert.equal(inspected.contentViewport.y,item(inspected,tool+'model/bar').h);
+      assert.ok(item(inspected,'title').y>=inspected.contentViewport.y);
+      click(tool+'toggle');
+      click(tool+'apply');
+      resizeOverride();
+      assert.equal(parent(),'false');
+      send('input','Cargo.toml','true');
+      const child=name=>item(projected(),'component-choice/checkbox/'+name).value;
+      assert.equal(child('Cargo.toml'),'true');
+      assert.equal(child('README.md'),'false');
+      model('first');
+      click(tool+'unset');
+      assert.equal(parent(),'mixed');
+      assert.equal(child('Cargo.toml'),'true');
+      assert.equal(child('README.md'),'true');
+    }
+    if(page==='effects'){
+      model('angle');
+      send('input',tool+'model-input','17');
+      click(tool+'apply');
+      model('depth');
+      send('input',tool+'model-input','27');
+      click(tool+'apply');
+      resizeOverride();
+      assert.equal(item(projected(),'fx/depth').value,'27');
+      model('depth');
+      click(tool+'unset');
+      assert.equal(item(projected(),'fx/angle').value,'17');
+      model('angle');
+      click(tool+'unset');
+      assert.equal(retained.stage.state.token,token,page+' inherited material revert');
+    }
   }
   for (const page of pages) {
     const retained=createGalleryInstance({...program,frame},'catalog',undefined,page);
@@ -460,6 +614,7 @@ try {
           assert.deepEqual(node[key],expected.items[i][key],page+' '+width+' '+i+' '+key);
       }
     }
+    if (process.argv.includes('--all')) checkInheritedEdit(retained,page);
   }
   console.log(pages.length, 'mounted stories match full Foil projection');
 } finally {

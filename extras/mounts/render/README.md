@@ -712,6 +712,7 @@ The terminal accepts one Eden expression per line. Try
 
 ```foil
 (material/effects eden "/materials/steel")
+(material/origins eden "/materials/steel")
 (shared/edit eden (shared/read eden "/materials/steel") "frost" 980)
 (shared/edit eden (shared/read eden "/materials/steel") "refraction" 200)
 ```

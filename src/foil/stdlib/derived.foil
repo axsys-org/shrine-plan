@@ -56,6 +56,30 @@
      | now.keys.keep (\ k=nat (ne (now.gut k 0) 3))
    + port
      @ node=nat slot=nat
+   + call
+     ' Explicit retention boundary. An ordinal in active indexes slots.
+     ' The empty path represents an opaque read of the whole immutable card.
+    !! f
+     @ run=f slots=row[path] active={\ myth ^ row[nat]}
+     + dependencies
+       \ card=myth reader=derived/call[f]
+       ^ row[path]
+       = active reader.active
+       | (active card).map (\ i=nat reader.slots.at(i))
+   + capture
+     ' The first remaining argument is the observed record. The owner
+     ' supplies and invalidates the other arguments independently.
+     ! f
+     \ run=f
+     ^ derived/call[f]
+     | derived/call[f] run [row[iota]/empty] (\ card=myth [0])
+   + observe
+     ' Foil can specialize a direct call at publication. Higher-order
+     ' calls and compilers without that pass still have safe semantics.
+     ! a
+     \ run={\ myth ^ a}
+     ^ derived/call[{\ myth ^ a}]
+     | derived/call[{\ myth ^ a}] run [row[iota]/empty] (\ card=myth [0])
    + schema
      ' A path identifies one property, even with multiple segments.
      ' Bind once. The order is private to this definition version.
@@ -97,15 +121,24 @@
    + field
      ' Declare a name and its projection together, before assigning ports.
      ! s
-     @ key=path read={\ s ^ nat}
+     @ key=path read={\ s ^ nat} same={\ s s ^ bool}
      + of
        ! s
        \ key=path read={\ s ^ nat}
        ^ derived/field[s]
-       | derived/field[s] key read
+       | derived/field[s] key read (\ old=s next=s ./false)
+     + via
+       ' The expensive reader only sees the selected immutable value.
+       ' Its input is also the complete validity condition for its result.
+       ! s a
+       \ select={\ s ^ a} key=path read={\ a ^ nat}
+       ^ derived/field[s]
+       = same (\ old=s next=s (equal[a] (select old) (select next)))
+       | derived/field[s] key (\ v=s (read (select v))) same
    + source
      ! s
-     @ names=row[row[path]] project={\ s ^ row[maybe[nat]]}
+     @ names=row[row[path]] project={\ s nat ^ row[maybe[nat]]}
+       reuse={\ s s row[maybe[nat]] ^ row[maybe[nat]]}
      + bind
        ' Only the factory needs the definition index. Retain the typed
        ' readers in that same order and the names for inspection.
@@ -116,12 +149,23 @@
          readers fields.map(\ f=_ f.read)
        < d=_ (derived/definition/bind names.weld(outputs))
        =   project
-         \ input=s
+         \ input=s epoch=nat
          ^ row[maybe[nat]]
          | readers.map
          \ read=_
          | ./some (read input)
-       | ./some (* d (derived/source[s] d.names project))
+       = ids (row/range 0 fields.len)
+         reuse
+           \ prior=s input=s values=row[maybe[nat]]
+           ^ row[maybe[nat]]
+           | ids.map
+           \ i=nat
+           = f fields.at(i)
+             read f.read
+             same f.same
+           ? (and values.at(i).is_some (same prior input)) values.at(i)
+           | ./some (read input)
+       | ./some (* d (derived/source[s] d.names project reuse))
    + observation
      @ reads=row[derived/port] outputs=row[maybe[nat]]
        revisions=row[nat]
@@ -286,7 +330,7 @@
      | mop/empty
    + plan
      ! t
-     & ,/done[t] ,/need[t] ,/fail
+     & ,/done[t] ,/need[t] ,/fail ,/keep[t]
      + done
        ! t
        @ state=t outputs=row[maybe[nat]]
@@ -295,6 +339,11 @@
        @ key=derived/port next={\ maybe[nat] ^ derived/plan[t]}
      + fail
        @
+     + keep
+       ' Carry the previous subscriptions when their deciding input is
+       ' unchanged. Subsequent needs still fetch current values.
+       ! t
+       @ next=derived/plan[t]
    + overlay
      ' Highest priority first. An absent override stays subscribed. Stop
      ' at the first present value, including zero.
@@ -330,6 +379,9 @@
        > ./fail ./none
        > {./done after=_ values=_}
          | ./some (* after values (? (eq used seen.len) seen seen.take(used)))
+       > {./keep next=_}
+         ? used ./none
+         | _ next prior prior.len
        > {./need key=_ next=_}
          ? (ge key.node id) ./none
          ' Keep the previous read row while the ordered trace agrees.
@@ -450,10 +502,24 @@
      \ source=derived/source[s] scope=derived/scope state=t input=s
        build={\ nat t ^ derived/plan[t]}
      ^ maybe[derived/frame[t]]
-     = names   source.names
-       project source.project
-       values  (project input)
+     | derived/refresh_from[s t] source ./none scope state input build
+   + refresh_from
+     ' The caller already owns the previous input for this scope. Reuse
+     ' node zero directly, without retaining an input or a second cache.
+     ! s t
+     \ source=derived/source[s] previous=maybe[s] scope=derived/scope state=t input=s
+       build={\ nat t ^ derived/plan[t]}
+     ^ maybe[derived/frame[t]]
+     = names source.names
      ? (not names.len) ./none
+     = cold source.project
+       project (\ v=s (cold v scope.clock.inc))
+       values=row[maybe[nat]]
+         > {./some prior=_} previous (project input)
+         > {./some node=_} scope.nodes.get(0) (project input)
+         ? (not (eq node.outputs.len names.at(0).len)) (project input)
+         = reuse source.reuse
+         | reuse prior input node.outputs
      ? (not (eq values.len names.at(0).len)) ./none
      = empty=mop[nat derived/edit lt] (mop/empty)
      =   start

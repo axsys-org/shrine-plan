@@ -969,14 +969,148 @@ For editable paragraphs, pass `"textarea"` to `goo_field/editor`. The native
 driver selects its multiline layout from the item kind. Set `documentNoWrap`
 to preserve explicit line breaks with horizontal scrolling.
 
+### Reduce a Grove record
+
+Declare the role, inherited fields, initial values and inspector permissions
+in [Grove](models.grove). A record reducer receives the effective `myth` for
+one event. Read the slots needed for that branch and return the record with
+only those edits. The inspector resolves its local changes through Shrine's
+[`/o` lens](models.foil) and restores masked base values after the reducer
+runs. An ordinary typed field grants no inspector permissions.
+
+A role selects its [Grove codecs](../codecs/value_codecs.grove). Read
+the underlying value with `card.field_text(slot)`, `card.nat_at(slot 0)` or
+`card.bool_at(slot .false)`. Grove shares the base text reader behind one
+compiled law. Missing and non-text fields return the empty string.
+For read/write access use a
+[Grove field](../../../src/foil/stdlib/runtime/grove/access.foil).
+
+| Role type | Record value | Field |
+| --- | --- | --- |
+| `text` | `pails/t` | `grove_access/text` |
+| `natural` | `pails/n` | `grove_access/number` |
+| `boolean` | `pails/b` | `grove_access/flag` |
+| `naturals` | `pails/ns` | `grove_access/numbers` |
+
+For example, the following Foil clears an open menu and advances the scroll
+offset without decoding the rest of a table.
+
+```foil
+  + advance
+    \ card=myth pixels=nat
+    ^ myth
+    = y (grove_access/number '/gov/goo/models/scrollY)
+      menu (grove_access/text '/gov/goo/models/menu)
+    | grove_access/edit card [menu.change("") y.change((add y.get(card) pixels))]
+```
+
+Use `y.set(value card)` for a single write. Changes in a batch apply in
+order. The last write wins when two target the same slot. A field can
+also use a generated Grove role's typed `extract` and `put` functions.
+`through` composes a reader and writer with an existing field. A failed
+read uses the field's fallback without changing the record. Use
+`separated` only for values that cannot contain the separator. Use
+`goo_models/bank` for nested, length-prefixed strings.
+
+For `numbers`, pass an empty default row for arbitrary lengths. A nonempty
+default defines a fixed length. Writing the default stores the empty row.
+A missing or differently sized bank reads back as the default. Use the
+declared codec when writing. The projection reader checks the brand but
+does not check which role owns a slot. The seed supplies the brand when
+replaying earlier decimal and delimited values from a checkpoint.
+
+### Retain a field projection
+
+The standard slot readers and Grove fields share `myth/lookup`. It
+compares whole paths, including each segment's brand. It follows the
+ordered tree down to a small subtree and checks at most 16 keys there
+without comparing their order. This needs no secondary index. The
+ordinary `mop/get` still works on the same record.
+
+Use `grove_access/retain` to reuse a field's interpretation, or
+`grove_access/project` to reuse a calculation on that interpretation.
+The following Foil retains a table's measured column widths.
+
+```foil
+    = held (grove_access/project[row[nat] goo_stocks/measures]
+              goo_stocks/widths goo_stocks/measure card)
+      next held.refresh(edited)
+    | next.value.left
+```
+
+A projection stores its reader, slot, last observed pail and result.
+Keep it in the mounted component's cache and pass the current effective
+record to `refresh`. Unrelated edits keep the result. Removing a slot
+invokes the reader's fallback. Dropping the cache releases the projection.
+Construct a new one if the reader, fallback or captured parameters change.
+For a calculation that reads several slots, compose individual projections
+or use `derived` so that every dependency participates in invalidation.
+
+[Data Table](styled_stocks.foil) retains measurements, option flags and
+column order independently. Even when a selection changes and the cell
+painter needs replacing, these projections can survive. Rank lookup uses
+the numeric row directly. [Combobox](styled_combobox.foil) keeps its
+offset and reveal flag typed and reads just the open slot for popup
+visibility.
+
+The resident catalog also keeps the text encoding of changed numeric rows
+in its private frame. Scrolling after sorting can then reuse the rank
+string. The reader depends only on the slot and its pail. Each checkpoint
+rebuilds the set of live projections, so reverting the last change drops
+the cached spelling. A cold encode starts empty and produces the same
+token. Serialization and UI state have separate lifetimes.
+
+The portable and resident entry points share a single immutable catalog
+pin. Each mounted window owns its own session, projections and overrides.
+
 ### Retained input
 
-[Styled Input](styled_inputs.foil) keeps its 31 initial field values in Foil.
-For a form with a stable slot order, [`goo_form/draft`](base_choices.foil)
-writes only values that differ from the defaults, including explicit clears.
-`goo_form/read_draft` restores the form and accepts the previous full rows.
+[Styled Input](styled_inputs.foil) gives each of its 31 fields a slot in
+[the Grove model](models.grove). The `component_input` tree supplies initial
+values. An edit writes the field and focus into the current `myth`. An email
+edit also updates the disabled mirror. Clearing a nonempty default writes
+an explicit empty string. Moving through the size menu updates its cursor
+independently of the chosen size.
 
-Treat a catalog token as opaque. For dense fields and undo history,
+Use `goo_catalog/record_page` when paint depends on both dimensions,
+`record_line` when it ignores height, and `record_popup` to consume height
+only while an overlay is visible. Pass the painter as
+`(derived/capture[goo_retain/painter] draw)`. The same function paints
+the full reference and supplies the retained program's model reads.
+`goo_retain/record_responsive` reuses measurements until a section's inputs
+or width constraints change. Input binds each section's field paths at
+publication. Its focused caption and size menu have separate dependencies.
+For [Textarea](styled_jz_textarea.foil) and [Questionnaire](styled_jz_questionnaire.foil),
+`measured_call` infers the paths from the section's measurement function.
+For a dynamic collection like Input, `watched` takes the field paths from
+the controls themselves. A shared field can affect several sections. If a
+new measurement at the same width produces equal content and constraints,
+the section keeps its existing child and revision. Use `measured` for a
+custom equivalence rule.
+`grove_access/watch` indexes those paths once. It compares the previous and
+current immutable records, skipping equal subtrees. A change wakes each
+interested reader once. Leave the watch empty for a dynamic dependency
+such as the focused caption. Changes to the record's key set or tree shape
+force a full read. Width validity still applies when no field changed.
+
+Treat the session token as opaque. [The checkpoint](models.foil) stores
+the story ID and changed slot paths relative to the published seed.
+Saving skips unchanged branches of the persistent record. Replaying a
+checkpoint looks up the slots by name and rejects unknown fields.
+The inspector's whole-state fork uses the same path/value pairs and includes
+explicit empty values. Reordering role declarations leaves both kinds of
+checkpoint readable. A legacy positional `catalog:+` session opens at the
+initial state. Save a named `catalog:@` checkpoint with the previous build
+before upgrading if you need to carry an old session forward.
+
+Keep edits on the supplied record so other fields survive. A leaf that operates on a
+single text value can still use `line` or `page`. At publication
+`bind_story` resolves the role's sole field and rejects compound roles on
+that path. A retained event handler must match both its owner and its
+observed record. Changing a slot through the inspector therefore invalidates
+a stale handler even when the viewport is unchanged.
+
+For nested payloads such as message bodies and undo history,
 `goo_form/pack` prefixes a sequence of netstrings with `~`. Lengths count UTF-8
 bytes. Each enclosing form can skip a nested document by length without
 escaping the document again. `goo_form/strings` also reads earlier JSON arrays.
@@ -984,13 +1118,13 @@ Use `goo_form/unpack` with defaults when a component has a fixed number of field
 
 The story sets `inputPatch` on fields whose edits can
 often reuse the current layout. The native gallery asks for `input-patch`.
-[The catalog](catalog.foil) runs the ordinary `input` reducer once, then calls
-the story's effects function with the new token, `input-patch`, binding ID
-and previous token. The story can return one `changes` array containing
+[The catalog](catalog.foil) runs the ordinary `input` reducer once. A callback
+registered with `goo_catalog/record_patch` receives the previous record,
+the new record and the binding ID. It can return one `changes` array containing
 `{id, value}` for inputs and `{id, text}` for single-line captions. Include
 every dependent item. The renderer only applies those writes.
 
-Return an empty effects row whenever an edit needs new geometry, bindings
+Return an empty row whenever an edit needs new geometry, bindings
 or other effects. The catalog then prepares the whole scene from the same
 new state. Showing or removing a clear button takes this path. Inspection,
 saved paint variants and ordinary browser input also use full preparation.
@@ -1329,10 +1463,70 @@ replaces the suffix and updates subscriptions even if the output stays
 equal. Only changed output values wake downstream consumers. Explicit
 publishes and removals take precedence over those wakeups.
 
-Choose the input path by the size of the edit. `refresh` calls every
-declared reader. `run` accepts just the edited producers and follows
-their subscribers. The index is sparse, so a high node ID doesn't
-reserve space for the IDs below it.
+### Observe a pure record computation
+
+Mark the computation that is worth retaining. Its body uses ordinary
+Foil reads. This example uses the same boundary as [Tabs](styled_jz_tabs.foil).
+
+```foil
+ + label
+   \ m=myth
+   ^ str
+   ? m.bool_at('/enabled ./false) m.txt_at('/title) "Disabled"
+ + observed_label
+   ^ derived/call[{\ myth ^ str}]
+   | derived/observe[str] label
+```
+
+The compiler examines the typed body of a direct `derived/observe` call.
+`reader.slots` describes possible keys. `reader.dependencies(card)` gives
+the current paths for inspection. While disabled only `/enabled` is live.
+Enabling the label reads the latest title. At run time `reader.active`
+returns local ordinals. Resolve them to the owning graph's ports once
+at publication. The [standard library example](../../../src/foil/tests/derived.foil)
+shows how to do this for a single reader. Calling `reader.run` directly
+always computes the result. A mounted scope owns the retained result.
+
+For a column, give each `goo_retain/observed` a stable section name
+and a reader returning a `goo_retain/strip_paint`. Pass the sections to
+`goo_retain/observed_sequence`. Goo joins the slot names, watches the
+effective Grove record, and supplies the column's x, y, width and the
+preceding bottom edge. Parent height is unavailable to a strip.
+Each distinct slot has one revision shared by all its readers. A resize
+with the same record can carry the subscriptions forward while reading
+the new layout edges. The full projection runs the same painters directly.
+
+The [compiler pass](../../../src/reaver/foil-observe.rvr) follows direct
+slot reads, local aliases and up to four levels of fully applied helpers,
+including imports whose typed definitions are available. It generates a
+small companion function for simple,
+pure predicates, including equality and boolean reads. This rechecks
+the predicate when collecting subscriptions. A path can be a literal,
+a captured key, or a conditional choice. An unsupported predicate watches
+both arms. Opaque uses of the record and unknown keys observe the whole
+record, represented by an empty path and published as `<owner>/record`.
+Keep side effects outside the observed boundary.
+
+Use `derived/capture` for a painter that also takes bounds or children.
+The first remaining argument after any fixed prefix must be the Grove
+record. The owner declares the layout constraints and child edges.
+[Editor Diff](styled_code.foil) uses `observed_parts` to draw each side
+from its own document and selection. Moving a selection can reuse the
+measured document. [Button](styled_buttons.foil) observes the shared
+model reader once per definition and decodes the model once per view.
+
+Use `derived/field/via` for an explicit typed projection. The selector
+runs on the old and new inputs. Equal selections reuse the numeric output.
+A reader that needs geometry must include it in the selection or use
+`field/of`.
+
+Goo passes the previous input to `derived/refresh_from` automatically.
+`goo_retain/band/via` uses the same rule for a sequence of sections.
+Outside Goo, pass the input that produced this scope, or `./none` for
+a fresh projection. Start a new scope when replacing the definition.
+The selector still runs per field. For sparse edits, `run` accepts just
+the edited producers and follows their subscribers. A high node ID
+doesn't reserve space for the IDs below it.
 
 [Grove bindings](../../../src/foil/stdlib/runtime/goo/slots.foil) derive
 the names from published role fields and collect receiver references from
@@ -1412,23 +1606,21 @@ result with the absolute painter at the original bounds.
 
 ### Carry private state between paints
 
-Use `goo_retain/continued[c]` when a component needs a typed cache such
-as a window of chart cards or a partially prepared column. Attach the
-program to the component at publication. Each mount supplies its own
-previous cache to `goo_component/render`.
+Use `goo_retain/record_continued[c]` when a component needs a typed cache
+such as a partially prepared column. Attach it at publication.
 
 ```foil
-| goo_catalog/retained (goo_retain/continued[goo_stocks/cache] '/gov/goo/data_table goo_stocks/project)
-| goo_catalog/page "component/data-table" "component/data-table" "DataTable" "" goo_stocks/update goo_stocks/items goo_stocks/effects
+| goo_catalog/record_retained (goo_retain/record_continued[goo_stocks/cache] '/gov/goo/data_table goo_stocks/project)
+| goo_catalog/record_page "component/data-table" "component/data-table" "DataTable"
+    goo_stocks/change (derived/capture[goo_retain/painter] goo_stocks/draw) goo_stocks/notify
 ```
 
-The step receives an optional `c`, the public token, bounds and an
-optional event. For a regular paint, reconstruct from the token when
-the cache is absent. Return `goo_retain/output[c]` with the current
-cache, token, items and an optional Eden snapshot. The default snapshot
-tracks the bounded paint. [Chart and Plot](styled_jz_charts.foil)
-supply their own geometry graph. They share a public token and use
-distinct owner paths so switching definitions starts a fresh graph.
+The step receives an optional `c`, the current `myth`, bounds and an optional
+event. Reconstruct from the record when the cache is absent. Return
+`goo_retain/record_output[c]` with the new cache, record, items and an
+optional Eden snapshot. The default snapshot tracks bounded paint. For
+layers with independent subscriptions, [Dialog](base_overlays.foil) uses
+`goo_retain/record_compose` to observe the draft only while the editor is open.
 
 The next function captures the publication bindings and the new `c`.
 Keep only data needed by the next step in `c`. Storing the previous
@@ -1436,11 +1628,17 @@ mount or a closure over it would keep every preceding frame reachable.
 The private function stays in the mounted PLAN value. Only the public
 token is needed to restore a session.
 
-For a mounted scroll, `goo_component/dispatch` first offers an
-effect-free transition to the matching continuation. [Data Table](styled_stocks.foil)
+For a mounted scroll, `goo_catalog/passive` checks ownership, record and
+bounds. [Data Table](styled_stocks.foil)
 checks the binding and pending work before accepting it. Acceptance
-commits the new token and paint together. A declined event goes through
-the ordinary reducer and effects.
+commits the new record and paint together. A declined event goes through
+the ordinary reducer and effects. [Message Scroller](styled_jz_threads.foil)
+keeps a slot per conversation. Scrolling reuses the pane geometry, and
+a draft edit affects only the main pane.
+
+String-backed components can use `goo_retain/continued[c]` and
+`goo_retain/output[c]`. [Chart and Plot](styled_jz_charts.foil) supply
+their own geometry graph and use distinct owner paths.
 
 When input needs prepared state, use `goo_retain/listening[c]` to bind
 a pair of handlers to the current `c`. Attach the program once, as in
@@ -1454,8 +1652,7 @@ a pair of handlers to the current `c`. Attach the program once, as in
 A handler can run only when its owner and public token match. Update
 reads the previous paint. If the state changes, dispatch refreshes the
 listening component at the last painted bounds before collecting effects.
-The following render can reuse that frame. [Message Scroller](styled_jz_threads.foil)
-schedules its wake from the new stream state. A cold dispatch uses
+The following render can reuse that frame. A cold dispatch uses
 the definition's own callbacks until a frame is available.
 
 The [catalog adapter](catalog_runtime.foil) feeds the same mounted program
@@ -1763,7 +1960,8 @@ subscriptions survive when a parent closes.
 When different parts change independently, give them a typed input model
 and a more detailed program. [Live Region](live_region.foil) is a small example.
 
-1. Define each source with `derived/field/of`. `goo_retain/bounds` adds the
+1. Define each source with `derived/field/of` or `derived/field/via`.
+   `goo_retain/bounds` adds the
    horizontal and vertical origins, layout width and clip height. Project
    effective values where possible. Motion caps its width at 640 before
    collecting inputs.
@@ -1815,8 +2013,8 @@ can expose final paint as a leaf. Its revisions describe that boundary only.
 | `gated` | [Dialog, Sheet, Alert Dialog](base_overlays.foil) | A draft edit leaves the trigger, backdrop and actions alone. Closing releases the hidden paint. |
 | `flow` and `motion` | [Live Region](live_region.foil) and [Motion](base_animation.foil) | The next section observes the preceding edge separately from its pixels. A clock tick leaves tab layout alone. |
 | `scrolling` | [Scrollable](styled_scroll.foil) | A pixel scroll inside a row moves a clipped group. Crossing a row boundary rebuilds the visible row window. |
-| `sequence` | [Button](styled_buttons.foil), [Tabs](styled_jz_tabs.foil) | Each band observes its own projected state and publishes a bottom edge. The column only takes x, y and width. |
-| `sequence_with` | [Tabs](styled_jz_tabs.foil) | A stationary strip patches the old and new selection and keyboard focus. Structural changes use full strip layout. |
+| `record_sequence_with` | [Button](styled_buttons.foil) | Each band observes its projected state and publishes a bottom edge. |
+| `observed_sequence` | [Tabs](styled_jz_tabs.foil) | Each painter supplies its own inferred Grove reads. A stationary strip patches the old and new selection and keyboard focus. |
 | `incremental` | [Calendar](styled_calendar.foil) | A section can use its previous model, top edge and paint to replace individual days. |
 | `document` | [Editor Diff](styled_code.foil) | An editor selection or resize keeps both lexical scans and row annotations. |
 | `fixed` with `overlay` | [Questionnaire](styled_jz_questionnaire.foil) | A menu edit can leave the column and its children alone. |
@@ -1874,9 +2072,8 @@ The context menu resolves the column position when it opens.
 The mounted table retains its typed model and the unscrolled column spans.
 For a current scroll binding, Foil applies the same offset transition as
 the portable renderer and clips those spans against the new viewport.
-The retained writer packs the fields on either side of the offsets once.
-A scroll replaces just the two netstrings. Changing any other field rebuilds
-the writer. The portable token stays byte-for-byte identical.
+The scroll reducer writes only the changed `scrollX` and `scrollY` slots.
+Both retained and cold transitions use `goo_stocks/offsets`.
 A stale revision, different viewport, pending timer, lazy loading or live
 refresh takes the ordinary update and effects path. Persisted session
 tokens and shared story stores use the same commit path in either case.

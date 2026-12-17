@@ -181,10 +181,26 @@ the tree survives changes in the number of lines.
 
 ## Inherit properties
 
-[Properties](properties.foil) binds named fields and ordered layer indices
-once. Source zero holds defaults. A resolver observes absent overrides and
+Use [properties/author](properties.foil) when publishing a component.
+The first source supplies immutable defaults. List overrides by name in
+descending priority for each consumer. The order of the remaining sources
+only determines storage.
+
+```foil
+| properties/author fields ['/defaults '/application '/local]
+  [(properties/consumer '/surface ['/local '/application])]
+```
+
+Unknown, repeated and explicit default layers fail binding. Publication
+resolves the paths into numeric ports. A resolver observes absent overrides and
 stops at the first present value, including zero. Clearing it reveals the
 next layer. [Goo](../goo/skin.foil) uses this for appearance and direction.
 [FORMA](../render/README.md) uses the same resolver for material parameters.
+
+Call `(properties/inspect graph frame.scope)` to inspect a mounted graph.
+For each output, `waiting` lists absent overrides still observed, `winner`
+names the current source and `shadowed` lists sources skipped. An equal
+value can change the winner without changing the output revision.
+Inspection reads the existing subscriptions on demand.
 
 The original Goo file path is a compatibility symlink. Change the canonical source here and run `extras/mounts/petafab-engine/check unit` from the Shrine root. The two drivers use different sets of paint commands. The [stage API](../petafab-engine/API.md) documents the vector subset.

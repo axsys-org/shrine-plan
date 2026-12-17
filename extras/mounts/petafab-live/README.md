@@ -2,6 +2,28 @@
 
 [Foil API](surface.foil) · [Action ticket](ticket.foil) · [Editor](../petafab-editor/README.md) · [Stage reflection](../petafab-engine/REFLECTION.md) · [Headless test](test.mjs)
 
+## Inspect a component
+
+Try [a card with three Grove views](../petafab-card/README.md) in Eden
+before attaching a window. `surface/view` reads a published declaration
+and a record. `surface/describe` accepts the two existing myths directly.
+Both return the effective role fields, slot, projection reads, whole-record
+flag and current control paths. They use Goo's own contract check and
+lowering. The result omits field values. Control presence can still depend
+on the data, so use the same access boundaries as the record itself.
+
+For an attached gallery use the existing discovery procedure below.
+
+```foil
+(surface/origins (surface/open "goo_stage/program"))
+(surface/explain (surface/open "goo_stage/program") "/surface/palette")
+```
+
+The first query gives [overlay precedence](../goo-paint/README.md#inherit-properties)
+for the current surface. Compare a styled component with a Base dialog
+that resets the application theme. The second shows observed dependencies.
+Older peers without origins return an empty row.
+
 ## Select and replace
 
 From the Shrine checkout, run the [preview](../petafab-engine/dev) in one terminal.

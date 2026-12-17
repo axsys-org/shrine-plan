@@ -99,6 +99,49 @@ See [compiler execution tests](../reaver/foil-exec-tests.rvr) for edge
 cases. When changing these bindings, rebuild the published program before
 measuring it. Existing pins continue to execute their captured code.
 
+## Retaining a Grove computation
+
+Import `stdlib/runtime/grove/access` to track a pure computation over an
+immutable Grove record. Choose a boundary with a stable owner, such as
+one document or one scene instance.
+
+```foil
++ caption
+  \ model=myth
+  ^ str
+  ? model.bool_at('/expanded ./false) model.txt_at('/content)
+  model.txt_at('/title)
+
++ observed_caption
+  ^ derived/call[{\ myth ^ str}]
+  | derived/observe[str] caption
+```
+
+At a direct call to `derived/observe`, the [compiler](../reaver/foil-observe.rvr)
+builds the possible input paths in `slots` and a companion function
+`active` that returns indices into them. Inspect `dependencies(model)` for
+the paths active on one record. Here a collapsed caption subscribes to
+`/expanded` and `/title`. The companion rechecks simple guards, includes
+both arms of unknown conditions, and uses the empty path to watch the
+whole record if a key cannot be resolved.
+
+Use `derived/capture[f]` for a function of type `f` with additional
+arguments. The first remaining parameter must be the record. For example,
+`(derived/capture[paint] (draw column))` fixes an immutable column at
+publication. The owner supplies the remaining layout arguments at paint
+time and tracks them independently. A branch on one of those arguments
+subscribes to both alternatives. Captures belong to the definition and
+must stay fixed for the lifetime of its scope.
+
+The owner binds the paths once with `grove_access/observations` and
+retains the result and scope across calls to `derived/refresh_from`.
+Calling `run` alone still evaluates the original function. Start a fresh
+scope if the definition or its captured inputs change. See the
+[standalone test](tests/derived.foil) for subscription changes and the
+[Goo implementation](../../extras/mounts/goo/README.md#observe-a-pure-record-computation)
+for a mounted consumer. Explicit typed projections remain available
+through `derived/field/via`.
+
 ## Runtime components
 
 `stdlib/runtime.foil` imports the complete runtime. Existing bare imports keep

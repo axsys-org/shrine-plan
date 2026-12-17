@@ -15,6 +15,7 @@ Run commands from the Shrine repository root. Keep your application in a sibling
 | Edit text while the next field moves | [Editor](../petafab-editor/README.md) | `extras/mounts/petafab-engine/dev editor` |
 | Shape multilingual text | [Type profile](../petafab-type/README.md) | `extras/mounts/petafab-engine/dev type` |
 | Operate a browser or SDL window from Eden | [Live sessions](../petafab-live/README.md) | `extras/mounts/petafab-engine/dev --live editor` |
+| Inspect inherited fields and projection reads | [Grove card](../petafab-card/README.md) | `x/eden-foil --mount petafab-card --mount petafab-live --repl` |
 | Inspect and invoke prepared controls | [Gallery](../petafab-goo/README.md) and [reflection](REFLECTION.md) | `extras/mounts/petafab-engine/dev gallery` |
 | Keep drafts and focus across virtual pages | [Workspace](../goo/workspace.foil) and [cases](../goo/workspace_tests.foil) | `extras/mounts/goo/wasm/compile-pin --test goo_app/workspace_tests` |
 | Place an anchored panel or scroll a filtered list | [Geometry](../goo/placement.foil) and [catalog](../goo/catalog_scene.foil) | `extras/mounts/petafab-engine/check --build gallery` |
