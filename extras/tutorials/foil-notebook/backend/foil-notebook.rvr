@@ -1,0 +1,271 @@
+;;;; Thin Reaver compiler bridge for the Foil 1.0 Live Notebook backend.
+;;;;
+;;;; All notebook application logic — wire I/O (ReadFile / Output), request
+;;;; parsing, JSON encoding (/stdlib/json), Act IV Rex inspection, doctest
+;;;; execution, native test-suite execution, and op routing — lives in Foil 1.0
+;;;; (`extras/tutorials/foil-notebook/foil/nb_backend.foil`).
+;;;;
+;;;; This Reaver module ONLY:
+;;;;   1. Pre-compiles sys/*, stdlib/base, stdlib/json, and nb_backend.foil at
+;;;;      build time, plus pre-pins base Subject/Mounts/NewCompiler profiles.
+;;;;   2. Exposes the 4 internal Foil-compiler callbacks (`compiler_ops`) that
+;;;;      Foil cannot yet call directly (compile_cell, eval_rex, render_error,
+;;;;      render_diag) and invokes `nb/main`.
+
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind driver (#module foil-new-env))
+(#bind source (#module foil-source))
+(#bind publication (#module foil-publication))
+(#bind context (#module foil-context))
+(#bind bootstrap (#module foil-bootstrap))
+(#bind subject (#module foil-subject))
+(#bind host (#module foil-builtins))
+(#bind ca (#module cairn))
+(#bind render (#module foil-render))
+(#bind sast (#module foil-sast))
+(#bind sast-next (#module foil-sast-next))
+(#bind surf (#module foil-surface))
+(#bind elab (#module foil-new-elab))
+(#bind lower (#module foil-lower))
+(#bind cgen (#module codegen))
+(#bind lore (#module foil-lore))
+
+;; --- Build-time pre-compilation of sys/* + stdlib/base + nb_backend.foil ---
+
+(define compiler (Pin driver:compile-with))
+(define pre-system-plan
+  (publication:prepare-system compiler source:read-module bootstrap:system-roots))
+(define pre-system
+  (publication:compile pre-system-plan driver:empty-foil-cache))
+(define pre-pub-key
+  (context:publication-key (publication:compilation-context pre-system-plan)))
+
+(define (nb-root images mod)
+  (define found (find (lambda (pair) (Equal mod (_0 pair))) images))
+  (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+    (Weld [["x" 17] ["ts" "notebook"]] (source:module-segments mod))))
+
+(define pre-base-plan
+  (source:prepare-publication
+    pre-pub-key compiler (nb-root (_2 pre-system)) (_2 pre-system) (lambda (p) 0) ["stdlib/base"]))
+(define pre-base-code
+  (publication:compile pre-base-plan driver:empty-foil-cache))
+(define pre-all-images
+  (DeepSeq pre-base-code (Weld (_2 pre-system) (_2 pre-base-code))))
+
+;; Compile our pure Foil 1.0 notebook backend (`nb_backend.foil`) once at build
+;; time against the pre-compiled stdlib images and pin its `nb/main` entry.
+(define pre-backend-plan
+  (source:prepare-publication
+    pre-pub-key compiler (nb-root pre-all-images) pre-all-images (lambda (p) 0) ["nb_backend"]))
+(define pre-backend-code
+  (publication:compile pre-backend-plan driver:empty-foil-cache))
+(define pre-backend-perc
+  (Unpin (_1 (_0 (find (lambda (p) (Equal "nb_backend" (_0 p))) (_2 pre-backend-code))))))
+(define nb-backend-main-pin
+  (Pin (DeepSeq pre-backend-perc
+    (driver:source-entry-val ["main"] (driver:perc-subject pre-backend-perc)))))
+
+;; Build a canonical compilation context + module unit for notebook cells ("cell")
+;; so pre-built visibility marks and compilers match the exact cell storage root.
+(define pre-cell-empty-rex
+  (sast:parse-foil-rex (strcat ["~~ next" 10 "-* '/stdlib/base" 10])))
+(define pre-cell-plan
+  (publication:prepare
+    pre-pub-key compiler
+    (lambda (name) pre-cell-empty-rex)
+    (snoc ["cell" (nb-root pre-all-images "cell")]
+      (map (lambda (pair)
+        [(_0 pair) (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 pair)))))])
+        pre-all-images))
+    pre-all-images
+    (lambda (p) 0)))
+(define pre-cell-ctx (publication:compilation-context pre-cell-plan))
+(define pre-cell-unit (context:module pre-cell-ctx "cell"))
+(define pre-cell-root (_0 pre-cell-unit))
+(define pre-cell-base (host:for-context (context:require-context pre-cell-ctx)))
+
+(define (find-pre-image mod)
+  (define found (find (lambda (p) (Equal mod (_0 p))) pre-all-images))
+  (If found (_1 (_0 found)) 0))
+
+;; Pre-build & pin [head-pin mounts-pin comp-pin] for a bare import list.
+(define (build-pre-profile imp-names)
+  (define imp-pins
+    (foldl (lambda (acc name)
+      (define lay-pin (driver:perc-layer-pin (Unpin (find-pre-image name))))
+      (Weld [lay-pin] acc))
+      [] imp-names))
+  (define prev-pins (snoc (Pin pre-cell-base) imp-pins))
+  (define layers
+    (map (lambda (name)
+      [(driver:perc-subject (Unpin (find-pre-image name))) []])
+      imp-names))
+  (define headed
+    (driver:make-head-mounts pre-cell-ctx "cell" pre-cell-base prev-pins layers []))
+  (define head (_0 headed))
+  (define mounts (_1 headed))
+  (define comp (elab:compiler-for-mounts mounts head))
+  (DeepSeq head
+    (DeepSeq mounts
+      (DeepSeq comp
+        [(Pin head) (Pin mounts) (Pin comp)]))))
+
+(define pre-profile-base  (build-pre-profile ["stdlib/base"]))
+(define pre-profile-empty (build-pre-profile []))
+(define pre-profile-types (build-pre-profile ["sys/types"]))
+
+(define pre-wire-state
+  [pre-all-images pre-cell-unit pre-profile-base pre-profile-empty pre-profile-types nb-backend-main-pin])
+(define pre-wire-report "ok")
+
+;; --- Fast O(cell) compiler path + general fallback ---
+
+(define (bare-import? imp)
+  (define at0 (surf:surf-import-at imp))
+  (define ord (surf:surf-import-order imp))
+  (And (Ifz at0 1 (Eq 0 (Sz at0))) (Ifz ord 1 0)))
+
+(define (select-pre-profile imps)
+  (define n (Sz imps))
+  (cond
+    ((Eq 0 n) pre-profile-empty)
+    ((And (Eq 1 n) (bare-import? (_0 imps)))
+      (let ((name (surf:surf-import-modname (_0 imps))))
+        (cond
+          ((Equal name "stdlib/base") pre-profile-base)
+          ((Equal name "sys/types")   pre-profile-types)
+          (else 0))))
+    (else 0)))
+
+(define (cell-assignments decls)
+  (foldl (lambda (ax decl)
+    (ca:putax (Weld pre-cell-root (map (lambda (part) ["ts" part]) (_1 decl))) 1 ax))
+    ca:empty-ax (filter driver:mod-decl? decls)))
+
+(define (compile-cell-fast rexn decls profile)
+  (driver:check-declarations decls)
+  (define unit (Up 1 (cell-assignments decls) pre-cell-unit))
+  (define sut0
+    (driver:mark-own-visible decls
+      (subject:set-sut-context unit (Unpin (_0 profile)))))
+  (DeepSeq sut0 0)
+  (define aliases [(subject:mount-aliases (Unpin (_1 profile)) (subject:sut-visible sut0))])
+  (define comp0 (Up 0 sut0 (Up 3 aliases (Unpin (_2 profile)))))
+  (define comp1 (elab:elab-mod comp0 decls))
+  (define mod-sut (elab:compiler-subject comp1))
+  (define final (lower:materialize-consts mod-sut))
+  (define declared
+    (map (lambda (d) (subject:root-path final (Ix 1 d)))
+      (filter driver:mod-decl? decls)))
+  (define own-keys
+    (driver:canonical-path-set (Weld declared (map (Ix 0) (subject:subject-entry-delta sut0 final)))))
+  (define lowered (force (lower:lower-tc-unit sut0 final own-keys)))
+  [lowered (Up 0 lowered comp1) (lore:capture-lore rexn)])
+
+(define (compile-cell-full mod-name)
+  (define plan
+    (source:prepare-publication
+      pre-pub-key compiler (nb-root pre-all-images) pre-all-images (lambda (p) 0) [mod-name]))
+  (define code (publication:compile plan driver:empty-foil-cache))
+  (define found (find (lambda (p) (Equal mod-name (_0 p))) (_2 code)))
+  (If found (Unpin (_1 (_0 found))) (error ["module not compiled" mod-name])))
+
+(define (mounts-for-perc perc)
+  (define sut (driver:perc-subject perc))
+  (define root (subject:sut-root sut))
+  (define base (host:for-context (context:module-context (subject:sut-context sut))))
+  (define (find-img mod)
+    (define found (find (lambda (p) (Equal mod (_0 p))) pre-all-images))
+    (If found (driver:perc-subject (Unpin (_1 (_0 found)))) 0))
+  (define direct-layers
+    (foldl (lambda (acc imp)
+      (define lay (find-img (driver:import-module imp)))
+      (Ifz lay acc (snoc [lay (driver:import-prefix imp)] acc)))
+      [] (driver:perc-imports perc)))
+  (define mounts (driver:import-mounts root base direct-layers))
+  (map (lambda (pair) [(subject:sut-root (_0 pair)) (_1 pair)]) mounts))
+
+(define (has-source-entry? path sut)
+  (define key (subject:resolve-source-path path sut))
+  (If (Equal key ["/foil-env/unbound"]) 0
+    (If (subject:get-const key sut) 1 0)))
+
+(define (extract-doctest-lines lore-recs)
+  (foldl (lambda (out lrec)
+    (Weld out (map (lambda (dt) (Ix 1 dt)) (lore:lore-tests lrec))))
+    [] lore-recs))
+
+;; --- The 4 internal compiler callbacks injected into Foil `nb/main` ---
+
+;; 1. compile_cell : str -> nb/compiled_cell
+(define (op-compile-cell mod-name)
+  (define src (read-text-file (strcat ["foil/" mod-name ".foil"])))
+  (define rexn (source:new-imports (sast:parse-foil-rex src)))
+  (define sast-nodes (sast:parse-module-sast 0 rexn))
+  (define imps (filter driver:mod-import? sast-nodes))
+  (define decls (filter (lambda (r) (Nil (driver:mod-import? r))) sast-nodes))
+  (define profile (select-pre-profile imps))
+  (define compiled
+    (If profile
+      (compile-cell-fast rexn decls profile)
+      (let* ((perc (compile-cell-full mod-name))
+             (sut (driver:perc-subject perc)))
+        [sut (elab:compiler-for-mounts (mounts-for-perc perc) sut) (driver:perc-lore perc)])))
+  (define sut (_0 compiled))
+  (define comp (_1 compiled))
+  (define dt-lines (extract-doctest-lines (_2 compiled)))
+  (define has-tests (has-source-entry? ["tests"] sut))
+  (define cases (If has-tests (driver:source-entry-val ["tests"] sut) []))
+  [[sut comp] dt-lines has-tests cases])
+
+;; 2. eval_rex : any -> rex -> either[any nb/eval_ok]
+(define (op-eval-rex handle rexn)
+  (define sut (_0 handle))
+  (define comp (_1 handle))
+  (define ran
+    (Try (lambda (node)
+      (define ast (sast-next:parse-val-sast node))
+      (define tc (_1 (elab:elab-value comp ast)))
+      (define ir (lower:lower-tc sut tc))
+      (define val (cgen:compile-expr ir))
+      (DeepSeq val [val (render:dt-val val) (render:ty-text (subject:tc-ty tc))]))
+      rexn))
+  (If (Eq 1 (Hd ran))
+    (host:either-err (_0 ran))
+    (host:either-ok (_0 ran))))
+
+;; 3. render_error : str -> any -> nb/err_info
+(define (error-module fallback problem)
+  (define tag (render:diag-tag problem))
+  (cond
+    ((Equal tag "foil-in-module") (error-module (Ix 1 problem) (Ix 2 problem)))
+    ((Equal tag "foil-publication-inputs") (error-module fallback (Ix 2 problem)))
+    (else fallback)))
+
+(define (error-inner problem)
+  (If (Equal "foil-publication-inputs" (render:diag-tag problem))
+    (error-inner (Ix 2 problem)) problem))
+
+(define (op-render-error mod problem)
+  (define inner (error-inner problem))
+  [(error-module mod problem)
+   (render:diag-text inner)
+   (render:diag-rows inner)])
+
+;; 4. render_diag : any -> str
+(define (op-render-diag problem)
+  (render:diag-text (error-inner problem)))
+
+(define compiler-ops-pin
+  (Pin [op-compile-cell op-eval-rex op-render-error op-render-diag]))
+
+;; Minimal outer entry pin (no >31-bit nats): disables native P6 on wasm32
+;; immediately, then hands full control to Foil 1.0 `nb/main`.
+(define (main args)
+  (Seq (Install 0) ((Unpin nb-backend-main-pin) (Unpin compiler-ops-pin))))
+
+(#export main pre-wire-state pre-wire-report)

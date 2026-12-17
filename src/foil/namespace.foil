@@ -1112,11 +1112,14 @@
        ? (eq name.len 0) myth/new
        = interface=path [name.at(0) 'io]
          journal=path   [name.at(0) 'log]
+         outbox=path    [name.at(0) 'out]
        ? (pith_prefix interface name) myth/new
+       ? (pith_prefix outbox name) myth/new
        | record.crew_at('/sys/crew).tap.fold myth/new
        \ out=_ entry=_
        = target entry.val.p
        ? (pith_prefix journal target) out
+       ? (pith_prefix outbox target) out
        = prior out.crew_at(target)
        | out.put target (crew/pail prior.put(entry.key entry.val))
 
@@ -1131,7 +1134,7 @@
        ' comparing the stored wing itself would deep-compare compiled
        ' code on every commit.
        ^ nat
-       1
+       2
 
      + stamp
        ^ path
@@ -1162,6 +1165,125 @@
          | myth/nat_opt idx/deps/stamp
        ? stamp.run(eq(idx/deps/edition)).fall(./false) ./none
        | ./some (note/make idx/deps/declaration)
+
+ ' --- outbound cards (/out) ---
+
+ + outbox
+   + data_budget
+     ' Walk representations, never call values supplied by a handler or
+     ' foot. Charge actual visited nodes.
+     \ value=any depth=nat budget=nat
+     ^ maybe[nat]
+     ? (or (eq depth 0) (eq budget 0)) ./none
+     ? (rep_law value) ./none
+     ? (rep_pin value)
+       = contents | rep_unpin value
+       ' Atomic pins can encode native opcodes; only pinned structures
+       ' are data.
+       ? (not (rep_app contents)) ./none
+       | outbox/data_budget contents depth.dec budget.dec
+     ? (not (rep_app value)) (./some budget.dec)
+     = head | outbox/data_budget (rep_hd value) depth.dec budget.dec
+     < remaining=_ head
+     = count | rep_sz value
+     % i=nat 0
+       left=nat remaining
+     ^ maybe[nat]
+     ? (eq i count) (./some left)
+     < next=_ (outbox/data_budget (rep_ix i value) depth.dec left)
+     | _ i.inc next
+
+   + literal
+     \ value=any depth=nat budget=nat
+     ^ bool
+     outbox/data_budget(value depth budget).is_some
+
+   + parse
+     ' Recognize /out/<foot>[/<tail>...] and
+     ' /<self>/out/<foot>[/<tail>...].
+     \ self=iota dst=path
+     ^ maybe[{* foot=iota tail=path}]
+     ? (and (ge dst.len 2) (eq_iota dst.at(0) 'out))
+       | ./some (* dst.at(1) dst.drop(2))
+     ? (and (ge dst.len 3) (eq_iota dst.at(0) self))
+       ? (eq_iota dst.at(1) 'out)
+         | ./some (* dst.at(2) dst.drop(3))
+       ./none
+     ./none
+
+   + split
+     ' Separate /out cards from internal sinks and foreign moves.
+     \ self=iota effects=row[move]
+     ^ either[iota {* cards=list[card] rest=row[move]}]
+     = seed={* rev_cards=list[card] rev_rest=list[move]}
+       (* ./nil ./nil)
+     < done=_
+       | effects.fold_ok seed
+       \ {* rev_cards=_ rev_rest=_} effect=_
+       ^ either[iota {* rev_cards=list[card] rev_rest=list[move]}]
+       > {./some target=_} (outbox/parse self effect.dst)
+         | ./ok (* rev_cards rev_rest.cons(effect))
+       = {* foot=_ tail=_} target
+       ? effect.w
+         > {./make payload=_}
+           ? (not (outbox/literal payload 128 1048576))
+             | ./err 'executable_outbound_card
+           = item | card effect.src foot tail payload
+           | ./ok (* rev_cards.cons(item) rev_rest)
+         > {./poke payload=_}
+           ? (not (outbox/literal payload 128 1048576))
+             | ./err 'executable_outbound_card
+           = item | card effect.src foot tail payload
+           | ./ok (* rev_cards.cons(item) rev_rest)
+       | ./err 'invalid_outbound_card
+     = {* rev_cards=_ rev_rest=_} done
+     | ./ok (* rev_cards.reverse rev_rest.row.rev)
+
+   + confined
+     ' Every note in an outbox diff tree must sit beneath /<self>/out,
+     ' and culls only target cards strictly beneath /<self>/out/<foot>.
+     \ self=iota notes=axal[note]
+     ^ bool
+     = root=path [self 'out]
+     | notes.tap.all
+     \ {* name=_ change=_}
+     ? (not (pith_prefix root name)) ./false
+     ? change
+       > ./cull (gt name.len 3)
+     | ge name.len 3
+
+   + notes
+     ' Materialise emitted outbound cards at
+     ' /<self>/out/<foot>/<epoch>/<seq> and add validated foot retire
+     ' culls strictly beneath /<self>/out/<foot>.
+     \ self=iota epoch=nat cards=list[card] drops=row[path] before=sov
+     ^ either[iota axal[note]]
+     = out_root=path [self 'out]
+     = valid_drop
+       \ d=path
+       ^ bool
+       | and (pith_prefix out_root d) (gt d.len 3)
+     ? (not (drops.all valid_drop)) (./err 'invalid_outbox_drop)
+     = with_drops
+       | drops.fold axal/empty[note]
+       \ acc=_ d=_
+       | acc.put d ./cull
+     = seed={* seq=nat tree=axal[note]} (* 0 with_drops)
+     = {* seq=_ tree=_}
+       | cards.fold seed
+       \ {* seq=_ tree=_} item=_
+       = foot_root=path [self 'out item.foot]
+         live_root      (before.x_latest foot_root).is_known
+         slot=path      [self 'out item.foot ($u epoch) ($u seq)]
+       = t0
+         ? (or live_root tree.has(foot_root)) tree
+         | tree.put foot_root (note/make myth/new)
+       = entry
+         | out_card item.src item.foot item.tail epoch seq
+           item.payload
+       = rec=myth | myth/sing system_vocabulary/content entry
+       (* seq.inc t0.put(slot note/make(rec)))
+     | ./ok tree
 
  ' --- namespace ---
 
@@ -1381,12 +1503,13 @@
            > ./z (./known (namespace/records epoch name history))
 
    + permitted
-     ' The journal is written by commit, never by handler-produced
-     ' diffs.
+     ' The journal and outbox are written by commit, never by
+     ' handler-produced diffs.
      \ name=path state=namespace
      ^ bool
      ? (not (state.owns(name))) ./false
-     | not (pith_prefix [state.self 'log] name)
+     ? (pith_prefix [state.self 'log] name) ./false
+     | not (pith_prefix [state.self 'out] name)
 
    + trial
      ' The pure candidate commit. An event that changes anything also
@@ -1420,11 +1543,11 @@
      ? derived.has(name) out
      | out.put name change
 
-   + step
+   + step_with_out
      ' Check ownership before dispatch to the store and after cull
-     ' expansion. The preliminary candidate is pure; only the final
-     ' complete store returns.
-     \ diffs=axal[note] ctx=soul state=namespace
+     ' expansion. Outbox notes are kernel-materialised in the same epoch
+     ' alongside indexes and the journal entry.
+     \ diffs=axal[note] out_notes=axal[note] ctx=soul state=namespace
      ^ either[iota namespace/committed]
      = ok_diffs
        | diffs.tap.all
@@ -1435,15 +1558,18 @@
        | expanded.tap.all
        \ {* name=_ change=_} state.permitted(name)
      ? (not ok_exp) (./err 'protected_journal)
-     < staged=_ (namespace/trial diffs ctx state)
+     ? (not (outbox/confined state.self out_notes))
+       | ./err 'invalid_outbox_notes
+     = staged_in | namespace/merge_notes out_notes diffs
+     < staged=_ (namespace/trial staged_in ctx state)
      = {* raw=_ next=_ changes=_} staged
      ' A no-op must not mint a journal record and wake version
      ' watchers.
      ? (eq changes.wyt 0)
        | ./ok (namespace/committed state changes)
      ' Index content is derived here, in the same epoch as its
-     ' sources. The journal keeps the caller's diffs; replay
-     ' re-derives the rest.
+     ' sources. The journal keeps the caller's diffs and outbox notes;
+     ' replay re-derives the rest.
      < derived=_
        | idx/settle raw changes state.local next [state.self 'log]
      ' Index creation can derive far more notes than the caller
@@ -1451,8 +1577,8 @@
      ' precedence.
      = address=path [state.self 'log ($u next.top)]
      = event
-       | namespace_event state.system (pin diffs) state.local.top
-         ctx.now ctx.block
+       | namespace_event state.system (pin diffs) (pin out_notes)
+         state.local.top ctx.now ctx.block
      = record=myth | myth/sing system_vocabulary/content event
        merged      | namespace/merge_notes raw derived
        complete    | merged.put address (note/make record)
@@ -1460,6 +1586,23 @@
        | sov/step complete ctx state.local
      = {* committed=_ signs=_} result
      | ./ok (namespace/committed state.set_local(committed) signs)
+
+   + step_out
+     \ diffs=axal[note] cards=list[card] drops=row[path] ctx=soul
+       state=namespace
+     ^ either[iota namespace/committed]
+     < out_notes=_
+       | outbox/notes state.self state.local.top.inc cards drops
+         state.local
+     | namespace/step_with_out diffs out_notes ctx state
+
+   + step
+     ' Check ownership before dispatch to the store and after cull
+     ' expansion. The preliminary candidate is pure; only the final
+     ' complete store returns.
+     \ diffs=axal[note] ctx=soul state=namespace
+     ^ either[iota namespace/committed]
+     | namespace/step_with_out diffs axal/empty[note] ctx state
 
    + replay
      \ event=namespace_event ctx=soul state=namespace
@@ -1469,7 +1612,7 @@
      ? (not (eq event.predecessor state.local.top))
        | ./err 'journal_predecessor_mismatch
      < result=_
-       | namespace/step (unpin event.changes)
+       | namespace/step_with_out (unpin event.changes) (unpin event.out)
          ctx.set_now(event.now).set_block(event.block) state
      ? (eq result.state.local.top state.local.top)
        | ./err 'empty_journal_event
@@ -3609,15 +3752,23 @@
 
  + ingest
    ' Route one activation's cards from node src: same-authority targets
-   ' join this transaction's queue; everything else leaves as an
-   ' outbound move carrying the one command.
+   ' (except /<self>/out/...) join this transaction's queue; /out/...
+   ' and foreign targets leave as outbound moves on worm.up.
    \ src=path cs=row[{* p=path q=writ}] wm=worm
    ^ worm
-   = seed={* dn=list[flue] up=list[move]} (* ./nil ./nil)
+   = seed={* dn=list[flue] up=list[move]} (* ./nil wm.up)
    = {* dn=_ up=_}
      | cs.fold seed
      \ {* dn=_ up=_} {* p=_ q=_}
+     = is_out
+       ? (and (ge p.len 2) (eq_iota p.at(0) 'out)) ./true
+       ? (and (ge p.len 3) (gt src.len 0))
+         ? (eq_iota src.at(0) p.at(0))
+           | eq_iota p.at(1) 'out
+         ./false
+       ./false
      = local
+       ? is_out ./false
        ? (pith_prefix src p) ./true
        ? (and (gt src.len 0) (gt p.len 0))
          | eq_iota src.at(0) p.at(0)
@@ -3626,7 +3777,7 @@
        = item | flue src p (./vine q)
        (* dn.cons(item) up)
      (* dn up.cons(move(src p q)))
-   wm.set_down(wm.down.weld(dn.row.rev)).set_up(wm.up.weld(up.row.rev))
+   wm.set_down(wm.down.weld(dn.row.rev)).set_up(up)
 
  + thread_forms
    ' Run a behavior chain in order. Each arm sees the preceding arm's
@@ -3821,7 +3972,7 @@
      access=dispatch_reader
    ^ either[iota {* fate=fate ack=maybe[path]}]
    = w0
-     | worm axal/empty[note] dn 0 row[move]/empty
+     | worm axal/empty[note] dn 0 (list/nil[move])
        axal/empty[mode] ctx.now ctx.eny
    % st=either[iota worm] (./ok w0) gas=nat fuel
    ^ either[iota {* fate=fate ack=maybe[path]}]
@@ -3837,7 +3988,7 @@
        | ./err 'grind_exhausted
      | _ (./ok (raid_access wm access)) gas.dec
    = tl wm.toil
-   | ./ok (* (fate tl.tap wm.up) ack)
+   | ./ok (* (fate tl.tap wm.up.row.rev) ack)
 
  + curb_ok
    ' A contract admits only the content-addressed brands it names.
@@ -3986,11 +4137,12 @@
    + fail
      @ why=iota
 
- + sovereign_run_event
+ + sovereign_run_event_with
    ' Ownership gates dispatch and all final diffs. Failed events expose
-   ' neither writes nor effects. The namespace commit journals its
-   ' system pin.
-   \ command=task ctx=soul state=namespace
+   ' neither writes nor effects. Outbound /out cards and any foot retire
+   ' drops commit atomically in the same epoch alongside indexes and the
+   ' journal entry.
+   \ command=task drops=row[path] ctx=soul state=namespace
    ^ sovereign_event
    ? (sovereign_kernel command ctx state)
      > {./err why=_} (./fail why)
@@ -4010,10 +4162,22 @@
          | ./fail 'write_outside_authority
        ? (guard_diffs effective state.local)
          > {./some why=_} (./fail why)
-       ? (namespace/step diffs ctx state)
+       ? (outbox/split state.self result.effects)
          > {./err why=_} (./fail why)
-         > {./ok committed=_}
-           | ./ripe committed.state result.effects committed.signs ack
+         > {./ok split=_}
+           = {* cards=_ rest=_} split
+           ? (namespace/step_out diffs cards drops ctx state)
+             > {./err why=_} (./fail why)
+             > {./ok committed=_}
+               | ./ripe committed.state rest committed.signs ack
+
+ + sovereign_run_event
+   ' Ownership gates dispatch and all final diffs. Failed events expose
+   ' neither writes nor effects. The namespace commit journals its
+   ' system pin.
+   \ command=task ctx=soul state=namespace
+   ^ sovereign_event
+   | sovereign_run_event_with command row[path]/empty ctx state
 
  + fires
    ' The grade a sign gives one care: nonzero means that care's
@@ -4454,18 +4618,15 @@
      = moved | not (eq after.local.top turn.state.local.top)
        pub   | or turn.published moved
      | ./ok (* turn.set_state(after).set_published(pub) rev_moves)
-   + event
+   + event_with
      ' Validate ordinary effects BEFORE invoking any authorized
      ' publisher. A publisher does not exempt other reactions in the
      ' turn from the guard.
-     \ command=task ctx=soul state=namespace
+     \ command=task drops=row[path] ctx=soul state=namespace
        guard={\ namespace namespace ^ bool} publish=bool
      ^ either[iota publication_hand/turn]
-     = result (sovereign_run_event command ctx state)
-     > {./ripe next=_ effects=_ signs=_ ack=_} result
-       ? result
-         > {./fail why=_} (./err why)
-         > {./ripe _ _ _ _} (./err 'invalid_event)
+     = result (sovereign_run_event_with command drops ctx state)
+     > {./ripe next=_ effects=_ signs=_ ack=_} result (./err result.why)
      ? (not (guard state next)) (./err 'publication_requires_authority)
      = no_moves row[move]/empty
        start    | publication_hand/turn next no_moves signs ack ./false
@@ -4488,6 +4649,13 @@
      = {* turn=_ rev_moves=_} done
      | ./ok turn.set_moves(rev_moves.row.rev)
 
+   + event
+     \ command=task ctx=soul state=namespace
+       guard={\ namespace namespace ^ bool} publish=bool
+     ^ either[iota publication_hand/turn]
+     | publication_hand/event_with command row[path]/empty ctx state
+       guard publish
+
  + sovereign_cycle
    \ t=task fuel=nat ctx=soul state=namespace
    ^ sovereign_gyre
@@ -4503,11 +4671,11 @@
    ^ sovereign_gyre
    | sovereign_cycle_with t fuel ctx state guard ./true
 
- + sovereign_cycle_with
-   \ t=task fuel=nat ctx=soul state=namespace
+ + sovereign_cycle_retire
+   \ t=task drops=row[path] fuel=nat ctx=soul state=namespace
      guard={\ namespace namespace ^ bool} publish=bool
    ^ sovereign_gyre
-   ? (publication_hand/event t ctx state guard publish)
+   ? (publication_hand/event_with t drops ctx state guard publish)
      > {./err why=_} (./fail why)
      > {./ok first=_}
        % cur=namespace first.state
@@ -4539,6 +4707,13 @@
          > {./ok next=_}
            | _ next.state cur moves.cons(next.moves)
              rounds.cons(next.signs) next.signs next.published gas.dec
+
+ + sovereign_cycle_with
+   \ t=task fuel=nat ctx=soul state=namespace
+     guard={\ namespace namespace ^ bool} publish=bool
+   ^ sovereign_gyre
+   | sovereign_cycle_retire t row[path]/empty fuel ctx state guard
+     publish
 
  + trigger_changed
    \ before=namespace after=namespace trigger=dep

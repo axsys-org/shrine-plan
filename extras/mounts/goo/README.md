@@ -969,6 +969,49 @@ For editable paragraphs, pass `"textarea"` to `goo_field/editor`. The native
 driver selects its multiline layout from the item kind. Set `documentNoWrap`
 to preserve explicit line breaks with horizontal scrolling.
 
+### Render a mounted Grove collection
+
+Grove owns the shared records and admits operations on them. A consumer
+owns its draft, selection, page cursor and camera. Keep the resulting
+paint and GPU allocations local to the view. Moving the camera does not
+require another resource read.
+
+Import `goo_app/resource` and read at the observation boundary. For a
+[desk](../../../src/grove/fixtures/chat_desk.grove) with a room mounted
+under it, the first two pages are
+
+```foil
+= read (goo_resource/read desk.snoc('room) ['messages] ./none)
+  first (read ./none 32 state)
+  next (read first.page.last_key 32 state)
+```
+
+Only advance when `first.page.has_more` is true. The cursor is exclusive.
+The first `./none` preserves the collection's declared order. The read uses
+the current Shrine principal and preserves Grove's observation status.
+Refresh on authority changes too. Pass an empty or revoked result through
+preparation so old rows leave the view.
+
+Use `goo_resource/collection name measure arrange` as a retained section.
+It passes individual entries and available width to `measure`. The row key
+includes the canonical resource, its occurrence and the entry path. A row
+survives a reorder while its version and width constraints remain valid.
+The parent arranges rows in the current page order. A consumer that already
+has a Grove page can use `goo_resource/project` directly.
+
+For writes, declare a `group(remote = desk.history, stencil = send, ...)`
+in Grove. Publication resolves `send` against the imported interface.
+[Action discovery](../shrine-actions/actions.foil) and
+[Goo invocation](../../../src/foil/stdlib/runtime/goo/runtime.foil) both
+resolve the current authorized callable. Supply a stable invocation ID
+for retries. Grove checks the arguments, admission and receipt. The
+mounted records remain read-only. Editing an existing scene would need
+an explicit operation with its own conflict rules.
+
+See the [retained page test](resource_tests.foil) and
+[action and revocation tests](../shrine-actions/tests.foil) for complete
+examples with a provider and a consumer.
+
 ### Reduce a Grove record
 
 Declare the role, inherited fields, initial values and inspector permissions

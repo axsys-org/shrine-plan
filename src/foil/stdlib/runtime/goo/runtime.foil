@@ -5,6 +5,7 @@
 -* '/stdlib/runtime/goo/vocabulary
 -* '/stdlib/runtime/grove/install
 -* '/stdlib/runtime/grove/model
+-* '/stdlib/runtime/grove/resources
 -* '/stdlib/runtime/grove/views
 -* '/stdlib/runtime/presentation/show
 -* '/stdlib/runtime/reads/physical
@@ -161,6 +162,14 @@
    + scope
      @ receiver=maybe[rex] action=maybe[rex] values=list[rex]
        make=maybe[rex] role=maybe[rex] allocation=maybe[rex]
+       remote=maybe[rex] stencil=maybe[rex]
+   + empty_scope
+     ^ goo_runtime/scope
+     | goo_runtime/scope ./none ./none ./nil ./none ./none ./none ./none ./none
+   + invokable
+     \ scope=goo_runtime/scope
+     ^ bool
+     | or scope.action.is_some (or scope.make.is_some scope.remote.is_some)
    + read_path
      \ expression=rex
      ^ maybe[path]
@@ -218,12 +227,16 @@
        mk    | goo_runtime/named "make" node.arguments
        rl    | goo_runtime/named "role" node.arguments
        alloc | goo_runtime/named "allocation" node.arguments
+       rem   | goo_runtime/named "remote" node.arguments
+       stnc  | goo_runtime/named "stencil" node.arguments
        added vals.run(goo_runtime/fields).fall(list/nil[rex])
        s1    scope.set_receiver(recv.or(scope.receiver))
        s2    s1.set_action(act.or(scope.action))
        s3    s2.set_values(scope.values.weld(added))
        s4    s3.set_make(mk.or(scope.make)).set_role(rl.or(scope.role))
-     s4.set_allocation(alloc.or(scope.allocation))
+       s5    s4.set_allocation(alloc.or(scope.allocation))
+       s6    s5.set_remote(rem.or(scope.remote))
+     s6.set_stencil(stnc.or(scope.stencil))
    + locate
      \ nodes=list[goo/node] indices=row[nat] scope=goo_runtime/scope
      ^ maybe[{* goo/node goo_runtime/scope}]
@@ -833,6 +846,13 @@
        = e1=str "Context writes require the authenticated context "
          e2=str "bridge; this invoke adapter cannot execute them."
        | ./err e1.cat(e2)
+     ? scope.remote.is_some
+       ? (goo_runtime/named "invoke" node.arguments).is_some
+         | ./err "A remote control cannot also invoke a local action."
+       ? (or scope.make.is_some (or scope.receiver.is_some scope.action.is_some))
+         | ./err "remote cannot be combined with make, on, or action."
+       ? scope.stencil.is_none (./err "remote requires a stencil.")
+       | ./ok found
      ? scope.make.is_some
        ? (or scope.receiver.is_some scope.action.is_some)
          | ./err "make cannot be combined with on or action."
@@ -847,9 +867,7 @@
      \ query=goo_runtime/request published=goo/published current=myth
      ^ either[str {* goo/view goo/node goo_runtime/scope}]
      < lowered=_ (goo_runtime/matching_view published current)
-     = empty
-       | goo_runtime/scope ./none ./none ./nil ./none ./none ./none
-     = located | goo_runtime/locate lowered.children query.control empty
+     = located | goo_runtime/locate lowered.children query.control goo_runtime/empty_scope
      > {./some found=_} located (./err "Unknown control.")
      < bound=_ (goo_runtime/bound_control published.view.binding found)
      = {* node=_ scope=_} bound
@@ -890,13 +908,14 @@
        e1=str "Action failed during execution; "
        e2=str "the object was not changed."
        attempt | Try (invoke arguments) current
-     > {./ok result=_} attempt
-       > reason=goo_runtime/rejection (either/err_val attempt)
-         | ./err e1.cat(e2)
-       | ./err reason.message
-     > {./some next=_} result
-       | ./err "Action rejected its arguments or receiver."
-     | ./ok next
+     ? attempt
+       > {./err failure=_}
+         > reason=goo_runtime/rejection failure (./err e1.cat(e2))
+         | ./err reason.message
+       > {./ok result=_}
+         > {./some next=_} result
+           | ./err "Action rejected its arguments or receiver."
+         | ./ok next
    + argument_binding
      ' Surface metadata never becomes domain operation input.
      \ arg=rex
@@ -1046,6 +1065,8 @@
      = app=path [state.self 'app]
      ? (not (and state.permitted(target) (pith_prefix app target)))
        | ./err "Creation destination is outside application authority."
+     ? (grove/resource/is_under_mount target state)
+       | ./err "Direct creation inside a read-only resource mount is forbidden."
      ? sovereign_peek_value(target state).wyt
        | ./err "Creation destination is occupied."
      > {./some role_rex=_} scope.role (./err "Missing creation role.")
@@ -1076,6 +1097,76 @@
      > hook=goo_runtime/commit_hook held
        | ./err "Invalid receiver commit hook."
      | hook..apply target original next
+   + find_mount_split
+     ' Locate the enclosing resource mount under desk_root for a target
+     ' path and return (mount_relative, receiver_relative).
+     \ desk_root=path full=path state=namespace
+     ^ maybe[{* path path}]
+     ? (not (pith_prefix desk_root full)) ./none
+     = rng | row/range desk_root.len.inc full.len.inc
+     | rng.fold maybe/none[{* path path}]
+     \ found=_ n=_
+     ? found.is_some found
+     = cand full.take(n)
+     > {./some ignored_m=_} (grove/resource/load_mount cand state) ./none
+     = m_rel cand.drop(desk_root.len)
+       r_rel full.drop(cand.len)
+     | ./some (* m_rel r_rel)
+
+   + remote_control
+     @ mount=path receiver=path callable=grove/interface/call revision=nat
+   + resolve_remote
+     ' Discovery and invocation both resolve the public facet at the current
+     ' mount. Never publish a grant or a provider implementation.
+     \ subject=path view=goo/published current=myth scope=goo_runtime/scope state=namespace
+     ^ either[str goo_runtime/remote_control]
+     > {./some r_expr=_} scope.remote (./err "Missing remote target.")
+     > {./some r_path=_} (goo_runtime/source_path view current r_expr)
+       | ./err "Remote target must have a path value."
+     > {./some split=_}
+       (goo_runtime/find_mount_split subject r_path state)
+       | ./err "Remote target does not resolve to an installed mount."
+     = {* m_rel=_ recv_rel=_} split
+     > {./some s_rex=_} scope.stencil (./err "Missing exported stencil.")
+     > {./some call_id=_} (goo_runtime/read_path s_rex)
+       | ./err "Exported stencil must be a declaration path."
+     > {./some mounted=_} (grove/resource/load_mount subject.weld(m_rel) state)
+       | ./err "Missing resource mount."
+     < calls=_
+       | (grove/resource/discover_callables mounted.ref [state.self] recv_rel state).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
+     = matches calls.keep(\ {* c=_ _} equal(c.call.id call_id))
+     ? (not (eq matches.len 1)) (./err "Unavailable exported stencil.")
+     = {* c=_ rev=_} matches.at(0)
+     | ./ok (goo_runtime/remote_control m_rel recv_rel c rev.binding_revision)
+
+   + invoke_remote
+     \ query=goo_runtime/request published=myth view=goo/published
+       found={* goo/view goo/node goo_runtime/scope} current=myth
+       state=namespace
+     ^ either[str namespace]
+     = {* _ _ scope=_} found
+     < bound=_ (goo_runtime/resolve_remote query.subject view current scope state)
+     = op_id | goo_runtime/input_text "$invocation" query
+     ? op_id.is_empty
+       | ./err "Remote invocation requires an invocation identity."
+     < args=_
+       | goo_runtime/prepared_with query published view found current state
+     < prepared=_
+       | (grove/resource/prepare_send query.subject bound.mount op_id
+           bound.callable.call.id bound.receiver args ./none state).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
+     < dispatched=_
+       | (grove/resource/dispatch_pending query.subject bound.mount query.now
+           prepared).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
+     = {* next_state=_ maybe_out=_} dispatched
+     ? maybe_out
+       > ./none (./ok next_state)
+       > {./some out=_}
+         ? out.status.is_admitted (./ok next_state)
+         | ./err out.message
+
    + apply
      \ query=goo_runtime/request state=namespace
      ^ either[str namespace]
@@ -1095,6 +1186,8 @@
      = app=path [state.self 'app]
      ? (not (pith_prefix app target))
        | ./err "Only application objects are writable here."
+     ? (grove/resource/is_under_mount target state)
+       | ./err "Mounted resource paths are read-only."
      = exp state.case(./x target).fall(0)
      ? (not (eq query.expected exp))
        | ./err "Object changed; refresh before submitting."
@@ -1105,6 +1198,8 @@
      < view=_ (goo_runtime/published published)
      < found=_ (goo_runtime/control_view query view current)
      = {* _ node=_ scope=_} found
+     ? scope.remote.is_some
+       | goo_runtime/invoke_remote query published view found current state
      ? scope.make.is_some
        | goo_runtime/create query published view found current state
      < next=_

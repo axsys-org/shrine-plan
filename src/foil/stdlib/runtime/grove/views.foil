@@ -147,6 +147,37 @@
          | goo/fail[list[goo/view]] span "Duplicate view name."
        | ./ok out.cons(view)
      | ./ok out.reverse
+   + infer_field_type
+     \ context=grove_views/context contract=lash slot=path
+     ^ path
+     = loc
+       \ rel=path
+       | grove_roles/import_location rel context.lookup
+     > {./some brands=_} contract.read.get(slot)
+       | loc '/lib/grove/types/text
+     ? (brands.any(\ b=_ eq(b pail/brand[pails/p])))
+       | loc '/lib/grove/types/path
+     ? (brands.any(\ b=_ eq(b pail/brand[pails/t])))
+       | loc '/lib/grove/types/text
+     ? (brands.any(\ b=_ (or (eq b pail/brand[pails/n]) (eq b pail/brand[pails/dm]))))
+       | loc '/lib/grove/types/time
+     | loc '/lib/grove/types/text
+
+   + imported_role_fields
+     \ context=grove_views/context role=path
+     ^ maybe[list[goo/field]]
+     > {./some card=_} context..lookup(role) ./none
+     > {./some s_held=_} card.get(system_vocabulary/grove/role) ./none
+     > schema=grove_role_schema s_held ./none
+     > {./some c_held=_} card.get(system_vocabulary/grove/role_contract) ./none
+     > contract=lash c_held ./none
+     = fields
+       | schema.fields.map
+       \ f=_
+       = fty | grove_views/infer_field_type context contract f.slot
+       | goo/field f.name f.slot fty f.optional
+     | ./some fields.stream
+
    + role_fields
      \ context=grove_views/context stack=list[path] role=path
        span=rex/source_span
@@ -176,8 +207,10 @@
        ? (not (equal context.root.snoc($ts(name)) role)) ./none
        | ./some (* at body)
      ? matches.is_nil
-       = m0=str "Unknown role; imported roles require field type "
-       | goo/fail[list[grove_views/source]] span m0.cat("information.")
+       > {./some imported=_} (grove_views/imported_role_fields context role)
+         = m0=str "Unknown role; imported roles require field type "
+         | goo/fail[list[grove_views/source]] span m0.cat("information.")
+       | ./ok imported.map(\ f=goo/field (grove_views/source f ./none))
      = {* at=_ body=_} matches.head
      ? (not (grove/has_tag ./role body))
        | goo/fail[list[grove_views/source]] at "View receiver is not a role."
@@ -487,33 +520,65 @@
          m1=str "explicit bodies are not supported."
        | goo/fail[unit] node.span (str/cat_all [m0 m1])
      | grove_views/local_validate_kind context view node
-   + make_validate
+   + bind_group
      \ context=grove_views/context view=goo/view node=goo/node
-     ^ either[grove/error unit]
-     ? (not (eq node.constructor "group")) (./ok (*))
+     ^ either[grove/error goo/node]
+     ? (not (eq node.constructor "group")) (./ok node)
+     ' Resolve imported names while the declaring document is in scope.
+     = bind_path
+       \ name=str pax=path
+       = bound
+         | node.arguments.map
+         \ arg=rex
+         ? (goo_vocabulary/named_in name (list/one arg)).is_none arg
+         | rex/rune "=" [(rex/word name) (grove_views/path_literal pax)]
+       | node.set_arguments bound
      = allocation  | grove_views/local_named "allocation" node
        destination | grove_views/local_named "make" node
-     ? (and allocation.is_some destination.is_none)
-       | goo/fail[unit] node.span "allocation requires make."
-     > {./some target=_} destination (./ok (*))
-     = mode allocation.fall(rex/cord("child"))
-     ? (not (eq mode.print (rex/cord "child").print))
-       | goo/fail[unit] node.span "allocation must be child."
-     = has_on  (grove_views/local_named "on" node).is_some
-       has_act (grove_views/local_named "action" node).is_some
-     ? (or has_on has_act)
-       | goo/fail[unit] node.span
-         "make cannot be combined with on or action."
-     = destination_check=either[grove/error unit]
-       ? (eq target.print view.binding) (./ok (*))
-       | grove_views/source_validate context view target
-     < valid=_ destination_check
-     > {./some role=_} (grove_views/local_named "role" node)
-       | goo/fail[unit] node.span "make requires a role."
-     < pax=_
-       | grove_views/reference context.root context.document
-         context.lookup role
-     | ./ok (*)
+       remote      | grove_views/local_named "remote" node
+       stencil     | grove_views/local_named "stencil" node
+     ? (and remote.is_some stencil.is_none)
+       | goo/fail[goo/node] node.span "remote requires stencil."
+     ? (and stencil.is_some remote.is_none)
+       | goo/fail[goo/node] node.span "stencil requires remote."
+     ? (and remote.is_some destination.is_some)
+       | goo/fail[goo/node] node.span "remote cannot be combined with make."
+     ? (and remote.is_some
+         (or (grove_views/local_named "on" node).is_some
+             (grove_views/local_named "action" node).is_some))
+       | goo/fail[goo/node] node.span
+         "remote cannot be combined with on or action."
+     ? remote
+       > {./some r_target=_}
+         < r_ok=_ (grove_views/source_validate context view r_target)
+         > {./some s_ref=_} stencil
+           | goo/fail[goo/node] node.span "remote requires stencil."
+         < s_pax=_
+           | grove_views/reference context.root context.document
+             context.lookup s_ref
+         | ./ok (bind_path "stencil" s_pax)
+       > ./none
+         ? (and allocation.is_some destination.is_none)
+           | goo/fail[goo/node] node.span "allocation requires make."
+         > {./some target=_} destination (./ok node)
+         = mode allocation.fall(rex/cord("child"))
+         ? (not (eq mode.print (rex/cord "child").print))
+           | goo/fail[goo/node] node.span "allocation must be child."
+         = has_on  (grove_views/local_named "on" node).is_some
+           has_act (grove_views/local_named "action" node).is_some
+         ? (or has_on has_act)
+           | goo/fail[goo/node] node.span
+             "make cannot be combined with on or action."
+         = destination_check=either[grove/error unit]
+           ? (eq target.print view.binding) (./ok (*))
+           | grove_views/source_validate context view target
+         < valid=_ destination_check
+         > {./some role=_} (grove_views/local_named "role" node)
+           | goo/fail[goo/node] node.span "make requires a role."
+         < pax=_
+           | grove_views/reference context.root context.document
+             context.lookup role
+         | ./ok (bind_path "role" pax)
    + capture_head
      \ expression=rex
      ^ bool
@@ -663,12 +728,12 @@
      = ctors grove_views/lower_constructors
      ? (not ctors.has(node.constructor))
        | goo/fail[goo/node] node.span "Unknown Goo constructor."
-     < creation=_ (grove_views/make_validate context view node)
+     < group=_ (grove_views/bind_group context view node)
      < valid=_ (grove_views/local_validate context view node)
      < children=_
        | grove_views/lower_nodes context stack view node.children
      = ir       | grove_views/interaction_reference context
-       args     node.arguments.map(ir)
+       args     group.arguments.map(ir)
        resolved node.set_children(children).set_arguments(args)
      < checked=_ (goo_vocabulary/check resolved)
      | ./ok resolved
