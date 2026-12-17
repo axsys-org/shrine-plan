@@ -244,14 +244,19 @@ int pin_open(const uint8_t *p, size_t n, const uint8_t *hash) {
 #include "gallery-root.h"
         };
         uint8_t program[32];
-        return goo_gallery_open(&module, p, n, package, program);
+        int status=goo_gallery_open(&module, p, n, package, program);
+        if (!status) pl_vpush(module.thread,0); // Alternate projection, traced like the active one.
+        return status;
     }
 #endif
     return goo_open(&module, p, n, hash);
 }
 void pin_close(void) {
 #ifdef GOO_STREAM
-    clear_groups(0);
+    trim_groups(0,0);
+    trim_groups(1,0);
+    free(spans); spans=NULL; bank=0;
+    free(parked); parked=NULL; parked_capacity=0;
     free(commands); commands=NULL; used=capacity=0;
     free(previous_commands); previous_commands=NULL; previous_capacity=0;
 #endif
@@ -298,7 +303,7 @@ Ref pin_frame(size_t argc, const char **argv, int mode) {
     const size_t mark = s->thread->vsp;
     // Read the mounted scope through the resident closure, preserving both
     // the previous display stream and its rooted projection on inspection.
-    bool resident = mark == 3 && argc == 9 &&
+    bool resident = mark == 4 && argc == 9 &&
         (mode ? strstr(argv[8], "|binding|") != NULL : !strcmp(argv[1], "@dependencies"));
     if (resident) pl_vpush(s->thread, s->thread->vstack[1]);
     for (size_t i = 0; i < argc; ++i)
@@ -312,7 +317,7 @@ Ref pin_frame(size_t argc, const char **argv, int mode) {
         reply = pl_thread_result(s->thread);
     }
     Ref scene=scene_value(reply,mode);
-    if (mode && mark==3) s->thread->vstack[0] = resident ? reply : 0;
+    if (mode && mark==4) s->thread->vstack[0] = resident ? reply : 0;
     return scene;
 }
 #endif

@@ -131,6 +131,16 @@ when the second action wraps.
   heights upward. Pass the resulting plan to `resize plan next_width`
   on a width change. Prepare a new tree when content, constraints,
   ordering or other captured inputs change.
+* Use `painted` when measurement also produces content worth keeping.
+  Its reader returns `goo_retain/fit[goo_box/measured]`. The measured
+  value contains a height and a function from final bounds to items.
+  Its width interval must keep both the height and the content valid.
+  For example, a paragraph can change line breaks without changing
+  height. Read the placed leaf's `frame.items` when painting its parent.
+* For one uniform-height flow, `goo_box/strip` takes intrinsic widths
+  and calls the painter with each index and its final bounds. The
+  returned child includes the height of all lines and intervening gaps.
+  Use `goo_retain/packed` directly to control line alignment or height.
 * `draw` places a plan at its natural height. For a fixed viewport use
   `place plan x y height 0`. Each frame contains the key, absolute bounds,
   zero-based line and child frames. Use the same bounds for paint, hit
@@ -151,6 +161,11 @@ origin and height from that area when painting. Capturing them in the
 builder would leave a moved component painting at its old origin.
 
 * `goo_box/items make` is the fresh projection.
+* With a stable tree, use `goo_box/project tree paint` for full layout
+  and `goo_box/bind owner tree paint` for the retained instance. The
+  painter receives the current token, area and placed tree. Changes in
+  selection can reuse measurements. If a token changes the labels or
+  constraints, use a builder instead.
 * `goo_box/program owner make` keeps one mounted plan per instance using
   Goo's existing typed continuation. A different token or a width outside
   the declaration interval runs the builder again. Otherwise Goo resizes

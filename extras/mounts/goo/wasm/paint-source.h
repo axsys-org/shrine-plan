@@ -106,7 +106,8 @@ typedef struct { float x,origin; int field,align; } PaintMirror;
 static inline PaintMirror paint_mirror(PaintRow r,float edge,float x,float w) {
     uint64_t kind=paint_get(r,"kind");
     int field=goo_field(kind);
-    float left=goo_mirror(edge,x,w);
+    // A viewport scrim keeps its origin when only the content is mirrored.
+    float left=paint_bool(paint_get(r,"viewportFixed"),0)?x:goo_mirror(edge,x,w);
     if (paint_is(kind,"image")) {
         PaintRow clip=paint_row(paint_get(r,"clip"));
         float a=paint_num(clip,"x",0), width=paint_num(clip,"w",0);

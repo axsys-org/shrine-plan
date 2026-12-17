@@ -273,10 +273,20 @@ try {
     assert.ok(pin_retained()>0 && pin_reused()>200);
     assert.deepEqual(second.items.find(n=>n.id==='cal/single/focus').keys,keys);
     assert.deepEqual(second.display,bytes);
+    // Returning across the sidebar restores the other layout and its
+    // display spans. Editing either layout invalidates both snapshots.
+    const narrow={width:709,height:720};
+    const beforeEdit=app.prepare(narrow).display.slice();
+    const back=app.prepare(size);
+    assert.equal(app.dependencies('projection').path,'reused');
+    assert.ok(pin_reused()>200);
+    assert.deepEqual(back.display,bytes);
     const day='cal/single/day/0/0001-01-02';
     const picked=app.prepare(size,'activate',day,day);
     assert.ok(pin_reused()>100);
     assert.notDeepEqual(picked.display,bytes);
+    assert.notDeepEqual(app.prepare(narrow).display,beforeEdit);
+    assert.deepEqual(app.prepare(size).display,picked.display);
     // A different page replaces the rooted reply. The original public
     // token must rebuild identical commands and all relocated offsets.
     createGalleryInstance({...program,frame},'catalog',undefined,'button').prepare(size);
@@ -361,7 +371,8 @@ try {
     const full=createGalleryInstance({...program,query:undefined},'catalog',undefined,page);
     let revision;
     for (const [width,height] of [[1000,720],[1000,721],[1001,720],[1002,720],[1003,720],
-                                  [1002,720],[1001,720],[1000,720],[390,720],[391,720],[1000,720]]) {
+                                  [1002,720],[1001,720],[1000,720],[390,720],[391,720],[1000,720],
+                                  [709,720],[710,720],[709,720],[710,720],[320,900]]) {
       const viewport={width,height};
       const originalParse=JSON.parse;
       let actual;

@@ -61,19 +61,39 @@ static struct Span {
     unsigned column, line;
     float x, y, start, width;
 } *spans;
-static unsigned held, groups, reused, retained;
+// Interleave two sets of spans in the existing externref table. Foil owns
+// the mode change. Every replay still checks the original PLAN identity.
+static unsigned bank, counts[2], groups, reused, retained;
+static uint8_t *parked;
+static size_t parked_capacity;
 __attribute__((export_name("pin_retained"))) unsigned pin_retained(void) { return retained; }
 __attribute__((export_name("pin_reused"))) unsigned pin_reused(void) { return reused; }
-static void clear_groups(unsigned keep) {
-    for (unsigned i=keep; i<held; ++i) {
+static void trim_groups(unsigned which,unsigned keep) {
+    for (unsigned i=2*keep+which; i<2*counts[which]; i+=2) {
         free(spans[i].records);
         __builtin_wasm_table_set(templates,i,__builtin_wasm_ref_null_extern());
     }
-    held=keep;
-    if (!keep) {free(spans);spans=NULL;}
+    counts[which]=keep;
+}
+static void select_groups(pl_val reply) {
+    pl_val alternate=paint_get(paint_row(reply),"paintAlternate");
+    pl_val *roots=module.thread->vstack;
+    if (!alternate) {
+        if (parked || counts[bank^1]) {
+            trim_groups(bank^1,0);
+            free(parked); parked=NULL; parked_capacity=0;
+        }
+        roots[3]=0;
+    } else if (paint_bool(alternate,0)) {
+        bank^=1;
+        pl_val saved=roots[0]; roots[0]=roots[3]; roots[3]=saved;
+        uint8_t *data=commands; commands=parked; parked=data;
+        size_t bytes=capacity; capacity=parked_capacity; parked_capacity=bytes;
+    }
 }
 static unsigned next_span(void) {
-    unsigned slot=groups++;
+    unsigned slot=2*groups + bank;
+    ++groups;
     unsigned size=__builtin_wasm_table_size(templates);
     if (slot>=size) {
         if (__builtin_wasm_table_grow(templates,__builtin_wasm_ref_null_extern(),32)==-1) abort();
@@ -98,7 +118,7 @@ static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index, con
     unsigned slot=next_span();
     struct Span *span=spans+slot;
     float edge=at?at->scope.edge:0;
-    if (slot<held && span->x==edge && span->flat && span->row==index &&
+    if (slot<2*counts[bank] && span->x==edge && span->flat && span->row==index &&
         previous && item==goo_at(previous,index) &&
         (span->begin==used || (used && span->begin && !paint_get(paint_row(item),"retainedFilter")))) {
         replay(span);
@@ -108,7 +128,7 @@ static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index, con
         Ref one=value(Array,0);
         push(one,visit(item,Item,at,1));
         __builtin_wasm_table_set(templates,slot,one);
-        if (slot<held) free(span->records);
+        if (slot<2*counts[bank]) free(span->records);
         *span=(struct Span){.row=index,.begin=begin,.end=used,.flat=true,.origin=begin,.x=edge};
     }
     Ref node=copy(__builtin_wasm_table_get(templates,slot),0);
@@ -140,7 +160,7 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
     unsigned slot=next_span();
     struct Span *cached=spans+slot;
     bool hit=false, refit=false, rebind=false;
-    if (slot<held && !cached->flat && (cached->records || (cached->x==p.x && cached->start==p.start)) && cached->y==p.y &&
+    if (slot<2*counts[bank] && !cached->flat && (cached->records || (cached->x==p.x && cached->start==p.start)) && cached->y==p.y &&
         cached->width==p.width &&
         (cached->begin==used || (cached->begin && used && cached->records))) {
         PaintRow before=paint_row(goo_at(old,cached->row));
@@ -157,7 +177,7 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
     if (!hit) {
         unsigned begin=used;
         Ref batch=value(Array,0);
-        if (slot<held) free(cached->records);
+        if (slot<2*counts[bank]) free(cached->records);
         Record *records=malloc(goo_count(row)*sizeof *records);
         for (unsigned i=0;i<goo_count(row);++i) {
             pl_val child=goo_at(row,i);
@@ -247,7 +267,7 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
 
 static void mount_row(Ref out, pl_val item, unsigned index, int mode, bool root, pl_val previous, const Placement *style) {
     if (root && previous && item==goo_at(previous,index) &&
-        groups<held && spans[groups].flat && spans[groups].row==index) {
+        groups<counts[bank] && spans[2*groups+bank].flat && spans[2*groups+bank].row==index) {
         flat_item(out,item,previous,index,style);
         return;
     }
@@ -304,13 +324,13 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
     case Real: return decimal(string_ref(arg));
     case Array: {
         Ref out=value(Array,0);
-        bool root=context==RootItems && mode==1 && module.thread->vsp==3;
+        bool root=context==RootItems && mode==1 && module.thread->vsp==4;
         PaintRow before=paint_row(root?module.thread->vstack[0]:0);
         pl_val previous=goo_at(paint_get(before,"items"),0);
         PaintScope now=at?at->scope:(PaintScope){0};
         if (root) {
             PaintScope old=paint_scope(paint_get(before,"paintScope"));
-            if (old.id!=now.id || old.first!=now.first) clear_groups(0);
+            if (old.id!=now.id || old.first!=now.first) trim_groups(bank,0);
         }
         for (unsigned i=0;i<goo_count(arg);++i) {
             pl_val child=goo_at(arg,i);
@@ -386,7 +406,7 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
     for (unsigned i=0;i<goo_count(arg);++i) {
         pl_val pair=goo_at(arg,i),key=goo_at(pair,0),child=goo_at(pair,1);
         enum Context next=Plain;
-        if (context==Scene && named(key,"paintScope")) continue;
+        if (context==Scene && (named(key,"paintScope") || named(key,"paintAlternate"))) continue;
         if (context==Scene && named(key,"items")) next=RootItems;
         if (context==Templates) {
             if (named(key,"empty")) next=Item;
@@ -426,9 +446,10 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
 
 static Ref scene_value(pl_val reply,int mode) {
     if (!mode) return visit(reply,Plain,NULL,0);
+    if (module.thread->vsp==4) select_groups(reply);
     begin_stream();
     groups=reused=retained=0;
     Ref result=visit(reply,Scene,NULL,mode);
-    clear_groups(groups);
+    trim_groups(bank,groups);
     return result;
 }

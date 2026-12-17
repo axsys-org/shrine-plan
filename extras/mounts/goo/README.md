@@ -1489,6 +1489,29 @@ a measured text leaf with the same line breaks as `paragraph_face`. Retain
 the plan while its declaration is unchanged. Repositioning a measured
 tree does not call the text measurement function.
 
+Choose the smallest layout that owns the relationship between siblings.
+
+- For a line of measured controls, `goo_retain/packed width gap ./end widths`
+  returns each control's line, x and width. Use the same slots for drawing,
+  hit targets and anchors, as in [Hover Card](styled_hover_card.foil).
+  [Tag](styled_jz_tag.foil) uses `goo_box/strip` to paint uniform-height
+  lines and advance the following section by the resulting child height.
+- For nested labels and controls with stable content, declare the tree
+  once. [Radio, Switch and Toggle](styled_jz.foil) use `goo_box/bind` to
+  keep the measured plan when selection changes and `goo_box/project` for
+  full preparation. Text leaves carry their measured lines into paint.
+  Use `goo_box/program` when the structure itself depends on state.
+- Put an outside-click target in viewport coordinates with
+  `goo_paint/backdrop`. Mirror the anchored panel with its content and
+  leave the viewport cover fixed, including over the sidebar.
+
+The [gallery stage](../petafab-goo/catalog.foil) keeps the last layout on
+each side of the sidebar breakpoint for the same session. A return to an
+exact size can reuse prepared items. A different size starts from that
+mode's constraints. Changing the session drops the alternate, and effects
+are evaluated for the current event. The first visit to a mode still pays
+for preparation. Measure it separately from repeated crossings.
+
 For a variable-height label, `goo_type/paragraph id text x y width size
 leading ink` returns a `goo_paint/child`. Append `child.items` and advance
 by `child.height`. All lines share one item ID. Use `paragraph_face` with
