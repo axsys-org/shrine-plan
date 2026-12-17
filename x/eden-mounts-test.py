@@ -92,6 +92,29 @@ class MountTests(unittest.TestCase):
                          ['shared', 'right', 'left'])
         self.assertEqual(select(self.root, []), [])
 
+    def test_declarative_hands_validation_and_conflict_detection(self):
+        self.bag('good', hands=[{
+            'path': ['io', 'worker'],
+            'form': ['lib', 'good', 'worker_hand'],
+            'crew': {'src': ['z', ['io', 'mesa']]},
+            'seed': {'domain': 'urbtc', 'limit': 16, 'active': True},
+        }])
+        mounts = select(self.root, ['good'])
+        self.assertEqual(len(mounts), 1)
+        self.bag('dup', hands=[{
+            'path': ['io', 'worker'],
+            'form': ['lib', 'dup', 'other_hand'],
+        }])
+        with self.assertRaisesRegex(ValueError, 'Duplicate hand path'):
+            select(self.root, ['good', 'dup'])
+        self.bag('badcare', hands=[{
+            'path': ['io', 'bad'],
+            'form': ['lib', 'badcare', 'h'],
+            'crew': {'src': ['w', ['io', 'mesa']]},
+        }])
+        with self.assertRaisesRegex(ValueError, 'invalid hand crew entry'):
+            catalog(self.root)
+
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
     def test_descriptor_bytes_and_named_fields(self):
         import test_runner as runner

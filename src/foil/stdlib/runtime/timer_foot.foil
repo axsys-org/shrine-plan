@@ -1,0 +1,141 @@
+~~ next
+-* '/stdlib/runtime/helm
+
+ ' --- timer_foot ---
+ ' Generic dumb-pipe timer/alarm foot registered at /<self>/io/timer.
+ ' Hands emit outbox cards to ['out 'timer ...] with /delay_s, /target,
+ ' optional /op (weep_op ref), and optional /tag. When the deadline
+ ' elapses, the foot atomically retires the outbox card and delivers
+ ' the wakeup write to /target.
+
+ + timer_foot
+   + alarm
+     @ card_path=path
+       delay_s=nat
+       target=path
+       op=maybe[path]
+       tag=str
+
+   + fired_msg
+     @ card_path=path
+       target=path
+       op=maybe[path]
+       tag=str
+       fired_at=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       timer_foot/fired_msg
+
+   + parse_alarm
+     \ card_path=path payload=myth
+     ^ maybe[timer_foot/alarm]
+     > {./some target=_} (payload.path_at '/target) ./none
+     = delay payload.nat_at('/delay_s 0)
+       op    payload.path_at('/op)
+       tag   payload.txt_at('/tag)
+     | ./some (:/alarm card_path delay target op tag)
+
+   + fire_card
+     \ fired_at=nat tag=str
+     ^ myth
+     = m0 | myth/sing '/fired_at (pails/n fired_at)
+     ? (eq tag.len 0) m0
+     m0.put('/tag pails/t(tag))
+
+   + waiter
+     \ sleep_fn={\ nat ^ nat} al=timer_foot/alarm self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       foot          caps.at(0)
+     ; (? (gt al.delay_s 0) (sleep_fn al.delay_s) 0)
+     = ;now | Now 0
+       msg  | :/fired_msg al.card_path al.target al.op al.tag now
+     ; (Try (\ x=nat (Send foot msg)) 0)
+     | CloseHandle foot
+
+   + extract_cards
+     \ self=iota out=axal[saga]
+     ^ row[{* p=path c=out_card}]
+     = base=path [self 'out 'timer]
+     | out.tap.sift
+     \ {* rel=_ ver=_}
+     ? (eq rel.len 0) ./none
+     < held=_ (unpin ver.myth).get(bond/content)
+     > c=out_card held ./none
+     | ./some (* base.weld(rel) c)
+
+   + launch_new
+     \ sleep_fn={\ nat ^ nat}
+       parent=nat self=iota out=axal[saga] inflight=row[path]
+     ^ row[path]
+     = items | :/extract_cards self out
+     | items.fold inflight
+     \ seen=row[path] {* p=_ c=_}
+     ? (seen.any(\ q=path equal[path](q p))) seen
+     ? (:/parse_alarm p c.payload)
+       > ./none
+         = no_w                   row[{* p=path w=writ}]/empty
+           cmd                    | foot_command/retire [p] no_w
+           cmds=row[foot_command] [cmd]
+           qry                    | feet/query/commit ./none cmds
+         ; (Send parent (feet/request '/timer/drop qry))
+         seen.snoc(p)
+       > {./some al=_}
+         = ;w | Spawn (:/waiter sleep_fn al)
+         ; (SendCaps w 0 [0])
+         ; (CloseHandle w)
+         seen.snoc(p)
+
+   + run_with
+     \ sleep_fn={\ nat ^ nat} init=feet/init self=nat
+     ^ nat
+     = world init.home.at(0)
+     % inflight=row[path] row[path]/empty
+     ^ nat
+     = ;{* msg=_ caps=_} | Recv[timer_foot/task] 0
+     ; (helm/close_caps caps)
+     ? msg
+       > {feet/fact _ _ out=_}
+         = ;next | :/launch_new sleep_fn init.parent world out inflight
+         | _ next
+       > fired=timer_foot/fired_msg
+         = card | :/fire_card fired.fired_at fired.tag
+           wr=writ
+             ? fired.op
+               > {./some op_p=_} (writ/weep op_p card)
+               > ./none (writ/make card)
+           writes=row[{* p=path w=writ}] [(* fired.target wr)]
+           cmd                           | foot_command/retire [fired.card_path] writes
+           cmds=row[foot_command]        [cmd]
+           qry                           | feet/query/commit ./none cmds
+         ; (Send init.parent (feet/request '/timer/retire qry))
+         = rest inflight.keep(\ p=path not(equal[path](p fired.card_path)))
+         | _ rest
+       > reply=feet/reply (_ inflight)
+       > swapped=runtime_reload/foot (_ inflight)
+       > i=feet/init (_ inflight)
+
+   + run
+     \ init=feet/init self=nat
+     ^ nat
+     | :/run_with Sleep init self
+
+   + start_with
+     \ sleep_fn={\ nat ^ nat} server=nat self=iota
+     ^ nat
+     = home=path [self 'io 'timer]
+       reg       | helm/startup/register home (:/run_with sleep_fn)
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? reply.err.is_some (error (pails/t "timer_foot registration failed"))
+     0
+
+   + start
+     \ server=nat self=iota
+     ^ nat
+     | :/start_with Sleep server self
