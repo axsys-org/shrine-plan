@@ -314,10 +314,94 @@
      = {* _ args=_} hits.at(0)
      | http_out_foot/parse_creds args
 
+   + host_env
+     ' Process-local launch resources supplied fresh on every boot and
+     ' resume. Never persisted in Save or captured in compiler closures.
+     @ scan_port=nat
+       scan_token=str
+       http_port=nat
+       hosts=row[{* str row[str]}]
+       checkpoint_token=str
+
+   + host_env_from_args
+     ' Parse process-local launch resources passed to a resumed world:
+     ' [scan_port, scan_token, hosts_json, http_port].
+     \ args=row[str]
+     ^ eden/host_env
+     = scan_port  | eden/arg_nat args 0
+       scan_token | eden/arg_str args 1
+       hosts      | eden/host_arguments (eden/arg_str args 2)
+       http_port  | eden/arg_nat args 3
+     | eden/host_env scan_port scan_token http_port hosts ""
+
+   + host_env_read
+     \ env=eden/host_env
+     ^ {\ str ^ either[str row[fs_read/file]]}
+     \ root=str
+     ^ either[str row[fs_read/file]]
+     | fs_read/remote env.scan_port env.scan_token root
+
+   + world_root
+     ' Persistent, host-independent world descriptor. Safe to pin and
+     ' Save: holds no credentials, ports, scanner tokens, or actor
+     ' handles. HTTP routes are derived from namespace state on each
+     ' launch instead of freezing a pre-shutdown route closure.
+     @ access=helm/access[namespace]
+       build_http={\ namespace ^ http_foot/config}
+       setup={\ nat ^ nat}
+       boot=eden/startup
+       state=namespace
+
+   + keeper_root
+     ' The store root is the program that restarts this saved world
+     ' with fresh host_env supplied on the next launch.
+     \ root=eden/world_root
+     ^ {\ namespace ^ nat}
+     \ next=namespace
+     ^ nat
+     | Save (pin (eden/resume_root root.set_state(next)))
+
+   + start_host
+     ' Single host startup path shared by fresh boot and saved-world
+     ' resume. Derives and validates HTTP routes before Save, persists
+     ' only world_root, enrolls core_feet, and starts mount services
+     ' with fresh host_env.
+     \ root=eden/world_root env=eden/host_env
+     ^ nat
+     = config | root..build_http(root.state)
+     ; (Seq[nat] config.routes.len 0)
+     = keep  | eden/keeper_root root
+       creds | eden/http_out_creds env.hosts
+       read  | eden/host_env_read env
+       entry | http_foot/run_with_port config env.http_port
+     ; (keep root.state)
+     ; (eden/checkpoint env.checkpoint_token)
+     = ;helm
+       | eden/serve_keeping_creds root.access read root.state entry
+         creds keep
+     | eden/start_services helm root.state.self root.boot env.hosts
+
+   + resume_root
+     ' Launch a saved world_root with fresh process-local host_env.
+     \ root=eden/world_root
+     ^ {\ row[str] ^ nat}
+     \ args=row[str]
+     ^ nat
+     = env | eden/host_env_from_args args
+     ; (root..setup(0))
+     = ;helm | eden/start_host root env
+     ; (eden/scan_mounts helm root.boot.mounts)
+     ; (Trace "EDEN-RESUMED" 0)
+     ' The root stays alive until the launcher closes stdin.
+     % kept=nat helm
+     ^ nat
+     = ;got | Input 65536
+     ? (le got 1) 0
+     | _ kept
+
    + serve_saved
-     ' Save the prepared world before starting actors. Fresh boot and
-     ' resume start the same services without saving host credentials.
-     ' Scans arrive through the ordinary compiler hand.
+     ' Compatibility wrapper for callers that already constructed an
+     ' HTTP entry closure directly.
      \ ports=helm/access[namespace]
        read={\ str ^ either[str row[fs_read/file]]}
        state=namespace entry={\ feet/init nat ^ nat}
@@ -332,7 +416,7 @@
      | eden/start_services helm state.self boot hosts
 
    + keeper
-     ' The store root is the program that restarts this saved world.
+     ' Compatibility keeper for serve_saved.
      \ ports=helm/access[namespace]
        entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
        boot=eden/startup
@@ -342,25 +426,18 @@
      | Save (pin (eden/resume ports entry setup boot state))
 
    + resume
-     ' Launch the saved code and state with new process-local
-     ' resources. Arguments: scanner port, scanner token, JSON mount
-     ' host arguments.
+     ' Compatibility resume for worlds saved before world_root.
      \ ports=helm/access[namespace]
        entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
        boot=eden/startup state=namespace
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
-     = port  | eden/arg_nat args 0
-       token | eden/arg_str args 1
-       hosts | eden/host_arguments (eden/arg_str args 2)
-     = read
-       \ root=str
-       ^ either[str row[fs_read/file]]
-       | fs_read/remote port token root
+     = env  | eden/host_env_from_args args
+       read | eden/host_env_read env
      ; (setup 0)
      = ;helm
-       | eden/serve_saved ports read state entry setup boot hosts ""
+       | eden/serve_saved ports read state entry setup boot env.hosts ""
      ; (eden/scan_mounts helm boot.mounts)
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.

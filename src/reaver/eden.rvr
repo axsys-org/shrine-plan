@@ -90,7 +90,8 @@
   [http tany]
   [images (tarr tany)]
   [startup tany]
-  [terminal tany])
+  [terminal tany]
+  [build-http tany])
 
 (declare-row RunningWorld
   [helm (tnat 0)]
@@ -383,15 +384,16 @@
       (If (Sz (MountSpec.install spec))
         (need-ok ((hook state (MountSpec.install spec))
           (home (MountSpec.name spec)) state)) state)) activated specs))
-  (define http (module core-images "stdlib/runtime"))
-  (define empty (driver:get-perc ["http_foot" "empty"] http))
-  ;; Mounts compose their own routes. Declared assets read the live bundle.
-  (define (config-for installed)
+  ;; Mounts compose their own routes from live namespace state. Keep only
+  ;; pinned artifact references so build-http is safe to persist in world_root.
+  (define (config-for state)
+    (define http (Unpin core-pin))
+    (define empty (driver:get-perc ["http_foot" "empty"] http))
     (foldl (lambda (config spec)
       (Ifz (Sz (MountSpec.http spec)) config
-        (let* ((routes ((hook installed (MountSpec.http spec))
-                         ((tool ["source_mount" "snapshot"]) (home (MountSpec.name spec)) installed)
-                         installed))
+        (let* ((routes ((hook state (MountSpec.http spec))
+                         ((tool ["source_mount" "snapshot"]) (home (MountSpec.name spec)) state)
+                         state))
                (extra ((driver:get-perc ["http_foot" "live_assets"] http)
                          (home (MountSpec.name spec)) (MountSpec.manifest spec) routes))
                (joined ((driver:get-perc ["http_foot" "add_routes"] http) (_0 extra) config)))
@@ -418,20 +420,23 @@
         (hook installed (MountSpec.terminal spec)))
       0))
   (force ($PreparedWorld current access config core-images
-    startup terminal-hook)))
+    startup terminal-hook config-for)))
 
 (define (mounted self system resolve slot port specs scan-port scan-token install terminal checkpoint)
   (define built (prepare self system resolve slot port specs scan-port scan-token terminal 0))
   (define core-pin (module-pin (PreparedWorld.images built) "stdlib/runtime"))
-  (define (tool path) (driver:get-perc path (Unpin core-pin)))
-  (define reader ((tool ["fs_read" "remote"]) scan-port scan-token))
-  (define entry ((tool ["http_foot" "run_with"]) (PreparedWorld.http built)))
+  (define core (Unpin core-pin))
+  (define (tool path) (driver:get-perc path core))
   (define hosts (map (lambda (spec)
     [(MountSpec.name spec) (MountSpec.host-arguments spec)]) specs))
-  (define server
-    ((tool ["eden" "serve_saved"])
-      (PreparedWorld.access built) reader (PreparedWorld.state built)
-      entry install (PreparedWorld.startup built) hosts checkpoint))
+  (define root
+    ((abi:constructor core ["eden" "world_root"])
+      (PreparedWorld.access built) (PreparedWorld.build-http built)
+      install (PreparedWorld.startup built) (PreparedWorld.state built)))
+  (define env
+    ((abi:constructor core ["eden" "host_env"])
+      scan-port scan-token port hosts checkpoint))
+  (define server ((tool ["eden" "start_host"]) root env))
   ;; server is an actor capability wormhole; $RunningWorld uses Seq and would
   ;; reject it, so sequence the spawn with SeqHost and construct the unbranded
   ;; RunningWorld row directly.
