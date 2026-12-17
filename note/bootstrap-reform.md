@@ -232,14 +232,13 @@ Having two topologies means tests running under `library = True` do not exercise
 
 ### The Reform
 
-Use **one publication topology everywhere** — `staged_library` at `/sys/lib/*` as the immutable prebuilt baseline, with **local shadowing under `/<self>/lib/*`** for any dirty/overridden module:
+Keep the staging and precedence model uniform while respecting Foil 1.0's nominal type identity invariant (a type's identity is tied to its canonical authority path, so a `/sys/lib` type cannot silently change authority to `/<self>/lib` across a live reload):
 
-1. **Fresh boot** (both normal and `--wire-port`) starts from `staged_library` (fast startup everywhere, including `--wire-port`!).
-2. **Image resolution already prefers local over library:** as [eden.rvr:179-185](../src/reaver/eden.rvr#L179-L185) already notes, *"What a mount compiled in this world comes before the library's copy of the same module."*
-3. **Live core reload** runs `incremental:prepare` against the merged `(local_images ++ library_images)` graph:
-   - Unchanged modules continue resolving directly to their `/sys/lib/*` artifacts with zero recompilation.
-   - Any modified core module and its transitive local importers are compiled and published under `/<self>/lib/*`, shadowing `/sys/lib/*` cleanly while `/sys` remains 100% immutable.
-4. **Result:** `build-system` (the separate non-library path) can be retired for Eden launches; dev, `--wire-port`, saved worlds, and CI all test the exact same namespace structure.
+1. **Both modes use pre-staged, content-addressed cached templates:**
+   - Default worlds (`staged_library`) stage `/sys/lib/*` once via `stage_library`.
+   - Reloadable worlds (`--wire-port` / `EDEN_LIBRARY=world`) stage `build-system` (`staged_system`) once via `stage_system` into `.check/template-system-<hash>`, so `--wire-port` starts from a pre-staged binding identically to `staged_library` without recompiling `build-system` from scratch.
+2. **Consistent local-over-library precedence:** `core-images` in `eden.rvr` always merges `local-images` *ahead* of `bootstrap:system-images`, matching mount resolution (`eden.rvr:179`).
+3. **Fail closed on immutable library edits:** If `@core` live reload is ever invoked against a `staged_library` world whose `/sys/lib/*` source changed on disk, `rebuild-core` explicitly errors (`core-reload-immutable-library`) instead of silently skipping recompilation.
 
 ---
 

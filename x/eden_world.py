@@ -6,6 +6,21 @@ import secrets
 
 
 CHECKPOINT = '.eden-checkpoint'
+STATUS = '.eden-status.json'
+
+
+def _status_checkpointed(world, attempt):
+    path = Path(world) / 'src' / STATUS
+    try:
+        text = path.read_text().strip()
+        if not text:
+            return False
+        data = json.loads(text.splitlines()[-1])
+        return (isinstance(data, dict)
+                and data.get('event') in ('checkpointed', 'ready', 'resumed')
+                and data.get('attempt') == attempt)
+    except (OSError, ValueError):
+        return False
 
 
 def write_world(world, descriptor):
@@ -49,7 +64,8 @@ def read_world(world):
             if not isinstance(attempt, str) or not attempt:
                 raise ValueError('invalid initialization attempt')
             receipt = world / 'src' / CHECKPOINT
-            if receipt.is_file() and receipt.read_text() == attempt:
+            if ((receipt.is_file() and receipt.read_text() == attempt)
+                    or _status_checkpointed(world, attempt)):
                 saved['state'] = state = 'ready'
                 saved.pop('attempt')
                 write_world(world, saved)

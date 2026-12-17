@@ -322,17 +322,101 @@
        http_port=nat
        hosts=row[{* str row[str]}]
        checkpoint_token=str
+       status_path=str
+
+   + read_file_text
+     \ file=str
+     ^ maybe[str]
+     ? (eq file "") ./none
+     = ;held | Try ReadFile file
+     > {./ok bytes=_} held ./none
+     ? (lt (wid bytes) 2) ./none
+     | ./some (http_foot/unbar bytes)
+
+   + emit_status
+     ' Write one structured JSON lifecycle event to the launcher status
+     ' file when configured (no-op when status_path is empty).
+     \ path=str event=str attempt=str port=nat message=str
+     ^ nat
+     ? (eq path "") 0
+     = kvs=row[jkv]
+         *
+           (jkv "event" (json/str event))
+           (jkv "attempt" (json/str attempt))
+           (jkv "port" (json/num ./false port))
+           (jkv "message" (json/str message))
+       line  | str/cat_all [(show (json/obj kvs)) (str/from_atom 10)]
+       bytes | helm/bar (str/to_atom line)
+       ;done | WriteFile path bytes
+     0
+
+   + json_field
+     \ key=str kvs=row[jkv]
+     ^ maybe[json]
+     = hits kvs.keep(\ kv=jkv equal[str](kv.k key))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0).v
+
+   + json_str_at
+     \ key=str kvs=row[jkv]
+     ^ str
+     > {./some v=_} (eden/json_field key kvs) ""
+     > {json/str s=_} v ""
+     s
+
+   + json_nat_at
+     \ key=str kvs=row[jkv]
+     ^ nat
+     > {./some v=_} (eden/json_field key kvs) 0
+     > {json/num neg=_ n=_} v 0
+     ? neg 0 n
+
+   + host_env_from_json
+     ' Parse structured .eden-launch.json into a typed host_env.
+     \ text=str
+     ^ maybe[eden/host_env]
+     > {./ok doc=_ _} (parse text) ./none
+     > {json/obj kvs=_} doc ./none
+     = scan_port        | eden/json_nat_at "scan_port" kvs
+       scan_token       | eden/json_str_at "scan_token" kvs
+       http_port        | eden/json_nat_at "http_port" kvs
+       checkpoint_token | eden/json_str_at "checkpoint_token" kvs
+       status_path      | eden/json_str_at "status_path" kvs
+       hosts=row[{* str row[str]}]
+         ? (eden/json_field "hosts" kvs)
+           > {./some v=_}
+             > {json/arr items=_} v row[{* str row[str]}]/empty
+             | items.map eden/host_argument
+           > ./none row[{* str row[str]}]/empty
+     | ./some
+       (eden/host_env scan_port scan_token http_port hosts
+         checkpoint_token status_path)
+
+   + host_env_from_file
+     \ file=str
+     ^ maybe[eden/host_env]
+     = ;text | eden/read_file_text file
+     text.then(eden/host_env_from_json)
 
    + host_env_from_args
-     ' Parse process-local launch resources passed to a resumed world:
-     ' [scan_port, scan_token, hosts_json, http_port].
+     ' Parse process-local launch resources passed to a resumed world.
+     ' Prefers .eden-launch.json when supplied (arg 0 alone or arg 4),
+     ' falling back to positional [scan_port, scan_token, hosts, port].
      \ args=row[str]
      ^ eden/host_env
-     = scan_port  | eden/arg_nat args 0
-       scan_token | eden/arg_str args 1
-       hosts      | eden/host_arguments (eden/arg_str args 2)
-       http_port  | eden/arg_nat args 3
-     | eden/host_env scan_port scan_token http_port hosts ""
+     = json_arg=str
+         ? (eq args.len 1) args.at(0)
+         ? (ge args.len 5) args.at(4)
+         ""
+       ;loaded | eden/host_env_from_file json_arg
+     ? loaded
+       > {./some env=_} env
+       > ./none
+         = scan_port  | eden/arg_nat args 0
+           scan_token | eden/arg_str args 1
+           hosts      | eden/host_arguments (eden/arg_str args 2)
+           http_port  | eden/arg_nat args 3
+         | eden/host_env scan_port scan_token http_port hosts "" ""
 
    + host_env_read
      \ env=eden/host_env
@@ -376,6 +460,8 @@
        entry | http_foot/run_with_port config env.http_port
      ; (keep root.state)
      ; (eden/checkpoint env.checkpoint_token)
+     ; (eden/emit_status env.status_path "checkpointed"
+         env.checkpoint_token env.http_port "")
      = ;helm
        | eden/serve_keeping_creds root.access read root.state entry
          creds keep
@@ -387,10 +473,11 @@
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
-     = env | eden/host_env_from_args args
+     = ;env | eden/host_env_from_args args
      ; (root..setup(0))
      = ;helm | eden/start_host root env
      ; (eden/scan_mounts helm root.boot.mounts)
+     ; (eden/emit_status env.status_path "resumed" "" env.http_port "")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.
      % kept=nat helm
