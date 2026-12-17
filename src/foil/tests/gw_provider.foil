@@ -1,0 +1,286 @@
+~~ next
+-* '/stdlib/base
+-* '/btc_bytes
+-* '/btc_chain
+-* '/btc_foot
+-* '/gw_pass
+-* '/gw_verify
+-* '/gw_provider
+-* '/tests/gw_verifier [at=fixture]
+
+ + provider_tests
+   + deliver
+     \ msg=gw_provider/msg st=gw_provider/state
+     ^ gw_provider/state
+     | gw_provider/dispatch_msg msg row[nat]/empty st
+
+   + waiting
+     \ ignored=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[either[str nat]] 0
+     | btc_foot/close_caps caps
+
+   + filter_worker
+     \ ignored=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+     = foot caps.at(0)
+       ;hit | gw_provider/scan_height foot 104 0 0 0
+     | btc_foot/reply_once[gw_provider/scan_hit] foot hit
+
+   + delegate_filter
+     ' A delegated handle can signal cancellation but does not give
+     ' its recipient the right to retire somebody else's child.
+     \ ignored=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+     = ;worker | Spawn :/filter_worker
+     ; (SendCaps caps.at(0) 0 [worker])
+     0
+
+   + filter_result
+     \ cancel=bool
+     ^ bool
+     = ;owner | Spawn :/delegate_filter
+     ; (SendCaps owner 0 [0])
+     = ;{* _ handles=_} | Recv[nat] 0
+     ; (CloseHandle owner)
+     = worker handles.at(0)
+     ; (SendCaps worker 0 [0])
+     = ;{* _ caps=_} | Recv[btc_foot/msg] 0
+     = job | gw_provider/inflight_job 1 42 0 worker 0
+       jobs | gw_provider/add_job job gw_provider/no_jobs
+     ; (? cancel (gw_provider/cancel_ticket 42 jobs) jobs)
+     ' Same text from the foot is an ordinary unavailable filter.
+     = cap caps.at(0)
+       put | btc_foot/reply_once[either[str btc_foot/filter_found]] cap
+     ; (put (./err "cancelled"))
+     = ;{* hit=_ _} | Recv[gw_provider/scan_hit] 0
+     ; (? cancel 0 (CloseHandle worker))
+     ? hit
+       > ./cancelled cancel
+       > ./unknown (not cancel)
+       > ./clean ./false
+       > ./spent ./false
+
+   + cancellation
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;stopped | :/filter_result ./true
+       ;unknown | :/filter_result ./false
+     = err (either/err[str nat] "cancelled")
+     ; (SendCaps 0 err [0])
+     ; (Send 0 err)
+     = ;stop | gw_provider/read_result[nat] 0
+       ;peer | gw_provider/read_result[nat] 0
+     > {./err silent=_} stop [(testing/true "cancelled read" ./false)]
+     > {./err why=_} peer [(testing/true "failed read" ./false)]
+     *
+       | testing/true "ticket cancellation interrupts filter" stopped
+       | testing/true "peer error still means unknown" unknown
+       | testing/true "silent cancellation" (maybe/is_none silent)
+       | testing/true "ordinary failure preserves its detail"
+         | equal[str] "cancelled" why.fall("")
+
+   + ticket_group
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;a | Spawn :/waiting
+       ;b | Spawn :/waiting
+       ;c | Spawn :/waiting
+       one | gw_provider/inflight_job 2 8 73 a 0
+       two | gw_provider/inflight_job 5 9 13 b 0
+       three | gw_provider/inflight_job 6 8 51 c 0
+       x | gw_provider/add_job one gw_provider/no_jobs
+       y | gw_provider/add_job two x
+       z | gw_provider/add_job three y
+       ;kept | gw_provider/cancel_ticket 8 z
+       ;done | gw_provider/cancel_ticket 9 kept
+     *
+       | testing/nat "one peer remains" 1 (btc_map/size[nat] kept.by_peer)
+       | testing/nat "ticket drops both jobs" 1
+         | btc_map/size[gw_provider/inflight_job] kept.by_id
+       | testing/nat "unrelated peer keeps job" 5 (btc_map/get[nat] 13 kept.by_peer).fall(0)
+       | testing/true "unrelated job remains"
+         | btc_map/has[gw_provider/inflight_job] 5 kept.by_id
+       | testing/nat "last cancellation empties index" 0 (btc_map/size[nat] done.by_peer)
+
+   + anchor_order
+     \ pt=gw_verify/point st=gw_provider/state
+     ^ row[testing/check]
+     = base  pt.set_tip_height(100).set_seen_block(./none)
+       high  base.set_tip_height(101)
+       stale base.set_seen_block(./some(77))
+       a     | gw_provider/anchor_entry 1 (gw_verify/anchor base pt.tip)
+       b     | gw_provider/anchor_entry 2 (gw_verify/anchor high pt.tip)
+       c     a.set_who(3)
+       mark  | gw_verify/anchor stale pt.tip
+       d     | gw_provider/anchor_entry 4 mark
+       refs  [(btc_chain/block_ref 101 77)]
+       accepted | gw_provider/index_anchors [c a d b]
+       ;fork | gw_provider/handle_reorg 0 100 refs 106 99 st.set_anchors(accepted)
+     = ;{* x=_ _} | Recv[pail] 0
+     = ;{* y=_ _} | Recv[pail] 0
+     > {./some first=_} (gw_provider/event/withdraw/try_from_pail x)
+       [(testing/true "first fork withdrawal" ./false)]
+     > {./some last=_} (gw_provider/event/withdraw/try_from_pail y)
+       [(testing/true "second fork withdrawal" ./false)]
+     = updated  | gw_provider/put_anchor 3 mark accepted
+       removed  | gw_provider/remove_anchor 1 updated
+       restored | gw_provider/put_anchor 1 a.anc removed
+     > {./some replacement=_} (gw_provider/find_anchor 3 restored)
+       [(testing/true "indexed replacement" ./false)]
+     = ;watch | gw_provider/handle_block_watch [2 99 2 3] st.set_anchors(accepted)
+     = ;{* first_spent=_ _} | Recv[pail] 0
+     = ;{* last_spent=_ _} | Recv[pail] 0
+     > {./some e1=_} (gw_provider/event/withdraw/try_from_pail first_spent)
+       [(testing/true "first spend withdrawal" ./false)]
+     > {./some e2=_} (gw_provider/event/withdraw/try_from_pail last_spent)
+       [(testing/true "second spend withdrawal" ./false)]
+     = ids fork.anchors.entries.map(\ e=gw_provider/anchor_entry e.who)
+     *
+       | testing/nat "replacement keeps position" 3 restored.entries.at(0).who
+       | testing/nat "replacement updates value" 77 replacement.point.seen_block.fall(0)
+       | testing/true "removed anchor is absent"
+         | maybe/is_none (gw_provider/find_anchor 1 removed)
+       | testing/nat "later peer shifts left" 1 (btc_map/get[nat] 4 removed.slots).fall(99)
+       | testing/nat "returning peer goes last" 1 restored.entries.at(3).who
+       | testing/nat "partial rollback keeps both survivors" 2
+         | btc_map/size[nat] fork.anchors.slots
+       | testing/true "orphan leaves the anchor index"
+         | maybe/is_none (gw_provider/find_anchor 4 fork.anchors)
+       | testing/nat "report order wins over anchor order" 2 e1.who
+       | testing/nat "ignore unknown and repeated spends" 3 e2.who
+       | testing/nat "compacted spend index" 1 (btc_map/get[nat] 4 watch.anchors.slots).fall(99)
+       | testing/nat "survivor count" 2 ids.len
+       | testing/nat "first survivor" 3 ids.at(0)
+       | testing/nat "second survivor" 1 ids.at(1)
+       | testing/nat "stale hash withdrawn first" 4 first.who
+       | testing/nat "height above fork withdrawn second" 2 last.who
+
+   + late_results
+     \ fx=fixture/gw_verifier_tests/anc_fixture next=gw_provider/state
+     ^ row[testing/check]
+     = who fx.who
+       tx  fx.ent1.txid
+     = res
+       | fixture/gw_verifier_tests/run_anc fx fx.p2 [fx.ent0 fx.ent1]
+         [fx.tx0 fx.tx1] (./some ./true) ./none [fx.sp_id]
+     > {./some pt=_} res.point [(testing/true "valid proof" ./false)]
+     = out   | gw_provider/worker_out/checked res ./true
+       stale | gw_provider/msg/verify_done 1 ./false who 0 out
+       own   | gw_provider/msg/verify_done 2 ./true who 0 out
+       mark  | gw_provider/msg/liveness_progress 0 who 102 tx 104
+       ;s1   | :/deliver stale next
+       ;s2   | :/deliver own s1
+       ;s3   | :/deliver mark s2
+     = anchor | gw_verify/anchor pt pt.tip
+       entry  | gw_provider/put_anchor who anchor s3.anchors
+       watch  | gw_provider/msg/block_watch_done 0 [who]
+       ;s4    | :/deliver watch s3.set_anchors(entry)
+       fresh  | gw_provider/msg/liveness_progress 1 who 102 tx 105
+       ;s5    | :/deliver fresh s4
+     = ;order | :/anchor_order pt next
+     = checks
+       *
+         | testing/nat "stale proof keeps anchors empty" 0
+           s3.anchors.entries.len
+         | testing/nat "late refresh leaves log alone" 0 s3.own_log.len
+         | testing/true "late scan cannot repopulate the clean cache"
+           | maybe/is_none (gw_provider/lookup_clean who fx.ent1 s3)
+         | testing/nat "late watch keeps new anchor" 1 s4.anchors.entries.len
+         | testing/nat "current scan still publishes" 105
+           (gw_provider/lookup_clean who fx.ent1 s5).fall(0)
+     checks.weld(order)
+
+   + scoped_notification
+     \ ignored=unit
+     ^ row[testing/check]
+     = ;worker | Spawn :/waiting
+       ;peer   | Spawn :/waiting
+       ;first  | JoinScope 0 worker
+       ;second | JoinScope 0 peer
+       old     | btc_bytes/zeros 32
+       fork    | btc_chain/best_event/reorg_rollback 101 old
+                 [(btc_chain/block_ref 102 old)] 105 old
+       plain   | btc_foot/subscription 0 ./false
+       scoped  | btc_foot/subscription 0 ./true
+     ; (btc_foot/notify_best_events [plain scoped] [fork])
+     = ;{* a=_ _} | Recv[pail] 0
+     = ;{* b=_ _} | Recv[pail] 0
+     = legacy | btc_foot/sub_event/best/try_from_pail a
+       receipt | btc_foot/retirement/try_from_pail b
+       closed
+         ? receipt
+           > ./none 0
+           > {./some notice=_} notice.scope
+     ; (gw_provider/retire_worker closed first worker)
+     ; (gw_provider/retire_worker closed second peer)
+     = ;later | Spawn :/waiting
+       ;next  | JoinScope 0 later
+     ; (gw_provider/retire_worker closed next later)
+     *
+       | testing/true "plain best notification" (maybe/is_some legacy)
+       | testing/nat "same scope" first second
+       | testing/nat "only enrolled jobs use the receipt" first closed
+       | testing/true "new work never uses an old receipt"
+         | or (eq first 0) (ne next first)
+
+   + rollback
+     \ ignored=unit
+     ^ row[testing/check]
+     > {./some fx=_} (fixture/gw_verifier_tests/build_anc_fixture unit)
+       [(testing/true "custody fixture" ./false)]
+     = ;peer | Spawn :/waiting
+       ;own  | Spawn :/waiting
+       old   | btc_bytes/zeros 32
+       job   | gw_provider/inflight_job 1 42 fx.who peer 0
+       self  | gw_provider/own_job 2 own 0
+     = start
+       | gw_provider/state 0 0 0 0 ./true ./true 104 old 104 0 3
+         (gw_provider/index_anchors row[gw_provider/anchor_entry]/empty)
+         (btc_map/empty) (gw_provider/add_job job gw_provider/no_jobs)
+         [fx.sp_id] row[gw_pass/custody_entry]/empty (./some self)
+     = extend | btc_chain/best_event/new 105 old
+       ;ext   | gw_provider/handle_btc_event (./best extend) start
+     = fork
+       | btc_chain/best_event/reorg_rollback 101 old
+         [(btc_chain/block_ref 102 old)] 105 fx.tx0_id
+     = ;next | gw_provider/handle_btc_event (./best fork) ext
+     = ;{* raw=_ _} | Recv[pail] 0
+     > {./some ev=_} (gw_provider/event/unavailable/try_from_pail raw)
+       [(testing/true "branded unavailable event" ./false)]
+     = snap | btc_foot/status ./true ./true ./true 105 old 105 105
+       cold next.set_ready_notified(./false)
+       ;tip | :/deliver (./btc_status_snap snap) cold
+     = checks
+       *
+         | testing/nat "extension keeps revision" 0 ext.revision
+         | testing/nat "extension keeps work" 1 (btc_map/size[nat] ext.inflight.by_peer)
+         | testing/nat "same-height fork bumps revision" 1 next.revision
+         | testing/nat "replacement height" 105 next.best_height
+         | testing/nat "watch resumes from the common ancestor" 101 next.watched_height
+         | testing/nat "rollback preserves the next job ID" 3 next.next_job_id
+         | testing/true "known peers survive rollback"
+           | gw_verify/has_peer next.known_public fx.sp_id
+         | testing/true "late startup snapshot keeps the fork tip"
+           | btc_bytes/eq_bar tip.best_hash fx.tx0_id
+         | testing/nat "released ticket" 42 ev.ticket
+         | testing/true "retry reason" (equal[str] "reorg" ev.reason)
+         | testing/nat "no blocked peer" 0 (btc_map/size[nat] next.inflight.by_peer)
+         | testing/true "own job retired"
+           | maybe/is_none next.own_inflight
+     = ;late | :/late_results fx next
+     checks.weld(late)
+
+ + tests
+   ^ row[testing/case]
+   *
+     | testing/case "Groundwire rollback retires pending work"
+       provider_tests/rollback
+     | testing/case "Shared and ordinary reorg subscribers"
+       provider_tests/scoped_notification
+     | testing/case "Cancel a ticket shared by multiple peers"
+       provider_tests/ticket_group
+     | testing/case "Groundwire verification cancellation"
+       provider_tests/cancellation
