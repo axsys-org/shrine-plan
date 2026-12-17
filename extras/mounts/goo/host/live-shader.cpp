@@ -11,7 +11,6 @@
 #include <fstream>
 #include <filesystem>
 #include <memory>
-#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -306,148 +305,52 @@ Layout* structure(Variant& v,const char* name) {
     return t?r->getTypeLayout(t):nullptr;
 }
 
-// Copy only PLAN data on the actor thread. Resolve field names on the
-// compiler worker, against the same ABI checked for both pipeline stages.
+// The actor resolves names once. Retain the resulting numeric write
+// ranges so the device can check each transfer against the installed ABI.
 struct Leaf {
     uint32 spec,group,node,word,offset,bytes;
 };
+// Slang supplies layout. Foil supplies the byte images and relative links.
+// Copy the immutable reply once while the mailbox still roots it.
 struct Images {
-    std::vector<Leaf> leaves;
     struct Node {
-        uint32 previous;
-        std::string kind;
-        struct Initial { std::string bits; uint32 index; };
-        std::map<std::string,Initial> fields;
-        std::vector<Leaf> writable;
-        std::map<std::string,uint32> links;
-        std::vector<uint32> words,edges;
-        std::vector<unsigned char> bytes;
+        std::string bytes;
         std::vector<LiveShader::Fixup> pointers;
-
-        bool load(Value node) {
-            previous=uint32(goo_at(node,0));
-            auto values=goo_at(node,1),targets=goo_at(node,2),shape=goo_at(node,3);
-            kind=text(goo_at(shape,0));
-            if (kind.empty()) {
-                for (unsigned i=0;i<goo_count(values);++i) words.push_back(uint32(goo_at(values,i)));
-                for (unsigned i=0;i<goo_count(targets);++i) edges.push_back(uint32(goo_at(targets,i)));
-                return true;
-            }
-            auto names=goo_at(shape,1),refs=goo_at(shape,2);
-            if (goo_count(names)!=goo_count(values) || goo_count(refs)!=goo_count(targets)) return false;
-            for (unsigned i=0;i<goo_count(names);++i)
-                if (!fields.emplace(text(goo_at(names,i)),Initial{text(goo_at(values,i)),i}).second) return false;
-            for (unsigned i=0;i<goo_count(refs);++i)
-                if (!links.emplace(text(goo_at(refs,i)),uint32(goo_at(targets,i))).second) return false;
-            return true;
-        }
-
-        // Legacy variable-length Branch uses the same byte image and fixups.
-        bool branch(const Member& t,uint32 index) {
-            if (t.type!="Branch" || t.children.size()!=4) return false;
-            auto& f=t.children;
-            if (f[0].name!="edges" || f[1].name!="words" || f[2].name!="degree" || f[3].name!="size" ||
-                f[0].children.size()!=1 || f[0].children[0].children.size()!=1 ||
-                f[0].children[0].children[0].type!=t.type || f[1].children.size()!=1 ||
-                f[1].children[0].type!="uint" || f[2].type!="uint" || f[3].type!="uint") return false;
-            uint32 n=uint32(edges.size()),m=uint32(words.size()),base=uint32(t.stride);
-            uint32 data=base+n*sizeof(void*);
-            bytes.resize(data+words.size()*sizeof(uint32));
-            pointers.push_back({uint32(f[0].offset),index,base});
-            pointers.push_back({uint32(f[1].offset),index,data});
-            memcpy(bytes.data()+f[2].offset,&n,sizeof n);
-            memcpy(bytes.data()+f[3].offset,&m,sizeof m);
-            for (auto target:edges) {
-                pointers.push_back({base,target,0});
-                base+=sizeof(void*);
-            }
-            if (m) memcpy(bytes.data()+data,words.data(),m*sizeof(uint32));
-            return true;
-        }
-
-        bool write(const Member& m,const std::string& path,size_t at,const std::vector<Node>& nodes) {
-            if (at>bytes.size() || m.size>bytes.size()-at) return false;
-            if (m.count) {
-                const auto& element=m.children.front();
-                for (size_t i=0;i<m.count;++i)
-                    if (!write(element,path+"["+std::to_string(i)+"]",at+i*element.stride,nodes)) return false;
-                return true;
-            }
-            if (m.children.size()==1 && m.children.front().name=="*") {
-                auto it=links.find(path);
-                if (it!=links.end()) {
-                    auto target=it->second;
-                    if (target>=nodes.size() || nodes[target].kind!=m.children.front().type ||
-                        m.size!=sizeof(void*)) return false;
-                    pointers.push_back({uint32(at),target,0});
-                    links.erase(it);
-                    return true;
-                }
-                // Only an explicit zero may stand in for a pointer.
-                if (!fields.contains(path) || !fields.at(path).bits.empty()) return false;
-            } else if (!m.children.empty()) {
-                for (auto& child:m.children)
-                    if (!write(child,path.empty()?child.name:path+"."+child.name,at+child.offset,nodes)) return false;
-                return true;
-            }
-            auto it=fields.find(path);
-            if (it==fields.end() || it->second.bits.size()>m.size || !m.size) return false;
-            auto& value=it->second;
-            memcpy(bytes.data()+at,value.bits.data(),value.bits.size());
-            if (m.children.empty() && !m.addresses && !((at|m.size)%4) && m.size<=256)
-                writable.push_back({0,0,0,value.index,uint32(at),uint32(m.size)});
-            fields.erase(it);
-            return true;
-        }
     };
     struct Group {
-        uint32 source;
         std::vector<Node> nodes;
         std::vector<LiveShader::Block> blocks;
     };
-    std::vector<Group> input;
+    std::vector<Group> storage;
     std::vector<LiveShader::Image> groups;
-    bool valid=true;
-    void load(Value row) {
-        for (unsigned i=0;i<goo_count(row);++i) {
-            auto group=goo_at(row,i), nodes=goo_at(group,1);
-            auto& image=input.emplace_back();
-            image.source=uint32(goo_at(group,0));
-            image.nodes.resize(goo_count(nodes));
-            for (unsigned j=0;j<image.nodes.size();++j)
-                if (!image.nodes[j].load(goo_at(nodes,j))) { valid=false; return; }
-        }
-    }
-    bool pack(const Record& record,const Schema& schema) {
-        if (!valid || input.size()!=record.owned.size()) return false;
-        for (size_t i=0;i<schema.size();++i) if (schema[i].owned) {
-            auto& image=input[groups.size()];
-            auto& nodes=image.nodes;
-            if (schema[i].network!=!nodes.empty()) return false;
-            const auto& root=record.fields[i].children.front();
-            std::map<std::string,const Member*> types;
-            auto index=[&](auto&& self,const Member& m)->void {
-                if (m.children.empty()) return;
-                if (m.children.front().name=="*" && !m.children.front().children.empty())
-                    types.emplace(m.children.front().type,&m.children.front());
-                for (const auto& child:m.children) self(self,child);
-            };
-            index(index,record.fields[i]);
-            for (uint32 j=0;j<nodes.size();++j) {
-                auto& n=nodes[j];
-                if (n.kind.empty()) {
-                    if (!nodes.front().kind.empty() || !n.branch(root,j)) return false;
-                } else {
-                    if (root.type!=nodes.front().kind || !types.contains(n.kind)) return false;
-                    const auto& type=*types.at(n.kind);
-                    n.bytes.resize(type.stride);
-                    if (!n.write(type,"",0,nodes) || !n.fields.empty() || !n.links.empty()) return false;
+    std::vector<Leaf> leaves;
+    bool complete=false,valid=false;
+
+    bool load(Value reply) {
+        if (!goo_count(reply)) return false;
+        auto row=goo_at(reply,0);
+        storage.resize(goo_count(row));
+        for (uint32 i=0;i<storage.size();++i) {
+            auto item=goo_at(row,i),blocks=goo_at(item,1);
+            auto& group=storage[i];
+            group.nodes.resize(goo_count(blocks));
+            for (uint32 j=0;j<group.nodes.size();++j) {
+                auto& n=group.nodes[j];
+                auto b=goo_at(blocks,j),size=goo_at(b,1),refs=goo_at(b,3),fields=goo_at(b,4);
+                n.bytes=text(goo_at(b,2));
+                if (!size || size>UINT32_MAX || n.bytes.size()>size) return false;
+                n.bytes.resize(size,0);
+                for (uint32 k=0;k<goo_count(refs);++k) {
+                    auto p=goo_at(refs,k);
+                    n.pointers.push_back({uint32(goo_at(p,0)),uint32(goo_at(p,1)),uint32(goo_at(p,2))});
                 }
-                for (auto l:n.writable)
-                    leaves.push_back({uint32(i),uint32(groups.size()),j,l.word,l.offset,l.bytes});
-                image.blocks.push_back({n.previous,{n.bytes.data(),n.bytes.size()},n.pointers});
+                for (uint32 k=0;k<goo_count(fields);++k) {
+                    auto f=goo_at(fields,k);
+                    leaves.push_back({uint32(goo_at(f,0)),i,j,uint32(goo_at(f,3)),uint32(goo_at(f,4)),uint32(goo_at(f,5))});
+                }
+                group.blocks.push_back({uint32(goo_at(b,0)),{n.bytes.data(),n.bytes.size()},n.pointers});
             }
-            groups.push_back({image.source,image.blocks});
+            groups.push_back({uint32(goo_at(item,0)),group.blocks});
         }
         return true;
     }
@@ -463,7 +366,6 @@ struct Job {
     Value layer=0;
     Schema fields;
     std::string migration;
-    Images images{};
 };
 struct Candidate {
     Delta delta;
@@ -558,10 +460,9 @@ struct Compiler {
     static void receive(void* ctx, Value v) {
         auto& c=*static_cast<Compiler*>(ctx);
         Job job{goo_at(v,0),goo_at(v,1),text(goo_at(v,2)),goo_at(v,3),schema(goo_at(v,4)),text(goo_at(v,5))};
-        if (goo_count(v)>6) job.images.load(goo_at(v,6));
         Delta d;
-        if (goo_count(v)>7) {
-            auto row=goo_at(v,7);
+        if (goo_count(v)>6) {
+            auto row=goo_at(v,6);
             if (goo_count(row)==6)
                 d={true,goo_at(row,0),goo_at(row,1),goo_at(row,2),goo_at(row,3),goo_at(row,4),text(goo_at(row,5))};
         }
@@ -757,10 +658,6 @@ struct Compiler {
             }
             if (migrate && !compile_stage(job.migration,kernel,false,0,job.fields,next.reflected,&previous)) return false;
         }
-        if (migrate && !job.images.pack(next.reflected.bank,job.fields)) {
-            fprintf(stderr,"Invalid graph fields or pointer targets for %s\n",name.c_str());
-            return false;
-        }
         next.layer=id;
         {
             std::lock_guard lock(mutex);
@@ -827,7 +724,7 @@ struct Compiler {
             auto start=SDL_GetTicksNS();
             Candidate next;
             next.revision=job.revision;
-            if (ok && prepare(job,next)) next.images=std::move(job.images);
+            if (ok) prepare(job,next);
             fprintf(stderr,"Shader candidate %llu %.2f ms\n",(unsigned long long)job.revision,(SDL_GetTicksNS()-start)*1e-6);
             Candidate old;
             {
@@ -843,6 +740,29 @@ struct Compiler {
         }
     }
 
+    // Migrations are serialized by the owning actor. The reply is consumed
+    // asynchronously so no frame waits on graph traversal or relocation.
+    void pack() {
+        auto* s=goo_actor_begin(actor);
+        goo_nat(s,ready.revision);
+        goo_str(s,"pack",4);
+        goo_nat(s,0); goo_nat(s,ready.layer);
+        ready.reflected.push(s,threads);
+        goo_nat(s,0); goo_nat(s,0);
+        reporting=true;
+        goo_actor_send(actor,7,[](void* ptr,Value reply) {
+            auto& self=*static_cast<Compiler*>(ptr);
+            Images images;
+            images.valid=images.load(reply);
+            images.complete=true;
+            {
+                std::lock_guard lock(self.mutex);
+                self.ready.images=std::move(images);
+            }
+            self.reporting=false;
+            self.wake();
+        });
+    }
     void report(const char* status) {
         auto* s=goo_actor_begin(actor);
         goo_nat(s,settled);
@@ -891,6 +811,16 @@ struct Compiler {
                         c.ready.status="written";
                         c.usage=device->usage(device->context);
                     }
+                }
+            }
+            if (c.ready.transfer && !strcmp(c.ready.status,"installed")) {
+                if (!c.ready.images.complete) {
+                    c.pack();
+                    return nullptr;
+                }
+                if (!c.ready.images.valid) {
+                    c.drop(c.ready);
+                    c.ready.revision=c.requested;
                 }
             }
             bool transfer=c.ready.transfer;

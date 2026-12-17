@@ -41,7 +41,7 @@ function displayList(atlas,images) {
         new Uint32Array(api.memory.buffer,ptr+bytes.length,order.length).set(order);
         for(const at of patches) {
             const i=scene.items[at], c=i.clip;
-            api.shift(at,i.focusFor?id(i.focusFor):at,i.caption===undefined?-1:atlas.store(i.caption),
+            api.shift(at,i.focusFor?id(i.focusFor):at,
                 i.x,i.y,i.w,i.h,c?.x??0,c?.y??0,c?.w??w,c?.h??h);
         }
         const n=api.mount();

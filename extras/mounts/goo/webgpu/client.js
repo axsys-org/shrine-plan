@@ -242,7 +242,7 @@ function indexScene(items) {
     for (let at=0;at<items.length;at++) {
         const n=items[at];
         order[at]=n.paintAt??0xffffffff;
-        if(n.moved || n.focusFor || n.caption!==undefined) patches.push(at);
+        if(n.moved || n.focusFor) patches.push(at);
         if (!byId.has(n.id)) byId.set(n.id,at);
         if (!rules().scope(hasModal,!!n.modal,n.interaction==='dismiss')) continue;
         if (n.interaction==='dismiss' && n.enabled!==false) dismiss=n;

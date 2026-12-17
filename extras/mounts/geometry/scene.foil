@@ -45,12 +45,51 @@
      ^ scene/result
      = v (scene/move old.fall((scene/view yaw yaw selected)) cmd a b)
      | scene/result (./some v) v
+   ' Each mounted view owns capture, the drag origin and the camera.
+   ' Input positions and wheel deltas arrive in thousandths of a unit.
+   + control
+     @ view=scene/view home=nat zoom=nat held=bool origin=nat
+   + frame
+     @ yaw=nat anchor=nat selection=nat zoom=nat held=bool
+   + transition
+     @ state=maybe[scene/control] output=scene/frame
+   + wheel
+     \ zoom=nat delta=nat down=nat
+     ^ nat
+     ' exp(0.00011) per unit. Clamp before exponentiation and square in
+     ' fixed point so fractional trackpad events need no platform math.
+     % n=nat (? (gt delta 28000) 28000 delta) factor=nat 1000110006 scale=nat 1000000000
+     ? (not n)
+       = x (? down (div (mul zoom 1000000000) scale) (div (mul zoom scale) 1000000000))
+       ? (lt x 250000) 250000
+       ? (gt x 5000000) 5000000
+       x
+     | _ (div n 2) (div (mul factor factor) 1000000000)
+       (? (mod n 2) (div (mul scale factor) 1000000000) scale)
+   + control_step
+     \ old=maybe[scene/control] cmd=str a=nat b=nat yaw=nat selected=nat
+     ^ scene/transition
+     = home (? (eq cmd "mount") (mul a 1350000) yaw)
+       s old.fall((scene/control (scene/view home home selected) home 1000000 ./false 0))
+       v s.view
+       next=scene/control
+         ? (eq cmd "reset") (scene/control (scene/view s.home s.home 0) s.home 1000000 ./false 0)
+         ? (eq cmd "down") s.set_held(./true).set_origin(a).set_view(v.set_anchor(v.yaw))
+         ? (eq cmd "up") s.set_held(./false)
+         ? (eq cmd "wheel") s.set_zoom((scene/wheel s.zoom a b))
+         ? (eq cmd "motion")
+           ? (not s.held) s
+           = dx (div (add (sub s.origin a) (sub a s.origin)) 1000)
+           | s.set_view (scene/move v "orbit" dx (? (lt a s.origin) 1 0))
+         | s.set_view (scene/move v cmd a b)
+       out next.view
+     | scene/transition (./some next) (scene/frame out.yaw out.anchor out.selection next.zoom next.held)
    + program
-     @ run={\ maybe[scene/view] str nat nat nat nat ^ scene/result}
+     @ run={\ maybe[scene/control] str nat nat nat nat ^ scene/transition}
    + prepare
      \ ignored=nat
      ^ scene/program
-     | scene/program scene/step
+     | scene/program scene/control_step
    ' Boundary for a single storage binding and word arguments. Paths are
    ' printed only here. The scheduler and renderer never retain PLAN pointers.
    + packet
@@ -79,6 +118,36 @@
    ' 64-bit values. A link always names a Shrine object, never a GPU address.
    + value
      @ name=str bits=nat
+   ' A private Grove slot gives a shared scalar a stable name and a
+   ' human-sized unit. A zero scale means integer, otherwise binary32.
+   + parameter
+     @ slot=path id=arena/ref scale=nat maximum=nat initial=nat
+   + member
+     \ p=arena/parameter
+     ^ str
+     | str/from_atom (iota_show p.slot.at(p.slot.len.dec))
+   + encode
+     \ scale=nat value=nat
+     ^ nat
+     ? (or (not scale) (not value)) value
+     ' Small positive integer ratios. Round the mantissa to nearest even.
+     % n=nat value d=nat scale exp=nat 127
+     ? (lt n d) (_ (mul 2 n) d exp.dec)
+     ? (ge n (mul 2 d)) (_ n (mul 2 d) exp.inc)
+     = raw (lsh n 23)
+       q (div raw d)
+       r (mul 2 (mod raw d))
+       up (or (gt r d) (and (eq r d) (eq (mod q 2) 1)))
+     | add (lsh exp.dec 23) (? up q.inc q)
+   + initial
+     \ p=arena/parameter
+     ^ arena/value
+     | arena/value (arena/member p) (arena/encode p.scale p.initial)
+   + values
+     \ params=row[arena/parameter] id=arena/ref
+     ^ row[arena/value]
+     = owned params.filter(\ p=arena/parameter (equal p.id id))
+     | owned.map arena/initial
    + link
      @ name=str target=arena/ref
    + shape

@@ -234,7 +234,9 @@ try {
     assert.ok(!('lines' in item) && !('fill' in item));
   }
   const filtered = gallery.prepare({width:1000, height:720},'input','catalog/search','Button');
-  assert.equal(filtered.display, initialList.display);
+  assert.notEqual(filtered.display, initialList.display);
+  assert.ok(filtered.items.some(n=>n.id==='catalog/go/base/button'));
+  assert.ok(filtered.items.every(n=>n.paintAt>0 && n.paintAt<filtered.display.length));
   gallery.prepare({width:720, height:900});
   assert.deepEqual(initialList.display, saved);
   const inspection = createGalleryInstance(program,'catalog').prepare({width:1000, height:720});

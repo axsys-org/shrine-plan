@@ -276,6 +276,45 @@ instance. [The Foil field list](sculpt.foil) supplies both the ordered
 32-bit arguments and the `IndexedArgs` declaration for C++ and host Slang.
 The GPU kernel receives the resulting draw constants.
 
+### Start with a live property
+
+Run these from the Shrine root. Each command works on its own.
+
+```sh
+device=extras/mounts/geometry/device
+"$device/check" --foil
+"$device/check" --doctor
+"$device/check" --material
+```
+
+* `--foil` runs geometry and render tests with Wisp. Supply `WISP` or let
+  Nix resolve the locked compiler. This path needs neither a GPU nor SDL.
+* `--doctor` checks the native checkout and configures CMake in a temporary
+  directory. It compiles the Slang reflection reader. It does not probe
+  hardware support or execute a shader. Point `PETAFAB_ROOT` at the matching
+  NoGraphicsAPI tree with `examples/goo_atlas/petafab/{live,pipeline}.h`
+  and linked Slang reflection. Set `SLANGC` and `Vulkan_INCLUDE_DIR` for
+  toolchains outside the search path. Set `ENKI_ROOT` for a non-sibling
+  native Enki checkout or supply a matching `GOO_RUNTIME` and `WISP`.
+* `--material` builds a million particles and checks the shared four-byte
+  edit via Eden on both vertex and mesh paths. Use Linux with Vulkan,
+  mesh shader support and the native dependencies above. This check runs
+  offscreen. For a build without GPU tests use
+  `GOO_EDEN=1 PARTICLE_ENTRY=particles/million "$device/check" --build .check/geometry-material`.
+  A cold export with Eden can take several minutes. Set
+  `GOO_EXPORT_TIMEOUT=1200` to allow twenty minutes per export.
+
+After building, run `(cd .check/geometry-material && ./scene-live --eden)`
+to reopen both cameras without rebuilding. For a first interactive build
+use `"$device/check" --play`. Install the material once, then wait for the
+installed revision before each [live edit](../render/README.md#editing-a-shared-field).
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "material")
+(live/inspect eden live/spiral).parameters
+(live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 875)
+```
+
 ### Run the headless simulation
 
 Run `extras/mounts/geometry/device/check` from the repository root with
@@ -288,7 +327,10 @@ An optional first argument selects the output directory. The default is
 * A resource has a Shrine path, generation, revision, count and byte stride.
   Supply a strictly increasing generation when rebinding a path. Revision
   zero is allocated storage. Only the exact next tick can advance it.
-* A view holds camera yaw, drag origin and a one-based selection.
+* Each camera has a private `scene/control`. Foil owns drag capture,
+  origin, zoom, home yaw and one-based selection. The SDL adapter converts
+  signed positions to biased thousandths and sends the same events to
+  `scene/control_step` as the [camera tests](tests.foil).
 * A dispatch advances the shared bank. A draw reads an exact published
   version and supplies its own shader arguments. A late reader asks for
   the current version and skips intervening draws.

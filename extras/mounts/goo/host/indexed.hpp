@@ -95,7 +95,7 @@ struct IndexedRows {
         Page page;
         page.items.reserve((end - first) * nodes.size());
         page.keys.reserve(end - first);
-        page.seeds.reserve((end - first) * nodes.size());
+        page.fields.reserve((end - first) * nodes.size());
         for (unsigned i = first; i < end; ++i) {
             for (unsigned k : dynamic)
                 formats[k].apply(i);
@@ -113,7 +113,7 @@ struct IndexedRows {
                 if (node.stretch) item.w = width;
                 if (node.label) item.label = formats[node.label].value;
                 if (node.value) item.value = formats[node.value].value;
-                if (node.bound) page.seeds.emplace(item.id, item.value);
+                if (node.bound) page.fields.emplace(item.id, page.items.size() - 1);
             }
         }
         return page;

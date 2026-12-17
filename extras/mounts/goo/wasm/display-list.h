@@ -118,7 +118,7 @@ static bool appendText(const uint8_t* p,unsigned n) {
 
 // No typed views into evaluator memory. Each offset addresses an immutable
 // Foil record followed by a sequence of length-prefixed UTF-8 labels.
-static bool append(int index,int focusFor,int caption,const Box* position=nullptr,const Box* crop=nullptr) {
+static bool append(int index,int focusFor,const Box* position=nullptr,const Box* crop=nullptr) {
     // The low bit of each word-aligned offset denotes a current input target.
     unsigned entry;
     memcpy(&entry,stream.data()+payload+index*4,4);
@@ -168,8 +168,7 @@ static bool append(int index,int focusFor,int caption,const Box* position=nullpt
             d.baseline=p.flags&Multi?box.y+(p.flags&Editor?10:6)+p.size:std::isfinite(y)?y:box.y+(box.h+p.size*.72f)/2;
         }
         const int start=int(text.size());
-        if(!i && caption>=0) text.insert(text.end(),source,source+caption);
-        else if(!appendText(stream.data()+pos,line.bytes)) return false;
+        if(!appendText(stream.data()+pos,line.bytes)) return false;
         labels.push_back({start,int(text.size())-start,x,y,line.width});
         ++d.labels;
         pos+=(line.bytes+3)&~3u;
@@ -179,15 +178,15 @@ static bool append(int index,int focusFor,int caption,const Box* position=nullpt
 static bool until(int end) {
     if(cursor<0 || cursor>end || end>items) return false;
     while(cursor<end) {
-        if(!append(cursor,cursor,-1)) return false;
+        if(!append(cursor,cursor)) return false;
         ++cursor;
     }
     return true;
 }
 // Overlay anchors and local projections only patch the affected slots.
-void shift(int at,int focusFor,int caption,float x,float y,float w,float h,float cx,float cy,float cw,float ch) {
+void shift(int at,int focusFor,float x,float y,float w,float h,float cx,float cy,float cw,float ch) {
     const Box box{x,y,w,h},clip{cx,cy,cw,ch};
-    if(at>=items || !until(at) || !append(at,focusFor,caption,&box,&clip)) cursor=-1;
+    if(at>=items || !until(at) || !append(at,focusFor,&box,&clip)) cursor=-1;
     else ++cursor;
 }
 int mount() {return until(items)?int(bindings.size()):-1;}

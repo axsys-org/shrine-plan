@@ -90,13 +90,14 @@ void push_doc(PinSession *vm, const Json &j, unsigned depth = 0) {
 }
 #include "borrow.hpp"
 
-Borrow step(PinSession *vm, unsigned slot, const string &op, const string &key = "", const Json &doc = nullptr, unsigned x = 0,
-            unsigned y = 0, unsigned z = 0, bool commit = true) {
+template <class Emit>
+Borrow command(PinSession *vm, unsigned slot, const string &op, const string &key, Emit emit, unsigned x = 0,
+               unsigned y = 0, unsigned z = 0, bool commit = true) {
     goo_begin(vm, slot);
     try {
         push(vm, op);
         push(vm, key);
-        push_doc(vm, doc);
+        emit();
     } catch (...) {
         goo_cancel(vm);
         throw;
@@ -108,6 +109,10 @@ Borrow step(PinSession *vm, unsigned slot, const string &op, const string &key =
     if (!result) throw std::runtime_error(goo_error(vm));
     if (commit) goo_commit(vm, slot);
     return {result};
+}
+Borrow step(PinSession *vm, unsigned slot, const string &op, const string &key = "", const Json &doc = nullptr, unsigned x = 0,
+            unsigned y = 0, unsigned z = 0, bool commit = true) {
+    return command(vm, slot, op, key, [&] { push_doc(vm, doc); }, x, y, z, commit);
 }
 string open_pin(PinSession *vm, const fs::path &path, const string &entry = "goo_stage/workspace") {
     if (entry == "goo_stage/program" && path.extension() == ".p6") {
@@ -600,16 +605,20 @@ struct Recipe {
     }
 };
 
-struct Rules {
-    unsigned limit;
-    char lf, cr;
-    vector<unsigned> focus, edit;
-    explicit Rules(Borrow rules)
-        : limit(rules.at(0).natural()), lf(rules.at(1).get<string>().at(0)), cr(rules.at(2).get<string>().at(0)),
-          focus(rules.at(3).get<vector<unsigned>>()), edit(rules.at(4).get<vector<unsigned>>()) {
-        require(focus.size() == 4 && edit.size() == 64, "Incompatible field table");
+// Workspace slot zero roots [state]. Borrow its editor only until the next Enki call.
+Value editor(PinSession *vm) { return goo_at(goo_at(goo_previous(vm), 0), 0); }
+// A nonempty mop node is [size, key, value, left, right]. Pane slots and
+// row indices are small naturals, so the PLAN key is already an integer.
+Value lower_bound_node(Value tree, unsigned key) {
+    Value next = 0;
+    while (goo_count(tree) == 5) {
+        auto at = goo_at(tree, 1);
+        if (at == key) return tree;
+        if (at > key) next = tree;
+        tree = goo_at(tree, key < at ? 3 : 4);
     }
-};
+    return next;
+}
 struct Page {
     struct Row {
         Item body;
@@ -618,7 +627,7 @@ struct Page {
     };
     vector<Row> items;
     vector<string> keys;
-    unordered_map<string, string> seeds;
+    unordered_map<string, size_t> fields;
 };
 #include "indexed.hpp"
 struct Pane {
@@ -630,8 +639,6 @@ struct Pane {
     Recipe recipe;
     std::optional<IndexedRows> program;
     Page pages[4], *visible = nullptr;
-    unordered_map<string, string> edits;
-    string parked, seed;
     bool retired = false;
     Pane(PinSession *vm, unsigned slot, const Provider &spec, const Assets &assets)
         : vm(vm), slot(slot), count(spec.count), pitch(spec.pitch), maximum(spec.height), overscan(spec.overscan),
@@ -652,27 +659,14 @@ struct Pane {
         for (auto n : {count, pitch, overscan, maximum, width, available, scroll}) goo_nat(vm, n);
         return goo_placement(vm, out);
     }
-    void focus(const Rules &rules, const string &key) {
-        bool same = !parked.empty() && key == parked;
-        bool mounted = visible && visible->seeds.contains(key);
-        unsigned action = rules.focus[mounted + 2 * same];
-        if (action == 2) {
-            parked = key;
-            seed = visible->seeds.at(key);
-        }
-        if (!action) {
-            parked.clear();
-            seed.clear();
-        }
+    const Page::Row *field(const string &name) const {
+        if (!visible || retired) return nullptr;
+        auto it = visible->fields.find(name);
+        return it == visible->fields.end() ? nullptr : &visible->items.at(it->second);
     }
-    bool propose(const Rules &rules, const string &key, const string &value) const {
-        bool mounted = visible && visible->seeds.contains(key), same = !parked.empty() && parked == key;
-        bool clear = value == (mounted ? visible->seeds.at(key) : seed);
-        bool line = value.find(rules.lf) != string::npos || value.find(rules.cr) != string::npos;
-        unsigned mask = retired + 2 * mounted + 4 * same + 8 * (value.size() > rules.limit) + 16 * line + 32 * clear;
-        unsigned action = rules.edit[mask];
-        require((action == 1 || action == 2) && value.find('\0') == string::npos, "Stale or invalid virtual row edit");
-        return action == 1;
+    void retire() {
+        step(vm, 0, "retire", "", nullptr, slot);
+        retired = true;
     }
     Page load(Http &http, const Assets &assets, unsigned width, unsigned height, unsigned scroll, unsigned first,
               unsigned end) {
@@ -686,8 +680,7 @@ struct Pane {
             } else
                 data = recipe.call(count, width, height, scroll);
             if (data.at("revision") != revision) {
-                retired = true;
-                edits.clear();
+                retire();
                 throw std::runtime_error("Virtual source replaced. Reopen the workspace.");
             }
             require(data.at("version") == 1 && data.at("width") == width && data.at("height") == height &&
@@ -723,7 +716,7 @@ struct Pane {
                 require(bound ? item.kind == "input" : (item.kind != "input" && item.kind != "button"),
                         "Unsupported virtual binding");
                 item.pane = id;
-                if (bound) page.seeds.emplace(field, item.value);
+                if (bound) page.fields.emplace(field, page.items.size());
                 page.items.push_back({std::move(item), i, bound});
             }
             require(inputs.empty(), "Unknown virtual field");
@@ -757,14 +750,21 @@ struct Pane {
             for (unsigned i = first; i < end; i++)
                 rows->push_back({{"index", i}, {"pane", id}, {"key", visible->keys.at(i - first)}, {"top", i * pitch}});
         frame.items.reserve(frame.items.size() + visible->items.size());
+        // The provider emits rows in order. Skip every gap between edits
+        // with one lower bound rather than a tree walk per visible input.
+        auto pane = lower_bound_node(goo_at(editor(vm), 0), slot);
+        auto drafts = pane && goo_at(pane, 1) == slot ? goo_at(pane, 2) : 0;
+        auto row = lower_bound_node(drafts, first);
         for (const auto &record : visible->items) {
             float top = y + record.index * pitch - pos;
             Item &item = frame.items.emplace_back(record.body);
             item.clip = Rect{0, 0, float(width), float(pitch)};
             move_item(item, x, top);
-            if (record.bound) {
-                auto draft = edits.find(item.id);
-                if (draft != edits.end()) item.value = draft->second;
+            if (record.bound && row) {
+                if (goo_at(row, 1) < record.index) row = lower_bound_node(drafts, record.index);
+                if (!row || goo_at(row, 1) != record.index) continue;
+                if (auto draft = goo_lookup(goo_at(row, 2), item.id.c_str(), UINT64_MAX))
+                    item.value = text(goo_at(draft, 0));
             }
         }
         if (start && (event == "viewport" || event == "scroll")) {
@@ -798,7 +798,6 @@ struct Host {
     PinSession *vm;
     Http http;
     Assets assets;
-    Rules rules;
     std::ofstream trace, report;
     struct Record {
         Json trace_bundle;
@@ -848,7 +847,8 @@ struct Host {
     vector<Layout> plan;
     Json action, rows, surfaces;
     bool locked = false;
-    explicit Host(PinSession *vm) : vm(vm), rules(step(vm, 0, "open", "", http.entry(env("GOO_WORKSPACE_URL")))) {
+    explicit Host(PinSession *vm) : vm(vm) {
+        step(vm, 0, "open", "", http.entry(env("GOO_WORKSPACE_URL")));
         if (!env("GOO_WORKSPACE_TRACE").empty()) trace.open(env("GOO_WORKSPACE_TRACE"));
         if (!env("PETAFAB_PAGE_REPORT").empty()) report.open(env("PETAFAB_PAGE_REPORT"));
         require(!trace.fail() && !report.fail(), "Cannot open workspace report");
@@ -921,39 +921,45 @@ struct Host {
         }
         throw std::runtime_error("Too many workspace requests");
     }
+    Pane *owner(const string &key) const {
+        if (!key.starts_with("vp/")) return nullptr;
+        auto found = panes.find(key.substr(0, 67));
+        return found == panes.end() || found->second->retired ? nullptr : found->second.get();
+    }
+    void focus(const string &key) {
+        auto focused = goo_at(editor(vm), 3);
+        if (key.starts_with("vp/") ? key == text(focused) : !focused) return;
+        auto pane = owner(key);
+        auto row = pane ? pane->field(key) : nullptr;
+        step(vm, 0, "focus", key, row ? Json(row->body.value) : Json(nullptr),
+             pane ? pane->slot : 0, row ? row->index : 0);
+    }
     void edit(const Json &changes) {
-        struct Change {
-            Pane *pane;
-            const string *key, *value;
-            bool erase;
-            void commit() const {
-                if (erase)
-                    pane->edits.erase(*key);
-                else
-                    pane->edits[*key] = *value;
-            }
-        };
-        vector<Change> staged;
-        Json fields;
         require(changes.is_object(), "Expected a draft batch");
-        for (auto it = changes.begin(); it != changes.end(); ++it) {
-            auto &key = it.key();
-            auto &value = str(*it);
-            if (!key.starts_with("vp/")) {
-                fields[key] = value;
-                continue;
+        if (changes.empty()) return;
+        // Supply only facts from the current page. Foil validates the entire
+        // batch, including parked fields and form bindings, in one step.
+        drive(command(vm, 0, "edit", "", [&] {
+            for (auto &[key, value] : changes.items()) {
+                push(vm, key);
+                auto pane = owner(key);
+                if (pane) {
+                    auto row = pane->field(key);
+                    push_doc(vm, pane->slot);
+                    push_doc(vm, row ? row->index : 0);
+                    push_doc(vm, row ? Json(row->body.value) : Json(nullptr));
+                }
+                push(vm, str(value));
+                goo_wrap(vm, String, 1);
+                if (pane) {
+                    goo_wrap(vm, 0, 4);
+                    goo_wrap(vm, Array, 1);
+                }
+                goo_wrap(vm, 0, 2);
             }
-            auto found = panes.find(key.substr(0, 67));
-            require(found != panes.end(), "Stale virtual pane");
-            auto &pane = *found->second;
-            Change change{&pane, &key, &value, pane.propose(rules, key, value)};
-            // A single edit is already fully validated. Batches must validate together.
-            if (changes.size() == 1) return change.commit();
-            staged.push_back(change);
-        }
-        if (!fields.is_null()) drive(step(vm, 0, "edit", "", fields));
-        for (const auto &change : staged)
-            change.commit();
+            goo_wrap(vm, 0, changes.size());
+            goo_wrap(vm, Object, 1);
+        }));
     }
     void status(Frame &frame, const string &message, double x, double y, unsigned w) {
         Item &i = frame.items.emplace_back();
@@ -1057,11 +1063,7 @@ struct Host {
                 edit(e.at("drafts"));
                 applied = true;
             }
-            if (kind == "scroll" || kind == "viewport") {
-                string focus = e.value("focus", "");
-                for (auto &[k, p] : panes)
-                    p->focus(rules, focus);
-            }
+            if (kind == "scroll" || kind == "viewport") focus(e.value("focus", ""));
             if (kind == "viewport") {
                 unsigned w = integer(e.at("width")), h = integer(e.at("height"));
                 require(w && h && w <= 100000 && h <= 100000, "Invalid viewport");
@@ -1084,7 +1086,11 @@ struct Host {
         mounted.clear();
         unsigned cursor = 0;
         double bottom = 12 + draw(frame, e, cursor, 12, 12, width);
-        std::erase_if(panes, [&](auto &pair) { return !mounted.contains(pair.first); });
+        std::erase_if(panes, [&](auto &pair) {
+            if (mounted.contains(pair.first)) return false;
+            pair.second->retire();
+            return true;
+        });
         if (!error.empty()) {
             meta["error"] = error;
             status(frame, error.substr(0, 150), 12, bottom + 8, width);

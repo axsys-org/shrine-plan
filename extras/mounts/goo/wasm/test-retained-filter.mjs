@@ -4,61 +4,64 @@ import assert from 'node:assert/strict';
 import {openPlanProgram,createGalleryInstance} from './enki.mjs';
 import {galleryFixture} from './gallery-fixture.mjs';
 
-const program=await openPlanProgram(await galleryFixture());
-let cases=0,calls=0,retained=0;
+const program=await openPlanProgram({...await galleryFixture(),display:true,observer:{}});
+let cases=0,calls=0;
 const traced={...program,
-    query(...args){calls++;return program.query(...args);},
-    project(...args){calls++;return program.project(...args);}
+    frame(...args){calls++;return program.frame(...args);}
 };
 try {
-    for (const [width,height] of [[1000,720],[390,844],[720,560]]) {
+    for (let [width,height] of [[1000,720],[390,844],[720,560]]) {
         const app=createGalleryInstance(traced,'catalog');
         let token='';
         function compare(op,id='',value='') {
             const result=program.project(token,op,id,value,String(width),String(height));
             token=result.state;
-            const local=app.filterModel() && (op==='input' || op==='scroll');
             const before=calls;
             const actual=app.prepare({width,height},op,id,value);
-            if (local) {
-                assert.equal(calls,before,'Retained '+op+' reentered Wisp');
-                retained++;
+            const event=JSON.stringify({op,id,value,width,height});
+            assert.equal(calls,before+1,'One Foil transition per event '+event);
+            assert.equal(app.stage.state.token,token,event);
+            assert.equal(actual.page,result.scene.page,event);
+            if (actual.page==='catalog') {
+                const {display,items,...fields}=actual;
+                assert.ok(display.byteLength>0);
+                assert.deepEqual({...fields,items:items.map(({paintAt,...n})=>n)},result.scene,event);
             }
-            const pane=result.scene.items.find(n=>n.retainedFilter);
-            if (pane) delete pane.retainedFilter;
-            assert.deepEqual(actual,result.scene,JSON.stringify({op,id,value,width,height}));
             cases++;
             return actual;
         }
         compare('open-catalog');
         for (const family of ['all','Base','Styled','Text','Examples']) {
             compare('activate','catalog/family/'+family);
-            for (const q of ['a','no such result','COMPONENT/','text view','a','☀','']) compare('input','catalog/search',q);
+            for (const q of ['a','no such result','COMPONENT/','text view','a','☀','base\n','']) compare('input','catalog/search',q);
             compare('input','catalog/search','a');
             compare('key','catalog/search','Return');
             compare('activate','catalog/back');
         }
+        compare('activate','catalog/topics');
+        compare('activate','catalog/family/Overlays');
+        compare('input','catalog/search','absent query');
+        compare('key','catalog/search','Return');
+        compare('key','catalog/search','Escape');
         compare('activate','catalog/family/all');
         compare('input','catalog/search','e');
         // Partial trailing rows, a page boundary, last-page clamp, and
-        // ordered pending search + scroll before an activation and Back.
+        // ordered search + scroll before an activation and Back.
         let visible;
         for(const y of [1,55,56,112,305,560,925,99999,113]) {
             visible=compare('scroll','catalog/index-scroll',String(y));
         }
+        for (width of [709,710,390,1000]) visible=compare('view');
         compare('activate',visible.items.find(n=>n.action && n.id.startsWith('catalog/go/')).id);
         compare('activate','catalog/back');
-        assert.ok(app.filterModel(),'Expected retained filter after scrolling');
         compare('input','catalog/search','Button');
         compare('activate','catalog/go/base/button');
         compare('activate','catalog/back');
-        assert.ok(app.filterModel(),'Expected retained filter on Back');
         compare('input','catalog/search','layer');
         compare('input','catalog/search','');
         compare('activate','catalog/list/1');
         compare('input','catalog/search','component/avatar');
         compare('key','catalog/search','Escape');
     }
-    assert.ok(retained>0);
-    console.log(cases+' projections matched full Foil, '+retained+' queries and scrolls stayed out of Wisp');
+    console.log(cases+' retained Foil transitions matched full Foil, one resident frame per event');
 } finally {program.close();}

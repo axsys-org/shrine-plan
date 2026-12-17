@@ -16,7 +16,7 @@ function eventValue(event) {
         case 'activate': case 'focus': case 'input-focus': case 'dismiss': return '';
     }
 }
-export function separatePanes(result) {
+function separatePanes(result) {
     if (result.items.some(item=>item.kind==='scroll-pane')) {
         const panes=result.items.filter(item=>item.kind==='scroll-pane');
         result={...result,items:result.items.filter(item=>item.kind!=='scroll-pane'),scrollPanes:[...(result.scrollPanes || []),...panes]};
@@ -30,7 +30,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
     const scrollScene=createScrollProjection(runtime.project);
     const input=geometry(runtime.project);
     // Resolve against the projected bindings: modal scope, clips, enabled
-    // state and filter projections must match the scene the user is operating.
+    // state and visible bindings must match the scene the user is operating.
     const reflection=createReflection(runtime.stage?.query,()=>{
         if(!scene) return null;
         const controls=[],parts=new Map();
@@ -162,7 +162,7 @@ export async function openWebScene({wasm,pin,story,notifications,page,display},o
     const runtime=await openGalleryRuntime({wasm:binary,pin:bundle,story,observer,page,display});
     try {
         const scene=createPreparedScene(runtime,{platform:'web',notifications});
-        return {...scene,filterModel:runtime.filterModel,filterBank:runtime.filterBank,close:runtime.close};
+        return {...scene,close:runtime.close};
     } catch(error) {
         runtime.close();
         throw error;

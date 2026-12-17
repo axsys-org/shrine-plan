@@ -1,18 +1,17 @@
 // Run the Foil reducer serially while the browser thread paints input and selection.
 import {openWebScene} from './prepared-scene.mjs';
 
-let app,start,work,sentBank;
+let app,start,work;
 const observer={
     begin(){start=performance.now();},
     reply(){work+=performance.now()-start;}
 };
 let nextExport=0;
 const exportsById=new Map();
-self.onmessage=async ({data:{seq,op,arg,prior}})=>{
+self.onmessage=async ({data:{seq,op,arg}})=>{
     try {
         let value;
         work=0;
-        if (prior) for (const event of prior) app.dispatch(event);
         if (op==='open') {
             app=await openWebScene(arg,arg.profile?observer:undefined);
             // Share the already compiled, stateless Foil kernels with the input thread.
@@ -43,9 +42,6 @@ self.onmessage=async ({data:{seq,op,arg,prior}})=>{
         } else if (op==='close-export') {
             exportsById.delete(arg);
         } else throw Error('Unknown gallery worker request');
-        const model=op==='event'||op==='invoke' ? app.filterModel() : undefined;
-        const bank=model && !sentBank ? app.filterBank() : undefined;
-        self.postMessage({seq,value,model,bank,work});
-        if (bank) sentBank=true;
+        self.postMessage({seq,value,work});
     } catch (error) {self.postMessage({seq,error:error.stack || String(error)});}
 };

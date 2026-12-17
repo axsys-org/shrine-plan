@@ -5,10 +5,74 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
 host="$root/extras/mounts/goo/host"
 gpu=${PETAFAB_ROOT:-"$root/../NoGraphicsAPI"}
-out=${1:-"$root/.check/geometry-device"}
+mode=check
+case ${1-} in
+    --help|-h)
+        cat <<'HELP'
+Usage: geometry/device/check [--foil|--doctor|--material|--play|--build] [directory]
+
+  --foil       Check geometry and render behavior without a GPU or C++ build.
+  --doctor     Check the native toolchain and live renderer without launching.
+  --material   Build and verify a million particles, two views and live edits.
+  --play       Build and open two native cameras plus an Eden prompt on stdin.
+  --build      Publish and compile only. The default also runs scene-check.
+
+Set PETAFAB_ROOT and ENKI_ROOT for non-sibling checkouts. GOO_RUNTIME and
+WISP select an existing matched toolchain. SLANGC selects the compiler.
+HELP
+        exit 0;;
+    --foil)
+        (( $# == 1 )) || { echo '--foil takes no output directory.' >&2; exit 2; }
+        FOIL_MOUNT=render exec "$host/export-pin" --test geometry/tests render/tests;;
+    --material|--play|--doctor)
+        mode=${1#--}; shift
+        export GOO_EDEN=1 PARTICLE_ENTRY=particles/million;;
+    --build) mode=build; shift;;
+    -*) echo 'Unknown option. See --help.' >&2; exit 2;;
+esac
+(( $# <= 1 )) || { echo 'Expected at most one output directory.' >&2; exit 2; }
+default=geometry-device
+if [[ $mode == material || $mode == play ]]; then default=geometry-material; fi
+out=${1:-"$root/.check/$default"}
+export FOIL_MOUNT=geometry GOO_EMBED=1
+fail() { echo "$*" >&2; exit 1; }
+for tool in cmake jq; do command -v "$tool" >/dev/null || fail "Missing $tool on PATH."; done
+if [[ -z ${WISP:-} || -z ${GOO_RUNTIME:-} ]]; then
+    command -v nix >/dev/null || fail 'Install Nix or supply both WISP and GOO_RUNTIME.'
+fi
+[[ -z ${WISP:-} ]] || command -v "$WISP" >/dev/null || fail "WISP is unavailable at $WISP"
+if [[ -z ${GOO_RUNTIME:-} ]]; then
+    enki=${ENKI_ROOT:-"$root/../enki"}
+    grep -qs er_mt_executor_listen "$enki/pkg/enki/include/enki/actor.h" ||
+        fail "Set ENKI_ROOT to an Enki checkout with the resident mailbox API. Checked $enki"
+else
+    [[ -x $GOO_RUNTIME/bin/pack && -r $GOO_RUNTIME/lib/session.so && -r $GOO_RUNTIME/share/p6.rvr ]] ||
+        fail "Missing native pack, session.so or p6.rvr under GOO_RUNTIME=$GOO_RUNTIME"
+fi
+for file in examples/goo_atlas/petafab/{live,pipeline}.h tools/shader_compiler.hpp; do
+    [[ -r $gpu/$file ]] || fail "Missing $file under $gpu. Set PETAFAB_ROOT to the matching petafab checkout."
+done
+opts=()
+if [[ -f $gpu/build-goo/CMakeCache.txt ]]; then
+    while IFS= read -r arg; do opts+=("-D$arg"); done < <(grep -E '^(NOGRAPHICSAPI_SLANGC|Vulkan_INCLUDE_DIR):' "$gpu/build-goo/CMakeCache.txt")
+fi
+if [[ -n ${SLANGC:-} ]]; then opts+=("-DNOGRAPHICSAPI_SLANGC:FILEPATH=$SLANGC"); fi
+if [[ -n ${Vulkan_INCLUDE_DIR:-} ]]; then opts+=("-DVulkan_INCLUDE_DIR:PATH=$Vulkan_INCLUDE_DIR"); fi
+if [[ $mode == doctor ]]; then
+    out=$(mktemp -d)
+    trap 'rm -rf -- "$out"' EXIT
+fi
 mkdir -p "$out"
 out=$(realpath "$out")
-export FOIL_MOUNT=geometry GOO_EMBED=1
+# Resolve the GPU toolchain before spending time compiling the Foil program.
+cmake -S "$here" -B "$out" -DCMAKE_BUILD_TYPE=Release -DPETAFAB_ROOT="$gpu" -DLIVE_SHADER="${GOO_EDEN:-0}" "${opts[@]}"
+# Build the actual reflection consumer to check the companion's Slang ABI.
+cmake --build "$out" --target scene-record -j2 ||
+    fail "Building scene-record failed. Check Slang and linked reflection support under $gpu."
+if [[ $mode == doctor ]]; then
+    echo "Native configure passed for $gpu. No GPU commands submitted."
+    exit 0
+fi
 if [[ -z ${GOO_RUNTIME:-} ]]; then
     GOO_RUNTIME=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/session.nix" --arg native true)
 fi
@@ -22,14 +86,18 @@ fi
 "$host/export-pin" "$out/scene.h" geometry/scene scene/prepare --kernel
 FOIL_SLANG="$out/program.slang" "$host/export-pin" "$out/program.h" geometry/particles "${PARTICLE_ENTRY:-particles/prepare}" --kernel
 FOIL_MOUNT=goo-paint FOIL_SLANG="$out/composite.slang" "$host/export-pin" "$out/composite.h" goo_app/loupe loupe/prepare --kernel
-opts=()
-if [[ -f $gpu/build-goo/CMakeCache.txt ]]; then
-    while IFS= read -r arg; do opts+=("-D$arg"); done < <(grep -E '^(NOGRAPHICSAPI_SLANGC|Vulkan_INCLUDE_DIR):' "$gpu/build-goo/CMakeCache.txt")
-fi
-cmake -S "$here" -B "$out" -DCMAKE_BUILD_TYPE=Release -DPETAFAB_ROOT="$gpu" -DLIVE_SHADER="${GOO_EDEN:-0}" "${opts[@]}"
 targets=(scene-check)
 if [[ $(uname -s) == Linux ]]; then targets+=(scene-live); fi
 cmake --build "$out" --target "${targets[@]}" -j4
 cd "$out"
+case $mode in
+    build) exit 0;;
+    material) exec "$here/check-material" "$out";;
+    play)
+        [[ -x ./scene-live ]] || fail 'The native two-window demo currently requires Linux.'
+        echo 'Try (live/overlay eden (shared/read eden live/spiral.name) "material")'
+        echo "Then (live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 875)"
+        exec ./scene-live --eden;;
+esac
 if [[ ${GOO_EDEN:-0} == 1 ]]; then exec ./scene-check --eden; fi
 exec ./scene-check

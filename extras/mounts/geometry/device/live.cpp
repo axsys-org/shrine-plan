@@ -9,8 +9,6 @@
 struct Window {
     SDL_Window* handle{};
     LinuxWindow native{};
-    bool drag=false;
-    float origin=0;
 };
 
 static bool surface_button(Compositor& paint,Target& target,unsigned view,SDL_Window* window,
@@ -53,12 +51,16 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose,bool
         check(text(goo_runtime_eval(app.get(),nullptr))=="ready","Build with GOO_EDEN=1");
     }
     auto cameraStep=[&](unsigned id,const char* cmd,unsigned a=0,unsigned b=0) {
-        return cameras.step(id,cmd,a,b,id?1350000:0,0);
+        auto view=cameras.step(id,cmd,a,b);
+        targets[id]->zoom=float(goo_at(view,3))*1e-6f;
+        return view;
     };
     for (unsigned i=0;i<2;i++) {
         targets[i]=std::make_unique<Target>(cache,i?create_swapchain(device,windows[i].native):get_swapchain(device));
-        cameraStep(i,"anchor");
+        cameraStep(i,"mount",i);
     }
+    // SDL positions can be negative outside a captured window.
+    auto position=[](float x) { return unsigned(std::llround(double(x)*1000)+0x80000000ll); };
     unsigned dirty=3;
     const bool trace=SDL_getenv("PETAFAB_SHADER_TRACE")!=nullptr;
     bool done=false;
@@ -85,24 +87,16 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose,bool
                 dirty|=1u<<i;
             } else if ((e.type==SDL_EVENT_MOUSE_BUTTON_DOWN || e.type==SDL_EVENT_MOUSE_BUTTON_UP) &&
                        e.button.button==SDL_BUTTON_LEFT) {
-                w.drag=false;
-                if (paint && surface_button(*paint,*targets[i],i,w.handle,e.button)) {
-                    dirty|=1u<<i;
-                } else if (e.button.down) {
-                    w.drag=true;
-                    w.origin=e.button.x;
-                    cameraStep(i,"anchor");
-                }
+                bool used=paint && surface_button(*paint,*targets[i],i,w.handle,e.button);
+                cameraStep(i,e.button.down && !used?"down":"up",position(e.button.x));
+                if (used) dirty|=1u<<i;
             } else if (e.type==SDL_EVENT_WINDOW_FOCUS_LOST) {
-                if (paint && paint->input(*targets[i],i,"cancel"))
-                    dirty|=1u<<i;
-                w.drag=false;
-            } else if (e.type==SDL_EVENT_MOUSE_MOTION && w.drag) {
-                float dx=e.motion.x-w.origin;
-                cameraStep(i,"orbit",unsigned(std::abs(dx)),dx<0);
-                dirty|=1u<<i;
+                if (paint && paint->input(*targets[i],i,"cancel")) dirty|=1u<<i;
+                cameraStep(i,"up");
+            } else if (e.type==SDL_EVENT_MOUSE_MOTION && (e.motion.state & SDL_BUTTON_LMASK)) {
+                if (goo_at(cameraStep(i,"motion",position(e.motion.x)),4)) dirty|=1u<<i;
             } else if (e.type==SDL_EVENT_MOUSE_WHEEL) {
-                targets[i]->zoom=std::clamp(targets[i]->zoom*std::exp(e.wheel.y*.11f),.25f,5.f);
+                cameraStep(i,"wheel",unsigned(std::lround(std::abs(e.wheel.y)*1000)),e.wheel.y<0);
                 dirty|=1u<<i;
             } else if (e.type==SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                 if (SDL_getenv("PETAFAB_VIEW_TRACE")) SDL_Log("key %u scan %u",unsigned(e.key.key),unsigned(e.key.scancode));
@@ -112,9 +106,7 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose,bool
                     if (SDL_getenv("PETAFAB_VIEW_TRACE")) SDL_Log("clock status %u",unsigned(result.status));
                 }
                 if (e.key.key==SDLK_R) {
-                    goo_release(cameras.plan.get(),i);
-                    targets[i]->zoom=1;
-                    w.drag=false;
+                    cameraStep(i,"reset");
                     dirty|=1u<<i;
                 }
             } else if (e.type==SDL_EVENT_WINDOW_EXPOSED) dirty|=1u<<i;
@@ -145,7 +137,7 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose,bool
                 simulation.draw(*src,v);
                 paint->draw(*simulation.gpu,*src,*targets[i],i);
             } else simulation.draw(*targets[i],v);
-            if (serial==1 || w.drag) {
+            if (serial==1 || goo_at(v,4)) {
                 if (SDL_getenv("PETAFAB_VIEW_TRACE") || serial==1)
                     SDL_Log("view %u tick %llu yaw %llu",i+1,(unsigned long long)serial,(unsigned long long)goo_at(v,0));
             }

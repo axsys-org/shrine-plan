@@ -36,7 +36,7 @@ async function exercise(mode) {
     assert.equal(root.hash,initial.pin);
     const ticket=(s,id)=>s.controls.find(c=>c.id===id).actions[0].ticket;
     const search=ticket(initial,'catalog/search');
-    // Queue a real edit ahead of an old ticket, even while the filter runs locally.
+    // Queue a real edit ahead of an old ticket in the same resident session.
     await page.mouse.click(75,95);
     await page.keyboard.type('checkbox');
     const edited=await describe();

@@ -235,7 +235,7 @@ loads the driver directly. It receives [typed items and scroll panes](host/frame
 in memory, without a scene socket or a Python or Node host. The gallery's
 Foil records use the standard library's `json` constructors. In memory these
 are PLAN values. A [borrowed view](host/borrow.hpp) reads each changed record
-directly into a retained item. It also reads text stops, filter records and
+directly into a retained item. It also reads text stops and
 scroll panes. Finish all reads before calling Enki again. The collector may
 move values, so re-read a rooted value after a call.
 
@@ -249,21 +249,77 @@ and [operate a native window from Foil](../petafab-live/README.md#attach-goobase
 
 For virtual rows, the [exporter](host/export-pin) evaluates
 [`goo_stage/workspace`](../petafab-goo/workspace.foil) at build time.
-The resulting PLAN bundle contains two entry points.
+The exporter compiles the reachable laws of both entry points to P6.
+The [native loader](host/plan.c) installs their bytecode once.
 
-- `drive` handles workspace commands and reflection. Its closure includes
-  the focus and draft tables from `goo_workspace/transitions`. Each pane
-  keeps one sparse draft store. Returning to the seed erases the override.
-  A batch must pass all pane and form checks before its edits become visible.
-- `place` takes a pane's page history and seven numbers. The exporter
-  compiles this pin and its dependencies to P6 bytecode using the optimizer
-  from the locked Enki build. The [native loader](host/plan.c) attaches
-  that code once. Enki can JIT hot paths on supported machines. The rest
-  of the workspace runs with on-demand compilation disabled.
+- `drive` handles workspace commands and reflection. The [Foil editor](workspace_host.foil)
+  keeps focus and sparse drafts in the workspace root. The driver supplies
+  the pane slot, row index and seed for each mounted field. A batch becomes
+  visible only when every pane and form edit passes. Restoring the seed
+  removes the override. Retiring a pane releases its drafts and focus.
+- `place` takes a pane's page history and seven numbers. A page fetch must
+  succeed before the driver commits the new history. Projection reads the
+  current draft from PLAN by pane slot, row index and full field identity.
+  A borrowed value lives only until the next evaluator call.
 
 Keep `host.pin.json`, `workspace.so` and `plan.so` together. The driver
 checks the bundle against the root embedded at build time before installing
-code. Rebuild the package when changing the Foil, driver or Enki revision.
+code. Rebuild the package when changing the workspace engine, driver or
+Enki revision. Publishing another application uses the same package.
+
+### Add a workspace from an ordinary mount
+
+Start from [Hello Grove](../hello-grove/README.md). This creates a separate
+Studio Notes mount with its own route, namespace and view slots. Run from
+the repository root with a fresh destination. Use the full `x/eden` launcher
+for this example. The mount inherits [Explorer's Python startup hook](../explorer/host.py)
+for its browser assets. The compiled Petafab workspace runs without Python.
+
+```sh
+(
+    set -e
+    mounts=extras/mounts
+    dest="$mounts/studio-notes"
+    mkdir "$dest"
+    for file in mount.json mount.foil main.grove style.css; do
+        sed -e 's/hello-grove/studio-notes/g' -e 's/hello_/studio_/g' \
+            -e 's/Hello Grove/Studio Notes/g' -e 's/HelloNotes/StudioNotes/g' \
+            -e 's/HelloReader/StudioReader/g' \
+            "$mounts/hello-grove/$file" > "$dest/$file"
+    done
+)
+x/eden --list-mounts | grep -x studio-notes
+EDEN_LIBRARY=world x/eden --ephemeral --port 8137 --mount studio-notes --mount shrine-actions
+```
+
+In another terminal, run
+`extras/mounts/goo/bin/petafab-workspace http://127.0.0.1:8137/studio-notes`.
+Select the first note, edit its content, save and reopen the window while
+the same Eden process is running. The saved value should survive reopening.
+The disposable world ends when you stop Eden.
+
+For an existing mount, connect these three parts.
+
+1. Declare the selection, list, follow pane and editor binding in
+   [Grove](../hello-grove/main.grove). A single `/current` selection connects
+   the list to the reader. The view declares what saving writes.
+2. Publish the Grove root and register the Foil install and HTTP entries in
+   [mount.json](../hello-grove/mount.json). In [mount.foil](../hello-grove/mount.foil),
+   pass the pane path, source slot and initial collection to
+   `goo_workspace/endpoint`. Use that endpoint for both `goo_workspace/install`
+   and `goo_workspace/request`. The [authoring tutorial](../../tutorials/grove-goo-mount.md)
+   walks through the roles and bindings.
+3. Give Petafab the route URL. The same Foil host handles selection, edits,
+   retries, draft lifetime and page history for every mount. No story
+   registration, per-app native handler or gallery rebuild is required.
+
+The driver still validates incoming documents, binds indexed row templates
+to cached native items and projects split widths, member highlights and
+status text. Those last presentation choices depend on the native item
+format and could move to Foil once prepared output carries them directly.
+The mount's stylesheet applies to its browser shell only.
+
+### Build the native workspace
 
 On Linux, build the adjacent renderer with the in-process workspace entry
 point. Build the driver with the same C++ ABI and nlohmann JSON headers.
@@ -276,7 +332,7 @@ To package them in advance, run the following from the repository root.
 goo=extras/mounts/goo
 cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
 "$goo/host/build-workspace"
-"$goo/wasm/compile-pin" --test goo_app/workspace_tests
+"$goo/host/export-pin" --test goo_app/workspace_tests
 ```
 
 [The gallery packer](host/pack.c) compiles the exported Foil program's reachable
@@ -950,16 +1006,15 @@ Before a semantic action the host sends the latest absolute offset to Foil.
 For simple hover effects, Foil can supply colors or a `hoverText` map keyed
 by hit ID. Controls with semantic hover still go through their reducer.
 
-[Foil](catalog_scene.foil) exports folded search keys, shared substring ranges,
-bindings and reusable row templates. The adapter builds a lookup table once per
-collection. For each search or scroll, the Foil geometry module chooses the
-visible rows, partial row displacement and page links. The host fills only those slots.
-The browser [chooses the Enki host](../petafab-goo/README.md#browser-execution) at startup.
-In worker mode, the main thread can project a query and scroll while the worker
-is busy. The next read or command carries the latest query followed by any
-subsequent absolute scroll, so the worker resolves the same visible controls.
-A scope or layout without a matching template takes the full Foil path.
-Compare the retained output to independent pin calls with
+At publication, [Foil](catalog_scene.foil) prepares each card once, folds its
+search terms and indexes their bytes by card number. A query checks only the
+candidates for its first byte. The [resident frame](../petafab-goo/catalog.foil)
+holds the ordered matches across scrolls and resizes. Visible cards reuse
+local paint with a shared clip and two horizontal offsets. Search, wheel,
+Return and Back update one session token on both targets.
+The [browser adapter](../petafab-goo/README.md#browser-execution) forwards
+events to the chosen Enki host in order. Compare the retained output to
+independent pin calls with
 `node extras/mounts/goo/wasm/test-retained-filter.mjs SITE`.
 
 ### Request a platform capability
@@ -1097,8 +1152,7 @@ the reply is current. No heap address survives the next Enki call.
   from the defaults and its length-prefixed UTF-8 labels. The renderer
   and evaluator have separate WASM memories. The browser copies the
   stream in bulk and passes a row order of byte offsets with the input
-  target in the low bit. A retained filter can reuse the stream and
-  override a template's position or caption.
+  target in the low bit.
 
 The [resident Foil step](../petafab-goo/catalog.foil) returns the next
 private frame and a public reply. Enki roots the frame and previous
@@ -1110,22 +1164,22 @@ string-returning `program.call` API remains available for tools.
 
 For an ordinary item the adapter checks the previous rooted PLAN value at
 the same index. A hit copies its record and inline labels from the previous
-stream, adjusting the offset if a preceding item grew or shrank. Nested
-filter templates are regenerated when relocated. The two stream buffers
-belong to the WASM instance and are released on close. Bindings, clips and
-key lists returned to callers are separate from the cached objects.
+stream, adjusting the offset if a preceding item grew or shrank.
+The two stream buffers belong to the WASM instance and are released on close.
+Bindings, clips and key lists returned to callers are separate from the
+cached objects.
 
 For a clipped group at the same stream offset, the adapter compares its
 child row by PLAN identity and checks the origin and pane. On a hit it
 keeps the command range, reapplies the parent clip and reuses the child
 records held in the instance's reference table. Leaving the group drops
-its references. A changed child row, including a change to the computed
-card width, rebuilds the group. Table bands also apply the declared track
-clips, row positions and binding suffixes when projecting cells.
+its references. A changed child row rebuilds the group. Two horizontal
+offsets can stretch the same row to a new width. Table bands also apply
+the declared track clips, row positions and binding suffixes.
 
 Ordinary frame replies omit paint-only properties. Inspection queries
 and observers receive full properties. [The session test](wasm/enki-test.mjs)
-checks direct value delivery, command and filter reuse, the public pin
+checks direct value delivery, command reuse and retained search, the public pin
 identity and equivalence with a full projection across width and height
 changes. Run `node extras/mounts/goo/wasm/enki-test.mjs SITE/wasm --all`
 with the matching WASM and P6 package to discover the catalog, check

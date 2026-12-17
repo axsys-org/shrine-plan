@@ -41,7 +41,12 @@ mount_sources() {
     seen[$key]=1
     src=$root/extras/mounts/$key
     manifest=$src/mount.json
-    jq -r '.dependencies[]?' "$manifest" > "$key.deps"
+    # A valid bundle must also be publishable as a Shrine mount.
+    jq -r '
+        [(.modules // {} | keys_unsorted[] | ["lib",.]), .grove[]?.root] as $roots
+        | if (.roots // $roots) != $roots then
+            error("\(.name): roots must match modules in declaration order followed by Grove roots")
+          else .dependencies[]? end' "$manifest" > "$key.deps"
     while read -r dep; do mount_sources "$dep"; done < "$key.deps"
     jq -r '((.files // {}) | to_entries[] | select(.key|startswith("src/")) | [.key,.value]),
            (((.modules // {}) + (.tests // {})) | to_entries[] | ["src/foil/"+.key+".foil",.value])
@@ -56,6 +61,18 @@ mount_sources() {
 }
 mount_sources "${FOIL_MOUNT:-goo}"
 sh -ec '. "$1"; stage_repl "$2" "$3"' stage "$root/x/stage-lib" "$wisp" "$work" >bootstrap.log 2>&1 || { tail -c 3000 bootstrap.log; exit 1; }
+# The last error often names a downstream consumer. Preserve the first
+# failed declaration and its source coordinates even for long cascades.
+diagnose() {
+    local log=$1
+    if grep -A3 -E '^\("TEST" +"(fail|error)"' "$log" >&2 && ! grep -q '^("error"' "$log"; then
+        exit 1
+    fi
+    if ! grep -m1 -A32 -E '^\("(error|ERROR)"|\(0 "in-decl"' "$log" >&2; then
+        tail -c 4000 "$log" >&2
+    fi
+    exit 1
+}
 if (( tests )); then
     {
         echo '(#bind opt (#module plangrm))'
@@ -65,11 +82,11 @@ if (( tests )); then
         printf '"%s" ' "$@"
         echo '])'
         echo '(print "TEST-RUN-DONE")'
-    } | timeout 900 "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || { tail -c 4000 tests.log; exit 1; }
-    if ! grep -q '"TEST-RUN-DONE"' tests.log || grep -E '^\("(ERROR"|TEST" +"(fail|error)")' tests.log; then
-        tail -c 4000 tests.log; exit 1
+    } | timeout 900 "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || { diagnose tests.log; }
+    if ! grep -q '"TEST-RUN-DONE"' tests.log || grep -qE '^\("(ERROR"|TEST" +"(fail|error)")' tests.log; then
+        diagnose tests.log
     fi
-    for module; do grep -Fq "(\"TEST\" \"pass\" \"$module\"" tests.log || { tail -c 4000 tests.log; exit 1; }; done
+    for module; do grep -Fq "(\"TEST\" \"pass\" \"$module\"" tests.log || { diagnose tests.log; }; done
     echo "$(grep -c '^("TEST" "pass"' tests.log) native Foil checks passed in $*"
     exit 0
 fi
@@ -107,8 +124,12 @@ EOF
 cat "$here/export.rvr" >>src/export.rvr
 # The one-shot actor saves its deep result before parking on an empty mailbox.
 status=0
-timeout 600 "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2>&1 || status=$?
-if [[ $status != 1 ]] || ! grep -q deadlock export.log; then tail -c 6000 export.log >&2; exit 1; fi
+timeout "${GOO_EXPORT_TIMEOUT:-600}" "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2>&1 || status=$?
+if [[ $status == 124 ]]; then
+    echo "Timed out exporting $3. Increase GOO_EXPORT_TIMEOUT (seconds) and retry." >&2
+    exit 1
+fi
+if [[ $status != 1 ]] || ! grep -q deadlock export.log; then diagnose export.log; fi
 if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
 if [[ -f src/live-bindings.h ]]; then cp src/live-bindings.h "$(dirname "$out")/"; fi
 if (( layout )); then cp src/layout.h "$(dirname "$out")/indexed-args.h"; fi

@@ -40,7 +40,7 @@ typedef struct {
     bool grouped;
     Record *record;
 } Placement;
-enum Context { Plain, Scene, Items, Item, Templates, Lines, Line, RootItems };
+enum Context { Plain, Scene, Item, Lines, Line, RootItems };
 static Ref visit(pl_val v, enum Context context, const Placement *at, int mode);
 static void children(Ref out, pl_val row, const Placement *at, int mode) {
     for (unsigned i=0; i<goo_count(row); ++i)
@@ -112,15 +112,14 @@ static void replay(struct Span *span) {
 }
 
 // Root indices address the traced previous reply. Inline labels move
-// with their record. A filter can own several different paint offsets,
-// so rebuild it on relocation. Only the first span contains defaults.
+// with their record. Only the first span contains defaults.
 static void flat_item(Ref out, pl_val item, pl_val previous, unsigned index, const Placement *at) {
     unsigned slot=next_span();
     struct Span *span=spans+slot;
     float edge=at?at->scope.edge:0;
     if (slot<2*counts[bank] && span->x==edge && span->flat && span->row==index &&
         previous && item==goo_at(previous,index) &&
-        (span->begin==used || (used && span->begin && !paint_get(paint_row(item),"retainedFilter")))) {
+        (span->begin==used || (used && span->begin))) {
         replay(span);
         ++retained;
     } else {
@@ -181,11 +180,6 @@ static void retained_group(Ref out, pl_val row, Placement p, unsigned index, pl_
         Record *records=malloc(goo_count(row)*sizeof *records);
         for (unsigned i=0;i<goo_count(row);++i) {
             pl_val child=goo_at(row,i);
-            // A nested filter owns additional command offsets.
-            if (records && paint_get(paint_row(child),"retainedFilter")) {
-                free(records);
-                records=NULL;
-            }
             p.record=records?records+i:NULL;
             if (p.record) p.record->offset=used-begin;
             push(batch,visit(child,Item,&p,1));
@@ -334,8 +328,8 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
         }
         for (unsigned i=0;i<goo_count(arg);++i) {
             pl_val child=goo_at(arg,i);
-            if (context==RootItems || context==Items) mount_row(out,child,i,mode,root,previous,
-                context==RootItems && now.id && i>=now.first?at:NULL);
+            if (context==RootItems) mount_row(out,child,i,mode,root,previous,
+                now.id && i>=now.first?at:NULL);
             else push(out,visit(child,context==Lines?Line:Plain,at,mode));
         }
         return out;
@@ -408,10 +402,6 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
         enum Context next=Plain;
         if (context==Scene && (named(key,"paintScope") || named(key,"paintAlternate"))) continue;
         if (context==Scene && named(key,"items")) next=RootItems;
-        if (context==Templates) {
-            if (named(key,"empty")) next=Item;
-            if (named(key,"next")||named(key,"previous")) next=Items;
-        }
         if (context==Item) {
             if (mode==1 && paint_only(key)) continue;
             if (mirror && (named(key,"rtl") || named(key,"reflectedInput") || named(key,"textEnd") ||
@@ -427,7 +417,6 @@ static Ref visit(pl_val v, enum Context context, const Placement *at, int mode) 
             if (at && at->offsets && (named(key,"w") || named(key,"fromX") || named(key,"toX"))) continue;
             if (at && (named(key,"x")||named(key,"y")||named(key,"clip")||
                        (at->pane && named(key,"pane")))) continue;
-            if (named(key,"retainedFilter")) next=Templates;
             if (named(key,"lines")) next=Lines;
             if (at && at->suffix && named(key,"bindingId")) {
                 put(out,string_ref(key),join(string_ref(goo_at(child,0)),string_ref(goo_at(at->suffix,0))));

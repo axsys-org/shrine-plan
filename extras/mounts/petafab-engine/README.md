@@ -4,6 +4,11 @@ Build a Foil application once and run the same pin in a browser or an SDL window
 
 [Quickstart](#quickstart) · [Developer guide](DEVELOPING.md) · [API](API.md) · [Runtime reflection](REFLECTION.md) · [Device events](DEVICES.md) · [Performance](../petafab-perf/README.md) · [Testing](#testing) · [Platform status](#platform-status)
 
+For native GPU work start with the [Foil and Grove walkthrough](DEVELOPING.md#where-to-put-a-change).
+It follows a property from its slot to a live shader and includes a
+[GPU-free test command](../geometry/README.md#start-with-a-live-property).
+For a data-backed GUI, see [adding a workspace](../goo/README.md#add-a-workspace-from-an-ordinary-mount).
+
 ## Quickstart
 
 From the Shrine root with Bash, Node and Nix installed, start the [counter](../petafab-starter/counter.foil) with the [live performance panel](../petafab-perf/README.md).

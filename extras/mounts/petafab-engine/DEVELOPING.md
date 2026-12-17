@@ -2,7 +2,7 @@
 
 [Start here](README.md) · [Foil API](API.md) · [Small application](../petafab-starter/README.md) · [Performance](../petafab-perf/README.md) · [Wayland traces](RESIZE.md)
 
-Run commands from the Shrine repository root. Keep your application in a sibling mount. The examples share the stage entry and Wisp session adapter. Choose a paint and text profile for your application.
+Run commands from the Shrine repository root. Keep your application in a sibling mount. The browser and SDL examples share a stage entry and Wisp session adapter. The native scene examples use a Foil actor and NoGraphicsAPI.
 
 ## Pick a starting point
 
@@ -20,9 +20,42 @@ Run commands from the Shrine repository root. Keep your application in a sibling
 | Place an anchored panel or scroll a filtered list | [Geometry](../goo/placement.foil) and [catalog](../goo/catalog_scene.foil) | `extras/mounts/petafab-engine/check --build gallery` |
 | Test a prepared control in Foil | [Story fixture](../goo/styled_fixture_tests.foil) and [interactions](../goo/styled_tests.foil) | `extras/mounts/goo/wasm/compile-pin --test goo_app/styled_tests` |
 | Profile a static build locally | [Monitor](../petafab-perf/README.md) | `extras/mounts/petafab-engine/dev .check/my-site` |
+| Check camera, GPU graph and render pass behavior without a GPU | [Geometry](../geometry/tests.foil) and [render](../render/tests.foil) | `extras/mounts/geometry/device/check --foil` |
+| Check the native renderer toolchain | [Native setup](../geometry/README.md#start-with-a-live-property) | `extras/mounts/geometry/device/check --doctor` |
+| Edit a shared GPU material from Eden | [Slots](../geometry/finish.grove), [bindings](../geometry/particles.foil) and [live edits](../render/README.md#editing-a-shared-field) | `extras/mounts/geometry/device/check --play` |
 | Publish a closure and HTTP routes in Eden | [Publisher](mount.foil) and [exporter](bundle.foil) | `x/eden-foil --mount petafab-engine --port 8772` |
 
 The `dev` commands serve [the preview](http://127.0.0.1:8775/) on loopback. Use one at a time or pass a different port as the last argument. A preview is a snapshot. Restart after edits. Eden has its own [network and publication model](README.md#shrine-publication).
+
+## Where to put a change
+
+Follow a value from its declaration to the device. The shared finish is
+a small example that also exercises both cameras.
+
+1. **Name the property in Grove.** Declare an `@slot` with its units and
+   meaning, then expose its root in the [mount manifest](../geometry/mount.json).
+   Each application chooses its own path. Mounting a name gives it an
+   identity. An editor still needs an authorized actor and a current revision.
+2. **Define the behavior in Foil.** [particles/finish](../geometry/particles.foil)
+   maps each path to its owner and range. [arena/values](../geometry/scene.foil)
+   groups initializers by owner. A mouse drag belongs to a single view,
+   while a material edit goes to the shared actor. Test this distinction
+   with ordinary Foil values first.
+3. **Use reflection at installation.** Slang describes the physical
+   layout. [live/pack](../render/live.foil) resolves names, typed links
+   and offsets once per migration. A scalar edit can then use a pinned
+   writer. For a new effect see the [studio](../render/studio.foil) and
+   its [pass declarations](../render/glass.foil).
+4. **Verify the boundary.** Run `--foil` for the rules, then `--material`
+   for GPU readback. Check that a rejected edit preserves the old value,
+   that both cameras see a shared edit and that camera motion changes
+   only one view. Native code owns platform events, shader compilation,
+   GPU addresses, resource lifetime and submission.
+
+For a GUI-only change, follow the same split using [workspace state](../goo/workspace_host.foil)
+or [gallery search](../goo/catalog.foil). Keep hit testing and display
+geometry in agreement by projecting both from the same Foil state.
+Compare a retained update with full preparation before measuring it.
 
 ## Toolchain
 

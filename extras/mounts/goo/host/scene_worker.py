@@ -1,6 +1,6 @@
 """In-process comparison oracle for the legacy preparation benchmark and tests.
 
-Published windows use goo_host/compiled through the native renderer.
+Published windows use goo_stage/workspace through the native renderer.
 """
 import math
 from prepared_scene import Frame, PADDING, font_files

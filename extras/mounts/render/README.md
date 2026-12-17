@@ -355,8 +355,11 @@ Leaf values are unsigned PLAN atoms containing exact little-endian bits.
 Here the time is the next binary64 value above 1. Short atoms zero-extend.
 An explicit zero can supply a null pointer. Use a link for every non-null
 pointer. Slang supplies sizes, offsets, strides and target types.
-The compiler worker rejects missing, duplicate, unknown or oversized
-fields and mismatched targets before handing off to the GPU. A 202
+The Slang bridge returns the linked field tree to the actor. In
+[live/pack](live.foil), Foil matches names, checks sizes and pointer
+targets, and produces bytes, relative links and editable ranges. Missing,
+duplicate, unknown or oversized fields and mismatched targets reject the
+candidate. Only the native allocator turns links into device addresses. A 202
 acknowledgement queues validation. Check the active revision after it
 finishes. Keep shared nodes read-only in shader code.
 
@@ -383,8 +386,9 @@ Build the million-record producer and exercise both draw paths on Linux.
 
 ```sh
 device=extras/mounts/geometry/device
-GOO_EDEN=1 PARTICLE_ENTRY=particles/million "$device/check" .check/million
-"$device/check-material" .check/million
+"$device/check" --doctor
+"$device/check" --material .check/million
+(cd .check/million && ./scene-live --eden)
 ```
 
 In the live simulation's Eden session, install the material once. Wait
@@ -395,15 +399,27 @@ concurrency control.
 
 ```foil
 (live/overlay eden (shared/read eden live/spiral.name) "material")
-(live/inspect eden live/spiral).active.leaves
-(live/write eden (shared/read eden live/spiral.name) particles/coating "roughness" 1063256064)
+(live/inspect eden live/spiral).parameters
+(live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 875)
 (live/inspect eden live/spiral).active.usage
-(live/write eden (shared/read eden live/spiral.name) particles/coating "roughness" 1040187392)
+(live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 125)
 ```
 
-The arguments are the binary32 bits for 0.875 and 0.125. The Slang
-packing pass binds each eligible field to a Foil initializer index and a
-device byte range. Foil pins the resulting operations at installation.
+The [Grove declarations](../geometry/finish.grove) name three private
+slots under `/gov/finish`. Their [Foil parameters](../geometry/particles.foil)
+bind each slot to a node generation, scale, maximum and default. The final
+path segment names the Slang member. `gain` accepts 0–200 percent,
+`roughness` accepts 0–1000 thousandths, and `pigment` accepts 0–255 directly.
+A scale of zero passes integer bits through. Positive scales convert small
+nonnegative ratios to binary32, rounding ties to even. `.parameters` gives
+the declaration and defaults. Read `.nodes` for the current initializer
+and `.active.leaves` for its physical layout.
+
+For an editor, use `live/set` with a declared slot. Low-level callers can
+still send exact bits with `live/write`. Both paths use the same checked
+writer. For example, 875 above encodes 0.875 as 1063256064. During
+installation Foil binds each eligible field to an initializer index and a
+reflected byte range, then pins the resulting operations.
 Here roughness is first in the initializer and second in Slang. Its
 offset is 4. A write sends a numeric edit to the render thread, which
 checks the installed range, stages the bytes in an existing frame slot
@@ -655,6 +671,19 @@ use the title center supplied with the caption. Dragging changes the panel
 origin and leaves the published layout and mesh intact. The logical
 canvas is fixed. A change to the design requires a new pin and shader.
 
+The [private view slots](studio.grove) mount under `/gov/render/studio`.
+The camera angles, panel position, hover, selection and motion flag
+each have a typed reader in `studio/local`. The graph resolves these
+names once at publication. The standalone device pin uses mount-relative
+keys and needs no running namespace server. The two cameras and panel
+belong to the view. The material actor owns the shared finish and effects.
+
+[glass/finish and glass/controls](glass.foil) supply defaults and member
+names. The same ordered fields determine slider labels, edit targets and
+the composite pass's argument order. `studio/design` computes the slider
+count, rail geometry and panel height. The shader receives the position
+of the remaining text runs from this layout.
+
 Build with the instructions above. The native toolchain must include
 the mailbox and ActorTrim operations. To select the same local Enki
 checkout as the native session before running the checks, use
@@ -722,15 +751,27 @@ Multiple changed inputs wake a pass once.
 | Glass | Background, world normals, panel position, frost, refraction | Refracted panel and background |
 | Composite | Glass, detail color, control values and selection | Display image |
 
-The ten texture names are scoped to a mounted graph. They are neither
-durable assets nor remote GPU handles. One device table maps them to
-retained sampled images. The native driver supports a three-attachment
-mesh draw and fullscreen effects with up to four sampled textures and
-sixteen words. Adding a new shader ABI requires driver support. The
-capture writes projected depth to an RGBA8 color attachment for sampling
-and uses D32 for depth testing. The driver waits for the submission
-timeline before recycling roots, and retires textures after their final use.
-Presentation is a separate blit.
+The ten texture names are scoped to a mounted graph. `studio/bind` checks
+each use against the published operation signature and resolves the output
+path to an index. The first reply carries `studio/resources` with the stage
+table, surface names, canvas size, captions and display operation. The
+driver builds a texture table and one parameter block per effect. It
+writes the invariant header and image indices once. `studio/capacity`
+sizes the source and argument arrays in both the device blocks and Slang
+from the pass declarations. This graph needs three image slots and
+thirteen argument words.
+
+`passes/emit` projects each affected stage into a numeric ID and its
+ordered parameter values. The stage table stays resident. The existing
+`passes/prepare` and `passes/refresh` return full draws for other consumers
+and act as the reference for the compact projection.
+
+The native capture pipeline uses three color attachments and D32 for
+depth testing. It publishes projected depth as an RGBA8 color attachment
+for sampling. Fullscreen effects have one output. Changing those physical
+pipelines still requires matching shader and device support. The driver
+waits for the submission timeline before recycling roots and retires
+textures after their final use. Presentation is a separate blit.
 
 ### Verify retention
 

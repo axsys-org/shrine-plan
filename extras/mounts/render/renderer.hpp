@@ -173,7 +173,7 @@ struct Renderer {
         curves.buffer=create_gpu_heap(device,PathStore::storage);
         check(curves.buffer.owner,"path storage");
         BumpAllocator memory(curves.buffer.range);
-        paths.init(memory);
+        paths.init(memory,true);
         check(paths.bands.cpu && paths.curves.cpu,"outline allocation");
         check(!FT_Init_FreeType(&library) && !FT_New_Face(library,font,0,&face),"Goo font");
         project();

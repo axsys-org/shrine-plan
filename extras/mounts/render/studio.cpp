@@ -8,18 +8,23 @@ namespace glass_pin {
 }
 
 namespace {
-constexpr unsigned side=1024;
 struct Run { void* letters; uint32 count, pad; };
 struct FX {
     void *paths,*labels;
-    uint32 op,side,src[4],arg[16],pad[2];
+    uint32 op,side;
 };
-static_assert(sizeof(FX)==112);
+// The published Foil graph sizes the two packed uint arrays following FX.
+static_assert(sizeof(FX)==24);
+struct Pass {
+    Block outputs,images;
+    unsigned words=0;
+    bool capture=false;
+};
 struct Surface {
     std::string name;
     Target image;
     uint64 revision=0;
-    Surface(Residency& cache,std::string path):name(std::move(path)),image(cache,side){}
+    Surface(Residency& cache,std::string path,unsigned side):name(std::move(path)),image(cache,side){}
 };
 
 // The graph and its numeric surface IDs are immutable for one pin mount.
@@ -29,7 +34,9 @@ struct Studio : Renderer {
     Plan graph{goo_create()};
     std::vector<std::unique_ptr<Surface>> table;
     Storage descriptors,runs,display;
-    std::array<Tile,12> labels{};
+    std::vector<Tile> labels;
+    std::vector<Pass> stages;
+    unsigned side=0,slots=0;
     PSO *scenePass=nullptr,*fxPass=nullptr,*blit=nullptr;
     LiveShader capture,effects;
     unsigned changed=0;
@@ -49,11 +56,17 @@ struct Studio : Renderer {
         inputs.insert(inputs.end(),service.effects.begin(),service.effects.end());
     }
     void init(char** args,bool window){
-        setup(args[1],args[2],args[3],Format::rgba8_unorm,side);
         sync();
         check(bool(graph),"surface session");
         if(goo_kernel_open(graph.get(),glass_pin::bundle,sizeof(glass_pin::bundle),glass_pin::hash,6))
             throw std::runtime_error(goo_error(graph.get()));
+        auto first=goo_at(input("cancel"),4);
+        check(goo_count(first)==1,"missing graph mount");
+        auto resources=goo_at(first,0);
+        side=goo_at(resources,2);
+        check(side && side<=UINT32_MAX/4/side,"canvas size");
+        setup(args[1],args[2],args[3],Format::rgba8_unorm,side);
+        mount(resources,window);
         constexpr auto rgba=Format::rgba8_unorm;
         scenePass=Program::load(device,"capture.vertex",rgba);
         fxPass=Program::load(device,"fx.vertex",rgba);
@@ -61,83 +74,104 @@ struct Studio : Renderer {
         check(scenePass && fxPass && (!window || blit),"studio pipelines");
         attach(capture,device,service.app.get(),"capture.vertex",rgba);
         attach(effects,device,service.app.get(),"fx.vertex",rgba);
-        input("cancel");
         if(!window) {
             readback.buffer=create_gpu_heap(device,side*side*4,MemoryType::readback);
             check(readback.buffer.owner,"studio readback");
         }
     }
     Value input(const char* cmd,uint64 x=0,unsigned y=0){
-        auto& stops=labels[0].stops;
-        auto near=std::min_element(stops.begin(),stops.end(),[&](float a,float b){
-            return std::abs(a-float(x))<std::abs(b-float(x));});
+        unsigned caret=0;
+        if(!labels.empty() && (!strcmp(cmd,"down") || !strcmp(cmd,"move") || !strcmp(cmd,"up"))){
+            auto& stops=labels.front().stops;
+            caret=std::min_element(stops.begin(),stops.end(),[&](float a,float b){
+                return std::abs(a-float(x))<std::abs(b-float(x));})-stops.begin();
+        }
         auto vm=graph.get();
         goo_begin(vm,0);
         goo_str(vm,cmd,strlen(cmd));
-        goo_nat(vm,x); goo_nat(vm,y); goo_nat(vm,near-stops.begin());
+        goo_nat(vm,x); goo_nat(vm,y); goo_nat(vm,caret);
         for(auto a:inputs) goo_nat(vm,a);
         goo_wrap(vm,0,inputs.size());
         auto result=goo_run(vm);
         if(!result) throw std::runtime_error(goo_error(vm));
-        check(goo_count(result)==6,"studio frame");
+        check(goo_count(result)==5,"studio frame");
         goo_commit(vm,0);
-        auto names=goo_at(result,4);
-        if(table.empty()) {
-            auto n=goo_count(names);
-            check(n && n<=64,"surface count");
-            descriptors.sampled=create_texture_descriptor_heap(device,n);
-            check(descriptors.sampled,"image table");
-            for(unsigned i=0;i<n;i++){
-                table.emplace_back(std::make_unique<Surface>(cache,text(goo_at(names,i))));
-                write_texture_descriptor(descriptors.sampled,i,table.back()->image.surface.texture,TextureDescriptorType::sampled);
-            }
-            auto captions=goo_at(result,5);
-            check(goo_count(captions)==labels.size(),"label ABI");
-            Run data[12]{};
-            for(unsigned i=0;i<labels.size();i++) {
-                auto caption=goo_at(captions,i);
-                auto word=text(goo_at(caption,0));
-                check(!word.empty(),"empty label");
-                typeset(labels[i],word,goo_at(caption,1),goo_at(caption,2));
-                data[i]={labels[i].letters.buffer.range.gpu,uint32(word.size()),0};
-            }
-            upload(runs,data,sizeof(data));
-            output=lookup("/interface/composite");
-        }
         playing=goo_at(result,3);
         auto action=text(goo_at(result,1));
         if(!action.empty()) sync(action.c_str(),goo_at(result,2));
-        return goo_at(result,0);
+        return result;
     }
-    unsigned lookup(const std::string& name){
-        for(unsigned i=0;i<table.size();i++) if(table[i]->name==name) return i;
-        throw std::runtime_error("missing surface "+name);
+    void mount(Value resources,bool window){
+        auto names=goo_at(resources,0),captions=goo_at(resources,1),stride=goo_at(resources,6),passes=goo_at(resources,7);
+        auto n=goo_count(names);
+        auto target=goo_at(resources,3),images=goo_at(stride,0),words=goo_at(stride,1);
+        check(target<n && images && words && images<=UINT32_MAX && words<=UINT32_MAX,"surface ABI");
+        output=target;
+        slots=images;
+        descriptors.sampled=create_texture_descriptor_heap(device,n);
+        check(descriptors.sampled,"image table");
+        for(unsigned i=0;i<n;i++){
+            table.emplace_back(std::make_unique<Surface>(cache,text(goo_at(names,i)),side));
+            write_texture_descriptor(descriptors.sampled,i,table.back()->image.surface.texture,TextureDescriptorType::sampled);
+        }
+        labels.resize(goo_count(captions));
+        std::vector<Run> data(labels.size());
+        for(unsigned i=0;i<labels.size();i++){
+            auto caption=goo_at(captions,i);
+            auto word=text(goo_at(caption,0));
+            check(!word.empty(),"empty label");
+            typeset(labels[i],word,goo_at(caption,1),goo_at(caption,2));
+            data[i]={labels[i].letters.buffer.range.gpu,uint32(word.size()),0};
+        }
+        if(!data.empty()) upload(runs,data.data(),data.size()*sizeof(Run));
+        // Frame submission waits for the last reader. Only the parameter
+        // suffix is patched after these roots have been installed.
+        auto effect=[&](Storage& root,uint32 op,const Block& images){
+            FX fx{paths.bands.gpu,runs.buffer.range.gpu,op,side};
+            Block payload(sizeof(FX)/sizeof(uint32)+slots+words);
+            memcpy(payload.data(),&fx,sizeof(fx));
+            std::copy(images.begin(),images.end(),payload.begin()+sizeof(FX)/sizeof(uint32));
+            upload(root,payload.data(),payload.size()*sizeof(uint32));
+        };
+        if(window) effect(display,goo_at(resources,4),{output});
+        for(unsigned i=0;i<goo_count(passes);i++){
+            auto spec=goo_at(passes,i),op=goo_at(spec,0);
+            auto& pass=stages.emplace_back();
+            pass.capture=op==goo_at(resources,5);
+            auto surfaces=[&](Value ids,Block& indices){
+                for(unsigned j=0;j<goo_count(ids);j++){
+                    auto id=goo_at(ids,j);
+                    check(id<n,"invalid surface");
+                    indices.push_back(id);
+                }
+            };
+            surfaces(goo_at(spec,1),pass.outputs);
+            surfaces(goo_at(spec,2),pass.images);
+            pass.words=goo_count(goo_at(spec,3));
+            check(pass.outputs.size()==(pass.capture?3:1) && pass.images.size()<=slots &&
+                  pass.words<=words && (!pass.capture || pass.words>1),"pass ABI");
+            if(!pass.capture) effect(table[pass.outputs.front()]->image.layout,op,pass.images);
+        }
     }
     void encode(CommandBuffer* cmd,Value call){
-        auto op=goo_at(call,0),dst=goo_at(call,1),src=goo_at(call,2),params=goo_at(call,3);
-        bool mesh=op==0;
-        constexpr unsigned sources[]={0,1,2,2,0,3}, arguments[]={5,1,4,13,0,2};
-        check(op<std::size(sources) && op!=4 && goo_count(dst)==(mesh?3:1) &&
-              goo_count(src)==sources[op] && goo_count(params)==arguments[op],"pass ABI");
-        FX fx{.paths=paths.bands.gpu,.labels=runs.buffer.range.gpu,.op=uint32(op),.side=side,.src={},.arg={},.pad={}};
-        for(unsigned j=0;j<goo_count(src);j++){
-            auto index=goo_at(src,j);
-            check(table.at(index)->revision,"unpublished surface");
-            fx.src[j]=index;
-        }
-        for(unsigned j=0;j<goo_count(params);j++) fx.arg[j]=goo_at(params,j);
-        auto& root=table.at(goo_at(dst,0))->image.layout;
+        const auto& pass=stages.at(goo_at(call,0));
+        auto params=goo_at(call,1);
+        check(goo_count(params)==pass.words,"parameter block");
+        for(auto index:pass.images) check(table[index]->revision,"unpublished surface");
+        auto& root=table[pass.outputs.front()]->image.layout;
         ColorAttachment colors[3]{};
-        for(unsigned j=0;j<goo_count(dst);j++){
-            auto& out=*table.at(goo_at(dst,j));
+        for(unsigned j=0;j<pass.outputs.size();j++){
+            auto& out=*table[pass.outputs[j]];
             colors[j]={.render_view=out.image.begin(cmd).render_view,.load=LoadOp::clear,.clear={0,0,0,0}};
             ++out.revision;
         }
         set_sampler_descriptor_heap(cmd,sampler);
-        if(mesh){
-            auto& finish=blocks.use({fx.arg[1],fx.arg[2],fx.arg[3],fx.arg[4]});
+        if(pass.capture){
+            Block values(pass.words-1);
+            for(unsigned j=1;j<pass.words;j++) values[j-1]=goo_at(params,j);
+            auto& finish=blocks.use(values);
             auto r=tiles[0].args;
-            r.view[0]=fx.arg[0]; r.finish=finish.buffer.range.gpu;
+            r.view[0]=goo_at(params,0); r.finish=finish.buffer.range.gpu;
             upload(root,&r,sizeof(r));
             barrier(cmd,Stage::depth_stencil_tests,Access::depth_stencil_write,Stage::depth_stencil_tests,Access::depth_stencil_write);
             set_texture_descriptor_heap(cmd,texture.sampled);
@@ -148,7 +182,8 @@ struct Studio : Renderer {
             draw(cmd,root.buffer.range.gpu,vertices,1);
             ++sceneDraws; meshChanged=true;
         } else {
-            upload(root,&fx,sizeof(fx));
+            auto* args=reinterpret_cast<uint32*>(root.buffer.range.cpu+sizeof(FX))+slots;
+            for(unsigned j=0;j<pass.words;j++) args[j]=goo_at(params,j);
             barrier(cmd,Stage::color_output,Access::color_write,Stage::fragment,Access::shader_read);
             set_texture_descriptor_heap(cmd,descriptors.sampled);
             begin_render_pass(cmd,{.colors={colors[0]}});
@@ -173,13 +208,11 @@ struct Studio : Renderer {
             swap=acquire_swapchain(cmd,get_swapchain(device));
             if(!swap.render_view){end_commands(cmd);return;}
         }
-        auto jobs=input("frame",std::exchange(changed,0u));
+        auto jobs=goo_at(input("frame",std::exchange(changed,0u)),0);
         for(unsigned i=0;i<goo_count(jobs);i++) encode(cmd,goo_at(jobs,i));
         auto& target=*table.at(output);
         check(target.revision,"missing composite");
         if(window){
-            FX fx{}; fx.op=4; fx.src[0]=output;
-            upload(display,&fx,sizeof(fx));
             barrier(cmd,Stage::color_output,Access::color_write,Stage::fragment,Access::shader_read);
             set_texture_descriptor_heap(cmd,descriptors.sampled);
             set_sampler_descriptor_heap(cmd,sampler);
@@ -204,15 +237,18 @@ struct Studio : Renderer {
     }
     void save(const char* file){
         std::ofstream stream(file,std::ios::binary);
-        stream<<"P6\n1024 1024\n255\n";
+        stream<<"P6\n"<<side<<" "<<side<<"\n255\n";
         for(size_t i=0;i<side*side;i++) stream.write(reinterpret_cast<char*>(readback.buffer.range.cpu+i*4),3);
         check(bool(stream),"writing studio readback");
     }
 };
 void verify(Studio& s){
     s.frame();s.save("studio.ppm");
-    auto rev=[&](const char* name){return s.table[s.lookup(name)]->revision;};
-    auto pixels=[&]{auto p=s.readback.buffer.range.cpu;return std::vector<byte>(p,p+side*side*4);};
+    auto rev=[&](const char* name){
+        for(auto& surface:s.table) if(surface->name==name) return surface->revision;
+        throw std::runtime_error("missing test surface");
+    };
+    auto pixels=[&]{auto p=s.readback.buffer.range.cpu;return std::vector<byte>(p,p+s.side*s.side*4);};
     check(s.sceneDraws==2 && s.effectDraws==4,"initial graph");
     s.input("toggle");s.frame();
     auto a=pixels();
@@ -304,10 +340,10 @@ void run(Studio& s,SDL_Window* w,LinuxWindow& native){
             bool down=e.type==SDL_EVENT_MOUSE_BUTTON_DOWN, up=e.type==SDL_EVENT_MOUSE_BUTTON_UP;
             if(down||up||e.type==SDL_EVENT_MOUSE_MOTION){
                 int width,height;SDL_GetWindowSize(w,&width,&height);
-                float scale=std::min(width,height)/1024.f;
+                float side=float(s.side),scale=std::min(width,height)/side;
                 if(!down && !up && SDL_HasEvent(SDL_EVENT_MOUSE_MOTION) && !SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_UP) && !SDL_HasEvent(SDL_EVENT_MOUSE_BUTTON_DOWN)) continue;
                 if(scale>0){
-                    auto px=[&](float v,int n){return unsigned(std::clamp((v-n*.5f)/scale+512,0.f,1024.f));};
+                    auto px=[&](float v,int n){return unsigned(std::clamp((v-n*.5f)/scale+side*.5f,0.f,side));};
                     s.input(down?"down":up?"up":"move",px(down||up?e.button.x:e.motion.x,width),px(down||up?e.button.y:e.motion.y,height));
                 }
             }

@@ -84,124 +84,6 @@ struct Node {
     }
     Rect box() const { return {item.x, item.y, item.w, item.h}; }
 };
-struct Bank {
-    struct Part {
-        string id, label, text;
-        bool caption;
-    };
-    struct Record {
-        vector<Part> parts;
-        vector<string> keys;
-    };
-    unordered_map<string, Record> records;
-    std::array<char, 256> fold{};
-    vector<std::pair<unsigned, unsigned>> slices;
-    explicit Bank(Borrow source) {
-        for (unsigned i = 0; i < 256; ++i)
-            fold[i] = char(i);
-        auto map = source["fold"];
-        for (unsigned i = 0; i < map.size(); ++i) {
-            auto pair = goo_at(map.payload(), i);
-            fold[(unsigned char)text(goo_at(pair, 0)).at(0)] = Borrow{goo_at(pair, 1)}.get<string>().at(0);
-        }
-        for (auto slice : source["slices"])
-            slices.emplace_back(slice.at(0).natural(), slice.at(1).natural());
-        for (auto row : source["rows"]) {
-            Record r;
-            for (auto n : row["nodes"])
-                r.parts.push_back(
-                    {n["id"].get<string>(), n.value("label", ""), n.value("text", ""), n.contains("text")});
-            r.keys = row["keys"].get<vector<string>>();
-            records.emplace(r.parts.at(0).id, std::move(r));
-        }
-    }
-};
-
-struct Filter {
-    vector<const vector<Bank::Part> *> rows;
-    unordered_map<string, vector<unsigned>> hits;
-    vector<Node> base, prev, next;
-    Node empty;
-    vector<unsigned> parts;
-    vector<vector<string>> links;
-    size_t field = 0, counter = 0, start = 0;
-    int columns, pitch, capacity, w, h;
-    string scope;
-    std::array<char, 256> fold{};
-    Filter(Borrow plan, const Bank &bank, const vector<Node> &nodes, size_t pane, int width, int height)
-        : base(nodes), empty(plan["empty"]), parts(plan["parts"].get<vector<unsigned>>()),
-          links(plan["links"].get<vector<vector<string>>>()), start(pane + 1), columns(plan["columns"].get<int>()),
-          pitch(plan["pitch"].get<int>()), capacity(plan["capacity"].get<int>()), w(width), h(height),
-          scope(nodes.at(pane).scope), fold(bank.fold) {
-        for (auto j : plan["previous"])
-            prev.emplace_back(j);
-        for (auto j : plan["next"])
-            next.emplace_back(j);
-        auto input = plan["field"].get<string>(), label = plan["count"].get<string>();
-        for (size_t i = 0; i < pane; ++i) {
-            if (nodes[i].item.id == input) field = i;
-            if (nodes[i].item.id == label) counter = i;
-        }
-        for (auto key : plan["rows"]) {
-            const auto &r = bank.records.at(key.get<string>());
-            unsigned index = rows.size();
-            rows.push_back(&r.parts);
-            for (const auto &word : r.keys) {
-                for (auto [begin, end] : bank.slices) {
-                    if (end > word.size()) break;
-                    auto &list = hits[word.substr(begin, end - begin)];
-                    if (list.empty() || list.back() != index) list.push_back(index);
-                }
-            }
-        }
-    }
-    void apply(vector<Node> &out, const string &value, unsigned request) const {
-        if (value.empty() && !request) {
-            out = base;
-            return;
-        }
-        string key = value;
-        for (char &c : key)
-            c = fold[(unsigned char)c];
-        auto found = hits.find(key);
-        size_t total = found == hits.end() ? 0 : found->second.size();
-        out.assign(base.begin(), base.begin() + start);
-        out.reserve(base.size() + parts.size() * columns);
-        out[field].item.value = value;
-        out[counter].item.lines.at(0).text = std::to_string(total);
-        auto &pane = out[start - 1];
-        auto [pos, max, first, count, shift, page, pages] =
-            placement::index(request, total, columns, pitch, pane.item.h);
-        pane.pane.offset = pos;
-        pane.pane.maximum = max;
-        for (int i = 0; i < count; i++) {
-            const auto &row = *rows.at(found->second.at(first + i));
-            bool extra = i >= capacity;
-            float dy = (extra ? pane.item.h : 0) - shift;
-            size_t slot = start + (extra ? i - capacity : i) * parts.size();
-            for (unsigned part : parts) {
-                Node &node = out.emplace_back(base.at(slot++));
-                Item &item = node.item;
-                auto &props = row.at(part);
-                item.id = props.id;
-                if (!node.bind.id.empty()) node.bind.id = item.id;
-                if (!props.label.empty()) item.label = props.label;
-                item.y += dy;
-                for (auto &line : item.lines)
-                    line.baseline += dy;
-                if (props.caption) item.lines.at(0).text = props.text;
-            }
-        }
-        if (!count) out.push_back(empty);
-        auto link = [&](const vector<Node> &pair, size_t n) {
-            Node &btn = out.emplace_back(pair.at(0));
-            btn.bind.id = btn.item.id = links.at(n).at(0);
-            out.emplace_back(pair.at(1)).item.id = links.at(n).at(1);
-        };
-        if (page) link(prev, page - 1);
-        if (page + 1 < pages) link(next, page + 1);
-    }
-};
 
 #include "effects.hpp"
 
@@ -235,7 +117,6 @@ struct Gallery {
     double offset = 0;
     uint64_t start = ns(), calls = 0, decoded = 0, reused = 0;
     Json meta;
-    std::optional<Bank> bank;
     vector<uint64_t> stamps;
     uint64_t kept = 0;
     string comparison;
@@ -255,14 +136,10 @@ struct Gallery {
     uint64_t paintId = 0;
     unsigned paintFirst = 0;
     float paintEdge = 0;
-    vector<Node> nodes, filtered, scratch;
+    vector<Node> nodes, scratch;
     unordered_map<string, Binding> bindings;
-    std::unique_ptr<Filter> filter;
-    bool active = false, pending = false;
-    std::optional<string> search, scroll;
     std::ofstream trace;
     bool viewportOnly = false;
-    const vector<Node> &model() const { return pending ? filtered : nodes; }
     Gallery(PinSession *vm, const char *route, Models& models) : vm(vm), models(models) {
         if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm, nullptr, placement::profile_symbols);
         if (route) {
@@ -363,8 +240,6 @@ struct Gallery {
         const unsigned n = goo_count(items);
         require(n <= 8192, "Too many paint nodes");
         Value old = goo_previous(vm);
-        unsigned index = n;
-        size_t pane = 0;
         auto previous = std::move(groups);
         groups.clear();
         const bool stable = scope.id == paintId && scope.first == paintFirst;
@@ -416,7 +291,6 @@ struct Gallery {
                 }
                 out.stamp = ++decoded;
             }
-            if (!out.scope.empty()) pane = written - 1;
             return out.item;
         };
         // Sibling bands can share one immutable track vector. Borrow it only
@@ -435,7 +309,6 @@ struct Gallery {
                 auto &src = previous.empty() ? nodes : scratch;
                 Node *match = written == k && k < plain && k < src.size() && goo_same(goo_at(old, k), record.raw)
                                   ? &src[k] : nullptr;
-                if (record.contains("retainedFilter")) index = k;
                 append(record, match, scope.edge);
                 continue;
             }
@@ -536,42 +409,12 @@ struct Gallery {
         if (scrollPanes)
             for (auto p : Borrow{scrollPanes})
                 nodes.emplace_back(p, true);
-        if (index < n) {
-            if (!bank) bank.emplace(Borrow{stage(vm, "", "project", "filter-records", "", "", "1")});
-            // Loading the bank can move the heap. Resolve the rooted row again.
-            Borrow record{goo_at(goo_previous(vm), index)};
-            filter = std::make_unique<Filter>(record["retainedFilter"], *bank, nodes, pane, width, height);
-        }
-        active = filter && pane && filter->scope == nodes[pane].scope && width == filter->w && height == filter->h &&
-                 nodes[pane].item.id == filter->base[filter->start - 1].item.id;
-        if (active &&
-            (filter->field >= nodes.size() || nodes[filter->field].item.id != filter->base[filter->field].item.id))
-            active = false;
     }
     void dispatch(string op, string id = "", string value = "") {
         if (!shift.pane.empty()) {
             if (op != "scroll" || id != shift.binding)
                 prepare("scroll", shift.binding, std::to_string(shift.position), true);
             shift = {};
-        }
-        if (!fullProjection && active && ((op == "input" && id == filter->base[filter->field].bind.id) ||
-                       (op == "scroll" && id == filter->base[filter->start - 1].bind.id))) {
-            if (op == "input") {
-                search = value;
-                scroll.reset();
-            } else
-                scroll = value;
-            filter->apply(filtered, search ? *search : nodes[filter->field].item.value,
-                          scroll ? std::stoul(*scroll) : 0);
-            pending = true;
-            return;
-        }
-        if (pending) {
-            if (search) prepare("input", filter->base[filter->field].bind.id, *search, true);
-            if (scroll) prepare("scroll", filter->base[filter->start - 1].bind.id, *scroll, true);
-            pending = false;
-            search.reset();
-            scroll.reset();
         }
         prepare(op, id, value);
         if (!meta.contains("capability")) return;
@@ -616,7 +459,6 @@ struct Gallery {
         std::optional<Rect> clip;
     };
     void paint(Frame frame) {
-        const auto &source = model();
         bool content = meta.contains("contentViewport"), modal = false;
         Rect view{};
         if (content) require(goo_scene::rect(meta.at("contentViewport"), view), "Invalid body viewport");
@@ -626,7 +468,7 @@ struct Gallery {
         vector<const Node *> overlays;
         std::string_view hoverGroup;
         double bottom = view.y;
-        for (auto &n : source) {
+        for (const auto &n : nodes) {
             if (!hovered.empty() && n.item.id == hovered) hoverGroup = n.hoverGroup;
             modal |= n.item.modal;
             if (n.item.kind == marker)
@@ -638,12 +480,12 @@ struct Gallery {
             }
         }
         bindings.clear();
-        frame.items.reserve(source.size());
+        frame.items.reserve(nodes.size());
         const size_t previously = std::min(stamps.size(), frame.count);
         // Most frames keep the same slots. Index by stamp only after an insertion,
         // cull or reordering displaces the first surviving child.
         unordered_map<uint64_t, size_t> displaced;
-        if (source.size() > stamps.size()) stamps.resize(source.size());
+        if (nodes.size() > stamps.size()) stamps.resize(nodes.size());
         float compareWidth = width;
         string compareScope;
         if (content) {
@@ -656,7 +498,7 @@ struct Gallery {
         }
         unordered_map<string, Panel> panels;
         auto lookup = [&](const string &id) -> std::optional<Rect> {
-            for (auto &n : source)
+            for (const auto &n : nodes)
                 if (n.item.id == id) {
                     Rect r = shift.place(n.item);
                     if (!n.panel.empty()) {
@@ -696,7 +538,7 @@ struct Gallery {
             p.edgeY = ey;
             panels.emplace(i.id, p);
         }
-        for (auto &n : source) {
+        for (const auto &n : nodes) {
             auto &i = n.item;
             if (i.kind == marker) continue;
             bool pane = !n.pane.id.empty();
@@ -759,7 +601,7 @@ struct Gallery {
                 // Move unchanged renderer allocations, including shaped lines.
                 // Editors stay available for the renderer's offscreen focus handoff.
                 size_t k = frame.items.size();
-                uint64_t stamp = pending || i.editable() || i.shimmer_once ? 0 : n.stamp;
+                uint64_t stamp = i.editable() || i.shimmer_once ? 0 : n.stamp;
                 if (k < previously && stamps[k] && stamps[k] != stamp && displaced.empty()) {
                     displaced.reserve(previously - k);
                     for (size_t j = k; j < previously; ++j)
@@ -831,7 +673,7 @@ struct Gallery {
             return;
         }
         if (!hovered.empty() && (op == "scroll" || op == "key" || op == "activate"))
-            for (const auto &n : model())
+            for (const auto &n : nodes)
                 if (n.hoverText.contains(hovered)) {
                     hovered.clear();
                     break;
@@ -885,7 +727,7 @@ struct Gallery {
         const Binding &bind = at->second;
         if (op == "scroll") {
             const int pos = integer(e.at("offset"));
-            for (const Node &n : model())
+            for (const Node &n : nodes)
                 if (!fullProjection && n.pane.id == id && n.preparedFrom >= 0 && pos >= n.preparedFrom && pos <= n.preparedTo &&
                     (shift.pane.empty() || shift.pane == id)) {
                     shift = {id, bind.id, pos, pos - n.pane.offset, n.pane.horizontal, n.box()};
@@ -894,7 +736,7 @@ struct Gallery {
         }
         if (op == "hover") {
             if (e.at("inside").get<bool>()) hovered = id;
-            for (const Node &n : model())
+            for (const Node &n : nodes)
                 if (!fullProjection && n.hoverText.contains(id)) return;
         }
         if (op == "input") {
@@ -902,14 +744,14 @@ struct Gallery {
                 op = "input-detail";
                 value = e.dump();
             } else {
-                if (!fullProjection && bind.inputPatch && !pending && shift.pane.empty()) op = "input-patch";
+                if (!fullProjection && bind.inputPatch && shift.pane.empty()) op = "input-patch";
                 value = e.at("value");
             }
         } else if (op == "key") {
             value = e.at("key");
             if (e.value("shift", false) && !value.starts_with("Shift+")) value = "Shift+" + value;
         } else if (op == "hover" || op == "focus") {
-            for (auto &n : model())
+            for (auto &n : nodes)
                 if (n.item.id == id) {
                     if (op == "focus" && !n.item.notify_tab_focus) return;
                     if (op == "hover" && !n.item.observe_hover && n.item.interaction != "hover") return;
@@ -925,7 +767,7 @@ struct Gallery {
             Json motion = e;
             if (!e.contains("timeMs")) motion["timeMs"] = ns() / 1000000;
             if (bind.reflected)
-                for (auto &n : model())
+                for (auto &n : nodes)
                     if (n.item.id == id) {
                         motion["x"] = n.item.w - coord(e, "x");
                         motion["dx"] = -coord(e, "dx");
@@ -948,7 +790,7 @@ struct Gallery {
             for (auto &[id, value] : e.at("drafts").items()) {
                 const auto &binding = bindings.at(id);
                 auto it = std::find_if(nodes.begin(), nodes.end(), [&](auto &n) { return n.item.id == id; });
-                require(it != nodes.end() && !it->item.live && !pending, "Unexpected retained value");
+                require(it != nodes.end() && !it->item.live, "Unexpected retained value");
                 prepare("input", binding.id, str(value), true);
                 it->item.value = str(value);
                 it->stamp = 0;
@@ -961,7 +803,7 @@ struct Gallery {
             preview = {};
             handle(e);
             if (e.value("phase", "") == "begin")
-                for (const Node &n : model()) {
+                for (const Node &n : nodes) {
                     if (n.reader && e.at("id") == n.item.id) {
                         preview.begin(n.item, n.reader, e);
                         break;

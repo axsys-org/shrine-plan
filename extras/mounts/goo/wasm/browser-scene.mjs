@@ -1,6 +1,5 @@
 import {loadGalleryImages} from '../atlas.js';
-import {bindFilter,openRecords} from './enki.mjs';
-import {openWebScene, separatePanes} from './prepared-scene.mjs';
+import {openWebScene} from './prepared-scene.mjs';
 
 async function asset(name) {
     const response=await fetch(new URL(name,import.meta.url));
@@ -37,8 +36,7 @@ export async function openGallery(story='catalog',observer) {
 async function openWorker(loading,observer) {
     const worker=new Worker(new URL('./gallery-worker.mjs',import.meta.url),{type:'module',name:'Goobase Foil'});
     const pending=new Map();
-    let sequence=0,closed,filter,records,query,geometry;
-    const prior=new Map();
+    let sequence=0,closed,geometry;
     function close(error=new Error('Gallery closed')) {
         if (closed) return;
         closed=error;
@@ -51,29 +49,20 @@ async function openWorker(loading,observer) {
         close(new Error(e.message || 'Gallery worker failed'));
     };
     worker.onmessageerror=()=>close(new Error('Invalid gallery worker response'));
-    worker.onmessage=({data:{seq,error,value,model,bank,work}})=>{
+    worker.onmessage=({data:{seq,error,value,work}})=>{
         const job=pending.get(seq);
         if (!job) return;
         pending.delete(seq);
         if(work) observer?.worker?.(work,job.start);
         if (error) job.reject(new Error(error));
-        else {
-            try {
-                if (bank) records=openRecords(bank,geometry);
-                if (model && seq===sequence) {
-                    filter=bindFilter(model,records);
-                    query=(value.reply??value).items.find(n=>n.id===filter.field).value;
-                }
-                job.resolve(value);
-            } catch (e) {job.reject(e);}
-        }
+        else job.resolve(value);
     };
-    function request(op,arg,prior) {
+    function request(op,arg) {
         if (closed) return Promise.reject(closed);
         return new Promise((resolve,reject)=>{
             const seq=++sequence;
             pending.set(seq,{resolve,reject,start:observer?performance.now():0});
-            try { worker.postMessage({seq,op,arg,prior}); }
+            try { worker.postMessage({seq,op,arg}); }
             catch(error) { pending.delete(seq); reject(error); }
         });
     }
@@ -85,35 +74,12 @@ async function openWorker(loading,observer) {
         geometry={bindings,...new WebAssembly.Instance(module).exports};
     } catch(error) {close(error);throw error;}
     finally {clearTimeout(deadline);}
-    function flush(op,arg) {
-        const result=request(op,arg,prior.size?[...prior.values()]:undefined);
-        // Inspecting a projected query must preserve the fast input path.
-        if(op!=='describe') filter=undefined;
-        prior.clear();
-        return result;
-    }
     return {
         execution:'worker',geometry,
-        describe:()=>flush('describe'),
-        invoke:(ticket,value)=>flush('invoke',{ticket,value}),
+        describe:()=>request('describe'),
+        invoke:(ticket,value)=>request('invoke',{ticket,value}),
         inspectPin:(path,start)=>request('pin',{path,start}),
-        dispatch(event) {
-            // Typing and absolute wheel positions share the Foil projection.
-            // Replay both before invoking a newly visible control on the worker.
-            if (!closed && filter) {
-                if (event.type==='input' && event.id===filter.field && typeof event.value==='string') {
-                    query=event.value;
-                    prior.clear();
-                    prior.set(event.type,event);
-                    return Promise.resolve(separatePanes(filter.apply(query)));
-                }
-                if(event.type==='scroll' && event.id===filter.pane && Number.isFinite(event.offset)) {
-                    prior.set(event.type,event);
-                    return Promise.resolve(separatePanes(filter.apply(query,Math.round(event.offset))));
-                }
-            }
-            return flush('event',event);
-        },
+        dispatch:event=>request('event',event),
         async *fileChunks(file) {
             let read=0;
             while (read<file.chunks) {
