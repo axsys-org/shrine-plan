@@ -320,37 +320,39 @@
           ["namespace/eden.seed.rex" "namespace/stdlib.seed.rex"
            "namespace/graph.seed.rex"])))))
   (define current-hand [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "hands") (quip:IOTA-TS "compiler")])
-  (define initial (need-ok ((tool ["grove_install" "change"]) current-hand
-    (abi:constructor core ["writ" "cull"]) initial)))
+  (define initial
+    (If prior
+      (need-ok ((tool ["grove_install" "change"]) current-hand
+        (abi:constructor core ["writ" "cull"]) initial))
+      initial))
+  ;; Track mounts already present before registration so a reload of an
+  ;; older world (predating status/activated) never re-runs activate,
+  ;; while newly added mounts still activate once.
+  (define preexisting
+    (map (lambda (spec) (MountSpec.name spec))
+      (filter (lambda (spec)
+        ((tool ["source_mount" "is_registered"]) (home (MountSpec.name spec)) initial))
+        specs)))
   (define registered
-    (If prior initial
-      (foldl (lambda (state spec)
+    (foldl (lambda (state spec)
+      (If ((tool ["source_mount" "is_registered"]) (home (MountSpec.name spec)) state) state
         ((tool ["source_mount" "register"])
           (MountSpec.name spec) (MountSpec.folder spec)
-          (MountSpec.manifest spec) state)) initial specs)))
-  (define compiling (If prior registered (install-compiler registered)))
+          (MountSpec.manifest spec) state))) initial specs))
   (define reader ((tool ["fs_read" "remote"]) scan-port scan-token))
+  (define force-republish (If prior 1 0))
+  ;; Both fresh boot and core reload run the same deterministic scan +
+  ;; reconcile pipeline before installing the compiler hand once at the end.
   (define loaded
     (foldl (lambda (state spec)
       (define target (home (MountSpec.name spec)))
-      ;; Core replacement invalidates publication reuse even when files match.
-      ;; The old compiler hand is absent; reconcile once with candidate ports.
-      (define pending
-        (If prior
-          ((tool ["source_mount" "write"]) target
-            ((tool ["myth" "sing"])
-              ((tool ["source_mount" "slot"]) (quip:IOTA-TS "snapshot"))
-              ((abi:pail-constructor core ["pails" "t"]) [""])) state)
-          state))
-      (define scanned ((tool ["source_mount" "scan"]) reader target pending))
+      (define scanned ((tool ["source_mount" "scan"]) reader target state))
       (define published
-        (If prior
-          ((tool ["source_mount" "reconcile_one"])
-            ports target scanned)
-          scanned))
+        ((tool ["source_mount" "reconcile_one_with"])
+          ports force-republish target scanned))
       ((tool ["source_mount" "require_ready"])
         [target] published))
-      compiling specs))
+      registered specs))
   (define (hook state binding)
     (driver:get-perc (MountHook.entry binding)
       (module (images state) (MountHook.module binding))))
@@ -360,12 +362,20 @@
       (compiler-services:evaluator core) loaded)))
   (define activated
     (foldl (lambda (state spec)
+      (define target (home (MountSpec.name spec)))
       (define seeded
         (need-ok ((tool ["source_mount" "seat_hands"])
           (MountSpec.manifest spec) state)))
-      (If (And (Nil prior) (Sz (MountSpec.activate spec)))
-        (Seq (print ["Activating mount" (MountSpec.name spec)])
-          (need-ok ((hook seeded (MountSpec.activate spec)) seeded))) seeded)) capable specs))
+      (define already-activated
+        (Or ((tool ["source_mount" "is_activated"]) target seeded)
+            (And (Truth prior)
+                 (includes (Equal (MountSpec.name spec)) preexisting))))
+      (define next
+        (If (And (Nil already-activated) (Sz (MountSpec.activate spec)))
+          (Seq (print ["Activating mount" (MountSpec.name spec)])
+            (need-ok ((hook seeded (MountSpec.activate spec)) seeded)))
+          seeded))
+      ((tool ["source_mount" "mark_activated"]) target next)) capable specs))
   ;; Refresh runtime bindings after activation without reapplying seed data.
   ;; This also runs in an isolated core-reload candidate.
   (define installed
