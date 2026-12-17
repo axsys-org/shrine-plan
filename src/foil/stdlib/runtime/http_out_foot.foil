@@ -13,6 +13,38 @@
      ' Host-supplied credential held only in actor memory.
      @ name=str bearer=str allow_prefix=str
 
+   + find_byte
+     \ needle=nat text=str
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i text.len) ./none
+     ? (eq text.at(i) needle) (./some i)
+     | _ i.inc
+
+   + parse_cred
+     ' Parse "name=bearer" or "name=bearer@https://allowed.prefix/".
+     \ raw=str
+     ^ maybe[http_out_foot/cred]
+     < eq_i=_ (:/find_byte 61 raw)
+     ? (eq eq_i 0) ./none
+     = name raw.slice(0 eq_i)
+       rest raw.slice(eq_i.inc raw.len)
+     ? (:/find_byte 64 rest)
+       > {./some at_i=_}
+         = bearer rest.slice(0 at_i)
+           pfx    rest.slice(at_i.inc rest.len)
+         | ./some (:/cred name bearer pfx)
+       > ./none (./some (:/cred name rest ""))
+
+   + parse_creds
+     \ args=row[str]
+     ^ row[http_out_foot/cred]
+     | args.sift :/parse_cred
+
+   + pending_retire
+     @ wire=path card_path=path drop_only=bool
+
    + req
      @ card_path=path
        method=str
@@ -159,19 +191,46 @@
          ; (CloseHandle w)
          seen.snoc(p)
 
+   + handle_reply
+     \ parent=nat reply=feet/reply seq=nat
+       inflight=row[path] pending=row[http_out_foot/pending_retire]
+     ^ {* nat row[path] row[http_out_foot/pending_retire]}
+     = hits pending.keep(\ pr=:/pending_retire equal[path](pr.wire reply.wire))
+     ? (eq hits.len 0) (* seq inflight pending)
+     = hit   hits.at(0)
+       rem_p pending.keep(\ pr=:/pending_retire not(equal[path](pr.wire reply.wire)))
+       bad=bool
+         ? reply.body
+           > c=feet/result/committed c.err.is_some
+         ./false
+     ? (and bad (not hit.drop_only))
+       = no_w                   row[{* p=path w=writ}]/empty
+         cmd                    | foot_command/retire [hit.card_path] no_w
+         cmds=row[foot_command] [cmd]
+         qry                    | feet/query/commit ./none cmds
+         wire=path              ['http_out 'drop ($u seq)]
+         pr                     | :/pending_retire wire hit.card_path ./true
+       ; (Send parent (feet/request wire qry))
+       = out (* seq.inc inflight rem_p.snoc(pr))
+       out
+     = rest inflight.keep(\ p=path not(equal[path](p hit.card_path)))
+     (* seq rest rem_p)
+
    + run_with
      \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
        init=feet/init self=nat
      ^ nat
      = world init.home.at(0)
      % inflight=row[path] row[path]/empty
+       pending=row[http_out_foot/pending_retire] row[http_out_foot/pending_retire]/empty
+       seq=nat 1
      ^ nat
      = ;{* msg=_ caps=_} | Recv[http_out_foot/task] 0
      ; (helm/close_caps caps)
      ? msg
        > {feet/fact _ _ out=_}
          = ;next | :/launch_new run_req init.parent world out inflight
-         | _ next
+         | _ next pending seq
        > done=http_out_foot/done_msg
          = card | :/resp_card done.result
            wr=writ
@@ -182,12 +241,16 @@
            cmd                           | foot_command/retire [done.card_path] writes
            cmds=row[foot_command]        [cmd]
            qry                           | feet/query/commit ./none cmds
-         ; (Send init.parent (feet/request '/http_out/retire qry))
-         = rest inflight.keep(\ p=path not(equal[path](p done.card_path)))
-         | _ rest
-       > reply=feet/reply (_ inflight)
-       > swapped=runtime_reload/foot (_ inflight)
-       > i=feet/init (_ inflight)
+           wire=path                     ['http_out 'retire ($u seq)]
+           pr                            | :/pending_retire wire done.card_path ./false
+         ; (Send init.parent (feet/request wire qry))
+         | _ inflight pending.snoc(pr) seq.inc
+       > reply=feet/reply
+         = ;{* next_s=_ next_i=_ next_p=_}
+           | :/handle_reply init.parent reply seq inflight pending
+         | _ next_i next_p next_s
+       > swapped=runtime_reload/foot (_ inflight pending seq)
+       > i=feet/init (_ inflight pending seq)
 
    + run
      \ creds=row[http_out_foot/cred] init=feet/init self=nat

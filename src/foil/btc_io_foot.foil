@@ -74,6 +74,9 @@
        reply_op=maybe[path]
        result=myth
 
+   + pending_retire
+     @ wire=path card_path=path drop_only=bool
+
    + task
      & feet/reply
        feet/fact
@@ -194,6 +197,31 @@
      ? (equal[str] name "regtest") ./regtest
      ./mainnet
 
+   + handle_reply
+     \ parent=nat reply=feet/reply seq=nat
+       inflight=row[path] pending=row[btc_io_foot/pending_retire]
+     ^ {* nat row[path] row[btc_io_foot/pending_retire]}
+     = hits pending.keep(\ pr=:/pending_retire equal[path](pr.wire reply.wire))
+     ? (eq hits.len 0) (* seq inflight pending)
+     = hit   hits.at(0)
+       rem_p pending.keep(\ pr=:/pending_retire not(equal[path](pr.wire reply.wire)))
+       bad=bool
+         ? reply.body
+           > c=feet/result/committed c.err.is_some
+         ./false
+     ? (and bad (not hit.drop_only))
+       = no_w                   row[{* p=path w=writ}]/empty
+         cmd                    | foot_command/retire [hit.card_path] no_w
+         cmds=row[foot_command] [cmd]
+         qry                    | feet/query/commit ./none cmds
+         wire=path              ['btc 'drop ($u seq)]
+         pr                     | :/pending_retire wire hit.card_path ./true
+       ; (Send parent (feet/request wire qry))
+       = out (* seq.inc inflight rem_p.snoc(pr))
+       out
+     = rest inflight.keep(\ p=path not(equal[path](p hit.card_path)))
+     (* seq rest rem_p)
+
    + run
      \ init=feet/init self=nat
      ^ nat
@@ -214,13 +242,15 @@
      ; (SendCaps btc btc_foot/msg/subscribe_best [sub])
      ; (SendCaps btc (btc_foot/msg/connect host port) [0])
      % inflight=row[path] row[path]/empty
+       pending=row[btc_io_foot/pending_retire] row[btc_io_foot/pending_retire]/empty
+       seq=nat 1
      ^ nat
      = ;{* msg=_ caps=_} | Recv[btc_io_foot/task] 0
      ; (helm/close_caps caps)
      ? msg
        > {feet/fact _ _ out=_}
          = ;next | :/launch_new init.parent btc world out inflight
-         | _ next
+         | _ next pending seq
        > {btc_io_foot/sub_msg ev=_}
          = card=myth
            ? ev
@@ -235,7 +265,7 @@
            cmds=row[foot_command] [c0]
            qry                    | feet/query/commit ./none cmds
          ; (Send init.parent (feet/request '/btc/tip qry))
-         | _ inflight
+         | _ inflight pending seq
        > done=btc_io_foot/done_msg
          = wr=writ
            ? done.reply_op
@@ -245,12 +275,16 @@
            cmd                           | foot_command/retire [done.card_path] writes
            cmds=row[foot_command]        [cmd]
            qry                           | feet/query/commit ./none cmds
-         ; (Send init.parent (feet/request '/btc/retire qry))
-         = rest inflight.keep(\ p=path not(equal[path](p done.card_path)))
-         | _ rest
-       > reply=feet/reply (_ inflight)
-       > swapped=runtime_reload/foot (_ inflight)
-       > i=feet/init (_ inflight)
+           wire=path                     ['btc 'retire ($u seq)]
+           pr                            | :/pending_retire wire done.card_path ./false
+         ; (Send init.parent (feet/request wire qry))
+         | _ inflight pending.snoc(pr) seq.inc
+       > reply=feet/reply
+         = ;{* next_s=_ next_i=_ next_p=_}
+           | :/handle_reply init.parent reply seq inflight pending
+         | _ next_i next_p next_s
+       > swapped=runtime_reload/foot (_ inflight pending seq)
+       > i=feet/init (_ inflight pending seq)
 
    + start
      \ server=nat self=iota
