@@ -1,5 +1,6 @@
 #pragma once
 #include "residency.hpp"
+#include "live-data.hpp"
 #include "petafab/pipeline.h"
 #include <filesystem>
 #include <cstring>
@@ -84,6 +85,7 @@ class Program {
         std::vector<Block> blocks{};
     };
     std::vector<Allocation> layout;
+    goo_live::Usage traffic;
 
     // Allocate all destinations before wiring any edge. Reused heaps
     // change owners only after the transaction is certain to submit.
@@ -92,11 +94,11 @@ class Program {
             if (field.blocks.empty()) {
                 auto heap=create_gpu_heap(device,uint64(count)*field.stride,MemoryType::gpu_only);
                 if (!heap.owner) { storage.destroy(); return false; }
-                storage.owned.push_back(heap);
+                storage.owned.push_back({heap.range,heap.owner});
             }
             for (const auto& block:field.blocks) {
                 if (old && block.previous) { storage.owned.emplace_back(); continue; }
-                auto heap=create_gpu_heap(device,block.bytes.size());
+                auto heap=cache.allocate_node(block.bytes.size());
                 if (!heap.owner) { storage.destroy(); return false; }
                 storage.owned.push_back(heap);
             }
@@ -310,7 +312,54 @@ public:
         cache.replace(active.version,next->version,fresh);
         layout=std::move(fields);
         active=std::move(*next);
+        traffic.nodes=traffic.node_bytes=0;
+        for (const auto& field:layout)
+            for (const auto& block:field.blocks) { ++traffic.nodes; traffic.node_bytes+=block.bytes.size(); }
+        ++traffic.migrations;
+        traffic.last_bytes=0;
         if (tx.reader) consumer.adopt(graphics,tx.reader,{cache.clock,last_draw});
+        return true;
+    }
+
+    uint64 write_count() const { return traffic.writes; }
+    goo_live::Usage usage(const Packet& p) const {
+        auto u=traffic;
+        u.records=p.count;
+        u.root_bytes=uint64(p.count)*p.stride;
+        u.heaps=cache.page_count();
+        u.reserved=cache.reserved();
+        return u;
+    }
+
+    // Queue the copy after earlier readers, including other cameras. The
+    // staging slot and destination share the same submission timeline.
+    bool write(const Packet& p,const goo_live::Write& edit) {
+        auto* bank=cache.resolve(p.version);
+        if (!bank || edit.group>=layout.size()) return false;
+        auto& field=layout[edit.group];
+        if (edit.node>=field.blocks.size()) return false;
+        auto& block=field.blocks[edit.node];
+        const size_t at=edit.offset, bytes=edit.data.size;
+        if (!bytes || (at|bytes)%4 || at>block.bytes.size() || bytes>block.bytes.size()-at) return false;
+        for (auto fix:block.pointers)
+            if (at<fix.offset+sizeof(void*) && fix.offset<at+bytes) return false;
+        auto dst=bank->owned[field.first+edit.node].range;
+        auto& slot=acquire();
+        auto src=slot.root.buffer.range;
+        if (bytes>src.size) return false;
+        memcpy(src.cpu,edit.data.data,bytes);
+        auto cmd=begin_commands(slot.pool);
+        auto stages=(mesh?Stage::mesh:Stage::vertex)|Stage::fragment|Stage::compute|Stage::transfer;
+        auto access=Access::shader_read|Access::shader_write|Access::transfer_read|Access::transfer_write;
+        barrier(cmd,stages,access,Stage::transfer,Access::transfer_write);
+        copy_memory(cmd,{src.gpu,bytes},{dst.gpu+at,bytes});
+        barrier(cmd,Stage::transfer,Access::transfer_write,stages,access);
+        cache.submit_one(cmd,{bank,&slot.root});
+        // Reopening the producer seeds the most recently committed value.
+        memcpy(block.bytes.data()+at,edit.data.data,bytes);
+        ++traffic.writes;
+        traffic.transferred+=bytes;
+        traffic.last_bytes=bytes;
         return true;
     }
 
@@ -357,7 +406,7 @@ public:
         return true;
     }
 
-    std::vector<byte> read(Storage& storage, uint64 size,const GpuHeap* part=nullptr) {
+    std::vector<byte> read(Storage& storage, uint64 size,const Region* part=nullptr) {
         auto& slot = acquire();
         auto dst = create_gpu_heap(device,size,MemoryType::readback);
         check(dst.owner,"readback");
@@ -365,7 +414,7 @@ public:
         if (storage.texture) {
             barrier(cmd,Stage::color_output,Access::color_write,Stage::transfer,Access::transfer_read);
             copy_texture_to_memory(cmd,storage.texture,gpu_range(dst));
-        } else copy_memory(cmd,gpu_range(part?*part:storage.buffer),gpu_range(dst));
+        } else copy_memory(cmd,gpu_range(part?part->range:storage.buffer.range),gpu_range(dst));
         barrier(cmd,Stage::transfer,Access::transfer_write,Stage::host,Access::host_read);
         cache.wait(cache.submit_one(cmd,{&storage,&slot.root}));
         std::vector<byte> bytes(dst.range.cpu,dst.range.cpu+size);

@@ -376,6 +376,8 @@ and run `extras/mounts/geometry/device/check-network .check/geometry-eden`.
 For a cycle with three reflected struct types, nested arrays, 64-bit IDs
 and binary64 time, see [mixed node types](../render/README.md#mixed-node-types)
 and run `extras/mounts/geometry/device/check-typed .check/geometry-eden`.
+For a million particles sharing a live material, see [editing a shared
+field](../render/README.md#editing-a-shared-field).
 
 The extra check schedules 2,048 ticks and reads back all 100,000
 counters every 128 ticks. It requests GC every 32 ticks. Enki can merge

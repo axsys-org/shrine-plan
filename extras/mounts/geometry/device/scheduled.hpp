@@ -38,9 +38,18 @@ struct Scheduled {
     // A layout generation changes independently of the producer clock.
     template<class Host> bool update(Host& writer) {
         struct Context { Scheduled& stream; Host* reader; } ctx{*this,writer.reader};
-        writer.owner=&ctx;
+        goo_live::Binding binding{&ctx,
+            [](void* ptr,const goo_live::Write& edit) {
+                auto& s=static_cast<Context*>(ptr)->stream;
+                return s.gpu->write(s.last,edit);
+            },
+            [](void* ptr) {
+                auto& s=static_cast<Context*>(ptr)->stream;
+                return s.gpu->usage(s.last);
+            }};
+        writer.owner=&binding;
         writer.migrate=[](void* ptr,const typename Host::Transfer& tx) {
-            auto& c=*static_cast<Context*>(ptr);
+            auto& c=*static_cast<Context*>(static_cast<goo_live::Binding*>(ptr)->context);
             auto& s=c.stream;
             if (!c.reader) return false;
             // Stage the Foil generation until the device accepts the new packet.
@@ -51,9 +60,10 @@ struct Scheduled {
             return rebound;
         };
         auto old=last.version.generation;
+        auto writes=gpu->write_count();
         gpu->update(writer);
         writer.owner=nullptr;
-        return old!=last.version.generation;
+        return old!=last.version.generation || writes!=gpu->write_count();
     }
 
     void submit(Residency& cache, Ticks::Tick t, Format format=Format::rgba8_unorm) {

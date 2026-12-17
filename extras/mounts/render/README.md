@@ -309,17 +309,21 @@ carries a typed PLAN value through the existing mailbox. No write to
 the read-only bundle is required. The compute actor validates the graph,
 snapshots the next state and adopts it only after successful handoff.
 Inspect the compute binding for the active topology. The compute and draw
-pipelines stay installed during data edits. Migration still builds a
-transfer kernel and copies the root records. A single published graph
+pipelines stay installed during graph replacement. This operation builds a
+transfer kernel and copies the root records. For an individual field
+use [live/write](#editing-a-shared-field). A single published graph
 can contain many entry points via a synthetic root. Sharing is scoped
 to that graph. Treat the branches as read-only in Slang.
 
 Run `extras/mounts/geometry/device/check-network .check/geometry-eden`
 on Linux with GNU od and gawk with arbitrary-precision arithmetic. Both
 draw paths check a shared child, self-references, an unreachable cycle,
-path reuse and exact device addresses across edits. Each reachable
-node currently costs one GPU heap. Use dense arrays for homogeneous
-mutable data. Enki collects PLAN values and never scans GPU memory.
+path reuse and exact device addresses across edits. Independent nodes
+share device pages through NoGraphicsAPI's HeapAllocator. Pages start at
+64 KiB, with 16-byte alignment. A retired range becomes reusable after
+its last queue submission completes. Collection releases empty pages.
+Dense banks still use dedicated allocations. Enki collects PLAN values
+and never scans GPU memory.
 
 ### Mixed node types
 
@@ -354,7 +358,7 @@ pointer. Slang supplies sizes, offsets, strides and target types.
 The compiler worker rejects missing, duplicate, unknown or oversized
 fields and mismatched targets before handing off to the GPU. A 202
 acknowledgement queues validation. Check the active revision after it
-finishes. Treat all shared nodes as immutable.
+finishes. Keep shared nodes read-only in shader code.
 
 Try the [mixed graph](../geometry/particles.foil) on a device supporting
 64-bit integers and doubles. Wait for each installation.
@@ -370,6 +374,59 @@ Run `extras/mounts/geometry/device/check-typed .check/geometry-eden`.
 The example uses two named pointers to a cycle and an array of nested
 samples in each node. With Slang 2026.23.1, indexing an array of
 recursive pointers in the draw stage triggered a compiler assertion.
+
+### Editing a shared field
+
+The material example gives every particle a pointer to a shared surface.
+The surface points to a finish at `/sim/materials/bronze`, generation 1.
+Build the million-record producer and exercise both draw paths on Linux.
+
+```sh
+device=extras/mounts/geometry/device
+GOO_EDEN=1 PARTICLE_ENTRY=particles/million "$device/check" .check/million
+"$device/check-material" .check/million
+```
+
+In the live simulation's Eden session, install the material once. Wait
+until the active revision matches the request before issuing the next
+edit. Each call to `shared/read` below takes the latest revision. An
+editor should retain the snapshot it originally displayed for optimistic
+concurrency control.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "material")
+(live/inspect eden live/spiral).active.leaves
+(live/write eden (shared/read eden live/spiral.name) particles/coating "roughness" 1063256064)
+(live/inspect eden live/spiral).active.usage
+(live/write eden (shared/read eden live/spiral.name) particles/coating "roughness" 1040187392)
+```
+
+The arguments are the binary32 bits for 0.875 and 0.125. The Slang
+packing pass binds each eligible field to a Foil initializer index and a
+device byte range. Foil pins the resulting operations at installation.
+Here roughness is first in the initializer and second in Slang. Its
+offset is 4. A write sends a numeric edit to the render thread, which
+checks the installed range, stages the bytes in an existing frame slot
+and enqueues a single copy between earlier and later readers. The actor
+adopts the new immutable initializer on acceptance so a restarted
+producer gets the edited value. Existing draws keep their original
+contents. The result reports submission, not GPU completion.
+
+Use non-pointer leaves with a four-byte aligned offset and a size that
+is a multiple of four up to 256 bytes. Nested fields and indexed paths
+use the same names as the typed initializer. Missing, ambiguous, stale
+node, unchanged and oversized writes return 422. A stale binding or
+revision, or a conflicting installation, returns 409. A 202 reserves a
+revision. Use `live/network` for topology or allocation changes.
+
+`active.usage` reports a snapshot at handoff. `root_bytes` covers the
+dense record bank. `nodes` and `node_bytes` count active graph payloads.
+`heaps` and `reserved` cover the shared node pool including outstanding
+retirements. `writes`, `transferred` and `last_bytes` describe field
+copies only. `migrations` counts graph transfers. `compiles` and `builds`
+count stage compilation calls and pipeline builds on the inspected
+binding. The byte counts exclude command traffic, validation readbacks,
+cache lines and normal simulation work.
 
 ### Mixed precision
 

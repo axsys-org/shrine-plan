@@ -1,6 +1,7 @@
 // Optional compiler for a trusted local Eden session. Only the passive inbox
 // sees PLAN values. The compiler owns strings, never roots or actor heaps.
 #include "plan.hpp"
+#include "live-data.hpp"
 #include "petafab/live.h"
 #include "shader_compiler.hpp"
 #include <array>
@@ -307,11 +308,17 @@ Layout* structure(Variant& v,const char* name) {
 
 // Copy only PLAN data on the actor thread. Resolve field names on the
 // compiler worker, against the same ABI checked for both pipeline stages.
+struct Leaf {
+    uint32 spec,group,node,word,offset,bytes;
+};
 struct Images {
+    std::vector<Leaf> leaves;
     struct Node {
         uint32 previous;
         std::string kind;
-        std::map<std::string,std::string> fields;
+        struct Initial { std::string bits; uint32 index; };
+        std::map<std::string,Initial> fields;
+        std::vector<Leaf> writable;
         std::map<std::string,uint32> links;
         std::vector<uint32> words,edges;
         std::vector<unsigned char> bytes;
@@ -329,7 +336,7 @@ struct Images {
             auto names=goo_at(shape,1),refs=goo_at(shape,2);
             if (goo_count(names)!=goo_count(values) || goo_count(refs)!=goo_count(targets)) return false;
             for (unsigned i=0;i<goo_count(names);++i)
-                if (!fields.emplace(text(goo_at(names,i)),text(goo_at(values,i))).second) return false;
+                if (!fields.emplace(text(goo_at(names,i)),Initial{text(goo_at(values,i)),i}).second) return false;
             for (unsigned i=0;i<goo_count(refs);++i)
                 if (!links.emplace(text(goo_at(refs,i)),uint32(goo_at(targets,i))).second) return false;
             return true;
@@ -377,15 +384,18 @@ struct Images {
                     return true;
                 }
                 // Only an explicit zero may stand in for a pointer.
-                if (!fields.contains(path) || !fields.at(path).empty()) return false;
+                if (!fields.contains(path) || !fields.at(path).bits.empty()) return false;
             } else if (!m.children.empty()) {
                 for (auto& child:m.children)
                     if (!write(child,path.empty()?child.name:path+"."+child.name,at+child.offset,nodes)) return false;
                 return true;
             }
             auto it=fields.find(path);
-            if (it==fields.end() || it->second.size()>m.size || !m.size) return false;
-            memcpy(bytes.data()+at,it->second.data(),it->second.size());
+            if (it==fields.end() || it->second.bits.size()>m.size || !m.size) return false;
+            auto& value=it->second;
+            memcpy(bytes.data()+at,value.bits.data(),value.bits.size());
+            if (m.children.empty() && !m.addresses && !((at|m.size)%4) && m.size<=256)
+                writable.push_back({0,0,0,value.index,uint32(at),uint32(m.size)});
             fields.erase(it);
             return true;
         }
@@ -433,12 +443,19 @@ struct Images {
                     n.bytes.resize(type.stride);
                     if (!n.write(type,"",0,nodes) || !n.fields.empty() || !n.links.empty()) return false;
                 }
+                for (auto l:n.writable)
+                    leaves.push_back({uint32(i),uint32(groups.size()),j,l.word,l.offset,l.bytes});
                 image.blocks.push_back({n.previous,{n.bytes.data(),n.bytes.size()},n.pointers});
             }
             groups.push_back({image.source,image.blocks});
         }
         return true;
     }
+};
+struct Delta {
+    bool present=false;
+    Value key=0,group=0,node=0,offset=0,width=0;
+    std::string bits;
 };
 struct Job {
     Value generation=0,revision=0;
@@ -449,6 +466,7 @@ struct Job {
     Images images{};
 };
 struct Candidate {
+    Delta delta;
     Value revision=0;
     gpu::PSO *pso=nullptr,*consumer=nullptr,*transfer=nullptr;
     const char* status="failed";
@@ -512,7 +530,9 @@ struct Compiler {
     std::atomic<bool> reporting=false;
     std::atomic<bool> available=false;
     std::thread worker;
-    std::atomic<unsigned> built=0;
+    std::atomic<unsigned> built=0,compilations=0,builds=0;
+    std::vector<Leaf> leaves;
+    goo_live::Usage usage;
     unsigned discarded=0, accepted=0;
 
     Compiler(LiveShader& host,LiveShader::Build make):link(host),build(make) {}
@@ -539,6 +559,12 @@ struct Compiler {
         auto& c=*static_cast<Compiler*>(ctx);
         Job job{goo_at(v,0),goo_at(v,1),text(goo_at(v,2)),goo_at(v,3),schema(goo_at(v,4)),text(goo_at(v,5))};
         if (goo_count(v)>6) job.images.load(goo_at(v,6));
+        Delta d;
+        if (goo_count(v)>7) {
+            auto row=goo_at(v,7);
+            if (goo_count(row)==6)
+                d={true,goo_at(row,0),goo_at(row,1),goo_at(row,2),goo_at(row,3),goo_at(row,4),text(goo_at(row,5))};
+        }
         // Drop the publication root as soon as the owned copy is complete.
         goo_actor_next(c.actor,false);
         goo_actor_next(c.actor,false);
@@ -547,14 +573,21 @@ struct Compiler {
             if (!c.generation) c.generation=job.generation;
             if (c.generation!=job.generation || job.revision<=c.requested) return;
             c.requested=job.revision;
-            c.latest=std::move(job);
+            // Foil serializes writes behind the previous installation.
+            if (d.present) {
+                c.ready.revision=job.revision;
+                c.ready.delta=std::move(d);
+                c.available=true;
+            } else c.latest=std::move(job);
         }
-        c.cv.notify_one();
+        if (d.present) c.wake();
+        else c.cv.notify_one();
     }
 
     bool compile_stage(const std::string& source, Bytes& bytes, bool initial, unsigned part,
                        const Schema& expected,Reflection& info, Record* prior=nullptr) {
         if (source.find('\0')!=std::string::npos) return false;
+        ++compilations;
         const char* flags[]={"-I", LIVE_ATLAS, "-I", LIVE_API, "-I", LIVE_UTILITY};
         Request req{"live.slang",source.c_str(),part?fragment.c_str():entry.c_str(),part?SLANG_STAGE_FRAGMENT:stage,6,flags};
         if (prior) { req.entry="migrateMain"; req.stage=SLANG_STAGE_COMPUTE; }
@@ -680,6 +713,7 @@ struct Compiler {
             second=first;
             first={.code=data(fixedVertex),.entry_point="vertexMain"};
         }
+        ++builds;
         return build(pipeline,link.device,first,second,link.format);
     }
     bool compile(const std::string& source, Package& code, bool initial,const Schema& fields,Reflection& info) {
@@ -734,6 +768,7 @@ struct Compiler {
             if (!migrate && next.code==installed) { next.status="unchanged"; return true; }
         }
         if (migrate) {
+            ++builds;
             next.transfer=build({petafab::Pipeline::compute,0,0,0,128},link.device,
                 {.code=data(kernel),.entry_point="migrateMain",.threadgroup_size={128,1,1}},{},gpu::Format::undefined);
             if (!next.transfer) return false;
@@ -814,9 +849,23 @@ struct Compiler {
         goo_str(s,status,std::strlen(status));
         goo_nat(s,(installed[0].size()+installed[1].size())*sizeof(Bytes::value_type));
         goo_nat(s,layer);
-        active.push(s,threads);
+        if (!strcmp(status,"written")) {
+            // The actor retains the installed schema and its pinned writers.
+            goo_nat(s,0);
+            goo_nat(s,0);
+        } else {
+            active.push(s,threads);
+            for (auto l:leaves) {
+                for (auto n:{l.spec,l.group,l.node,l.word,l.offset,l.bytes}) goo_nat(s,n);
+                goo_wrap(s,0,6);
+            }
+            goo_wrap(s,0,leaves.size());
+        }
+        for (auto n:{usage.records,usage.root_bytes,usage.nodes,usage.node_bytes,usage.heaps,usage.reserved,
+                     usage.writes,usage.transferred,usage.last_bytes,usage.migrations}) goo_nat(s,n);
+        goo_nat(s,compilations.load()); goo_nat(s,builds.load()); goo_wrap(s,0,12);
         reporting=true;
-        goo_actor_send(actor,5,[](void* ptr,Value) {
+        goo_actor_send(actor,7,[](void* ptr,Value) {
             auto& self=*static_cast<Compiler*>(ptr);
             self.reporting=false;
             self.wake();
@@ -831,6 +880,20 @@ struct Compiler {
         {
             std::unique_lock lock(c.mutex);
             if (c.ready.revision!=c.requested) return nullptr;
+            auto* device=static_cast<goo_live::Binding*>(c.link.owner);
+            auto& d=c.ready.delta;
+            if (d.present && device && d.key<c.leaves.size()) {
+                const auto& l=c.leaves[d.key];
+                if (d.group==l.group && d.node==l.node && d.offset==l.offset && d.width==l.bytes &&
+                    d.bits.size()<=l.bytes) {
+                    d.bits.resize(l.bytes,0);
+                    if (device->write(device->context,{l.group,l.node,l.offset,{d.bits.data(),l.bytes}})) {
+                        c.ready.status="written";
+                        c.usage=device->usage(device->context);
+                    }
+                }
+            }
+            bool transfer=c.ready.transfer;
             if (c.ready.transfer && (c.ready.pso || !strcmp(c.ready.status,"installed"))) {
                 auto& peer=*c.reader();
                 if (peer.reporting || peer.link.count==4) return nullptr;
@@ -853,6 +916,10 @@ struct Compiler {
                     ++peer.accepted;
                     coupled=&peer;
                 }
+            }
+            if (transfer && !strcmp(c.ready.status,"installed")) {
+                c.leaves=std::move(c.ready.images.leaves);
+                if (device) c.usage=device->usage(device->context);
             }
             item=std::exchange(c.ready,{});
             c.available=false;

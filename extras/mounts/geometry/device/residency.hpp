@@ -1,5 +1,7 @@
 #pragma once
 #include <NoGraphicsAPI/NoGraphicsAPI.hpp>
+#include <NoGraphicsAPIUtility/heap_allocator.hpp>
+#include <list>
 #include <map>
 #include <string>
 #include <vector>
@@ -18,6 +20,29 @@ struct Version {
     uint64 generation, revision;
 };
 
+// Stable page addresses. A range is returned only when its owning Storage
+// retires, including draws submitted before a graph was replaced.
+struct Page {
+    GpuHeap heap;
+    HeapAllocator allocator;
+    size_t live=0;
+    static constexpr uint64 size=64*1024;
+    explicit Page(GpuHeap h):heap(h),allocator(h.range,size/HeapAllocator::alignment) {}
+    ~Page() { destroy_gpu_heap(heap); }
+};
+struct Region {
+    GpuCpuRange<byte> range{};
+    const GpuHeapOwner* owner=nullptr;
+    Page* page=nullptr;
+    uint32 token=0;
+    void destroy() {
+        if (page) {
+            page->allocator.free(HeapAllocation<byte>{range,token});
+            --page->live;
+        } else if (owner) destroy_gpu_heap({range,owner});
+    }
+};
+
 struct Storage {
     GpuHeap buffer{};
     TextureHeap textures{};
@@ -28,7 +53,7 @@ struct Storage {
 
     // A generation owns the whole allocation set. Recursive GPU links are
     // borrows, so submitting just the root protects every reachable heap.
-    std::vector<GpuHeap> owned{};
+    std::vector<Region> owned{};
     uint64 bytes() const {
         uint64 total=buffer.range.size+textures.size;
         for (const auto& heap:owned) total+=heap.range.size;
@@ -36,7 +61,7 @@ struct Storage {
     }
 
     void destroy() {
-        for (auto& heap:owned) if (heap.owner) destroy_gpu_heap(heap);
+        for (auto& part:owned) part.destroy();
         if (sampled) destroy_texture_descriptor_heap(sampled);
         if (color) destroy_render_view(color);
         if (texture) destroy_texture(texture);
@@ -55,6 +80,7 @@ class Residency {
     };
     std::map<std::string,Binding> bindings;
     std::vector<Storage> retired;
+    std::list<Page> pages;
     uint64 submitted = 0;
 public:
     Device* const device;
@@ -70,6 +96,26 @@ public:
         destroy_timeline_semaphore(clock);
     }
 
+    Region allocate_node(uint64 bytes) {
+        auto take=[&](Page& page) -> Region {
+            auto block=page.allocator.allocate(bytes);
+            if (!block.range.size) return {};
+            ++page.live;
+            return {block.range,page.heap.owner,&page,block.token};
+        };
+        for (auto& page:pages)
+            if (auto region=take(page); region.owner) return region;
+        constexpr auto mask=HeapAllocator::alignment-1;
+        auto heap=create_gpu_heap(device,std::max(Page::size,(bytes+mask)&~mask));
+        if (!heap.owner) return {};
+        return take(pages.emplace_back(heap));
+    }
+    uint64 reserved() const {
+        uint64 bytes=0;
+        for (auto& page:pages) bytes+=page.heap.range.size;
+        return bytes;
+    }
+    size_t page_count() const { return pages.size(); }
     void wait(uint64 serial) const {
         if (serial) wait_timeline({clock,serial});
     }
@@ -110,6 +156,7 @@ public:
             if (i+1<retired.size()) retired[i] = std::move(retired.back());
             retired.pop_back();
         }
+        pages.remove_if([](const Page& page){return !page.live;});
         return retired.size();
     }
 

@@ -37,7 +37,8 @@
         (live/layer "repacked" (particles/graph ./true))
         (live/layer "canopy" (particles/canopy ./false))
         (live/layer "trimmed" (particles/canopy ./true))
-        (live/layer "typed" particles/typed)]
+        (live/layer "typed" particles/typed)
+        (live/layer "material" particles/coated)]
        particles/types
    + definition
      @ name=str pipeline=live/pipeline entry=str root=str source=str asset=str fragment=str bank=live/resource
@@ -96,8 +97,53 @@
      @ member=str type=str offset=nat bytes=nat stride=nat alignment=nat count=nat children=row[live/field]
    + reflection
      @ size=nat alignment=nat threads=row[nat] members=row[live/field] stride=nat fields=row[live/field]
+   ' The packing pass returns numeric leaves only. No pointer field is writable.
+   + leaf
+     @ spec=nat group=nat node=nat word=nat offset=nat bytes=nat
+   + usage
+     @ records=nat root_bytes=nat nodes=nat node_bytes=nat heaps=nat reserved=nat
+       writes=nat transferred=nat last_bytes=nat migrations=nat compiles=nat builds=nat
+   + idle
+     ^ live/usage
+     | live/usage 0 0 0 0 0 0 0 0 0 0 0 0
+   + change
+     @ id=arena/ref member=str bits=nat
+   + write
+     \ eden=compiler_services/session prior=shared/snapshot id=arena/ref member=str bits=nat
+     ^ shared/snapshot
+     = item=pail (live/change id member bits)
+     | shared/submit eden prior "write" item
+   + update
+     @ fields=row[records/spec] transfer=row[nat]
+   + writer
+     @ id=arena/ref member=str run=pin[{\ row[records/spec] nat ^ maybe[live/update]}]
+   + apply
+     \ key=nat leaf=live/leaf fields=row[records/spec] bits=nat
+     ^ maybe[live/update]
+     ? (gt (wid bits) leaf.bytes) ./none
+     = field fields.at(leaf.spec)
+       block field.blocks.at(leaf.node)
+     ? (eq block.words.at(leaf.word) bits) ./none
+     = node block.set_words(block.words.put_at(leaf.word bits))
+       spec field.set_blocks(field.blocks.put_at(leaf.node node))
+     | ./some (live/update fields.put_at(leaf.spec spec) [key leaf.group leaf.node leaf.offset leaf.bytes bits])
+   + specialize
+     \ fields=row[records/spec] leaves=row[live/leaf]
+     ^ row[live/writer]
+     | (row/range 0 leaves.len).map
+     \ i=nat
+     = leaf leaves.at(i)
+       block fields.at(leaf.spec).blocks.at(leaf.node)
+       run (\ fs=row[records/spec] bits=nat (live/apply i leaf fs bits))
+     | live/writer block.id block.shape.fields.at(leaf.word) (pin run)
+   + resolve
+     \ writers=row[live/writer] fields=row[records/spec] item=live/change
+     ^ maybe[live/update]
+     = hits writers.filter(\ w=live/writer (and (equal w.id item.id) (eq w.member item.member)))
+     ? (ne hits.len 1) ./none
+     | (unpin hits.at(0).run) fields item.bits
    + report
-     @ revision=nat status=str bytes=nat layer=nat layout=live/reflection
+     @ revision=nat status=str bytes=nat layer=nat layout=live/reflection leaves=row[live/leaf] usage=live/usage
    + inspection
      @ name=str slot=nat requested=nat pipeline=live/pipeline resource=str layers=row[str] active=live/report owners=row[path] nodes=row[row[arena/block]]
    + inspect
@@ -117,16 +163,24 @@
      = item=pail (live/graph nodes)
      | shared/submit eden prior "network" item
    + job
-     @ generation=nat revision=nat source=str layer=nat fields=row[records/spec] migration=str images=row[records/image]
+     @ generation=nat revision=nat source=str layer=nat fields=row[records/spec] migration=str images=row[records/image] delta=row[nat]
+   + empty_delta
+     ^ row[nat]
+     row[nat]/empty
    + plan
-     \ def=live/definition active=nat fields=row[records/spec] msg=shared/message
+     \ def=live/definition active=nat fields=row[records/spec] writers=row[live/writer] msg=shared/message
      ^ maybe[live/job]
      = vs def.bank.variants
        req msg.request
      ? (eq req.action "compile")
        ? (or (not req.value) (gt (wid req.value) 1048576)) ./none
-       | ./some (live/job req.slot req.revision.inc (str/from_atom req.value) active fields "" row[records/image]/empty)
+       | ./some (live/job req.slot req.revision.inc (str/from_atom req.value) active fields "" row[records/image]/empty live/empty_delta)
      ? (ne def.pipeline.stage "compute") ./none
+     ? (eq req.action "write")
+       < item=_ msg.body
+       > edit=live/change item ./none
+       < result=_ (live/resolve writers fields edit)
+       | ./some (live/job req.slot req.revision.inc "" active result.fields "" row[records/image]/empty result.transfer)
      ? (eq req.action "network")
        < item=_ msg.body
        > graph=live/graph item ./none
@@ -137,7 +191,7 @@
        = next fields.map(\ f=records/spec (? (selected f) f.set_blocks(blocks) f))
          migration (records/migrate def.bank.types fields next)
        ? (not migration.len) ./none
-       | ./some (live/job req.slot req.revision.inc "" active next migration (records/images fields next))
+       | ./some (live/job req.slot req.revision.inc "" active next migration (records/images fields next) live/empty_delta)
      ? (ne req.action "overlay") ./none
      = ids (row/range 0 vs.len).filter(\ i=nat (eq (str/to_atom vs.at(i).name) req.value))
      ? (ne ids.len 1) ./none
@@ -145,7 +199,7 @@
        variant vs.at(id)
        copy (records/migrate def.bank.types fields variant.fields)
      ? (or (eq id active) (not copy.len)) ./none
-     | ./some (live/job req.slot req.revision.inc variant.source id variant.fields copy (records/images fields variant.fields))
+     | ./some (live/job req.slot req.revision.inc variant.source id variant.fields copy (records/images fields variant.fields) live/empty_delta)
    + serve
      \ def=live/definition slot=nat ignored=nat
      ^ nat
@@ -158,46 +212,50 @@
        blank row[records/spec]/empty
        start=row[records/spec] (? variants.len variants.at(0).fields blank)
      ; (shared/publish host slot ./false def)
-     % requested=nat 0 active=live/report (live/report 0 "loading" 0 0 initial) status=str "loading"
-       fields=row[records/spec] start pending=row[records/spec] blank
+     % requested=nat 0 active=live/report (live/report 0 "loading" 0 0 initial row[live/leaf]/empty live/idle) status=str "loading"
+       fields=row[records/spec] start pending=row[records/spec] blank writers=row[live/writer] row[live/writer]/empty
      = ;{* raw=_ caps=_} (Recv[any] 0)
      ? (eq caps.len 0)
-       = r=live/report raw
+       = incoming=live/report raw
+         written (eq incoming.status "written")
+         r (? written active.set_revision(incoming.revision).set_status("installed").set_usage(incoming.usage) incoming)
          count (? (eq r.status "coupled") r.revision requested)
          accept (and (eq count r.revision) (eq r.status "installed"))
          current=row[records/spec] (? (eq r.status "coupled") variants.at(r.layer).fields (? (and accept (gt pending.len 0)) pending fields))
+         ;bound (? (and accept (and (not written) (gt pending.len 0))) (Snapshot[row[live/writer]] (live/specialize current r.leaves)) writers)
        ; (shared/publish host slot ./false r.revision)
-       | _ count (? (eq r.status "failed") active r) (? (eq count r.revision) r.status status) current (? (eq count r.revision) blank pending)
+       | _ count (? (eq r.status "failed") active r) (? (eq count r.revision) r.status status) current (? (eq count r.revision) blank pending) bound
      = msg=shared/message raw
        req msg.request
        reply caps.at(0)
      ? (eq req.action "stats")
        ; (shared/answer reply (actor/observe 0))
-       | _ requested active status fields pending
+       | _ requested active status fields pending writers
      ? (eq req.action "trim")
        ; (shared/answer reply (ActorTrim req.value))
-       | _ requested active status fields pending
+       | _ requested active status fields pending writers
      ? (eq req.action "layout")
        = names def.bank.variants.map(\ v=live/variant v.name)
          roots (records/allocations fields)
          nodes=row[row[arena/block]] (? (eq def.pipeline.stage "compute") roots.map(\ f=records/spec f.blocks) row[row[arena/block]]/empty)
        ; (shared/answer reply (live/inspection def.name slot requested def.pipeline def.bank.address names active
            roots.map(\ f=records/spec f.owner) nodes))
-       | _ requested active status fields pending
+       | _ requested active status fields pending writers
      = stale (or (ne req.slot slot) (ne req.revision requested))
        read (eq req.action "read")
-       change (or (eq req.action "overlay") (eq req.action "network"))
+       change (or (eq req.action "write") (or (eq req.action "overlay") (eq req.action "network")))
        busy (or (eq status "migrating") (and change (eq status "pending")))
-       job=maybe[live/job] (? (or read (or busy stale)) ./none (live/plan def active.layer fields msg))
+       job=maybe[live/job] (? (or read (or busy stale)) ./none (live/plan def active.layer fields writers msg))
        code=nat (? read 200 (? (or stale busy) 409 (? job.is_some 202 422)))
        next (? job.is_some requested.inc requested)
        label=str (? job.is_some (? change "migrating" "pending") status)
        summary (str/join " " [def.pipeline.stage def.entry label "installed" active.revision.show "bytes" active.bytes.show])
-       work job.fall((live/job 0 0 "" 0 blank "" row[records/image]/empty))
+       work job.fall((live/job 0 0 "" 0 blank "" row[records/image]/empty live/empty_delta))
        ;staged=row[records/spec] (? (and job.is_some change) (Snapshot[row[records/spec]] work.fields) pending)
-     ; (? job.is_some (shared/publish host slot ./true work) 0)
+       packet (? work.delta.len work.set_fields(blank) work)
+     ; (? job.is_some (shared/publish host slot ./true packet) 0)
      ; (shared/answer reply (shared/snapshot def.name slot next summary code))
-     | _ next active label fields staged
+     | _ next active label fields staged writers
    + route
      \ defs=row[live/definition] other={\ str nat nat ^ nat} name=str slot=nat ignored=nat
      ^ nat

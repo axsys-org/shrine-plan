@@ -530,23 +530,31 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
             stream.draw(right,cameras.step(1,"read"));
             return std::pair{pixels(*stream.gpu,left,a),pixels(*stream.gpu,right,b)};
         };
-        auto migrate=[&](const char* expression) {
+        const bool inPlace=relocate && !std::strcmp(edits[3],"--write");
+        auto migrate=[&](const char* expression,bool write=false) {
             auto prior=stream.last;
             auto next=prior.version;
-            ++next.generation;
-            check(eval(expression)=="202","migration request");
+            if (!write) ++next.generation;
+            auto before=stream.gpu->usage(prior);
+            auto counter=[&](const char* field) {
+                auto expr=std::string("(live/inspect eden live/spiral).active.usage.")+field;
+                return std::stoull(eval(expr.c_str()));
+            };
+            auto compiles=write?counter("compiles"):0,builds=write?counter("builds"):0;
             // Leave an old draw waiting on a real queue dependency during
             // installation. Force both collectors before letting it run.
             auto* storage=cache.resolve(prior.version);
+            auto root=storage->buffer.range.gpu;
             auto bytes=storage->bytes();
             auto count=storage->owned.size();
-            std::vector<const GpuHeapOwner*> owners;
-            for (const auto& heap:storage->owned) owners.push_back(heap.owner);
+            std::vector<const void*> owners;
+            for (const auto& heap:storage->owned) owners.push_back(heap.range.gpu);
             std::vector<byte> reference;
             if (count) {
                 stream.draw(left,cameras.step(0,"read"));
                 reference=stream.gpu->read(left.surface,uint64(left.side)*left.side*4);
             }
+            check(eval(expression)=="202","edit request");
             auto* gate=count?create_timeline_semaphore(device):nullptr;
             check(!count || gate,"migration gate");
             try {
@@ -557,6 +565,7 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
                                                    prior.version.revision,cameras.step(0,"read"));
                     check(packet && stream.gpu->issue(*packet,&left,{gate,1}),"gated draw");
                 }
+                auto submitted=storage->last;
                 auto end=steady_clock::now()+10s;
                 while (!stream.update(shader)) {
                     stream.gpu->update_draw(draw);
@@ -565,15 +574,23 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
                 }
                 if (gate) {
                     goo_runtime_collect(app.get());
-                    size_t retained=0;
-                    for (const auto& heap:cache.resolve(next)->owned)
-                        if (std::find(owners.begin(),owners.end(),heap.owner)!=owners.end()) {
-                            bytes-=heap.range.size;
-                            ++retained;
-                        }
-                    check(cache.collect()==1 && cache.deferred().waiting.bytes==bytes,"early graph release");
-                    printf("GC with blocked draw: %zu retained, %zu retired + root, %llu bytes pending\n",
-                           retained,count-retained,(unsigned long long)bytes);
+                    if (write) {
+                        check(cache.resolve(next)==storage && storage->buffer.range.gpu==root &&
+                              storage->last==submitted+1 && storage->owned.size()==owners.size() &&
+                              cache.collect()==0,"write replaced storage");
+                        for (size_t j=0;j<owners.size();++j)
+                            check(owners[j]==storage->owned[j].range.gpu,"write moved an allocation");
+                    } else {
+                        size_t retained=0;
+                        for (const auto& heap:cache.resolve(next)->owned)
+                            if (std::find(owners.begin(),owners.end(),heap.range.gpu)!=owners.end()) {
+                                bytes-=heap.range.size;
+                                ++retained;
+                            }
+                        check(cache.collect()==1 && cache.deferred().waiting.bytes==bytes,"early graph release");
+                        printf("GC with blocked draw: %zu retained, %zu retired + root, %llu bytes pending\n",
+                               retained,count-retained,(unsigned long long)bytes);
+                    }
                 }
             } catch (...) {
                 if (gate) { signal_timeline({gate,1}); wait_idle(device); destroy_timeline_semaphore(gate); }
@@ -584,6 +601,20 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
                 auto pixels=stream.gpu->read(left.surface,reference.size());
                 destroy_timeline_semaphore(gate);
                 check(reference==pixels,"blocked reader changed after GC");
+            }
+            if (write) {
+                auto after=stream.gpu->usage(stream.last);
+                check(after.writes==before.writes+1 && after.transferred==before.transferred+4 &&
+                      after.last_bytes==4 && before.migrations==after.migrations &&
+                      before.heaps==after.heaps && before.reserved==after.reserved &&
+                      before.root_bytes==after.root_bytes && before.node_bytes==after.node_bytes,
+                      "unexpected write traffic");
+                check(counter("writes")==after.writes && counter("last_bytes")==after.last_bytes &&
+                      counter("transferred")==after.transferred && counter("compiles")==compiles &&
+                      counter("builds")==builds,"unexpected compiler activity or missing write");
+                printf("In-place edit: %llu bytes, %llu nodes, %llu backing heap(s), unchanged addresses, blocked draw preserved\n",
+                       (unsigned long long)after.last_bytes,(unsigned long long)after.nodes,(unsigned long long)after.heaps);
+                return;
             }
             check(!cache.resolve(prior.version) && !stream.gpu->issue(prior) &&
                   cache.resolve(next) && stream.last.count==prior.count,"migration generation fence");
@@ -608,7 +639,7 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
         auto edit=[&](bool reverse) {
             auto a=shader.installed,b=draw.installed;
             const char* inverse=edits[5]; // argv terminator for a layer-only round trip
-            migrate(reverse?(inverse?inverse:edits[0]):relocate);
+            migrate(reverse?(inverse?inverse:edits[0]):relocate,inPlace);
             if (inverse) check(a==shader.installed && b==draw.installed,"data edit replaced a pipeline");
         };
         if (relocate) {
@@ -651,7 +682,7 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
             advance();
             snapshot("moved-advanced");
             verify(*stream.gpu,cache,stream.last);
-            edit(true);
+            if (!inPlace) edit(true);
         }
         advance();
         checkExtension("advanced");
@@ -662,8 +693,27 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
         check(clock.control("pause",clock.read()).status==200,"pause replacement");
         stream.submit(cache,*first);
         checkExtension("fresh");
-        if (relocate) { advance(); checkExtension("fresh-advanced"); }
+        if (inPlace) {
+            // Exercise a real edit while simulation and both readers are active.
+            auto writes=stream.gpu->write_count();
+            auto generation=stream.last.version.generation;
+            check(clock.control("resume",clock.read()).status==200,"resume for live write");
+            frame();
+            check(eval(edits[5])=="202","running write rejected");
+            auto deadline=steady_clock::now()+10s;
+            do {
+                frame();
+                check(steady_clock::now()<deadline,"running write timeout");
+            } while (!stream.update(shader));
+            frame();
+            check(generation==stream.last.version.generation && stream.gpu->write_count()==writes+1,
+                  "running write changed the generation");
+            check(clock.control("pause",clock.read()).status==200,"stop after live write");
+            if (clock.read().pending) frame();
+            checkExtension("fresh-advanced");
+        } else if (relocate) { advance(); checkExtension("fresh-advanced"); }
         migrate(edits[1]);
+        check(cache.page_count()==0,"empty graph page retained");
         printf("Verified %u records at tick %llu: %u -> %u -> %u bytes, both views changed and reset, 32 ticks per layout and fresh producer\n",
                prior.count,(unsigned long long)prior.version.revision,prior.stride,stride,stream.last.stride);
     }
@@ -681,7 +731,8 @@ int main(int argc,char** argv) {
     printf("%s\n",get_device_caps(device).device_name);
     try {
 #ifdef LIVE_SHADER
-        const char* relocate=(argc==7 || argc==8) && !std::strcmp(argv[5],"--relocate") ? argv[6] : nullptr;
+        const char* relocate=((argc==7 || argc==8) && !std::strcmp(argv[5],"--relocate")) ||
+                             (argc==8 && !std::strcmp(argv[5],"--write")) ? argv[6] : nullptr;
         bool evolving=relocate || (argc==6 && !std::strcmp(argv[5],"--evolving"));
         if ((argc==5 || evolving) && !std::strcmp(argv[1],"--overlay")) reload(device,false,argv+2,evolving,relocate);
         else if ((argc==5 || evolving) && !std::strcmp(argv[1],"--overlay-mesh")) reload(device,true,argv+2,evolving,relocate);
