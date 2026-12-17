@@ -67,7 +67,7 @@ Foil runs these functions on symbolic inputs at publication. Slang compiles
 the resulting expressions into the atlas fragment shader. Palette, phase
 and stop are runtime data. Publish the package and shader together for
 release. During development, [Eden can replace a function live](../goo/README.md#edit-aurora-live).
-`goo_shader/publish` emits the full library. Preserve slot order and palettes
+`goo_shader/source` returns the full library. Preserve slot order and palettes
 so existing brushes keep their meaning. The quad supports 29 custom functions in addition to
 the three gradients. This path computes RGB within existing coverage.
 Texture reads, new render passes and arbitrary PLAN code are outside its scope.

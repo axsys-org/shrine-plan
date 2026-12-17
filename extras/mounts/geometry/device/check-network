@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Check pointer identity using integer arithmetic, including 64-bit addresses.
+set -euo pipefail
+export LC_ALL=C
+cd "${1:?supply an Eden device build directory}"
+for mode in overlay overlay-mesh; do
+    ./scene-check "--$mode" \
+        '(live/overlay eden (shared/read eden live/spiral.name) "canopy").status' \
+        '(live/overlay eden (shared/read eden live/spiral.name) "base").status' \
+        '(live/inspect eden live/spiral).nodes.at(0).len' --relocate \
+        '(live/network eden (shared/read eden live/spiral.name) (particles/grove ./true)).status' \
+        '(live/network eden (shared/read eden live/spiral.name) (particles/grove ./false)).status'
+    for file in changed moved returned seed moved-advanced advanced fresh fresh-advanced; do
+        count=35
+        if [[ $file == moved* ]]; then count=34; fi
+        for ((i=0;i<count;i++)); do
+            od -An -v -tu4 -w4096 "$file.$i.bin"
+        done | gawk -M -v n="$count" '
+            function ptr(i) {return $i+$(i+1)*4294967296}
+            function check(ok) {if(!ok) exit 1}
+            {
+                addr=ptr(1); degree=$7; size=$8; data=9+degree*2
+                check(addr && !(addr in used) && NF==data+size-1)
+                check(ptr(3)==addr+24 && ptr(5)==addr+24+degree*8)
+                id=$data
+                check(!(id in a)); used[addr]=1; a[id]=addr
+                for (i=0;i<degree;i++) edge[id,i]=ptr(9+2*i)
+                if (!id) check(degree==33 && size==1)
+                else if (id<=32) {
+                    check(degree==2 && size==id)
+                    for (i=0;i<size;i++) check($(data+i)==id+i)
+                } else if (id==35) check(!degree && size==3 && $(data+1)==36 && $(data+2)==37)
+                else check(degree==1 && size==1)
+            }
+            END {
+                check(NR==n && (0 in a))
+                for(i=1;i<=32;i++) check(a[i] && edge[0,i-1]==a[i] && edge[i,0]==a[1] && edge[i,1]==a[i])
+                if (n==35) check(a[33] && a[34] && edge[0,32]==a[33] && edge[33,0]==a[34] && edge[34,0]==a[33])
+                else check(a[35] && edge[0,32]==a[35])
+                for(i=0;i<=32;i++) print i,a[i]
+            }' > "$file.addresses"
+        root=$(head -1 "$file.addresses" | cut -d" " -f2)
+        od -An -v -tu4 -w32 "$file.bin" | gawk -M -v root="$root" -v file="$file" -v n="$count" '
+            {
+                key=(NR-1)%33+1
+                if (key==33 && n==34) key=35
+                if ($5+$6*4294967296!=root || $7!=(file~/advanced$|^fresh/ ? key : 0)) exit 1
+            }
+            END { if (NR!=100000) exit 1 }'
+        echo "$mode $file matched 100000 roots and $count independent heaps"
+    done
+    # Replacing the generation at path 32 invalidates its incoming pointers.
+    for pair in 'changed moved' 'moved returned' 'seed moved-advanced' 'moved-advanced advanced'; do
+        read -r a b <<<"$pair"
+        paste "$a.addresses" "$b.addresses" | awk '
+            $1!=$3 || (($1>0 && $1<32)!=($2==$4)) {exit 1}
+            END {if(NR!=33) exit 1}'
+    done
+    echo "$mode kept 31 addresses across every graph edit"
+done

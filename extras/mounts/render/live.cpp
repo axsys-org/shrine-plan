@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "finish.hpp"
 #include <SDL3/SDL.h>
 #include "sdl3_linux.hpp"
 #include <cmath>
@@ -57,6 +58,9 @@ static void play(Device* d,SDL_Window* w,LinuxWindow& native,char** paths) {
     auto packets=service.read();
     Live view(d);
     view.setup(paths[1],paths[2],paths[3],Format::bgra8_unorm);
+    LiveShader finish;
+    open_finish(finish,service,view,Format::bgra8_unorm);
+    check(text(goo_runtime_eval(service.app.get(),nullptr))=="ready","Eden startup");
     auto& moving=view.moving;
     auto& button=view.tiles[1].args;
     auto& ink=view.tiles[2].args;
@@ -100,7 +104,7 @@ static void play(Device* d,SDL_Window* w,LinuxWindow& native,char** paths) {
     for (;;) {
         SDL_Event e;
         if (!dirty && !moving) {
-            if (!SDL_WaitEvent(&e)) break;
+            if (!SDL_WaitEventTimeout(&e,50)) e.type=SDL_EVENT_FIRST;
         } else if (!SDL_PollEvent(&e)) e.type=SDL_EVENT_FIRST;
         do {
             if (e.type==SDL_EVENT_QUIT || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED) return;
@@ -163,6 +167,8 @@ static void play(Device* d,SDL_Window* w,LinuxWindow& native,char** paths) {
                 drag=-1;
             }
         } while (SDL_PollEvent(&e));
+        if(finish.poll(view.pso,{})) dirty=true;
+        if(service.changed()) { packets=service.read(); dirty=true; }
         auto now=SDL_GetTicksNS();
         if (moving) view.layout("tick",(now-last)/1000);
         last=now;

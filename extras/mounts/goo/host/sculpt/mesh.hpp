@@ -39,6 +39,7 @@ public:
     bool request(const std::string& directory, const std::string& command, unsigned id,
                  unsigned generation, unsigned revision);
     void inspect() { if (runtime) goo_runtime_poll(runtime.get()); }
+    GooRuntime* session(const std::string& directory) { start(directory); return runtime.get(); }
     unsigned inspectionWake() const { return local ? wake : wake + 1; }
     void observe(void* context, petafab::MeshProbe read) { device = context; probe = read; }
     std::string evaluate(const std::string& source);

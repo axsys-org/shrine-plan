@@ -7,7 +7,13 @@ export function sliderInset(k,n) {
 async function shader(device,name) {
     const res=await fetch('./'+name+'.wgsl');
     if (!res.ok) throw Error('Missing '+name+' shader: '+res.status);
-    const module=device.createShaderModule({label:'Goobase '+name,code:await res.text()});
+    const code=await res.text();
+    // A rejected edit must not reach the device-loss handler.
+    device.pushErrorScope('validation');
+    let module, result;
+    try { module=device.createShaderModule({label:'Goobase '+name,code}); }
+    finally { result=await device.popErrorScope(); }
+    if(result) throw Error(result.message);
     const errors=(await module.getCompilationInfo()).messages.filter(m=>m.type==='error');
     if (errors.length) throw Error(errors.map(e=>name+':'+e.lineNum+' '+e.message).join('\n'));
     return module;
@@ -111,9 +117,37 @@ async function configureWebGPU(canvas,device) {
     const context=canvas.getContext('webgpu'),format=navigator.gpu.getPreferredCanvasFormat();
     context.configure({device,format,alphaMode:'premultiplied',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
     const over={operation:'add',srcFactor:'one',dstFactor:'one-minus-src-alpha'};
-    const pipeline=await device.createRenderPipelineAsync({label:'Goobase atlas',layout:'auto',
-        vertex:{module:vert,entryPoint:'vertexMain'},fragment:{module:frag,entryPoint:'fragmentMain',
+    const preview=new URLSearchParams(location.search).has('live-shaders') &&
+        ['127.0.0.1','localhost'].includes(location.hostname);
+    // An explicit layout lets the new pipeline reuse all resident bind groups.
+    const layout=preview?device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({
+        entries:[{buffer:{type:'uniform'}},{buffer:{type:'read-only-storage'}},
+            {texture:{viewDimension:'2d-array'}},{sampler:{}},{texture:{}},{sampler:{}},
+            {texture:{sampleType:'uint'}}].map((entry,binding)=>({...entry,binding,
+                visibility:GPUShaderStage.FRAGMENT|(binding<2?GPUShaderStage.VERTEX:0)}))
+    })]}):'auto';
+    const build=fragment=>device.createRenderPipelineAsync({label:'Goobase atlas',layout,
+        vertex:{module:vert,entryPoint:'vertexMain'},fragment:{module:fragment,entryPoint:'fragmentMain',
             targets:[{format,blend:{color:over,alpha:over}}]}});
+    let pipeline=await build(frag), stream, revision=0;
+    function listen(redraw) {
+        if(!preview) return;
+        stream=new EventSource('/_shaders');
+        stream.onmessage=async event=>{
+            if(JSON.parse(event.data)!=='paints.frag.wgsl') return;
+            const ticket=++revision;
+            try {
+                const next=await build(await shader(device,'paints.frag'));
+                if(ticket!==revision) return;
+                pipeline=next;
+                delete canvas.dataset.shaderError;
+                canvas.dataset.shaderRevision=String(ticket);
+                redraw();
+            } catch(error) {
+                if(ticket===revision) canvas.dataset.shaderError=error.message;
+            }
+        };
+    }
     device.addEventListener('uncapturederror',event=>{
         canvas.dispatchEvent(new CustomEvent('goobase-device-lost',{detail:event.error}));
     });
@@ -139,7 +173,7 @@ async function configureWebGPU(canvas,device) {
         return {vertices:upload(vertices,GPUBufferUsage.VERTEX),normals:vertices.byteLength/2,
             indices:upload(indices,GPUBufferUsage.INDEX),count:indices.length};
     }
-    const paths=device.createTexture({size:slug?[1024,512]:[1,1],format:'rgba32uint',
+    const paths=device.createTexture({size:[1024,512],format:'rgba32uint',
         usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
     const pathView=paths.createView();
     const groups=new Map();
@@ -250,7 +284,8 @@ async function configureWebGPU(canvas,device) {
         },
         destroyTexture(resource) { resource.texture.destroy(); },
         submit,
-        destroy() { device.destroy(); }
+        listen,
+        destroy() { ++revision;stream?.close();device.destroy(); }
     };
 }
 
@@ -280,7 +315,7 @@ export async function createPainter(canvas, preference='auto') {
     }
     if (!device) {
         const {webglDevice}=await import('./gl.js');
-        device=await webglDevice(canvas,slug);
+        device=await webglDevice(canvas);
         canvas.dataset.renderer='webgl2';
     }
     const glyphs=await openText(device).catch(error=>{device.destroy();throw error;});
@@ -295,6 +330,7 @@ export async function createPainter(canvas, preference='auto') {
         bounds=[canvas.clientWidth,canvas.clientHeight];
         display.index(scene,ids,hits,...bounds);
     }
+    device.listen?.(schedule);
     window.addEventListener('online',schedule);
 
     function render() {
@@ -306,7 +342,7 @@ export async function createPainter(canvas, preference='auto') {
         if(canvas.width!==pw||canvas.height!==ph) {canvas.width=pw;canvas.height=ph;}
         if(width!==bounds[0]||height!==bounds[1]) index(scene,indices,targets);
         const frame=display.frame(model,patches,density,pw,ph);
-        if(slug) glyphs.publish();
+        glyphs.publish();
         const bg=rgb(scene.background,0xffffff);
         device.submit(frame,width,height,pw,ph,bg<0?[0,0,0,0]:[(bg>>16)/255,(bg>>8&255)/255,(bg&255)/255,1],glyphs.texture,images.blank);
         if(frame.animated) schedule();

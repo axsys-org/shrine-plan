@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Little-endian oracle for the recursive Foil fixture. The first eight bytes
+# of each allocation dump are its actual base address at submission.
+set -euo pipefail
+export LC_ALL=C
+cd "${1:?supply an Eden device build directory}"
+for mode in overlay overlay-mesh; do
+    ./scene-check "--$mode" \
+        '(live/overlay eden (shared/read eden live/spiral.name) "graph").status' \
+        '(live/overlay eden (shared/read eden live/spiral.name) "base").status' \
+        '(live/inspect eden live/spiral).active.layout.fields' --relocate \
+        '(live/overlay eden (shared/read eden live/spiral.name) "repacked").status'
+    seed=$(od -An -tu4 -N4 seed.bin)
+    for file in changed moved returned seed moved-advanced advanced fresh fresh-advanced; do
+        stride=16
+        front=$file.0.bin
+        back=$file.1.bin
+        if [[ $file == moved* ]]; then
+            stride=24
+            front=$file.1.bin
+            back=$file.0.bin
+        fi
+        for heap in "$front" "$back"; do
+            [[ $(stat -c %s "$heap") == $((8+100000*stride)) ]]
+        done
+        paste <(od -An -v -tu4 -w40 "$file.bin") \
+              <(od -An -v -tu4 -j8 -w"$stride" "$front") \
+              <(od -An -v -tu4 -j8 -w"$stride" "$back") |
+        awk -v file="$file" -v w="$stride" -v seed="$seed" \
+            -v front="$(od -An -tu4 -N8 "$front")" -v back="$(od -An -tu4 -N8 "$back")" '
+            # Compare differences, never round an absolute GPU address to a double.
+            function delta(k,base) { return ($(k+1)-base[2])*4294967296+($k-base[1]) }
+            BEGIN {
+                split(front,a); split(back,b)
+                if ((!a[1] && !a[2]) || (!b[1] && !b[2]) || (a[1]==b[1] && a[2]==b[2])) exit 1
+                f=w==16?5:9; g=w==16?7:5; proof=w==16?9:7
+                x=11+(w-16)/4; y=x+w/4
+            }
+            {
+                i=NR-1; j=NR%100000
+                ticks=file~/advanced$/ ? $1-(file~/^fresh/ ? 1 : seed) : 0
+                if (ticks<0 || (file~/advanced$/ && ticks<32)) exit 1
+                if (NF!=10+w/2 || delta(f,a)!=i*w || delta(g,b)!=i*w) exit 1
+                if (delta(x+2,b)!=i*w || delta(y+2,a)!=j*w) exit 1
+                if ($x!=NR || $y!=NR+100000 || $(x+1)!=ticks || $(y+1)!=ticks*2) exit 1
+                if (w==24 && ($11!=$x || $12!=4294967295-$x || $17!=$y || $18!=4294967295-$y)) exit 1
+                if ($proof!=(ticks ? 100000+2*(j+1)+ticks*3 : 0)) exit 1
+            }
+            END { if (NR!=100000) exit 1 }' || { echo "$mode $file failed" >&2; exit 1; }
+        if [[ $file == changed || $file == moved || $file == returned ]]; then
+            od -An -v -tu4 -w40 "$file.bin" | awk '{print $1,$2,$3,$4}' |
+                cmp - <(od -An -v -tu4 -w16 old.bin | awk '{print $1,$2,$3,$4}')
+        fi
+        echo "$mode $file matched 100000 roots and 200000 cyclic nodes"
+    done
+done

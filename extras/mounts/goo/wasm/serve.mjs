@@ -1,5 +1,5 @@
 // Serve the build directory. Input and component state live in the browser.
-import {createReadStream} from 'node:fs';
+import {createReadStream, existsSync, watch} from 'node:fs';
 import {realpath, stat} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
@@ -7,7 +7,7 @@ import {dirname, extname, resolve, sep} from 'node:path';
 
 const [directory, portText = '8767',option,grantFile] = process.argv.slice(2);
 if (!directory || !/^\d+$/.test(portText) || Number(portText) > 65535) {
-    throw new Error('Usage: node serve.mjs BUILD_DIRECTORY [PORT]');
+    throw new Error('Usage: node serve.mjs BUILD_DIRECTORY [PORT] [--shaders]');
 }
 const root = await realpath(directory);
 const types = {
@@ -35,6 +35,19 @@ const server = createServer(async (request, response) => {
     }
     try {
         const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+        if (option==='--shaders' && name==='/_shaders' && request.method==='GET') {
+            response.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-store'});
+            response.write(': ready\n\n');
+            const changed=(_,file)=>{
+                if (file?.endsWith('.wgsl') && existsSync(resolve(root,file)))
+                    response.write('data: '+JSON.stringify(file)+'\n\n');
+            };
+            const watcher=watch(root,changed);
+            watcher.on('error',()=>response.destroy());
+            response.on('close',()=>watcher.close());
+            changed(null,'paints.frag.wgsl');
+            return;
+        }
         const file = await realpath(resolve(root, '.' + (name === '/' ? '/index.html' : name)));
         if (!file.startsWith(root + sep)) {
             response.writeHead(404).end();

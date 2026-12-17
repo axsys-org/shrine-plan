@@ -38,6 +38,11 @@ struct Service {
         actor.reset(goo_actor_open(app.get(),"/materials/steel",nullptr,nullptr));
         check(bool(actor),"material actor");
     }
+    bool changed() {
+        if(!goo_actor_next(actor.get(),false)) return false;
+        while(goo_actor_next(actor.get(),false)) {}
+        return true;
+    }
     Packets read(const char* action="read",unsigned value=0,int visited=-1) {
         auto vm=goo_actor_begin(actor.get());
         goo_str(vm,action,strlen(action));
@@ -77,7 +82,9 @@ struct Root {
     void *triangles,*letters,*finish,*paths;
     uint32 kind,width,height,radius,first,end,hover,count;
     std::array<uint32,5> view;
+    uint32 pad[3]{};
 };
+static_assert(sizeof(Root)==96);
 struct Tile {
     Root args{};
     std::vector<float> stops;
@@ -160,11 +167,7 @@ struct Renderer {
         cache.wait(cache.submit_one(cmd,{&texture,&depth,&staging}));
         staging.destroy();
         assetWrites++;
-        auto v=Program::code("surface.vertex"),f=Program::code("surface.fragment");
-        pso=create_graphics_pso(device,{
-            .vertex={.code={v.data(),v.size()},.entry_point="vertexMain"},
-            .fragment={.code={f.data(),f.size()},.entry_point="fragmentMain"},
-            .color_targets={{.format=format}},.depth_format=Format::d32_float});
+        pso=Program::load(device,"surface.vertex",format);
         check(pso,"pipeline");
         check(plan && !goo_kernel_open(plan.get(),projection::bundle,sizeof(projection::bundle),projection::hash,6),"projection pin");
         curves.buffer=create_gpu_heap(device,PathStore::storage);

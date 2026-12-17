@@ -26,9 +26,17 @@ struct Storage {
     TextureDescriptorHeap* sampled = nullptr;
     uint64 last = 0;
 
-    uint64 bytes() const { return buffer.range.size + textures.size; }
+    // A generation owns the whole allocation set. Recursive GPU links are
+    // borrows, so submitting just the root protects every reachable heap.
+    std::vector<GpuHeap> owned{};
+    uint64 bytes() const {
+        uint64 total=buffer.range.size+textures.size;
+        for (const auto& heap:owned) total+=heap.range.size;
+        return total;
+    }
 
     void destroy() {
+        for (auto& heap:owned) if (heap.owner) destroy_gpu_heap(heap);
         if (sampled) destroy_texture_descriptor_heap(sampled);
         if (color) destroy_render_view(color);
         if (texture) destroy_texture(texture);
@@ -99,7 +107,7 @@ public:
         for (size_t i=0; i<retired.size();) {
             if (retired[i].last > complete) { ++i; continue; }
             retired[i].destroy();
-            retired[i] = retired.back();
+            if (i+1<retired.size()) retired[i] = std::move(retired.back());
             retired.pop_back();
         }
         return retired.size();
@@ -133,6 +141,17 @@ public:
         b.published = serial;
         b.revision = id.revision;
         return true;
+    }
+    // Swap storage only after enqueueing migration on the owning queue.
+    // Both allocations are marked by that submission, including the old read.
+    void replace(const Version& prior,const Version& next,Storage& fresh) {
+        auto* old=resolve(prior);
+        check(old && next.address==prior.address && next.generation==prior.generation+1 &&
+              next.revision==prior.revision && fresh.last==submitted && old->last==fresh.last,
+              "stale storage transition");
+        retire(*old);
+        auto& binding=bindings.at(prior.address);
+        binding={next.generation,next.revision,submitted,std::exchange(fresh,{})};
     }
     bool release(const Version& id) {
         auto* storage = resolve(id);

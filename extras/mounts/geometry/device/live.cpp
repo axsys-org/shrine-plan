@@ -1,5 +1,6 @@
 #include "scheduled.hpp"
 #include "composite.hpp"
+#include "reload.hpp"
 #include <SDL3/SDL.h>
 #include "sdl3_linux.hpp"
 #include <algorithm>
@@ -24,14 +25,15 @@ static bool surface_button(Compositor& paint,Target& target,unsigned view,SDL_Wi
                        pixel(event.x,width,target.extent.x),pixel(event.y,height,target.extent.y));
 }
 
-static void play(Device* device,Window (&windows)[2],bool eden,bool compose) {
+static void play(Device* device,Window (&windows)[2],bool eden,bool compose,bool mesh) {
     Residency cache(device);
     std::unique_ptr<Target> targets[2];
     std::unique_ptr<Target> sources[2];
     std::unique_ptr<Compositor> paint;
     if (compose) paint=std::make_unique<Compositor>(cache,Format::bgra8_unorm);
     auto app=open_runtime();
-    Scheduled simulation(app.get(),"simulation",240);
+    Scheduled simulation(app.get(),"simulation",240,mesh);
+    LiveShader draw,shader,composite;
     Kernel cameras(camera::bundle,sizeof(camera::bundle),camera::hash);
     auto& clock=simulation.clock;
     check(clock.control("resume",clock.read()).status==200,"clock start");
@@ -44,6 +46,9 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose) {
         return result;
     }};
     if (eden) {
+        attach(draw,device,app.get(),mesh?"program.mesh":"program.vertex",compose?Format::rgba8_unorm:Format::bgra8_unorm);
+        attach(shader,device,app.get(),"program.compute",Format::undefined,&draw);
+        if (compose) attach(composite,device,app.get(),"composite.vertex",Format::bgra8_unorm);
         goo_runtime_observe(app.get(),&probe,DeviceProbe::sample,nullptr);
         check(text(goo_runtime_eval(app.get(),nullptr))=="ready","Build with GOO_EDEN=1");
     }
@@ -55,6 +60,7 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose) {
         cameraStep(i,"anchor");
     }
     unsigned dirty=3;
+    const bool trace=SDL_getenv("PETAFAB_SHADER_TRACE")!=nullptr;
     bool done=false;
     while (!done && (windows[0].handle || windows[1].handle)) {
         if (eden) goo_runtime_poll(app.get());
@@ -114,6 +120,11 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose) {
             } else if (e.type==SDL_EVENT_WINDOW_EXPOSED) dirty|=1u<<i;
         }
         if (done || (!windows[0].handle && !windows[1].handle)) break;
+        if (shader.host && simulation.gpu) {
+            if (simulation.update(shader)) dirty=3;
+            if (simulation.gpu->update_draw(draw)) dirty=3;
+            if (paint && paint->update(composite)) dirty=3;
+        }
         if (auto tick=clock.take(std::chrono::milliseconds(dirty && simulation.gpu ? 0 : 1))) {
             simulation.submit(cache,*tick,compose?Format::rgba8_unorm:Format::bgra8_unorm);
             dirty=3;
@@ -140,6 +151,8 @@ static void play(Device* device,Window (&windows)[2],bool eden,bool compose) {
             }
         }
         cache.collect();
+        if (trace) fprintf(stderr,"Scene frame %llu %llu %u\n",(unsigned long long)serial,
+                           (unsigned long long)SDL_GetTicksNS(),shader.installed);
     }
     wait_idle(device);
 }
@@ -158,13 +171,14 @@ int main(int argc,char** argv) {
         }
         device=create_device({.window=&windows[0].native,.swapchain_format=Format::bgra8_unorm,.vsync=false}).device;
         check(device,"native device");
-        bool eden=false,compose=false;
+        bool eden=false,compose=false,mesh=false;
         for (int i=1;i<argc;++i) {
             if (!std::strcmp(argv[i],"--eden")) eden=true;
             else if (!std::strcmp(argv[i],"--compose")) compose=true;
-            else throw std::runtime_error("usage: scene-live [--eden] [--compose]");
+            else if (!std::strcmp(argv[i],"--mesh")) mesh=true;
+            else throw std::runtime_error("usage: scene-live [--eden] [--compose] [--mesh]");
         }
-        play(device,windows,eden,compose);
+        play(device,windows,eden,compose,mesh);
     } catch (const std::exception& err) {
         SDL_Log("%s",err.what());
         status=1;

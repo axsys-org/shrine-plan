@@ -40,7 +40,7 @@ function link(gl, vertex, fragment) {
     }
 }
 
-export async function webglDevice(canvas,slug) {
+export async function webglDevice(canvas) {
     const gl = canvas.getContext('webgl2', {
         alpha:true, premultipliedAlpha:true, antialias:false, depth:true, stencil:false,
     });
@@ -264,7 +264,7 @@ export async function webglDevice(canvas,slug) {
     const paths=texture(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
-    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32UI,slug?1024:1,slug?512:1);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32UI,1024,512);
     gl.activeTexture(gl.TEXTURE0);
     const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     return {

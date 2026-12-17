@@ -44,13 +44,11 @@ class Compositor {
         dst.layers=count;
     }
 public:
+    template<class Host> bool update(Host& host) {
+        return host.poll(pipeline,{cache.clock,last});
+    }
     Compositor(Residency& owner,Format format) : cache(owner) {
-        auto v=Program::code("composite.vertex"),f=Program::code("composite.fragment");
-        const BlendComponentState blend{.source=BlendFactor::one,.destination=BlendFactor::one_minus_source_alpha};
-        pipeline=create_graphics_pso(cache.device,{
-            .vertex={.code={v.data(),v.size()},.entry_point="vertexMain"},
-            .fragment={.code={f.data(),f.size()},.entry_point="fragmentMain"},
-            .color_targets={{.format=format,.blend={.enabled=true,.color=blend,.alpha=blend}}}});
+        pipeline=Program::load(cache.device,"composite.vertex",format);
         check(pipeline,"surface pipeline");
         sampler=create_sampler_descriptor_heap(cache.device,1);
         if (!sampler) { destroy_pso(pipeline); throw std::runtime_error("surface sampler"); }

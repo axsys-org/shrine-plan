@@ -2,6 +2,7 @@
 // member is copied into a DOM. Finish all reads before the next Enki call.
 namespace emitted {
 #include "../wasm/paint-source.h"
+#include "../wasm/icon-path.h"
 }
 struct Borrow {
     Value raw;

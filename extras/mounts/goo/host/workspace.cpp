@@ -1,6 +1,7 @@
 // Device and I/O side of goo_host. The evaluator runs on the renderer's
 // calling thread. Events and results stay in memory, including draft batches.
 #include "scene_items.hpp"
+#include "curve_path.hpp"
 #include "sculpt/mesh.hpp"
 #include "peer.hpp"
 #include <array>
@@ -1112,6 +1113,10 @@ extern "C" void *goo_application_open() {
     catch (const std::exception &e) { SDL_Log("%s", e.what()); return nullptr; }
 }
 extern "C" void goo_application_close(void *app) { delete static_cast<Models*>(app); }
+extern "C" void* goo_application_runtime(void* app) {
+    try { return static_cast<Models*>(app)->session(fs::path(SDL_getenv("GOO_WINDOW_DRIVER")).parent_path().string()); }
+    catch (const std::exception& e) { SDL_Log("%s", e.what()); return nullptr; }
+}
 extern "C" Uint32 goo_application_memory_v2(void *app, void *context, petafab::MeshProbe read) {
     auto& models = *static_cast<Models*>(app);
     models.observe(context, read);

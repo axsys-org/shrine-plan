@@ -2,10 +2,144 @@
 -* '/geometry/scene
 
  + particles
+   + fields
+     ^ row[records/spec]
+     [(records/field "updates" "uint" "0")
+      (records/field "x" "float" "0") (records/field "y" "float" "0") (records/field "z" "float" "0")]
+   + temperature
+     ^ records/spec
+     | records/field "temperature" "float" "float(i % 101u) * 0.01"
+   + heated
+     ^ row[records/spec]
+     = prior particles/fields
+     | prior.snoc(particles/temperature)
+   + identity
+     ^ records/spec
+     | records/field "id" "uint64_t" "(uint64_t(0x12345678u) << 32) | uint64_t(i + 1u)"
+   + precise
+     ^ row[records/spec]
+     = fields particles/heated
+     | fields.snoc(particles/identity).snoc((records/field "time" "double" "double(r.src[i].updates) / double(240)"))
+   + node
+     \ name=str extra=str
+     ^ str
+     | str/cat_all
+       ["struct " name " { " extra " uint key, visits; Ptr<" name "> next; }; "
+       name " make" name "(uint k, Ptr<" name "> edge) { "
+       name " n; " (? extra.len "n.extra=uint2(k,~k); " "")
+       "n.key=k; n.visits=0; n.next=edge; return n; } "]
+   + types
+     ^ str
+     | str/join str/nl
+       [records/branch
+        "struct Finish { uint pigment; float roughness; };"
+        "struct Surface { float gain; Ptr<Finish> coat; };"
+        "struct Dye { uint code; };"
+        "struct Stamp { uint tag; uint64_t id; double time; };"
+        "struct SampleNode { Stamp samples[2]; Ptr<SampleNode> next; Ptr<Dye> dye; };"
+        "struct Forest { uint bias; Ptr<SampleNode> first,second; };"
+        (records/header "Knot" [(records/field "tint" "float2" "") (records/field "key" "uint" "")])
+        (records/header "Trail" [(records/field "samples" "Knot[3]" "") (records/field "tag" "uint" "")])
+        (particles/node "Node" "")
+        (particles/node "WideNode" "uint2 extra;")
+        "Node carry(WideNode prior, Node fresh) { fresh.key=prior.key; fresh.visits=prior.visits; return fresh; }"
+        "WideNode carry(Node prior, WideNode fresh) { fresh.key=prior.key; fresh.visits=prior.visits; return fresh; }"
+        "Trail trailFor(uint i) {"
+        "    Trail t; t.tag=i+1u;"
+        "    [unroll] for(uint k=0;k<3;k++) {"
+        "        t.samples[k].tint=float2(float(k)*0.5, float(i%101u)*0.01);"
+        "        t.samples[k].key=i*3u+k+1u;"
+        "    }"
+        "    return t;"
+        "}"]
+   + reference
+     \ bank=str count=str
+     ^ str
+     | str/cat_all ["&" bank "[(i+1u)%" count "].trail.samples[i%3u]"]
+   + linked
+     \ shifted=bool
+     ^ row[records/spec]
+     = trail (records/field "trail" "Trail" "trailFor(i)")
+       link (records/relocate "link" "Ptr<Knot>" (particles/reference "r.dst" "r.count"))
+       proof (records/field "proof" "uint" "0u")
+       weights (records/field "weights" "float[3]" "float[3](1.0,0.5,0.25)")
+       fields particles/fields
+     | fields.weld((? shifted [link trail proof weights] [trail link proof]))
+   ' Two allocations form a single cycle. Repacking swaps their root
+   ' offsets and changes both node layouts while keeping their Shrine paths.
+   + graph
+     \ wide=bool
+     ^ row[records/spec]
+     = kind=str (? wide "WideNode" "Node")
+       front (records/owned "front" kind '/sim/spiral/front
+         (str/cat_all ["make" kind "(i+1u, &r.owned_back[i])"]) "carry")
+       back (records/owned "back" kind '/sim/spiral/back
+         (str/cat_all ["make" kind "(i+1u+r.count, &r.owned_front[(i+1u)%r.count])"]) "carry")
+       proof (records/field "proof" "uint" "0u")
+       fields particles/fields
+     | fields.weld((? wide [back proof front] [front back proof]))
+   ' Remove the only incoming link to a cycle, republish one path with
+   ' a new generation, and attach a leaf. Nodes 1..31 remain shared.
+   + grove
+     \ trim=bool
+     ^ row[arena/entry]
+     =   ref
+       \ i=nat
+       ^ arena/ref
+       | arena/ref ['sim 'spiral 'tree $u(i)] (? (and trim (eq i 32)) 2 1)
+     = keys (row/range 1 33)
+       roots keys.snoc((? trim 35 33))
+       head (arena/node (ref 0) [0] roots.map(ref))
+       pair [(arena/node (ref 33) [33] [(ref 34)]) (arena/node (ref 34) [34] [(ref 33)])]
+       leaf (arena/node (ref 35) [35 36 37] row[arena/ref]/empty)
+       shared=row[arena/entry] keys.map(\ i=nat (arena/node (ref i) (row/range i (add i i)) [(ref 1) (ref i)]))
+     | shared.cons(head).weld(pair).snoc(leaf)
+   + canopy
+     \ trim=bool
+     ^ row[records/spec]
+     = fields particles/fields
+     | fields.snoc((records/network "tree" (particles/grove trim))).snoc((records/field "proof" "uint" "0u"))
+   ' 0xfedcba9800000000 and one ULP above 1.0 in binary64.
+   + forest
+     \ edit=bool
+     ^ row[arena/entry]
+     = a (arena/ref '/sim/forest/a 1)
+       b (arena/ref '/sim/forest/b 1)
+       dye (arena/ref '/sim/forest/dye 1)
+       root (arena/ref '/sim/forest 1)
+       make
+         \ id=arena/ref other=arena/ref key=nat
+         | arena/typed id "SampleNode"
+           [(arena/value "samples[1].time" 4607182418800017409)
+            (arena/value "samples[0].id" (add 18364758542507835392 key))
+            (arena/value "samples[0].time" 4611686018427387905)
+            (arena/value "samples[0].tag" key)
+            (arena/value "samples[1].tag" 3)
+            (arena/value "samples[1].id" 18446744073709551615)]
+           [(arena/link "dye" dye) (arena/link "next" other)]
+     [(arena/typed root "Forest" [(arena/value "bias" 1)]
+         [(arena/link "second" b) (arena/link "first" a)])
+      (make a b (? edit 55 11)) (make b a 22)
+      (arena/typed dye "Dye" [(arena/value "code" 7)] row[arena/link]/empty)]
+   + typed
+     ^ row[records/spec]
+     = fields particles/fields
+     | fields.snoc((records/network "forest" (particles/forest ./false))).snoc((records/field "proof" "uint" "0u"))
+   + coating
+     ^ arena/ref
+     | arena/ref '/sim/materials/bronze 1
+   + coated
+     ^ row[records/spec]
+     = surface | arena/typed (arena/ref '/sim/materials/surface 1) "Surface"
+         [(arena/value "gain" 1065353216)] [(arena/link "coat" particles/coating)]
+       coat | arena/typed particles/coating "Finish"
+         [(arena/value "roughness" 1040187392) (arena/value "pigment" 135)] row[arena/link]/empty
+       fields particles/fields
+     | fields.snoc((records/network "surface" [surface coat]))
    + bank
-     \ generation=nat
+     \ generation=nat stride=nat
      ^ scene/resource
-     | scene/resource (scene/version '/sim/spiral/points generation 0) 100000 16
+     | scene/resource (scene/version '/sim/spiral/points generation 0) 100000 stride
    + compute
      \ bank=scene/resource
      ^ scene/dispatch
@@ -20,17 +154,29 @@
    + result
      @ state=maybe[scene/resource] output=maybe[scene/packet]
    + step
-     \ old=maybe[scene/resource] cmd=str generation=nat tick=nat yaw=nat selected=nat
+     \ old=maybe[scene/resource] cmd=str generation=nat tick=nat arg=nat selected=nat
      ^ particles/result
-     = bank old.fall((particles/bank generation))
+     | particles/run 100000 old cmd generation tick arg selected
+   + run
+     \ count=nat old=maybe[scene/resource] cmd=str generation=nat tick=nat arg=nat selected=nat
+     ^ particles/result
+     = bank old.fall((particles/bank generation arg).set_count(count))
        reject (particles/result old ./none)
      ? (eq generation 0) reject
+     ? (eq cmd "rebind")
+       = from old.fall((particles/bank generation.dec arg).set_count(count))
+       > {./some next=_} (scene/rebind from generation tick arg) reject
+       | particles/result (./some next) (./some (scene/compute (particles/compute next)))
      ? (ne bank.version.generation generation) reject
-     ? (eq cmd "draw")
+     ? (or (eq cmd "draw") (eq cmd "mesh"))
        ? (or (eq tick 0) (ne tick bank.version.revision)) reject
-       = call (particles/render bank (scene/view yaw yaw selected))
-       | particles/result old (./some (scene/render call))
-     ? (ne cmd "tick") reject
+       = call (particles/render bank (scene/view arg arg selected))
+         groups (div (add bank.count 7) 8)
+         columns (? (gt groups 65535) 65535 groups)
+         rows (div (add groups 65534) 65535)
+         draw (? (eq cmd "mesh") call.set_vertices(columns).set_instances(rows) call)
+       | particles/result old (./some (scene/render draw))
+     ? (or (ne cmd "tick") (not bank.stride)) reject
      > {./some next=_} (scene/advance bank bank.version tick) reject
      | particles/result (./some next) (./some (scene/compute (particles/compute next)))
    + program
@@ -39,25 +185,77 @@
      \ ignored=nat
      ^ particles/program
      | particles/program particles/step
-   + shader
+   + million
+     \ ignored=nat
+     ^ particles/program
+     | particles/program (particles/run 1000000)
+   + original
      ^ str
+     "(.7-.55*r)/root.hz"
+   + wire
+     \ wide=bool
+     ^ str
+     = ctor=str (? wide "makeWideNode" "makeNode")
+     | str/cat_all
+       ["    if (p.updates==0) { p.front[0]=" ctor "(i+1u,p.back); "
+        "p.back[0]=" ctor "(i+1u+root.count,root.data[(i+1u)%root.count].front); }"
+        " else { p.front->visits++; p.back->visits+=2u;"
+        " p.proof=p.front->next->next->key+p.back->next->next->key+p.front->visits+p.back->visits; }"
+        " root.data[i].proof=p.proof;"]
+   + source
+     \ speed=str fields=row[records/spec]
+     ^ str
+     =   has
+       \ key=str
+       ^ bool
+       | fields.any(\ f=records/spec (eq key f.member))
+     = heat (has "temperature")
+       precision (has "id")
+       linked (has "link")
+       shifted (has "weights")
+       graph (has "front")
+       tree (has "tree")
+       forest (has "forest")
+       coated (has "surface")
+       wide=bool fields.any(\ f=records/spec (eq f.kind "Ptr<WideNode>"))
      | str/join str/nl
        ["#include <NoGraphicsAPI/shader.slang>"
-        "struct Particle { uint updates; float x, y, z; };"
+        (? (or linked (or graph (or tree (or forest coated)))) particles/types "")
+        (records/header "Particle" fields)
         "struct Root { Particle* data; uint count, tick, hz, yaw, selection, pad; };"
         "GPU_ROOT(Root, root);"
+        (? forest (str/join str/nl
+          ["uint keyFor(Forest* f,uint i) {"
+           "    SampleNode* s=((i%2u)==0?f->first:f->second); Stamp a=s->samples[0], b=s->samples[1];"
+           "    if(uint(a.id>>32)!=0xfedcba98u || uint(a.id)!=a.tag || b.id!=~uint64_t(0)) return 0;"
+           "    if(!(a.time>double(2) && b.time>double(1))) return 0;"
+           "    return f->bias + a.tag + s->next->samples[0].tag + b.tag + s->dye->code;"
+           "}"]) "")
+        (? tree "uint keyFor(Branch* b,uint i) { if(b->degree==0) return 0; Branch* n=b->edges[i%b->degree]; if(n->size==0) return 0; return n->words[0]; }" "")
         "[numthreads(128,1,1)]"
         "void computeMain(uint3 tid : SV_DispatchThreadID) {"
         "    uint i=tid.x; if(i>=root.count) return;"
         "    Particle p=root.data[i];"
         "    float r=.045+.88*sqrt(frac(float(i)*.618034));"
         "    float a=(i%3)*2.094395+5*r+.35*sin(i*114.31);"
-        "    float step=(.7-.55*r)/root.hz;"
+        (str/cat_all ["    float step=" speed ";"])
         "    float2 prev=p.updates==0 ? r*float2(cos(a),sin(a)) : float2(p.x,p.z);"
         "    p.x=prev.x*cos(step)-prev.y*sin(step);"
         "    p.z=prev.y*cos(step)+prev.x*sin(step);"
         "    p.y=.115*sin(6*r+root.tick*.003)+.05*sin(i*23.32);"
-        "    p.updates++; root.data[i]=p;"
+        (? heat (str/cat_all ["    if (!p.updates) p.temperature=" particles/temperature.initial ";"]) "")
+        (? precision (str/cat_all ["    if (!p.updates) p.id=" particles/identity.initial "; p.time=double(p.updates + 1u) / double(root.hz);"]) "")
+        (? graph (particles/wire wide) "")
+        (? forest "    p.proof=keyFor(p.forest,i);" "")
+        (? tree "    p.proof=keyFor(p.tree,i);" "")
+        (? linked (str/cat_all [
+          "    if (p.updates==0) { root.data[i].trail=trailFor(i); root.data[i].link="
+          (particles/reference "root.data" "root.count") "; "
+          (? shifted "root.data[i].weights=float[3](1.0,0.5,0.25);" "")
+          " } else { root.data[i].proof=p.link->key; }"
+        ]) "")
+        (? (or graph linked) "    root.data[i].x=p.x; root.data[i].y=p.y; root.data[i].z=p.z; root.data[i].updates=p.updates+1u;"
+          "    p.updates++; root.data[i]=p;")
         "}"
         "struct Pixel { float4 clip : SV_Position; float3 rgb : TEXCOORD0; };"
         "Pixel vertexMain(uint v:SV_VertexID,uint i:SV_InstanceID) {"
@@ -66,7 +264,33 @@
         "    float2 corner=float2(v==1||v==3||v==4, v==2||v==4||v==5)*2-1;"
         "    bool picked=i+1==root.selection;"
         "    Pixel o; o.clip=float4(float2(q.x,.64*q.y+p.y)+corner*(picked?.018:.0024),.5,1);"
+        "#ifdef LIVE_SCALE"
+        "    o.clip.xy*=LIVE_SCALE;"
+        "#endif"
         "    o.rgb=picked?float3(1,.95,.2):lerp(float3(1,.45,.12),float3(.12,.55,1),length(q));"
+        (? heat "    if(!picked) o.rgb=lerp(float3(0.04,0.04,0.55),float3(1,0.22,0.03),p.temperature);" "")
+        (? precision "    if(!picked) o.rgb=lerp(o.rgb,float3(0.1,1.0,0.7),0.45*float(uint(p.id & uint64_t(7)))/7.0);" "")
+        (? linked "    if(!picked) o.rgb=float3(0.15+0.8*p.link->tint.x,0.9-0.6*p.link->tint.y,0.35+0.5*p.link->tint.y);" "")
+        (? graph "    if(!picked) o.rgb=float3(0.35+0.65*float(p.front->next->key%101u)*0.01,0.17,0.4+0.6*float(p.back->next->key%71u)/70.0);" "")
+        (? coated "    if(!picked) { Finish m=p.surface->coat[0]; float gloss=1.0-saturate(m.roughness); o.rgb=p.surface->gain*(float3(0.32,float(m.pigment)/512.0,0.1)+gloss*float3(0.63,0.41,0.22)); }" "")
+        (? forest "    if(!picked) o.rgb=float3(float(keyFor(p.forest,i))*0.01,0.95,0.1);" "")
+        (? tree "    if(!picked) { uint k=keyFor(p.tree,i); o.rgb=float3(0.05,0.25+0.7*float(k)/35.0,0.95); }" "")
+        (? wide "    if(!picked) o.rgb=o.rgb.gbr;" "")
+        (? shifted "    if(!picked) o.rgb*=p.weights[i%3u];" "")
         "    return o;"
         "}"
-        "float4 fragmentMain(Pixel input): SV_Target { return float4(input.rgb,1); }"]
+        "float4 fragmentMain(Pixel input): SV_Target { return float4(input.rgb,1); }"
+        "[shader(""mesh"")] [outputtopology(""triangle"")] [numthreads(32,1,1)]"
+        "void meshMain(uint lane:SV_GroupIndex,uint3 group:SV_GroupID,out vertices Pixel vs[32],out indices uint3 tris[16]) {"
+        "    uint first=(group.x+65535u*group.y)*8, count=first<root.count?min(8u,root.count-first):0u;"
+        "    SetMeshOutputCounts(count*4,count*2);"
+        "    if(lane<count*4) vs[lane]=vertexMain((lane%4==3)?4:lane%4,first+lane/4);"
+        "    if(lane<count*2) tris[lane]=4*(lane/2)+((lane%2==0)?uint3(0,1,2):uint3(1,3,2));"
+        "}"]
+   + kernel
+     \ speed=str
+     ^ str
+     | particles/source speed particles/fields
+   + shader
+     ^ str
+     | particles/kernel particles/original

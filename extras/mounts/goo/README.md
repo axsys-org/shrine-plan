@@ -649,42 +649,51 @@ display format. Browser builds also need the matching text WASM and shaders.
 
 #### Edit Aurora live
 
-On Linux, run `extras/mounts/goo/bin/petafab-gallery --paint-repl` from
-the Shrine root. This starts the native gallery on Effects and an Eden
-console with the `goo-paint` mount. Enter one expression at a time.
+On Linux, run `extras/mounts/goo/bin/petafab-gallery --paint-repl` from the
+Shrine root. Select some letters in Prism. When the terminal prints
+`Shader ready`, try these Eden expressions one at a time.
 
 ```foil
-(aurora/live (\ p=goo_shader/pixel p.a))
-(aurora/live (\ p=goo_shader/pixel (goo_shader/mix p.c p.b p.x)))
-(aurora/live aurora/original)
+(shared/discover eden)
+(live/paint eden (\ p=goo_shader/pixel p.a))
+(live/paint eden (\ p=goo_shader/pixel (goo_shader/mix p.c p.b p.x)))
+(shared/read eden "/shaders/aurora")
+(live/reset eden live/ink)
 ```
 
-The first paints Prism, Animate and the backdrop mint. The second blends
-pink into violet across each surface. The third restores motion when
-Animate is active. Select some letters before a swap to see the selection
-survive. Eden returns `0` when it emits the source. Wait for
-`Paint installed.` before checking the result. Compilation errors leave
-the previous paint active. Closing the gallery or exiting Eden ends the
-session. Edit [aurora.foil](../goo-paint/aurora.foil) to keep a change.
+The first edit paints the word, Animate button and backdrop mint. The
+second blends pink into violet. Reset restores the original wave. Selection,
+phase and camera state survive the swap. An accepted edit returns 202.
+Wait for `installed` or read the binding to confirm installation.
+Use trusted local shaders only. See [live replacement](../render/README.md#live-shader-replacement)
+for the contract, diagnostics and compute example. The ordinary native
+`--eden` gallery also exposes the shader.
 
-Use trusted local expressions only. The [launcher](host/live-paint) builds
-the [live compiler](host/paint-slang.cpp) on first use. It shares
-`tools/shader_compiler.hpp` in the NoGraphicsAPI checkout with the Vulkan
-compiler that CMake builds for [offline packages](host/build-workspace).
-Both use C++20, the Slang SDK and the SPIRV-Tools development libraries.
-The offline tool also links the optimizer. Neither shader path requires Python.
-Set `PETAFAB_ROOT` to the companion checkout and `SLANG_SDK` to the SDK root
-if the live launcher cannot infer them.
+#### Mirror Aurora to WebGPU
 
-`goo_shader/publish` emits a complete Slang module through Eden’s
-diagnostic stream. The bridge calls libslang directly with separate warm
-sessions for the descriptor heap and buffer variants. It validates both
-in memory and atomically publishes one NGAS package in a private directory.
-The timings printed by the bridge end before pipeline installation.
-Live edits reuse the compiler process.
-The renderer creates a pipeline on a worker, waits for each window’s last
-use of the old pipeline and swaps both views together. Ordinary launches
-have no watcher. This console and the model console (`--eden`) each own stdin.
+Run these in separate terminals from the Shrine checkout. Start the site
+first so the output directory exists. Use a private development build.
+
+```sh
+extras/mounts/goo/bin/petafab-wasm --site .check/preview --shaders
+```
+
+```sh
+PETAFAB_WEBGPU_DIR="$PWD/.check/preview" extras/mounts/goo/bin/petafab-gallery --paint-repl
+```
+
+Open [the Effects page](http://127.0.0.1:8767/?page=effects&renderer=webgpu&live-shaders)
+and enter the same expressions in the native terminal. The worker emits
+`paints.frag.wgsl` after native acceptance. The loopback server signals the
+browser on atomic replacement. WebGPU builds the new pipeline asynchronously
+against the resident layout and redraws the current scene. A browser failure
+keeps the last working pipeline. The canvas exposes `data-shader-error` and
+a local `data-shader-revision` counter. Eden reports native installation,
+which can precede browser acceptance. The preview serves no write endpoint.
+
+This bridge covers the gallery atlas fragment stage. It requires the local
+Slang host. Standalone WASM builds, WebGL and unrelated native scene passes
+do not participate in the preview.
 
 ### Material Lab
 
@@ -1603,7 +1612,10 @@ Palette and direction changes leave the section graph mounted.
 Its navigation depends on toolbar wrapping and sidebar width. Each
 visible settings row can reuse local controls while its description
 keeps the same line breaks. A height change updates the viewport.
-The atlas icons keep their own crops so scrolling can reveal them later.
+Below 420 px of section width, **Browse settings** switches between the
+directory and the active page. Choosing a destination returns to the detail
+pane. The disclosure state lives with the other page disclosures. The
+splitter and the hidden pane have no hit targets in this layout.
 Inspect `/gov/goo/settings/toolbar`, `/gov/goo/settings/navigation`,
 the children of `/gov/goo/settings/field` and `/sys/goo/transform` in Eden.
 
@@ -1973,6 +1985,87 @@ For a diagnostic capture, pass `--trace FILE` to log every event and scene. For 
 The optional [Node companion](wasm/native-reference.mjs) receives the selected page and content width through a one-way pipe. Each window handles its own input. Use `--reference PATH` or `--component-reference PATH` to override the Rust binaries. `--reference-base-root` enables comparison with the upstream window-level actions. [Catalog records](gallery/component-catalog.json) map styled slugs to upstream names.
 
 The [Base inventory](../../design/goo-gpui-base-inventory.md) lists the comparison targets. Passing the route sweep checks that a story exists and has prepared content. Visual appearance, focus, accessibility and effects need their own checks. Portions of the showcase and fixtures are adapted from Longbridge GPUI Kit under the [Apache 2.0 license](gallery/LICENSE-gpui-kit).
+
+### Corners, spacing and icon geometry
+
+On a **Styled** page, select **Radii** beside **Inspect**. Drag **Chip**,
+**Control**, **Panel** or **Overlay** from 0 to 32 px. Changes appear as you
+drag. The controls occupy the title area so the example stays in place.
+Try **Icon** for buttons and panels, then **Combobox** for removable badges
+and the popup. Select **Radii** again to hide the controls without losing
+the values. **Reset** restores the four defaults. **Theme → Options** still
+offers presets that set all four together.
+
+The [theme session](theme_preferences.foil) keeps the values as you move
+between stories in the same window. Base examples and shapes with an
+explicit, untagged radius keep their original corners. The
+[skin](skin.foil) resolves local, application and default values through
+Shrine properties. Use `goo_style/radii` in chip, control, panel, overlay
+order. Zero is a real override. Local isolation restores the defaults,
+and removing that scope reveals the application values again.
+
+| Shrine property | Paint attribute | Default | Square | Tight | Soft |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `/radius/chip` | `goo_paint/chip` | 4 | 0 | 2 | 7 |
+| `/radius/control` | `goo_paint/control` | 6 | 0 | 3 | 11 |
+| `/radius/panel` | `goo_paint/panel` | 8 | 0 | 5 | 15 |
+| `/radius/overlay` | `goo_paint/overlay_corner` | 12 | 0 | 7 | 20 |
+
+Give a rounded surface a default radius and a role. For example, this
+surface uses the panel property when an override is active.
+
+```foil
+| goo_paint/box id bounds "#ffffff"
+    [(goo_paint/n "radius" (goo_style/standard).panel) goo_paint/panel]
+```
+
+Values are logical pixels, capped at 255 in the resolved skin. Paint
+invalidation uses the resolved values, palette and direction. Changing
+corners leaves measurement, placement and hit bounds intact. Untagged
+shapes such as circles and masks keep their literal radii. Base examples
+and isolated previews keep their own styling.
+
+Use the spacing and text sizes in [goo_style](../goo-paint/paint.foil)
+and `goo_type/baseline` for text in a control. For an accessory, pass
+the leading and trailing reserves to [goo_field/decorated](base_fields.foil).
+Keep the frame on the parent and the clear target separate. For a row of
+buttons, pass the widths from `goo_action/dimensions` to `goo_retain/packed`
+and draw with the same dimensions. [Icon](styled_icons.foil) also moves
+the menu and next section by the extra line height.
+
+[Action icons](styled_actions.foil) use local quadratic contours.
+[Foil](icon_paths.foil) validates each asset with `geometry/make`, pins
+it and emits its curves into the display header at publication. A frame
+carries a one-based resource index, bounds, clip and ink. Both drivers use
+[one decoder](wasm/icon-path.h). Each renderer appends Slug bands on first
+use, then reuses them at other sizes and colors. The text cache leaves
+space for 128 outlines and 16,384 band entries. Keep the generated bank
+within that allowance. Rotating loader textures have independent UVs.
+
+Rebuild both the native driver and the companion NoGraphicsAPI example
+when updating the display format. Rebuild both WASM modules together.
+Normal builds consume the checked-in contours. To change the set, edit
+the names in `styled_actions.foil` and run
+`scripts/build-action-icons /path/to/gpui-component` from this mount.
+This maintainer command uses Cargo, rsvg-convert and ImageMagick.
+
+### Capture the gallery
+
+Serve the built directory locally. In another shell, from this mount,
+run the following with Playwright available to Node.
+
+```sh
+node wasm/serve.mjs /path/to/site 8767
+# In another shell
+GOO_SCREENSHOTS=/tmp/goobase node wasm/test-gallery-visual.mjs /path/to/site
+```
+
+The test discovers the published routes, records the browser compositor
+at 1280 × 960 and 390 × 844, and checks for ink in the icon row and
+prefilled OTP group. Set `CHROMIUM`, `PLAYWRIGHT_PACKAGE`,
+`GOO_BROWSER_FLAGS` and `GOO_TEST_RENDERER` as in the other browser suites.
+The [Foil layout tests](styled_tests.foil) exercise 320 px wrapping,
+compact navigation and changes of corner style independently of rendering.
 
 ### Run the Foil checkbox locally
 

@@ -15,6 +15,7 @@ in runtime.overrideAttrs (_: {
     cp ${builtins.path { path = api; name = "text-api.h"; }} text-api.h
     cp ${builtins.path { path = (builtins.dirOf api) + "/display-plan.h"; name = "display-plan.h"; }} display-plan.h
     cp ${./paths.h} paths.h
+    cp ${./icon-path.h} icon-path.h
     cp ${./display-list.h} display-list.h
     cp ${include "display.h"} display.h
     cp ${include "text.h"} text.h

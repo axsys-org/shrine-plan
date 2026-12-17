@@ -1,5 +1,7 @@
 #pragma once
 #include "residency.hpp"
+#include "petafab/pipeline.h"
+#include <filesystem>
 #include <cstring>
 #include <fstream>
 
@@ -61,14 +63,72 @@ class Program {
     std::string shader;
     uint32 threads;
     PSO *compute, *graphics;
+    uint64 last_dispatch = 0, last_draw = 0;
+    bool mesh;
     struct Slot {
         CommandPool* pool;
         Storage root;
+        PSO* transient=nullptr;
     };
     Slot slots[8]{};
     unsigned cursor = 0;
+    struct Block {
+        uint32 previous;
+        struct Fixup { uint32 offset,target,addend; };
+        std::vector<byte> bytes;
+        std::vector<Fixup> pointers;
+    };
+    struct Allocation {
+        uint32 offset,stride;
+        size_t first;
+        std::vector<Block> blocks{};
+    };
+    std::vector<Allocation> layout;
+
+    // Allocate all destinations before wiring any edge. Reused heaps
+    // change owners only after the transaction is certain to submit.
+    bool allocate(Storage& storage,uint32 count,const std::vector<Allocation>& fields,Storage* old=nullptr) {
+        for (const auto& field:fields) {
+            if (field.blocks.empty()) {
+                auto heap=create_gpu_heap(device,uint64(count)*field.stride,MemoryType::gpu_only);
+                if (!heap.owner) { storage.destroy(); return false; }
+                storage.owned.push_back(heap);
+            }
+            for (const auto& block:field.blocks) {
+                if (old && block.previous) { storage.owned.emplace_back(); continue; }
+                auto heap=create_gpu_heap(device,block.bytes.size());
+                if (!heap.owner) { storage.destroy(); return false; }
+                storage.owned.push_back(heap);
+            }
+        }
+        for (const auto& field:fields) {
+            for (size_t i=0;i<field.blocks.size();++i) {
+                const auto& block=field.blocks[i];
+                if (old && block.previous)
+                    storage.owned[field.first+i]=std::exchange(old->owned[block.previous-1],{});
+            }
+            for (size_t i=0;i<field.blocks.size();++i) {
+                const auto& block=field.blocks[i];
+                if (old && block.previous) continue;
+                auto range=storage.owned[field.first+i].range;
+                memcpy(range.cpu,block.bytes.data(),block.bytes.size());
+                for (auto p:block.pointers) {
+                    auto target=storage.owned[field.first+p.target].range.gpu;
+                    auto address=reinterpret_cast<uintptr_t>(target)+p.addend;
+                    memcpy(range.cpu+p.offset,&address,sizeof address);
+                }
+            }
+        }
+        return true;
+    }
 
 public:
+    template<class Host> bool update(Host& host) {
+        return host.poll(compute,{cache.clock,last_dispatch});
+    }
+    template<class Host> bool update_draw(Host& host) {
+        return host.poll(graphics,{cache.clock,last_draw});
+    }
     static std::vector<char> code(const char* name) {
         std::ifstream file(name,std::ios::binary | std::ios::ate);
         check(file && file.tellg()>0,"shader package");
@@ -78,14 +138,28 @@ public:
         return bytes;
     }
 
-    Program(Residency& owner, const Packet& first, Format format=Format::rgba8_unorm)
-        : cache(owner), device(cache.device), shader(first.shader), threads(first.width) {
-        auto c = code("program.compute"), v = code("program.vertex"), f = code("program.fragment");
-        compute = create_compute_pso(device,{.code={c.data(),c.size()},.entry_point="computeMain",.threadgroup_size={threads,1,1}});
-        graphics = create_graphics_pso(device,{
-            .vertex={.code={v.data(),v.size()},.entry_point="vertexMain"},
-            .fragment={.code={f.data(),f.size()},.entry_point="fragmentMain"},
-            .color_targets={{.format=format}}});
+    static PSO* load(Device* device, const char* asset, Format format=Format::undefined) {
+        static constexpr petafab::PipelineBinding bindings[]={
+#include "live-bindings.h"
+        };
+        for (auto& b:bindings) if (!strcmp(asset,b.asset)) {
+            auto v=code(asset);
+            std::vector<char> f;
+            ShaderStage pixel{};
+            if (*b.pixel) {
+                f=code(std::filesystem::path(asset).replace_extension(".fragment").c_str());
+                pixel={.code={f.data(),f.size()},.entry_point=b.pixel};
+            }
+            return b.pipeline.create(device,{.code={v.data(),v.size()},.entry_point=b.entry,
+                .threadgroup_size={b.pipeline.width,1,1}},pixel,format);
+        }
+        throw std::runtime_error("unpublished pipeline");
+    }
+
+    Program(Residency& owner, const Packet& first, Format format=Format::rgba8_unorm,bool use_mesh=false)
+        : cache(owner), device(cache.device), shader(first.shader), threads(first.width),mesh(use_mesh) {
+        compute=load(device,"program.compute");
+        graphics=load(device,mesh?"program.mesh":"program.vertex",format);
         check(compute && graphics,"pipelines");
         for (auto& slot : slots) {
             slot.pool = create_command_pool(device);
@@ -97,6 +171,7 @@ public:
     ~Program() {
         for (auto& slot : slots) {
             cache.wait(slot.root.last);
+            if (slot.transient) destroy_pso(slot.transient);
             slot.root.destroy();
             destroy_command_pool(slot.pool);
         }
@@ -113,6 +188,7 @@ public:
     Slot& acquire() {
         Slot& slot = slots[cursor++ % std::size(slots)];
         cache.wait(slot.root.last);
+        if (slot.transient) destroy_pso(std::exchange(slot.transient,nullptr));
         reset_command_pool(slot.pool);
         return slot;
     }
@@ -125,9 +201,19 @@ public:
         const uint64 size = uint64(p.count)*p.stride;
         check(p.version.revision==1 && cache.mount(base,size),"stale generation");
         auto* bank = cache.resolve(base);
+        check(allocate(*bank,p.count,layout),"device graph allocation");
         Storage upload{.buffer=create_gpu_heap(device,size)};
         check(upload.buffer.owner,"initial upload");
         std::memset(upload.buffer.range.cpu,0,size);
+        // A new clock starts without a migration source. Seed only the
+        // owning pointers in the initial upload. The kernel wires its edges.
+        for (const auto& field:layout) {
+            auto offset=field.offset;
+            auto stride=field.blocks.empty()?field.stride:0;
+            auto address=reinterpret_cast<uintptr_t>(bank->owned[field.first].range.gpu);
+            for (size_t i=0;i<p.count;++i,address+=stride)
+                memcpy(upload.buffer.range.cpu+i*p.stride+offset,&address,sizeof address);
+        }
         auto& slot = acquire();
         auto cmd = begin_commands(slot.pool);
         copy_memory(cmd,gpu_range(upload.buffer),gpu_range(bank->buffer));
@@ -136,7 +222,99 @@ public:
         cache.retire(upload);
     }
 
-    bool issue(const Packet& p, Target* view=nullptr) {
+    template<class Host,class Transfer,class Rebind>
+    bool migrate(Host& consumer,const Transfer& tx,Packet& active,Rebind rebind) {
+        auto* old=cache.resolve(active.version);
+        if (!old || active.version.address!=tx.address || active.stride!=tx.before ||
+            !active.count || !tx.threads || !tx.after || (!tx.reader && tx.before!=tx.after) || !tx.kernel ||
+            old->buffer.range.size!=uint64(active.count)*tx.before) return false;
+        struct TransferRoot { void *src,*dst; uint32 count,pad[3]; };
+        static_assert(sizeof(TransferRoot)==32);
+        if (tx.images.size!=tx.owned.size) return false;
+        size_t total=0;
+        std::vector<bool> reused(old->owned.size());
+        std::vector<Allocation> fields;
+        fields.reserve(tx.owned.size);
+        for (size_t i=0;i<tx.owned.size;++i) {
+            auto [offset,stride]=tx.owned.data[i];
+            if (!stride || offset+sizeof(void*)>tx.after) return false;
+            const auto& image=tx.images.data[i];
+            if (image.source>layout.size()) return false;
+            auto& field=fields.emplace_back(Allocation{offset,stride,total});
+            total+=std::max<size_t>(1,image.blocks.size);
+            field.blocks.reserve(image.blocks.size);
+            for (size_t j=0;j<image.blocks.size;++j) {
+                const auto& block=image.blocks.data[j];
+                Block item{};
+                if (block.previous) {
+                    if (!image.source) return false;
+                    const auto& prior=layout[image.source-1];
+                    if (block.previous>prior.blocks.size()) return false;
+                    auto index=prior.first+block.previous-1;
+                    if (reused[index]) return false;
+                    reused[index]=true;
+                    item.previous=uint32(index+1);
+                }
+                if (!block.bytes.size) return false;
+                item.bytes.assign(block.bytes.data,block.bytes.data+block.bytes.size);
+                for (size_t k=0;k<block.pointers.size;++k) {
+                    auto p=block.pointers.data[k];
+                    if (size_t(p.offset)+sizeof(void*)>block.bytes.size || p.target>=image.blocks.size ||
+                        p.addend>image.blocks.data[p.target].bytes.size) return false;
+                    item.pointers.push_back({p.offset,p.target,p.addend});
+                }
+                // A retained pointer is valid only if its target kept the same allocation.
+                if (block.previous) {
+                    const auto& was=layout[image.source-1].blocks[block.previous-1];
+                    if (was.bytes!=item.bytes || was.pointers.size()!=item.pointers.size()) return false;
+                    for (size_t k=0;k<item.pointers.size();++k) {
+                        auto a=was.pointers[k],b=item.pointers[k];
+                        if (a.offset!=b.offset || a.addend!=b.addend ||
+                            image.blocks.data[b.target].previous!=a.target+1) return false;
+                    }
+                }
+                field.blocks.push_back(std::move(item));
+            }
+        }
+        auto next=rebind(active.version.generation+1,active.version.revision,tx.after);
+        if (!next || next->count!=active.count || next->stride!=tx.after || next->shader!=shader ||
+            next->version.address!=active.version.address || next->version.generation!=active.version.generation+1 ||
+            next->version.revision!=active.version.revision) return false;
+
+        auto& slot=acquire();
+        auto required=sizeof(TransferRoot)+sizeof(void*)*fields.size();
+        if (required>slot.root.buffer.range.size) {
+            auto buffer=create_gpu_heap(device,required);
+            if (!buffer.owner) return false;
+            slot.root.destroy();
+            slot.root.buffer=buffer;
+        }
+        Storage fresh{.buffer=create_gpu_heap(device,uint64(active.count)*tx.after,MemoryType::gpu_only)};
+        fresh.owned.reserve(total);
+        if (!fresh.buffer.owner || !allocate(fresh,active.count,fields,old)) return false;
+        const TransferRoot args{old->buffer.range.gpu,fresh.buffer.range.gpu,active.count,{}};
+        auto root=slot.root.buffer.range;
+        memcpy(root.cpu,&args,sizeof args);
+        for (size_t i=0;i<fields.size();++i)
+            memcpy(root.cpu+sizeof args+i*sizeof(void*),&fresh.owned[fields[i].first].range.gpu,sizeof(void*));
+        auto cmd=begin_commands(slot.pool);
+        auto readers=mesh?Stage::mesh:Stage::vertex;
+        barrier(cmd,readers|Stage::compute|Stage::transfer,Access::shader_read|Access::shader_write|Access::transfer_read,
+                Stage::compute,Access::shader_read|Access::shader_write);
+        bind_pso(cmd,tx.kernel);
+        dispatch(cmd,root.gpu,{1+(args.count-1)/tx.threads,1,1});
+        barrier(cmd,Stage::compute,Access::shader_write,readers|Stage::compute|Stage::transfer,
+                Access::shader_read|Access::shader_write|Access::transfer_read);
+        slot.transient=tx.kernel;
+        cache.submit_one(cmd,{old,&fresh,&slot.root});
+        cache.replace(active.version,next->version,fresh);
+        layout=std::move(fields);
+        active=std::move(*next);
+        if (tx.reader) consumer.adopt(graphics,tx.reader,{cache.clock,last_draw});
+        return true;
+    }
+
+    bool issue(const Packet& p, Target* view=nullptr,TimelinePoint gate={}) {
         auto required = p.version;
         if (!required.revision) return false;
         if (!view) --required.revision;
@@ -152,12 +330,14 @@ public:
         std::memcpy(root.cpu+sizeof pointer,p.arguments.data(),bytes);
         auto cmd = begin_commands(slot.pool);
         if (!view) {
-            barrier(cmd,Stage::vertex|Stage::compute|Stage::transfer,Access::shader_read|Access::shader_write|Access::transfer_read,
+            const auto reader=mesh ? Stage::mesh : Stage::vertex;
+            barrier(cmd,reader|Stage::compute|Stage::transfer,Access::shader_read|Access::shader_write|Access::transfer_read,
                     Stage::compute,Access::shader_read|Access::shader_write);
             bind_pso(cmd,compute);
             dispatch(cmd,root.gpu,{p.multiplicity,1,1});
-            barrier(cmd,Stage::compute,Access::shader_write,Stage::vertex|Stage::transfer,Access::shader_read|Access::transfer_read);
+            barrier(cmd,Stage::compute,Access::shader_write,reader|Stage::transfer,Access::shader_read|Access::transfer_read);
             auto serial = cache.submit_one(cmd,{bank,&slot.root});
+            last_dispatch=serial;
             check(cache.publish(p.version,serial),"publish after dispatch");
         } else {
             auto& surface = view->surface;
@@ -169,14 +349,15 @@ public:
                 set_viewport(cmd,{.x=(w-side)*.5f,.y=(h-side)*.5f,.width=side,.height=side});
             }
             bind_pso(cmd,graphics);
-            draw(cmd,root.gpu,p.width,p.multiplicity);
+            if (mesh) draw_meshlets(cmd,root.gpu,{p.width,p.multiplicity,1});
+            else draw(cmd,root.gpu,p.width,p.multiplicity);
             end_render_pass(cmd);
-            cache.submit_one(cmd,{bank,&slot.root,&surface},{},view->chain!=nullptr);
+            last_draw=cache.submit_one(cmd,{bank,&slot.root,&surface},gate,view->chain!=nullptr);
         }
         return true;
     }
 
-    std::vector<byte> read(Storage& storage, uint64 size) {
+    std::vector<byte> read(Storage& storage, uint64 size,const GpuHeap* part=nullptr) {
         auto& slot = acquire();
         auto dst = create_gpu_heap(device,size,MemoryType::readback);
         check(dst.owner,"readback");
@@ -184,7 +365,7 @@ public:
         if (storage.texture) {
             barrier(cmd,Stage::color_output,Access::color_write,Stage::transfer,Access::transfer_read);
             copy_texture_to_memory(cmd,storage.texture,gpu_range(dst));
-        } else copy_memory(cmd,gpu_range(storage.buffer),gpu_range(dst));
+        } else copy_memory(cmd,gpu_range(part?*part:storage.buffer),gpu_range(dst));
         barrier(cmd,Stage::transfer,Access::transfer_write,Stage::host,Access::host_read);
         cache.wait(cache.submit_one(cmd,{&storage,&slot.root}));
         std::vector<byte> bytes(dst.range.cpu,dst.range.cpu+size);

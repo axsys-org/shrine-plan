@@ -1,4 +1,7 @@
 #include "renderer.hpp"
+#ifdef LIVE_SHADER
+#include "finish.hpp"
+#endif
 
 struct TestService : Service {
     void eden(std::string action,unsigned n,int expected=200) {
@@ -179,6 +182,27 @@ static void test(Device* d,char** paths) {
         proof.apply(start,15);
         check(proof.blocks.size()==1 && proof.blocks.bytes_written()==16,"duplicated material");
         proof.save("initial.ppm");
+#ifdef LIVE_SHADER
+        check(SDL_Init(SDL_INIT_EVENTS),SDL_GetError());
+        LiveShader finish;
+        open_finish(finish,service,proof,Format::rgba8_unorm);
+        auto change=[&](const char* expr){
+            auto status=text(goo_runtime_eval(service.app.get(),expr));
+            check(status=="202",status.c_str());
+            auto deadline=SDL_GetTicks()+15000;
+            while(!finish.poll(proof.pso,{})) {
+                check(SDL_GetTicks()<deadline,"finish swap timeout");
+                SDL_Delay(1);
+            }
+            proof.render(0);
+            check(proof.assetWrites==2,"finish reuploaded geometry");
+        };
+        auto original=proof.tiles[0].pixels;
+        change(R"((live/define eden finishes/steel "LIVE_TINT" "0.1").status)");
+        check(original!=proof.tiles[0].pixels,"material pixels");
+        change("(live/reset eden finishes/steel).status");
+        check(original==proof.tiles[0].pixels,"material reset");
+#endif
         service.eden("roughness",720);
         auto shared=service.read();
         proof.apply(shared,15);

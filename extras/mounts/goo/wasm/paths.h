@@ -11,7 +11,9 @@ static constexpr unsigned pathBands=8;
 struct PathStore {
     static constexpr unsigned capacity=1024;
     std::vector<float4> data;
-    bool append(const CurvePath& path,float4 bounds,unsigned& first) {
+    bool append(const CurvePath& path,float4 bounds,unsigned& first,bool geometry=false) {
+        // Reserve 128 outlines and 16K band curves for non-font geometry.
+        const unsigned limit=1024*512-(geometry?0:128*2*pathBands+16384*2);
         first=data.size();
         data.resize(first+2*pathBands);
         for(unsigned axis=0;axis<2;++axis) {
@@ -20,7 +22,7 @@ struct PathStore {
             for(unsigned i=0;i<pathBands;++i) {
                 unsigned order[CurvePath::limit];
                 const unsigned n=band_order(path,axis,low+step*i-1.f/1024.f,low+step*(i+1)+1.f/1024.f,order);
-                if(data.size()+2*n>1024*512) {data.resize(first);return false;}
+                if(data.size()+2*n>limit) {data.resize(first);return false;}
                 data[first+axis*pathBands+i]={float(data.size()),float(n),0,0};
                 for(unsigned j=0;j<n;++j) {
                     const PathCurve& p=path.curves[order[j]];

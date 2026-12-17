@@ -11,6 +11,428 @@ The Linux build also includes **FORMA**, a liquid-glass studio. Its
 views and composites a draggable, refractive material editor over the main
 view. The [studio pin](studio.foil) includes the Slang effects.
 
+## Live shader replacement
+
+[Live bindings](live.foil) use the same Shrine actor and Eden session as
+the application. Declare an address, stage, entry point, root type, original
+Slang source, package filename and optional paired fragment in Foil. For
+example, a graphics binding uses the vertex package as its key.
+
+```foil
++ points
+  ^ live/definition
+  | live/definition "/sim/spiral/draw" (live/raster 1 ./false ./false) "vertexMain" "Root"
+    particles/shader "program.vertex" "fragmentMain" live/storage
+```
+
+Use one row of definitions for both `live/route` and the actor module's
+`shader_index` (`live/index bindings`). The [exporter](../goo/host/export.rvr)
+specializes that declaration into numeric pipeline records in `live-bindings.h`
+at publication, including for builds without the Eden compiler.
+Use unique addresses and basenames. See [finishes.foil](finishes.foil) for
+a second module with its own resources. Only mounted pipelines appear in
+`shared/discover`. A recipe specifies compute, vertex, mesh or a fragment
+with a fixed vertex stage, target count, optional depth, premultiplied
+blending and group width. The surface supplies its actual color format.
+The driver creates pipelines, submits commands and tracks last GPU uses.
+Depth uses D32 and color attachments share one format.
+
+| Host | Definition | Address |
+| --- | --- | --- |
+| [Gallery](../goo/README.md#edit-aurora-live) | `live/ink` | `/shaders/aurora` |
+| Particle update | `live/spiral` | `/sim/spiral/compute` |
+| Particle draw | `live/points` or `live/mesh` | `/sim/spiral/draw` or `/sim/spiral/mesh` |
+| Particle overlay | `live/composite` | `/interface/composite` |
+| Material viewer | `finishes/steel` | `/materials/steel/surface` |
+| Glass studio cameras | `finishes/capture` | `/scene/world/capture` |
+| Glass studio effects | `finishes/glass` | `/effects/glass` |
+
+Build the native Linux example and start its two cameras from the checkout root.
+
+```sh
+GOO_EDEN=1 extras/mounts/geometry/device/check .check/geometry-device
+cd .check/geometry-device
+SHRINE_SHADER_CYCLES=32 ./scene-check --reload
+./scene-check --reload-mesh
+./scene-live --eden --compose
+```
+
+The reload check reads GPU positions and update counters, checks stale
+edits and incompatible layouts, and verifies retirement. The optional cycle
+count repeats stop and reset pairs between two full collections and compares
+the bytes Eden attributes exclusively to the shader actor.
+
+Enter these expressions in that terminal. Setting angular speed to zero
+leaves the vertical wave, tick counter and both cameras running.
+
+```foil
+(shared/discover eden)
+(live/motion eden "0.0")
+(shared/read eden "/sim/spiral/compute")
+(live/motion eden "noSuchValue")
+(live/reset eden live/spiral)
+```
+
+Try these edits in the corresponding terminal. Launch `scene-live` with
+`--mesh` to use `live/mesh` in place of `live/points`. A paired edit builds
+both stages from the same source and replaces the pipeline as a unit.
+
+```foil
+(live/define eden live/points "LIVE_SCALE" "0.55")
+(live/define eden live/composite "LIVE_TINT" "0.2")
+(live/reset eden live/points)
+(live/reset eden live/composite)
+```
+
+In `render-live`, try `(live/define eden finishes/steel "LIVE_TINT" "0.1")`.
+In `glass-studio`, try the following.
+
+```foil
+(live/define eden finishes/glass "LIVE_BLOOM" "8.0")
+(live/define eden finishes/capture "LIVE_SCALE" "0.5")
+(live/reset eden finishes/capture)
+(live/reset eden finishes/glass)
+```
+
+Changing the effects pipeline invalidates just its passes. Replacing capture
+reruns both camera passes and their consumers. Neither operation uploads the
+model. The [graph tests](tests.foil) exercise overlapping invalidations.
+
+### Change a live storage layout
+
+From a [scene-live Eden session](../geometry/README.md), wait for the
+compute and draw bindings to report ready. Run the first two expressions,
+wait for installation, then inspect the actual Slang layout and restore it.
+
+```foil
+(live/inspect eden live/spiral)
+(live/overlay eden (shared/read eden live/spiral.name) "temperature")
+(live/inspect eden live/spiral).active.layout.fields
+(live/inspect eden live/mesh).active.layout.stride
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+Use `live/points` in place of `live/mesh` without `--mesh`. A 202 response
+means accepted. Poll `shared/read` for completion. `live/inspect` exposes
+the requested revision, installed revision, pipeline, resource address,
+layer names, thread dimensions, root members and pointed storage fields.
+Field offsets, strides, sizes and alignments are in bytes.
+
+[Particle declarations](../geometry/particles.foil) generate both the Slang
+record and its migration policy. [records/migrate](../geometry/scene.foil)
+copies matching fields by name and type, drops removed fields and requires
+a Slang initializer for additions. Here the new float at offset 16 uses
+`float(i % 101u) * 0.01` and drives a color ramp. Removing a field discards
+its values. Re-adding it runs the initializer again.
+
+Slang determines physical layout. The [build helper](../geometry/device/record.cpp)
+reflects the first storage pointer in the compute root and publishes its
+element stride. The [live compiler](../goo/host/live-shader.cpp) checks
+the named field types against Slang and compares the reflected byte layout
+across Vulkan variants, compute, draw and both sides of the transfer.
+Foil accepts nonempty Slang type spellings. Each type must compile in
+the generated structures, support field assignment and have a concrete
+reflectable layout on the target. Declared type changes require an explicit
+conversion policy and currently fail migration.
+
+The writer owns the transition for one bank and its active draw binding. A layer supplies complete source for
+both, replacing temporary source edits. The worker reflects both programs
+and the generated transfer kernel before installation. The device queues
+one migration, switches generations at the same tick and retires the old
+allocation on its timeline. Cameras retain their own state. An ordinary
+source edit must preserve the active interface. Use the base overlay to
+undo a structural edit. New binding models, unsupported pipeline stages
+and resource classes still need backend support.
+
+To verify both raster paths, run in the Eden-enabled device build directory.
+Each check freezes one tick, saves raw buffer and camera readbacks, verifies
+the entire old prefix of each record, rejects the previous generation,
+checks exact buffer and pixel restoration, then runs 32 ticks per layout.
+It also compares the appended bytes after simulation and a fresh producer
+against the migration result. This last check assumes deterministic,
+time-independent initializers. Use a separate directory for each set of
+captures if you want to keep both, since the filenames are the same.
+
+```sh
+for mode in overlay overlay-mesh; do
+  ./scene-check "--$mode" \
+    '(live/overlay eden (shared/read eden live/spiral.name) "temperature").status' \
+    '(live/overlay eden (shared/read eden live/spiral.name) "base").status' \
+    '(live/inspect eden live/spiral).active.layout.fields' || exit 1
+done
+```
+
+### Nested structs, arrays and typed links
+
+On the native simulation, wait for each layer to install before issuing
+the next edit. Both cameras share one bank.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "linked")
+(live/inspect eden live/spiral).active.layout.fields.at(4).children
+(live/overlay eden (shared/read eden live/spiral.name) "shifted")
+(live/inspect eden live/spiral).active.layout.fields.at(5).children.at(0).children.at(0).children
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+The [particle fixture](../geometry/particles.foil) gives every record a
+`Trail` containing three `Knot` samples and a tag. Each knot has a float2
+tint and a uint key. `link` points into the next record, wrapping the last
+record back to the first. Compute reads the key through that pointer.
+Both draw paths fetch the tint through it. The shifted variant moves the
+link from byte 56 to 16 and the trail from 16 to 24. It adds a separate
+`float[3]` for brightness. The stride changes from 72 to 80 bytes.
+
+Declare shared Slang types once in the resource's `types` string and reuse
+it when emitting its programs. [records/header](../geometry/scene.foil)
+accepts Slang spellings such as `Knot[3]` and `Ptr<Knot>`. Ordinary fields
+preserve their values by name and type. Use `records/relocate` for fields
+that must be constructed against the new allocation.
+
+```foil
+(records/relocate "link" "Ptr<Knot>"
+  "&r.dst[(i+1u)%r.count].trail.samples[i%3u]")
+```
+
+A relocation expression runs on every migration, including when both
+layouts declare the same field. It can read source values and form
+destination addresses. Never read another invocation's destination during
+transfer. Initialize links separately on fresh producer startup.
+
+The bridge rejects implicit copies of fields that contain pointers,
+including pointers nested inside arrays or structs. A containing field
+needs an explicit expression that rebuilds its links. Expressions are
+trusted Slang. The bridge cannot prove that a custom expression returns
+a live address. Use an owned field for separately allocated storage.
+
+Eden exposes `children` and `count` on each reflected field. Offsets are
+relative to the parent. A fixed array has one `[]` child with the element
+stride. A pointer has a `*` child describing its pointee. Inspection
+walks type metadata without reading device addresses. The enclosing bank
+uses the stride of the root pointer's element, including any trailing
+padding.
+
+Run `extras/mounts/geometry/device/check-links .check/geometry-eden` on
+Linux with GNU od and awk. The harness collects retired banks before
+drawing. It checks positions and images across a round trip, and the
+independent readback test checks array keys, pointer spacing, wraparound,
+GPU dereferences and fresh producer startup for both draw paths.
+
+### Recursive GPU graphs
+
+Try these edits one at a time after the previous layer installs.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "graph")
+(live/inspect eden live/spiral).owners
+(live/inspect eden live/spiral).active.layout.fields
+(live/overlay eden (shared/read eden live/spiral.name) "repacked")
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+[The particle example](../geometry/particles.foil) makes one cycle across
+two independent arrays. `front[i]` links to `back[i]`, which links to
+`front[(i+1) % count]`. Each node has a key, a mutable visit counter and
+a typed pointer to another node. Eden ends a recursive branch at a named
+pointee with no further children.
+
+```foil
+(records/owned "front" "Node" '/sim/spiral/front
+  "makeNode(i+1u, &r.owned_back[i])" "carry")
+```
+
+* Each owned field names a unique Shrine path within the root. Slang
+  supplies the pointer offset and pointee stride. `records/owned` is a
+  dense array with one element per root. The transfer packet grows on
+  demand after the frame slot completes.
+* Foil matches the old allocation by path. The initializer constructs a
+  destination element using the new bases. If the path existed, the
+  named Slang function gets the old element and that initialized value.
+  Preserve payload and rebuild every edge. On a fresh clock, the first
+  dispatch gets the owning pointers prefilled and initializes the nodes.
+* Shrine's actor holds the active layer and immutable layout report.
+  Its messages and Eden snapshots contain no device addresses. GPU
+  ownership follows the root generation. The whole set retires after
+  the last reader and migration complete on the queue timeline. Internal
+  edges borrow within a generation, so cycles never keep storage alive.
+
+Use `extras/mounts/geometry/device/check-graph .check/geometry-eden` on
+Linux to verify both draw paths. The test holds an old draw across
+collection, checks its pixels and compares each pointer with its target
+allocation after relocation. Arbitrary user-written Slang still needs
+valid indices and explicit relocation.
+
+### Independent graph nodes
+
+Use `records/network` for a variable number of immutable allocations. One
+field holds a shared `Ptr<Branch>`. Include `records/branch` in the Slang
+source and migration prelude. Each branch owns a variable-length row of
+32-bit words and a variable-length row of typed pointers. Check `size`
+and `degree` before indexing them. The first Foil node is the root.
+
+```foil
+= a (arena/ref '/model/a 1)
+  b (arena/ref '/model/b 1)
+  nodes [(arena/node a [10] [b b]) (arena/node b [20 30] [a])]
+| records/network "tree" nodes
+```
+
+[arena/bind](../geometry/scene.foil) uses Shrine's path index and a
+visited set to trace reachable nodes. A duplicate path or a reachable
+edge with a missing or obsolete generation rejects publication. To
+delete a node, remove its last reachable incoming edge. Detached cycles
+drop out together. Increment the generation when reusing a path for a
+different object. External edits must also match the actor slot and
+requested revision.
+
+[arena/plan](../geometry/scene.foil) compares payloads and ordered target
+identities, then walks reverse edges from changed nodes. It rebuilds
+exactly those immutable allocations whose data or pointers must change.
+Unchanged allocations move to the new generation with the same addresses.
+The queue timeline covers existing readers of both sets. The old root
+and detached heaps retire together, even if an old Eden inspection is
+still held.
+
+From a running Eden session, wait for each installation before editing
+the next revision.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "canopy")
+(live/inspect eden live/spiral).nodes.at(0).len
+(live/network eden (shared/read eden live/spiral.name) (particles/grove ./true))
+(live/inspect eden live/spiral).nodes.at(0).len
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+`live/network` replaces the graph at an existing root path. `shared/submit`
+carries a typed PLAN value through the existing mailbox. No write to
+the read-only bundle is required. The compute actor validates the graph,
+snapshots the next state and adopts it only after successful handoff.
+Inspect the compute binding for the active topology. The compute and draw
+pipelines stay installed during data edits. Migration still builds a
+transfer kernel and copies the root records. A single published graph
+can contain many entry points via a synthetic root. Sharing is scoped
+to that graph. Treat the branches as read-only in Slang.
+
+Run `extras/mounts/geometry/device/check-network .check/geometry-eden`
+on Linux with GNU od and gawk with arbitrary-precision arithmetic. Both
+draw paths check a shared child, self-references, an unreachable cycle,
+path reuse and exact device addresses across edits. Each reachable
+node currently costs one GPU heap. Use dense arrays for homogeneous
+mutable data. Enki collects PLAN values and never scans GPU memory.
+
+### Mixed node types
+
+Use `arena/typed` with the name of a Slang struct reachable from the
+root pointer. The graph holds `arena/entry` values. The
+`arena/node` constructor still builds the variable-length Branch format.
+Each typed entry supplies named leaves and named links, in any order.
+For example, a `Dye` and a `Coat` can share a graph.
+
+```slang
+struct Dye { uint code; };
+struct Coat { uint64_t id; double time; Ptr<Dye> tint; };
+```
+
+```foil
+= a (arena/ref '/model/coat 1)
+  b (arena/ref '/model/dye 1)
+  dye (arena/typed b "Dye" [(arena/value "code" 7)] row[arena/link]/empty)
+  coat (arena/typed a "Coat"
+          [(arena/value "time" 4607182418800017409)
+           (arena/value "id" 18446744073709551615)]
+          [(arena/link "tint" b)])
+| records/network "coat" [coat dye]
+```
+
+Include both struct definitions in the program and migration sources.
+Use paths such as `samples[1].time` for fixed arrays of nested structs.
+Leaf values are unsigned PLAN atoms containing exact little-endian bits.
+Here the time is the next binary64 value above 1. Short atoms zero-extend.
+An explicit zero can supply a null pointer. Use a link for every non-null
+pointer. Slang supplies sizes, offsets, strides and target types.
+The compiler worker rejects missing, duplicate, unknown or oversized
+fields and mismatched targets before handing off to the GPU. A 202
+acknowledgement queues validation. Check the active revision after it
+finishes. Treat all shared nodes as immutable.
+
+Try the [mixed graph](../geometry/particles.foil) on a device supporting
+64-bit integers and doubles. Wait for each installation.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "typed")
+(live/inspect eden live/spiral).active.layout.fields
+(live/network eden (shared/read eden live/spiral.name) (particles/forest ./true))
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+Run `extras/mounts/geometry/device/check-typed .check/geometry-eden`.
+The example uses two named pointers to a cycle and an array of nested
+samples in each node. With Slang 2026.23.1, indexing an array of
+recursive pointers in the draw stage triggered a compiler assertion.
+
+### Mixed precision
+
+On a Vulkan device with both `shaderInt64` and `shaderFloat64`, try the
+following from the base or temperature layer. Wait for each installation
+before inspecting or editing the next revision.
+
+```foil
+(live/overlay eden (shared/read eden live/spiral.name) "precision")
+(live/inspect eden live/spiral).active.layout.fields
+(live/inspect eden live/spiral).active.layout.stride
+(live/overlay eden (shared/read eden live/spiral.name) "base")
+```
+
+The precision layer retains temperature and adds a stable 64-bit ID and a
+double for simulation seconds. It derives time from the completed tick at
+240 Hz, including when installed halfway through a run. IDs are one-based
+particle indices in the low word with `0x12345678` in the high word. They
+identify indices within a generation. For this layout Slang places the
+temperature at byte 16, padding at 20, ID at 24 and time at 32, for a
+40-byte stride. Unsupported Vulkan capabilities reject the candidate and
+leave the current bank installed.
+
+Run `extras/mounts/geometry/device/check-precision .check/geometry-eden`
+from the checkout root after the Eden build. The Linux test uses GNU od
+and awk to independently check both halves of every ID and the time at
+migration, after advancing and on the first tick of a replacement producer.
+The `--evolving` option hands off the appended field checks to this oracle
+because time advances and padding has no defined value. The original record
+bytes, both images on reset and all update counters are still checked in
+the device harness.
+
+### Edit a compatible program
+
+For an arbitrary edit, pass the snapshot you started from and the complete
+source to `live/replace`. A stale slot or revision returns 409. Empty or
+oversized input (over 128 KiB) returns 422. A 202 reply reserves a revision.
+Read the projection for the installed revision and the latest request's
+status. Superseded requests can be skipped. Edits last for this session.
+
+The optional [bridge](../goo/host/live-shader.cpp) uses the offline Slang
+compiler and validator in memory. It checks both Vulkan variants against
+the original package and compares reflected root, parameter, result and
+workgroup layouts before creating a pipeline on a worker. Only the newest
+pending source and one ready result are retained per binding. Invalid code
+keeps the last working pipeline. Diagnostics go to stderr. This is a trusted
+developer console. Reflection cannot guarantee safe GPU pointer accesses
+or correct shader behavior.
+
+The render loop takes ready pipelines between frames. Old pipelines retire
+after their last timeline points complete. A full retirement queue defers
+the next swap. `PETAFAB_SHADER_TRACE=1` logs simulation frame serials,
+monotonic timestamps in nanoseconds and swap counts after submission.
+These timestamps exclude compositor presentation.
+
+The macOS development build of the offscreen checks expects a native
+`plan.so`, SDL3, Slang SDK, and Xcode Metal toolchain. Keep the offline
+`.metal` source next to each metallib. The worker checks the original
+source against that sidecar ignoring line directives, checks the reflected
+interface, then invokes Apple’s Metal compiler and metallib linker using
+the offline SDK and deployment target. The macOS path still needs hardware
+verification. The interactive examples use Linux window integration.
+
 ## Run
 
 Use the same Wisp, Enki session, Vulkan headers, Slang compiler and adjacent
@@ -210,9 +632,9 @@ The terminal accepts one Eden expression per line. Try
 
 The first expression lists current effect values, action names and the
 pass inputs and outputs. Bloom, frost, refraction, focus and distortion
-accept 0–1000. The host reads back the actor state after evaluation.
-Eden evaluation is synchronous and can pause the window. Local pointer
-movement and animation use the view pin directly.
+accept 0–1000. The interactive host polls the Eden prompt, reads the
+material state on a change notification and installs ready shaders between
+frames. Local pointer movement and animation use the view pin directly.
 
 ### Compose a surface
 

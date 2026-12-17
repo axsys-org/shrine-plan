@@ -92,10 +92,10 @@ static inline float paint_shift(uint64_t offsets,uint64_t key) {
 
 // Borrow a Foil scope during one decode. Only the numeric identity and
 // geometry may be used for invalidation across calls into Enki.
-typedef struct { unsigned first,id; float edge; uint64_t colors; } PaintScope;
+typedef struct { unsigned first; uint64_t id; float edge; uint64_t colors; } PaintScope;
 static inline PaintScope paint_scope(uint64_t value) {
     PaintRow r=paint_row(value);
-    PaintScope s={(unsigned)paint_num(r,"first",0),(unsigned)paint_num(r,"id",0),
+    PaintScope s={(unsigned)paint_num(r,"first",0),goo_at(paint_get(r,"id"),1),
                   paint_num(r,"edge",0),goo_at(paint_get(r,"colors"),0)};
     return s;
 }

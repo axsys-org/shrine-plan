@@ -305,7 +305,10 @@ and `orbit.ppm` for independent cameras. `caught-up.ppm` must match
 use covers uploads, compute, draws and readback. View destruction retires
 its target independently of the resource owner. A gated transfer tests
 closing a view and retiring a generation before the GPU can finish.
-The producer uses a storage pointer and 32-bit argument words.
+The producer uses a storage pointer and 32-bit argument words. The bank
+behind that pointer follows the Slang element layout, including alignment
+and padding. The offline compiler records its initial byte stride once.
+Live replacement uses the reflected stride of the new program.
 
 ### Composite a camera texture
 
@@ -350,6 +353,29 @@ For a trusted local Eden prompt and the longer headless check, run
 GOO_EDEN=1 SHRINE_TICK_STRESS=poll extras/mounts/geometry/device/check .check/geometry-eden
 (cd .check/geometry-eden && ./scene-live --eden)
 ```
+
+This Eden build mounts [live shaders](../render/README.md#live-shader-replacement)
+for compute and drawing. Add `--mesh` for the mesh draw path or `--compose`
+for the surface compositor. Both flags work together. Run
+`./scene-check --reload` and `./scene-check --reload-mesh` to compare GPU
+pixels across an edit and reset for each path.
+Try `(live/motion eden "0.0")` and `(live/reset eden live/spiral)` to change
+angular motion in both cameras while the clock keeps running.
+To add a field to the resident particle buffer, see the
+[temperature overlay and GPU readback checks](../render/README.md#change-a-live-storage-layout).
+The [precision layer](../render/README.md#mixed-precision) adds an integer
+ID and elapsed time, both 64-bit, on Vulkan hardware supporting both types.
+The [linked and shifted layers](../render/README.md#nested-structs-arrays-and-typed-links)
+move typed pointers into a new bank of nested samples.
+The [graph and repacked layers](../render/README.md#recursive-gpu-graphs)
+relocate recursive pointers across separately allocated node arrays. Run
+`extras/mounts/geometry/device/check-graph .check/geometry-eden` to verify
+ownership, delayed readers and the 200,000-node cycle.
+For variable-size nodes, see [independent graph nodes](../render/README.md#independent-graph-nodes)
+and run `extras/mounts/geometry/device/check-network .check/geometry-eden`.
+For a cycle with three reflected struct types, nested arrays, 64-bit IDs
+and binary64 time, see [mixed node types](../render/README.md#mixed-node-types)
+and run `extras/mounts/geometry/device/check-typed .check/geometry-eden`.
 
 The extra check schedules 2,048 ticks and reads back all 100,000
 counters every 128 ticks. It requests GC every 32 ticks. Enki can merge

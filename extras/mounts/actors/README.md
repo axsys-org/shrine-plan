@@ -172,6 +172,17 @@ wait up to milliseconds. Use deterministic inputs for replay and WASM,
 where this live clock is unavailable. The matching sibling Enki checkout
 is required until the locked dependency includes `Until`.
 
+## Send structured edits from Eden
+
+Use `shared/edit` for a numeric argument. For structured data, wrap a
+named Foil record in a `pail` and call `shared/submit eden prior action item`.
+Both operations carry the binding slot and revision from `prior`.
+A hosted actor with a reply capability receives a `shared/message`.
+Read its `request` for the usual fields and match its optional `body`
+against the expected record before adopting any changes. See
+[`live/network`](../render/live.foil) for an example. Native events
+continue to use the service's own input type.
+
 ## Inspect memory from Foil
 
 The headless mount and an application's attached Eden prompt use the

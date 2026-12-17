@@ -30,18 +30,46 @@ struct Scheduled {
     Packet last{};
     std::unique_ptr<Program> gpu;
 
-    Scheduled(GooRuntime* app, const char* binding, unsigned hz) : clock(app,binding,hz) {}
+    uint64 clockGeneration=0;
+    const bool mesh;
+    Scheduled(GooRuntime* app, const char* binding, unsigned hz,bool use_mesh=false)
+        : clock(app,binding,hz),mesh(use_mesh) {}
+
+    // A layout generation changes independently of the producer clock.
+    template<class Host> bool update(Host& writer) {
+        struct Context { Scheduled& stream; Host* reader; } ctx{*this,writer.reader};
+        writer.owner=&ctx;
+        writer.migrate=[](void* ptr,const typename Host::Transfer& tx) {
+            auto& c=*static_cast<Context*>(ptr);
+            auto& s=c.stream;
+            if (!c.reader) return false;
+            // Stage the Foil generation until the device accepts the new packet.
+            bool rebound=s.gpu->migrate(*c.reader,tx,s.last,[&](uint64 gen,uint64 tick,uint32 stride) {
+                return s.sim.request("rebind",gen,tick,0,stride,true);
+            });
+            if (rebound) goo_commit(s.sim.kernel.plan.get(),0);
+            return rebound;
+        };
+        auto old=last.version.generation;
+        gpu->update(writer);
+        writer.owner=nullptr;
+        return old!=last.version.generation;
+    }
 
     void submit(Residency& cache, Ticks::Tick t, Format format=Format::rgba8_unorm) {
-        const bool opening=t.generation!=last.version.generation;
+        const bool opening=t.generation!=clockGeneration;
+        auto generation=last.version.generation;
         if (opening) {
-            check(t.generation>last.version.generation && t.serial==1,"obsolete clock generation");
+            check(t.generation>clockGeneration && t.serial==1,"obsolete clock generation");
+            clockGeneration=t.generation;
+            generation=std::max(generation+1,t.generation);
             goo_release(sim.kernel.plan.get(),0);
+            if (last.stride) check(bool(sim.request("rebind",generation,0,0,last.stride)),"restore layout");
         }
-        auto packet=sim.request("tick",t.generation,t.serial);
-        check(packet && packet->version.generation==t.generation &&
+        auto packet=sim.request("tick",generation,t.serial);
+        check(packet && packet->version.generation==generation &&
               packet->version.revision==t.serial,"invalid dispatch");
-        if (!gpu) gpu=std::make_unique<Program>(cache,*packet,format);
+        if (!gpu) gpu=std::make_unique<Program>(cache,*packet,format,mesh);
         if (opening) gpu->open(*packet);
         check(gpu->issue(*packet),"clock dispatch");
         last=std::move(*packet);
@@ -50,7 +78,7 @@ struct Scheduled {
 
     void draw(Target& target, Value view) {
         const auto& v=last.version;
-        auto packet=sim.request("draw",v.generation,v.revision,view);
+        auto packet=sim.request(mesh?"mesh":"draw",v.generation,v.revision,view);
         check(packet && gpu->issue(*packet,&target),"scene draw");
     }
 };

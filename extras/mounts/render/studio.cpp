@@ -1,9 +1,7 @@
 #include "renderer.hpp"
+#include "reload.hpp"
 #include <SDL3/SDL.h>
 #include "sdl3_linux.hpp"
-#include <iostream>
-#include <poll.h>
-#include <unistd.h>
 
 namespace glass_pin {
 #include "studio.h"
@@ -33,6 +31,8 @@ struct Studio : Renderer {
     Storage descriptors,runs,display;
     std::array<Tile,12> labels{};
     PSO *scenePass=nullptr,*fxPass=nullptr,*blit=nullptr;
+    LiveShader capture,effects;
+    unsigned changed=0;
     Block inputs;
     bool playing=false,meshChanged=false;
     unsigned sceneDraws=0,effectDraws=0,output=0;
@@ -54,20 +54,13 @@ struct Studio : Renderer {
         check(bool(graph),"surface session");
         if(goo_kernel_open(graph.get(),glass_pin::bundle,sizeof(glass_pin::bundle),glass_pin::hash,6))
             throw std::runtime_error(goo_error(graph.get()));
-        auto v=Program::code("capture.vertex"),f=Program::code("capture.fragment");
         constexpr auto rgba=Format::rgba8_unorm;
-        scenePass=create_graphics_pso(device,{
-            .vertex={.code={v.data(),v.size()},.entry_point="captureVertex"},
-            .fragment={.code={f.data(),f.size()},.entry_point="captureMain"},
-            .color_targets={{.format=rgba},{.format=rgba},{.format=rgba}},.depth_format=Format::d32_float});
-        v=Program::code("fx.vertex"); f=Program::code("fx.fragment");
-        auto make=[&](Format fmt){return create_graphics_pso(device,{
-            .vertex={.code={v.data(),v.size()},.entry_point="vertexMain"},
-            .fragment={.code={f.data(),f.size()},.entry_point="fragmentMain"},
-            .color_targets={{.format=fmt}}});};
-        fxPass=make(rgba);
-        if(window) blit=make(Format::bgra8_unorm);
+        scenePass=Program::load(device,"capture.vertex",rgba);
+        fxPass=Program::load(device,"fx.vertex",rgba);
+        if(window) blit=Program::load(device,"fx.vertex",Format::bgra8_unorm);
         check(scenePass && fxPass && (!window || blit),"studio pipelines");
+        attach(capture,device,service.app.get(),"capture.vertex",rgba);
+        attach(effects,device,service.app.get(),"fx.vertex",rgba);
         input("cancel");
         if(!window) {
             readback.buffer=create_gpu_heap(device,side*side*4,MemoryType::readback);
@@ -166,6 +159,12 @@ struct Studio : Renderer {
         }
         end_render_pass(cmd);
     }
+    bool replace(){
+        // frame() completes its queue submission before returning.
+        if(capture.poll(scenePass,{})) changed|=1;
+        if(effects.poll(fxPass,{})) changed|=2;
+        return changed!=0;
+    }
     void frame(bool window=false){
         reset_command_pool(pool);
         auto cmd=begin_commands(pool);
@@ -174,7 +173,7 @@ struct Studio : Renderer {
             swap=acquire_swapchain(cmd,get_swapchain(device));
             if(!swap.render_view){end_commands(cmd);return;}
         }
-        auto jobs=input("frame");
+        auto jobs=input("frame",std::exchange(changed,0u));
         for(unsigned i=0;i<goo_count(jobs);i++) encode(cmd,goo_at(jobs,i));
         auto& target=*table.at(output);
         check(target.revision,"missing composite");
@@ -263,11 +262,30 @@ void verify(Studio& s){
     s.save("edited.ppm");
     s.input("toggle");s.input("tick",500000);s.frame();
     check(s.sceneDraws==7,"rotation");
+    auto change=[&](const char* expr,unsigned scenes){
+        auto before=pixels();
+        auto uploads=s.assetWrites;
+        auto draws=s.sceneDraws;
+        auto reply=eden(expr);
+        check(reply=="202",reply.c_str());
+        auto limit=SDL_GetTicks()+15000;
+        while(!s.replace() && SDL_GetTicks()<limit) SDL_Delay(1);
+        check(s.changed,"shader replacement timeout");
+        s.frame();
+        check(before!=pixels() && s.sceneDraws==draws+scenes && s.assetWrites==uploads,
+              "shader pixels, invalidation or residency");
+    };
+    auto original=pixels();
+    change(R"((live/define eden finishes/glass "LIVE_BLOOM" "8.0").status)",0);
+    change("(live/reset eden finishes/glass).status",0);
+    check(original==pixels(),"glass reset");
+    change(R"((live/define eden finishes/capture "LIVE_SCALE" "0.5").status)",2);
+    change("(live/reset eden finishes/capture).status",2);
+    check(original==pixels(),"capture reset");
     for(auto& t:s.table) printf("%s revision %llu\n",t->name.c_str(),(unsigned long long)t->revision);
 }
 void run(Studio& s,SDL_Window* w,LinuxWindow& native){
-    bool console=true;
-    std::string pending;
+    check(text(goo_runtime_eval(s.service.app.get(),nullptr))=="ready","Eden startup");
     auto last=SDL_GetTicksNS();
     for(;;){
         bool dirty=false;
@@ -295,20 +313,8 @@ void run(Studio& s,SDL_Window* w,LinuxWindow& native){
             }
             dirty=true;
         }while(SDL_PollEvent(&e));
-        pollfd fd{0,POLLIN,0};
-        if(console && poll(&fd,1,0)>0){
-            char buf[4096];
-            auto n=read(STDIN_FILENO,buf,sizeof(buf));
-            if(n<=0) console=false;
-            else pending.append(buf,n);
-            for(size_t end;(end=pending.find('\n'))!=std::string::npos;){
-                auto source=pending.substr(0,end);
-                pending.erase(0,end+1);
-                if(source.empty()) continue;
-                std::cout<<text(goo_runtime_eval(s.service.app.get(),source.c_str()))<<std::endl;
-                s.sync();dirty=true;
-            }
-        }
+        if(s.replace()) dirty=true;
+        if(s.service.changed()) { s.sync(); dirty=true; }
         auto now=SDL_GetTicksNS();
         if(s.playing) s.input("tick",(now-last)/1000);
         last=now;
@@ -322,6 +328,7 @@ int main(int argc,char** argv){
     if(!headless && argc!=4) return 2;
     SDL_Window* w=nullptr;
     LinuxWindow native{};
+    if(headless && !SDL_Init(SDL_INIT_EVENTS)) return 2;
     if(!headless){
         if(!SDL_Init(SDL_INIT_VIDEO)) return 2;
         w=SDL_CreateWindow("FORMA / Material Studio",920,920,SDL_WINDOW_VULKAN|SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY);
@@ -335,6 +342,7 @@ int main(int argc,char** argv){
         if(headless) verify(s); else run(s,w,native);
     }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());rc=1;}
     destroy_device(d);
-    if(w){SDL_DestroyWindow(w);SDL_Quit();}
+    if(w) SDL_DestroyWindow(w);
+    SDL_Quit();
     return rc;
 }

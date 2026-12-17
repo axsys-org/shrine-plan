@@ -206,6 +206,7 @@ struct Filter {
 #include "effects.hpp"
 
 struct Gallery {
+    std::array<std::unique_ptr<SceneOutline>, emitted::goo_outlines::count> paths;
     PinSession *vm;
     Models& models;
     unordered_map<string, std::unique_ptr<Mesh>> meshes;
@@ -251,7 +252,8 @@ struct Gallery {
         bool cropX;
     };
     unordered_map<string, Group> groups;
-    unsigned paintId = 0, paintFirst = 0;
+    uint64_t paintId = 0;
+    unsigned paintFirst = 0;
     float paintEdge = 0;
     vector<Node> nodes, filtered, scratch;
     unordered_map<string, Binding> bindings;
@@ -388,6 +390,16 @@ struct Gallery {
                 emitted::PaintRow r{record.payload(), record.keys, 0};
                 if (styled) record.colors = emitted::paint_colors(r, scope);
                 out = Node(record);
+                if (unsigned index = record.value("pathIndex", 0u)) {
+                    require(index <= paths.size(), "Unknown geometry pin");
+                    auto &slot = paths[index - 1];
+                    if (!slot) {
+                        slot = std::make_unique<SceneOutline>();
+                        slot->ink = ~0u;
+                        require(emitted::goo_outlines::load(index, slot->path), "Invalid geometry pin");
+                    }
+                    out.item.outline = slot.get();
+                }
                 if (mirror) {
                     auto &i = out.item;
                     const auto m = emitted::paint_mirror(r, edge, i.x, i.w);

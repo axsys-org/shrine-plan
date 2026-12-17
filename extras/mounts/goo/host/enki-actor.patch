@@ -1,0 +1,85 @@
+--- actor_internal.h
++++ actor_internal.h
+@@ -138,6 +138,8 @@
+   bool running;        /* workers may execute this generation */
+   bool shutdown;
+   er_run_reason reason;
++  void (*on_idle)(void*);
++  void* idle_ctx;
+ };
+
+ /* ── actor.c internals shared with http.c ──────────────────────────────── */
+--- actor.c
++++ actor.c
+@@ -1050,6 +1050,17 @@
+   ex->reason = er_run_reason_locked(ex->sys);
+   ex->running = false;
+   er_mt_wake_all_locked(ex);
++  if (ex->on_idle) {
++    void (*done)(void*) = ex->on_idle;
++    void* ctx = ex->idle_ctx;
++    ex->on_idle = NULL;
++    ex->entered = false;
++    /* A host may post an event here. Never call it under the run queue lock.
++     * The executor joins this worker before the host destroys the scheduler. */
++    pthread_mutex_unlock(&ex->sys->mu);
++    done(ctx);
++    pthread_mutex_lock(&ex->sys->mu);
++  }
+ }
+
+ static void* er_mt_worker_main(void* arg) {
+@@ -1225,7 +1236,19 @@
+   free(ex);
+ }
+
+-er_run_reason er_mt_executor_run(er_mt_executor* ex) {
++/* At quiescence the adopted endpoint has no running reader. Transfer its
++ * sole capability-free reply to a GC root until the next request. */
++bool er_actor_take_reply(er_actor* a) {
++  er_msg* m = a->mbox_head;
++  if (!a->adopted || !m || m->next || m->ncaps)
++    return false;
++  a->t->result = m->payload;
++  a->mbox_head = a->mbox_tail = NULL;
++  free(m);
++  return true;
++}
++
++static void er_mt_begin(er_mt_executor* ex, void (*done)(void*), void* ctx) {
+   ax_assume(ex != NULL, "er_mt_executor_run: executor required");
+   er_scheduler* sys = ex->sys;
+   ax_assume(sys->mode == ER_MODE_LIVE,
+@@ -1236,10 +1259,32 @@
+             "er_mt_executor_run: executor already running");
+   ex->entered = true;
+   ex->root = NULL;
++  ex->on_idle = done;
++  ex->idle_ctx = ctx;
+   ex->reason = ER_RUN_IDLE;
+   ex->running = true;
+   er_mt_wake_all_locked(ex);
+   er_mt_maybe_complete_locked(ex);
++}
++
++/* An event-loop host can yield its caller while the normal pool runs.
++ * The callback runs once at quiescence. Wait and free before host teardown. */
++void er_mt_executor_submit(er_mt_executor* ex, void (*done)(void*), void* ctx) {
++  ax_assume(done != NULL, "er_mt_executor_submit: callback required");
++  er_mt_begin(ex, done, ctx);
++  pthread_mutex_unlock(&ex->sys->mu);
++}
++
++void er_mt_executor_wait(er_mt_executor* ex) {
++  pthread_mutex_lock(&ex->sys->mu);
++  while (ex->running)
++    pthread_cond_wait(&ex->controller_cv, &ex->sys->mu);
++  pthread_mutex_unlock(&ex->sys->mu);
++}
++
++er_run_reason er_mt_executor_run(er_mt_executor* ex) {
++  er_mt_begin(ex, NULL, NULL);
++  er_scheduler* sys = ex->sys;
+   while (ex->running)
+     pthread_cond_wait(&ex->controller_cv, &sys->mu);
+   er_run_reason out = ex->reason;

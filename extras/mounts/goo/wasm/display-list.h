@@ -1,6 +1,7 @@
 // Each renderer owns a WASM instance. No pointer into a JS typed array survives
 // an export. Source indices refer to the current immutable Foil projection.
 #include "display-plan.h"
+#include "icon-path.h"
 namespace browser_list {
 using namespace goo_display;
 struct Label { int offset,length; float x,baseline,width; };
@@ -12,6 +13,7 @@ struct Detail {
     int face,align,row;
     float size,spacing,left,baseline;
     int first,labels;
+    unsigned path;
     int image,material,curve,spin,shimmer,highlight,mode;
     float turns,half,period,angle,scale,pitch,zoom,film;
     double epoch;
@@ -34,6 +36,24 @@ static std::vector<Pass> draws;
 static std::vector<Mark> marks;
 static std::vector<Quad> output,retained;
 static bool moving;
+// First band plus one. Texture indices survive vector growth and font-cache resets.
+static unsigned pathsById[goo_outlines::count];
+static bool icon(unsigned index,Box b,Color ink) {
+    if(index>goo_outlines::count) return false;
+    unsigned& id=pathsById[index-1];
+    if(!id) {
+        CurvePath path;
+        unsigned first;
+        if(!goo_outlines::load(index,path) || !store.append(path,{0,0,1,1},first,true)) return false;
+        id=first+1;
+    }
+    const float side=fminf(b.w,b.h),x=b.x+(b.w-side)*.5f,y=b.y+(b.h-side)*.5f;
+    Quad q{x,y,x+side,y+side,0,1,1,0,ink};
+    q.stroke={float(pathBands),float(pathBands),0,0};
+    q.radius=q.border=side; q.page=id-1; q.kind=11;
+    output.push_back(q);
+    return true;
+}
 static int builds,misses,reused;
 static unsigned lastGeneration;
 static float lastDensity,lastX,lastY;
@@ -125,6 +145,7 @@ static bool append(int index,int focusFor,int caption,const Box* position=nullpt
                   p.radius,p.border,p.shadowSigma,p.brush,p.startTurn,p.endTurn,edges);
     auto& d=details.emplace_back();
     d.effect={p.effectMode,p.effectStop,p.effectAngle,p.effectPeriod,p.effectWidth,p.effectOpacity,p.effectFrom,p.effectVia,p.effectTo,p.effectProgram};
+    d.path=unsigned(p.pathIndex);
     d.flags=p.flags; d.ink=p.ink; d.hoverFill=p.hoverFill; d.hoverInk=p.hoverInk; d.focusFor=focusFor;
     d.first=int(labels.size()); d.cachedFirst=-1;
     d.face=p.face; d.align=p.align; d.size=p.size; d.spacing=p.letterSpacing; d.row=p.row;
@@ -245,6 +266,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             Quad q=c.base; q.kind=6; q.fill=rgba(ink,c.opacity); q.stroke={};
             output.push_back(q);
         }
+        if(d.path && !icon(d.path,b,rgba(ink,c.opacity))) return false;
         span(c.clip,first,bg.kind==19?-1:bg.kind==12?material:0);
         first=int(output.size());
         if(c.op==Op::image && d.image) {
