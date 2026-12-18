@@ -149,7 +149,7 @@ export function foilNodeToVNode(node, ctx) {
 
   // Pass standard HTML/SVG attributes + key
   const DIRECTIVES = new Set([
-    "on-click", "onClick", "on-change", "onChange", "on-submit", "onSubmit",
+    "on-click", "onClick", "on-change", "onChange", "on-submit", "onSubmit", "on-input", "onInput",
     "ui-bind", "uiBind", "ui-seed", "uiSeed", "ui-set", "uiSet",
     "ui-fields", "uiFields", "ui-clear", "uiClear",
     "portal", "hl",
@@ -189,6 +189,18 @@ export function foilNodeToVNode(node, ctx) {
     props.value = ctx.getSlot(slot, rawProps.value ?? "");
     props.onInput = (e) => {
       ctx.setSlot(slot, e.target.value);
+    };
+  }
+
+  // Continuous controls dispatch the live value, including keyboard steps.
+  if (hasDir("onInput", "on-input")) {
+    const { op } = parseActionSpec(getDir("onInput", "on-input"));
+    // An earlier acknowledgement must not pull a moving thumb backwards.
+    props.value = ctx.pendingValue?.(op) ?? props.value;
+    const bind = props.onInput;
+    props.onInput = (e) => {
+      bind?.(e);
+      ctx.dispatch(op, e.target.value, []);
     };
   }
 

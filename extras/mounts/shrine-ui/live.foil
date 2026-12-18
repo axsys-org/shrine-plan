@@ -1,0 +1,83 @@
+~~ next
+-* '/stdlib/runtime/http_foot
+-* '/ui
+
+ ' A view of a running Grove mount. Only the owning actor holds the grant.
+ + ui_live
+   + frame
+     @ status=nat revision=nat tree=ui/node
+   + edit
+     @ revision=nat field=str value=nat
+   + json
+     \ frame=ui_live/frame
+     ^ str
+     | str/cat_all ["{" (ui/jq "revision") ":" frame.revision.show ","
+         (ui/jq "node") ":" (ui/to_json frame.tree) "}"]
+   + decimal
+     \ text=str
+     ^ maybe[nat]
+     ? (gt text.len 15) ./none
+     > {./some n=_} (nat/parse text) ./none
+     ? (eq n.show text) (./some n)
+     ./none
+   + plan
+     \ files=row[{* str nat}] prefix=str req=http_foot/request now=nat
+     ^ http_foot/action
+     = missing=http_foot/action (./reply (http_driver/response 404 "Not found"))
+       leaf req.target.slice(prefix.len sub(req.target.len prefix.len))
+     ? (ne req.target prefix.cat(leaf)) missing
+     ? (equal[str] req.method "GET")
+       ? (equal[str] leaf "stream") ./stream
+       = name=str (? leaf.len leaf "mounted.html")
+       > {./some bytes=_} (mount_assets/find files name) missing
+       = mime=nat
+           ? (equal[str] name "mounted.html") "text/html; charset=utf-8"
+           ? (equal[str] name "mounted.css") "text/css; charset=utf-8"
+           "text/javascript; charset=utf-8"
+       | ./bytes 200 bytes mime
+     ? (or (not (equal[str] req.method "POST")) (not (equal[str] leaf "set"))) missing
+     = bad (http_foot/json_error 400 "Expected revision, field and value")
+     ? (gt req.body.len 128) bad
+     = fields (http_foot/fields req.body)
+       field (http_foot/field "field" fields)
+     ? (or (ne fields.len 3) (not field.len)) bad
+     > {./some revision=_} (ui_live/decimal (http_foot/field "revision" fields)) bad
+     > {./some value=_} (ui_live/decimal (http_foot/field "value" fields)) bad
+     | ./invoke '/set (ui_live/edit revision field value)
+   + attach
+     \ fd=nat port=nat token=str files=row[{* str nat}] first=str self=nat
+     ^ nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+       owner endpoints.at(0)
+       base (str/cat_all ["/" token])
+       route (http_foot/route base (ui_live/plan files base.cat("/")))
+       config (http_foot/add_routes [route] http_foot/empty)
+       ;streams (Spawn http_foot/fanout)
+       ;listener (Spawn (http_foot/local_listener (pin config) port fd))
+     ; (SendCaps listener row[iota]/empty [0])
+     ; (CloseHandle listener)
+     ' Serialize subscriptions with publications so reconnecting cannot
+     ' miss a revision. Only the current projection is retained here.
+     % latest=str first
+     = ;{* task=_ caps=_} (Recv[http_foot/task] 0)
+     ? task
+       > joined=http_foot/action/join
+         ; (Send caps.at(0) (http_foot/stream_msg/delivery 0 latest))
+         = join=http_foot/stream_msg ./join
+         ; (SendCaps streams join caps)
+         ; (helm/close_caps caps)
+         | _ latest
+       > {http_foot/broadcast line=_}
+         ; (Send streams (http_foot/stream_msg/line line))
+         | _ line
+       > {http_foot/action/invoke handler=_ input=_}
+         ' The connection gets the receipt directly. Pass a separate
+         ' publication endpoint, never a caller-supplied capability.
+         > {./some edit=_} (ui_live/edit/try_from_pail input)
+           ; (http_foot/reply caps.at(0) (http_driver/response 400 "Invalid edit"))
+           | _ latest
+         ; (SendCaps owner edit [caps.at(0) 0])
+         ; (helm/close_caps caps)
+         | _ latest
+     ; (helm/close_caps caps)
+     | _ latest

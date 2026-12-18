@@ -11,6 +11,148 @@ The Linux build also includes **FORMA**, a liquid-glass studio. Its
 views and composites a draggable, refractive material editor over the main
 view. The [studio pin](studio.foil) includes the Slang effects.
 
+## One Grove scene, two native windows and Shrine UI
+
+On Linux, use the same binary rabbit STL and packed steel map as the
+material proof below. From the repository root, choose a launch mode.
+
+```sh
+extras/mounts/render/check --play "$RABBIT_STL"
+extras/mounts/render/check --ui "$RABBIT_STL"
+extras/mounts/render/check --scene "$RABBIT_STL"
+extras/mounts/render/check --test-ui "$RABBIT_STL"
+```
+
+`--play` opens two SDL windows on a single device and takes Eden expressions
+on stdin. Each window has a native Goo inspector. Scrub any rail or select
+Gloss, Satin or Matte. Tab moves between fields. Arrow keys change one
+step, Home and End jump to the limits.
+Drag the mesh to orbit, scroll to zoom and press R to reset the focused
+camera. Try these in the launching terminal.
+
+```foil
+(shared/discover eden)
+(bunny/inspect eden)
+(bunny/surface eden)
+(material/effects eden bunny/name)
+(bunny/parameters eden)
+(bunny/values eden)
+(shared/edit eden (bunny/read eden) "azimuth" 3142)
+(bunny/patch eden (bunny/read eden) [(* "roughness" 125) (* "exposure" 3000)])
+(bunny/coat eden 875)
+```
+
+`--ui` also prints a private loopback URL. Open it in a browser while
+the terminal is running. The [Shrine UI inspector](../../shrine-ui/apps/bunny.foil)
+mounts the same scene as a third principal. Both inspectors expose the
+entire [finish](glass.foil) in thousandths. Roughness and metallic range
+from 0 to 1, azimuth from 0 to 6.283 radians, and exposure from 0 to 4.
+Each tab shows the latest author and revision. `bunny/read` keeps the
+roughness projection for compatibility. Use `bunny/values` for the full
+named state and `bunny/parameters` for Grove slots and physical offsets.
+
+### Generate another pair of inspectors
+
+[parameters.foil](parameters.foil) connects an existing Grove interface to
+the shader. The example separates application choices from reusable steps.
+
+1. Publish a descending, serial collection and a stencil with a required
+   `expected` revision. Each remaining required argument names a public
+   result slot. Supply matching [property names and defaults](glass.foil).
+   `parameters/discover` reads the mounted descriptor and receiver.
+   Select the intended binding before accepting input.
+2. For each natural number supply a receiver field named `<member>Max`.
+   The default editor is an integer slider. A Foil function like
+   [bunny/style](bunny.foil) can set a power-of-ten scale, a label and
+   presets. The scale controls display units independently of slider travel.
+   Grove booleans automatically get Off and On buttons.
+3. Use `parameters/discover_with` for a finite set of other typed values.
+   Its extra function takes a canonical slot path and returns a row of
+   `parameters/option` values, or an empty row for automatic discovery.
+   For example, a text slot can offer
+   `[(parameters/option "Low" (pails/t "lo")) (parameters/option "High" (pails/t "hi"))]`.
+   The actor checks each brand and rejects duplicate values. Both inspectors
+   submit an index. The actor supplies the corresponding typed Grove value.
+   The order of these choices defines the shader's integer codes.
+4. Run [scene-record](../geometry/device/record.cpp) at build time on
+   the linked root and its named pointer. The offline compiler and live
+   compiler use [the same Slang reflection](../goo/host/slang-layout.hpp).
+   At startup `parameters/bind` joins fields by name. Slang determines
+   stride and byte offsets. The binding rejects ambiguous names, missing
+   or extra members, misalignment, overlapping words and pointer edits.
+5. Feed the binding to [instrument/design](instrument.foil) and
+   `parameters/controls` for native Goo and Shrine UI. A sparse
+   `parameters/patch` becomes one revision-checked Grove invocation.
+   `parameters/pack` maps the committed values to physical words. An edit
+   never accepts a byte address from a client.
+
+This inspector supports aligned Slang `uint` words for codes and raw
+integers and `float` words for decimal quantities with up to 1,000,000
+steps. General Slang layout reflection is broader. An open-ended domain
+such as free text or an asset reference needs an explicit editing and GPU
+representation. [The second schema](tests.foil) exercises a boolean,
+floating-point gain, text choices, reversed order and a padding hole.
+
+### Revision and upload behavior
+
+The scene actor holds four editor grants. Each operation uses its caller's
+grant and the revision seen by that caller. Camera, focus and pointer
+capture belong to each window. A drag advances its own expected revision
+only on successful edits. If another editor commits, the remainder of that
+native drag is ignored until release. A browser sends one edit at a time
+and coalesces pending samples per field. The native host opens a loopback socket with a fresh
+random URL. [Shrine's HTTP foot](../../../src/foil/stdlib/runtime/http_foot.foil)
+serves the packaged files, handles requests and fans out server-sent events
+inside the same Enki runtime. The [Foil mount](../shrine-ui/live.foil)
+keeps the latest rendered tree for reconnects and forwards versioned edits
+to the scene actor. The actor answers each connection directly after Grove
+admission. Anyone with the local URL can use the control for this session.
+The browser has no access to the grants or Eden prompt.
+
+[Scene](scene.grove) declares the portable interface. [Chocolate](chocolate.grove)
+binds its stencil to a provider that checks all four values. Each revision
+stores a complete finish. Retries use the original base to reconstruct the
+same invocation even if another field has since changed.
+The immutable mesh and texture names resolve against the supplied local
+assets. Each [viewport](viewport.grove) has its own viewer grant and reads
+the newest revision through its own mount. The local Eden prompt can request an edit
+through that actor. The provider checks the previous revision against the
+next Grove serial. Exact retries reuse the operation receipt. The scene
+and history live for the process lifetime. Closing one window leaves the
+other camera and the scene intact.
+
+`--scene` runs the two-window check and exits. It compares GPU readbacks
+from the same camera roots and pipeline, exercises retry, stale and invalid
+edits, forces collection, and verifies pixel-exact restoration. The initial
+finish is 16 bytes. The driver compares physical words against the last
+submitted snapshot. One changed word costs four bytes across both views.
+Adjacent changes merge into one copy. Disjoint changes skip unchanged
+words. Repeating a value needs no copy. Multiple revisions may coalesce
+before a draw. The scene and overlay declare their dependencies through
+`passes/bind`. Eden exposes those edges through `material/effects`.
+Petafab draws both into the same color attachment. The native controls
+reuse Goo's tracks, slider geometry, keyboard rules and a Foil paint
+definition. Slug glyphs and quads are uploaded once. The GPU reads that
+corresponding material word to position each thumb, select decimal glyphs, shade
+the panel and highlight the preset. The counter covers material copies
+only. Both windows still draw and present, and camera motion updates the
+moving view's root. The check exercises native drags, presets, keyboard
+edits and a conflicting Eden write.
+
+`--test-ui` needs Node and Playwright with Chromium. Set
+`PLAYWRIGHT_PACKAGE` and `CHROMIUM` for nonstandard installations.
+It checks both edit directions, concurrent writes, retries, stale writes,
+input validation, keyboard and pointer scrubbing, reconnect and material
+copy counts. Set `SHRINE_UI_SOAK=1` to keep a second tab on one event
+stream through another 540 form submissions and an Eden edit. This
+exercises the HTTP foot's backlog limit. Node runs the test harness only.
+
+The actor exporter accepts `FOIL_GROVE=1` to compile the mount's declared
+Grove roots in order and pass the system publication and records to its
+Foil factory. `FOIL_ASSETS=shrine-ui` supplies a third argument, the
+declared mount assets as filename and byte-bar pairs. This runs locally
+with the embedded Eden evaluator.
+
 ## Live shader replacement
 
 [Live bindings](live.foil) use the same Shrine actor and Eden session as

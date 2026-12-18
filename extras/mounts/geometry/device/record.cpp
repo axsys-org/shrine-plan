@@ -1,18 +1,43 @@
-// Publish the initial bank stride alongside the offline shader package.
+// Publish a bank stride or the reflected layout of a named pointer member.
 // Only the build and the optional live compiler need the Slang SDK.
-#include "shader_compiler.hpp"
+#include "../../goo/host/slang-layout.hpp"
+#include <iomanip>
 #include <fstream>
 #include <iterator>
 #include <string>
 
 using namespace shader_compiler;
 
+// Generate the same live/field tree that the optional live compiler publishes.
+// Emit data as calls so the consumer need not link the Slang SDK.
+static void emit(std::ostream& out,const petafab::reflection::Member& f) {
+    for (const auto* name:{&f.name,&f.type})
+        out<<"    goo_str(s,"<<std::quoted(*name)<<","<<name->size()<<");\n";
+    for (size_t n:{f.offset,f.size,f.stride,f.alignment,f.count})
+        out<<"    goo_nat(s,"<<n<<");\n";
+    for (auto& c:f.children) emit(out,c);
+    out<<"    goo_wrap(s,0,"<<f.children.size()<<"); goo_wrap(s,0,8);\n";
+}
+
 int main(int argc,char** argv) {
-    if (argc!=6) return 1;
+    const bool reflect=argc>=8;
+    if (!reflect && argc!=6) {
+        fprintf(stderr,"usage: scene-record file include entry root header [stage member [include ...]]\n");
+        return 1;
+    }
+    petafab::reflection::Member layout;
     std::ifstream file(argv[1]);
     std::string source((std::istreambuf_iterator<char>(file)),{});
-    const char* flags[]={"-I",argv[2]};
-    Request request{argv[1],source.c_str(),argv[3],SLANG_STAGE_COMPUTE,2,flags};
+    std::vector<const char*> flags{"-I",argv[2]};
+    for (int i=8;i<argc;i++) flags.insert(flags.end(),{"-I",argv[i]});
+    auto stage=SLANG_STAGE_COMPUTE;
+    if (reflect) {
+        if (!strcmp(argv[6],"vertex")) stage=SLANG_STAGE_VERTEX;
+        else if (!strcmp(argv[6],"fragment")) stage=SLANG_STAGE_FRAGMENT;
+        else if (!strcmp(argv[6],"mesh")) stage=SLANG_STAGE_MESH;
+        else if (strcmp(argv[6],"compute")) return 1;
+    }
+    Request request{argv[1],source.c_str(),argv[3],stage,int(flags.size()),flags.data()};
     ComPtr<slang::IGlobalSession> session;
     if (SLANG_FAILED(slang::createGlobalSession(session.writeRef()))) return 1;
     size_t stride=0;
@@ -29,6 +54,20 @@ int main(int argc,char** argv) {
         auto* program=v.linked->getLayout();
         auto* type=program->findTypeByName(argv[4]);
         auto* root=type?program->getTypeLayout(type):nullptr;
+        if (reflect) {
+            if (!root) return 1;
+            slang::TypeLayoutReflection* item=nullptr;
+            for (unsigned n=0;n<root->getFieldCount();++n) {
+                auto* field=root->getFieldByIndex(n);
+                if (!strcmp(field->getName(),argv[7])) item=field->getTypeLayout();
+            }
+            if (!item || item->getKind()!=slang::TypeReflection::Kind::Pointer) return 1;
+            petafab::reflection::Member next;
+            if (!petafab::reflection::describeMember(item->getElementTypeLayout(),next) ||
+                !next.stride || next.stride>UINT32_MAX || (i && next!=layout)) return 1;
+            layout=std::move(next);
+            continue;
+        }
         auto* first=root && root->getFieldCount()?root->getFieldByIndex(0):nullptr;
         auto* ptr=first?first->getTypeLayout():nullptr;
         if (!ptr || first->getOffset() || ptr->getKind()!=slang::TypeReflection::Kind::Pointer) return 1;
@@ -38,7 +77,11 @@ int main(int argc,char** argv) {
         stride=record->getStride();
     }
     std::ofstream out(argv[5]);
-    out << "constexpr unsigned initial_stride = " << stride << ";\n";
+    if (reflect) {
+        out << "static void push_layout(PinSession* s) {\n";
+        emit(out,layout);
+        out << "}\n";
+    } else out << "constexpr unsigned initial_stride = " << stride << ";\n";
     out.close();
     return !out;
 }
