@@ -333,10 +333,20 @@ To package them in advance, run the following from the repository root.
 
 ```sh
 goo=extras/mounts/goo
-cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
+gpu=$("$goo/host/renderer" --fetch)
+cmake -S "$gpu" -B "$gpu/build-goo" -DCMAKE_BUILD_TYPE=Release -DNOGRAPHICSAPI_BUILD_EXAMPLES=ON
+cmake --build "$gpu/build-goo" --target example_goo_atlas
 "$goo/host/build-workspace"
 "$goo/host/export-pin" --test goo_app/workspace_tests
 ```
+
+The [renderer pin](host/renderer) is shared by native and WASM gallery
+builds. Use Git 2.49 or newer for `--fetch`. It clones into a missing
+`../NoGraphicsAPI` and checks the revision of an existing checkout.
+For a separate checkout, export `PETAFAB_ROOT` before running these
+commands. This also allows development against a different revision.
+Run `"$goo/host/renderer" --check` to compare it with the pin.
+Pass `-DNOGRAPHICSAPI_SLANGC=/absolute/path/to/slangc` to CMake if needed.
 
 The [development launchers](host/native) use the [same mount traversal](host/mount-files)
 as the exporter. The [input fingerprint](host/inputs) covers declared modules,
@@ -359,9 +369,10 @@ to check the entry and attached law count. An explicit native `--site DIRECTORY`
 uses that site's portable `wasm/checkbox.pin.json` with interpreted execution.
 
 [Both gallery runtimes](host/enki.nix) build from the Enki revision in
-`flake.lock`. The [temporary backport](host/enki-resident.patch) includes
-the native mailbox, snapshot and collector changes plus WASM coordination
-stubs. Remove it when updating to a lock that includes those changes.
+`flake.lock`. The [resident backport](host/enki-resident.patch) adds the
+native mailbox, snapshot and collector changes. The [WASM patch](host/enki-coord.patch)
+supplies the matching coordination operations. A compatible newer lock
+can supply both APIs directly. Retire the backports when upgrading.
 Wisp for publication still uses the locked compiler. Set `ENKI_ROOT` to
 an absolute path only to test a compatible replacement for both runtimes.
 The mount also applies a [Silo decoder patch](host/enki-silo.patch).

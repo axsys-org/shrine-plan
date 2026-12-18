@@ -1,7 +1,8 @@
 let
   lock = builtins.fromJSON (builtins.readFile ../../../../flake.lock);
   ref = lock.nodes.enki.locked;
-  enki = builtins.getFlake "github:${ref.owner}/${ref.repo}/${ref.rev}";
+  input = builtins.getFlake "github:${ref.owner}/${ref.repo}/${ref.rev}";
+  enki = assert input.sourceInfo.narHash == ref.narHash; input;
   env = builtins.getEnv "ENKI_ROOT";
   packages = enki.packages.${builtins.currentSystem};
   lib = enki.inputs.nixpkgs.lib;
@@ -10,17 +11,23 @@ let
     fileset = lib.fileset.unions (map (name: checkout + "/${name}")
       ["Makefile" "pkg" "tools" "tests" "web" ".clang-format" ".clang-tidy"]);
   };
-  checkout = /. + env;
+  checkout = if env == "" then enki.outPath
+    else if lib.hasPrefix "/" env then /. + env
+    else throw "ENKI_ROOT must be an absolute path.";
   pkgs = enki.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
-  # Drop this backport once the lock includes the resident mailbox API
-  # and the corresponding WASM coordination operations.
-  patches = if env == "" then
-    assert ref.rev == "54a45f1dfa5b108daeb897167d3071f5797d132e";
-    [ ./enki-resident.patch ./enki-coord.patch ]
-  else if !(lib.hasInfix "er_mt_executor_listen" (builtins.readFile (checkout + "/pkg/enki/include/enki/actor.h")))
-    then throw "ENKI_ROOT lacks the resident mailbox API. Unset it to use the locked build."
-  else lib.optional (!(lib.hasInfix "pl_op83_await" (builtins.readFile (checkout + "/pkg/plan/src/rplan_coord.c"))))
-    ./enki-coord.patch;
+  # The native backport is specific to this lock. A newer Enki with
+  # both APIs can be consumed directly, without reapplying either patch.
+  resident = lib.hasInfix "er_mt_executor_listen" (builtins.readFile (checkout + "/pkg/enki/include/enki/actor.h"));
+  coord = builtins.readFile (checkout + "/pkg/plan/src/rplan_coord.c");
+  await = lib.hasInfix "pl_op83_await" coord;
+  actorNat = lib.hasInfix "pl_op83_actor_nat" coord;
+  patches = if env == "" && ref.rev == "54a45f1dfa5b108daeb897167d3071f5797d132e"
+    then [ ./enki-resident.patch ./enki-coord.patch ]
+    else if !resident then throw (if env == ""
+      then "The locked Enki lacks resident mailboxes. Review the Mondo backport for ${ref.rev}."
+      else "ENKI_ROOT lacks the resident mailbox API. Unset it to use the locked build.")
+    else if await != actorNat then throw "Enki has only part of the WASM coordination API."
+    else lib.optional (!await) ./enki-coord.patch;
   src = pkgs.applyPatches {
     name = "enki-resident-source";
     src = if env == "" then packages.enki-release.src else local;

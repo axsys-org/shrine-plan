@@ -361,7 +361,9 @@ extras/mounts/actors/bench-gc2 /path/to/gallery.p6 8192 force --actors
 ```
 
 The Linux benchmark needs the adjacent `gallery.p6.root` and native Enki
-build dependencies. It gets the source from Nix or `ENKI_ROOT`. It drives
+build dependencies. Nix selects the same source as Goo, including any
+`ENKI_ROOT` override. Without Nix, this native benchmark can also read a
+compatible checkout directly from `ENKI_ROOT`. It drives
 the Foil slider at 240 Hz, checks every prepared value and commits synthetic
 100,000-vertex PLAN snapshots on a second heap. Both modes request a
 collection 3 ms after the preceding one finishes. `poll` permits young
