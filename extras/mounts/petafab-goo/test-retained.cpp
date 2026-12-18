@@ -94,6 +94,8 @@ static Json snapshot(const View &view) {
             const auto &e = i.effect;
             rows.back().push_back({e.mode, e.stop, e.angle, e.period, e.width, e.opacity, e.from, e.via, e.to});
         }
+        if (i.style == "model")
+            rows.back().push_back({i.image_turns, i.model_pitch, i.model_scale, i.model_film});
     }
     return {view.modal, view.focus, effects, panes, rows, view.window_keys, view.background};
 }
@@ -400,6 +402,76 @@ static void replay(Frames &frames, bool full) {
         check(value.empty() ? growth == 0 : growth > 0, "Textarea auto-height");
         check(item(custom + "/frame").h == parent + growth && item(next).y == first + growth, "Column reflow");
     }
+    visit("component/message-history");
+    viewport(1200, 900);
+    const string history = "history/list";
+    const string anchored = "history/row/500001";
+    auto position = [&] { return item(anchored).y - scroller(history).rect.y; };
+    const auto original = position();
+    int middle = scroller(history).offset;
+    check(middle > (1 << 24), "History did not reach large pixel coordinates");
+    scroll(history, middle + 1);
+    check(position() == original - 1, "Lost a pixel at a large offset");
+    click("history/reflow");
+    check(position() == original - 1 && scroller(history).offset > middle, "Reflow moved the anchor");
+    int reflowed = scroller(history).offset;
+    click("history/prepend");
+    check(position() == original - 1 && scroller(history).offset > reflowed, "Prepend moved the anchor");
+    viewport(390, 840);
+    click("history/reflow");
+    check(position() == original - 1, "Mobile reflow moved the anchor");
+    click("history/latest");
+    check(scroller(history).offset == scroller(history).maximum, "Missing tail");
+    click("history/first");
+    check(!scroller(history).offset && item("history/row/1000025").h > 0, "Missing prepended message");
+    click("history/middle");
+    visit("journal");
+    viewport(1200, 900);
+    const string paper = "journal/list";
+    const string figure = "journal/model";
+    const string turn = "journal/turn";
+    const string paragraph = "journal/p/10";
+    const auto figureTop = item(turn).y;
+    const auto angle = item(figure).image_turns;
+    auto select = [&](string phase, int x) {
+        send({{"type", "drag"}, {"id", paragraph}, {"phase", phase}, {"x", x}, {"y", 18}});
+    };
+    auto highlighted = [&] {
+        return std::any_of(view.items.begin(), view.items.end(), [&](const Item &i) {
+            return i.id.starts_with(paragraph + "/") && i.id.ends_with("/highlight");
+        });
+    };
+    check_hit(paragraph);
+    select("begin", 24);
+    select("move", 180);
+    select("end", 180);
+    check(highlighted(), "Missing inline selection");
+    scroll(paper, 1);
+    check(item(turn).y == figureTop - 1, "Lost one pixel in drawing translation");
+    check_hit(turn);
+    const int inside = int(figureTop - scroller(paper).rect.y) + 16;
+    scroll(paper, inside);
+    check_hit("journal/finish");
+    check(view.hit(item(turn).x + 100, scroller(paper).rect.y - 1) != &item(turn), "Hit beyond drawing clip");
+    key(turn, "Right");
+    check(item(figure).image_turns != angle, "Keyboard orbit");
+    const auto rotated = item(figure).image_turns;
+    const auto tint = item(figure).ink;
+    click("journal/finish");
+    check(item(figure).ink != tint && item(figure).image_turns == rotated, "Material changed the camera");
+    auto relative = [&] { return item(turn).y - scroller(paper).rect.y; };
+    auto figureOffset = relative();
+    click("journal/note");
+    check(relative() == figureOffset && scroller(paper).offset > inside, "Inserting a note moved the camera");
+    viewport(390, 700);
+    check(relative() == figureOffset, "Narrow column lost figure anchor");
+    check(!view.find_pane("catalog/body"), "Drawing overscan scrolled the outer workspace");
+    scroll(paper, scroller(paper).maximum);
+    check(!view.find_pane("catalog/body"), "The last paragraph changed outer scroll bounds");
+    scroll(paper, 0);
+    check(highlighted(), "Remount lost the selected range");
+    viewport(1200, 900);
+    check(highlighted() && item(figure).image_turns == rotated, "Selection or camera lost on reflow");
     visit("component/message-scroller");
     for (int w : {390, 391, 390, 440, 1001, 1002}) viewport(w, 840);
     const string thread = "thread/main/scroll";
@@ -720,6 +792,54 @@ static void measure(View &view, string label, int count, auto event, auto verify
               << (samples.end() - std::upper_bound(samples.begin(), samples.end(), 1000.0 / 240)) << '\n';
 }
 
+static void journal() {
+    View view;
+    check(view.open_source("journal"), "Open Field Journal");
+    view.width = 1200;
+    view.height = 900;
+    check(view.request({{"type","viewport"}, {"width",view.width}, {"height",view.height}}), "Viewport");
+    const string id = "journal/list";
+    auto pane = view.find_pane(id);
+    check(pane && pane->maximum > 0, "Missing document");
+    check(view.drawing >= 0 && &view.panes.at(view.drawing) == pane, "Missing drawing root");
+    const auto epoch = view.drawing_epoch;
+    const int span = pane->maximum;
+    std::cout << "Document travel " << span << " px\n";
+    for (int pixels : {1, 32}) {
+        auto event = [&](int i) {
+            int cycle = i * pixels % (2 * span);
+            return Json{{"type","scroll"}, {"id",id}, {"offset",std::min(cycle, 2 * span - cycle)}};
+        };
+        measure(view, "Journal " + std::to_string(pixels) + "px", 2048, event, [&](const Json &e, double) {
+            auto active = view.find_pane(id);
+            check(active && active->offset == e.at("offset"), "Stale document position");
+            check(view.drawing_epoch == epoch, "Pure scroll invalidated the drawing");
+        });
+    }
+    check(view.request({{"type","activate"}, {"id","journal/finish"}}), "Change finish");
+    check(view.drawing_epoch != epoch, "Material edit reused a stale drawing");
+}
+
+static void history() {
+    View view;
+    check(view.open_source("component/message-history"), "Open Message History");
+    view.width = 1200;
+    view.height = 900;
+    check(view.request({{"type", "viewport"}, {"width", view.width}, {"height", view.height}}), "Viewport");
+    const string id = "history/list";
+    auto pane = view.find_pane(id);
+    check(pane && pane->offset > (1 << 24), "Missing large offset");
+    int y = pane->offset;
+    for (int pixels : {1, 32}) {
+        auto event = [&](int i) { return Json{{"type", "scroll"}, {"id", id}, {"offset", y + pixels * i}}; };
+        measure(view, "History " + std::to_string(pixels) + "px", 2048, event, [&](const Json &e, double) {
+            auto active = view.find_pane(id);
+            check(active && active->offset == e.at("offset"), "Stale history position");
+        });
+        y = view.find_pane(id)->offset;
+    }
+}
+
 static void charts() {
     for (string page : {"component/chart", "component/plot"}) {
         View view;
@@ -872,6 +992,14 @@ int main(int argc, char **argv) try {
     unsetenv("GOO_GALLERY_TRACE");
     if (argc == 3 && (string(argv[2]) == "--table" || string(argv[2]) == "--columns")) {
         table(string(argv[2]) == "--columns");
+        return 0;
+    }
+    if (argc == 3 && string(argv[2]) == "--journal") {
+        journal();
+        return 0;
+    }
+    if (argc == 3 && string(argv[2]) == "--history") {
+        history();
         return 0;
     }
     if (argc == 3 && string(argv[2]) == "--charts") {

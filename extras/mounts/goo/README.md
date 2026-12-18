@@ -2157,6 +2157,8 @@ c++ -std=c++20 -O1 -I../NoGraphicsAPI/include \
 .check/test-retained .check/goo-host --typing
 .check/test-retained .check/goo-host --table
 .check/test-retained .check/goo-host --columns
+.check/test-retained .check/goo-host --history
+.check/test-retained .check/goo-host --journal
 ```
 
 The test runs the native input consumer offscreen. It interleaves edits and undo
@@ -2203,6 +2205,127 @@ start rich drags before the worker acknowledges the press. Timings end at canvas
 submission. Measure the browser's actual refresh cadence separately.
 
 To audit exactly which routes a build contains, run `node extras/mounts/goo/wasm/catalog-inventory.mjs SITE` with its build directory. The command opens each registered route and compares it with the 49 Base and 92 styled reference entries. Add `--require-complete` to fail on missing entries.
+
+#### Field Journal
+
+Open `extras/mounts/goo/bin/petafab-gallery --page journal`. This native
+example uses the same local `bunny.mesh`, `model.vert` and `model.frag` as
+Bunny Market, under `PETAFAB_MODEL_DIR` (default `.check/goo-sculpt`).
+Drag the rabbit, use Left, Right or Home while it has focus, or change
+the finish. Scroll until the top of the picture is cropped, then open
+**Casting notes**. The inserted paragraph sits above the picture and the
+same part of the model stays in view. Select part of a paragraph, scroll
+away, change the window width and return.
+
+To operate the same controls from Eden, [attach the native gallery](../petafab-live/README.md#attach-goobase-or-a-published-workspace)
+with `--page journal`. Keep the controls visible and run each expression
+separately to read a fresh surface revision.
+
+```foil
+(surface/discover eden)
+(surface/text "label" (surface/control (surface/open "goo_stage/program") "journal/finish"))
+(surface/invoke (surface/action (surface/open "goo_stage/program") "journal/finish" "activate") "")
+(surface/text "label" (surface/control (surface/open "goo_stage/program") "journal/finish"))
+```
+
+The finish advances from Milk to Dark on the first activation. The same
+operation is available on `journal/note` and `journal/mark`. The turn control
+supports local drag and keyboard input. Inspect `surface/actions` for the
+operations a particular control offers to the peer.
+
+[The document](folio.foil) separates three identities, following the
+presentation and positioned record distinction in Liam's CLIM branch.
+
+* A presentation has an occurrence ID, a label and a canonical Grove slot.
+  [The story](journal.foil) binds that ID to a Goo interaction. For example,
+  `journal/turn` targets `/gov/goo/models/angle`. Drag and keyboard events
+  update the same slot. The drawing name and visible row number carry no
+  authority. Inspecting or addressing a control still uses the existing Goo
+  surface and its grant.
+* A drawing has a stable local key, a revision, measured height and local
+  paint. Change the revision for every input that affects the paint. Width
+  is checked separately. The clip, current offset and order belong to the
+  parent. The cold projection explicitly places each box and line.
+* The [journal role](models.grove) inherits the scroll anchor and local pixel
+  from `document_view`. Text selection uses a separate paragraph key and two
+  source byte offsets. A changed wrap or an inserted paragraph preserves
+  those offsets. Selection in the example stays within one paragraph.
+
+`goo_folio/viewport` emits a bounded set of keyed children with one common
+clip and one screen of overscan on either side. Use it for short mixed
+documents. This example keeps the small book of local drawings in memory.
+For a large collection, use the indexed provider in Message History to
+materialize a window instead of constructing a drawing for every record.
+
+For a vertical pane with `style = "drawing"`, the native driver may reuse
+the last recording while the absolute scroll offset stays in the declared
+interval. The host still projects hit boxes and applies the pending offset
+before a semantic edit. A common clip lets text, buttons and a sampled
+mesh share one draw root. The GPU reads the same quads and placements.
+A changed camera, material or target size refreshes the viewport texture.
+The fast path currently covers one immutable mesh viewport per window.
+Live mesh streams and additional models keep the direct indexed path.
+Changes to the pane, density, atlas generation, animation or active editing
+can require a fresh recording. The placement ring and retirement clock
+advance together on recordings so replay cannot age out its own geometry.
+
+Run the native test above with `--journal` for both wheel sizes. For
+presentation measurements, use the same probe as Message History with
+`--page journal` and `PETAFAB_TRACE_PANE=journal/list`. Set `SCROLL_LEG` to
+the ceiling of the reported travel divided by `SCROLL_STEP` to reverse at
+each end. Correlate every requested offset in order. The same offset can
+occur many times. In the geometry trace, `replay` indicates reuse of the
+recording, `transforms` counts moving draw roots and `raster` counts new
+renders into the sampled model texture. Use `PETAFAB_MESH_TRACE=1` for
+mesh loads. These counters exclude the normal per-submit command and root
+writes. Presentation feedback on headless Wayland measures the compositor.
+
+#### Message History
+
+Open `extras/mounts/goo/bin/petafab-gallery --page component/message-history`.
+Scroll a few pixels into a message, then try **Reflow** and **Prepend 25**.
+The same message stays at the top, at the same pixel within its row. If that
+pixel disappears, the position clamps to the row's last pixel. The end of
+the document also bounds the viewport.
+
+[The provider](message_history.foil) gives a million messages stable IDs and
+cycles through eight measured paragraphs. It materializes the visible rows.
+This measures scrolling through a long document, not loading a million
+distinct strings. [Extents](../../../src/foil/stdlib/extents.foil) stores the
+height pattern as prefix sums. A measured correction splits just the path to
+its row. Use `capture` and `restore` with the caller's key-to-rank mapping
+across insertions. Keep large offsets integral and translate children into
+pane coordinates before emitting float positions.
+
+`goo_type/around` wraps words through the spans left by rectangular exclusions,
+such as a message number. Its half-open `origins` interval permits reuse of
+the same local fragments as the paragraph moves past fixed exclusions.
+Changing the width, text, metrics or exclusion geometry requires remeasurement.
+
+`--history` times 2,048 one-pixel and 2,048 32-pixel native requests and
+checks every resulting offset. For Wayland presentation feedback run the
+following in a single-window, 1200 × 900, scale-one, 240 Hz test session.
+The probe injects SDL wheel input at (610, 420) on an independent clock.
+Leave the window open until the clock file contains all events and the
+compositor has returned feedback. Repeat with `SCROLL_STEP=32`.
+
+```sh
+g=extras/mounts/goo
+b=$(mktemp -d)
+bash "$g/scripts/bench-input-probe-build.sh" --scroll "$b/scroll.so"
+PETAFAB_PRESENT_LIBRARY="$b/scroll.so" PETAFAB_PRESENT_ALL=1 \
+PETAFAB_PRESENT_TRACE="$b/feedback" PETAFAB_GEOMETRY_TRACE=1 \
+PETAFAB_TRACE_PANE=history/list SCROLL_CLOCK="$b/clock" SCROLL_COUNT=2048 SCROLL_STEP=1 \
+  "$g/bin/petafab-gallery" --page component/message-history --present-mode fifo 2>"$b/log"
+```
+
+Join the offset change to the event number in `clock`, then match the
+`geometry` frame number in `log` to `seq` in `feedback`. Count skips and
+discards separately. The native renderer keeps immutable quads and the
+placement pages in the window heap until their timeline values complete.
+`bytes` counts new quad records, `placements` counts changed instance bytes,
+`paths` and `curves` count new outline records, and `atlas` counts texture
+upload bytes. A group translation still writes a draw root.
 
 ### Native shaped text
 

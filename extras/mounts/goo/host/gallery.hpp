@@ -112,6 +112,8 @@ struct Gallery {
             return r;
         }
     } shift;
+    string drawing;
+    bool translated = false;
     string token, story = env("GOO_STORY"), page = env("GOO_PAGE"), body, rail, marker, dismiss, def;
     int width = 0, height = 0, inset, gap, lineStep;
     double offset = 0;
@@ -468,12 +470,18 @@ struct Gallery {
         vector<const Node *> overlays;
         std::string_view hoverGroup;
         double bottom = view.y;
+        drawing.clear();
         for (const auto &n : nodes) {
+            if (n.preparedFrom >= 0 && !n.pane.horizontal && n.item.style == "drawing")
+                drawing = n.pane.id;
             if (!hovered.empty() && n.item.id == hovered) hoverGroup = n.hoverGroup;
             modal |= n.item.modal;
             if (n.item.kind == marker)
                 overlays.push_back(&n);
             else if (content && !fixed(n) && n.panel.empty() && n.pane.id.empty()) {
+                // A bounded drawing owns its overflow. Overscan and the last
+                // visible line must never create a second, outer scrollbar.
+                if (!drawing.empty() && n.item.pane == drawing) continue;
                 double end = n.item.y + n.item.h;
                 if (n.item.clip && !n.item.pane.empty()) end = std::min(end, double(n.item.clip->y + n.item.clip->h));
                 bottom = std::max(bottom, end);
@@ -581,7 +589,9 @@ struct Gallery {
                         clip = clip->intersect(view);
                     } else
                         clip = view;
-                    if (!clip->w || !clip->h || !placement::visible(r.y, r.h, view.y, clip->y, clip->h)[0]) continue;
+                    // Keep overscan in a drawing. Only its visible intersection is interactive.
+                    if (!clip->w || !clip->h || ((drawing.empty() || i.pane != drawing) &&
+                        !placement::visible(r.y, r.h, view.y, clip->y, clip->h)[0])) continue;
                 }
             }
             if (pane) {
@@ -731,6 +741,7 @@ struct Gallery {
                 if (!fullProjection && n.pane.id == id && n.preparedFrom >= 0 && pos >= n.preparedFrom && pos <= n.preparedTo &&
                     (shift.pane.empty() || shift.pane == id)) {
                     shift = {id, bind.id, pos, pos - n.pane.offset, n.pane.horizontal, n.box()};
+                    translated = id == drawing && !e.contains("drafts") && preview.last.is_null();
                     return;
                 }
         }
@@ -779,6 +790,7 @@ struct Gallery {
         dispatch(op, bind.id, value);
     }
     Json event(Json e, Frame frame) {
+        translated = false;
         // Check only the captured binding, including any projected group suffix.
         string capture, previous;
         if (e.contains("captureFor")) {
@@ -814,6 +826,13 @@ struct Gallery {
         paint(frame);
         if (moving && preview.mark(frame.items)) stamps.clear();
         Json out = meta;
+        if (!drawing.empty())
+            for (size_t i = 0; i < frame.panes.size(); ++i)
+                if (frame.panes[i].id == drawing) {
+                    out["drawingPane"] = i;
+                    out["translated"] = translated && shift.pane == drawing && e.at("type") == "scroll";
+                    break;
+                }
         if (!capture.empty()) {
             const auto at = bindings.find(capture);
             out["sameBinding"] = at != bindings.end() && at->second.id == previous;

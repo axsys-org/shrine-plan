@@ -3,6 +3,20 @@
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 out=${1:?Usage: bench-input-probe-build.sh OUTPUT_BINARY [PRESENTATION_TRACE_SO [MOTION_FRAME_SO]]}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+generate() {
+    wayland-scanner client-header "$2" "$work/$1.h"
+    wayland-scanner private-code "$2" "$work/$1.c"
+}
+if [[ $out == --scroll ]]; then
+    protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+    generate presentation-time "$protocols/stable/presentation-time/presentation-time.xml"
+    cc -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -shared -fPIC \
+        "$here/bench-scroll.c" "$work/presentation-time.c" \
+        $(pkg-config --libs --cflags wayland-client sdl3) -o "${2:?Expected scroll probe output path}"
+    exit
+fi
 screen=${WLR_SCREENCOPY_XML:-}
 if [[ -z "$screen" ]]; then
     for xml in /usr/share/wlr-protocols/unstable/wlr-screencopy-unstable-v1.xml \
@@ -11,12 +25,6 @@ if [[ -z "$screen" ]]; then
     done
 fi
 : "${screen:?Set WLR_SCREENCOPY_XML to the wlr-protocols screencopy XML}"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-generate() {
-    wayland-scanner client-header "$2" "$work/$1.h"
-    wayland-scanner private-code "$2" "$work/$1.c"
-}
 generate screencopy "$screen"
 generate pointer "${WLR_VIRTUAL_POINTER_XML:-$(dirname "$screen")/wlr-virtual-pointer-unstable-v1.xml}"
 # Unmodified MIT-licensed protocol from atx/wtype, protocol/virtual-keyboard-unstable-v1.xml.

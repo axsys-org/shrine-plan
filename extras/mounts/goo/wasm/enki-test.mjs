@@ -130,6 +130,22 @@ try {
     if(offset===0) assert.deepEqual(frame.items,start.items);
   }
   assert.equal(calls,ready);
+  {
+    const {dispatch}=createPreparedScene(createGalleryInstance({...traced,frame},'catalog',undefined,'component/message-history'));
+    const pane=f=>f.scrollPanes.find(n=>n.id==='history/list');
+    const anchor=f=>f.items.find(n=>n.id==='history/row/500001').y-pane(f).y;
+    const initial=dispatch(size);
+    const middle=pane(initial).offset;
+    assert.ok(middle>2**24);
+    const y=anchor(initial)-1;
+    assert.equal(anchor(dispatch({type:'scroll',id:'history/list',offset:middle+1})),y);
+    const narrow=dispatch({type:'activate',id:'history/reflow'});
+    assert.equal(anchor(narrow),y);
+    assert.ok(pane(narrow).offset>middle+1);
+    const older=dispatch({type:'activate',id:'history/prepend'});
+    assert.equal(anchor(older),y);
+    assert.ok(pane(older).offset>pane(narrow).offset);
+  }
   // Native motion reuses Foil's stops. The committed paint must agree.
   for (const [page,y] of [['base/text-view',10],['base/text-selection',32]]) {
     const reader=createPreparedScene(createGalleryInstance(traced,'catalog',undefined,page));
@@ -356,7 +372,7 @@ try {
     'base/motion','base/dialog','base/alert-dialog','base/sheet','component/scrollable',
     'component/textarea','component/questionnaire','component/calendar','component/date-picker',
     'component/form','component/dialog','component/focus-trap','component/sheet','component/input',
-    'component/button','component/button-group','component/tabs','component/editor-diff','component/message-scroller'];
+    'component/button','component/button-group','component/tabs','component/editor-diff','component/message-scroller','component/message-history'];
   if (process.argv.includes('--all')) {
     pages.length=0;
     const index=createGalleryInstance({...program,frame},'catalog');
