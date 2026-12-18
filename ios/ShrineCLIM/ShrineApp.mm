@@ -10,6 +10,7 @@
 
 #include <shrine/input.h>
 #include "shrine_uikit_bridge.h"
+#import "ShrineWidgetsHost.h"
 
 extern "C" {
 #include "axsys/allocator.h"
@@ -498,6 +499,7 @@ static void handle_keyboard_request(bool visible) {
 
   if (!self.vmStarted) {
     self.vmStarted = YES;
+    shrine_clim_metal_record_submission();
     shrine_uikit_bind_metal_layer((__bridge void*)ml,
                                   (float)b.size.width, (float)b.size.height,
                                   (float)scale, st, (float)sa.right, sb, (float)sa.left);
@@ -823,8 +825,43 @@ static void handle_keyboard_request(bool visible) {
 }
 @end
 
+static BOOL shrine_wants_widgets_backend(uint64_t* out_fixture) {
+  NSArray<NSString*>* args = [[NSProcessInfo processInfo] arguments];
+  BOOL widgets = NO;
+  uint64_t fixture = 0;
+  for (NSUInteger i = 0; i < args.count; i++) {
+    NSString* a = args[i];
+    if ([a isEqualToString:@"-ShrineBackend"] && i + 1 < args.count) {
+      NSString* val = args[i + 1];
+      if ([val caseInsensitiveCompare:@"widgets"] == NSOrderedSame) {
+        widgets = YES;
+      }
+    } else if ([a isEqualToString:@"-ShrineFixture"] && i + 1 < args.count) {
+      NSString* val = args[i + 1];
+      if ([val caseInsensitiveCompare:@"notes"] == NSOrderedSame) {
+        fixture = 1;
+      } else if ([val caseInsensitiveCompare:@"chat"] == NSOrderedSame) {
+        fixture = 0;
+      }
+    }
+  }
+  if (!widgets) {
+    NSString* envBackend =
+        [[NSProcessInfo processInfo] environment][@"SHRINE_BACKEND"];
+    if (envBackend &&
+        [envBackend caseInsensitiveCompare:@"widgets"] == NSOrderedSame) {
+      widgets = YES;
+    }
+  }
+  if (out_fixture)
+    *out_fixture = fixture;
+  return widgets;
+}
+
 @interface ShrineSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
+@property (nonatomic, assign) BOOL widgetsMode;
+@property (nonatomic, strong, nullable) ShrineWidgetsViewController* widgetsVC;
 @end
 
 @implementation ShrineSceneDelegate
@@ -838,19 +875,50 @@ static void handle_keyboard_request(bool visible) {
     return;
   UIWindowScene* windowScene = (UIWindowScene*)scene;
   UIWindow* win = [[UIWindow alloc] initWithWindowScene:windowScene];
-  win.rootViewController = [[ShrineViewController alloc] init];
+
+  // §6 Split BEFORE creating ShrineMetalView, binding any Metal layer,
+  // installing the old gesture/keyboard bridge, or starting any display link.
+  uint64_t fixture = 0;
+  if (shrine_wants_widgets_backend(&fixture)) {
+    self.widgetsMode = YES;
+    NSBundle* bundle = [NSBundle mainBundle];
+    ShrineWidgetsLaunchConfig* cfg = [[ShrineWidgetsLaunchConfig alloc] init];
+    cfg.bundlePath = [bundle pathForResource:@"clim-ios" ofType:@"bundle"] ?: @"";
+    cfg.resourceDir = [bundle resourcePath] ?: @"";
+    cfg.fixture = fixture;
+    ShrineWidgetsViewController* wvc =
+        [[ShrineWidgetsViewController alloc] initWithLaunchConfig:cfg];
+    self.widgetsVC = wvc;
+    win.rootViewController = wvc;
+  } else {
+    self.widgetsMode = NO;
+    win.rootViewController = [[ShrineViewController alloc] init];
+  }
+
   self.window = win;
   [win makeKeyAndVisible];
 }
 
+- (void)sceneDidDisconnect:(UIScene*)scene {
+  (void)scene;
+  if (self.widgetsVC) {
+    [self.widgetsVC shutdownWidgets];
+    self.widgetsVC = nil;
+  }
+}
+
 - (void)sceneDidBecomeActive:(UIScene*)scene {
   (void)scene;
-  shrine_uikit_push_surface_focus(true);
+  if (!self.widgetsMode) {
+    shrine_uikit_push_surface_focus(true);
+  }
 }
 
 - (void)sceneWillResignActive:(UIScene*)scene {
   (void)scene;
-  shrine_uikit_push_surface_focus(false);
+  if (!self.widgetsMode) {
+    shrine_uikit_push_surface_focus(false);
+  }
 }
 
 @end
