@@ -38,4 +38,78 @@
 (define (option perc name) (member perc ["maybe"] name [nt:tany]))
 (define (result perc name) (member perc ["either"] name [nt:tany nt:tany]))
 
-(#export constructor pail-constructor member option result)
+;; Box a lowered Foil value of type `ty` into its canonical runtime `pail`
+;; representation before crossing into Foil code typed as `pail` or `any`
+;; (e.g. /lib publication and compiler_services/evaluator).
+;; Uses Foil's canonical `elab-pail-box` for all ground data types (primitives,
+;; sums, closed-sum arms, and records with nested canonicalization), falling
+;; back to runtime-brand wrapping for function-bearing standalone nominal
+;; records (such as form, op, weep_op, and command_hand/grant).
+(define (box-pail sut world ty raw)
+  (define ground
+    (Try (lambda (ignored)
+      (define compiler (elab:compiler-for sut))
+      (define r (elab:elab-pail-box compiler 0 nt:tpail [(nt:type-arg ty)]))
+      ((subject:tc-ffi-val (_1 r)) raw)) 0))
+  (If (Eq 0 (Hd ground))
+    (_0 ground)
+    (let* ((pkr (nt:pail-key world ty))
+           (pk (_1 pkr))
+           (tkr (nt:typed-key (_0 pkr) ty))
+           (tk (_1 tkr))
+           (standalone-nominal? (And tk (Eq 0 (_0 tk))))
+           (has-pail-brand? (And pk (Nil (Eq 0 (_0 pk))))))
+      (If (And standalone-nominal? has-pail-brand?)
+        (let ((cr (Try (lambda (ignored)
+                    (fc:compile-runtime-brand (_0 tkr) sc:default-resolver ty)) 0)))
+          (If (Eq 0 (Hd cr))
+            (let ((brand (_2 (_0 cr))))
+              (If (Eq brand (Hd raw)) raw (brand raw)))
+            raw))
+        raw))))
+
+;; O(1) structural check directly on `sut`: returns 1 iff `ty` is a nominal
+;; type path (following aliases) whose target scheme body is a nominal record
+;; ("/boot/types/row"). Avoids building TypeWorld or invoking the elaborator
+;; for functions, primitives, generic applications, and sum types.
+(define (nominal-record-type? sut ty)
+  (define (follow cur fuel)
+    (If (Or (Nil fuel) (Nil (Equal "/boot/types/path" (Hd cur)))) 0
+      (let ((tc (subject:got-entry-tc (_0 cur) sut)))
+        (If (Nil (And tc (Equal "TC_TYP" (Hd tc)))) 0
+          (let ((body (nt:scheme-body (subject:tc-typ-inner tc))))
+            (cond
+              ((Equal "/boot/types/row" (Hd body)) 1)
+              ((Equal "/boot/types/path" (Hd body)) (follow body (Dec fuel)))
+              (else 0)))))))
+  (follow ty 16))
+
+;; Box a standalone nominal record value for /lib publication without invoking
+;; elab-pail-box. Threads `world` and a per-module `brand-cache` (list of
+;; [ty brand-or-0]) so repeated definitions of the same nominal type compute
+;; their runtime brand once. Returns [next-world next-cache boxed-row].
+(define (box-publication-nominal world brand-cache ty raw)
+  (define cached (find (lambda (entry) (Equal ty (_0 entry))) brand-cache))
+  (If cached
+    (let ((brand (_1 (_0 cached))))
+      [world brand-cache
+       (If brand [(If (Eq brand (Hd raw)) raw (brand raw))] [])])
+    (let* ((pkr (nt:pail-key world ty))
+           (pk (_1 pkr))
+           (tkr (nt:typed-key (_0 pkr) ty))
+           (tk (_1 tkr))
+           (world1 (_0 tkr))
+           (standalone-nominal? (And tk (Eq 0 (_0 tk))))
+           (has-pail-brand? (And pk (Nil (Eq 0 (_0 pk)))))
+           (brand
+             (If (And standalone-nominal? has-pail-brand?)
+               (let ((cr (Try (lambda (ignored)
+                           (fc:compile-runtime-brand world1 sc:default-resolver ty)) 0)))
+                 (If (Eq 0 (Hd cr)) (_2 (_0 cr)) 0))
+               0))
+           (cache1 (snoc [ty brand] brand-cache)))
+      [world1 cache1
+       (If brand [(If (Eq brand (Hd raw)) raw (brand raw))] [])])))
+
+(#export constructor pail-constructor member option result box-pail
+         nominal-record-type? box-publication-nominal)

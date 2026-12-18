@@ -1,0 +1,247 @@
+~~ next
+-* '/stdlib/runtime/helm
+-* '/btc_bytes
+-* '/btc_types
+-* '/btc_chain
+-* '/btc_foot
+
+ ' --- btc_io_foot ---
+ ' Namespace-facing dumb-pipe Bitcoin SPV foot registered at /<self>/io/btc.
+ ' Wraps btc_foot so pure hands can observe SPV sync/tip state via
+ ' /<self>/io/btc/tip and submit verified header/filter/block/tx queries
+ ' via outbox cards ['out 'btc ...] without touching sockets or actors.
+
+ + btc_io_foot
+   + tip_card
+     \ ready=bool height=nat hash=nat
+     ^ myth
+     = m0 | myth/sing '/ready (pails/b ready)
+       m1 m0.put('/height pails/n(height))
+     m1.put('/hash pails/n(hash))
+
+   + query_kind
+     & ,/header ,/filter ,/block ,/tx
+     + header
+       @ height=nat
+     + filter
+       @ height=nat
+     + block
+       @ height=nat
+     + tx
+       @ block_hash=nat txid=nat
+
+   + query
+     @ card_path=path
+       kind=btc_io_foot/query_kind
+       reply_to=path
+       reply_op=maybe[path]
+
+   + parse_query
+     \ card_path=path payload=myth
+     ^ maybe[btc_io_foot/query]
+     > {./some reply_to=_} (payload.path_at '/reply_to) ./none
+     = kind_s payload.txt_at('/kind)
+       op     payload.path_at('/reply_op)
+     ? (equal[str] kind_s "header")
+       = h payload.nat_at('/height 0)
+       | ./some (:/query card_path (:/query_kind/header h) reply_to op)
+     ? (equal[str] kind_s "filter")
+       = h payload.nat_at('/height 0)
+       | ./some (:/query card_path (:/query_kind/filter h) reply_to op)
+     ? (equal[str] kind_s "block")
+       = h payload.nat_at('/height 0)
+       | ./some (:/query card_path (:/query_kind/block h) reply_to op)
+     ? (equal[str] kind_s "tx")
+       = bh payload.nat_at('/block_hash 0)
+         tx payload.nat_at('/txid 0)
+       | ./some (:/query card_path (:/query_kind/tx bh tx) reply_to op)
+     ./none
+
+   + sub_msg
+     @ ev=btc_foot/sub_event
+
+   + done_msg
+     @ card_path=path
+       reply_to=path
+       reply_op=maybe[path]
+       result=myth
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       btc_io_foot/sub_msg
+       btc_io_foot/done_msg
+
+   + sub_bridge
+     \ self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       foot          caps.at(0)
+     % ignored=nat 0
+     ^ nat
+     = ;{* ev=_ extra=_} | Recv[btc_foot/sub_event] 0
+     ; (helm/close_caps extra)
+     ; (Try (\ x=nat (Send foot (:/sub_msg ev))) 0)
+     | _ 0
+
+   + query_worker
+     \ q=btc_io_foot/query self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       foot          caps.at(0)
+       btc           caps.at(1)
+       err_card      | (myth/sing '/ok (pails/b ./false)).put('/err pails/t("BTC worker failed"))
+       run_query
+         \ ignored=nat
+         ^ myth
+         ? q.kind
+           > {./header h=_}
+             ; (SendCaps btc (btc_foot/msg/get_header_by_height h) [0])
+             = ;{* ans=_ rc=_} | Recv[either[str btc_chain/entry]] 0
+             ; (helm/close_caps rc)
+             ? ans
+               > {./err why=_}
+                 = m0 | myth/sing '/ok (pails/b ./false)
+                 m0.put('/err pails/t(why))
+               > {./ok ent=_}
+                 = m0 | myth/sing '/ok (pails/b ./true)
+                   m1 m0.put('/height pails/n(ent.height))
+                   m2 m1.put('/hash pails/n(ent.hash))
+                 m2.put('/timestamp pails/n(ent.header.timestamp))
+           > {./filter h=_}
+             ; (SendCaps btc (btc_foot/msg/get_filter_by_height h) [0])
+             = ;{* ans=_ rc=_} | Recv[either[str btc_foot/filter_found]] 0
+             ; (helm/close_caps rc)
+             ? ans
+               > {./err why=_}
+                 = m0 | myth/sing '/ok (pails/b ./false)
+                 m0.put('/err pails/t(why))
+               > {./ok ff=_}
+                 = m0 | myth/sing '/ok (pails/b ./true)
+                   m1 m0.put('/height pails/n(ff.height))
+                   m2 m1.put('/block_hash pails/n(ff.block_hash))
+                 m2.put('/filter pails/n(ff.filter))
+           > {./block h=_}
+             ; (SendCaps btc (btc_foot/msg/get_block_by_height h) [0])
+             = ;{* ans=_ rc=_} | Recv[either[str btc_types/block]] 0
+             ; (helm/close_caps rc)
+             ? ans
+               > {./err why=_}
+                 = m0 | myth/sing '/ok (pails/b ./false)
+                 m0.put('/err pails/t(why))
+               > {./ok blk=_}
+                 = m0 | myth/sing '/ok (pails/b ./true)
+                 m0.put('/height pails/n(h)).put('/tx_count pails/n(blk.txs.len))
+           > {./tx bh=_ txid=_}
+             ; (SendCaps btc (btc_foot/msg/get_tx bh txid) [0])
+             = ;{* ans=_ rc=_} | Recv[either[str btc_foot/tx_found]] 0
+             ; (helm/close_caps rc)
+             ? ans
+               > {./err why=_}
+                 = m0 | myth/sing '/ok (pails/b ./false)
+                 m0.put('/err pails/t(why))
+               > {./ok tf=_}
+                 = m0 | myth/sing '/ok (pails/b ./true)
+                   m1 m0.put('/height pails/n(tf.height))
+                   m2 m1.put('/block_hash pails/n(tf.block_hash))
+                 m2.put('/index pails/n(tf.index))
+       ;res_card     (Try run_query 0).fall(err_card)
+     ; (Try (\ x=nat (Send foot (:/done_msg q.card_path q.reply_to q.reply_op res_card))) 0)
+     ; (CloseHandle btc)
+     | CloseHandle foot
+
+   + launch_new
+     \ parent=nat btc=nat self=iota out=axal[saga] st0=outbox_foot/state
+     ^ outbox_foot/state
+     = items | outbox_foot/extract self 'btc out
+     | items.fold st0
+     \ ;st=outbox_foot/state {* p=_ c=_}
+     ^ outbox_foot/state
+     ? (outbox_foot/seen p st) st
+     ? (:/parse_query p c.payload)
+       > ./none (outbox_foot/drop_card parent 'btc p st)
+       > {./some q=_}
+         = ;w | Spawn (:/query_worker q)
+         ; (SendCaps w 0 [0 btc])
+         ; (CloseHandle w)
+         | outbox_foot/track p st
+
+   + parse_network
+     \ name=str
+     ^ btc_types/network
+     ? (equal[str] name "regtest") ./regtest
+     ./mainnet
+
+   + continue
+     ' Live loop entrypoint preserved across runtime_reload/foot handoff.
+     \ btc=nat tip_p=path init=feet/init st0=outbox_foot/state self=nat
+     ^ nat
+     = world init.home.at(0)
+     % st=outbox_foot/state st0
+     ^ nat
+     = ;{* msg=_ caps=_} | Recv[btc_io_foot/task] 0
+     ; (helm/close_caps caps)
+     ? msg
+       > {feet/fact _ _ out=_}
+         = ;next | :/launch_new init.parent btc world out st
+         | _ next
+       > {btc_io_foot/sub_msg ev=_}
+         = card=myth
+           ? ev
+             > {./synced h=_ bh=_} (:/tip_card ./true h bh)
+             > {./best be=_}
+               ? be
+                 > {./new h=_ bh=_} (:/tip_card ./true h bh)
+                 > {./reorg_rollback _ _ _ h=_ bh=_}
+                   | :/tip_card ./true h bh
+             > {./disconnected _} (:/tip_card ./false 0 0)
+         = c0                     | task/vine tip_p (writ/make card)
+           cmds=row[foot_command] [c0]
+           qry                    | feet/query/commit ./none cmds
+         ; (Send init.parent (feet/request '/btc/tip qry))
+         | _ st
+       > done=btc_io_foot/done_msg
+         = ;next | outbox_foot/retire_reply init.parent 'btc
+                   done.card_path done.reply_to done.reply_op done.result st
+         | _ next
+       > reply=feet/reply
+         = ;next | outbox_foot/handle_reply init.parent 'btc reply st
+         | _ next
+       > swapped=runtime_reload/foot
+         swapped..resume((* btc tip_p init st self))
+       > i=feet/init (_ st)
+
+   + run
+     \ init=feet/init self=nat
+     ^ nat
+     = rec=myth
+       > {./some sg=_} init.ax.fil myth/new
+       | unpin sg.myth
+     = world      init.home.at(0)
+       net        | :/parse_network rec.txt_at('/network)
+       h0         rec.txt_at('/btc_host)
+       host=str   (? (eq h0.len 0) "127.0.0.1" h0)
+       p0         rec.nat_at('/btc_port 0)
+       def_p      (? (equal[btc_types/network] net ./regtest) 18444 8333)
+       port       (? (eq p0 0) def_p p0)
+       tip_p=path [world 'io 'btc 'tip]
+       ;btc       | btc_foot/start net
+       ;sub       | Spawn :/sub_bridge
+     ; (SendCaps sub 0 [0])
+     ; (SendCaps btc btc_foot/msg/subscribe_best [sub])
+     ; (CloseHandle sub)
+     ; (Send btc (btc_foot/msg/connect host port))
+     | :/continue btc tip_p init outbox_foot/empty_state self
+
+   + start
+     \ server=nat self=iota
+     ^ nat
+     = home=path [self 'io 'btc]
+       reg       | helm/startup/register home :/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? reply.err.is_some (error (pails/t "btc_io_foot registration failed"))
+     0

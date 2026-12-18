@@ -122,6 +122,9 @@
    + face
      ^ path
      '/sys/face
+   + fault
+     ^ path
+     '/sys/fault
    + form
      ^ path
      '/sys/form
@@ -133,6 +136,9 @@
        ^ path
        '/sys/fs/extensions
      + source
+       + activated
+         ^ path
+         '/sys/fs/source/activated
        + assets
          ^ path
          '/sys/fs/source/assets
@@ -383,6 +389,9 @@
    + src
      ^ path
      '/sys/src
+   + state
+     ^ path
+     '/sys/state
    + tack
      ^ path
      '/sys/tack
@@ -1159,6 +1168,204 @@
    ' (bond/crew).
    ^ path
    bond/crew
+ + state_slot
+   ' The well-known slot holding a typed hand's nominal state value.
+   ^ path
+   system_vocabulary/state
+ + fault_slot
+   ' The well-known slot holding an isolated reactive hear fault.
+   ^ path
+   system_vocabulary/fault
+
+ + weep
+   ' Combinators for presence-aware, fallible writ/weep operations.
+   + keep_sys
+     ' Preserve existing /sys/limb and /sys/crew on updates unless the
+     ' transition explicitly sets them.
+     \ f={\ myth maybe[myth] ^ either[iota myth]}
+     ^ {\ myth maybe[myth] ^ either[iota myth]}
+     \ input=myth existing=maybe[myth]
+     < next=_ (f input existing)
+     > {./some cur=_} existing (./ok next)
+     = n1 (? (next.has(limb_slot)) next (myth/copy_slot limb_slot cur next))
+       n2 (? (n1.has(crew_slot)) n1 (myth/copy_slot crew_slot cur n1))
+     | ./ok n2
+
+   + upsert
+     ' Standard upsert: create if absent, replace if present, keeping
+     ' existing /sys/limb and /sys/crew.
+     \ f={\ myth myth ^ either[iota myth]}
+     ^ weep_op
+     = body
+       \ input=myth existing=maybe[myth]
+       | f input existing.fall(myth/new)
+     | weep_op (weep/keep_sys body)
+
+   + update
+     ' Strict update-only: rejects absent targets with 'weep_missing.
+     \ f={\ myth myth ^ either[iota myth]}
+     ^ weep_op
+     = body
+       \ input=myth existing=maybe[myth]
+       ^ either[iota myth]
+       > {./some cur=_} existing (./err 'weep_missing)
+       | f input cur
+     | weep_op (weep/keep_sys body)
+
+   + create
+     ' Create-once: rejects existing targets with 'weep_exists.
+     \ f={\ myth ^ either[iota myth]}
+     ^ weep_op
+     = body
+       \ input=myth existing=maybe[myth]
+       ^ either[iota myth]
+       ? existing.is_some (./err 'weep_exists)
+       | f input
+     | weep_op body
+
+   + meld
+     ' Generic merge-or-create weep_op (preserves /sys/limb and /sys/crew).
+     ^ weep_op
+     | weep/upsert
+     \ input=myth cur=myth
+     | ./ok cur.meld(input)
+
+ + hand
+   ' Typed hand combinators and card-emission helpers.
+   + card
+     @ p=path q=writ
+
+   + to_yell_cards
+     \ cs=row[hand/card]
+     ^ row[{* p=path q=writ}]
+     cs.map(\ c=hand/card (* c.p c.q))
+
+   + step
+    !! s
+     @ cards=row[hand/card] state=s
+
+   + stay
+     ! s
+     \ st=s
+     ^ hand/step[s]
+     | hand/step[s] row[hand/card]/empty st
+
+   + spec
+    !! s
+     @ decode={\ pail ^ maybe[s]}
+       encode={\ s ^ pail}
+       initial={\ bowl myth ^ s}
+       on_init={\ bowl s ^ hand/step[s]}
+       on_talk={\ bowl s myth ^ hand/step[s]}
+       on_take={\ bowl s axal[mode] ^ hand/step[s]}
+       on_hear={\ bowl s row[dep] ^ hand/step[s]}
+       on_migrate={\ bowl myth pail ^ maybe[s]}
+
+   + default_spec
+     ! s
+     \ decode={\ pail ^ maybe[s]} encode={\ s ^ pail}
+       initial={\ bowl myth ^ s}
+     ^ hand/spec[s]
+     = no_init (\ b=bowl st=s (hand/stay[s] st))
+       no_talk (\ b=bowl st=s add=myth (hand/stay[s] st))
+       no_take (\ b=bowl st=s g=axal[mode] (hand/stay[s] st))
+       no_hear (\ b=bowl st=s r=row[dep] (hand/stay[s] st))
+       no_mig  (\ b=bowl cur=myth raw=pail ^ maybe[s] ./none)
+     | hand/spec[s] decode encode initial no_init no_talk no_take no_hear
+       no_mig
+
+   + state_of
+     ! s
+     \ decode={\ pail ^ maybe[s]} fallback=s rec=myth
+     ^ s
+     > {./some held=_} rec.get(state_slot) fallback
+     (decode held).fall(fallback)
+
+   + typed
+     ! s
+     ' Wrap a typed state reducer into a standard form. State lives in
+     ' /sys/state; all other slots (including /sys/limb and /sys/crew)
+     ' are preserved automatically. If /sys/state is present but fails
+     ' to decode (e.g. after a hot-reloaded schema change), runs
+     ' on_migrate and traps into Phase 2 fault isolation if unmigrated
+     ' rather than silently resetting durable state.
+     \ sp=hand/spec[s]
+     ^ form
+     = load
+         \ b=bowl cur=myth
+         ^ s
+         > {./some held=_} cur.get(state_slot) (sp..initial b cur)
+         > {./some st=_} (sp..decode held)
+           > {./some mig=_} (sp..on_migrate b cur held)
+             ; (error (pails/t "hand_state_decode_failed"))
+             | sp..initial b cur
+           mig
+         st
+       store
+         \ cur=myth out=hand/step[s]
+         ^ yell
+         = encoded (sp..encode out.state)
+           cs      (hand/to_yell_cards out.cards)
+         | yell cs cur.put(state_slot encoded)
+       f_init
+         \ b=bowl cur=myth
+         ^ yell
+         = ;st0 (load b cur)
+         | store cur (sp..on_init b st0)
+       f_talk
+         \ b=bowl cur=myth add=myth
+         ^ yell
+         = ;st0 (load b cur)
+         | store cur.meld(add) (sp..on_talk b st0 add)
+       f_take
+         \ b=bowl cur=myth g=axal[mode]
+         ^ yell
+         = ;st0 (load b cur)
+         | store cur (sp..on_take b st0 g)
+       f_hear
+         \ b=bowl cur=myth r=row[dep]
+         ^ yell
+         = ;st0 (load b cur)
+         | store cur (sp..on_hear b st0 r)
+     | form f_init f_talk f_take f_hear def_dead def_dead
+
+   + crew
+     ' Build a /sys/crew map from (slot, care, watched_path) triples.
+     \ entries=row[{* key=path c=care p=path}]
+     ^ crew
+     | entries.fold (mop/empty)
+     \ out=_ {* key=_ c=_ p=_}
+     | out.put key (dep c p)
+
+   + emit_weep
+     \ dst=path op_ref=path input=myth
+     ^ hand/card
+     | hand/card dst (writ/weep op_ref input)
+
+   + emit_make
+     \ dst=path card=myth
+     ^ hand/card
+     | hand/card dst (writ/make card)
+
+   + emit_cull
+     \ dst=path
+     ^ hand/card
+     | hand/card dst ./cull
+
+   + emit_out
+     ' Emit an outbox card to /out/<foot>/<tail...> for a registered foot.
+     \ foot=iota tail=path payload=myth
+     ^ hand/card
+     = pfx=path ['out foot]
+       dst      pfx.weld(tail)
+     | hand/card dst (writ/make payload)
+
+   + fault_of
+     \ rec=myth
+     ^ maybe[hand_fault]
+     < held=_ rec.get(fault_slot)
+     > flt=hand_fault held ./none
+     | ./some flt
  + is_h
    ' Is this path under the temporal-transposition overlay (/h)?
    ' Read-only and derived: writes here fail the event.
@@ -2393,6 +2600,25 @@
      | context.crew.tap.fold (mop/empty)
      \ out=_ entry=_
      | out.put entry.key (saga/values entry.val)
+
+   + crew_record
+     ' Root record of one hydrated crew dependency, if present.
+     \ slot=path context=bowl
+     ^ maybe[myth]
+     (context.crew_value slot).fil
+
+   + peek_value
+     ' Committed-snapshot value tree from bowl.peek.
+     \ c=care target=path context=bowl
+     ^ res[axal[myth]]
+     (context..peek c target).run(saga/values)
+
+   + peek_x
+     ' Committed-snapshot exact record from bowl.peek, if live.
+     \ target=path context=bowl
+     ^ maybe[myth]
+     > {./known tree=_} (context.peek_value ./x target) ./none
+     tree.fil
 
  + view_project
    ' A view's answer cut to the selection: everything, or the part the

@@ -1,0 +1,67 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/do_http
+
+ ' Pure unit tests for DigitalOcean HTTP/JSON codecs, pagination,
+ ' rate-limit header parsing, bounded exponential backoff, and
+ ' foreign-resource ownership tag verification.
+
+ + do_provider_tests
+   + test_droplet_and_list_parsing
+     \ ignored=unit
+     ^ row[testing/check]
+     = sample
+         "{\"droplet\":{\"id\":424242,\"status\":\"active\",\"tags\":[\"shrine-testnet\",\"shrine-ops:abcd1234\",\"shrine-host:h1\"],\"networks\":{\"v4\":[{\"ip_address\":\"10.0.0.5\",\"type\":\"private\"},{\"ip_address\":\"203.0.113.10\",\"type\":\"public\"}]}},\"links\":{\"actions\":[{\"id\":998877}]}}"
+       r_dr | do_http/parse_droplet_response sample
+       d    r_dr.fall((do_http/droplet_obs "" "" "" "" "" row[str]/empty))
+       list_s
+         "{\"droplets\":[{\"id\":101,\"status\":\"new\",\"tags\":[\"shrine-testnet\"],\"networks\":{\"v4\":[]}}],\"links\":{\"pages\":{\"next\":\"https://api.digitalocean.com/v2/droplets?page=2\"}}}"
+       r_lp | do_http/parse_droplet_list list_s
+       lp   r_lp.fall((do_http/list_page row[do_http/droplet_obs]/empty ""))
+       act_s "{\"action\":{\"id\":998877,\"status\":\"completed\"}}"
+       r_ac | do_http/parse_action_response act_s
+       ac   r_ac.fall((do_http/action_obs "" ""))
+     *
+       | testing/true "droplet response parsed" r_dr.is_ok
+       | testing/text "droplet external_id parsed" "424242" d.external_id
+       | testing/text "droplet public ipv4 parsed" "203.0.113.10" d.ipv4_public
+       | testing/text "droplet private ipv4 parsed" "10.0.0.5" d.ipv4_private
+       | testing/text "create action_id parsed" "998877" d.action_id
+       | testing/true "ownership tags verified"
+         (do_http/verify_ownership_tags d.tags "shrine-ops:abcd1234" "shrine-host:h1")
+       | testing/true "foreign ownership tag rejected"
+         (not (do_http/verify_ownership_tags d.tags "shrine-ops:ffffffff" "shrine-host:h1"))
+       | testing/true "droplet list parsed" r_lp.is_ok
+       | testing/nat "droplet list count" 1 lp.droplets.len
+       | testing/text "pagination next url parsed"
+         "https://api.digitalocean.com/v2/droplets?page=2" lp.next_url
+       | testing/true "action response parsed" r_ac.is_ok
+       | testing/text "action status completed" "completed" ac.status
+
+   + test_rate_limits_and_backoff
+     \ ignored=unit
+     ^ row[testing/check]
+     = hdrs
+         [(* (bar/from_str "RateLimit-Remaining") (bar/from_str "4999"))
+          (* (bar/from_str "RateLimit-Reset") (bar/from_str "1700001234"))
+          (* (bar/from_str "Retry-After") (bar/from_str "12"))]
+       ri | do_http/parse_rate_headers hdrs
+       b0 | do_http/compute_backoff_s 0 0 0
+       b5 | do_http/compute_backoff_s 5 0 0
+       br | do_http/compute_backoff_s 1 12 0
+       bh | do_http/compute_backoff_s 1 999 0
+     *
+       | testing/nat "RateLimit-Remaining parsed" 4999 ri.remaining
+       | testing/nat "RateLimit-Reset parsed" 1700001234 ri.reset_ts
+       | testing/nat "Retry-After parsed" 12 ri.retry_after_s
+       | testing/nat "initial backoff is 3s" 3 b0
+       | testing/nat "backoff capped at 30s" 30 b5
+       | testing/nat "Retry-After honored" 12 br
+       | testing/nat "huge Retry-After capped at 60s" 60 bh
+
+ + tests
+   ^ row[testing/case]
+   *
+     (testing/case "do_provider JSON, pagination, ownership tags" do_provider_tests/test_droplet_and_list_parsing)
+     (testing/case "do_provider rate limits & bounded backoff" do_provider_tests/test_rate_limits_and_backoff)

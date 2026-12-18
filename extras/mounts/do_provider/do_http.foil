@@ -1,0 +1,246 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+
+ ' Pure DigitalOcean API v2 JSON codecs, header/rate-limit parsers,
+ ' ownership tag guards, and bounded exponential backoff rules.
+ ' Contains zero I/O; tested deterministically without network access.
+
+ + do_http
+   + droplet_obs
+     @ external_id=str
+       status=str
+       ipv4_public=str
+       ipv4_private=str
+       action_id=str
+       tags=row[str]
+
+   + list_page
+     @ droplets=row[do_http/droplet_obs]
+       next_url=str
+
+   + action_obs
+     @ action_id=str
+       status=str
+
+   + rate_info
+     @ remaining=nat
+       reset_ts=nat
+       retry_after_s=nat
+
+   + http_outcome
+     & ,/ok ,/rate_limited ,/ambiguous ,/not_found ,/client_err
+     + ok
+       @ status=nat body=str rate=do_http/rate_info
+     + rate_limited
+       @ retry_after_s=nat rate=do_http/rate_info
+     + ambiguous
+       @ code=str detail=str
+     + not_found
+       @ detail=str
+     + client_err
+       @ status=nat detail=str
+
+   ' --- JSON helpers ---
+
+   + str_array
+     \ v=json
+     ^ row[str]
+     > {json/arr xs=_} v row[str]/empty
+     | xs.sift
+     \ item=json
+     ^ maybe[str]
+     > {json/str s=_} item ./none
+     | ./some s
+
+   + nat_or_str
+     \ key=str kvs=row[jkv]
+     ^ str
+     > {./some v=_} (json/field key kvs) ""
+     ? v
+       > {json/str s=_} s
+       > {json/num neg=_ n=_} (? neg "" (nat/show n))
+     ""
+
+   + extract_ipv4
+     \ kvs=row[jkv] want_type=str
+     ^ str
+     > {./some nets=_} (json/field "networks" kvs) ""
+     > {json/obj nkvs=_} nets ""
+     > {./some v4=_} (json/field "v4" nkvs) ""
+     > {json/arr items=_} v4 ""
+     = init=str ""
+     | items.fold init
+     \ found=str item=json
+     ^ str
+     ? (gt found.len 0) found
+     > {json/obj ikvs=_} item ""
+     = ty | json/get_str "type" ikvs
+     ? (not (equal[str] ty want_type)) ""
+     | json/get_str "ip_address" ikvs
+
+   + decode_droplet_obj
+     \ kvs=row[jkv] action_id=str
+     ^ :/droplet_obs
+     = id    | :/nat_or_str "id" kvs
+       st    | json/get_str "status" kvs
+       pub   | :/extract_ipv4 kvs "public"
+       priv  | :/extract_ipv4 kvs "private"
+       tags
+         ? (json/field "tags" kvs)
+           > {./some tv=_} (:/str_array tv)
+           > ./none row[str]/empty
+     | :/droplet_obs id st pub priv action_id tags
+
+   + extract_create_action_id
+     \ root_kvs=row[jkv]
+     ^ str
+     > {./some lks=_} (json/field "links" root_kvs) ""
+     > {json/obj lkvs=_} lks ""
+     > {./some acts=_} (json/field "actions" lkvs) ""
+     > {json/arr xs=_} acts ""
+     ? (eq xs.len 0) ""
+     > {json/obj akvs=_} xs.at(0) ""
+     | :/nat_or_str "id" akvs
+
+   + parse_droplet_response
+     \ body=str
+     ^ either[str :/droplet_obs]
+     > {./some root=_} (json/parse_obj body) (./err "invalid json object")
+     > {./some dr=_} (json/field "droplet" root) (./err "missing droplet field")
+     > {json/obj dkvs=_} dr (./err "droplet is not object")
+     = aid | :/extract_create_action_id root
+     | ./ok (:/decode_droplet_obj dkvs aid)
+
+   + parse_droplet_list
+     \ body=str
+     ^ either[str :/list_page]
+     > {./some root=_} (json/parse_obj body) (./err "invalid json object")
+     > {./some drs=_} (json/field "droplets" root) (./err "missing droplets array")
+     > {json/arr items=_} drs (./err "droplets is not array")
+     = parsed
+       | items.sift
+       \ item=json
+       ^ maybe[do_http/droplet_obs]
+       > {json/obj dkvs=_} item ./none
+       | ./some (:/decode_droplet_obj dkvs "")
+     = next_url=str
+       > {./some lks=_} (json/field "links" root) ""
+       > {json/obj lkvs=_} lks ""
+       > {./some pgs=_} (json/field "pages" lkvs) ""
+       > {json/obj pkvs=_} pgs ""
+       | json/get_str "next" pkvs
+     | ./ok (:/list_page parsed next_url)
+
+   + parse_action_response
+     \ body=str
+     ^ either[str :/action_obs]
+     > {./some root=_} (json/parse_obj body) (./err "invalid json object")
+     > {./some act=_} (json/field "action" root) (./err "missing action field")
+     > {json/obj akvs=_} act (./err "action is not object")
+     = id | :/nat_or_str "id" akvs
+       st | json/get_str "status" akvs
+     | ./ok (:/action_obs id st)
+
+   ' --- Request builders ---
+
+   + build_create_body
+     \ name=str region=str size=str image=str ssh_csv=str tags=row[str]
+       user_data=str
+     ^ str
+     = t_arr | json/arr (tags.map (\ t=str json/str(t)))
+       ssh_parts | str/split_byte 44 ssh_csv
+       ssh_clean
+         | ssh_parts.sift
+         \ s=str
+         ^ maybe[json]
+         = tr s.trim_ascii
+         ? (eq tr.len 0) ./none
+         | ./some (json/str tr)
+       kvs=row[jkv]
+         [(json/kv_str "name" name)
+          (json/kv_str "region" region)
+          (json/kv_str "size" size)
+          (json/kv_str "image" image)
+          (jkv "tags" t_arr)
+          (json/kv_bool "monitoring" ./false)]
+       kvs (? (gt ssh_clean.len 0) kvs.snoc(jkv("ssh_keys" json/arr(ssh_clean))) kvs)
+       kvs (? (gt user_data.len 0) kvs.snoc(json/kv_str("user_data" user_data)) kvs)
+     | json_mod/show (json/obj kvs)
+
+   + build_reboot_body
+     ^ str
+     | json_mod/show (json/obj [(json/kv_str "type" "reboot")])
+
+   ' --- Rate limit, backoff & ownership guards ---
+
+   + parse_rate_headers
+     \ headers=row[{* name=nat value=nat}]
+     ^ :/rate_info
+     = init | :/rate_info 0 0 0
+     | headers.fold init
+     \ acc=:/rate_info {* name=_ value=_}
+     ^ :/rate_info
+     = k (bar/to_str name).trim_ascii.ascii_lower
+       v (bar/to_str value).trim_ascii
+       n (nat/parse v).fall(0)
+     ? (equal[str] k "ratelimit-remaining") acc.set_remaining(n)
+     ? (equal[str] k "ratelimit-reset") acc.set_reset_ts(n)
+     ? (equal[str] k "retry-after") acc.set_retry_after_s(n)
+     acc
+
+   + compute_backoff_s
+     ' Bounded exponential backoff: 3s, 6s, 12s, 24s, capped at 30s,
+     ' plus deterministic jitter 0..2s, honoring Retry-After (capped at 60s).
+     \ attempt=nat retry_after_s=nat jitter_seed=nat
+     ^ nat
+     = shift (? (gt attempt 3) 3 attempt)
+       base  | mul 3 (bex shift)
+       cap   (? (gt base 30) 30 base)
+       jit   | mod jitter_seed 3
+       exp   | add cap jit
+     ? (eq retry_after_s 0) exp
+     = ra_cap (? (gt retry_after_s 60) 60 retry_after_s)
+     | nmax ra_cap exp
+
+   + verify_ownership_tags
+     ' Destructive operations require BOTH ops ownership tag AND host tag.
+     \ tags=row[str] ops_tag=str host_tag=str
+     ^ bool
+     = has_ops  tags.any(\ t=str equal[str](t ops_tag))
+       has_host tags.any(\ t=str equal[str](t host_tag))
+     | and has_ops has_host
+
+   + fetch_err_name
+     \ code=nat
+     ^ str
+     ? (eq code 0) "bad_url"
+     ? (eq code 1) "dns"
+     ? (eq code 2) "connect"
+     ? (eq code 3) "tls"
+     ? (eq code 4) "deadline"
+     ? (eq code 5) "redirects"
+     ? (eq code 6) "too_large"
+     ? (eq code 7) "protocol"
+     "transport_error"
+
+   + classify_response
+     \ res=either[nat {* status=nat url=nat headers=row[{* name=nat value=nat}] body=nat}]
+     ^ :/http_outcome
+     ? res
+       > {./err code=_}
+         | ./ambiguous (:/fetch_err_name code) (str/cat_all ["fetch_err_" (nat/show code)])
+       > {./ok resp=_}
+         = {* status=_ url=_ headers=_ body=_} resp
+           bstr | bar/to_str body
+           rate | :/parse_rate_headers headers
+         ? (and (ge status 200) (lt status 300))
+           | ./ok status bstr rate
+         ? (eq status 404)
+           | ./not_found bstr
+         ? (eq status 429)
+           | ./rate_limited rate.retry_after_s rate
+         ? (ge status 500)
+           | ./ambiguous (str/cat_all ["http_" (nat/show status)]) bstr
+         | ./client_err status bstr

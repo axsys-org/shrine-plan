@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Thin operator CLI for Shrine's native /ops/api and /runs/api HTTP endpoints.
+
+Holds zero state of its own — all desired state, operations, audit trails,
+and test runs live inside the ops Shrine's persistent namespace.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import sys
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def api_call(base_url: str, path: str, payload=None, timeout=30):
+    url = base_url.rstrip('/') + path
+    data = None
+    headers = {'Accept': 'application/json'}
+    if payload is not None:
+        data = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as err:
+        body = err.read().decode('utf-8', errors='replace')
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = {'ok': False, 'error': body}
+        return err.code, parsed
+
+
+def render_worker_cloud_init(release_url: str, release_sha256: str, release_pubkey_pem: str,
+                             host_id: str, controller_id: str, controller_key: str,
+                             controller_host: str, controller_port: int, release_id: str,
+                             enrol_token: str, mounts: str, mesa_port: int = 39461) -> str:
+    tmpl = (ROOT / 'deploy' / 'cloud-init.yaml.tmpl').read_text()
+    enrol_obj = {
+        'host_id': host_id,
+        'controller_id': controller_id,
+        'controller_key': controller_key,
+        'controller_host': controller_host,
+        'controller_port': controller_port,
+        'release_id': release_id,
+        'runtime_abi': 'enki-opset83-v1',
+        'persistence_format': 'gc3-arena-layout-2',
+        'token': enrol_token,
+    }
+    replacements = {
+        '__EXTRA_SSH_KEYS_YAML__': '',
+        '__ROLE__': 'worker',
+        '__HOST_ID__': host_id,
+        '__RELEASE_URL__': release_url,
+        '__RELEASE_SHA256__': release_sha256.removeprefix('sha256:'),
+        '__RELEASE_PUBKEY_B64__': release_pubkey_pem,
+        '__MOUNTS_JSON__': json.dumps([m.strip() for m in mounts.split(',') if m.strip()]),
+        '__MESA_PORT__': str(mesa_port),
+        '__HTTP_PORT__': '8130',
+        '__ENROL_JSON__': json.dumps(enrol_obj),
+        '__START_IMMEDIATELY__': 'true',
+    }
+    for k, v in replacements.items():
+        tmpl = tmpl.replace(k, v)
+    return tmpl
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--url', default='http://127.0.0.1:8130', help='Ops Shrine loopback URL (default: http://127.0.0.1:8130)')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    sub.add_parser('state', help='Show full /ops/api/state')
+
+    p_rp = sub.add_parser('register-provider')
+    p_rp.add_argument('--id', default='do-primary')
+    p_rp.add_argument('--api-base', default='https://api.digitalocean.com/v2')
+    p_rp.add_argument('--region', default='nyc3')
+    p_rp.add_argument('--ssh-keys', default='')
+    p_rp.add_argument('--firewall-id', default='')
+    p_rp.add_argument('--project-id', default='')
+
+    p_rr = sub.add_parser('register-release')
+    p_rr.add_argument('--id', required=True)
+    p_rr.add_argument('--digest', required=True)
+    p_rr.add_argument('--url', dest='rel_url', required=True)
+    p_rr.add_argument('--label', default='')
+    p_rr.add_argument('--runtime-abi', default='enki-opset83-v1')
+    p_rr.add_argument('--persistence-format', default='gc3-arena-layout-2')
+    p_rr.add_argument('--sovereign-shape', default='sov-v3-rec-idx-top-cases')
+
+    p_pr = sub.add_parser('provision')
+    p_pr.add_argument('--host-id', default='')
+    p_pr.add_argument('--op-id', default='')
+    p_pr.add_argument('--provider-id', default='do-primary')
+    p_pr.add_argument('--region', default='nyc3')
+    p_pr.add_argument('--size', default='s-2vcpu-2gb')
+    p_pr.add_argument('--image', default='ubuntu-24-04-x64')
+    p_pr.add_argument('--release-id', required=True)
+    p_pr.add_argument('--role', default='worker')
+    p_pr.add_argument('--mounts', default='mesa,ops_agent')
+    p_pr.add_argument('--ttl', type=int, default=3600)
+    p_pr.add_argument('--enrol-ttl', type=int, default=900)
+    p_pr.add_argument('--controller-id', default='')
+    p_pr.add_argument('--controller-key', default='')
+    p_pr.add_argument('--controller-host', default='')
+    p_pr.add_argument('--controller-port', type=int, default=39461)
+    p_pr.add_argument('--release-url', default='')
+    p_pr.add_argument('--release-sha256', default='')
+
+    p_rb = sub.add_parser('reboot')
+    p_rb.add_argument('--host-id', required=True)
+    p_rb.add_argument('--op-id', default='')
+
+    p_dc = sub.add_parser('decommission')
+    p_dc.add_argument('--host-id', required=True)
+    p_dc.add_argument('--confirm-external-id', required=True)
+    p_dc.add_argument('--op-id', default='')
+
+    sub.add_parser('runs', help='List native test runs')
+
+    p_sr = sub.add_parser('start-run')
+    p_sr.add_argument('--run-id', default='')
+    p_sr.add_argument('--suite', default='mesa-two-node-v1')
+    p_sr.add_argument('--release-id', required=True)
+    p_sr.add_argument('--provider-id', default='do-primary')
+    p_sr.add_argument('--region', default='nyc3')
+    p_sr.add_argument('--size', default='s-2vcpu-2gb')
+    p_sr.add_argument('--hosts', type=int, default=2)
+    p_sr.add_argument('--ttl', type=int, default=1800)
+    p_sr.add_argument('--keep-on-failure', action='store_true')
+
+    args = parser.parse_args()
+    if args.cmd == 'state':
+        code, res = api_call(args.url, '/ops/api/state')
+    elif args.cmd == 'register-provider':
+        code, res = api_call(args.url, '/ops/api/providers/register', {
+            'id': args.id, 'kind': 'digitalocean', 'api_base': args.api_base,
+            'region': args.region, 'project_id': args.project_id,
+            'ssh_key_ids': args.ssh_keys, 'firewall_id': args.firewall_id,
+        })
+    elif args.cmd == 'register-release':
+        code, res = api_call(args.url, '/ops/api/releases/register', {
+            'id': args.id, 'digest': args.digest, 'label': args.label or args.id,
+            'url': args.rel_url, 'runtime_abi': args.runtime_abi,
+            'persistence_format': args.persistence_format,
+            'sovereign_shape': args.sovereign_shape, 'verified': True,
+        })
+    elif args.cmd == 'provision':
+        host_id = args.host_id or f'host-{secrets.token_hex(6)}'
+        op_id = args.op_id or f'op-{secrets.token_hex(6)}'
+        enrol_token = secrets.token_hex(32)
+        tok_hash = hashlib.sha256(enrol_token.encode()).hexdigest()
+        user_data = ''
+        if args.release_url and args.release_sha256 and args.controller_id:
+            user_data = render_worker_cloud_init(
+                args.release_url, args.release_sha256, '', host_id,
+                args.controller_id, args.controller_key, args.controller_host,
+                args.controller_port, args.release_id, enrol_token, args.mounts,
+            )
+        code, res = api_call(args.url, '/ops/api/hosts/provision', {
+            'host_id': host_id, 'op_id': op_id, 'provider_id': args.provider_id,
+            'region': args.region, 'size': args.size, 'image': args.image,
+            'release_id': args.release_id, 'role': args.role, 'mounts': args.mounts,
+            'token_hash': tok_hash, 'ttl_s': args.ttl, 'enrol_ttl_s': args.enrol_ttl,
+            'user_data': user_data,
+        })
+    elif args.cmd == 'reboot':
+        op_id = args.op_id or f'op-rb-{secrets.token_hex(5)}'
+        code, res = api_call(args.url, '/ops/api/hosts/reboot', {'host_id': args.host_id, 'op_id': op_id})
+    elif args.cmd == 'decommission':
+        op_id = args.op_id or f'op-dc-{secrets.token_hex(5)}'
+        code, res = api_call(args.url, '/ops/api/hosts/decommission', {
+            'host_id': args.host_id, 'confirm_external_id': args.confirm_external_id, 'op_id': op_id,
+        })
+    elif args.cmd == 'runs':
+        code, res = api_call(args.url, '/runs/api/list')
+    elif args.cmd == 'start-run':
+        run_id = args.run_id or f'run-{secrets.token_hex(5)}'
+        code, res = api_call(args.url, '/runs/api/start', {
+            'run_id': run_id, 'suite': args.suite, 'release_id': args.release_id,
+            'provider_id': args.provider_id, 'region': args.region, 'size': args.size,
+            'host_count': args.hosts, 'ttl_s': args.ttl, 'keep_on_failure': args.keep_on_failure,
+        })
+    else:
+        raise SystemExit(2)
+
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0 if 200 <= code < 300 else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
