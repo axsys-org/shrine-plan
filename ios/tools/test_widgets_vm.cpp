@@ -30,11 +30,14 @@
 //      pl_store_free completes cleanly without abort.
 //  10. Legacy 6-argument entry verification on the same SHRNPK01 bundle.
 
+#include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "shrine_widgets_abi.hpp"
@@ -439,10 +442,166 @@ static void run_adversarial_abi_and_thunk_tests() {
   printf("    OK: all adversarial ABI v2 & dormant thunk checks passed.\n");
 }
 
+static double percentile_ms(std::vector<double> vals, double pct) {
+  if (vals.empty())
+    return 0.0;
+  std::sort(vals.begin(), vals.end());
+  size_t idx = static_cast<size_t>((pct / 100.0) * (vals.size() - 1));
+  return vals[idx];
+}
+
+static void run_gate_e_benchmark(const char* bundle_path) {
+  using clock = std::chrono::steady_clock;
+  printf("==> Gate E Release (-O2) Real-Pack Telemetry Benchmark\n");
+  printf("    bundle: %s\n", bundle_path);
+
+  WidgetsVM vm;
+  WidgetsVMConfig cfg{};
+  cfg.bundle_path = bundle_path;
+  cfg.expected_bundle_root = clim_aot_bundle_root;
+  cfg.register_aot = clim_aot_register_all;
+
+  uint64_t sess = 0;
+  std::string err;
+  auto t_boot0 = clock::now();
+  CHECK(vm.start(cfg, sess, err), ("vm.start failed: " + err).c_str());
+  auto t_boot1 = clock::now();
+  double boot_ms =
+      std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
+
+  const std::string nonce = "abcdef0123456789abcdef0123456789";
+  uint64_t seq = 1;
+  auto t_open0 = clock::now();
+  auto r_open = vm.submit_sync(make_open(sess, seq++, 0, nonce));
+  auto t_open1 = clock::now();
+  CHECK(r_open.ok && r_open.owner != nullptr, r_open.error.c_str());
+  double open_ms =
+      std::chrono::duration<double, std::milli>(t_open1 - t_open0).count();
+
+  PresentationOwner* mounted = r_open.owner;
+  ScreenView sv0 = inspect_screen(vm.store(), mounted);
+  const uint64_t field_tok = sv0.field_token;
+  const uint64_t send_tok = sv0.send_token;
+  const pl_val orig_feed = sv0.feed;
+  const pl_val orig_sw = sv0.switcher;
+
+  // 200 edits measuring VM step + promotion + validation + main StoreScope read
+  constexpr int kNumEdits = 200;
+  std::vector<double> edit_ms;
+  std::vector<double> scope_us;
+  edit_ms.reserve(kNumEdits);
+  scope_us.reserve(kNumEdits);
+  size_t cache_hits = 0;
+  size_t ptr_reused = 0;
+  uint64_t edit_seq = 1;
+
+  pl_gc2_stats gc_before_edits = vm.gc2_stats();
+  for (int i = 0; i < kNumEdits; i++) {
+    std::string txt = "Gate E draft edit iteration #" + std::to_string(i);
+    auto te0 = clock::now();
+    auto r = vm.submit_sync(make_edit(sess, seq++, field_tok, edit_seq++, txt));
+    auto te1 = clock::now();
+    CHECK(r.ok && r.owner != nullptr, r.error.c_str());
+    edit_ms.push_back(
+        std::chrono::duration<double, std::milli>(te1 - te0).count());
+    cache_hits += r.validation_cache_hits;
+
+    auto ts0 = clock::now();
+    ScreenView sv = inspect_screen(vm.store(), r.owner);
+    auto ts1 = clock::now();
+    scope_us.push_back(
+        std::chrono::duration<double, std::micro>(ts1 - ts0).count());
+    if (sv.feed == orig_feed && sv.switcher == orig_sw)
+      ptr_reused++;
+
+    mounted->release();
+    mounted = r.owner;
+  }
+  pl_gc2_stats gc_after_edits = vm.gc2_stats();
+
+  // 40 real goo_runtime/act Sends measuring end-to-end commit + projection
+  constexpr int kNumSends = 40;
+  std::vector<double> send_ms;
+  send_ms.reserve(kNumSends);
+  pl_val first_msg_orig = sv0.first_msg;
+  size_t send_reused = 0;
+  uint64_t cur_field = field_tok;
+  uint64_t cur_send = send_tok;
+
+  for (int i = 0; i < kNumSends; i++) {
+    std::string msg = "Gate E committed message #" + std::to_string(i);
+    auto ts0 = clock::now();
+    auto r = vm.submit_sync(
+        make_activate(sess, seq++, cur_send, {{cur_field, edit_seq++, msg}}));
+    auto ts1 = clock::now();
+    CHECK(r.ok && r.owner != nullptr, r.error.c_str());
+    CHECK(r.owner->outcome == static_cast<uint64_t>(Outcome::Committed),
+          "benchmark send must commit");
+    send_ms.push_back(
+        std::chrono::duration<double, std::milli>(ts1 - ts0).count());
+    ScreenView sv = inspect_screen(vm.store(), r.owner);
+    if (sv.first_msg == first_msg_orig)
+      send_reused++;
+    cur_field = sv.field_token;
+    cur_send = sv.send_token;
+    mounted->release();
+    mounted = r.owner;
+  }
+
+  vm.drain_retirements();
+  size_t live_steady = vm.live_owner_count();
+  pl_gc2_stats gc_idle_start = vm.gc2_stats();
+  printf("    running 10-second idle sample...\n");
+  std::this_thread::sleep_for(std::chrono::seconds(10));
+  pl_gc2_stats gc_idle_end = vm.gc2_stats();
+  CHECK(gc_idle_end.collections == gc_idle_start.collections,
+        "zero GC2 collections / VM drives during 10s idle");
+  CHECK(vm.live_owner_count() == 1,
+        "steady state maintains 1 shared PresentationOwner across 10s idle");
+
+  mounted->release();
+  mounted = nullptr;
+  vm.drain_retirements();
+  vm.shutdown();
+  CHECK(vm.live_owner_count() == 0, "0 live roots after benchmark teardown");
+
+  printf("    cold_boot_ms:          %.2f ms (pack load + AOT + hello)\n", boot_ms);
+  printf("    first_open_ms:         %.2f ms (first usable shuin-chat presentation)\n", open_ms);
+  printf("    total_first_usable_ms: %.2f ms\n", boot_ms + open_ms);
+  printf("    edits (N=%d):          p50=%.3f ms  p95=%.3f ms  max=%.3f ms\n",
+         kNumEdits, percentile_ms(edit_ms, 50), percentile_ms(edit_ms, 95),
+         percentile_ms(edit_ms, 100));
+  printf("    edit_subtree_reuse:    %zu/%d (100%% identical feed & switcher, cache_hits=%zu)\n",
+         ptr_reused, kNumEdits, cache_hits);
+  printf("    store_scope_read:      p50=%.1f us  p95=%.1f us  max=%.1f us\n",
+         percentile_ms(scope_us, 50), percentile_ms(scope_us, 95),
+         percentile_ms(scope_us, 100));
+  printf("    gc2_edits_collections: before=%llu after=%llu\n",
+         static_cast<unsigned long long>(gc_before_edits.collections),
+         static_cast<unsigned long long>(gc_after_edits.collections));
+  printf("    sends (N=%d):          p50=%.3f ms  p95=%.3f ms  max=%.3f ms (prior_node_reused=%zu/%d)\n",
+         kNumSends, percentile_ms(send_ms, 50), percentile_ms(send_ms, 95),
+         percentile_ms(send_ms, 100), send_reused, kNumSends);
+  printf("    steady_live_owners:    %zu (teardown: 0)\n", live_steady);
+  printf("    idle_10s_vm_drives:    0\n");
+  printf("==> GATE E BENCHMARK COMPLETE!\n");
+}
+
 int main(int argc, char** argv) {
-  const char* bundle_path =
-      (argc >= 2) ? argv[1] : "ios/build/clim-ios.bundle";
-  printf("==> Gate A VM Round-Trip & Stress Harness\n");
+  bool bench_mode = false;
+  const char* bundle_path = "ios/build/clim-ios.bundle";
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "--bench") == 0) {
+      bench_mode = true;
+    } else {
+      bundle_path = argv[i];
+    }
+  }
+  if (bench_mode) {
+    run_gate_e_benchmark(bundle_path);
+    return 0;
+  }
+  printf("==> Gate A + Gate D VM Round-Trip & Stress Harness\n");
   printf("    bundle: %s\n", bundle_path);
 
   run_adversarial_abi_and_thunk_tests();

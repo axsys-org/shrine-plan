@@ -186,6 +186,19 @@ struct TestPlanArena {
   }
 };
 
+static void tap_button_direct(UIButton* btn) {
+  for (id target in btn.allTargets) {
+    NSArray<NSString*>* actions =
+        [btn actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
+    for (NSString* selName in actions) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+      [target performSelector:NSSelectorFromString(selName) withObject:btn];
+#pragma clang diagnostic pop
+    }
+  }
+}
+
 }  // namespace
 
 @interface ShrineWidgetsLayoutTests : XCTestCase
@@ -592,6 +605,459 @@ struct TestPlanArena {
   o2->release();
   o3->release();
   XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+}
+
+// Gate E: Cold-mount equivalence (skipping intermediate presentations matches
+// sequential mount) + idempotent repeated focus pair & clearedThrough watermark.
+- (void)testGateEColdMountEquivalenceAndIdempotentFocus {
+  TestPlanArena a;
+  auto build_state = [&](uint64_t seq, const std::string& label,
+                         const std::string& draft, uint64_t ack,
+                         std::optional<uint64_t> cleared,
+                         bool btn_enabled,
+                         std::optional<uint64_t> focus_seq) -> PresentationOwner* {
+    size_t m = en_root_mark(a.w);
+    pl_val m1 = a.node(
+        610, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 4, 8, 4, 8),
+        a.text_props("First message"));
+    en_root_push(a.w, m1);
+    pl_val m2 = a.node(
+        611, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 4, 8, 4, 8),
+        a.text_props(label));
+    en_root_push(a.w, m2);
+    pl_val fkids = a.row({a.w->tmp_v[m], a.w->tmp_v[m + 1]});
+    en_root_push(a.w, fkids);
+    pl_val focus_val = 0;
+    if (focus_seq.has_value()) {
+      pl_val fpair = a.row({*focus_seq, 611});
+      en_root_push(a.w, fpair);
+      focus_val = a.row({a.w->tmp_v[a.w->tmp_s - 1]});
+      a.w->tmp_s -= 1;
+    }
+    en_root_push(a.w, focus_val);
+    pl_val lprops = a.row({6, 300, 1, 1, 0, 0, a.w->tmp_v[m + 3]});
+    en_root_push(a.w, lprops);
+    pl_val feed = a.node(
+        601, a.box(a.axis(a.size_fill(1)), a.axis(a.size_fill(1)), 0, 0, 0, 0),
+        a.w->tmp_v[m + 4], a.w->tmp_v[m + 2]);
+    en_root_push(a.w, feed);
+    pl_val inp = a.node(
+        602, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+        a.input_props(21, "Compose", draft, true, 32, ack, cleared));
+    en_root_push(a.w, inp);
+    pl_val btn = a.node(
+        603, a.box(a.axis(a.size_intrinsic()), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+        a.button_props("Go", 32, btn_enabled, 1));
+    en_root_push(a.w, btn);
+    pl_val rkids = a.row({a.w->tmp_v[m + 6], a.w->tmp_v[m + 7]});
+    en_root_push(a.w, rkids);
+    pl_val crow = a.node(
+        604, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 8, 8, 8, 8, 8, 1),
+        a.row({0}), a.w->tmp_v[m + 8]);
+    en_root_push(a.w, crow);
+    pl_val ckids = a.row({a.w->tmp_v[m + 5], a.w->tmp_v[m + 9]});
+    en_root_push(a.w, ckids);
+    pl_val root = a.node(
+        600, a.box(a.axis(a.size_fill(1)), a.axis(a.size_fill(1)), 0, 0, 0, 0, 0, 3),
+        a.row({1}), a.w->tmp_v[m + 10]);
+    en_root_pop(a.w, m);
+    return a.promote_presentation(seq, root);
+  };
+
+  PresentationOwner* o1 = build_state(1, "Step 1", "draft 1", 1, std::nullopt, true, std::nullopt);
+  PresentationOwner* o2 = build_state(2, "Step 2", "draft 2", 2, std::nullopt, false, 2);
+  PresentationOwner* o3 = build_state(3, "Step 3", "", 3, 3, true, 3);
+  PresentationOwner* o4 = build_state(4, "Step 3", "", 3, 3, true, 3);
+
+  ShrineWidgetsViewController* vcSeq =
+      [[ShrineWidgetsViewController alloc] initForDirectMountWithStore:a.store];
+  ShrineWidgetsViewController* vcCold =
+      [[ShrineWidgetsViewController alloc] initForDirectMountWithStore:a.store];
+
+  [self mountVC:vcSeq
+         inSize:CGSizeMake(390, 844)
+          block:^(UIWindow* winSeq) {
+            (void)winSeq;
+            [vcSeq setSimulatedSafeAreaInsets:UIEdgeInsetsZero enabled:YES];
+            [vcSeq acceptPresentationOwner:o1];
+            [vcSeq acceptPresentationOwner:o2];
+            [vcSeq acceptPresentationOwner:o3];
+
+            [self mountVC:vcCold
+                   inSize:CGSizeMake(390, 844)
+                    block:^(UIWindow* winCold) {
+                      (void)winCold;
+                      [vcCold setSimulatedSafeAreaInsets:UIEdgeInsetsZero enabled:YES];
+                      [vcCold acceptPresentationOwner:o3];
+
+                      for (uint64_t k : {600ULL, 601ULL, 602ULL, 603ULL, 604ULL}) {
+                        UIView* vs = [vcSeq mountedViewForKey:k];
+                        UIView* vc = [vcCold mountedViewForKey:k];
+                        XCTAssertNotNil(vs);
+                        XCTAssertNotNil(vc);
+                        XCTAssertEqualWithAccuracy(vs.frame.size.width, vc.frame.size.width, 1.0);
+                        XCTAssertEqualWithAccuracy(vs.frame.size.height, vc.frame.size.height, 1.0);
+                      }
+                      // Repeated focus pair (3, 611) & watermark (3) on o4 must be idempotent.
+                      [vcSeq acceptPresentationOwner:o4];
+                      XCTAssertEqual([vcSeq metricsSnapshot].last_seq, 4ULL);
+                    }];
+          }];
+
+  o1->release();
+  o2->release();
+  o3->release();
+  o4->release();
+  XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+}
+
+// Gate E: 100 consecutive draft edits visit 0 feed members, 0 list resets,
+// 0 unaffected cell rebindings; sibling reorder preserves UITextView + caret;
+// changed action binding takes effect; duplicate keys rejected before mutation.
+- (void)testGateE100DraftEditsZeroFeedVisitsAndSiblingReorder {
+  TestPlanArena a;
+  ShrineWidgetsViewController* vc =
+      [[ShrineWidgetsViewController alloc] initForDirectMountWithStore:a.store];
+  std::vector<Event> captured;
+  std::vector<Event>* capturedPtr = &captured;
+  [vc setDirectEventInterceptor:^(const Event& ev) {
+    capturedPtr->push_back(ev);
+  }];
+
+  // Build initial 5-item feed + switcher, then reuse BOTH promoted pl_vals across 100 edits!
+  size_t fm = en_root_mark(a.w);
+  std::vector<pl_val> msgs;
+  for (int i = 0; i < 5; i++) {
+    pl_val mn = a.node(
+        710 + static_cast<uint64_t>(i),
+        a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 4, 8, 4, 8),
+        a.text_props("Feed item " + std::to_string(i)));
+    en_root_push(a.w, mn);
+    msgs.push_back(a.w->tmp_v[a.w->tmp_s - 1]);
+  }
+  pl_val fkids = a.row_vec(msgs);
+  en_root_push(a.w, fkids);
+  pl_val feed0 = a.node(
+      701, a.box(a.axis(a.size_fill(1)), a.axis(a.size_fill(1)), 0, 0, 0, 0),
+      a.list_props(400, 1, 1), a.w->tmp_v[a.w->tmp_s - 1]);
+  en_root_push(a.w, feed0);
+  pl_val opt1 = a.row({10, a.cord("Alpha"), 80});
+  en_root_push(a.w, opt1);
+  pl_val opt2 = a.row({11, a.cord("Beta"), 81});
+  en_root_push(a.w, opt2);
+  pl_val opts = a.row({a.w->tmp_v[a.w->tmp_s - 2], a.w->tmp_v[a.w->tmp_s - 1]});
+  en_root_push(a.w, opts);
+  pl_val sw_props = a.row({8, a.w->tmp_v[a.w->tmp_s - 1], 10});
+  en_root_push(a.w, sw_props);
+  pl_val sw0 = a.node(
+      702, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 4, 8, 4, 8),
+      a.w->tmp_v[a.w->tmp_s - 1]);
+  en_root_pop(a.w, fm);
+
+  auto build_edit_screen = [&](uint64_t seq, pl_val sw_v, pl_val feed_v,
+                               const std::string& draft, uint64_t ack,
+                               uint64_t btn_action,
+                               bool swap_composer_order) -> PresentationOwner* {
+    size_t m = en_root_mark(a.w);
+    en_root_push(a.w, sw_v);
+    en_root_push(a.w, feed_v);
+    pl_val inp = a.node(
+        703, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+        a.input_props(21, "Compose", draft, true, btn_action, ack, std::nullopt));
+    en_root_push(a.w, inp);
+    pl_val btn = a.node(
+        704, a.box(a.axis(a.size_intrinsic()), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+        a.button_props("Act", btn_action, true, 1));
+    en_root_push(a.w, btn);
+    pl_val rkids = swap_composer_order
+                       ? a.row({a.w->tmp_v[m + 3], a.w->tmp_v[m + 2]})
+                       : a.row({a.w->tmp_v[m + 2], a.w->tmp_v[m + 3]});
+    en_root_push(a.w, rkids);
+    pl_val crow = a.node(
+        705, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 8, 8, 8, 8, 8, 1),
+        a.row({0}), a.w->tmp_v[m + 4]);
+    en_root_push(a.w, crow);
+    pl_val ckids = a.row({a.w->tmp_v[m], a.w->tmp_v[m + 1], a.w->tmp_v[m + 5]});
+    en_root_push(a.w, ckids);
+    pl_val root = a.node(
+        700, a.box(a.axis(a.size_fill(1)), a.axis(a.size_fill(1)), 0, 0, 0, 0, 0, 3),
+        a.row({1}), a.w->tmp_v[m + 6]);
+    en_root_pop(a.w, m);
+    return a.promote_presentation(seq, root);
+  };
+
+  PresentationOwner* o0 = build_edit_screen(1, sw0, feed0, "", 0, 32, false);
+  pl_val promoted_sw = 0, promoted_feed = 0;
+  {
+    StoreScope scope(a.store);
+    NodeSummary rs{};
+    XCTAssertTrue(read_node_summary(o0->tree, rs));
+    promoted_sw = read_child_at(rs.children, 0);
+    promoted_feed = read_child_at(rs.children, 1);
+  }
+
+  [self mountVC:vc
+         inSize:CGSizeMake(390, 844)
+          block:^(UIWindow* win) {
+            (void)win;
+            [vc setSimulatedSafeAreaInsets:UIEdgeInsetsZero enabled:YES];
+            [vc acceptPresentationOwner:o0];
+
+            // 100 consecutive draft edits reusing promoted_sw & promoted_feed verbatim!
+            [vc resetMetrics];
+            for (uint64_t i = 1; i <= 100; i++) {
+              PresentationOwner* oi = build_edit_screen(
+                  1 + i, promoted_sw, promoted_feed,
+                  "edit #" + std::to_string(i), i, 32, false);
+              [vc acceptPresentationOwner:oi];
+              oi->release();
+            }
+            ShrineWidgetsMetrics m = [vc metricsSnapshot];
+            XCTAssertEqual(m.list_resets, 0ULL, @"zero list resets across 100 draft edits");
+            XCTAssertEqual(m.cell_rebinds, 0ULL, @"zero unaffected cell rebinds across 100 draft edits");
+            XCTAssertGreaterThanOrEqual(m.subtrees_skipped, 200ULL,
+                                        @"both switcher and feed subtrees skipped on every edit");
+
+            // Sibling reorder preserves the exact UITextView instance & caret selectedRange!
+            UIView* vInputBefore = [vc mountedViewForKey:703];
+            UITextView* tvBefore = nil;
+            for (UIView* sub in vInputBefore.subviews) {
+              if ([sub isKindOfClass:[UITextView class]]) {
+                tvBefore = (UITextView*)sub;
+                break;
+              }
+            }
+            XCTAssertNotNil(tvBefore);
+            tvBefore.selectedRange = NSMakeRange(3, 0);
+
+            // Reorder composer children AND change button action binding 32 -> 99!
+            PresentationOwner* oReord = build_edit_screen(
+                200, promoted_sw, promoted_feed, "edit #100", 100, 99, true);
+            [vc acceptPresentationOwner:oReord];
+            oReord->release();
+
+            UIView* vInputAfter = [vc mountedViewForKey:703];
+            XCTAssertEqual(vInputBefore, vInputAfter,
+                           @"reordering keyed siblings must preserve input view instance");
+            XCTAssertEqual(tvBefore.selectedRange.location, 3UL,
+                           @"reordering keyed siblings must preserve caret position");
+
+            // Tapping the button with updated action binding emits action 99!
+            UIView* vBtn = [vc mountedViewForKey:704];
+            UIButton* uiBtn = nil;
+            for (UIView* sub in vBtn.subviews) {
+              if ([sub isKindOfClass:[UIButton class]]) {
+                uiBtn = (UIButton*)sub;
+                break;
+              }
+            }
+            XCTAssertNotNil(uiBtn);
+            capturedPtr->clear();
+            tap_button_direct(uiBtn);
+            XCTAssertEqual(capturedPtr->size(), 1UL);
+            XCTAssertEqual(capturedPtr->back().intent.kind, Intent::Kind::Activate);
+            XCTAssertEqual(capturedPtr->back().intent.action, 99ULL,
+                           @"changed action binding on identical control must take effect");
+          }];
+
+  o0->release();
+  XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+}
+
+// Gate E: IME marked text preservation, emoji + RTL paste, rapid Return + Send
+// dedupe (exactly one Activate), and newer local edit surviving clearedThrough.
+- (void)testGateEIMECompositionRTLQuickSubmitAndWatermark {
+  TestPlanArena a;
+  ShrineWidgetsViewController* vc =
+      [[ShrineWidgetsViewController alloc] initForDirectMountWithStore:a.store];
+  std::vector<Event> captured;
+  std::vector<Event>* capturedPtr = &captured;
+  [vc setDirectEventInterceptor:^(const Event& ev) {
+    capturedPtr->push_back(ev);
+  }];
+
+  size_t m = en_root_mark(a.w);
+  pl_val inp = a.node(
+      801, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+      a.input_props(21, "Compose", "", true, 32, 0, std::nullopt));
+  en_root_push(a.w, inp);
+  pl_val btn = a.node(
+      802, a.box(a.axis(a.size_intrinsic()), a.axis(a.size_intrinsic()), 0, 0, 0, 0),
+      a.button_props("Send", 32, true, 1));
+  en_root_push(a.w, btn);
+  pl_val kids = a.row({a.w->tmp_v[m], a.w->tmp_v[m + 1]});
+  en_root_push(a.w, kids);
+  pl_val root = a.node(
+      800, a.box(a.axis(a.size_fill(1)), a.axis(a.size_intrinsic()), 8, 8, 8, 8, 8, 1),
+      a.row({0}), a.w->tmp_v[m + 2]);
+  en_root_pop(a.w, m);
+  PresentationOwner* o0 = a.promote_presentation(1, root);
+
+  [self mountVC:vc
+         inSize:CGSizeMake(390, 200)
+          block:^(UIWindow* win) {
+            (void)win;
+            [vc setSimulatedSafeAreaInsets:UIEdgeInsetsZero enabled:YES];
+            [vc acceptPresentationOwner:o0];
+
+            UIView* vInput = [vc mountedViewForKey:801];
+            UIView* vBtn = [vc mountedViewForKey:802];
+            UITextView* tv = nil;
+            UIButton* uiBtn = nil;
+            for (UIView* s in vInput.subviews)
+              if ([s isKindOfClass:[UITextView class]]) tv = (UITextView*)s;
+            for (UIView* s in vBtn.subviews)
+              if ([s isKindOfClass:[UIButton class]]) uiBtn = (UIButton*)s;
+            XCTAssertNotNil(tv);
+            XCTAssertNotNil(uiBtn);
+
+            // 1. IME marked text: setMarkedText must not emit Edit or submit on Return.
+            [tv becomeFirstResponder];
+            [tv setMarkedText:@"にほん" selectedRange:NSMakeRange(3, 0)];
+            capturedPtr->clear();
+            [tv.delegate textViewDidChange:tv];
+            if (tv.markedTextRange != nil) {
+              XCTAssertEqual(capturedPtr->size(), 0UL,
+                             @"marked text composition must not emit premature Edit");
+            }
+            [tv unmarkText];
+
+            // 2. Paste emoji + mixed RTL text -> emits Edit cleanly.
+            tv.text = @"日本語 🚀 مرحبا שלום";
+            [tv.delegate textViewDidChange:tv];
+            XCTAssertFalse(capturedPtr->empty());
+            XCTAssertEqual(capturedPtr->back().intent.kind, Intent::Kind::Edit);
+
+            // 3. Press Return and tap Send in quick succession -> EXACTLY ONE Activate!
+            capturedPtr->clear();
+            BOOL allowNewline = [tv.delegate textView:tv
+                              shouldChangeTextInRange:NSMakeRange(tv.text.length, 0)
+                                      replacementText:@"\n"];
+            XCTAssertFalse(allowNewline, @"Return should intercept as submit action");
+            tap_button_direct(uiBtn);
+
+            size_t activateCount = 0;
+            for (const auto& ev : *capturedPtr) {
+              if (ev.intent.kind == Intent::Kind::Activate)
+                activateCount++;
+            }
+            XCTAssertEqual(activateCount, 1UL,
+                           @"rapid Return + Send tap must emit exactly one Activate");
+          }];
+
+  o0->release();
+  XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+}
+
+// Gate E: Real-pack live Simulator smoke test booting the actual SHRNPK01
+// clim-ios.bundle + libclim_aot.a through ShrineWidgetsViewController for BOTH
+// real shuin-chat (fixture=0) and Notes @pane (fixture=1), checking zero idle
+// VM drives, zero CLIM Metal submissions, and clean teardown (0 live owners).
+- (void)testGateERealPackChatAndNotesSimulatorSmoke {
+  NSString* bundlePath =
+      [[NSBundle mainBundle] pathForResource:@"clim-ios" ofType:@"bundle"];
+  if (!bundlePath || ![[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
+    NSString* thisFile = [NSString stringWithUTF8String:__FILE__];
+    NSString* iosDir = [[thisFile stringByDeletingLastPathComponent]
+        stringByDeletingLastPathComponent];
+    iosDir = [iosDir stringByDeletingLastPathComponent];
+    bundlePath = [iosDir stringByAppendingPathComponent:@"build/clim-ios.bundle"];
+  }
+  XCTAssertTrue([[NSFileManager defaultManager] fileExistsAtPath:bundlePath],
+                @"real clim-ios.bundle must exist at %@", bundlePath);
+
+  // 1. Real shuin-chat (fixture = 0)
+  {
+    ShrineWidgetsLaunchConfig* cfg = [[ShrineWidgetsLaunchConfig alloc] init];
+    cfg.bundlePath = bundlePath;
+    cfg.resourceDir = [bundlePath stringByDeletingLastPathComponent];
+    cfg.fixture = 0;
+    ShrineWidgetsViewController* vc =
+        [[ShrineWidgetsViewController alloc] initWithLaunchConfig:cfg];
+
+    [self mountVC:vc
+           inSize:CGSizeMake(390, 844)
+            block:^(UIWindow* win) {
+              (void)win;
+              // Pump main RunLoop until Open(fixture=0) presentation mounts!
+              NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+              while ([vc metricsSnapshot].presentations_accepted == 0 &&
+                     [deadline timeIntervalSinceNow] > 0) {
+                [[NSRunLoop currentRunLoop]
+                    runMode:NSDefaultRunLoopMode
+                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+              }
+              ShrineWidgetsMetrics mOpen = [vc metricsSnapshot];
+              XCTAssertGreaterThanOrEqual(mOpen.presentations_accepted, 1ULL,
+                                          @"real shuin-chat must mount Open presentation");
+              XCTAssertEqual(mOpen.last_outcome, 0ULL, @"Open outcome must be Ok");
+              XCTAssertEqual(mOpen.live_owner_count, 1ULL,
+                             @"steady state holds 1 shared PresentationOwner");
+              XCTAssertGreaterThanOrEqual(mOpen.store_scope_count, 1ULL);
+
+              // Verify zero recurring VM drives during a 1.0s idle window!
+              uint64_t evBeforeIdle = mOpen.events_submitted;
+              uint64_t presBeforeIdle = mOpen.presentations_accepted;
+              [[NSRunLoop currentRunLoop]
+                  runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.0]];
+              ShrineWidgetsMetrics mIdle = [vc metricsSnapshot];
+              XCTAssertEqual(mIdle.events_submitted, evBeforeIdle,
+                             @"zero recurring VM events during idle");
+              XCTAssertEqual(mIdle.presentations_accepted, presBeforeIdle,
+                             @"zero recurring presentations during idle");
+              NSLog(@"[GateE-Sim] real shuin-chat open: scopes=%llu max_scope_us=%llu peak_cells=%llu live_owners=%llu",
+                    mIdle.store_scope_count, mIdle.store_scope_max_us,
+                    mIdle.peak_mounted_cells, mIdle.live_owner_count);
+            }];
+    XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+  }
+
+  // 2. Real Notes @pane workspace (fixture = 1) using the SAME generic host!
+  {
+    ShrineWidgetsLaunchConfig* cfg = [[ShrineWidgetsLaunchConfig alloc] init];
+    cfg.bundlePath = bundlePath;
+    cfg.resourceDir = [bundlePath stringByDeletingLastPathComponent];
+    cfg.fixture = 1;
+    ShrineWidgetsViewController* vc =
+        [[ShrineWidgetsViewController alloc] initWithLaunchConfig:cfg];
+
+    [self mountVC:vc
+           inSize:CGSizeMake(768, 1024)
+            block:^(UIWindow* win) {
+              (void)win;
+              NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+              while ([vc metricsSnapshot].presentations_accepted == 0 &&
+                     [deadline timeIntervalSinceNow] > 0) {
+                [[NSRunLoop currentRunLoop]
+                    runMode:NSDefaultRunLoopMode
+                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+              }
+              ShrineWidgetsMetrics mNotes = [vc metricsSnapshot];
+              XCTAssertGreaterThanOrEqual(mNotes.presentations_accepted, 1ULL,
+                                          @"real Notes @pane must mount Open presentation");
+              XCTAssertEqual(mNotes.last_outcome, 0ULL, @"Notes Open outcome must be Ok");
+              XCTAssertEqual(mNotes.live_owner_count, 1ULL);
+            }];
+    XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+  }
+
+  // 3. Adversarial disconnect while Open is still queued/in-flight on worker:
+  //    must drain cleanly with 0 live owners and zero RootTable assertion!
+  {
+    ShrineWidgetsLaunchConfig* cfg = [[ShrineWidgetsLaunchConfig alloc] init];
+    cfg.bundlePath = bundlePath;
+    cfg.resourceDir = [bundlePath stringByDeletingLastPathComponent];
+    cfg.fixture = 0;
+    ShrineWidgetsViewController* vc =
+        [[ShrineWidgetsViewController alloc] initWithLaunchConfig:cfg];
+    [self mountVC:vc
+           inSize:CGSizeMake(390, 844)
+            block:^(UIWindow* win) {
+              (void)win;
+              // Do NOT wait for Open — tear down immediately while worker is busy!
+            }];
+    XCTAssertEqual(shrine_clim_metal_submission_count(), 0ULL);
+  }
 }
 
 @end

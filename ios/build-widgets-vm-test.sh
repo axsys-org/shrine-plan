@@ -14,10 +14,12 @@ ENKI_DIR="${ENKI_DIR:-$REPO_DIR/../enki-three}"
 ENKI_DIR="$(cd "$ENKI_DIR" && pwd)"
 
 RUN_TEST=0
+RUN_BENCH=0
 BUNDLE_PATH="$SCRIPT_DIR/build/clim-ios.bundle"
 for arg in "$@"; do
   case "$arg" in
     --run) RUN_TEST=1 ;;
+    --bench) RUN_BENCH=1 ;;
     *) BUNDLE_PATH="$arg" ;;
   esac
 done
@@ -93,6 +95,11 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
 ls -lh "$HOST_DIR/test_widgets_vm"
 
 if [[ "$RUN_TEST" -eq 1 ]]; then
-  echo "==> Running Gate A harness against $BUNDLE_PATH..."
+  echo "==> Running Gate A + Gate D harness against $BUNDLE_PATH..."
   "$HOST_DIR/test_widgets_vm" "$BUNDLE_PATH"
+fi
+
+if [[ "$RUN_BENCH" -eq 1 ]]; then
+  echo "==> Running Gate E Release (-O2) benchmark against $BUNDLE_PATH..."
+  "$HOST_DIR/test_widgets_vm" --bench "$BUNDLE_PATH"
 fi

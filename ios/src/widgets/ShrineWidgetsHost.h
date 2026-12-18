@@ -27,6 +27,10 @@ struct ShrineWidgetsMetrics {
   uint64_t subtrees_skipped = 0;
   uint64_t list_resets = 0;
   uint64_t cell_rebinds = 0;
+  uint64_t peak_mounted_cells = 0;
+  uint64_t store_scope_count = 0;
+  uint64_t store_scope_max_us = 0;
+  uint64_t live_owner_count = 0;
   uint64_t events_submitted = 0;
   uint64_t presentations_accepted = 0;
   uint64_t last_seq = 0;

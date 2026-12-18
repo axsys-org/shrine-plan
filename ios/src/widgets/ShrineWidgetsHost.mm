@@ -1,9 +1,11 @@
 #import "ShrineWidgetsHost.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -284,6 +286,12 @@ std::string random_hex_nonce() {
     snprintf(hex + i * 2, 3, "%02x", bytes[i]);
   return std::string(hex, 32);
 }
+
+struct PendingDelivery {
+  std::mutex mu;
+  bool cancelled = false;
+  std::vector<std::pair<uint64_t, StepOutcome>> items;
+};
 
 }  // namespace
 
@@ -1191,8 +1199,12 @@ extern "C" void shrine_clim_metal_record_submission(void) {
     return;
   }
   ShrineWidgetsMetrics* m = [self.sink mutableMetrics];
-  if (m)
+  if (m) {
     m->cell_rebinds += 1;
+    uint64_t vis = static_cast<uint64_t>(self.collectionView.visibleCells.count + 1);
+    if (vis > m->peak_mounted_cells)
+      m->peak_mounted_cells = vis;
+  }
 
   ShrineWidgetBaseView* prev = cell.mountedContent;
   pl_val prevVal = cell.mountedNodeVal;
@@ -1817,12 +1829,15 @@ extern "C" void shrine_clim_metal_record_submission(void) {
 @interface ShrineWidgetsViewController () <ShrineWidgetsActionSink> {
   ShrineWidgetsLaunchConfig* _config;
   std::unique_ptr<WidgetsVM> _vm;
+  std::shared_ptr<PendingDelivery> _delivery;
   pl_store* _directStore;
   PresentationOwner* _currentOwner;
   uint64_t _sessionId;
   uint64_t _nextEventSeq;
   uint64_t _launchGen;
   BOOL _eventInFlight;
+  std::optional<uint64_t> _inFlightActivateAction;
+  std::optional<uint64_t> _lastDirectActivateAction;
   BOOL _shuttingDown;
 
   // §6 Event queue: FIFO user events prioritised over prefetch demands, with
@@ -1852,6 +1867,7 @@ extern "C" void shrine_clim_metal_record_submission(void) {
 - (instancetype)initWithLaunchConfig:(ShrineWidgetsLaunchConfig*)config {
   if ((self = [super initWithNibName:nil bundle:nil])) {
     _config = config;
+    _delivery = std::make_shared<PendingDelivery>();
     _directStore = nullptr;
     _currentOwner = nullptr;
     _sessionId = 0;
@@ -1869,6 +1885,7 @@ extern "C" void shrine_clim_metal_record_submission(void) {
 - (instancetype)initForDirectMountWithStore:(pl_store*)store {
   if ((self = [super initWithNibName:nil bundle:nil])) {
     _config = nil;
+    _delivery = std::make_shared<PendingDelivery>();
     _directStore = store;
     _currentOwner = nullptr;
     _sessionId = 1;
@@ -2013,6 +2030,18 @@ extern "C" void shrine_clim_metal_record_submission(void) {
     return;
   if (!_vm) {
     if (_directEventInterceptor) {
+      if (intent.kind == Intent::Kind::Activate &&
+          _lastDirectActivateAction.has_value() &&
+          *_lastDirectActivateAction == intent.action) {
+        // Dedupe rapid double-trigger of identical Activate (e.g. Return + tap Send)
+        // until a new Edit or presentation acceptance clears it.
+        return;
+      }
+      if (intent.kind == Intent::Kind::Activate) {
+        _lastDirectActivateAction = intent.action;
+      } else if (intent.kind == Intent::Kind::Edit) {
+        _lastDirectActivateAction.reset();
+      }
       Event ev{};
       ev.session = _sessionId;
       ev.seq = _nextEventSeq++;
@@ -2021,6 +2050,18 @@ extern "C" void shrine_clim_metal_record_submission(void) {
       _directEventInterceptor(ev);
     }
     return;
+  }
+
+  // Dedupe rapid double-trigger of identical Activate while in-flight or queued.
+  if (intent.kind == Intent::Kind::Activate) {
+    if (_eventInFlight && _inFlightActivateAction.has_value() &&
+        *_inFlightActivateAction == intent.action) {
+      return;
+    }
+    if (!_userQueue.empty() && _userQueue.back().kind == Intent::Kind::Activate &&
+        _userQueue.back().action == intent.action) {
+      return;
+    }
   }
 
   // §5 & §6: Coalesce adjacent unsent Edit replacements for the SAME field only.
@@ -2079,31 +2120,60 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   ev.seq = _nextEventSeq++;
   ev.intent = std::move(nextIntent);
   _eventInFlight = YES;
+  if (ev.intent.kind == Intent::Kind::Activate) {
+    _inFlightActivateAction = ev.intent.action;
+  } else {
+    _inFlightActivateAction.reset();
+  }
   _metrics.events_submitted += 1;
 
   uint64_t expectedGen = _launchGen;
+  auto delivery = _delivery;
   __weak ShrineWidgetsViewController* weakSelf = self;
-  _vm->submit_async(std::move(ev), [weakSelf, expectedGen](StepOutcome res) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      ShrineWidgetsViewController* strongSelf = weakSelf;
-      if (!strongSelf || strongSelf->_shuttingDown ||
-          strongSelf->_launchGen != expectedGen) {
+  _vm->submit_async(std::move(ev), [weakSelf, delivery, expectedGen](StepOutcome res) {
+    {
+      std::lock_guard<std::mutex> lock(delivery->mu);
+      if (delivery->cancelled) {
         if (res.owner)
           res.owner->release();
         return;
       }
-      strongSelf->_eventInFlight = NO;
-      if (!res.ok || !res.owner) {
-        [strongSelf showTransientDiagnostic:
-                        [NSString stringWithFormat:@"VM error: %s",
-                                                   res.error.c_str()]];
-      } else {
-        [strongSelf acceptPresentationOwner:res.owner];
-        res.owner->release();
-      }
-      [strongSelf pumpEventQueue];
+      delivery->items.emplace_back(expectedGen, std::move(res));
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      ShrineWidgetsViewController* strongSelf = weakSelf;
+      if (strongSelf)
+        [strongSelf drainPendingDeliveries];
     });
   });
+}
+
+- (void)drainPendingDeliveries {
+  std::vector<std::pair<uint64_t, StepOutcome>> batch;
+  {
+    std::lock_guard<std::mutex> lock(_delivery->mu);
+    batch.swap(_delivery->items);
+  }
+  for (auto& entry : batch) {
+    uint64_t expectedGen = entry.first;
+    StepOutcome& res = entry.second;
+    if (_shuttingDown || _launchGen != expectedGen) {
+      if (res.owner)
+        res.owner->release();
+      continue;
+    }
+    _eventInFlight = NO;
+    _inFlightActivateAction.reset();
+    if (!res.ok || !res.owner) {
+      [self showTransientDiagnostic:
+                [NSString stringWithFormat:@"VM error: %s",
+                                           res.error.c_str()]];
+    } else {
+      [self acceptPresentationOwner:res.owner];
+      res.owner->release();
+    }
+    [self pumpEventQueue];
+  }
 }
 
 /* ── Presentation Acceptance & Direct PLAN Reconciler ───────────────────── */
@@ -2121,13 +2191,21 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   PresentationOwner* oldOwner = _currentOwner;
   owner->retain();
 
+  _lastDirectActivateAction.reset();
   std::optional<std::string> msg;
   {
+    auto t0 = std::chrono::steady_clock::now();
     StoreScope scope([self widgetsStore]);
     pl_cell* pp = pl_as(PL_TAG_APP, owner->root);
     if (pp && pl_app_n(pp) == 5) {
       read_opt_cord_inline(pl_app_args(pp)[3], msg, kMaxFieldBytes);
     }
+    auto t1 = std::chrono::steady_clock::now();
+    uint64_t us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    _metrics.store_scope_count += 1;
+    if (us > _metrics.store_scope_max_us)
+      _metrics.store_scope_max_us = us;
   }
   if (msg.has_value() && !msg->empty()) {
     self.statusBanner.text = nsstring_from_std(*msg);
@@ -2538,7 +2616,9 @@ extern "C" void shrine_clim_metal_record_submission(void) {
 }
 
 - (ShrineWidgetsMetrics)metricsSnapshot {
-  return _metrics;
+  ShrineWidgetsMetrics snap = _metrics;
+  snap.live_owner_count = _vm ? _vm->live_owner_count() : (_currentOwner ? 1 : 0);
+  return snap;
 }
 
 - (void)resetMetrics {
@@ -2577,6 +2657,18 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   }
   _mountedByKey.clear();
   _inputsByField.clear();
+  if (_delivery) {
+    std::vector<std::pair<uint64_t, StepOutcome>> leftover;
+    {
+      std::lock_guard<std::mutex> lock(_delivery->mu);
+      _delivery->cancelled = true;
+      leftover.swap(_delivery->items);
+    }
+    for (auto& entry : leftover) {
+      if (entry.second.owner)
+        entry.second.owner->release();
+    }
+  }
   if (_currentOwner) {
     _currentOwner->release();
     _currentOwner = nullptr;
