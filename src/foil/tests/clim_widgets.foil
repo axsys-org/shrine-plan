@@ -1,0 +1,122 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/native
+-* '/clim/ios_entry
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+-* '/clim/widgets/session
+
+ ' Unit tests for UIKit widgets ABI v2 encoding/decoding and Gate A session
+ ' continuation (hello, open, edit, subtree reuse, activate, retry, close).
+
+ + clim_widgets_tests
+   + make_event_raw
+     \ sess=nat seq=nat intent=any
+     ^ any
+     = r=row[any] [sess seq intent]
+     r
+
+   + abi_roundtrip_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = nonce=str "0123456789abcdef0123456789abcdef"
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev_open  | clim_widgets_tests/make_event_raw 9 1 open_i
+       dec_open | widgets_abi/decode_event ev_open
+       edit_i=row[any] [1 21 3 (str/to_atom "hello")]
+       ev_edit  | clim_widgets_tests/make_event_raw 9 7 edit_i
+       dec_edit | widgets_abi/decode_event ev_edit
+       f0=row[any] [21 4 (str/to_atom "hello!")]
+       flds=row[any] [f0]
+       act_i=row[any] [2 32 flds]
+       ev_act   | clim_widgets_tests/make_event_raw 9 8 act_i
+       dec_act  | widgets_abi/decode_event ev_act
+       bad_nonce_i=row[any] [0 0 (str/to_atom "NOT-HEX")]
+       dec_bad_nonce | widgets_abi/decode_event (clim_widgets_tests/make_event_raw 9 1 bad_nonce_i)
+       empty_opt     | widgets_abi/opt_nat ./none
+       zero_opt      | widgets_abi/opt_nat (./some 0)
+       empty_str_opt | widgets_abi/opt_str (./some "")
+     [(testing/true "open event decodes" dec_open.is_ok)
+      (testing/true "edit event decodes" dec_edit.is_ok)
+      (testing/true "activate event decodes" dec_act.is_ok)
+      (testing/true "bad nonce rejected" dec_bad_nonce.is_err)
+      (testing/nat "absent opt_nat is 0" 0 (clim_native/as_nat empty_opt))
+      (testing/nat "present zero opt_nat has len 1" 1 (clim_native/raw_len zero_opt))
+      (testing/nat "present zero opt_nat inner is 0" 0 (clim_native/raw_nat zero_opt 0))
+      (testing/nat "present empty str opt has len 1" 1 (clim_native/raw_len empty_str_opt))
+      (testing/nat "present empty str opt inner is 0" 0 (clim_native/raw_nat empty_str_opt 0))]
+
+   + session_lifecycle_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns     | clim_ios/base_namespace
+       boot   | clim_ios/widgets_boot ns
+       hello  | clim_native/raw_at boot 1
+       abi_v  | clim_native/raw_nat hello 0
+       sess   | clim_native/raw_nat hello 1
+       nonce=str "0123456789abcdef0123456789abcdef"
+       ' Open
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       st0    | widgets_session/session_state
+                  ns sess ./false ./false 0 "" 0 401 1 "" 0 ./none 1010 0 0 0 ./none ./false
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       out1   | clim_native/raw_nat pres1 2
+       tree1  | clim_native/raw_at pres1 4
+       feed1  | widgets_abi/node_child_at tree1 1
+       ' Edit with previousTree
+       edit_i=row[any] [1 21 1 (str/to_atom "hello")]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 edit_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       out2   | clim_native/raw_nat pres2 2
+       tree2  | clim_native/raw_at pres2 4
+       feed2  | widgets_abi/node_child_at tree2 1
+       ' Activate Send with snapshot field
+       f0=row[any] [21 2 (str/to_atom "hello!")]
+       flds=row[any] [f0]
+       act_i=row[any] [2 32 flds]
+       ev3    | clim_widgets_tests/make_event_raw sess 3 act_i
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2 (./some tree2) dec3 ev3
+       out3   | clim_native/raw_nat pres3 2
+       tree3  | clim_native/raw_at pres3 4
+       feed3  | widgets_abi/node_child_at tree3 1
+       feed3_n | clim_native/raw_len (widgets_abi/node_children feed3)
+       ' Exact retry of ev3 returns committed without inserting a second child
+       {* st3r=_ pres3r=_} | widgets_session/handle_event st3 (./some tree3) dec3 ev3
+       out3r  | clim_native/raw_nat pres3r 2
+       tree3r | clim_native/raw_at pres3r 4
+       feed3r_n | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree3r 1))
+       ' Blank Send is refused and preserves tree
+       f_blank=row[any] [21 3 (str/to_atom "   ")]
+       flds_b=row[any] [f_blank]
+       act_b=row[any] [2 32 flds_b]
+       ev4    | clim_widgets_tests/make_event_raw sess 4 act_b
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3r (./some tree3) dec4 ev4
+       out4   | clim_native/raw_nat pres4 2
+       ' Close
+       cls_i=row[any] [5]
+       ev5    | clim_widgets_tests/make_event_raw sess 5 cls_i
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree3) dec5 ev5
+       out5   | clim_native/raw_nat pres5 2
+     [(testing/nat "boot hello version is 2" 2 abi_v)
+      (testing/true "boot hello session is positive" (gt sess 0))
+      (testing/nat "open outcome is ok" 0 out1)
+      (testing/nat "edit outcome is ok" 0 out2)
+      (testing/true "feed preserved across edit" (equal feed1 feed2))
+      (testing/nat "activate send outcome is committed" 1 out3)
+      (testing/nat "feed grew from 3 to 4 messages" 4 feed3_n)
+      (testing/nat "retry returns committed" 1 out3r)
+      (testing/nat "retry does not duplicate child" 4 feed3r_n)
+      (testing/nat "blank send refused" 2 out4)
+      (testing/nat "close outcome is closed" 5 out5)]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "clim/widgets ABI v2 roundtrip" clim_widgets_tests/abi_roundtrip_checks)
+    (testing/case "clim/widgets Gate A session lifecycle" clim_widgets_tests/session_lifecycle_checks)]

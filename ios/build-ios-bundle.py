@@ -156,7 +156,8 @@ def main():
                     "(define built-clim (publication:compile clim-plan (_1 policy-code)))",
                     '(define clim-img (_1 (_0 (find (lambda (pair) (Equal "clim/ios_entry" (_0 pair))) (_2 built-clim)))))',
                     '(define run-fn (foil:get-perc ["clim_ios" "run_shuin_chat"] (Unpin clim-img)))',
-                    "(define ios-entry (lambda (args) (run-fn shuin-ns args)))",
+                    '(define widgets-fn (foil:get-perc ["clim_ios" "widgets_boot"] (Unpin clim-img)))',
+                    "(define ios-entry (lambda (args) (If args (run-fn shuin-ns args) (widgets-fn shuin-ns))))",
                     '(#run (begin (Save (Pin ios-entry)) (print "IOS-BUNDLE-SAVED")))',
                     "",
                 ])

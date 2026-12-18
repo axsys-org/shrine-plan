@@ -27,6 +27,9 @@ PBXPROJ = r"""// !$*UTF8*$!
 /* Begin PBXBuildFile section */
 		100000010000000000000001 /* ShrineApp.mm in Sources */ = {isa = PBXBuildFile; fileRef = 200000010000000000000001 /* ShrineApp.mm */; };
 		100000020000000000000001 /* clim-ios.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 200000020000000000000001 /* clim-ios.bundle */; };
+		100000030000000000000001 /* shrine_widgets_gc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 200000050000000000000001 /* shrine_widgets_gc.cpp */; };
+		100000040000000000000001 /* shrine_widgets_abi.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 200000060000000000000001 /* shrine_widgets_abi.cpp */; };
+		100000050000000000000001 /* shrine_widgets_vm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 200000070000000000000001 /* shrine_widgets_vm.cpp */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -34,6 +37,9 @@ PBXPROJ = r"""// !$*UTF8*$!
 		200000020000000000000001 /* clim-ios.bundle */ = {isa = PBXFileReference; lastKnownFileType = file; name = "clim-ios.bundle"; path = "../build/clim-ios.bundle"; sourceTree = "<group>"; };
 		200000030000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		200000040000000000000001 /* ShrineCLIM.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ShrineCLIM.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		200000050000000000000001 /* shrine_widgets_gc.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = shrine_widgets_gc.cpp; path = "../src/widgets/shrine_widgets_gc.cpp"; sourceTree = "<group>"; };
+		200000060000000000000001 /* shrine_widgets_abi.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = shrine_widgets_abi.cpp; path = "../src/widgets/shrine_widgets_abi.cpp"; sourceTree = "<group>"; };
+		200000070000000000000001 /* shrine_widgets_vm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = shrine_widgets_vm.cpp; path = "../src/widgets/shrine_widgets_vm.cpp"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -51,6 +57,9 @@ PBXPROJ = r"""// !$*UTF8*$!
 			isa = PBXGroup;
 			children = (
 				200000010000000000000001 /* ShrineApp.mm */,
+				200000050000000000000001 /* shrine_widgets_gc.cpp */,
+				200000060000000000000001 /* shrine_widgets_abi.cpp */,
+				200000070000000000000001 /* shrine_widgets_vm.cpp */,
 				200000020000000000000001 /* clim-ios.bundle */,
 				200000030000000000000001 /* Info.plist */,
 				400000020000000000000001 /* Products */,
@@ -147,6 +156,9 @@ PBXPROJ = r"""// !$*UTF8*$!
 			buildActionMask = 2147483647;
 			files = (
 				100000010000000000000001 /* ShrineApp.mm in Sources */,
+				100000030000000000000001 /* shrine_widgets_gc.cpp in Sources */,
+				100000040000000000000001 /* shrine_widgets_abi.cpp in Sources */,
+				100000050000000000000001 /* shrine_widgets_vm.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -192,6 +204,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/../src",
+					"$(PROJECT_DIR)/../src/widgets",
 					"$(PROJECT_DIR)/../shims",
 					"$(PROJECT_DIR)/../build/aot",
 					"__NOGFX_DIR__/include",
@@ -257,6 +270,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				HEADER_SEARCH_PATHS = (
 					"$(PROJECT_DIR)/../src",
+					"$(PROJECT_DIR)/../src/widgets",
 					"$(PROJECT_DIR)/../shims",
 					"$(PROJECT_DIR)/../build/aot",
 					"__NOGFX_DIR__/include",

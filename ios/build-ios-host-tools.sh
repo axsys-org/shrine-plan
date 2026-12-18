@@ -7,6 +7,7 @@ set -euo pipefail
 #
 # Outputs:
 #   ios/build/host/wisp
+#   ios/build/host/libenki.a
 #   ios/build/host/libplan.a
 #   ios/build/host/libaxsys.a
 #   ios/build/host/plan_aot_gen
@@ -36,10 +37,12 @@ ENKI_BUILD="$ENKI_DIR/build/$BUILD_SUB"
 echo "==> Building Enki host runtime ($BUILD_SUB) from $ENKI_DIR..."
 make -C "$ENKI_DIR" BUILD_TYPE=release LTO_CFLAGS= -j"$NCPU" \
   "build/$BUILD_SUB/bin/wisp" \
+  "build/$BUILD_SUB/lib/libenki.a" \
   "build/$BUILD_SUB/lib/libplan.a" \
   "build/$BUILD_SUB/lib/libaxsys.a"
 
 cp -f "$ENKI_BUILD/bin/wisp" "$HOST_DIR/wisp"
+cp -f "$ENKI_BUILD/lib/libenki.a" "$HOST_DIR/libenki.a"
 cp -f "$ENKI_BUILD/lib/libplan.a" "$HOST_DIR/libplan.a"
 cp -f "$ENKI_BUILD/lib/libaxsys.a" "$HOST_DIR/libaxsys.a"
 
