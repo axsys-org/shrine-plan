@@ -1,5 +1,6 @@
-// Gate A platform-independent host stress & adversarial test harness for the
-// UIKit frozen-presentation ABI v2 VM driver.
+// Gate A + Gate D platform-independent host stress & adversarial test harness
+// for the UIKit frozen-presentation ABI v2 VM driver against the real
+// SHRNPK01 bundle (real shuin-chat world + real Notes @pane + AOT pairing).
 //
 // Exercises against the real SHRNPK01 bundle (+ AOT root-hash pairing):
 //   1. Boot root(0) -> [next hello], verify ABI version 2 & positive session.
@@ -102,15 +103,41 @@ static Event make_close(uint64_t sess, uint64_t seq) {
   return ev;
 }
 
-// Helper to inspect input text, ack, clearedThrough, and feed pl_val under scope.
+struct SwitcherOption {
+  uint64_t key = 0;
+  std::string label;
+  uint64_t action = 0;
+};
+
+static void collect_node_texts(pl_val node, std::vector<std::string>& out) {
+  NodeSummary s{};
+  CHECK(read_node_summary(node, s), "read node summary for text walk");
+  if (s.kind == PropsTag::Text) {
+    pl_cell* p = pl_as(PL_TAG_APP, s.props);
+    std::string txt, err;
+    CHECK(decode_cord(pl_app_args(p)[1], txt, kMaxFieldBytes, err),
+          "decode text node cord");
+    out.push_back(std::move(txt));
+  }
+  for (size_t i = 0; i < s.child_count; i++) {
+    collect_node_texts(read_child_at(s.children, i), out);
+  }
+}
+
+// Helper to inspect switcher, feed, composer, ack, clearedThrough, focus under scope.
 struct ScreenView {
   pl_val root_tree = 0;
   pl_val switcher = 0;
+  std::vector<SwitcherOption> switcher_options;
+  uint64_t switcher_selected = 0;
   pl_val feed = 0;
   size_t feed_count = 0;
   pl_val first_msg = 0;
   pl_val last_msg = 0;
-  std::string last_msg_text;
+  uint64_t last_msg_key = 0;
+  std::vector<std::string> last_msg_texts;
+  uint64_t field_token = 0;
+  uint64_t send_token = 0;
   std::string input_value;
   uint64_t input_ack = 0;
   bool has_cleared = false;
@@ -133,6 +160,28 @@ static ScreenView inspect_screen(pl_store* store, PresentationOwner* owner) {
   sv.feed = read_child_at(root.children, 1);
   pl_val composer = read_child_at(root.children, 2);
 
+  NodeSummary sw_s{};
+  CHECK(read_node_summary(sv.switcher, sw_s), "read switcher summary");
+  CHECK(sw_s.kind == PropsTag::Switcher, "child 0 is switcher");
+  {
+    pl_cell* sp = pl_as(PL_TAG_APP, sw_s.props);
+    pl_val opts = pl_app_args(sp)[1];
+    sv.switcher_selected = pl_nat63(pl_app_args(sp)[2]);
+    if (!pl_is_nat63(opts)) {
+      pl_cell* oc = pl_as(PL_TAG_APP, opts);
+      size_t n = pl_app_n(oc);
+      for (size_t i = 0; i < n; i++) {
+        pl_cell* item = pl_as(PL_TAG_APP, pl_app_args(oc)[i]);
+        uint64_t ok = pl_nat63(pl_app_args(item)[0]);
+        std::string lbl, err;
+        CHECK(decode_cord(pl_app_args(item)[1], lbl, kMaxFieldBytes, err),
+              "decode switcher option label");
+        uint64_t act = pl_nat63(pl_app_args(item)[2]);
+        sv.switcher_options.push_back({ok, std::move(lbl), act});
+      }
+    }
+  }
+
   NodeSummary feed_s{};
   CHECK(read_node_summary(sv.feed, feed_s), "read feed summary");
   CHECK(feed_s.kind == PropsTag::List, "child 1 is list");
@@ -142,11 +191,8 @@ static ScreenView inspect_screen(pl_store* store, PresentationOwner* owner) {
     sv.last_msg = read_child_at(feed_s.children, sv.feed_count - 1);
     NodeSummary lm{};
     CHECK(read_node_summary(sv.last_msg, lm), "read last msg");
-    CHECK(lm.kind == PropsTag::Text, "msg is text");
-    pl_cell* lp = pl_as(PL_TAG_APP, lm.props);
-    std::string err;
-    CHECK(decode_cord(pl_app_args(lp)[1], sv.last_msg_text, kMaxFieldBytes, err),
-          "decode last msg text");
+    sv.last_msg_key = lm.key;
+    collect_node_texts(sv.last_msg, sv.last_msg_texts);
   }
 
   pl_cell* fp = pl_as(PL_TAG_APP, feed_s.props);
@@ -168,6 +214,7 @@ static ScreenView inspect_screen(pl_store* store, PresentationOwner* owner) {
   CHECK(read_node_summary(inp_nd, inp_s), "read input");
   CHECK(inp_s.kind == PropsTag::Input, "composer[0] is input");
   pl_cell* ip = pl_as(PL_TAG_APP, inp_s.props);
+  sv.field_token = pl_nat63(pl_app_args(ip)[1]);
   std::string err;
   CHECK(decode_cord(pl_app_args(ip)[3], sv.input_value, kMaxFieldBytes, err),
         "decode input value");
@@ -178,6 +225,15 @@ static ScreenView inspect_screen(pl_store* store, PresentationOwner* owner) {
     sv.has_cleared = true;
     sv.cleared_through = pl_nat63(pl_app_args(cop)[0]);
   }
+
+  pl_val btn_nd = read_child_at(comp_s.children, 1);
+  NodeSummary btn_s{};
+  CHECK(read_node_summary(btn_nd, btn_s), "read send button");
+  CHECK(btn_s.kind == PropsTag::Button, "composer[1] is button");
+  pl_cell* bp = pl_as(PL_TAG_APP, btn_s.props);
+  pl_val act_opt = pl_app_args(bp)[2];
+  CHECK(!pl_is_nat63(act_opt), "send button has action token");
+  sv.send_token = pl_nat63(pl_app_args(pl_as(PL_TAG_APP, act_opt))[0]);
   return sv;
 }
 
@@ -430,16 +486,31 @@ int main(int argc, char** argv) {
     const std::string nonce = "0123456789abcdef0123456789abcdef";
     uint64_t seq = 1;
 
-    // Open chat fixture (0)
+    // Open real shuin-chat world (fixture = 0)
     auto r_open = vm.submit_sync(make_open(sess, seq++, 0, nonce));
     CHECK(r_open.ok && r_open.owner != nullptr, r_open.error.c_str());
     CHECK(r_open.owner->outcome == static_cast<uint64_t>(Outcome::Ok),
           "open outcome ok");
     PresentationOwner* mounted = r_open.owner;
     ScreenView sv0 = inspect_screen(vm.store(), mounted);
-    CHECK(sv0.feed_count == 3, "initial chat feed has 3 entries");
+    CHECK(sv0.switcher_options.size() == 8,
+          "real shuin-chat switcher exposes all 8 channel scenes");
+    CHECK(sv0.switcher_options[0].label == "#limited-hangout" &&
+              sv0.switcher_selected == sv0.switcher_options[0].key,
+          "initial channel is #limited-hangout");
+    CHECK(sv0.feed_count > 0 && sv0.feed_count <= 40,
+          "initial bounded page has 1..40 real shuin_entry messages");
+    CHECK(sv0.field_token > 0 && sv0.send_token > 0,
+          "composer minted opaque field & send tokens");
+    const size_t initial_feed_count = sv0.feed_count;
+    const uint64_t field_tok = sv0.field_token;
+    const uint64_t send_tok = sv0.send_token;
+    const uint64_t ch0_tok = sv0.switcher_options[0].action;
+    const uint64_t ch1_tok = sv0.switcher_options[1].action;
     pl_val initial_feed_val = sv0.feed;
     pl_val initial_switcher_val = sv0.switcher;
+    printf("    opened real shuin-chat: %zu channels, initial #limited-hangout page=%zu msgs\n",
+           sv0.switcher_options.size(), initial_feed_count);
 
     // Keep an extra overlapping reference to sv0's owner across forced GC1+GC2!
     PresentationOwner* retained_old = mounted;
@@ -461,7 +532,7 @@ int main(int argc, char** argv) {
     size_t steady_state_checks = 0;
     for (int i = 0; i < 1000; i++) {
       const std::string& text = samples[static_cast<size_t>(i) % samples.size()];
-      auto r = vm.submit_sync(make_edit(sess, seq++, 21, edit_seq++, text));
+      auto r = vm.submit_sync(make_edit(sess, seq++, field_tok, edit_seq++, text));
       CHECK(r.ok && r.owner != nullptr, r.error.c_str());
       CHECK(r.owner->outcome == static_cast<uint64_t>(Outcome::Ok),
             "edit outcome ok");
@@ -471,7 +542,7 @@ int main(int argc, char** argv) {
       CHECK(sv.input_value == text, "Unicode/embedded-NUL edit round-trip");
       CHECK(sv.input_ack == edit_seq - 1, "ack matches edit_seq");
 
-      // CRITICAL GATE A ASSERTION: identical pl_val on feed & switcher subtrees
+      // CRITICAL GATE A/D ASSERTION: identical pl_val on feed & switcher subtrees
       // across ALL 1,000 draft edits while earlier root is still live!
       CHECK(sv.feed == initial_feed_val,
             "feed list pl_val MUST be pointer-identical across draft edits!");
@@ -508,7 +579,7 @@ int main(int argc, char** argv) {
     // Ingress rejection of trailing U+0000 must leave mounted draft untouched.
     {
       std::string bad_nul("draft\0", 6);
-      auto r_bad = vm.submit_sync(make_edit(sess, seq, 21, edit_seq, bad_nul));
+      auto r_bad = vm.submit_sync(make_edit(sess, seq, field_tok, edit_seq, bad_nul));
       CHECK(!r_bad.ok && r_bad.owner == nullptr,
             "trailing U+0000 rejected before VM dispatch");
     }
@@ -517,7 +588,7 @@ int main(int argc, char** argv) {
     {
       pl_val before_tree = mounted->tree;
       auto r_blk = vm.submit_sync(
-          make_activate(sess, seq++, 32, {{21, edit_seq++, "   \t\n"}}));
+          make_activate(sess, seq++, send_tok, {{field_tok, edit_seq++, "   \t\n"}}));
       CHECK(r_blk.ok && r_blk.owner != nullptr, r_blk.error.c_str());
       CHECK(r_blk.owner->outcome == static_cast<uint64_t>(Outcome::Refused),
             "blank send refused");
@@ -527,12 +598,14 @@ int main(int argc, char** argv) {
       mounted = r_blk.owner;
     }
 
-    // Real Send -> outcome Committed, appends child, sets clearedThrough & focus,
-    // reuses all prior message nodes by pointer identity!
+    // Real Send -> outcome Committed via goo_runtime/act on published
+    // /sys/slot/shuin_native_composer, appends actual child projected through
+    // /sys/slot/shuin_entry, sets clearedThrough & focus, reuses prior nodes!
     uint64_t send_seq = seq++;
     uint64_t send_edit_seq = edit_seq++;
     Event send_ev = make_activate(
-        sess, send_seq, 32, {{21, send_edit_seq, "Committed from Gate A 🚀"}});
+        sess, send_seq, send_tok,
+        {{field_tok, send_edit_seq, "Committed from Gate D 🚀"}});
     pl_val orig_first_msg = sv0.first_msg;
     {
       auto r_send = vm.submit_sync(send_ev);
@@ -540,15 +613,22 @@ int main(int argc, char** argv) {
       CHECK(r_send.owner->outcome == static_cast<uint64_t>(Outcome::Committed),
             "send outcome committed");
       ScreenView sv = inspect_screen(vm.store(), r_send.owner);
-      CHECK(sv.feed_count == 4, "feed grew from 3 to 4");
+      CHECK(sv.feed_count == initial_feed_count + 1,
+            "feed grew by 1 committed real child");
       CHECK(sv.first_msg == orig_first_msg,
             "existing feed member node reused verbatim on append");
-      CHECK(sv.last_msg_text == "Committed from Gate A 🚀",
-            "new message text matches");
+      bool has_author = false, has_body = false;
+      for (const auto& t : sv.last_msg_texts) {
+        if (t == "Ren Takeda") has_author = true;
+        if (t == "Committed from Gate D 🚀") has_body = true;
+      }
+      CHECK(has_author && has_body,
+            "real shuin_entry child renders published author 'Ren Takeda' and body");
       CHECK(sv.input_value.empty(), "composer cleared after commit");
       CHECK(sv.has_cleared && sv.cleared_through == send_edit_seq,
             "clearedThrough matches submitted edit_seq");
-      CHECK(sv.has_focus && sv.focus_seq == send_seq && sv.focus_key == 1010,
+      CHECK(sv.has_focus && sv.focus_seq == send_seq &&
+                sv.focus_key == sv.last_msg_key,
             "focus pair matches commit seq and new member key");
       mounted->release();
       mounted = r_send.owner;
@@ -561,9 +641,62 @@ int main(int argc, char** argv) {
       CHECK(r_retry.owner->outcome == static_cast<uint64_t>(Outcome::Committed),
             "exact retry returns committed");
       ScreenView sv = inspect_screen(vm.store(), r_retry.owner);
-      CHECK(sv.feed_count == 4, "retry must not duplicate child");
+      CHECK(sv.feed_count == initial_feed_count + 1,
+            "retry must not duplicate child");
       mounted->release();
       mounted = r_retry.owner;
+    }
+
+    // Gate D real channel switching twice with per-channel draft preservation!
+    {
+      auto r_d1 = vm.submit_sync(
+          make_edit(sess, seq++, field_tok, edit_seq++, "draft in limited-hangout"));
+      CHECK(r_d1.ok && r_d1.owner != nullptr, r_d1.error.c_str());
+      mounted->release();
+      mounted = r_d1.owner;
+
+      auto r_sw1 = vm.submit_sync(make_activate(sess, seq++, ch1_tok, {}));
+      CHECK(r_sw1.ok && r_sw1.owner != nullptr, r_sw1.error.c_str());
+      CHECK(r_sw1.owner->outcome == static_cast<uint64_t>(Outcome::Ok),
+            "switch to #waiting-for-godot ok");
+      ScreenView sv_ch1 = inspect_screen(vm.store(), r_sw1.owner);
+      CHECK(sv_ch1.switcher_selected == sv_ch1.switcher_options[1].key,
+            "selected channel is #waiting-for-godot");
+      CHECK(sv_ch1.input_value.empty(), "ch1 starts with empty draft");
+      CHECK(sv_ch1.feed_count > 0 && sv_ch1.first_msg != orig_first_msg,
+            "ch1 renders its own real shuin_entry feed");
+      mounted->release();
+      mounted = r_sw1.owner;
+
+      auto r_d2 = vm.submit_sync(
+          make_edit(sess, seq++, sv_ch1.field_token, edit_seq++, "draft in godot"));
+      CHECK(r_d2.ok && r_d2.owner != nullptr, r_d2.error.c_str());
+      mounted->release();
+      mounted = r_d2.owner;
+
+      // Old ch0_tok from prior channel presentation is properly rejected as Stale!
+      auto r_stale = vm.submit_sync(make_activate(sess, seq++, ch0_tok, {}));
+      CHECK(r_stale.ok && r_stale.owner != nullptr, r_stale.error.c_str());
+      CHECK(r_stale.owner->outcome == static_cast<uint64_t>(Outcome::Stale),
+            "stale switcher token from prior presentation rejected");
+      mounted->release();
+      mounted = r_stale.owner;
+
+      // Use current presentation's #limited-hangout switcher token to switch back!
+      auto r_sw0 = vm.submit_sync(
+          make_activate(sess, seq++, sv_ch1.switcher_options[0].action, {}));
+      CHECK(r_sw0.ok && r_sw0.owner != nullptr, r_sw0.error.c_str());
+      CHECK(r_sw0.owner->outcome == static_cast<uint64_t>(Outcome::Ok),
+            "switch back to #limited-hangout ok");
+      ScreenView sv_back = inspect_screen(vm.store(), r_sw0.owner);
+      CHECK(sv_back.switcher_selected == sv_back.switcher_options[0].key,
+            "returned to #limited-hangout");
+      CHECK(sv_back.input_value == "draft in limited-hangout",
+            "per-channel draft preserved across channel switch");
+      CHECK(sv_back.feed_count == initial_feed_count + 1,
+            "committed message remains in #limited-hangout after switch back");
+      mounted->release();
+      mounted = r_sw0.owner;
     }
 
     // Close -> outcome Closed, reuses tree.
@@ -631,6 +764,6 @@ int main(int argc, char** argv) {
           ("legacy 6-arg verification failed: " + err).c_str());
   }
   printf("    OK: Notes workspace @pane fixture and legacy 6-argument boot verified.\n");
-  printf("==> GATE A PASSED COMPLETELY!\n");
+  printf("==> GATE A + GATE D PASSED COMPLETELY!\n");
   return 0;
 }

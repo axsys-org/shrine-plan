@@ -32,6 +32,7 @@
        widgets_project/action_op/pane_deck
        widgets_project/action_op/view_tab
        widgets_project/action_op/nav_back
+       widgets_project/action_op/switch_channel
      + goo_action
        @ adm=goo_interaction/admission
      + pane_select
@@ -42,6 +43,8 @@
        @ target=path slot=path
      + nav_back
        @ pane_target=path
+     + switch_channel
+       @ target=path label=str
 
    + action_binding
      @ token=nat op=widgets_project/action_op
@@ -93,10 +96,61 @@
      \ env=widgets_project/proj_env form=goo_interaction/form_key
        slot=path base_value=str
      ^ {* env=widgets_project/proj_env token=nat}
-     = tok  env.next_token
-       fb   | widgets_project/field_binding tok form slot base_value
-       env1 | env.set_fields((env.fields.snoc(fb))).set_next_token(tok.inc)
-     | (* env1 tok)
+     ' Retain existing token if (form, slot) is already bound in this session (§5).
+     = existing=maybe[nat]
+         % i=nat 0
+         ^ maybe[nat]
+         ? (ge i env.fields.len) ./none
+         = fb env.fields.at(i)
+         ? (and (goo_interaction/form_eq fb.form form) (equal[path] fb.slot slot))
+           | ./some fb.token
+         | _ i.inc
+     ? existing
+       > {./some tok=_}
+         = keep
+             \ fb=widgets_project/field_binding
+             ^ bool
+             | not (eq fb.token tok)
+           fb   | widgets_project/field_binding tok form slot base_value
+           env1 | env.set_fields(((env.fields.filter(keep)).snoc(fb)))
+         | (* env1 tok)
+       > ./none
+         = tok  env.next_token
+           fb   | widgets_project/field_binding tok form slot base_value
+           env1 | env.set_fields((env.fields.snoc(fb))).set_next_token(tok.inc)
+         | (* env1 tok)
+
+   + upsert_goo_action
+     ' Retain existing action token when (target, recipe, control_route, expected,
+     ' displayed, publication, enabled) are unchanged; otherwise mint a fresh token.
+     \ env=widgets_project/proj_env adm=goo_interaction/admission
+     ^ {* env=widgets_project/proj_env token=nat}
+     = existing=maybe[nat]
+         % i=nat 0
+         ^ maybe[nat]
+         ? (ge i env.actions.len) ./none
+         = ab env.actions.at(i)
+         ? ab.op
+           > ga=widgets_project/action_op/goo_action
+             = same=bool
+                 | and (equal[path] ga.adm.target adm.target)
+                     (and (equal[path] ga.adm.recipe adm.recipe)
+                       (and (equal[row[nat]] ga.adm.control_route adm.control_route)
+                         (and (eq ga.adm.expected_ver adm.expected_ver)
+                           (and (eq ga.adm.displayed_ver adm.displayed_ver)
+                             (and (eq ga.adm.publication adm.publication)
+                               (equal ga.adm.enabled adm.enabled))))))
+             ? same (./some ab.token)
+             | _ i.inc
+         | _ i.inc
+     ? existing
+       > {./some tok=_}
+         = keep (\ ab=widgets_project/action_binding (not (eq ab.token tok)))
+           ab   | widgets_project/action_binding tok (widgets_project/action_op/goo_action adm)
+           env1 | env.set_actions(((env.actions.filter(keep)).snoc(ab)))
+         | (* env1 tok)
+       > ./none
+         | widgets_project/mint_action env (widgets_project/action_op/goo_action adm)
 
    + mint_action
      \ env=widgets_project/proj_env op=widgets_project/action_op
@@ -525,3 +579,556 @@
           (task/vine n2_p (writ/make m_n2))]
        ns1 | (clim_world/apply_local base_ns cmds).state
      | (* ns1 folder n1_p n2_p)
+
+   ' === Gate D: Real Chat Adapter (Exact Published Slots + Bounded 3-Page Feed) ===
+
+   + chat_scene
+     @ label=str target=path
+
+   + chat_scenes_for
+     \ self_tok=iota
+     ^ row[widgets_project/chat_scene]
+     [(widgets_project/chat_scene "#limited-hangout"  [self_tok 'app 'shuin_chat 'limited_hangout])
+      (widgets_project/chat_scene "#waiting-for-godot" [self_tok 'app 'shuin_chat 'waiting_for_godot])
+      (widgets_project/chat_scene "#lucky-think"       [self_tok 'app 'shuin_chat 'lucky_think])
+      (widgets_project/chat_scene "#risk-committee"    [self_tok 'app 'shuin_chat 'risk_committee])
+      (widgets_project/chat_scene "#crawford-blanket"  [self_tok 'app 'shuin_chat 'crawford_blanket])
+      (widgets_project/chat_scene "#field-station"     [self_tok 'app 'shuin_chat 'field_station])
+      (widgets_project/chat_scene "#festival"          [self_tok 'app 'shuin_chat 'festival])
+      (widgets_project/chat_scene "Footnotes"          [self_tok 'app 'shuin_chat 'footnotes])]
+
+   + find_published_exact_slot
+     ' Resolve exact published @view for `want_slot` (no fallback to first match!).
+     \ gov=row[clim_world/published_entry] want_slot=path
+     ^ maybe[clim_world/published_entry]
+     % i=nat 0
+     ^ maybe[clim_world/published_entry]
+     ? (ge i gov.len) ./none
+     = ent gov.at(i)
+     ? (and (not ent.pub.view.is_pane) (equal[path] ent.pub.view.slot want_slot))
+       | ./some ent
+     | _ i.inc
+
+   + page_rec
+     @ start_cursor=maybe[path]
+       next_cursor=maybe[path]
+       member_keys=row[nat]
+       member_paths=row[path]
+       count=nat
+
+   + paged_feed
+     @ channel=path
+       list_id=nat
+       generation=nat
+       captured_epoch=nat
+       history_starts=row[maybe[path]]
+       first_retained_idx=nat
+       retained_pages=row[widgets_project/page_rec]
+       just_sent_path=maybe[path]
+       before_token=maybe[nat]
+       after_token=maybe[nat]
+       focus=maybe[widgets_model/focus_ref]
+       page_reads=nat
+       member_projections=nat
+
+   + empty_paged_feed
+     ^ widgets_project/paged_feed
+     | widgets_project/paged_feed
+         row[iota]/empty 100 1 0
+         row[maybe[path]]/empty 0
+         row[widgets_project/page_rec]/empty
+         ./none ./none ./none ./none 0 0
+
+   + max_retained_pages
+     ^ nat
+     3
+
+   + feed_has_path
+     \ pf=widgets_project/paged_feed p=path
+     ^ bool
+     % i=nat 0
+     ^ bool
+     ? (ge i pf.retained_pages.len)
+       ? pf.just_sent_path
+         > {./some jsp=_} (equal[path] jsp p)
+         > ./none         ./false
+     ? (clim_world/path_has pf.retained_pages.at(i).member_paths p) ./true
+     | _ i.inc
+
+   + page_has_visible
+     \ pg=widgets_project/page_rec visible_keys=row[nat]
+     ^ bool
+     ? (eq visible_keys.len 0) ./false
+     % i=nat 0
+     ^ bool
+     ? (ge i pg.member_keys.len) ./false
+     = k pg.member_keys.at(i)
+       hit=bool
+         % j=nat 0
+         ^ bool
+         ? (ge j visible_keys.len) ./false
+         ? (eq visible_keys.at(j) k) ./true
+         | _ j.inc
+     ? hit ./true
+     | _ i.inc
+
+   + project_chat_entry_member
+     ' Project one message record through the exact published /sys/slot/shuin_entry @view.
+     \ state=namespace gov=row[clim_world/published_entry]
+       entry_ent=clim_world/published_entry
+       env=widgets_project/proj_env ist=goo_interaction/state
+       member_path=path
+     ^ {* env=widgets_project/proj_env node_opt=maybe[any] key=nat}
+     ? (clim_world/live_record state member_path)
+       > ./none (* env ./none 0)
+       > {./some trec=_}
+         ? (not (clim_world/matches_published trec entry_ent.pub)) (* env ./none 0)
+         ? (clim_world/eval_goo_view_entry_rich state gov member_path entry_ent)
+           > {./err _} (* env ./none 0)
+           > {./ok rv=_}
+             = sig | str/cat_all ["chat|entry|" (clim_world/path_str member_path)]
+               {* env0=_ key=_} | widgets_project/intern_key env sig
+               {* env1=_ kids=_} | widgets_project/project_rich_list env0 ist sig rv.origin rv.nodes rv.nodes
+               bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                      (widgets_model/insets 6 12 6 12) 2 widgets_model/align_start
+               nd | widgets_abi/encode_node_raw key bx (widgets_model/props/col) kids ./none ./none
+             | (* env1 (./some nd) key)
+
+   + read_and_project_physical_page
+     ' Read at most ONE physical page via clim_world/read_page and project only
+     ' eligible /sys/slot/shuin_entry children (skipping non-messages while
+     ' keeping pg.next intact even if all entries on the page are filtered out).
+     \ state=namespace gov=row[clim_world/published_entry]
+       entry_ent_opt=maybe[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state
+       channel=path expected_epoch=maybe[nat] cursor=maybe[path]
+     ^ {* ok=bool epoch=nat env=widgets_project/proj_env rec=widgets_project/page_rec nodes_raw=any proj_count=nat}
+     = pg | clim_world/read_page state channel expected_epoch cursor
+     ? (not pg.ok)
+       = empty_rec | widgets_project/page_rec cursor ./none row[nat]/empty row[path]/empty 0
+       | (* ./false 0 env empty_rec 0 0)
+     ? entry_ent_opt
+       > ./none
+         = empty_rec | widgets_project/page_rec cursor pg.next row[nat]/empty row[path]/empty 0
+         | (* ./true pg.epoch env empty_rec 0 0)
+       > {./some entry_ent=_}
+         = {* env1=_ keys=_ paths=_ nodes_l=_ pc=_}
+             % i=nat 0 e=widgets_project/proj_env env
+               ks=list[nat] ./nil ps=list[path] ./nil ns=list[any] ./nil pcnt=nat 0
+             ^ {* widgets_project/proj_env row[nat] row[path] row[any] nat}
+             ? (ge i pg.entries.len) (* e ks.row.rev ps.row.rev ns.row.rev pcnt)
+             = de pg.entries.at(i)
+               {* e1=_ nd_opt=_ k=_}
+                 | widgets_project/project_chat_entry_member state gov entry_ent e ist de.target
+             ? nd_opt
+               > ./none (_ i.inc e1 ks ps ns pcnt)
+               > {./some nd=_}
+                 | _ i.inc e1 (list/cons[nat] k ks) (list/cons[path] de.target ps)
+                     (list/cons[any] nd ns) pcnt.inc
+           rec | widgets_project/page_rec cursor pg.next keys paths nodes_l.len
+           raw_out=any (? (eq nodes_l.len 0) 0 nodes_l)
+         | (* ./true pg.epoch env1 rec raw_out pc)
+
+   + mint_edge_tokens
+     \ env=widgets_project/proj_env pf=widgets_project/paged_feed
+     ^ {* env=widgets_project/proj_env pf=widgets_project/paged_feed}
+     = has_before | gt pf.first_retained_idx 0
+       has_after=bool
+         ? (gt pf.retained_pages.len 0)
+           | pf.retained_pages.at(pf.retained_pages.len.dec).next_cursor.is_some
+         ./false
+       {* env1=_ bt=_}
+         ? has_before
+           = t env.next_token
+             bm=maybe[nat] (./some t)
+           | (* (env.set_next_token(t.inc)) bm)
+         = bn=maybe[nat] ./none
+         | (* env bn)
+       {* env2=_ at=_}
+         ? has_after
+           = t env1.next_token
+             am=maybe[nat] (./some t)
+           | (* (env1.set_next_token(t.inc)) am)
+         = an=maybe[nat] ./none
+         | (* env1 an)
+       pf1 | pf.set_before_token(bt).set_after_token(at)
+     | (* env2 pf1)
+
+   + open_paged_feed
+     ' Open a chat channel feed reading exactly ONE physical page before any prefetch.
+     \ state=namespace gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state
+       channel=path list_id=nat generation=nat
+     ^ {* env=widgets_project/proj_env pf=widgets_project/paged_feed children_raw=any}
+     = entry_opt | widgets_project/find_published_exact_slot gov '/sys/slot/shuin_entry
+       {* ok=_ ep=_ env1=_ rec=_ raw=_ pc=_}
+         | widgets_project/read_and_project_physical_page state gov entry_opt env ist
+             channel ./none ./none
+       hist=row[maybe[path]] [./none]
+       rpages=row[widgets_project/page_rec] [rec]
+       pf0 | widgets_project/paged_feed
+               channel list_id generation ep hist 0 rpages
+               ./none ./none ./none ./none 1 pc
+       {* env2=_ pf1=_} | widgets_project/mint_edge_tokens env1 pf0
+     | (* env2 pf1 raw)
+
+   + demand_paged_feed
+     ' Advance at most ONE physical page (edge 0 = before, edge 1 = after),
+     ' validating single-use cursor, reusing unchanged member nodes verbatim,
+     ' evicting the farthest offscreen page above 3 retained pages, and
+     ' restarting at page 1 with a new generation on epoch conflict (§7).
+     \ state=namespace gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state
+       pf=widgets_project/paged_feed prev_children_raw=any
+       edge=nat cursor=nat visible_keys=row[nat]
+     ^ {* status=nat msg=maybe[str] env=widgets_project/proj_env pf=widgets_project/paged_feed children_raw=any}
+     ' Validate single-use cursor token against current window.
+     = valid_cur=bool
+         ? (eq edge 0)
+           ? pf.before_token
+             > {./some bt=_} (and (eq bt cursor) (gt pf.first_retained_idx 0))
+             > ./none        ./false
+         ? (eq edge 1)
+           ? pf.after_token
+             > {./some at=_} (and (eq at cursor) (gt pf.retained_pages.len 0))
+             > ./none        ./false
+         ./false
+     ? (not valid_cur)
+       = sm=maybe[str] (./some "stale demand cursor")
+       | (* widgets_model/outcome_stale sm env pf prev_children_raw)
+     = entry_opt | widgets_project/find_published_exact_slot gov '/sys/slot/shuin_entry
+     ' Edge 1 = after (read next physical page from last retained page)
+     ? (eq edge 1)
+       = last_pg | pf.retained_pages.at(pf.retained_pages.len.dec)
+       ? last_pg.next_cursor
+         > ./none
+           = sm=maybe[str] (./some "after edge exhausted")
+           | (* widgets_model/outcome_stale sm env pf prev_children_raw)
+         > {./some nxt_c=_}
+           = {* ok=_ ep=_ env1=_ rec=_ new_raw=_ pc=_}
+               | widgets_project/read_and_project_physical_page state gov entry_opt env ist
+                   pf.channel (./some pf.captured_epoch) (./some nxt_c)
+           ' Epoch conflict -> restart at page 1 with new generation!
+           ? (not ok)
+             = {* env_r=_ pf_r=_ raw_r=_}
+                 | widgets_project/open_paged_feed state gov env1 ist
+                     pf.channel pf.list_id pf.generation.inc
+               pf_r2 | pf_r.set_page_reads((add pf.page_reads 1)).set_member_projections((add pf.member_projections pf_r.member_projections))
+               fc=maybe[str] (./some "Feed changed")
+             | (* widgets_model/outcome_ok fc env_r pf_r2 raw_r)
+           ' Strip trailing just_sent_path if present so physical ordering stays exact
+           = base_raw=any
+               ? pf.just_sent_path
+                 > {./some _}
+                   = n_prev | clim_native/raw_len prev_children_raw
+                   ? (gt n_prev 0) (widgets_abi/raw_row_slice prev_children_raw 0 n_prev.dec)
+                   0
+                 > ./none prev_children_raw
+             next_idx | add pf.first_retained_idx pf.retained_pages.len
+             hist1=row[maybe[path]]
+               ? (ge next_idx pf.history_starts.len) (pf.history_starts.snoc((./some nxt_c)))
+               pf.history_starts
+             pages1   | pf.retained_pages.snoc(rec)
+             combined | widgets_abi/raw_row_concat base_raw new_raw
+             ' Evict front offscreen page if > 3 pages retained and front has no visible keys
+             should_evict=bool
+               | and (gt pages1.len widgets_project/max_retained_pages)
+                   (not (widgets_project/page_has_visible pages1.at(0) visible_keys))
+             {* fi2=_ pages2=_ raw2=_}
+               ? should_evict
+                 = drop_n | pages1.at(0).count
+                   tot_n  | clim_native/raw_len combined
+                   sl     | widgets_abi/raw_row_slice combined drop_n (sub tot_n drop_n)
+                 | (* pf.first_retained_idx.inc (pages1.drop(1)) sl)
+               | (* pf.first_retained_idx pages1 combined)
+             ' Re-append just_sent_path only if it wasn't reached by this page
+             {* js2=_ raw3=_}
+               ? pf.just_sent_path
+                 > ./none
+                   = none_p0=maybe[path] ./none
+                   | (* none_p0 raw2)
+                 > {./some jsp=_}
+                   ? (clim_world/path_has rec.member_paths jsp)
+                     = none_p=maybe[path] ./none
+                     | (* none_p raw2)
+                   = n_prev | clim_native/raw_len prev_children_raw
+                     js_node | clim_native/raw_at prev_children_raw n_prev.dec
+                     some_p=maybe[path] (./some jsp)
+                   | (* some_p (widgets_abi/raw_row_snoc raw2 js_node))
+             pf1 | widgets_project/paged_feed
+                     pf.channel pf.list_id pf.generation ep hist1 fi2 pages2
+                     js2 ./none ./none pf.focus
+                     pf.page_reads.inc (add pf.member_projections pc)
+             {* env2=_ pf2=_} | widgets_project/mint_edge_tokens env1 pf1
+             no_msg=maybe[str] ./none
+           | (* widgets_model/outcome_ok no_msg env2 pf2 raw3)
+     ' Edge 0 = before (replay saved page-start handle at first_retained_idx - 1)
+     = target_idx | pf.first_retained_idx.dec
+       start_c    | pf.history_starts.at(target_idx)
+       {* ok=_ ep=_ env1=_ rec=_ new_raw=_ pc=_}
+         | widgets_project/read_and_project_physical_page state gov entry_opt env ist
+             pf.channel (./some pf.captured_epoch) start_c
+     ? (not ok)
+       = {* env_r=_ pf_r=_ raw_r=_}
+           | widgets_project/open_paged_feed state gov env1 ist
+               pf.channel pf.list_id pf.generation.inc
+         pf_r2 | pf_r.set_page_reads((add pf.page_reads 1)).set_member_projections((add pf.member_projections pf_r.member_projections))
+         fc=maybe[str] (./some "Feed changed")
+       | (* widgets_model/outcome_ok fc env_r pf_r2 raw_r)
+     = pages1=row[widgets_project/page_rec] ([rec]).weld(pf.retained_pages)
+       combined | widgets_abi/raw_row_concat new_raw prev_children_raw
+       last_i   | pages1.len.dec
+       should_evict=bool
+         | and (gt pages1.len widgets_project/max_retained_pages)
+             (not (widgets_project/page_has_visible pages1.at(last_i) visible_keys))
+       {* pages2=_ raw2=_ js2=_}
+         ? should_evict
+           = drop_n | pages1.at(last_i).count
+             extra_js=nat (? pf.just_sent_path.is_some 1 0)
+             tot_n  | clim_native/raw_len combined
+             keep_n | sub tot_n (add drop_n extra_js)
+             sl     | widgets_abi/raw_row_slice combined 0 keep_n
+             none_p=maybe[path] ./none
+           | (* (pages1.take(last_i)) sl none_p)
+         | (* pages1 combined pf.just_sent_path)
+       pf1 | widgets_project/paged_feed
+               pf.channel pf.list_id pf.generation ep pf.history_starts target_idx pages2
+               js2 ./none ./none pf.focus
+               pf.page_reads.inc (add pf.member_projections pc)
+       {* env2=_ pf2=_} | widgets_project/mint_edge_tokens env1 pf1
+       no_msg=maybe[str] ./none
+     | (* widgets_model/outcome_ok no_msg env2 pf2 raw2)
+
+   + append_committed_chat_member
+     ' Include the actual committed namespace child (subject.snoc(child_key(inv_id)))
+     ' projected through /sys/slot/shuin_entry exactly once, reusing all prior
+     ' frozen member nodes verbatim and setting focus = [commit_seq, new_key].
+     \ state=namespace gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state
+       pf=widgets_project/paged_feed prev_children_raw=any
+       new_member_path=path commit_seq=nat
+     ^ {* env=widgets_project/proj_env pf=widgets_project/paged_feed children_raw=any}
+     ? (widgets_project/feed_has_path pf new_member_path)
+       | (* env pf prev_children_raw)
+     = entry_opt | widgets_project/find_published_exact_slot gov '/sys/slot/shuin_entry
+     ? entry_opt
+       > ./none (* env pf prev_children_raw)
+       > {./some entry_ent=_}
+         = {* env1=_ nd_opt=_ key=_}
+             | widgets_project/project_chat_entry_member state gov entry_ent env ist new_member_path
+         ? nd_opt
+           > ./none (* env1 pf prev_children_raw)
+           > {./some nd=_}
+             = raw1 | widgets_abi/raw_row_snoc prev_children_raw nd
+               foc=maybe[widgets_model/focus_ref] (./some (widgets_model/focus_ref commit_seq key))
+               jsp=maybe[path] (./some new_member_path)
+               new_ep | clim_world/revision_epoch state
+               pf1 | pf.set_captured_epoch(new_ep).set_just_sent_path(jsp).set_focus(foc).set_member_projections(pf.member_projections.inc)
+             | (* env1 pf1 raw1)
+
+   + encode_paged_feed_node
+     \ env=widgets_project/proj_env pf=widgets_project/paged_feed children_raw=any
+     ^ {* env=widgets_project/proj_env node=any}
+     = {* env1=_ key=_} | widgets_project/intern_key env (str/cat_all ["chat|feed|" (clim_world/path_str pf.channel)])
+       bx | widgets_model/box_fill 0 widgets_model/align_stretch
+       pr | widgets_model/props/list pf.list_id pf.generation widgets_model/anchor_end
+              pf.before_token pf.after_token pf.focus
+     | (* env1 (widgets_abi/encode_node_raw key bx pr children_raw ./none ./none))
+
+   + project_chat_switcher
+     \ env=widgets_project/proj_env scenes=row[widgets_project/chat_scene] active_channel=path
+     ^ {* env=widgets_project/proj_env node=any}
+     = {* env0=_ sw_k=_} | widgets_project/intern_key env "chat|switcher"
+       {* env1=_ opts=_ sel_k=_}
+         % i=nat 0 e=widgets_project/proj_env env0 acc=list[widgets_model/option_item] ./nil sk=nat 1
+         ^ {* widgets_project/proj_env row[widgets_model/option_item] nat}
+         ? (ge i scenes.len) (* e acc.row.rev sk)
+         = sc scenes.at(i)
+           {* e1=_ ok=_} | widgets_project/intern_key e (str/cat_all ["chat|scene|" (clim_world/path_str sc.target)])
+           {* e2=_ at=_} | widgets_project/mint_action e1 (widgets_project/action_op/switch_channel sc.target sc.label)
+           oi | widgets_model/option_item ok sc.label at
+           sk1=nat (? (equal[path] sc.target active_channel) ok sk)
+         | _ i.inc e2 (list/cons[widgets_model/option_item] oi acc) sk1
+       bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+              (widgets_model/insets 8 12 8 12) 0 widgets_model/align_stretch
+       pr | widgets_model/props/switcher opts sel_k
+     | (* env1 (widgets_abi/encode_node_raw sw_k bx pr 0 ./none ./none))
+
+   + find_rich_kind
+     \ nodes=row[clim_world/rich_node] want_kind=str
+     ^ maybe[clim_world/rich_node]
+     % i=nat 0
+     ^ maybe[clim_world/rich_node]
+     ? (ge i nodes.len) ./none
+     = rn nodes.at(i)
+     ? (equal rn.base.kind want_kind) (./some rn)
+     ? (widgets_project/find_rich_kind rn.children want_kind)
+       > {./some found=_} (./some found)
+       > ./none           (_ i.inc)
+
+   + project_real_chat_composer
+     ' Project the channel's exact /sys/slot/shuin_native_composer @view into the
+     ' §7 horizontal composer row(fill, intrinsic, inset=8, gap=8) containing
+     ' [input(/sys/content, multiline=true, submit=send_tok), button(published action)].
+     \ state=namespace gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state
+       channel=path
+     ^ {* env=widgets_project/proj_env node=any}
+     = comp_opt | widgets_project/find_published_exact_slot gov '/sys/slot/shuin_native_composer
+       {* env0=_ k_row=_} | widgets_project/intern_key env (str/cat_all ["chat|composer|" (clim_world/path_str channel)])
+     ? comp_opt
+       > ./none
+         = bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_start
+           pr | widgets_model/props/diagnostic "No /sys/slot/shuin_native_composer published for channel"
+         | (* env0 (widgets_abi/encode_node_raw k_row bx pr 0 ./none ./none))
+       > {./some comp_ent=_}
+         ? (clim_world/eval_goo_view_entry_rich state gov channel comp_ent)
+           > {./err e=_}
+             = bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_start
+               pr | widgets_model/props/diagnostic e
+             | (* env0 (widgets_abi/encode_node_raw k_row bx pr 0 ./none ./none))
+           > {./ok rv=_}
+             = in_opt  | widgets_project/find_rich_kind rv.nodes "input"
+               act_opt | widgets_project/find_rich_kind rv.nodes "action"
+             ? (or in_opt.is_none act_opt.is_none)
+               = bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_start
+                 pr | widgets_model/props/diagnostic "Composer view missing input or action"
+               | (* env0 (widgets_abi/encode_node_raw k_row bx pr 0 ./none ./none))
+             = rn_in  | in_opt.fall(rv.nodes.at(0))
+               rn_act | act_opt.fall(rv.nodes.at(0))
+               orig_i | rn_in.origin.fall(rv.origin)
+               orig_a | rn_act.origin.fall(rv.origin)
+               grp    | rn_act.meta.invocation_group.fall(row[nat]/empty)
+               form   | goo_interaction/form_key orig_a.target orig_a.recipe grp
+               {* defs=_ sls=_ has_bad=_} | goo_interaction/collect_rich_form_info rv.nodes form
+               base_v=str (? (gt rn_in.base.text.len 0) rn_in.base.text rn_in.meta.default_val)
+               cur_txt | goo_interaction/draft_text_for ist form rn_in.base.slot base_v
+               cur_ack | goo_interaction/draft_ack_for ist form rn_in.base.slot
+               cur_ct  | goo_interaction/draft_cleared_for ist form rn_in.base.slot
+               adm_enabled | and orig_a.writable (not has_bad)
+               req_sl=maybe[path] (? (gt rn_in.base.slot.len 0) (./some rn_in.base.slot) ./none)
+               adm | goo_interaction/admission
+                       orig_a.target orig_a.subject orig_a.writable orig_a.recipe
+                       rn_act.meta.original_route orig_a.expected_ver orig_a.displayed_ver
+                       orig_a.publication form defs sls rn_act.base.become ./true
+                       adm_enabled req_sl
+               {* env1=_ k_in=_}  | widgets_project/intern_key env0 (widgets_project/node_sig "chat" orig_i rn_in)
+               {* env2=_ k_btn=_} | widgets_project/intern_key env1 (widgets_project/node_sig "chat" orig_a rn_act)
+               {* env3=_ ftok=_}  | widgets_project/mint_field env2 form rn_in.base.slot base_v
+               {* env4=_ atok=_}  | widgets_project/upsert_goo_action env3 adm
+               lbl_in=str (? (gt rn_in.base.label.len 0) rn_in.base.label "Message")
+               lbl_bt=str (? (gt rn_act.base.text.len 0) rn_act.base.text "Send")
+               can_send | and adm_enabled (not (goo_interaction/is_blank cur_txt))
+               sub_opt=maybe[nat] (? adm_enabled (./some atok) ./none)
+               in_bx  | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic widgets_model/insets_zero 0 widgets_model/align_start
+               in_pr  | widgets_model/props/input ftok lbl_in cur_txt ./true sub_opt cur_ack cur_ct
+               in_nd  | widgets_abi/encode_node_raw k_in in_bx in_pr 0 ./none ./none
+               btn_role=nat
+                 ? (or (equal rn_act.meta.significance "significant") (equal rn_act.meta.role "primary"))
+                   widgets_model/button_primary
+                 widgets_model/button_normal
+               btn_bx | widgets_model/box_default
+               btn_pr | widgets_model/props/button lbl_bt sub_opt can_send btn_role
+               btn_nd | widgets_abi/encode_node_raw k_btn btn_bx btn_pr 0 ./none ./none
+               row_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                          (widgets_model/insets_all 8) 8 widgets_model/align_center
+               kids=row[any] [in_nd btn_nd]
+             | (* env4 (widgets_abi/encode_node_raw k_row row_bx (widgets_model/props/row) kids ./none ./none))
+
+   + seed_chat_fixture
+     ' Minimal real shuin-chat world matching extras/mounts/shuin-chat/chat.grove
+     ' (exact /sys/slot/shuin_native_composer, /sys/slot/shuin_entry, channels,
+     ' and optional N messages + mixed non-message children for Gate D tests).
+     \ base_ns=namespace n_messages=nat include_non_messages=bool
+     ^ {* ns=namespace ch1=path ch2=path}
+     = self_tok ($x 17)
+       c_txt  pail/brands[pails/t]
+       c_path pail/brands[pails/p]
+       c_time pail/brands[pails/dm]
+       addr_slot=path [self_tok 'gov 'shuin_chat 'address]
+       ch_flds=row[{* path curb}] [(* '/sys/lede c_txt) (* addr_slot c_path)]
+       ch_need=row[row[path]] [['/sys/lede] [addr_slot]]
+       ch_ctr | grove_role_runtime/spec ch_flds ch_need
+       msg_flds=row[{* path curb}] [(* '/sys/content c_txt) (* '/sys/author c_txt) (* '/sys/now c_time)]
+       msg_need=row[row[path]] [['/sys/content] ['/sys/author] ['/sys/now]]
+       msg_ctr | grove_role_runtime/spec msg_flds msg_need
+       f_lede | goo/field "lede" '/sys/lede '/lib/grove/types/text ./true
+       f_addr | goo/field "address" addr_slot '/lib/grove/types/path ./true
+       f_cnt  | goo/field "content" '/sys/content '/lib/grove/types/text ./true
+       f_auth | goo/field "author"  '/sys/author  '/lib/grove/types/text ./true
+       f_now  | goo/field "now"     '/sys/now     '/lib/grove/types/time ./true
+       ' 1. /sys/slot/shuin_native_composer @view (exact match to chat.grove L352-366!)
+       e_lede | rex/normalize (either/ok_val (rex/parse "channel.lede"))
+       q_str=str (str/from_atom 34)
+       e_in_c | rex/normalize (either/ok_val (rex/parse (str/cat_all [".input(" q_str q_str ")"])))
+       e_prov | rex/normalize (either/ok_val (rex/parse ".provider"))
+       kv_c   | rex/rune "=" [(rex/quip "'/sys/content") e_in_c]
+       kv_a   | rex/rune "=" [(rex/quip "'/sys/author")  (rex/cord "Ren Takeda")]
+       kv_n   | rex/rune "=" [(rex/quip "'/sys/now")     e_prov]
+       m_val  | rex/expr rex/zero_span "curly" [kv_c kv_a kv_n]
+       msg_role_p=path [self_tok 'gov 'shuin_chat 'message_role]
+       a_make | rex/rune "=" [(rex/word "make") (rex/word "channel")]
+       a_allc | rex/rune "=" [(rex/word "allocation") (rex/cord "child")]
+       a_role | rex/rune "=" [(rex/word "role") (rex/quip (str/cat_all ["'" (clim_world/path_str msg_role_p)]))]
+       a_myth | rex/rune "=" [(rex/word "myth") m_val]
+       g_args | (list/one[rex] a_myth).cons(a_role).cons(a_allc).cons(a_make)
+       a_lbl  | rex/rune "=" [(rex/word "label") (rex/cord "Message")]
+       a_ml   | rex/rune "=" [(rex/word "multiline") (rex/cord "1")]
+       a_sub  | rex/rune "=" [(rex/word "submit") (rex/cord "enter")]
+       in_nd  | goo/node rex/zero_span "input" ((list/one[rex] a_sub).cons(a_ml).cons(a_lbl).cons((rex/quip "'/sys/content"))) ./nil
+       a_sig  | rex/rune "=" [(rex/word "significance") (rex/cord "significant")]
+       act_nd | goo/node rex/zero_span "action" ((list/one[rex] a_sig).cons((rex/cord "Send"))) ./nil
+       grp_nd | goo/node rex/zero_span "group" g_args ((list/one[goo/node] act_nd).cons(in_nd))
+       sh_nd  | goo/node rex/zero_span "show" ((list/one[rex] (rex/quip "'/sys/slot/title")).cons(e_lede)) ./nil
+       col_nd | goo/node rex/zero_span "col" ./nil ((list/one[goo/node] grp_nd).cons(sh_nd))
+       comp_v | goo/view rex/zero_span [self_tok 'gov 'shuin_chat 'native_composer] '/role '/sys/slot/shuin_native_composer "channel"
+                  (list/one col_nd) ./false ./nil
+       pub_comp | goo/published comp_v ((list/one[goo/field] f_addr).cons(f_lede)) ch_ctr (./ok comp_v)
+       ' 2. /sys/slot/shuin_entry @view (exact match to chat.grove L40-50!)
+       e_auth | rex/normalize (either/ok_val (rex/parse "message.author"))
+       e_now  | rex/normalize (either/ok_val (rex/parse "message.now"))
+       e_cnt  | rex/normalize (either/ok_val (rex/parse "message.content"))
+       en_a   | goo/node rex/zero_span "show" ((list/one[rex] (rex/quip "'/sys/slot/label")).cons(e_auth)) ./nil
+       en_n   | goo/node rex/zero_span "show" ((list/one[rex] (rex/quip "'/sys/slot/summary")).cons(e_now)) ./nil
+       en_r   | goo/node rex/zero_span "row" ./nil ((list/one[goo/node] en_n).cons(en_a))
+       en_c   | goo/node rex/zero_span "show" ((list/one[rex] (rex/quip "'/sys/slot/body")).cons(e_cnt)) ./nil
+       en_col | goo/node rex/zero_span "col" ./nil ((list/one[goo/node] en_c).cons(en_r))
+       ent_v  | goo/view rex/zero_span [self_tok 'gov 'shuin_chat 'entry] '/role '/sys/slot/shuin_entry "message"
+                  (list/one en_col) ./false ./nil
+       pub_ent | goo/published ent_v ((list/one[goo/field] f_now).cons(f_auth).cons(f_cnt)) msg_ctr (./ok ent_v)
+       ' 3. Publish role, views, channels, and messages!
+       ch1=path [self_tok 'app 'shuin_chat 'limited_hangout]
+       ch2=path [self_tok 'app 'shuin_chat 'waiting_for_godot]
+       m_role | myth/sing system_vocabulary/grove/role_contract msg_ctr
+       m_comp | (myth/sing system_vocabulary/grove/view pub_comp).put('/sys/lede (pails/t "Composer"))
+       m_ent  | (myth/sing system_vocabulary/grove/view pub_ent).put('/sys/lede (pails/t "Entry"))
+       m_ch1  | (myth/sing '/sys/lede (pails/t "#limited-hangout")).put(addr_slot (pails/p ch1))
+       m_ch2  | (myth/sing '/sys/lede (pails/t "#waiting-for-godot")).put(addr_slot (pails/p ch2))
+       m_c2m  | ((myth/sing '/sys/content (pails/t "Waiting for Godot message 1")).put('/sys/author (pails/t "Vladimir"))).put('/sys/now (pails/dm 1700000001))
+       base_cmds=row[foot_command]
+         [(task/vine msg_role_p (writ/make m_role))
+          (task/vine [self_tok 'gov 'shuin_chat 'native_composer] (writ/make m_comp))
+          (task/vine [self_tok 'gov 'shuin_chat 'entry] (writ/make m_ent))
+          (task/vine ch1 (writ/make m_ch1))
+          (task/vine ch2 (writ/make m_ch2))
+          (task/vine [self_tok 'app 'shuin_chat 'waiting_for_godot 'm01] (writ/make m_c2m))]
+       msg_cmds=row[foot_command]
+         % i=nat 0 acc=list[foot_command] ./nil
+         ^ row[foot_command]
+         ? (ge i n_messages) acc.row.rev
+         = pad=str
+             ? (lt i 10) "000"
+             ? (lt i 100) "00"
+             ? (lt i 1000) "0"
+             ""
+           tag_s | str/cat_all ["m" pad i.show]
+           kp    | ch1.snoc(($ts tag_s))
+           ' When include_non_messages is true, make page 2 (indices 40..79) all non-messages
+           ' to test empty filtered page continuation (§8)!
+           is_non=bool (and include_non_messages (and (ge i 40) (lt i 80)))
+           rec_m=myth
+             ? is_non (myth/sing '/sys/lede (pails/t "Non-message metadata"))
+             | ((myth/sing '/sys/content (pails/t (str/cat_all ["Message #" i.show]))).put('/sys/author (pails/t "Alice"))).put('/sys/now (pails/dm (add 1700000000 i)))
+         | _ i.inc (list/cons[foot_command] (task/vine kp (writ/make rec_m)) acc)
+       ns1 | (clim_world/apply_local base_ns (base_cmds.weld(msg_cmds))).state
+     | (* ns1 ch1 ch2)

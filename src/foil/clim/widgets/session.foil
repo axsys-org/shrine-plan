@@ -81,6 +81,12 @@
        penv=widgets_project/proj_env
        pane_target=path
        compact_in_detail=bool
+       real_chat=bool
+       gov_cache_pub=nat
+       gov_cache=row[clim_world/published_entry]
+       chat_channel=path
+       chat_feed=widgets_project/paged_feed
+       chat_scenes=row[widgets_project/chat_scene]
 
    + initial_state
      \ ns=namespace sess_id=nat
@@ -88,6 +94,33 @@
      | widgets_session/session_state
          ns sess_id ./false ./false 0 "" 0 401 1 "" 0 ./none 1010 0 0 0 ./none ./false
          goo_interaction/initial_state widgets_project/empty_env row[iota]/empty ./false
+         ./false 0 row[clim_world/published_entry]/empty
+         row[iota]/empty widgets_project/empty_paged_feed row[widgets_project/chat_scene]/empty
+
+   + ensure_gov_cache
+     ' Cache gov_published per goo_runtime/publication epoch (§7).
+     \ st=widgets_session/session_state
+     ^ {* st=widgets_session/session_state gov=row[clim_world/published_entry]}
+     = cur_pub | goo_runtime/publication st.ns
+     ? (and (eq cur_pub st.gov_cache_pub) (gt st.gov_cache.len 0))
+       | (* st st.gov_cache)
+     = gov | clim_world/gov_published st.ns
+       st1 | st.set_gov_cache_pub(cur_pub).set_gov_cache(gov)
+     | (* st1 gov)
+
+   + open_real_chat_channel
+     \ st=widgets_session/session_state gov=row[clim_world/published_entry]
+       channel=path next_gen=nat
+     ^ {* st=widgets_session/session_state tree=any}
+     = env0 | widgets_project/reset_bindings st.penv
+       {* env1=_ sw=_} | widgets_project/project_chat_switcher env0 st.chat_scenes channel
+       {* env2=_ pf=_ raw_kids=_}
+         | widgets_project/open_paged_feed st.ns gov env1 st.ist channel widgets_session/list_id_feed next_gen
+       {* env3=_ feed=_} | widgets_project/encode_paged_feed_node env2 pf raw_kids
+       {* env4=_ comp=_} | widgets_project/project_real_chat_composer st.ns gov env3 st.ist channel
+       tree | widgets_session/make_screen_node sw feed comp
+       st1  | st.set_penv(env4).set_chat_channel(channel).set_chat_feed(pf)
+     | (* st1 tree)
 
    + project_notes_workspace
      ' Project the real Notes @pane workspace via discover_goo_pane + widgets_project.
@@ -352,6 +385,21 @@
                       st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
              st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
            | (* st2 pres)
+         ' Fixture 0 (Chat): use real shuin-chat when /sys/slot/shuin_native_composer is published!
+         = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache st
+           has_real_chat=bool
+             | and (widgets_project/find_published_exact_slot gov '/sys/slot/shuin_native_composer).is_some
+                 (widgets_project/find_published_exact_slot gov '/sys/slot/shuin_entry).is_some
+         ? has_real_chat
+           = scenes  | widgets_project/chat_scenes_for st_g.ns.self
+             start_c=path [st_g.ns.self 'app 'shuin_chat 'limited_hangout]
+             st1a | st_g.set_opened(./true).set_fixture(0).set_nonce(op.nonce).set_last_seq(ev.seq)
+             st1b | st1a.set_real_chat(./true).set_chat_scenes(scenes)
+             {* st2a=_ tree=_} | widgets_session/open_real_chat_channel st1b gov start_c 1
+             pres | widgets_abi/encode_presentation
+                      st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+             st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+           | (* st2 pres)
          = ch0=nat 401
            st1a | st.set_opened(./true).set_fixture(op.fixture).set_nonce(op.nonce)
            st1b | st1a.set_last_seq(ev.seq).set_active_channel(ch0)
@@ -402,6 +450,44 @@
                  pres | widgets_abi/encode_presentation
                           st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
                  st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
+         ' Real Chat edit path: rebuild ONLY composer & outer col, reusing switcher + feed verbatim!
+         ? st.real_chat
+           ? (widgets_project/find_field_binding st.penv ed.field)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown field"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired field handle") tree
+               | (* st pres)
+             > {./some fb=_}
+               = prev_seq | goo_interaction/draft_ack_for st.ist fb.form fb.slot
+               ? (le ed.edit_seq prev_seq)
+                 = tree | widgets_session/fallback_tree prev_opt st "stale edit"
+                   pres | widgets_abi/encode_presentation
+                            st.session_id ev.seq widgets_model/outcome_stale
+                            (./some "stale field edit sequence") tree
+                 | (* st pres)
+               = ist1 | goo_interaction/set_draft st.ist fb.form fb.slot ed.text ed.edit_seq fb.base_value
+                 {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq).set_ist(ist1))
+                 {* env1=_ comp=_} | widgets_project/project_real_chat_composer st_g.ns gov st_g.penv ist1 st_g.chat_channel
+                 st1 | st_g.set_penv(env1)
+                 tree=any
+                   ? prev_opt
+                     > {./some prev_tree=_}
+                       = prev_kids | widgets_abi/node_children prev_tree
+                       ? (eq (clim_native/raw_len prev_kids) 3)
+                         = sw   | rep_ix 0 prev_kids
+                           feed | rep_ix 1 prev_kids
+                           kids=row[any] [sw feed comp]
+                         | widgets_abi/node_with_children prev_tree kids
+                       | widgets_session/fallback_tree prev_opt st1 "edit"
+                     > ./none
+                       = {* st_r=_ tr_r=_} | widgets_session/open_real_chat_channel st1 gov st1.chat_channel st1.chat_feed.generation
+                       tr_r
+                 pres | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_ok ./none
                | (* st2 pres)
          ? (not (eq ed.field widgets_session/token_field_message))
            = tree | widgets_session/fallback_tree prev_opt st "unknown field"
@@ -494,6 +580,96 @@
                                   st2a.session_id ev.seq out_c msg_opt tree
                          st2  | widgets_session/remember_last st2a raw_ev out_c msg_opt
                        | (* st2 pres)
+                 > _sc=widgets_project/action_op/switch_channel
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+         ' Real Chat activate path (channel switch + published Goo Send action!)
+         ? st.real_chat
+           ? (widgets_project/find_action_binding st.penv ac.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown action"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired action token") tree
+               | (* st pres)
+             > {./some ab=_}
+               ? ab.op
+                 > sc=widgets_project/action_op/switch_channel
+                   = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq))
+                     {* st2a=_ tree=_} | widgets_session/open_real_chat_channel st_g gov sc.target st_g.chat_feed.generation.inc
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > ga=widgets_project/action_op/goo_action
+                   ? (widgets_session/map_fields_for_form st.penv ga.adm.form ac.fields)
+                     > {./err why=_}
+                       = tree | widgets_session/fallback_tree prev_opt st why
+                         pres | widgets_abi/encode_presentation
+                                  st.session_id ev.seq widgets_model/outcome_refused
+                                  (./some why) tree
+                       | (* st pres)
+                     > {./ok snaps=_}
+                       = res | goo_interaction/execute_action st.ns st.ist ga.adm snaps st.nonce 1700000000
+                       ? res.refused
+                         = tree | widgets_session/fallback_tree prev_opt st res.message
+                           st1  | st.set_ist(res.state).set_last_seq(ev.seq)
+                           pres | widgets_abi/encode_presentation
+                                    st1.session_id ev.seq widgets_model/outcome_refused
+                                    (./some res.message) tree
+                           st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_refused (./some res.message)
+                         | (* st2 pres)
+                       = st_n | st.set_ns(res.ns).set_ist(res.state).set_last_seq(ev.seq)
+                         {* st_g=_ gov=_} | widgets_session/ensure_gov_cache st_n
+                         new_child | ga.adm.subject.snoc((goo_runtime/child_key res.invocation_id))
+                         prev_feed_kids=any
+                           ? prev_opt
+                             > {./some pt=_} (widgets_abi/node_children (widgets_abi/node_child_at pt 1))
+                             > ./none        0
+                         {* env1=_ pf1=_ raw_kids=_}
+                           | widgets_project/append_committed_chat_member
+                               st_g.ns gov st_g.penv st_g.ist st_g.chat_feed prev_feed_kids new_child ev.seq
+                         {* env2=_ feed=_} | widgets_project/encode_paged_feed_node env1 pf1 raw_kids
+                         {* env3=_ comp=_} | widgets_project/project_real_chat_composer st_g.ns gov env2 st_g.ist st_g.chat_channel
+                         sw=any
+                           ? prev_opt
+                             > {./some pt=_} (widgets_abi/node_child_at pt 0)
+                             > ./none
+                               = {* _ sw0=_} | widgets_project/project_chat_switcher env3 st_g.chat_scenes st_g.chat_channel
+                               sw0
+                         tree | widgets_session/make_screen_node sw feed comp
+                         st1  | st_g.set_penv(env3).set_chat_feed(pf1)
+                         pres | widgets_abi/encode_presentation
+                                  st1.session_id ev.seq widgets_model/outcome_committed ./none tree
+                         st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_committed ./none
+                       | (* st2 pres)
+                 > _ps=widgets_project/action_op/pane_select
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _pd=widgets_project/action_op/pane_deck
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _vt=widgets_project/action_op/view_tab
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _nb=widgets_project/action_op/nav_back
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
          ? (eq ac.action widgets_session/token_action_send)
            ? (ge st.receipt_count widgets_model/max_receipts)
              = tree | widgets_session/fallback_tree prev_opt st "journal full"
@@ -571,6 +747,40 @@
          | (* st pres)
 
        > dm=widgets_model/intent/demand
+         ? st.real_chat
+           ? (not (and (eq dm.list_id st.chat_feed.list_id) (eq dm.generation st.chat_feed.generation)))
+             = tree | widgets_session/fallback_tree prev_opt st "stale demand"
+               st1  | st.set_last_seq(ev.seq)
+               pres | widgets_abi/encode_presentation
+                        st1.session_id ev.seq widgets_model/outcome_stale
+                        (./some "stale demand generation") tree
+             | (* st1 pres)
+           = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq))
+             prev_feed_kids=any
+               ? prev_opt
+                 > {./some pt=_} (widgets_abi/node_children (widgets_abi/node_child_at pt 1))
+                 > ./none        0
+             {* out_c=_ msg_o=_ env1=_ pf1=_ raw_kids=_}
+               | widgets_project/demand_paged_feed st_g.ns gov st_g.penv st_g.ist
+                   st_g.chat_feed prev_feed_kids dm.edge dm.cursor dm.visible_keys
+             {* env2=_ feed=_} | widgets_project/encode_paged_feed_node env1 pf1 raw_kids
+             tree=any
+               ? prev_opt
+                 > {./some pt=_}
+                   = prev_kids | widgets_abi/node_children pt
+                   ? (eq (clim_native/raw_len prev_kids) 3)
+                     = sw   | rep_ix 0 prev_kids
+                       comp | rep_ix 2 prev_kids
+                       kids=row[any] [sw feed comp]
+                     | widgets_abi/node_with_children pt kids
+                   | widgets_session/fallback_tree prev_opt st_g "demand"
+                 > ./none
+                   = {* _ tr_r=_} | widgets_session/open_real_chat_channel st_g gov st_g.chat_channel pf1.generation
+                   tr_r
+             st1  | st_g.set_penv(env2).set_chat_feed(pf1)
+             pres | widgets_abi/encode_presentation st1.session_id ev.seq out_c msg_o tree
+             st2  | widgets_session/remember_last st1 raw_ev out_c msg_o
+           | (* st2 pres)
          = tree | widgets_session/fallback_tree prev_opt st "no more pages"
            out_c=nat
              ? (and (eq dm.list_id widgets_session/list_id_feed) (eq dm.generation st.list_gen))

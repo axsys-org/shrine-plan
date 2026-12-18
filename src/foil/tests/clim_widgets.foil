@@ -358,9 +358,207 @@
       (testing/true "Nested `present` captures spliced child target & recipe origin" spliced_targets_n2)
       (testing/true "Unsupported input kind disables enclosing write action" bad_action_disabled)]
 
+   + find_switch_channel_token
+     \ env=widgets_project/proj_env want_target=path
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i env.actions.len) ./none
+     = ab env.actions.at(i)
+     ? ab.op
+       > sc=widgets_project/action_op/switch_channel
+         ? (equal[path] sc.target want_target) (./some ab.token)
+         | _ i.inc
+     | _ i.inc
+
+   + gate_d_real_chat_send_and_switch_checks
+     ' Gate D real Chat adapter: exact /sys/slot/shuin_native_composer & /sys/slot/shuin_entry,
+     ' verbatim subtree reuse on draft edit, channel switching twice with independent drafts,
+     ' real goo_runtime/act Send inspecting created namespace child, and exact retry idempotency.
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0    | clim_ios/base_namespace
+       {* ns1=_ ch1=_ ch2=_} | widgets_project/seed_chat_fixture ns0 5 ./false
+       sess=nat 1
+       nonce=str "0123456789abcdef0123456789abcdef"
+       st0    | widgets_session/initial_state ns1 sess
+       ' 1. Open real Chat (fixture=0)
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       out1   | clim_native/raw_nat pres1 2
+       tree1  | clim_native/raw_at pres1 4
+       sw1    | widgets_abi/node_child_at tree1 0
+       feed1  | widgets_abi/node_child_at tree1 1
+       cnt1   | clim_native/raw_len (widgets_abi/node_children feed1)
+       ' 2. Edit draft on ch1 -> switcher & feed reused verbatim!
+       ft1    | (clim_widgets_tests/find_field_token_for_slot st1.penv '/sys/content).fall(0)
+       ed1_i=row[any] [1 ft1 1 (str/to_atom "Draft on hangout")]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 ed1_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       tree2  | clim_native/raw_at pres2 4
+       sw2    | widgets_abi/node_child_at tree2 0
+       feed2  | widgets_abi/node_child_at tree2 1
+       ' 3. Switch channel to ch2 (#waiting-for-godot) -> ch2 has 1 message!
+       sw_c2  | (clim_widgets_tests/find_switch_channel_token st2.penv ch2).fall(0)
+       act_c2=row[any] [2 sw_c2 0]
+       ev3    | clim_widgets_tests/make_event_raw sess 3 act_c2
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2 (./some tree2) dec3 ev3
+       tree3  | clim_native/raw_at pres3 4
+       feed3  | widgets_abi/node_child_at tree3 1
+       cnt3   | clim_native/raw_len (widgets_abi/node_children feed3)
+       ' 4. Switch back to ch1 (#limited-hangout) -> ch1 draft survived!
+       sw_c1  | (clim_widgets_tests/find_switch_channel_token st3.penv ch1).fall(0)
+       act_c1=row[any] [2 sw_c1 0]
+       ev4    | clim_widgets_tests/make_event_raw sess 4 act_c1
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3 (./some tree3) dec4 ev4
+       tree4  | clim_native/raw_at pres4 4
+       comp4  | widgets_abi/node_child_at tree4 2
+       inp4   | widgets_abi/node_child_at comp4 0
+       inp4_p | clim_native/raw_at inp4 2
+       inp4_v | str/from_atom (clim_native/raw_nat inp4_p 3)
+       ' 5. Send message via published Goo action on ch1 -> real namespace child created!
+       snd_tok | (clim_widgets_tests/find_goo_action_token st4.penv ./true).fall(0)
+       ft4     | (clim_widgets_tests/find_field_token_for_slot st4.penv '/sys/content).fall(0)
+       f0=row[any] [ft4 2 (str/to_atom "Hello real shuin-chat!")]
+       flds=row[any] [f0]
+       act_s=row[any] [2 snd_tok flds]
+       ev5    | clim_widgets_tests/make_event_raw sess 5 act_s
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree4) dec5 ev5
+       out5   | clim_native/raw_nat pres5 2
+       tree5  | clim_native/raw_at pres5 4
+       feed5  | widgets_abi/node_child_at tree5 1
+       cnt5   | clim_native/raw_len (widgets_abi/node_children feed5)
+       ' Inspect actual created namespace child via goo_runtime/child_key("ui-<nonce>-1")!
+       inv_id | str/cat_all ["ui-" nonce "-1"]
+       child_p | ch1.snoc((goo_runtime/child_key inv_id))
+       child_m | (clim_world/live_record st5.ns child_p).fall(myth/new)
+       child_c | clim_world/text_slot_of_myth child_m '/sys/content
+       child_a | clim_world/text_slot_of_myth child_m '/sys/author
+       ' 6. Exact retry of ev5 returns committed without duplicating feed child!
+       {* st5r=_ pres5r=_} | widgets_session/handle_event st5 (./some tree5) dec5 ev5
+       out5r  | clim_native/raw_nat pres5r 2
+       cnt5r  | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at (clim_native/raw_at pres5r 4) 1))
+     [(testing/true "Real Chat mode activated" st1.real_chat)
+      (testing/nat  "Open chat outcome is ok" 0 out1)
+      (testing/nat  "Open chat reads 1 physical page" 1 st1.chat_feed.page_reads)
+      (testing/nat  "Initial #limited-hangout has 5 messages" 5 cnt1)
+      (testing/true "Draft edit preserves switcher verbatim" (equal sw1 sw2))
+      (testing/true "Draft edit preserves feed verbatim" (equal feed1 feed2))
+      (testing/nat  "Switched to #waiting-for-godot (1 message)" 1 cnt3)
+      (testing/text "Switching back to #limited-hangout restored its draft" "Draft on hangout" inp4_v)
+      (testing/nat  "Real Goo Send outcome is committed" 1 out5)
+      (testing/nat  "Feed grew from 5 to 6 after real Send" 6 cnt5)
+      (testing/text "Created namespace child has submitted /sys/content" "Hello real shuin-chat!" child_c)
+      (testing/text "Created namespace child got /sys/author from published view" "Ren Takeda" child_a)
+      (testing/nat  "Exact retry returns committed" 1 out5r)
+      (testing/nat  "Exact retry does not duplicate child" 6 cnt5r)]
+
+   + gate_d_bounded_paging_checks
+     ' Gate D bounded 3-page window (§7 & §8):
+     ' 180 physical children (page 1 = 40 msgs, page 2 = 40 non-msgs [empty filtered page],
+     ' pages 3-5 = 100 msgs): reads 1 page at open, advances past 40/48/64, does NOT chase
+     ' empty filtered page recursively, caps retained pages at 3 with offscreen eviction,
+     ' replays saved start cursor backwards, and resets cleanly on epoch conflict!
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0    | clim_ios/base_namespace
+       {* ns1=_ ch1=_ _} | widgets_project/seed_chat_fixture ns0 180 ./true
+       sess=nat 1
+       nonce=str "fedcba9876543210fedcba9876543210"
+       st0    | widgets_session/initial_state ns1 sess
+       ' 1. Open -> reads ONLY 1 physical page (40 messages), after_token present, before_token none!
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       tree1  | clim_native/raw_at pres1 4
+       cnt1   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree1 1))
+       at1    | st1.chat_feed.after_token.fall(0)
+       ' 2. Demand after -> Page 2 (40 non-messages -> 0 matching entries, usable continuation kept!)
+       dm2_i=row[any] [3 st1.chat_feed.list_id st1.chat_feed.generation 1 at1 0]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 dm2_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       tree2  | clim_native/raw_at pres2 4
+       cnt2   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree2 1))
+       at2    | st2.chat_feed.after_token.fall(0)
+       ' 2b. Reusing stale cursor at1 must return outcome_stale!
+       dm_stale_i=row[any] [3 st2.chat_feed.list_id st2.chat_feed.generation 1 at1 0]
+       ev2s   | clim_widgets_tests/make_event_raw sess 3 dm_stale_i
+       dec2s  | either/ok_val (widgets_abi/decode_event ev2s)
+       {* st2s=_ pres2s=_} | widgets_session/handle_event st2 (./some tree2) dec2s ev2s
+       out2s  | clim_native/raw_nat pres2s 2
+       ' 3. Demand after -> Page 3 (40 messages -> total 80 messages, 3 retained pages!)
+       dm3_i=row[any] [3 st2s.chat_feed.list_id st2s.chat_feed.generation 1 at2 0]
+       ev3    | clim_widgets_tests/make_event_raw sess 4 dm3_i
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2s (./some tree2) dec3 ev3
+       tree3  | clim_native/raw_at pres3 4
+       cnt3   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree3 1))
+       at3    | st3.chat_feed.after_token.fall(0)
+       ' 4. Demand after -> Page 4 (40 messages -> evicts page 1! retained_pages == 3, first_retained_idx == 1, before_token == some!)
+       dm4_i=row[any] [3 st3.chat_feed.list_id st3.chat_feed.generation 1 at3 0]
+       ev4    | clim_widgets_tests/make_event_raw sess 5 dm4_i
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3 (./some tree3) dec4 ev4
+       tree4  | clim_native/raw_at pres4 4
+       cnt4   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree4 1))
+       bt4    | st4.chat_feed.before_token.fall(0)
+       ' 5. Demand before -> replays saved page-1 start handle, evicts page 4, returns to first_retained_idx == 0!
+       dm5_i=row[any] [3 st4.chat_feed.list_id st4.chat_feed.generation 0 bt4 0]
+       ev5    | clim_widgets_tests/make_event_raw sess 6 dm5_i
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree4) dec5 ev5
+       tree5  | clim_native/raw_at pres5 4
+       cnt5   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree5 1))
+       at5    | st5.chat_feed.after_token.fall(0)
+       ' 6. Edit draft + inject external namespace write (epoch conflict!) -> Demand resets to page 1 with new generation & preserves draft!
+       ft5    | (clim_widgets_tests/find_field_token_for_slot st5.penv '/sys/content).fall(0)
+       ed_i=row[any] [1 ft5 1 (str/to_atom "Keep this draft")]
+       ev6    | clim_widgets_tests/make_event_raw sess 7 ed_i
+       dec6   | either/ok_val (widgets_abi/decode_event ev6)
+       {* st6=_ pres6=_} | widgets_session/handle_event st5 (./some tree5) dec6 ev6
+       tree6  | clim_native/raw_at pres6 4
+       ext_m  | ((myth/sing '/sys/content (pails/t "External write")).put('/sys/author (pails/t "Bob"))).put('/sys/now (pails/dm 1700009999))
+       ns_ext | (clim_world/apply_local st6.ns [(task/vine (ch1.snoc('ext_msg)) (writ/make ext_m))]).state
+       st6_ext | st6.set_ns(ns_ext)
+       dm7_i=row[any] [3 st6_ext.chat_feed.list_id st6_ext.chat_feed.generation 1 at5 0]
+       ev7    | clim_widgets_tests/make_event_raw sess 8 dm7_i
+       dec7   | either/ok_val (widgets_abi/decode_event ev7)
+       {* st7=_ pres7=_} | widgets_session/handle_event st6_ext (./some tree6) dec7 ev7
+       tree7  | clim_native/raw_at pres7 4
+       cnt7   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree7 1))
+       comp7  | widgets_abi/node_child_at tree7 2
+       inp7_v | str/from_atom (clim_native/raw_nat (clim_native/raw_at (widgets_abi/node_child_at comp7 0) 2) 3)
+     [(testing/nat  "Open reads exactly 1 physical page" 1 st1.chat_feed.page_reads)
+      (testing/nat  "Page 1 has 40 messages" 40 cnt1)
+      (testing/true "Page 1 has after_token continuation" (gt at1 0))
+      (testing/nat  "Empty filtered page 2 reads 1 page (total 2)" 2 st2.chat_feed.page_reads)
+      (testing/nat  "Empty filtered page 2 keeps count 40 (no recursive chase)" 40 cnt2)
+      (testing/true "Empty filtered page 2 preserves usable after_token" (gt at2 0))
+      (testing/nat  "Stale cursor at1 returns outcome_stale(3)" 3 out2s)
+      (testing/nat  "Page 3 advances past 48/64 to 80 messages" 80 cnt3)
+      (testing/nat  "Page 4 evicts page 1 keeping max 3 retained pages" 3 st4.chat_feed.retained_pages.len)
+      (testing/nat  "Page 4 first_retained_idx advanced to 1" 1 st4.chat_feed.first_retained_idx)
+      (testing/nat  "Page 4 window holds pages 2+3+4 (0+40+40 = 80 msgs)" 80 cnt4)
+      (testing/true "Page 4 exposes before_token for backwards replay" (gt bt4 0))
+      (testing/nat  "Demand before replays page 1 back to first_retained_idx 0" 0 st5.chat_feed.first_retained_idx)
+      (testing/nat  "Demand before retains 3 pages (80 msgs)" 80 cnt5)
+      (testing/nat  "Epoch conflict bumps generation to 2" 2 st7.chat_feed.generation)
+      (testing/nat  "Epoch conflict restarts cleanly at page 1 (40 msgs)" 40 cnt7)
+      (testing/text "Epoch conflict preserves active composer draft" "Keep this draft" inp7_v)]
+
  + tests
    ^ row[testing/case]
    [(testing/case "clim/widgets ABI v2 roundtrip" clim_widgets_tests/abi_roundtrip_checks)
     (testing/case "clim/widgets Gate A session lifecycle" clim_widgets_tests/session_lifecycle_checks)
     (testing/case "clim/widgets Gate C Notes workspace (no coord clicks)" clim_widgets_tests/gate_c_notes_workspace_checks)
-    (testing/case "clim/widgets Gate C adversarial semantics" clim_widgets_tests/gate_c_adversarial_semantics_checks)]
+    (testing/case "clim/widgets Gate C adversarial semantics" clim_widgets_tests/gate_c_adversarial_semantics_checks)
+    (testing/case "clim/widgets Gate D real Chat Send & channel switching" clim_widgets_tests/gate_d_real_chat_send_and_switch_checks)
+    (testing/case "clim/widgets Gate D bounded 3-page paging & epoch conflict" clim_widgets_tests/gate_d_bounded_paging_checks)]
