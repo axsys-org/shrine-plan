@@ -1,6 +1,6 @@
-# Native layout (items 19–24)
+# Goo semantic layout
 
-`src/layout.foil` ports `Goo.Layout` using finite binary64 arithmetic. It accepts
+[layout.foil](layout.foil) ports `Goo.Layout` using finite binary64 arithmetic. It accepts
 leaf-size and leaf-height callbacks, summarizes the semantic tree, allocates
 leaf/stack plans, enumerates flow candidates, memoizes `(node ID, quantized
 width)`, and emits adjacency traces. Successful results pass the existing
@@ -40,21 +40,10 @@ and preserves layout rejection/exception attribution. `source` now projects
 metrics, layout, and traces, followed by native prepared/HTML stages (see [HTML.md](HTML.md)).
 The `fixture` action accepts normalized wire trees, runs native visibility and
 adjacency, and uses recorded measurements when supplied. Its stage envelope
-matches the item-01 oracle through trace. The Python boundary only frames requests.
+includes the layout trace. The Python adapter frames requests.
 
-Run from the parent repository:
-
-```sh
-goo/scripts/porting/build-layout-oracle.sh
-extras/mounts/goo/bin/goo build
-extras/mounts/goo/bin/goo test-layout
-python3 goo/scripts/porting/check-layout-rules.py
-```
-
-The test-only Haskell oracle calls unchanged `Goo.Layout.planWith` and `layout`.
-The gate suite keeps recorded browser replays and ASCII integration separate.
-Numeric geometry comparisons use the original replay tolerance
-`max(1e-6, 1e-10 * max(abs(a), abs(b)))`; fields, IDs, order, partitions, and trace
-provenance compare structurally. Native checks exercise quantized cache reuse
-with a throwing callback and reject invalid injected values. Prior measurement
-transport tests continue to reject malformed result plans/traces.
+For [planner tests](layout_tests.foil), run
+`extras/mounts/petafab-engine/check foil` from the Shrine root. For browser
+geometry and the prepared HTML contract, run the [profile checks](README.md#tests).
+The historical `test-layout` command also needs the old Haskell planner and
+frozen browser measurements from the external oracle checkout.

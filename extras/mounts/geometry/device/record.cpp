@@ -1,4 +1,4 @@
-// Publish a bank stride or the reflected layout of a named pointer member.
+// Publish a bank stride, a complete root (@root) or a named pointer's layout.
 // Only the build and the optional live compiler need the Slang SDK.
 #include "../../goo/host/slang-layout.hpp"
 #include <iomanip>
@@ -56,14 +56,18 @@ int main(int argc,char** argv) {
         auto* root=type?program->getTypeLayout(type):nullptr;
         if (reflect) {
             if (!root) return 1;
-            slang::TypeLayoutReflection* item=nullptr;
-            for (unsigned n=0;n<root->getFieldCount();++n) {
-                auto* field=root->getFieldByIndex(n);
-                if (!strcmp(field->getName(),argv[7])) item=field->getTypeLayout();
+            auto* layoutType=root;
+            if (strcmp(argv[7],"@root")) {
+                slang::TypeLayoutReflection* item=nullptr;
+                for (unsigned n=0;n<root->getFieldCount();++n) {
+                    auto* field=root->getFieldByIndex(n);
+                    if (!strcmp(field->getName(),argv[7])) item=field->getTypeLayout();
+                }
+                if (!item || item->getKind()!=slang::TypeReflection::Kind::Pointer) return 1;
+                layoutType=item->getElementTypeLayout();
             }
-            if (!item || item->getKind()!=slang::TypeReflection::Kind::Pointer) return 1;
             petafab::reflection::Member next;
-            if (!petafab::reflection::describeMember(item->getElementTypeLayout(),next) ||
+            if (!petafab::reflection::describeMember(layoutType,next) ||
                 !next.stride || next.stride>UINT32_MAX || (i && next!=layout)) return 1;
             layout=std::move(next);
             continue;

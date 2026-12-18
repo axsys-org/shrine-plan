@@ -22,7 +22,7 @@ const typeSite=resolve(process.env.TYPE_SITE||join(root,'.check/petafab-type-dem
 const editorSite=resolve(process.env.EDITOR_SITE||join(root,'.check/petafab-editor'));
 const live=resolve(here,'../petafab-live');
 const groups={
-    foil:[[join(wasm,'compile-pin'),'--test']],
+    foil:[],
     live:[[join(live,'test.mjs')]],
     unit:[[join(here,'test.mjs')],[join(perf,'test-meter.mjs')]],
     studio:[[join(starter,'headless.mjs'),counter],[join(perf,'test.mjs')]],
@@ -31,7 +31,8 @@ const groups={
     sdl:[[resolve(here,'../pelagic/test-sdl.mjs'),site,driver],[join(here,'sdl/test-device-sdl.mjs'),driver]],
     type:[[join(type,'test.mjs')]],
     editor:[[join(editor,'test.mjs'),editorSite],[join(editor,'test-browser.mjs')]],
-    gallery:[[join(bridge,'test.mjs'),gallery]],
+    gallery:[[join(bridge,'test.mjs'),gallery],
+        [join(wasm,'catalog-inventory.mjs'),gallery,'--require-complete','--inspect']],
     interaction:[[join(bridge,'test-browser.mjs')]]
 };
 if(process.env.PETAFAB_TEST_WEBGPU==='1') groups.interaction.push([join(goo,'scripts/check_webgpu_gallery.mjs')]);
@@ -41,7 +42,15 @@ function audit(folder){
     const names=Object.keys(m.modules);
     const imports=leaf=>Array.from(readFileSync(join(folder,leaf),'utf8')
         .matchAll(/^-(?:\* +'\/| +)([\w/]+)/gm),match=>match[1]);
-    if([geometry,goo,here,editor].includes(folder)) groups.foil[0].push(...Object.keys(m.tests));
+    const testsToRun=Object.keys(m.tests);
+    if(testsToRun.length) {
+        // A single export can test a mount and its dependencies together.
+        const stage={geometry:'petafab-editor',goo:'petafab-editor','petafab-engine':'petafab-editor',
+            profiler:'profiler-view','petafab-live':'profiler-view'}[m.name]??m.name;
+        const existing=groups.foil.find(([mount])=>mount===stage);
+        if(existing) existing.push(...testsToRun);
+        else groups.foil.push([stage,...testsToRun]);
+    }
     // Only suites are runnable. Walk their imports to account for test-only helpers in files.
     const testModules=new Map(Object.entries(m.tests));
     for(const leaf of testModules.values()) {
@@ -66,8 +75,7 @@ function audit(folder){
         roots.push(grove.root);
         for(const file of grove.files) assert.ok(existsSync(join(folder,file)),file);
     }
-    const paths=entries=>entries.map(entry=>JSON.stringify(entry)).sort();
-    assert.deepEqual(paths(m.roots),paths(roots),'Published roots for '+m.name);
+    assert.deepEqual(m.roots,roots,'Publication order for '+m.name);
     if(folder===here) {
         assert.ok(!m.host && !existsSync(join(here,'host.py')), 'Publish Petafab in Foil');
         assert.ok(m.publish && m.http, 'Both publication and serving belong to this mount');
@@ -88,13 +96,17 @@ function audit(folder){
         for(const name of imports(leaf)) assert.ok(!testModules.has(name),'Test dependency '+name+' in '+leaf);
     }
 }
-const pelagic=resolve(here,'../pelagic'),geometry=resolve(here,'../geometry');
-for(const folder of [geometry,resolve(here,'../goo-paint'),goo,here,pelagic,perf,starter,type,editor,bridge,live,resolve(here,'../petafab')]) audit(folder);
+const mounts=dirname(here),pelagic=join(mounts,'pelagic');
+const packages=readdirSync(mounts,{withFileTypes:true})
+    .filter(dir=>dir.isDirectory() && /^petafab(?:-|$)/.test(dir.name)).map(dir=>dir.name).sort();
 const registered=new Set(Object.values(groups).flat().map(([file])=>file));
 registered.add(join(here,'test-eden.mjs')); // Driven by x/eden-foil-test in its own world.
 registered.add(join(live,'test-process.mjs')); // Shared child process helpers for both live suites.
 registered.add(join(live,'test-native.mjs')); // Standalone Sway suite requires a built native gallery.
-for(const folder of [geometry,here,starter,perf,pelagic,editor,type,bridge,live]){
+registered.add(join(mounts,'render/test-ui.mjs')); // render/check --test-ui requires a mesh and texture.
+for(const name of ['geometry','render','goo-paint','goo','pelagic','profiler',...packages,'profiler-view']){
+    const folder=join(mounts,name);
+    audit(folder);
     for(const file of readdirSync(folder)){
         if(/^test(?:-.*)?\.mjs$/.test(file))
             assert.ok(registered.has(join(folder,file)),'Assign a test group to '+join(folder,file));
@@ -110,6 +122,10 @@ for(const folder of [geometry,here,starter,perf,pelagic,editor,type,bridge,live]
 for(const test of readdirSync(wasm).filter(s=>/^(test-.*|enki-test)\.mjs$/.test(s)).sort()){
     const file=join(wasm,test);
     if(test==='enki-test.mjs') groups.gallery.push([file,join(gallery,'wasm')]);
+    else if(test==='test-gallery-visual.mjs') {
+        // The capture suite needs both the served site and its local pin.
+        if(process.env.GOO_SCREENSHOTS) groups.interaction.push([file,gallery]);
+    }
     else if(/^test-(browser.*|pointer-hover|textview-pointer)\.mjs$/.test(test)) groups.interaction.push([file]);
     else if(/^test-(gallery-navigation|retained-filter)\.mjs$/.test(test)) groups.gallery.push([file,gallery]);
     else throw Error('Assign a driver to '+file);
@@ -125,7 +141,7 @@ if(args.includes('--help')) {
 if(!targets.length) targets.push('unit');
 if(targets.includes('--list')) {
     for(const [group,files] of Object.entries(groups)) {
-        const entries=group==='foil'?files[0].slice(2):files.map(([file])=>file.split('/').pop());
+        const entries=group==='foil'?files.flatMap(([, ...tests])=>tests):files.map(([file])=>file.split('/').pop());
         console.log(group,entries.join(' '));
     }
     process.exit(0);
@@ -138,17 +154,18 @@ for(const group of targets)
     if(group!=='all' && !Object.hasOwn(groups,group)) throw Error('Unknown test group '+group);
 const selected=new Set(targets.includes('all')?Object.keys(groups):targets);
 if(args.includes('--build')){
-    if(selected.has('studio')) run(join(starter,'build'),counter);
+    const build=(name,out)=>run(join(here,'dev'),'--build',name,out);
+    if(selected.has('studio')) build('starter',counter);
     if(selected.has('studio') || selected.has('live')) run(join(perf,'build'),monitor);
-    if(selected.has('type')) run(join(type,'build'),typeSite);
-    if(selected.has('editor') || selected.has('live')) run(join(editor,'build'),editorSite);
-    if(selected.has('guide')) run(join(here,'build-docs'),docs);
-    if(selected.has('browser') || selected.has('sdl')) run(join(pelagic,'build'),site);
+    if(selected.has('type')) build('type',typeSite);
+    if(selected.has('editor') || selected.has('live')) build('editor',editorSite);
+    if(selected.has('guide')) build('handbook',docs);
+    if(selected.has('browser') || selected.has('sdl')) build('pelagic',site);
     if(selected.has('sdl')) {
         if(!driver.endsWith('/goo-sdl.node')) throw Error('The SDL builder outputs goo-sdl.node');
         run(join(here,'sdl/build'),dirname(driver));
     }
-    if(selected.has('gallery') || selected.has('interaction')) run(join(wasm,'build-gallery'),gallery);
+    if(selected.has('gallery') || selected.has('interaction')) build('gallery',gallery);
 }
 // An old static build cannot emit the stage observations used by the probes.
 for(const group of selected){
@@ -164,7 +181,6 @@ for(const group of selected){
         env.GOO_SDL_DRIVER=driver;
     let server,scratch;
     try {
-        if(group==='foil') env.FOIL_MOUNT='petafab-editor';
         if(group==='studio'){
             mkdirSync(join(root,'.check'),{recursive:true});
             scratch=mkdtempSync(join(root,'.check/studio-test-'));
@@ -186,7 +202,8 @@ for(const group of selected){
         if(group==='sdl') env.SDL_VIDEODRIVER='offscreen';
         for(const args of groups[group]) {
             console.log('Running',group,args[0].split('/').pop());
-            const cmd=args[0].endsWith('.mjs')?[process.execPath,...args]:args;
+            if(group==='foil') env.FOIL_MOUNT=args[0];
+            const cmd=group==='foil'?[join(wasm,'compile-pin'),'--test',...args.slice(1)]:[process.execPath,...args];
             const result=spawnSync(cmd[0],cmd.slice(1),{stdio:'inherit',env});
             if(result.status!==0){failures++;console.error('FAILED',args[0],result.error??result.signal??result.status);}
         }

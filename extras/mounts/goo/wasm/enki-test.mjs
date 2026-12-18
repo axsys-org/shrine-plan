@@ -1,9 +1,10 @@
-// Run after build-gallery: node enki-test.mjs OUTPUT_DIRECTORY/wasm [--bench] [--charts]
+// Run after build-gallery: node enki-test.mjs OUTPUT_DIRECTORY/wasm [--all] [--bench PLAN.json]
 // For the wire-codec comparison, export goo_mixed_tests/json_bridge from
 // goo_app/mixed_checkbox_tests with host/export-pin and pass --json-fixture PATH.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {galleryRoutes} from './gallery-fixture.mjs';
 import {mock} from 'node:test';
 import {createPreparedScene,readerHit,projectReader} from './prepared-scene.mjs';
 import {openPlanProgram, createGalleryInstance} from './enki.mjs';
@@ -66,25 +67,6 @@ createPreparedScene({project:program.project,prepare(){requests++;return {items:
 assert.equal(requests,1);
 
 
-if (process.argv.includes('--charts')) {
-  for (const page of ['component/chart','component/plot']) {
-    const app=createGalleryInstance({...program,frame},'catalog',undefined,page);
-    for (const base of [1000,1001]) {
-      const times=[];
-      for (let i=-15;i<=256;i++) {
-        const size={width:base+(i&1),height:720};
-        const start=performance.now();
-        const scene=app.prepare(size);
-        const dt=performance.now()-start;
-        assert.equal(scene.page,'catalog/'+page);
-        if (i>0) times.push(dt);
-      }
-      times.sort((a,b)=>a-b);
-      console.log(page,base,times.length,'CPU ms p95',times[Math.ceil(times.length*.95)-1],
-        'max',times.at(-1),'over budget',times.filter(ms=>ms>1000/240).length);
-    }
-  }
-}
 try {
   const portable = JSON.parse(await readFile(join(dir,'checkbox.pin.json'),'utf8'));
   assert.equal(program.pin,portable.root);
@@ -213,11 +195,13 @@ try {
     chunks.return();
     expected.return();
   }
-  if (process.argv.includes('--bench')) {
+  const bench=process.argv.indexOf('--bench');
+  if (bench>=0) {
+    const {checkbox}=JSON.parse(await readFile(process.argv[bench+1],'utf8'));
+    const percentile=(values,p)=>values[Math.ceil(values.length*p)-1];
     const times = [];
     const warmBytes = memory.buffer.byteLength;
-    for (let i = 0; i < 4096; i++) {
-      const checked = Boolean(i % 2);
+    for (const checked of checkbox.model) {
       const start = performance.now();
       const updated = a.set('Cargo.toml', checked);
       times.push(performance.now() - start);
@@ -225,18 +209,19 @@ try {
     }
     times.sort((x, y) => x - y);
     const frames = [];
-    for (let i = 0; i < 64; i++) {
+    for (const checked of checkbox.frames) {
+      const event={type:'input', id:cargoId, value:String(checked)};
       const start = performance.now();
-      const next = pane.dispatch({type:'input', id:cargoId, value:String(Boolean(i % 2))});
+      const next = pane.dispatch(event);
       frames.push(performance.now() - start);
-      assert.equal(hit(next, 'Cargo.toml').value, String(Boolean(i % 2)));
+      assert.equal(hit(next, 'Cargo.toml').value, event.value);
     }
     frames.sort((x, y) => x - y);
     assert.equal(b.view().state, '000');
     assert.equal(layers.view().state, 'layers:110');
     console.log(JSON.stringify({calls: times.length, openMs: opened - started, firstMs,
-      modelP50Ms: times[2047], modelP95Ms: times[3891],
-      preparedFrames: frames.length, preparedP50Ms: frames[31], preparedP95Ms: frames[60], openedBytes, warmBytes,
+      modelP50Ms: percentile(times,.5), modelP95Ms: percentile(times,.95),
+      preparedFrames: frames.length, preparedP50Ms: percentile(frames,.5), preparedP95Ms: percentile(frames,.95), openedBytes, warmBytes,
       finalBytes: memory.buffer.byteLength, wasmInstances: instantiations.mock.callCount()}));
   }
   // The renderer consumes offsets, while the same pin can still answer a
@@ -367,26 +352,17 @@ try {
   }
   // Interleave full projection calls with updates. This exercises both GC
   // roots and forces the record cache to validate across evaluator reentry.
-  const pages=['component/chart','component/plot','component/data-table','live-region',
+  let pages=['component/chart','component/plot','component/data-table','live-region','journal',
     'button','component/checkbox','component/tooltip','component/input-group',
     'base/motion','base/dialog','base/alert-dialog','base/sheet','component/scrollable',
     'component/textarea','component/questionnaire','component/calendar','component/date-picker',
     'component/form','component/dialog','component/focus-trap','component/sheet','component/input',
     'component/button','component/button-group','component/tabs','component/editor-diff','component/message-scroller','component/message-history'];
   if (process.argv.includes('--all')) {
-    pages.length=0;
     const index=createGalleryInstance({...program,frame},'catalog');
-    const size={width:1000,height:720};
-    let page=index.prepare(size);
-    for (let i=1;;++i) {
-      for (const n of page.items)
-        if (n.action && n.id.startsWith('catalog/go/')) pages.push(n.id.slice(11));
-      const next='catalog/list/'+i;
-      if (!page.items.some(n=>n.action && n.id===next)) break;
-      page=index.prepare(size,'activate',next,next);
-    }
-    assert.equal(new Set(pages).size,pages.length);
-    assert.ok(pages.length>=148);
+    const routes=await galleryRoutes(index,{width:1000,height:720});
+    for (const page of pages) assert.ok(routes.includes(page),'Missing regression case '+page);
+    pages=routes;
   }
   // Pick a real component part. Compare full controls on both sides so
   // retained overscan cannot appear as a change to application state.

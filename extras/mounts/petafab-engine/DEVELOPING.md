@@ -2,31 +2,55 @@
 
 [Start here](README.md) · [Foil API](API.md) · [Small application](../petafab-starter/README.md) · [Performance](../petafab-perf/README.md) · [Wayland traces](RESIZE.md)
 
-Run commands from the Shrine repository root. Keep your application in a sibling mount. The browser and SDL examples share a stage entry and Wisp session adapter. The native scene examples use a Foil actor and NoGraphicsAPI.
+Run commands from the Shrine root. The [toolchain](#toolchain) depends on the target.
 
 ## Pick a starting point
 
+```sh
+dev=extras/mounts/petafab-engine/dev
+"$dev" --list
+"$dev" starter
+```
+
+Open [the preview](http://127.0.0.1:8775/). Pass a different port after
+the example name to serve a second preview. Stop with Ctrl+C. To build
+a static site without serving it use `"$dev" --build starter .check/my-site`.
+Run `"$dev" .check/my-site` to add [the monitor](../petafab-perf/README.md)
+in a disposable preview. The original site stays unchanged.
+
+| Example | Start here |
+| --- | --- |
+| `starter` | [Handle pointer and keyboard input](../petafab-starter/counter.foil) or [run headlessly](../petafab-starter/README.md) |
+| `editor` | [Edit while layout moves](../petafab-editor/README.md). Use `--live editor` to [attach Eden](../petafab-live/README.md) |
+| `type` | [Shape multilingual text](../petafab-type/README.md) |
+| `handbook` | [Reflow retained text](guide.foil) |
+| `pelagic` | [Combine gestures, animation and shaders](../pelagic/README.md) |
+| `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/README.md#reduce-a-grove-record) |
+
+For the native gallery, `"$dev" --native --page journal` opens Field Journal.
+`"$dev" --native --paint-repl` opens the [Aurora shader editor](../goo/README.md#edit-aurora-live).
+Use `"$dev" --native --help` for all gallery options.
+
+### Choose a mount
+
+Keep an application in its own mount. Import the smallest layer that supplies its inputs.
+
+- [goo-paint](../goo-paint/README.md) supplies measurements, controls and local paint. [goo](../goo/README.md) supplies components and workspaces.
+- [petafab-engine](API.md) hosts a stage. [petafab-goo](../petafab-goo/README.md) adapts the gallery to that stage. [petafab](../petafab/README.md) is the separate Eden editor service.
+- [geometry](../geometry/README.md) owns immutable scene data. Use [render](../render/README.md#liquid-glass-studio) when an effect samples another pass. See [glass.foil](../render/glass.foil) for a working graph.
+
 | Goal | Source to read | Command |
 | --- | --- | --- |
-| Build a control with pointer capture and keyboard activation | [Counter](../petafab-starter/counter.foil) | `extras/mounts/petafab-engine/dev` |
-| Run a pin with no window, GPU or HTTP | [Headless counter](../petafab-starter/headless.mjs) | `extras/mounts/petafab-starter/build && node extras/mounts/petafab-starter/headless.mjs` |
-| Reflow retained text at a breakpoint | [Handbook](guide.foil) and [outlines](letters.foil) | `extras/mounts/petafab-engine/dev handbook` |
-| Combine graphics, gestures and animation | [Pelagic](../pelagic/README.md) | `extras/mounts/petafab-engine/dev pelagic` |
-| Edit text while the next field moves | [Editor](../petafab-editor/README.md) | `extras/mounts/petafab-engine/dev editor` |
-| Shape multilingual text | [Type profile](../petafab-type/README.md) | `extras/mounts/petafab-engine/dev type` |
-| Operate a browser or SDL window from Eden | [Live sessions](../petafab-live/README.md) | `extras/mounts/petafab-engine/dev --live editor` |
 | Inspect inherited fields and projection reads | [Grove card](../petafab-card/README.md) | `x/eden-foil --mount petafab-card --mount petafab-live --repl` |
-| Inspect and invoke prepared controls | [Gallery](../petafab-goo/README.md) and [reflection](REFLECTION.md) | `extras/mounts/petafab-engine/dev gallery` |
 | Keep drafts and focus across virtual pages | [Workspace](../goo/workspace.foil) and [cases](../goo/workspace_tests.foil) | `extras/mounts/goo/wasm/compile-pin --test goo_app/workspace_tests` |
+| Reuse measured paragraphs around an interactive model | [Field Journal](../goo/README.md#field-journal) and [measurement tests](../goo/journal_tests.foil) | `FOIL_MOUNT=petafab-editor extras/mounts/goo/host/export-pin --test goo_app/journal_tests` |
 | Place an anchored panel or scroll a filtered list | [Geometry](../goo/placement.foil) and [catalog](../goo/catalog_scene.foil) | `extras/mounts/petafab-engine/check --build gallery` |
 | Test a prepared control in Foil | [Story fixture](../goo/styled_fixture_tests.foil) and [interactions](../goo/styled_tests.foil) | `extras/mounts/goo/wasm/compile-pin --test goo_app/styled_tests` |
-| Profile a static build locally | [Monitor](../petafab-perf/README.md) | `extras/mounts/petafab-engine/dev .check/my-site` |
-| Check camera, GPU graph and render pass behavior without a GPU | [Geometry](../geometry/tests.foil) and [render](../render/tests.foil) | `extras/mounts/geometry/device/check --foil` |
 | Check the native renderer toolchain | [Native setup](../geometry/README.md#start-with-a-live-property) | `extras/mounts/geometry/device/check --doctor` |
 | Edit a shared GPU material from Eden | [Slots](../geometry/finish.grove), [bindings](../geometry/particles.foil) and [live edits](../render/README.md#editing-a-shared-field) | `extras/mounts/geometry/device/check --play` |
 | Publish a closure and HTTP routes in Eden | [Publisher](mount.foil) and [exporter](bundle.foil) | `x/eden-foil --mount petafab-engine --port 8772` |
-
-The `dev` commands serve [the preview](http://127.0.0.1:8775/) on loopback. Use one at a time or pass a different port as the last argument. A preview is a snapshot. Restart after edits. Eden has its own [network and publication model](README.md#shrine-publication).
+| Test passes and materials without a GPU | [Graph tests](../render/tests.foil) | `extras/mounts/geometry/device/check --foil` |
+| Run an offscreen material proof | [STL and steel map setup](../render/README.md#run) | `extras/mounts/render/check "$RABBIT_STL"` |
 
 ## Where to put a change
 
@@ -88,8 +112,28 @@ Run `extras/mounts/petafab-engine/check foil` for a fresh native Wisp evaluation
 
 Register a runnable Foil suite once under `tests` in its mount manifest.
 Export a `tests` row of named cases. Each case must produce at least one check.
-[The runner](check) reads the suites from Geometry, Goo, Petafab Engine and
-Petafab Editor. Use `check --list` to see the selected modules.
+[The runner](check) reads declared suites from every Petafab mount, Geometry,
+Goo, Goo Paint, Pelagic, Profiler and Profiler View. It stages dependencies
+together under the editor and profiler view mounts. The standalone Petafab
+world runs separately.
+Use `check --list` to see the selected modules. The gallery group also
+opens every published inspector and compares the mounted stories with
+the [reference catalog](../../design/goo-gpui-kit-parity.md).
+
+For a platform probe that needs prepared input, export a pure Foil function
+returning `str` with `goo/host/export-pin OUTPUT MODULE ENTRY --text`. It takes
+`unit` by default. Set `FOIL_TEXT_ARGS` to a JSON array of nonnegative integers
+up to 2⁵³ − 1 to supply a `row[nat]`. The [virtual page benchmark](../goo/workspace_tests.foil)
+publishes expected cache hits alongside each event. The [gallery sweep](../goo/README.md#compare-native-and-wasm-preparation)
+feeds identical events to two clocks. These test modules stay outside the
+application's published roots.
+
+Each Wisp process shares one compilation cache and deadline across its
+Foil suites. The default limit is 15 minutes for one suite and an hour for
+a batch. Set `GOO_TEST_TIMEOUT` in seconds to override it. For a focused
+rerun, pass the last reported module to `compile-pin --test` with the
+corresponding mount, for example
+`FOIL_MOUNT=goo extras/mounts/goo/wasm/compile-pin --test goo_app/catalog_tests`.
 
 For a helper shared by tests, add its source path to `files` and import it from
 a suite. For example, [the Goo manifest](../goo/mount.json) maps

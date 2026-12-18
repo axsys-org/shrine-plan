@@ -5,16 +5,11 @@
 
 namespace glass_pin {
 #include "studio.h"
+#include "fx-layout.h"
 }
 
 namespace {
 struct Run { void* letters; uint32 count, pad; };
-struct FX {
-    void *paths,*labels;
-    uint32 op,side;
-};
-// The published Foil graph sizes the two packed uint arrays following FX.
-static_assert(sizeof(FX)==24);
 struct Pass {
     Block outputs,images;
     unsigned words=0;
@@ -36,7 +31,7 @@ struct Studio : Renderer {
     Storage descriptors,runs,display;
     std::vector<Tile> labels;
     std::vector<Pass> stages;
-    unsigned side=0,slots=0;
+    unsigned side=0,arguments=0;
     PSO *scenePass=nullptr,*fxPass=nullptr,*blit=nullptr;
     LiveShader capture,effects;
     unsigned changed=0;
@@ -58,7 +53,7 @@ struct Studio : Renderer {
     void init(char** args,bool window){
         sync();
         check(bool(graph),"surface session");
-        if(goo_kernel_open(graph.get(),glass_pin::bundle,sizeof(glass_pin::bundle),glass_pin::hash,6))
+        if(goo_kernel_open(graph.get(),glass_pin::bundle,sizeof(glass_pin::bundle),glass_pin::hash,7))
             throw std::runtime_error(goo_error(graph.get()));
         auto first=goo_at(input("cancel"),4);
         check(goo_count(first)==1,"missing graph mount");
@@ -92,6 +87,8 @@ struct Studio : Renderer {
         goo_nat(vm,x); goo_nat(vm,y); goo_nat(vm,caret);
         for(auto a:inputs) goo_nat(vm,a);
         goo_wrap(vm,0,inputs.size());
+        if (!side) glass_pin::push_layout(vm);
+        goo_wrap(vm,0,side ? 0 : 1);
         auto result=goo_run(vm);
         if(!result) throw std::runtime_error(goo_error(vm));
         check(goo_count(result)==5,"studio frame");
@@ -107,7 +104,16 @@ struct Studio : Renderer {
         auto target=goo_at(resources,3),images=goo_at(stride,0),words=goo_at(stride,1);
         check(target<n && images && words && images<=UINT32_MAX && words<=UINT32_MAX,"surface ABI");
         output=target;
-        slots=images;
+        auto layout=goo_at(resources,8);
+        check(goo_count(layout)==7,"missing reflected effect root");
+        auto bytes=goo_at(layout,0);
+        check(bytes && bytes<=65536 && !(bytes%4),"root stride");
+        auto offset=[&](unsigned field,size_t size){
+            auto at=goo_at(layout,field);
+            check(at<=bytes && size<=bytes-at && !(at%4),"invalid root field");
+            return unsigned(at);
+        };
+        arguments=offset(6,words*sizeof(uint32));
         descriptors.sampled=create_texture_descriptor_heap(device,n);
         check(descriptors.sampled,"image table");
         for(unsigned i=0;i<n;i++){
@@ -124,14 +130,18 @@ struct Studio : Renderer {
             data[i]={labels[i].letters.buffer.range.gpu,uint32(word.size()),0};
         }
         if(!data.empty()) upload(runs,data.data(),data.size()*sizeof(Run));
-        // Frame submission waits for the last reader. Only the parameter
-        // suffix is patched after these roots have been installed.
+        // Frame submission waits for the last reader before patching arguments.
         auto effect=[&](Storage& root,uint32 op,const Block& images){
-            FX fx{paths.bands.gpu,runs.buffer.range.gpu,op,side};
-            Block payload(sizeof(FX)/sizeof(uint32)+slots+words);
-            memcpy(payload.data(),&fx,sizeof(fx));
-            std::copy(images.begin(),images.end(),payload.begin()+sizeof(FX)/sizeof(uint32));
-            upload(root,payload.data(),payload.size()*sizeof(uint32));
+            Block payload(bytes/sizeof(uint32));
+            auto put=[&](unsigned field,const void* src,size_t n){
+                if (n) memcpy(payload.data()+offset(field,n)/sizeof(uint32),src,n);
+            };
+            put(1,&paths.bands.gpu,sizeof(void*));
+            put(2,&runs.buffer.range.gpu,sizeof(void*));
+            put(3,&op,sizeof(op));
+            put(4,&side,sizeof(side));
+            put(5,images.data(),images.size()*sizeof(uint32));
+            upload(root,payload.data(),bytes);
         };
         if(window) effect(display,goo_at(resources,4),{output});
         for(unsigned i=0;i<goo_count(passes);i++){
@@ -148,7 +158,7 @@ struct Studio : Renderer {
             surfaces(goo_at(spec,1),pass.outputs);
             surfaces(goo_at(spec,2),pass.images);
             pass.words=goo_count(goo_at(spec,3));
-            check(pass.outputs.size()==(pass.capture?3:1) && pass.images.size()<=slots &&
+            check(pass.outputs.size()==(pass.capture?3:1) && pass.images.size()<=images &&
                   pass.words<=words && (!pass.capture || pass.words>1),"pass ABI");
             if(!pass.capture) effect(table[pass.outputs.front()]->image.layout,op,pass.images);
         }
@@ -182,7 +192,7 @@ struct Studio : Renderer {
             draw(cmd,root.buffer.range.gpu,vertices,1);
             ++sceneDraws; meshChanged=true;
         } else {
-            auto* args=reinterpret_cast<uint32*>(root.buffer.range.cpu+sizeof(FX))+slots;
+            auto* args=reinterpret_cast<uint32*>(root.buffer.range.cpu+arguments);
             for(unsigned j=0;j<pass.words;j++) args[j]=goo_at(params,j);
             barrier(cmd,Stage::color_output,Access::color_write,Stage::fragment,Access::shader_read);
             set_texture_descriptor_heap(cmd,descriptors.sampled);

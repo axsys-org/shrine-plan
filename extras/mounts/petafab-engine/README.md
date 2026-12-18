@@ -17,7 +17,7 @@ From the Shrine root with Bash, Node and Nix installed, start the [counter](../p
 extras/mounts/petafab-engine/dev
 ```
 
-Open [the local preview](http://127.0.0.1:8775/). Click **Add one**, release outside the button or press Enter. Use the panel to pause sampling, reset statistics or change the CPU budget. Press Ctrl+C to stop. Try `dev editor` for a live selection, `dev type` for multilingual shaping, `dev gallery` for Goobase, `dev pelagic` for a continuous animation or `dev handbook` for text reflow. The [live session inspector](REFLECTION.md) can follow focus and invoke current actions. To operate the preview from a [Foil prompt](../petafab-live/README.md), use `dev --live editor`. The monitor is packaged separately from the deployed app.
+Open [the local preview](http://127.0.0.1:8775/). Click **Add one**, release outside the button or press Enter. Use the panel to pause sampling, reset statistics or change the CPU budget. Press Ctrl+C to stop. Run `extras/mounts/petafab-engine/dev --list` for the other examples. See [the example index](DEVELOPING.md#pick-a-starting-point) for static builds, the native gallery and Eden inspection.
 
 Read [the starter walkthrough](../petafab-starter/README.md) to build your own mount. The [developer guide](DEVELOPING.md) covers packaging, driver changes, debugging and headless execution.
 
@@ -33,7 +33,7 @@ Open [the handbook in Eden](http://127.0.0.1:8772/petafab-engine/). Keep the tra
 
 ### Static builds
 
-Standalone builds use Node and Nix. Use a separate directory for each application.
+The build uses Bash, Nix and the locked Enki tools. The local server below uses Node. Use a separate directory for each application.
 
 ```sh
 extras/mounts/petafab-engine/build-docs
@@ -174,7 +174,7 @@ engine=extras/mounts/petafab-engine
 
 | Group | Requires | Checks |
 | --- | --- | --- |
-| foil | Node and Wisp | Native Foil tests for reflection, the editor, Goo preparation and catalog behavior |
+| foil | Node and Wisp | Native Foil tests for Goo, geometry, the engine, both editor mounts, live surfaces and profiling |
 | unit | Node | Mount inventory, isolated stage state, device encoding, retained paint, uniforms and cleanup |
 | live | Editor and monitor builds, Wisp, Playwright | Foil discovery, real selection, Unicode replacement, two windows, stale tickets and disconnects |
 | studio | Starter and monitor builds, Playwright | Headless dispatch, real pointer capture, keyboard, cursor-only reuse, pause, resume and budget changes |
@@ -183,9 +183,11 @@ engine=extras/mounts/petafab-engine
 | sdl | Pelagic build, driver and Skia | Offscreen pixels, navigation and vector upload reuse |
 | type | Typography build, Playwright, optional SDL driver | Multilingual shaping, fallback, byte offsets, selection and rendering |
 | editor | Editor build, Playwright | Full Goo comparisons, moving targets, undo, IME, guarded selection edits and optional SDL readback |
-| gallery | Goobase build | Enki pin graph, descriptors, Foil component regressions, retained filters, editors, overlays and tables |
+| gallery | Goobase build | Enki pin graph, catalog coverage, inspector pickers, Foil component regressions, retained filters, editors, overlays and tables |
 | interaction | Goobase build, Playwright | Reflected actions, worker startup fallback, renderer handoff, pointer, selection and navigation |
 
 Override build and driver paths with `STARTER_SITE`, `PERF_SITE`, `DOCS_SITE`, `PELAGIC_SITE`, `TYPE_SITE`, `EDITOR_SITE`, `GOO_WASM_SITE` and `GOO_SDL_DRIVER`. Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. The runner starts isolated servers on ephemeral loopback ports and stops them after each group. It reports individual failures and exits nonzero if any fail.
 
-The registry check verifies ownership, local documentation links, Eden browser asset mappings and test registration. Run `x/eden-foil-test` separately for the [native publication path](#shrine-publication). The [Foil group](DEVELOPING.md#choose-the-smallest-useful-test) runs named cases in the checkout before export. The gallery and interaction groups use the deployed pin. Set `PETAFAB_TEST_WEBGPU=1` to require WebGPU loss recovery and compare WebGPU and WebGL 2 pixels. The existing Goo compiler and differential suites have their own [test commands](../goo/README.md).
+The registry check verifies module ownership, root order, local documentation links, Eden browser assets and test registration. Run `x/eden-foil-test` separately for the [native publication path](#shrine-publication). The [Foil group](DEVELOPING.md#choose-the-smallest-useful-test) runs named cases before export. The gallery and interaction groups use the deployed pin.
+
+Set `GOO_SCREENSHOTS=.check/goobase-shots` when running `check interaction` to [capture each route](../goo/wasm/test-gallery-visual.mjs) at desktop and phone widths. Set `PETAFAB_TEST_WEBGPU=1` to require WebGPU loss recovery and compare WebGPU and WebGL 2 pixels. See [Goo](../goo/README.md) for the compiler and differential suites.

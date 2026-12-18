@@ -248,7 +248,7 @@ each mounted row's key, index, content-space origin, display and editable
 node IDs. Give the publisher a new revision when the key ordering, data or
 bindings change. Give sibling occurrences distinct keys when mounting the
 same source twice. Petafab includes the parent publication and occurrence
-path in each nested pane's editor identity. [Ledger publisher](../virtual-ledger/mount.foil) · [Host and nested pane checks](host/test_virtual_pane.py)
+path in each nested pane's editor identity. [Ledger publisher](../virtual-ledger/mount.foil) · [Host and nested pane checks](scripts/check_workspace.py)
 
 A pane whose rows can be derived from a local recipe may include a
 `localRecipe` field. `goo_virtual/published_recipe` takes a mount, module,

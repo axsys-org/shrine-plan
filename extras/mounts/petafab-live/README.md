@@ -303,7 +303,10 @@ take a Foil path.
   or explicitly scheduled computation can have no changed inputs. `reads`
   lists the new inputs. On release, look for geometry and brush in
   `edges.removed` even though preview now reads only selection.
-* `total` reports derived runs, Enki law entries, new PLAN heap bytes across
+* Both `total` and per-slot `cost` use [`profiler/cost`](../profiler/profiler.foil).
+  Foil clients that constructed `surface/cost` directly can switch to
+  `profiler/cost` with the same four arguments.
+  `total` reports derived runs, Enki law entries, new PLAN heap bytes across
   collections, and elapsed nanoseconds for the host call. Per-slot `cost`
   measures the interval from entering `derived/evaluate` to entering
   `derived/commit`. Lazy work forced outside that interval appears only

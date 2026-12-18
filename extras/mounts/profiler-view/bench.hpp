@@ -79,7 +79,7 @@ static bool benchmark(Editor &scene, Renderer &renderer, Window &monitor) {
         // Anchor the next tick to the schedule so sleep overshoot cannot
         // accumulate. A late submission starts a fresh interval.
         deadline+=4166667;
-        if (end<deadline) std::this_thread::sleep_for(std::chrono::nanoseconds(deadline-end));
+        if (end<deadline) SDL_DelayNS(deadline-end);
         else deadline=end;
     }
     const auto elapsed=now_ns()-start;

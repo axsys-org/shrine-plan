@@ -6,7 +6,7 @@ import {createRequire} from 'node:module';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {openGalleryRuntime} from './enki.mjs';
-import {galleryFixture} from './gallery-fixture.mjs';
+import {galleryFixture,galleryRoutes} from './gallery-fixture.mjs';
 
 const out=process.env.GOO_SCREENSHOTS;
 assert.ok(out,'Set GOO_SCREENSHOTS to a capture directory');
@@ -17,15 +17,7 @@ const probes=new Map();
 const app=await openGalleryRuntime(await galleryFixture());
 try {
     const vp={width:1000,height:720};
-    let s=app.prepare(vp);
-    for (let i=1;;++i) {
-        for(const n of s.items) if(n.action && n.id.startsWith('catalog/go/')) routes.push(n.id.slice(11));
-        const next='catalog/list/'+i;
-        if(!s.items.some(n=>n.action && n.id===next)) break;
-        s=app.prepare(vp,'activate',next,next);
-    }
-    assert.equal(new Set(routes).size,routes.length);
-    assert.ok(routes.includes('component/icon') && routes.includes('component/combobox'));
+    routes.push(...await galleryRoutes(app,vp));
     // Sample high-contrast marks inside their own bounds. The surrounding
     // chrome can look perfectly normal when a path or a font is missing.
     for (const [route,prefix,count] of [

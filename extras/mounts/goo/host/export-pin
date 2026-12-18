@@ -14,7 +14,7 @@ else
     tests=0
     out=$(realpath -m "$1")
     mode=${4:-}
-    case $mode in ''|--factory|--workspace|--kernel|--native-kernel|--actor) ;; *) exit 2;; esac
+    case $mode in ''|--factory|--text|--workspace|--kernel|--native-kernel|--actor) ;; *) exit 2;; esac
 fi
 build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
 if (( ! tests )); then
@@ -22,7 +22,7 @@ if (( ! tests )); then
         [[ ${GOO_EDEN:-0} == 0 || ${GOO_EDEN:-0} == 1 ]] || exit 2
         export PL_CODE_WARMUP=${PL_CODE_WARMUP:-1000}
     fi
-    runtime=${GOO_RUNTIME:-$("${build[@]}" --impure --file "$here/session.nix" --arg native true)}
+    runtime=${GOO_RUNTIME:-$("${build[@]}" --impure --file "$here/session.nix")}
 fi
 if [[ -z ${WISP:-} ]]; then
     ref=$(jq -er '.nodes.enki.locked | "github:\(.owner)/\(.repo)/\(.rev)"' "$root/flake.lock")
@@ -33,31 +33,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/goo-export.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 cp -R "$root/src" .
-declare -A seen=()
-mount_sources() {
-    local key=$1 src manifest dep file dest leaf
-    [[ $key =~ ^[a-z][a-z0-9_-]*$ ]] || exit 2
-    [[ ! ${seen[$key]:-} ]] || return 0
-    seen[$key]=1
-    src=$root/extras/mounts/$key
-    manifest=$src/mount.json
-    # A valid bundle must also be publishable as a Shrine mount.
-    jq -r '
-        [(.modules // {} | keys_unsorted[] | ["lib",.]), .grove[]?.root] as $roots
-        | if (.roots // $roots) != $roots then
-            error("\(.name): roots must match modules in declaration order followed by Grove roots")
-          else .dependencies[]? end' "$manifest" > "$key.deps"
-    while read -r dep; do mount_sources "$dep"; done < "$key.deps"
-    jq -r '((.files // {}) | to_entries[] | select(.key|startswith("src/")) | [.key,.value]),
-           (((.modules // {}) + (.tests // {})) | to_entries[] | ["src/foil/"+.key+".foil",.value])
-           | @tsv' "$manifest" > "$key.files"
-    while IFS=$'\t' read -r dest leaf; do
-        [[ $dest =~ ^src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+$ && $dest != *..* && $leaf =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
-        install -Dm644 "$src/$leaf" "$dest"
-    done < "$key.files"
-    for file in "$src"/*.rvr; do
-        if [[ -f $file ]]; then cp "$file" src/reaver/; fi
-    done
+source "$here/mount-files"
+mount_file() {
+    if [[ -z $3 ]]; then : > "$1.files"; return; fi
+    printf '%s\t%s\n' "$3" "${2##*/}" >> "$1.files"
+    install -Dm644 "$2" "$3"
 }
 mount_sources "${FOIL_MOUNT:-goo}"
 # A hosted resource may take its publication and the compiled records
@@ -98,6 +78,11 @@ diagnose() {
     exit 1
 }
 if (( tests )); then
+    # A batch shares one publication cache and one deadline across all suites.
+    # Give it the same allowance as the complete gallery export.
+    limit=900
+    if (( $# > 1 )); then limit=3600; fi
+    status=0
     {
         echo '(#bind opt (#module plangrm))'
         echo '(Install opt:compileP6)'
@@ -106,7 +91,13 @@ if (( tests )); then
         printf '"%s" ' "$@"
         echo '])'
         echo '(print "TEST-RUN-DONE")'
-    } | timeout 900 "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || { diagnose tests.log; }
+    } | timeout "${GOO_TEST_TIMEOUT:-$limit}" "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || status=$?
+    if (( status == 124 )); then
+        echo "Foil test batch timed out. Set GOO_TEST_TIMEOUT in seconds to change the deadline." >&2
+        grep '^("TEST" "start"' tests.log | tail -1 >&2 || true
+        exit 1
+    fi
+    if (( status )); then diagnose tests.log; fi
     if ! grep -q '"TEST-RUN-DONE"' tests.log || grep -qE '^\("(ERROR"|TEST" +"(fail|error)")' tests.log; then
         diagnose tests.log
     fi
@@ -133,7 +124,16 @@ if (( gallery )) || [[ -n ${GOO_EMBED:-} && $mode == --*kernel ]]; then
     }' *.files > sources.tsv
     modules=$(cut -f1 sources.tsv | LC_ALL=C sort -u | jq -Rr 'tojson')
 fi
+text_arg=0
+if [[ $mode == --text && -n ${FOIL_TEXT_ARGS:-} ]]; then
+    text_arg=$(jq -ers '
+        if length==1 and (.[0]|type=="array" and all(.[];
+            type=="number" and .>=0 and .<=9007199254740991 and .==floor))
+        then .[0] | "[" + (map(tostring)|join(" ")) + "]"
+        else error("Expected a single array of unsigned integers") end' <<<"$FOIL_TEXT_ARGS")
+fi
 cat >src/export.rvr <<EOF
+(#bind export-text-arg $text_arg)
 (#bind export-modules [$modules])
 (#bind export-groves [$groves])
 (#bind export-assets [$assets])
@@ -158,6 +158,7 @@ if [[ $status == 124 ]]; then
     exit 1
 fi
 if [[ $status != 1 ]] || ! grep -q deadlock export.log; then diagnose export.log; fi
+if [[ $mode == --text ]]; then cp src/result.txt "$out"; exit 0; fi
 if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
 if [[ -f src/live-bindings.h ]]; then cp src/live-bindings.h "$(dirname "$out")/"; fi
 if (( layout )); then cp src/layout.h "$(dirname "$out")/indexed-args.h"; fi

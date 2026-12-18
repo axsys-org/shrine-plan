@@ -1,18 +1,20 @@
 """Compare a retained local Foil recipe with Eden and audit network access to the pane."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from functools import cache
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import sys
 from threading import Thread
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
-from prepared_workspace import Workspace
+from native_workspace import window, workload
+
+COUNTS = (0, 1, 100, 100000)
 
 
 class Audit:
@@ -80,14 +82,9 @@ def digest(value):
     return hashlib.sha256(canonical).hexdigest()
 
 
-def viewports(count, pitch):
-    middle = count // 2 * pitch
-    end = count * pitch
-    return [(616, 240, 0), (616, 240, 0), (616, 240, middle),
-            (616, 240, middle + 24), (366, 173, middle + 17),
-            (241, 48, 0), (1, 91, 8 * pitch + 4), (149, 73, middle + 9),
-            (150, 73, middle + 9), (151, 73, middle + 9), (649, 67, 98 * pitch),
-            (616, 240, end), (616, 0, end), (616, 240, 0)]
+@cache
+def viewports(pitch):
+    return workload('viewports', [pitch, *COUNTS])
 
 
 def oracle_page(parts, path, params, width, height, requested):
@@ -103,7 +100,7 @@ def snapshot(url, count):
     with urlopen(Request(addr, headers={'Accept': 'application/json'}), timeout=90) as response:
         entry = json.load(response)
     cases = []
-    for width, height, offset in viewports(count, entry['pitch']):
+    for width, height, offset, _ in viewports(entry['pitch'])[str(count)]:
         page = oracle_page(parts, entry['page'], entry['params'], width, height, offset)
         cases.append(dict(width=width, height=height, requested=offset, pageSHA256=digest(page)))
     return dict(count=count, recipePin=entry.get('localRecipe', {}).get('pin'), cases=cases)
@@ -111,42 +108,49 @@ def snapshot(url, count):
 
 def verify(url, count, require_indexed=False):
     parts = urlsplit(url)
-    with (audited_origin(url) as (entry, audit),
-          closing(Workspace(entry + '?' + urlencode({'rows': count}))) as workspace):
-        pane = workspace.virtual
-        pane.measuring = True
-        # The first viewport also supports lazily loading the advertised pin.
-        # Subsequent cases can only consult locally available data and code.
-        cases = []
-        for width, height, requested in viewports(count, pane.pitch):
-            local = pane.page(width, height, requested)
+    addr = parts._replace(query=urlencode(dict(rows=count))).geturl()
+    # Render identical requests through the installed recipe and the full
+    # publisher. An empty recipe directory forces the second window to use HTTP.
+    with urlopen(Request(addr, headers={'Accept':'application/json'}), timeout=90) as response:
+        spec = json.load(response)
+    cases = []
+    with (audited_origin(url) as (proxy, audit), TemporaryDirectory() as empty,
+          window(proxy + '?' + urlencode(dict(rows=count)), trace=True) as local,
+          window(addr, trace=True, recipes=empty) as remote):
+        for width, height, requested, replay in viewports(spec['pitch'])[str(count)]:
+            def project(send):
+                frame = send('viewport', width=width+24, height=height+36)
+                pane, = frame['panes']
+                if (pane['w'], pane['h']) != (width, height):
+                    raise ValueError('Incorrect viewport')
+                if pane['offset'] == requested:
+                    return frame
+                return send('scroll', id=pane['id'], offset=requested)
+            a = project(local)
             audit.offline = True
-            metrics = pane.last_metrics
-            evaluated = metrics['localRecipeNs'] > 0
-            expected_evaluation = not metrics['cacheHit']
-            if (metrics['pageSource'] != 'local-pin' or metrics['pageFetchNs'] != 0 or
-                    metrics['edenPageRequests'] != 0 or not metrics['recipePin'] or
-                    evaluated != expected_evaluation):
+            b = project(remote)
+            metrics, = a['metrics']
+            if replay and metrics['cacheHit'] != (replay == 'hit'):
+                raise ValueError(f'Expected a cache {replay} at {count}/{width}/{height}/{requested}')
+            if (metrics['pageSource'] != 'local-pin' or metrics['pageFetchNs'] or
+                    metrics['edenPageRequests'] or metrics['recipePin'] != spec['localRecipe']['pin']):
                 raise ValueError(f'Expected a locally evaluated pin: {metrics}')
-            if require_indexed and metrics['foilCalls'] != int(not cases):
-                raise ValueError(f'Expected only the initial template discovery to call Foil: {metrics}')
-            remote = oracle_page(parts, pane.path, pane.params, width, height, requested)
-            compared = dict(version=1, revision=pane.revision, count=pane.count, pitch=pane.pitch,
-                            width=width, height=local['height'], offset=local['offset'],
-                            first=metrics['first'], end=metrics['end'], rows=local['rows'])
-            if compared != remote:
-                raise ValueError(f'Prepared geometry, row identities, bindings or metadata differ at '
-                                 f'count={count}, width={width}, height={height}, offset={requested}')
+            if require_indexed and metrics['foilCalls']:
+                raise ValueError(f'Expected indexed preparation: {metrics}')
+            if b['metrics'][0]['pageSource'] != 'eden':
+                raise ValueError('Expected remote oracle')
+            for key in ('virtualRows','items','scrollPanes'):
+                if a[key] != b[key]:
+                    raise ValueError(f'{key} differs at {count}/{width}/{height}/{requested}')
+            full = oracle_page(parts, spec['page'], spec['params'], width, height, requested)
             cases.append(dict(width=width, height=height, requested=requested, first=metrics['first'],
                               end=metrics['end'], cacheHit=metrics['cacheHit'], foilCalls=metrics['foilCalls'],
-                              pageSHA256=digest(remote)))
-        if not cases[1]['cacheHit'] or (count >= 100 and cases[-1]['cacheHit']):
-            raise ValueError('Replay did not hit and evict the first page')
+                              pageSHA256=digest(full)))
         if audit.result()['blockedRequests']:
             raise ValueError(f'Scrolling attempted to contact the origin: {audit.requests}')
-        if audit.requests[0].get('recipePin') != pane.last_metrics['recipePin']:
+        if audit.requests[0].get('recipePin') != metrics['recipePin']:
             raise ValueError('Executed pin differs from the published recipe')
-        return dict(count=count, recipePin=pane.last_metrics['recipePin'], cases=cases,
+        return dict(count=count, recipePin=metrics['recipePin'], cases=cases,
                     matchedFullPages=len(cases), **audit.result())
 
 
@@ -162,7 +166,7 @@ if __name__ == '__main__':
     if args.snapshot and args.require_indexed:
         parser.error('--require-indexed checks the local provider and cannot be used with --snapshot')
     results = [snapshot(args.url, count) if args.snapshot else verify(args.url, count, args.require_indexed)
-               for count in (0, 1, 100, 100000)]
+               for count in COUNTS]
     if args.compare_snapshot:
         baseline = json.loads(args.compare_snapshot.read_text())
         for expected, result in zip(baseline, results, strict=True):

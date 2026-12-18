@@ -74,7 +74,7 @@ async function check(base,dpr,verifyEdits) {
                 // heap. An atlas reset or density change must invalidate it.
                 const {openWebScene}=await import('/wasm/prepared-scene.mjs');
                 const get=async name=>(await fetch('/wasm/'+name)).blob();
-                const app=await openWebScene({wasm:await get('wisp.wasm'),pin:await get('checkbox.pin.json'),
+                const app=await openWebScene({wasm:await get('wisp.wasm'),pin:await get('gallery.p6'),
                     story:'catalog',page:'component/button',display:true});
                 const scene=app.dispatch({type:'viewport',width:1000,height:720});
                 app.close();
@@ -83,7 +83,7 @@ async function check(base,dpr,verifyEdits) {
                 const dst=api.beginList(650,130,1,scene.display.length);
                 new Uint8Array(api.memory.buffer,dst,scene.display.length).set(scene.display);
                 new Uint32Array(api.memory.buffer,dst+scene.display.length,1)[0]=link.paintAt|1;
-                api.shift(0,0,-1,0,0,650,130,8,0,640,130);
+                api.shift(0,0,0,0,650,130,8,0,640,130);
                 if(api.mount()<0) throw Error('Missing retained command');
                 const frame=(scale,hover=-1)=>{
                     api.viewport(scale,scale);
@@ -138,13 +138,18 @@ async function check(base,dpr,verifyEdits) {
             }));
             const face='"'+field.font+'", "NotoEmoji"';
             ctx.font=field.size*devicePixelRatio+'px '+face;
-            ctx.fontKerning='none';
+            ctx.fontKerning='normal';
+            ctx.textRendering='geometricPrecision';
             const lines=[];
-            let at=0, used=0, stops=[];
+            let at=0, used=0, stops=[], advance=0;
             const size=field.size, x=field.x+8;
             const finish=()=>lines.push({stops,top:field.y+6+lines.length*size*1.35,size});
             for (const ch of text) {
-                const w=ctx.measureText(ch).width/devicePixelRatio;
+                // Shape each prefix of the short fixture. Isolated characters
+                // lose kerning and ligature advances in the mixed-script run.
+                const next=ctx.measureText(text.slice(0,at+ch.length)).width/devicePixelRatio;
+                const w=next-advance;
+                advance=next;
                 if (used+w>field.w-16 && stops.length) {
                     finish(); used=0;stops=[];
                 }

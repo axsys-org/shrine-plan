@@ -11,6 +11,17 @@ demonstrates independent controls over one live texture. See the
 
 ## Paint effects
 
+Choose the input before choosing a shader.
+
+| Input | Reuse | Example |
+| --- | --- | --- |
+| Bounds, color stops and phase | A local brush on a fill, outline or glyph | [Aurora](aurora.foil) |
+| A shared parameter block | [Grove fields and reflected Slang members](../render/parameters.foil) | [Bunny inspectors](../render/README.md#one-grove-scene-two-native-windows-and-shrine-ui) |
+| Another pass's output | [Named images and parameter paths](../render/passes.foil) | [Liquid glass](../render/README.md#liquid-glass-studio) |
+
+The last two examples use the native render mount. A local brush needs
+no offscreen image. A sampled image needs a producer and a lifetime.
+
 Import `goo_app/effects`. A ramp has three RGB stops. The middle position
 uses thousandths, angles are clockwise degrees, and a zero period is static.
 Paint coordinates follow the final bounds. Apply the same ramp to an input

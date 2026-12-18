@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-GUI = Path(__file__).resolve().parents[1] / "bin/petafab-gui"
+GUI = Path(__file__).resolve().parents[1] / "bin/petafab-gallery"
 XDG_SURFACE = re.compile(rb"get_xdg_surface\(new id xdg_surface[#@](\d+), wl_surface[#@](\d+)\)")
 TOPLEVEL = re.compile(rb"xdg_surface[#@](\d+)\.get_toplevel\(")
 
@@ -20,9 +20,8 @@ TOPLEVEL = re.compile(rb"xdg_surface[#@](\d+)\.get_toplevel\(")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, help="built example_goo_atlas executable")
-    parser.add_argument("--wisp", type=Path, help="Foil runtime (defaults to the launcher's WISP)")
     args = parser.parse_args()
-    command = [str(GUI)]
+    command = [str(GUI), "--page", "base/input"]
     for key, value in vars(args).items():
         if value is not None:
             command.extend(["--" + key, str(value)])

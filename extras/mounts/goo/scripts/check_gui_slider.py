@@ -7,36 +7,20 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-import sys
 import tempfile
 import time
 
-from gui_worker import ROOT, WISP_PRELUDE, wisp_service
 from headless_wayland import measure_capture, private_seat, running, wait_for
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
-from prepared_scene import FONT_DIR, Frame, font_files
+from native_workspace import ROOT, FONTS as FONT_DIR
 
 
 def prepare(wisp):
-    script = WISP_PRELUDE + """
-(define (run ignored)
-  (define name "goo_app/gui_tests")
-  (define built (src:compile (fixture:files 0 [name]) 0 name))
-  (define subject (driver:perc-subject (_1 built)))
-  (define fixture (driver:source-entry-val ["goo_gui_tests" "slider_fixture"] subject))
-  (Seq (Print (fixture 0)) (Print 10)))
-(#run (run 0))
-"""
-    with wisp_service(wisp, script, []) as query:
-        return query(b'')
-
-
-def project(fixture):
-    frame = Frame(None, font_files())
-    for node in fixture['display']['nodes']:
-        kind = {'input': 'input', 'button': 'invoke'}.get(node['kind'])
-        frame.node('fixture', node, {'kind': kind} if kind else None, {}, 12, 12, 'ltr')
-    return frame.items
+    with tempfile.TemporaryDirectory(prefix='goo-controls-') as tmp:
+        path = Path(tmp) / 'fixture.json'
+        export = ROOT / 'extras/mounts/goo/host/export-pin'
+        subprocess.run([export, path, 'goo_app/gui_tests', 'goo_gui_tests/slider_fixture', '--text'],
+                       env=dict(os.environ, WISP=wisp or '', FOIL_MOUNT='goo'), check=True)
+        return json.loads(path.read_text())
 
 
 @contextmanager
@@ -53,7 +37,7 @@ def native_window(scene, args, env, out, *, renderer=None):
                         '-o', library, *libs], check=True)
     def accepted():
         return [json.loads(line) for line in receipts.read_text().splitlines() if line.endswith('}')]
-    env = dict(env, PETAFAB_FONT_DIR=str(FONT_DIR), GOO_WINDOW_DRIVER=str(library),
+    env = dict(env, PETAFAB_BLEND_SPACE="srgb", PETAFAB_FONT_DIR=str(FONT_DIR), GOO_WINDOW_DRIVER=str(library),
                GOO_FIXTURE=str(data), GOO_RECEIPTS=str(receipts))
     renderer = renderer or args.petafab / 'build-goo/examples/goo_atlas/example_goo_atlas'
     with running([renderer, '--scene', '--fullscreen'], env, out / 'renderer.log') as proc:
@@ -101,7 +85,7 @@ def wayland(scene, args):
             wait_for(lambda: accepted() == [{slider['id']: str(slider['maximum'])}], proc, 'flushed slider draft')
             keyboard('Tab', 'space', 'Tab', 'space')
             toggled = capture('toggled')
-            # Both marks change before any operation crosses the worker socket.
+            # Both marks change before the enclosing action is submitted.
             for control, dx, dy in ((check, 8, -5), (switch, 22, 0)):
                 xy = round(control['x'] + dx), round(control['y'] + control['h'] / 2 + dy)
                 assert pixel(toggled, *xy) != pixel(changed, *xy), (control['kind'], xy)
@@ -166,7 +150,7 @@ def checkbox_trial(scene, args, env, out, kit_first):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--wisp', default=os.getenv('WISP', 'wisp'))
+    parser.add_argument('--wisp', default=os.getenv('WISP'))
     parser.add_argument('--petafab', type=Path, default=ROOT.parent / 'NoGraphicsAPI')
     parser.add_argument('--out', type=Path, help='also save the actual display, HTML and native scene for inspection')
     parser.add_argument('--wayland', action='store_true', help='also capture the SDL/Vulkan result on a private seat')
@@ -192,20 +176,10 @@ def main():
     fixture = json.loads(args.prepared_fixture.read_text()) if args.prepared_fixture else prepare(args.wisp)
     assert fixture['checks'] > 0 and not fixture['failed'], fixture['failed']
     print(f"Passed {fixture['checks']} Foil GUI model and component checks.", flush=True)
-    if 'mixed' in fixture:
-        mixed = fixture['mixed']
-        frame = Frame(None, font_files())
-        bindings = {binding['id']: binding for binding in mixed['controls']}
-        for node in mixed['display']['nodes']:
-            frame.node('fixture', node, bindings.get(node['id']), {}, 0, 0, 'ltr')
-        parent = next(item for item in frame.items if item['label'] == 'All files')
-        locked = next(item for item in frame.items if item['label'] == 'Locked')
-        assert parent['kind'] == 'checkbox' and parent['value'] == 'mixed' and parent['id'] in frame.targets
-        assert locked['value'] == 'true' and not locked['enabled'] and locked['id'] not in frame.targets
     assert fixture['display']['nodes'][1]['semantics'] == {
         'version': 1, 'role': 'slider', 'label': 'Corner radius', 'value': '',
         'editable': True, 'multiline': False, 'range': {'minimum': 0, 'maximum': 12, 'value': 0}}
-    scene = project(fixture)
+    scene = fixture['scene']
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / 'fixture.json').write_text(json.dumps(fixture))

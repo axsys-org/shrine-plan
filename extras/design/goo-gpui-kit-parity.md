@@ -1,82 +1,28 @@
-# GPUI Kit parity for Goo and Petafab
+# Testing Goo against GPUI Kit
 
-**Hello Grove runs unmodified in Petafab and Explorer.** Both hosts display the same published list, reader and editor. The headless replay checks prepared geometry, bindings, one accepted Save and the note recovered by a fresh client. Petafab carries local changes with the next activation or resize. The existing workspace worker resolves panes and submits the guarded operation. [Replay instructions](../mounts/goo/README.md#open-a-published-workspace-in-petafab)
+Use the [Base checklist](goo-gpui-base-inventory.md) and the
+[styled catalog](../mounts/goo/gallery/component-catalog.json) for the comparison
+set. [Compare a native story](../mounts/goo/README.md#compare-a-native-story)
+describes how to run the reference beside Petafab. The gallery runs independently
+of GPUI.
 
-The comparison target includes input behavior, accessibility, presentation and latency for each component. GPUI Kit also documents virtual lists with variable-size rows, data tables, overlays, docking, text editing and additional specialized components. The matched native benchmarks cover single-line edits, keyboard activation of a checkbox and paging an editable fixed-pitch list through 100,000 rows. [Kit component catalog](https://gpui-kit.com/component.md) · [Measured workloads and results](../mounts/goo/PLATFORMS.md#gpui-kit-and-petafab-on-the-same-wayland-output)
+After a [browser build](../mounts/goo/README.md#run-the-local-browser-gallery),
+check the packaged routes and inspectors from the Shrine root.
 
-This comparison uses the local GPUI Kit checkout at `d43226f5` and the 80 further commits already present in its cached `origin/main` at `38686fcf`. That later revision fixes a problem Petafab should also test. A wrapping textarea must have the correct height on its first frame. GPUI Kit supplies unstyled behaviors and styled components, and separately offers an experimental JavaScript shell with host-granted capabilities. Its debug driver already finds accessible elements and operates live windows. [Kit architecture](https://github.com/longbridge/gpui-kit/blob/d43226f5/docs/ARCHITECTURE.md) · [Driver](https://github.com/longbridge/gpui-kit/blob/d43226f5/website/docs/driver.md) · [First-frame fix](https://github.com/longbridge/gpui-kit/commit/38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f)
-
-## What the application author gets
-
-Hello Grove already says what to display, what to edit and which operation consumes the inputs.
-
-```grove
-note => group(on = note, action = .poke, myth = {
-  '/sys/lede = .input(note.lede)
-  '/sys/content = .input(note.content)
-}) {
-  input('/sys/lede, "input", {[label]: "Lede"})
-  input('/sys/content, "input", {[label]: "Content"})
-  action("Save and read", become = '/sys/slot/hello_note_detail)
-}
+```sh
+node extras/mounts/goo/wasm/catalog-inventory.mjs .check/petafab-gui/goobase-wasm/site --require-complete --inspect
 ```
 
-The same mount declares a selection shared by a list and a reader. Goo emits a local display node ID for painting and a declaration route for invoking the control. The record, its lifetime, and the view publication identify what the action was offered against. A visible row number or a label is insufficient for that job. An agent can already discover Save on a known record, supply the two inputs, and receive a receipt with the window closed. Reading *my unsaved text in this pane* requires the session owner to expose that draft and validate its revision. [Hello Grove](../mounts/hello-grove/main.grove#L34) · [Prepared bindings](../mounts/goo/PORTABLE.md#explorer-control-bindings) · [Guarded invocation](../mounts/mcp/SETUP.md#use-a-declared-control-without-opening-a-window) · [Session captures](../mounts/explorer/PANES.md#captures-and-domain-actions)
+The report separates reference entries from additional Goo stories. Opening
+a route establishes coverage. Verify behavior separately.
 
-## Where the work is
+| Workflow | What to compare |
+| --- | --- |
+| [Hello Grove](../mounts/goo/README.md#open-a-published-workspace-in-petafab) | Select, edit, save, then read the same record from a fresh client |
+| Text and overlays | First-frame wrapping, draft preservation, keyboard traversal, dismissal and focus restoration |
+| Large tables | Reject invalid edits without losing drafts, scroll the row out of view, then return focus to its identity after reordering |
+| [Platform checks](../mounts/goo/PLATFORMS.md) | Composition, keyboard occlusion, orientation, resume and screen reader operation on the target device |
+| [Input benchmarks](../mounts/goo/scripts/bench-gpui-input/README.md) | Match the font, window mode, output rate and timing endpoints on both hosts |
 
-| Capability | What exists in Shrine | Work to reach comparable app behavior |
-| --- | --- | --- |
-| Controls, forms and themes | Petafab consumes prepared groups, text, buttons, single-line inputs, two-state checkboxes, switches, integer sliders and progress bars. Foil supplies semantic labels and paint, and published bindings identify submitted fields. Explorer has a corresponding control replay. [Portable control contract](../mounts/goo/PORTABLE.md) | The native gallery also exercises linked mixed-state checkboxes, roving-focus radios and a searchable single-select combobox. Port these gallery bindings to published Goo forms, then cover validation, multiselect and native accessibility actions. Check those behaviors across independent forms and during layout changes. |
-| Menus, palettes, dialogs and sheets | Grove has context-menu content, range previews and pane stacking. Foil can supply the contents of a surface. | Share anchored placement, boundary flipping, clipping, input priority and explicit dismissal policies. A tooltip leaves focus alone. A modal confines it and restores it on close. When an opener disappears, move to a valid target in the surviving owner. Test stacked surfaces, outside clicks, Escape and touch Back. |
-| Lists, tables, trees and docks | Explorer has keyed selection, list and diagram projections, followers, splits, decks and incremental tree loading. Petafab scrolls a published fixed-pitch Foil pane, clips overscan and restores the edited row's draft, focus and selection after its page is evicted. [Run the virtual pane](../mounts/goo/README.md#open-an-editable-virtual-pane) | Reduce first-visit page latency. Extend the source to changing membership and variable heights and preserve the scroll anchor on reorder. Table resizing, docking and persisted focus have separate acceptance tests to build. |
-| Editing, text and accessibility | Browser controls have real IME coverage. goo-egui has native editing, structured rich-input contracts and AccessKit integration. Petafab's code field currently accepts printable ASCII and LF. | Build shaping, font fallback, grapheme navigation and bidi hit-testing on the same cluster map. Integrate platform IME ranges, clipboard, undo and redo, and native accessibility actions and bounds. Test a real screen reader, composition during reflow, and cursor recovery after a popup closes. |
-| Retention, motion and compositing | Petafab draws the code panel, sleeps at rest and samples a pinned Foil transition. Selection changes already reuse geometry. Current content edits prepare the column again. | Retain line layout and paint by occurrence, track which geometry a change affects, and share the vertical offset below an edited field. Keep GPU buffers, pointer capture and the sampled pose local to the frame. Reuse that pose for paint, hit-testing and accessible bounds. Add nested clips, transforms, group opacity, reduced motion and layer lifetime tests. |
-| Extensibility, specialized components and shipping | Published hands, typed views, a reflected Values inspector and the generic Eden MCP adapter already exist. Explorer, goo-egui and Petafab have different host capabilities. | Specify which host services an extension can use and what happens when its publication changes with work pending. Account separately for platform windows, menus, dialogs, assets, packaging and lifecycle. Charts, streaming Markdown, a syntax editor with LSP, and embedded webviews each need their own behaviors and tests. |
-
-Petafab’s published-workspace adapter consumes groups, text and prepared controls. Its separate moving-field demo selects code nodes from a Foil column. On a touch-emulated Chromium viewport the checkbox and switch both retain a draft across rotation and accept a second tap. A phone release still needs device keyboard, safe-area, accessibility, surface restoration and frame-pacing evidence. GPUI Kit documents an iOS and Android chat workload. [Workspace projection](../mounts/goo/host/prepared_scene.py) · [Moving-field projection](../mounts/goo/gui.foil) · [Kit popup placement](https://github.com/longbridge/gpui-kit/blob/d43226f5/crates/base/src/positioner.rs#L262) · [Kit virtual list](https://github.com/longbridge/gpui-kit/blob/d43226f5/website/base/virtual-list.md) · [Kit mobile scope](https://github.com/longbridge/gpui-kit/blob/d43226f5/website/docs/mobile.md) · [Petafab platform evidence](../mounts/goo/PLATFORMS.md)
-
-## Where the namespace earns its keep
-
-A Shrine `/o` overlay can pin the definition of a projection while its input remains live. It can also read historical data or another overlay. Explorer already uses this to derive a catalog from published declarations. The derived path is read-only in this implementation. An edit goes through the underlying record's admitted operation. Dependency notifications can conservatively wake an observer, so the renderer still needs its own layout and paint invalidation. Foil type reflection, runtime inspection of published record brands, and action discovery let a client answer three questions. What shape does this value have? How can this record be presented? Which operation is available now? [Namespace implementation](../../src/foil/namespace.foil#L3120) · [Dependency resolution](../../src/foil/namespace.foil#L3213) · [Catalog installation](../mounts/explorer/explorer_mount.foil#L22) · [Published type inspection](../mounts/explorer/GOO-V2.md#synthetic-object-view)
-
-The Torah study mount shows what this buys an app. Selecting a Hebrew passage gives a pure Foil provider the exact source range. It computes gematria and finds questions about those words. An ordinary Goo view lays out the result. On a desktop the host could anchor it to the word; on a phone it could open a sheet. Both would show the same interpretation. Changing the selected passage must retire the old preview, even if its computation completes late. The current preview supports local navigation; creating a question goes through a separately bound action. [Foil provider](../mounts/torah-study/model.foil#L229) · [Grove view](../mounts/torah-study/main.grove#L790) · [Range and preview contract](../mounts/goo/PORTABLE.md#word-selection-overlays)
-
-That division suggests a command palette with very little app code. Given a record and an optionally published pane selection, project the available commands, their labels and required inputs. A context menu, a searchable palette and a touch sheet can reuse those descriptions. Each host owns activation, placement, focus and dismissal. An agent can invoke the published operation directly. If selection changes before confirmation, a command offered for the previous selection must never silently retarget. If a record is recreated at the same path, its old draft must never attach to the new record. [Selection lifetime](../mounts/explorer/PANES.md#continuity-and-guards) · [Kit palette keyboard behavior](https://github.com/longbridge/gpui-kit/blob/d43226f5/crates/component/src/command/state.rs#L563)
-
-A second application of the same mechanism would be a history inspector. Run the same pinned view over a live record and a historical `/h` input, then show the results side by side. A developer could see which command disappeared when the record changed, or compare the geometry of two versions under the same theme and viewport. To reproduce the presentation, also preserve the recipe, theme and render context. Focus, an open menu and an unsaved draft are recoverable only if their session captured them. [Historical and composed overlays](../../src/foil/namespace.foil#L3120)
-
-## Delivery order and acceptance
-
-1. **Run Hello Grove unmodified in Petafab.** Select a note, enter Edit by keyboard, put focus in a named field, change its text, cancel a dirty departure, then save. Compare the prepared geometry, labels, accepted selection and final record with Explorer. An identical retry returns its receipt; an intervening write rejects stale evidence. Count app-specific native handlers and new MCP tools. The target is zero.
-2. **Add one shared popup implementation.** Use the existing Style Zoo heading as the anchor. Add a command palette over the same subject. Navigate past disabled items, clear a search with Escape, close a nested surface, and restore the correct focus. Resize or move the anchor mid-animation, then click where it was actually painted. Change the subject with an action pending and verify it cannot write to the replacement. [Style Zoo](../mounts/goo-style-zoo/main.grove#L319) · [Kit overlay tests](https://github.com/longbridge/gpui-kit/blob/d43226f5/crates/kit/tests/integration/overlays.rs)
-3. **Match Kit's 600-order table workflow.** Explorer already pages tree branches. Its legacy complete-source endpoint returns at most 64 members, so this table needs a paged source as well as a virtualized viewport. Filter and group orders, open a quantity cell by keyboard, reject an invalid value without losing its draft, save a valid one, and return focus to the same order after reordering. Verify that a row scrolled out of view retains its edit identity and that accessible navigation brings it back. Count prepared rows, glyph uploads and remeasured siblings alongside p95 input-to-present latency. The current two-field worker alone takes about 15 ms p95 on wrap. The 240 Hz frame interval is 4.17 ms. [Kit reference app and assertions](https://github.com/longbridge/gpui-kit/blob/d43226f5/crates/kit/examples/data_table_workflows.rs#L570) · [Current measurements](../mounts/goo/PLATFORMS.md#repeatable-local-checks)
-4. **Ship the same workspace through two hosts.** Start with desktop Petafab and Explorer. Then take the note editor and its anchored preview to a physical phone. Open the keyboard, rotate during composition, background and resume, and operate the action with a screen reader. Expand the control catalog and GPU effects against those same fixtures. Platform-specific embedding and OS service integrations have independent acceptance runs.
-
-## Component coverage at the benchmark revision
-
-GPUI Kit ships 80 English component reference pages at `d43226f5`. Its index links 70 of them. This inventory covers every page in the component directory, including the ten additional pages. Groups describe the evidence available for the named behavior. A headless interaction check establishes one working path for a component. Full keyboard, accessibility, touch and performance equivalence need separate checks. [Pinned component directory](https://github.com/longbridge/gpui-kit/tree/d43226f5/website/component) · [Upstream index](https://github.com/longbridge/gpui-kit/blob/d43226f5/website/component/index.md)
-
-<!-- kit-catalog-start -->
-| Family | Kit component pages | Implementation and evidence |
-| --- | --- | --- |
-| Note editing and selection | `button`, `input`, `list` | **Native workspace.** Hello Grove selects a keyed member, edits a single-line field, invokes a bound action and recovers the saved note. [Headless replay](../mounts/goo/scripts/check_hello_petafab.py) |
-| Boolean, range and progress | `checkbox`, `switch`, `slider`, `progress` | **Native workspace controls.** Foil recipes produce semantic nodes. The native replay checks boolean changes, an integer slider change, a progress fill boundary and the draft delivered to Apply. [Foil recipes](../mounts/goo/gui.foil) · [Native replay](../mounts/goo/scripts/check_gui_slider.py) |
-| Form composition | `form` | **Native workflow.** Hello Grove groups two bound inputs and a guarded Save. Responsive field grids, application-defined validation and inline error behavior need a form fixture. [Declaration](../mounts/hello-grove/main.grove) |
-| Multiline editing | `textarea`, `editor` | **Separate native editor demo.** Wrapped code fields support editing, caret placement and parent reflow. The published workspace path handles single-line textboxes. A Kit editor comparison also needs highlighting, folding and larger documents. [Field replay](../mounts/goo/PLATFORMS.md#existing-platform-runs) · [Workspace projection](../mounts/goo/host/prepared_scene.py) |
-| List virtualization | `virtual-list` | **Native fixed-pitch pane.** An installed Foil pin prepares unseen ledger rows locally. The 100,000-row fixture checks retained editing after eviction, wheel and keyboard scrolling, partial-row clipping and origins. A separate replay compares complete pages with Eden and denies page requests. Variable-height remeasurement and anchoring across source changes need coverage. [Foil page oracle](../mounts/goo/scripts/check_virtual_pin.py) · [Native replay and matched benchmark](../mounts/goo/scripts/check_virtual_pane.py) |
-| Browser panes | `tabs`, `tree` | **Explorer behaviors.** Keyed deck alternatives and expandable tree projections have browser fixtures. Native tab semantics and tree keyboard navigation need equivalent runs. [Explorer pane contracts](../mounts/explorer/PANES.md) |
-| Browser theme tools | `color-picker`, `menu`, `theme` | **Browser and authoring primitives.** Style Zoo declares color wells, theme previews and context-menu content. Native picker interaction, anchored menu behavior and live theme changes need fixtures. [Style Zoo](../mounts/goo-style-zoo/main.grove) |
-| Display and media | `attachment`, `avatar`, `badge`, `bubble`, `description-list`, `empty`, `group-box`, `icon`, `image`, `kbd`, `label`, `marker`, `message`, `tag`, `text-view` | **Reference targets.** Check each component's behavior and semantics beyond painting text, an image placeholder or a box. |
-| Input and selection | `calendar`, `clipboard`, `combobox`, `date-picker`, `dropdown_button`, `input-group`, `number-input`, `otp-input`, `questionnaire`, `radio`, `rating`, `select`, `speech`, `time-field`, `toggle` | **Reference targets.** Verify selection, validation, value propagation or OS integration where each applies. |
-| Overlays and feedback | `alert`, `alert-dialog`, `command`, `dialog`, `focus-trap`, `hover-card`, `notification`, `popover`, `sheet`, `shimmer`, `skeleton`, `spinner`, `tooltip` | **Reference targets.** Cover stacking, dismissal, focus restoration and reduced motion where applicable. |
-| Data and visualization | `chart`, `data-table`, `diff`, `message-scroller`, `plot`, `table` | **Reference targets.** Require representative datasets, interactive operations and frame measurements. |
-| Navigation, layout and window services | `accordion`, `carousel`, `collapsible`, `dock`, `grid-layout`, `pagination`, `resizable`, `root`, `scrollable`, `settings`, `sidebar`, `status-bar`, `stepper`, `title-bar`, `toolbar` | **Reference targets.** Test ownership of focus, scroll, layout, persistence or platform services according to the component. |
-<!-- kit-catalog-end -->
-
-To check coverage from the Shrine checkout, compare the two sorted lists. A duplicate or missing entry produces a diff.
-
-```bash
-diff -u <(git -C ../gpui-kit ls-tree --name-only d43226f5:website/component | sed -n '/^index\.md$/d; s/\.md$//p' | LC_ALL=C sort) \
-        <(sed -n '/^<!-- kit-catalog-start -->$/,/^<!-- kit-catalog-end -->$/p' extras/design/goo-gpui-kit-parity.md | rg -o '`[a-z_-]+`' | tr -d '`' | LC_ALL=C sort)
-```
+Retain the reference revision with each measurement. Keep CPU preparation,
+compositor feedback and screen captures separate when comparing latency.

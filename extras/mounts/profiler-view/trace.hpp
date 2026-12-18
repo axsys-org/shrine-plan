@@ -7,9 +7,8 @@
 namespace inspector {
 #include "native.h"
 
-// The editor thread (or its stamp worker) measures one transition.
-// All reads of the editor heap and writes into the second VM are made by
-// the SDL owner after the stamp has handed back the rooted checkpoint.
+// The thread-local meter and both heaps stay on the SDL owner.
+// The inspector only receives the observations of a completed transition.
 struct Recorder {
     Plan plan{goo_create()};
     PinSession *vm = plan.get();
@@ -17,8 +16,7 @@ struct Recorder {
     const ::ProfileLocation * sites[65]{};
     unsigned count = 0;
     uint64_t sequence = 0;
-    bool dirty = true, paused = false;
-    std::atomic<bool> enabled{false};
+    bool dirty = true, paused = false, enabled = false;
 
     template<class Call> Value measure(PinSession *editor, Call call) {
         if (!enabled) return call();

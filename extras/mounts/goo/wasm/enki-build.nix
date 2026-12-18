@@ -1,9 +1,6 @@
 { display ? null }:
 let
-  lock = builtins.fromJSON (builtins.readFile ../../../../flake.lock);
-  ref = lock.nodes.enki.locked;
-  enki = builtins.getFlake "github:${ref.owner}/${ref.repo}/${ref.rev}";
-  runtime = enki.packages.${builtins.currentSystem}.enki-wasm;
+  runtime = (import ../host/enki.nix).wasm;
 in runtime.overrideAttrs (_: {
   pname = "goobase-plan-session";
   src = ./enki-session.c;

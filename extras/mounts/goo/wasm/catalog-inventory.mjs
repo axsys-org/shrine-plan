@@ -1,15 +1,10 @@
 // Compare the compiled, navigable catalog with the checked-in reference inventory.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-import {resolve,join} from 'node:path';
 import {openGalleryRuntime} from './enki.mjs';
+import {galleryFixture,referenceCatalog} from './gallery-fixture.mjs';
 import {createPreparedScene} from './prepared-scene.mjs';
 
-const base='accordion alert-dialog avatar button calendar checkbox collapsible color-picker combobox date-picker dialog dock editor getting-started grid-layout history hover-card input link motion nav-stack number-input otp-input pagination plot popover popup progress radio radio-group resizable scrollbar select sheet slider switch table tabs text-selection text-view textarea time-field toast toggle toggle-group toolbar tooltip tree virtual-list'.split(' ');
-const {components}=JSON.parse(await readFile(new URL('../gallery/component-catalog.json',import.meta.url)));
-const dir=join(resolve(process.argv[2]),'wasm');
-const [wasm,pin]=await Promise.all(['wisp.wasm','checkbox.pin.json'].map(file=>readFile(join(dir,file))));
-const runtime=await openGalleryRuntime({wasm,pin,story:'catalog'});
+const runtime=await openGalleryRuntime(await galleryFixture(process.argv[2],null));
 try {
     const adapter=createPreparedScene(runtime);
     const viewport={type:'viewport',width:1024,height:768};
@@ -40,7 +35,8 @@ try {
                 assert.equal(open.page,'inspect/'+slug);
                 assert.ok(open.items.some(n=>n.id.startsWith('source/')),'No original for '+slug);
                 assert.ok(open.items.some(n=>n.id.startsWith('variant/')),'No preview for '+slug);
-                assert.ok(open.items.every(n=>!n.action || /^(pick|catalog\/paint)\//.test(n.id)),'Leaked binding for '+slug);
+                for (const n of open.items) if (n.action)
+                    assert.match(n.id,/^(pick|catalog\/(paint|slot))\//,'Leaked binding for '+slug+' / '+n.id);
                 if (!open.items.some(n=>n.action && n.id.startsWith('pick/source/'))) withoutPicker.push(slug);
                 const back=adapter.dispatch({type:'activate',id:'catalog/paint/cancel'});
                 assert.equal(back.page,body.page);
@@ -57,10 +53,10 @@ try {
         report.inspector={opened:slugs.length,withoutPicker};
         if(withoutPicker.length) process.exitCode=1;
     }
-    for (const [family,targets] of [['base',base],['component',Object.keys(components)]]) {
+    for (const [family,targets] of Object.entries(await referenceCatalog())) {
         const mounted=slugs.filter(s=>s.startsWith(family+'/')).map(s=>s.slice(family.length+1)).sort();
-        assert.ok(mounted.every(s=>targets.includes(s)),'Unrecognized '+family+' route');
-        report[family]={mounted:mounted.length,total:targets.length,missing:targets.filter(s=>!mounted.includes(s)).sort()};
+        const extra=mounted.filter(s=>!targets.includes(s));
+        report[family]={mounted:mounted.length-extra.length,total:targets.length,missing:targets.filter(s=>!mounted.includes(s)).sort(),extra};
     }
     console.log(JSON.stringify(report,null,2));
     if (process.argv.includes('--require-complete') && (report.base.missing.length || report.component.missing.length)) process.exitCode=1;

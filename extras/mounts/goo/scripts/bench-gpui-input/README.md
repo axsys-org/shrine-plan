@@ -56,8 +56,9 @@ microseconds. Use `--wheel-down X Y` and `--wheel-up X Y` for independent
 one-notch pointer checks.
 
 The companion preparation sweep runs headlessly against the live Foil mount.
-It drives the same workspace and scene event handler as Petafab and records
-Foil HTTP request plus JSON decode time separately inside total preparation.
+It publishes the [Foil workload](../../workspace_tests.foil) and drives the
+[native window ABI](../workspace-probe.cpp) used by Petafab. Build the host
+first, or set `GOO_HOST_BUILD` to the matching native package directory.
 It tries randomly selected, previously unvisited interior windows and repeats
 two cached windows. Every measured window contains five visible rows and
 four overscan rows. A separate eviction sequence checks the four-page limit.
@@ -70,16 +71,18 @@ python3 extras/mounts/goo/scripts/bench_virtual_prepare.py \
 ```
 
 `summary.json` reports nearest-rank percentiles in nanoseconds.
-`windows.jsonl` retains the offset, mounted interval, hit status and timings
-for each viewport. These measurements exclude native IPC, GPU submission and
-presentation.
+`workloads.json` holds the deterministic Foil replay. `windows.jsonl` records
+intervals, hit status and timings for each viewport. `prepareNs` includes
+placement, row preparation, projection and any provider calls. `windowNs` also
+includes driver event processing and the page report write. Neither includes
+the test protocol, GPU submission or presentation.
 
 For a locally executable ledger recipe, add `--local-pin` to
 `check_virtual_pane.py`. A loopback test server forwards bootstrap requests and
 rejects page reads from startup. After the first paint it rejects every request.
 Each Petafab session records its origin audit alongside the screen captures.
-The separate oracle replay compares each local page, including the full prepared
-nodes and input bindings, with the same page evaluated in Eden.
+The separate oracle replay compares local and HTTP window items, mounted row
+identities and scroll panes, and records the full Eden page digest.
 Before changing a recipe, capture the original publisher's full-layout digests.
 Replay the new publisher against that file to check both implementations.
 

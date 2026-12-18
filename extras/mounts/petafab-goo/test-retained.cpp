@@ -1,6 +1,7 @@
 // Exercise the real window driver and input consumer without opening an SDL window.
 #include "scene.hpp"
 #include <chrono>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -54,6 +55,28 @@ static void display_index() {
     view.items.clear();
     view.compile_display();
     check(!view.hit(80, 2) && !view.display.count, "Stale hit after unmount");
+
+    // A translated pane can reveal the second mesh without rebuilding its items.
+    view.modal = false;
+    view.drawing = 0;
+    view.panes.emplace_back().id = "doc";
+    view.items.resize(2);
+    for (auto& i : view.items) {
+        i.kind = "image";
+        i.style = "model";
+        i.pane = "doc";
+        i.w = i.h = 80;
+        i.clip = Rect{0, 0, 200, 160};
+    }
+    view.items[1].y = 200;
+    view.compile_display();
+    check(view.model_count == 2, "Offscreen mesh missing from pass planning");
+    view.items.pop_back();
+    view.compile_display();
+    check(view.model_count == 1, "Single viewport did not recover after removing a mesh");
+    view.items.clear();
+    view.compile_display();
+    check(!view.model_count, "Unmounted mesh still prevents replay");
 }
 
 // Keep effects in memory. Tests must never open a URL or change the desktop clipboard.
@@ -776,14 +799,37 @@ static void replay(Frames &frames, bool full) {
 }
 
 // Time the input consumer, keeping event construction and assertions outside the interval.
-static void measure(View &view, string label, int count, auto event, auto verify) {
+static double timed_request(View &view, const Json &event) {
     using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    check(view.request(event), "Request failed");
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// The Foil benchmark supplies the event stream, including warmup.
+static void sweep(const char *page) {
+    View view;
+    check(view.open_source(page), page);
+    Json track;
+    std::cin >> track;
+    const string pane = track.value("pane", "");
+    std::vector<double> samples;
+    for (auto &event : track.at("events")) {
+        view.width = event.at("width");
+        view.height = event.at("height");
+        event["type"] = "viewport";
+        samples.push_back(timed_request(view, event));
+        check(!view.items.empty(), page);
+        if (!pane.empty()) check(view.find_pane(pane), "Missing benchmark pane");
+    }
+    std::cout << Json(samples) << '\n';
+}
+
+static void measure(View &view, string label, int count, auto event, auto verify) {
     std::vector<double> samples;
     for (int i = 1; i <= count; ++i) {
         auto e = event(i);
-        auto start = Clock::now();
-        check(view.request(e), "Request failed");
-        samples.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        samples.push_back(timed_request(view, e));
         verify(e, samples.back());
     }
     std::sort(samples.begin(), samples.end());
@@ -792,90 +838,39 @@ static void measure(View &view, string label, int count, auto event, auto verify
               << (samples.end() - std::upper_bound(samples.begin(), samples.end(), 1000.0 / 240)) << '\n';
 }
 
-static void journal() {
+// Only the live pane knows its scroll limits and initial document position.
+static void scroll(const string &name, const Json &plan) {
     View view;
-    check(view.open_source("journal"), "Open Field Journal");
-    view.width = 1200;
-    view.height = 900;
+    const string page = plan.at("page");
+    check(view.open_source(page.c_str()), page);
+    view.width = plan.at("width");
+    view.height = plan.at("height");
     check(view.request({{"type","viewport"}, {"width",view.width}, {"height",view.height}}), "Viewport");
-    const string id = "journal/list";
-    auto pane = view.find_pane(id);
-    check(pane && pane->maximum > 0, "Missing document");
-    check(view.drawing >= 0 && &view.panes.at(view.drawing) == pane, "Missing drawing root");
     const auto epoch = view.drawing_epoch;
-    const int span = pane->maximum;
-    std::cout << "Document travel " << span << " px\n";
-    for (int pixels : {1, 32}) {
-        auto event = [&](int i) {
-            int cycle = i * pixels % (2 * span);
-            return Json{{"type","scroll"}, {"id",id}, {"offset",std::min(cycle, 2 * span - cycle)}};
-        };
-        measure(view, "Journal " + std::to_string(pixels) + "px", 2048, event, [&](const Json &e, double) {
-            auto active = view.find_pane(id);
-            check(active && active->offset == e.at("offset"), "Stale document position");
-            check(view.drawing_epoch == epoch, "Pure scroll invalidated the drawing");
-        });
-    }
-    check(view.request({{"type","activate"}, {"id","journal/finish"}}), "Change finish");
-    check(view.drawing_epoch != epoch, "Material edit reused a stale drawing");
-}
-
-static void history() {
-    View view;
-    check(view.open_source("component/message-history"), "Open Message History");
-    view.width = 1200;
-    view.height = 900;
-    check(view.request({{"type", "viewport"}, {"width", view.width}, {"height", view.height}}), "Viewport");
-    const string id = "history/list";
-    auto pane = view.find_pane(id);
-    check(pane && pane->offset > (1 << 24), "Missing large offset");
-    int y = pane->offset;
-    for (int pixels : {1, 32}) {
-        auto event = [&](int i) { return Json{{"type", "scroll"}, {"id", id}, {"offset", y + pixels * i}}; };
-        measure(view, "History " + std::to_string(pixels) + "px", 2048, event, [&](const Json &e, double) {
-            auto active = view.find_pane(id);
-            check(active && active->offset == e.at("offset"), "Stale history position");
-        });
-        y = view.find_pane(id)->offset;
-    }
-}
-
-static void charts() {
-    for (string page : {"component/chart", "component/plot"}) {
-        View view;
-        check(view.open_source(page.c_str()), "Open " + page);
-        view.height = 720;
-        for (int base : {1000, 1001}) {
-            auto resize = [&](int i) {
-                view.width = base + (i & 1);
-                return Json{{"type", "viewport"}, {"width", view.width}, {"height", view.height}};
-            };
-            for (int i = 1; i <= 16; ++i) check(view.request(resize(i)), "Warm up");
-            measure(view, page + " " + std::to_string(base), 256, resize, [&](const Json &, double) {
-                check(view.find_pane("chart/scroll"), "Chart missing");
-            });
+    const bool table = name == "columns" || name == "table";
+    for (const auto &track : plan.at("tracks")) {
+        const string id = track.at("id"), motion = track.at("motion");
+        const auto &travel = track.at("travel");
+        const auto *pane = view.find_pane(id);
+        check(pane && pane->maximum > 0 && !travel.empty(), "Missing track " + id);
+        const int limit = pane->maximum, start = pane->offset;
+        if (name == "history") check(start > (1 << 24), "Missing large offset");
+        if (name == "journal") {
+            check(view.drawing >= 0 && &view.panes.at(view.drawing) == pane, "Missing drawing root");
+            std::cout << "Document travel " << limit << " px\n";
         }
-    }
-}
-
-static void table(bool columns) {
-    setenv("GOO_PAGE", "component/data-table", 1);
-    View view;
-    check(view.open_source(), "Open gallery");
-    view.width = 937;
-    view.height = 1172;
-    check(view.request({{"type", "viewport"}, {"width", view.width}, {"height", view.height}}), "Viewport");
-    auto run = [&](string axis, int step) {
-        string id = "component/data-table/" + axis + "scroll";
-        auto pane = view.find_pane(id);
-        check(pane && pane->maximum > 0, "Missing " + id);
-        int limit = pane->maximum;
         auto event = [&](int i) {
-            int offset = i * step % (columns ? 2 * limit : limit + 1);
-            if (offset > limit) offset = 2 * limit - offset;
-            return Json{{"type", "scroll"}, {"id", id}, {"offset", offset}};
+            int distance = i ? travel.at(i - 1).get<int>() : 0;
+            int offset;
+            if (motion == "bounce") {
+                int cycle = distance % (2 * limit);
+                offset = std::min(cycle, 2 * limit - cycle);
+            } else if (motion == "wrap") offset = distance % (limit + 1);
+            else if (motion == "continue") offset = start + distance;
+            else throw std::runtime_error("Unknown travel mode " + motion);
+            return Json{{"type","scroll"}, {"id",id}, {"offset",offset}};
         };
-        check(view.request(event(0)), "Start " + id);
+        if (table) check(view.request(event(0)), "Start " + id);
         auto visible = [&] {
             std::set<string> ids;
             for (const auto &item : view.items)
@@ -883,12 +878,14 @@ static void table(bool columns) {
             check(!ids.empty(), "Missing first row");
             return ids;
         };
-        auto previous = visible();
+        std::set<string> previous;
+        if (table) previous = visible();
         int arrivals = 0, missed = 0;
-        measure(view, axis + " " + std::to_string(step) + "px", columns ? 2048 : 64, event, [&](const Json &e, double ms) {
+        measure(view, id + " " + track.at("pixels").dump() + "px", travel.size(), event, [&](const Json &e, double ms) {
             auto current = view.find_pane(id);
             check(current && current->offset == e.at("offset"), "Stale " + id);
-            if (!columns) return;
+            if (name == "journal") check(view.drawing_epoch == epoch, "Pure scroll invalidated the drawing");
+            if (name != "columns") return;
             auto next = visible();
             if (!std::includes(previous.begin(), previous.end(), next.begin(), next.end())) {
                 ++arrivals;
@@ -896,21 +893,20 @@ static void table(bool columns) {
             }
             previous = std::move(next);
         });
-        if (columns) std::cout << "Column arrivals " << arrivals << ", over budget " << missed << '\n';
-        check(view.request(event(0)), "Reset " + id);
-    };
-    run("x", 1);
-    run("x", 48);
-    if (columns) return;
-    run("y", 1);
-    run("y", 32);
+        if (name == "columns") std::cout << "Column arrivals " << arrivals << ", over budget " << missed << '\n';
+        if (table) check(view.request(event(0)), "Reset " + id);
+    }
+    if (name == "journal") {
+        check(view.request({{"type","activate"}, {"id","journal/finish"}}), "Change finish");
+        check(view.drawing_epoch != epoch, "Material edit reused a stale drawing");
+    }
 }
 
 // Keep a full undo stack while editing the next story in the same session.
-static void typing() {
-    setenv("GOO_PAGE", "component/textarea", 1);
+static void typing(const Json &plan) {
     View view;
-    check(view.open_source(), "Open gallery");
+    const string page = plan.front().at("page");
+    check(view.open_source(page.c_str()), page);
     driver = std::exchange(view.workspace_step, prepare);
     view.width = 1200;
     view.height = 840;
@@ -925,19 +921,23 @@ static void typing() {
             if (item.id == id && item.value == value) return;
         throw std::runtime_error("Lost edit in " + id);
     };
-    auto run = [&](string id, int count) {
-        measure(view, id, count,
-                [&](int i) { return Json{{"type", "input"}, {"id", id}, {"value", string(i, 'r')}}; },
-                [&](const Json &e, double) { verify(id, e.at("value")); });
-    };
     send({{"type", "viewport"}, {"width", view.width}, {"height", view.height}});
-    run("textarea/main", 100);
-    visit("component/message-scroller");
-    run("thread/main/input", 64);
-    visit("component/textarea");
-    verify("textarea/main", string(100, 'r'));
-    send({{"type", "key"}, {"id", "textarea/main"}, {"key", "Ctrl+Z"}});
-    verify("textarea/main", string(99, 'r'));
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto &track = plan.at(i);
+        if (i) visit(track.at("page"));
+        const string id = track.at("id");
+        const auto &values = track.at("values");
+        check(values.size() >= 2, "Missing typing workload");
+        measure(view, id, values.size(),
+                [&](int i) { return Json{{"type", "input"}, {"id", id}, {"value", values.at(i - 1)}}; },
+                [&](const Json &e, double) { verify(id, e.at("value")); });
+    }
+    visit(plan.front().at("page"));
+    const string id = plan.front().at("id");
+    const auto &values = plan.front().at("values");
+    verify(id, values.back());
+    send({{"type", "key"}, {"id", id}, {"key", "Ctrl+Z"}});
+    verify(id, values.at(values.size() - 2));
 }
 
 // Same pin, same control ID, independent roots, retention and undo histories.
@@ -990,24 +990,19 @@ int main(int argc, char **argv) try {
     unsetenv("PETAFAB_LIVE");
     unsetenv("GOO_COMPARE");
     unsetenv("GOO_GALLERY_TRACE");
-    if (argc == 3 && (string(argv[2]) == "--table" || string(argv[2]) == "--columns")) {
-        table(string(argv[2]) == "--columns");
+    if (argc > 2) unsetenv("GOO_PAGE");
+    if (argc == 4 && string(argv[2]) == "--sweep") {
+        sweep(argv[3]);
         return 0;
     }
-    if (argc == 3 && string(argv[2]) == "--journal") {
-        journal();
-        return 0;
-    }
-    if (argc == 3 && string(argv[2]) == "--history") {
-        history();
-        return 0;
-    }
-    if (argc == 3 && string(argv[2]) == "--charts") {
-        charts();
-        return 0;
-    }
-    if (argc == 3 && string(argv[2]) == "--typing") {
-        typing();
+    if (argc > 2) {
+        check(argc == 4 && string(argv[2]).starts_with("--"), "Pass --MODE and a Foil benchmark plan");
+        std::ifstream file(argv[3]);
+        Json plan;
+        file >> plan;
+        string name = string(argv[2]).substr(2);
+        if (name == "typing") typing(plan.at("typing"));
+        else scroll(name, plan.at("scroll").at(name));
         return 0;
     }
     display_index();

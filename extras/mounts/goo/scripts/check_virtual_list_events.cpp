@@ -9,6 +9,7 @@ struct Fixture {
     std::vector<goo_scene::ScrollPane> panes;
     Json last;
     explicit Fixture(goo_scene::View &v){
+        v.width=v.height=320;
         v.workspace=this;
         v.workspace_step=[](void *p,const Json *event,Json *out,decltype(items)*next,decltype(panes)*scroll,goo_scene::Item*,size_t) {
             auto &f=*static_cast<Fixture*>(p);
@@ -63,6 +64,8 @@ static void check_wheel_queue()
     goo_scene::Item field{};
     field.id="doc"; field.kind="textarea"; field.enabled=field.action=true; field.w=field.h=100;
     local.items.push_back(field);
+    local.width=local.height=100;
+    local.compile_display();
     auto& doc=local.documents.mount("doc");
     doc.count=16; doc.visible=2;
     auto step=wheel_at(-.25f);
@@ -95,10 +98,36 @@ static void check_wheel_queue()
     assert(SDL_PeepEvents(&queued,1,SDL_GETEVENT,SDL_EVENT_FIRST,SDL_EVENT_LAST)==1 && queued.wheel.y==1);
 }
 
+static void check_editor_page_keys()
+{
+    goo_scene::View view;
+    Fixture sample(view);
+    view.panes.push_back({"list",{0,0,240,120},0,1000,24});
+    auto &field=view.items.emplace_back();
+    field.id="editor"; field.kind="input"; field.enabled=true; field.value="abc";
+    view.focus_on(&field);
+    view.anchor=view.caret=0;
+    SDL_Event event{};
+    event.type=SDL_EVENT_KEY_DOWN;
+    event.key.key=SDLK_PAGEDOWN;
+    bool redraw=false;
+    // The only pane is unrelated to this field.
+    assert(view.event(event,redraw) && sample.last.empty() && view.caret==0);
+    // A multiline editor inside the pane consumes the same key locally.
+    field.pane="list"; field.kind="textarea"; field.value="a\nb\nc";
+    auto &doc=view.documents.mount(field.id.c_str());
+    doc.begin(int(field.value.size()),200,false);
+    doc.visible=2;
+    for(int i=0; i<doc.length; ++i) doc.push(i,i+1,field.value[i],10,true,true,false);
+    redraw=false;
+    assert(view.event(event,redraw) && redraw && sample.last.empty() && view.caret==4);
+}
+
 int main()
 {
     assert(SDL_Init(SDL_INIT_EVENTS));
     check_wheel_queue();
+    check_editor_page_keys();
     goo_scene::View view;
     Fixture sample(view);
     auto sent=[&]{return sample.sent();};

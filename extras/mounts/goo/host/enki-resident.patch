@@ -1,0 +1,4306 @@
+diff --git a/pkg/enki/app/wisp.c b/pkg/enki/app/wisp.c
+index 5ba6195..343d63d 100644
+--- a/pkg/enki/app/wisp.c
++++ b/pkg/enki/app/wisp.c
+@@ -537,7 +537,26 @@ static bool boot_run_function(boot_ctx* ctx, pl_val fun, int argc,
+    * persistent worker pool only at this final-program boundary. */
+   ax_assume(w->exec == NULL, "boot assembly must be single-threaded");
+-  er_mt_executor* exec = er_mt_executor_new(w->sched, (er_mt_config){0});
++  er_mt_config cfg = {0};
++  const char* width = getenv("ENKI_WORKERS");
++  if (width && *width) {
++    char* end;
++    unsigned long n = strtoul(width, &end, 10);
++    if (*end || n < 1 || n > 1024) {
++      boot_emitf(2, "wisp: ENKI_WORKERS must be between 1 and 1024\n");
++      en_root_pop(w, mark);
++      w->env = old_env;
++      ctx->tmp_env_s = env_mark;
++      return false;
++    }
++    cfg.workers = (uint32_t)n;
++  }
++  er_mt_executor* exec = er_mt_executor_new(w->sched, cfg);
+   pl_thread_start_call_nf(w->t, w->tmp_v[mark], w->tmp_v[mark + 1]);
++  /* Boot environments and scratch roots stay fixed for the duration of
++   * this drive. Other adopted hosts retain synchronous callback semantics. */
++  w->t->heap->gc2_owned_roots = w->t->heap->nroots;
+   er_drive_status ds = er_mt_executor_drive(exec, w->self);
++  pl_gc_thaw(w->t->heap);
++  w->t->heap->gc2_owned_roots = 0;
+   er_mt_executor_free(exec);
+   en_root_pop(w, mark);
+diff --git a/pkg/enki/include/enki/actor.h b/pkg/enki/include/enki/actor.h
+index c835c1a..73f344e 100644
+--- a/pkg/enki/include/enki/actor.h
++++ b/pkg/enki/include/enki/actor.h
+@@ -46,5 +46,5 @@ typedef enum {
+   ER_ACTOR_RUNNABLE = 0, /* in the run queue (or not yet started) */
+   ER_ACTOR_BLOCKED,      /* parked on Recv against an empty mailbox */
+-  ER_ACTOR_HALTED,       /* (fn 0) reached normal form */
++  ER_ACTOR_HALTED,       /* normalized, or retired on an empty Recv */
+   ER_ACTOR_CRASHED, /* uncaught exception or invalid effect; never resumed */
+ } er_actor_status;
+@@ -66,4 +66,7 @@ typedef struct er_config {
+ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg);
+ void er_scheduler_free(er_scheduler* sys);
++/* Optional reclamation fence for a stopped executor. Normal run/drive
++ * returns at logical completion. Scheduler teardown fences automatically. */
++void er_scheduler_wait_cleanup(er_scheduler* sys);
+
+ /*
+@@ -78,5 +81,6 @@ pl_thread* er_actor_thread(er_actor* a);
+  * require a mutator scope (see plan/store.h). Both actors must belong to the
+  * same scheduler.
+- * Actors live until scheduler teardown; capabilities cannot outlive its scope.
++ * Host pointers remain stable until scheduler teardown. Capabilities
++ * include the creation id and cannot address a reused slot.
+  * Each minted handle closes independently; aliases of one handle close
+  * together. */
+@@ -112,5 +116,5 @@ typedef enum {
+ } er_run_reason;
+
+-/* Drive the system until nothing is runnable. */
++/* Drive to quiescence. Retired receivers no longer count as blocked. */
+ er_run_reason er_scheduler_run(er_scheduler* sys);
+
+@@ -124,17 +128,16 @@ typedef struct er_mt_config {
+  * actors on different OS threads.  er_mt_executor_drive keeps the adopted
+  * root actor on the caller thread while a persistent worker pool runs spawned
+- * actors in parallel.  The first descriptor-marked host effect permanently
+- * binds a spawned actor to its current worker.  Profiling-only op-83 work does
+- * not bind.  That worker runs no other actor; the executor replaces it in the
+- * shared pool so a blocking syscall cannot strand unrelated actors.  Finished
+- * dedicated workers are retained as spares and reused by later effectful
+- * actors.
++ * actors in parallel.  Mailbox operations (including Spawn and Recv) and
++ * profiling alone stay on the shared pool.  A potentially blocking host
++ * effect temporarily adds a replacement worker.  At the first safe point
++ * after the call, the actor can run on any shared worker again.  The
++ * returning worker stays available as a spare.  The configured width limits
++ * general workers, not the number of concurrent blocking calls.
+  *
+  * One executor may be attached to a scheduler at a time.  Its threads persist
+  * across run/drive calls and are joined by er_mt_executor_free; free the
+  * executor before the scheduler.  While it is attached, use its run/drive
+- * functions exclusively; effectful actors retain worker affinity between
+- * calls.  er_mt_executor_drive has the same adopted-root completion and
+- * abandonment contract as er_scheduler_drive.  The deterministic
++ * functions exclusively.  er_mt_executor_drive has the same adopted-root
++ * completion and abandonment contract as er_scheduler_drive.  The deterministic
+  * er_scheduler_run / er_scheduler_drive paths remain the replay-capable
+  * reference executor after the MT executor is freed; record/replay mode is
+@@ -163,4 +166,24 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root);
+ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload);
+
++#ifndef ENKI_WASM
++/* Host-driven live session. Run spawned actors across idle periods until
++ * free, sleeping on the shared queue between injections. Do not mix with
++ * run/drive. Free joins active slices, it does not drain outstanding jobs.
++ * Stop producers and finish any required replies before freeing. */
++void er_mt_executor_listen(er_mt_executor* ex);
++
++/* One passive adopted endpoint per consumer. Never drive it, run its thread,
++ * or consume the fd yourself. Watch returns a borrowed pollable fd (-1 on
++ * failure). A nonempty mailbox stays readable. Drain with take. Each take
++ * keeps its payload rooted until release, the next successful take or
++ * unwatch. The host receives immutable data only, no transferred handles.
++ * One consumer serializes these calls and stops before scheduler teardown.
++ * Unwatch detaches the fd but leaves unread messages queued. */
++int er_mailbox_watch(er_actor* endpoint);
++bool er_mailbox_take(er_actor* endpoint, pl_val* out);
++void er_mailbox_release(er_actor* endpoint);
++void er_mailbox_unwatch(er_actor* endpoint);
++#endif
++
+ /* Live HTTP transfers (op 83 Fetch) registered on this scheduler. */
+ size_t er_http_inflight_count(const er_scheduler* sys);
+@@ -168,8 +191,10 @@ size_t er_http_inflight_count(const er_scheduler* sys);
+ er_actor_status er_actor_state(const er_actor* a);
+ uint64_t er_actor_id(const er_actor* a);
+-/* Creation-ordered lookup (spawn order defines ids); NULL if unknown. */
++/* Cold host lookup by monotonic creation id. NULL if unknown. A returned
++ * record remains stable until scheduler teardown. Looking up a recycled
++ * child materializes its halted zero result and retains that record. */
+ er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id);
+-/* Normal-form result of a HALTED actor (the reference discards it; we
+- * keep the heap until er_scheduler_free so embedders/tests can read). */
++/* Normal-form result of a HALTED actor, zero for a cancelled actor.
++ * A closed scope makes parked receivers appear halted before reclamation. */
+ pl_val er_actor_result(er_actor* a);
+
+diff --git a/pkg/enki/src/actor.c b/pkg/enki/src/actor.c
+index db93f04..76000d1 100644
+--- a/pkg/enki/src/actor.c
++++ b/pkg/enki/src/actor.c
+@@ -11,4 +11,7 @@
+ #include <pthread.h>
+ #include <unistd.h>
++#include <fcntl.h>
++#include <poll.h>
++#include "axsys/fd.h"
+ #endif
+
+@@ -95,5 +98,202 @@ void er_http_teardown(er_scheduler* sys) {
+ #endif
+
+-/* ── Construction ──────────────────────────────────────────────────────── */
++/* Host mailbox readiness and asynchronous waits. */
++
++#ifndef ENKI_WASM
++/* One byte represents the nonempty state of this FIFO. Only the empty
++ * transition removes it. No application callbacks under the queue lock. */
++static void er_signal_mail(er_actor* a) {
++  if (a->ready[1] < 0)
++    return;
++  ssize_t n;
++  do {
++    n = write(a->ready[1], "!", 1);
++  } while (n < 0 && errno == EINTR);
++  ax_assume(n == 1, "mailbox readiness write");
++}
++
++int er_mailbox_watch(er_actor* a) {
++  if (!a || !a->adopted)
++    return -1;
++  pthread_mutex_lock(&a->sys->mu);
++  if (a->ready[0] < 0) {
++    int p[2];
++    if (pipe(p) == 0) {
++      if (fcntl(p[0], F_SETFD, FD_CLOEXEC) < 0 ||
++          fcntl(p[1], F_SETFD, FD_CLOEXEC) < 0 ||
++          fcntl(p[0], F_SETFL, O_NONBLOCK) < 0 ||
++          fcntl(p[1], F_SETFL, O_NONBLOCK) < 0) {
++        close(p[0]);
++        close(p[1]);
++      } else {
++        a->ready[0] = p[0];
++        a->ready[1] = p[1];
++        if (a->mbox_head)
++          er_signal_mail(a);
++      }
++    }
++  }
++  int fd = a->ready[0];
++  pthread_mutex_unlock(&a->sys->mu);
++  return fd;
++}
++
++bool er_mailbox_take(er_actor* a, pl_val* out) {
++  if (!a || !a->adopted || !out)
++    return false;
++  er_scheduler* sys = a->sys;
++  pl_store_mutator_enter(sys->store);
++  pthread_mutex_lock(&sys->mu);
++  er_msg* m = a->ready[0] < 0 ? NULL : a->mbox_head;
++  bool ok = m != NULL;
++  if (ok) {
++    /* Transfer the GC2 root before unlinking. No access to a sender heap. */
++    *out = a->result = m->payload;
++    a->mbox_head = m->next;
++    if (!a->mbox_head) {
++      a->mbox_tail = NULL;
++      char token;
++      ssize_t n;
++      do {
++        n = read(a->ready[0], &token, 1);
++      } while (n < 0 && errno == EINTR);
++      ax_assume(n == 1, "mailbox readiness read");
++    }
++    free(m);
++  }
++  pthread_mutex_unlock(&sys->mu);
++  pl_store_mutator_leave(sys->store);
++  return ok;
++}
++
++void er_mailbox_release(er_actor* a) {
++  if (!a || !a->adopted)
++    return;
++  pthread_mutex_lock(&a->sys->mu);
++  a->result = 0;
++  pthread_mutex_unlock(&a->sys->mu);
++}
++
++void er_mailbox_unwatch(er_actor* a) {
++  if (!a || !a->adopted)
++    return;
++  pthread_mutex_lock(&a->sys->mu);
++  a->result = 0;
++  if (a->ready[0] >= 0) {
++    close(a->ready[0]);
++    close(a->ready[1]);
++    a->ready[0] = a->ready[1] = -1;
++  }
++  pthread_mutex_unlock(&a->sys->mu);
++}
++#endif
++
++#ifndef ENKI_WASM
++/* One pending read interest or deadline per suspended actor. The pump
++ * owns removal. A concurrent send only appends mail, so a poll snapshot
++ * stays valid across the unlocked wait. */
++typedef struct er_wait {
++  er_actor* actor;
++  struct er_wait* next;
++  uint64_t deadline;
++  size_t handle;
++  int fd;
++  bool until;
++} er_wait;
++
++static uint64_t er_now_ns(void) {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
++}
++
++static void er_wait_free(er_wait* w) {
++  if (w->fd >= 0)
++    (void)ax_fd_release(w->handle);
++  free(w);
++}
++
++static bool er_wait_pump(er_scheduler* sys, bool locked, bool idle) {
++  er_wait* first = sys->waits;
++  if (!first || sys->polling)
++    return false;
++  uint64_t now = er_now_ns();
++  if (!idle && sys->polled_ms == now / 1000000)
++    return false;
++  sys->polled_ms = now / 1000000;
++  sys->polling = true;
++  size_t count = 0;
++  /* Bound the time until a concurrent injection is noticed. */
++  uint64_t timeout = idle ? 4000000 : 0;
++  for (er_wait* w = first; w; w = w->next) {
++    count++;
++    if (w->actor->mbox_head || w->deadline <= now)
++      timeout = 0;
++    else if (w->deadline - now < timeout)
++      timeout = w->deadline - now;
++  }
++  struct pollfd* fds = calloc(count, sizeof(*fds));
++  ax_assume(fds, "oom");
++  size_t i = 0;
++  for (er_wait* w = first; w; w = w->next)
++    fds[i++] = (struct pollfd){.fd = w->fd, .events = POLLIN};
++  if (timeout) {
++    if (locked)
++      pthread_mutex_unlock(&sys->mu);
++    pl_store_mutator_park(sys->store);
++  }
++#ifdef __linux__
++  struct timespec delay = {.tv_nsec = (long)timeout};
++  int rc = ppoll(fds, count, &delay, NULL);
++#else
++  int rc = poll(fds, count, (int)((timeout + 999999) / 1000000));
++#endif
++  if (timeout) {
++    pl_store_mutator_unpark(sys->store);
++    if (locked)
++      pthread_mutex_lock(&sys->mu);
++  }
++  now = er_now_ns();
++  er_wait** link = &sys->waits;
++  while (*link != first)
++    link = &(*link)->next;
++  for (i = 0; i < count; i++) {
++    er_wait* w = *link;
++    er_actor* a = w->actor;
++    int events = rc > 0 ? fds[i].revents : 0;
++    if (!a->mbox_head && !events && now < w->deadline) {
++      link = &w->next;
++      continue;
++    }
++    *link = w->next;
++    a->wait = NULL;
++    pl_val result = a->mbox_head        ? 2
++                    : events & POLLNVAL ? 3
++                    : events            ? 1
++                                        : 0;
++    if (w->until)
++      result = a->mbox_head ? 0 : now;
++    pl_thread_deposit(a->t, result);
++    a->status = ER_ACTOR_RUNNABLE;
++    er_enqueue(a);
++    er_wait_free(w);
++  }
++  free(fds);
++  sys->polling = false;
++  return true;
++}
++#else
++#define er_wait_pump(sys, locked, idle) false
++#endif
++
++/* Native reclamation can finish on the sweeper even with a serial
++ * executor. Never enter the store or wait for a GC loan with pool_mu. */
++#ifndef ENKI_WASM
++#define ER_POOL_LOCK(sys) pthread_mutex_lock(&(sys)->pool_mu)
++#define ER_POOL_UNLOCK(sys) pthread_mutex_unlock(&(sys)->pool_mu)
++#else
++#define ER_POOL_LOCK(sys) ((void)0)
++#define ER_POOL_UNLOCK(sys) ((void)0)
++#endif
+
+ /* Mailboxes outlive actor slices and are strong GC2 roots. The collector
+@@ -104,10 +304,15 @@ static void er_gc2_roots(pl_root_visit visit, void* ctx, void* source) {
+   pthread_mutex_lock(&sys->mu);
+ #endif
+-  for (er_actor* a = sys->all_head; a; a = a->all_next) {
++  ER_POOL_LOCK(sys);
++  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
++    er_actor* a = sys->actors[i];
++    if (i + 16 < ax_arrlen(sys->actors))
++      __builtin_prefetch(&sys->actors[i + 16]->mbox_head);
+     for (er_msg* m = a->mbox_head; m; m = m->next)
+-      visit(&m->payload, ctx);
+-    if (a->reaped)
+-      visit(&a->result, ctx);
++      pl_visit_owned(visit, ctx, a, &m->payload);
++    if (a->reaped || a->adopted)
++      pl_visit_owned(visit, ctx, a, &a->result);
+   }
++  ER_POOL_UNLOCK(sys);
+ #ifndef ENKI_WASM
+   pthread_mutex_unlock(&sys->mu);
+@@ -122,4 +327,6 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
+   ax_assume(pthread_mutex_init(&sys->mu, NULL) == 0, "pthread_mutex_init");
+   ax_assume(pthread_cond_init(&sys->cv, NULL) == 0, "pthread_cond_init");
++  ax_assume(pthread_mutex_init(&sys->pool_mu, NULL) == 0, "pool mutex");
++  ax_assume(pthread_cond_init(&sys->pool_cv, NULL) == 0, "pool condition");
+ #endif
+   static uint64_t next_scope;
+@@ -149,4 +356,15 @@ er_scheduler* er_scheduler_new(pl_store* store, er_config cfg) {
+       sys->cfg.heap_cells = ER_DEFAULT_HEAP_CELLS;
+   }
++  if (sys->cfg.heap_cells < PL_HEAP_MIN_CELLS)
++    sys->cfg.heap_cells = PL_HEAP_MIN_CELLS;
++#if defined(__linux__) && !defined(ENKI_WASM)
++  /* Bound idle address space to 32 MiB per scheduler. */
++  if (sys->cfg.heap_cells <= ER_DEFAULT_HEAP_CELLS) {
++    long page = sysconf(_SC_PAGESIZE);
++    size_t bytes = sizeof(pl_cell) * sys->cfg.heap_cells;
++    if (page > 0 && bytes % (size_t)page == 0)
++      sys->spare_slots = (32u << 20) / (2 * bytes);
++  }
++#endif
+   ax_assume(sys->cfg.quantum >= 2, "er_scheduler_new: quantum must be >= 2");
+   ax_assume(sys->cfg.root_quantum >= 2,
+@@ -161,10 +379,48 @@ static void er_actor_roots(pl_root_visit visit, void* gc_ctx, void* ctx) {
+ }
+
+-static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
+-                             bool adopted) {
+-  er_actor* a = calloc(1, sizeof(*a));
+-  ax_assume(a != NULL, "oom");
++/* A zero result needs no stored value. Keep addressable host actors,
++ * observable results and active scope owners. Slot reuse happens only
++ * during registration, serialized with capability resolution. */
++static void er_recycle_actor(er_scheduler* sys, er_actor* a) {
++  if (a->observed || a->result)
++    return;
++  if (a->owned) {
++    a->owned->owner_finished = true;
++    return;
++  }
++  sys->actors[a->index] = sys->actors[ax_arrlen(sys->actors) - 1];
++  sys->actors[a->index]->index = a->index;
++  (void)ax_arrpop(sys->actors);
++  a->qnext = sys->vacant;
++  sys->vacant = a;
++}
++
++static er_actor* er_record(er_scheduler* sys, uint64_t id, bool reuse) {
++  er_actor* a = reuse && !sys->tracing ? sys->vacant : NULL;
++  if (a) {
++    sys->vacant = a->qnext;
++    *a = (er_actor){0};
++  } else {
++    a = calloc(1, sizeof(*a));
++    ax_assume(a != NULL, "oom");
++  }
+   a->sys = sys;
+-  a->id = sys->next_id++;
++  a->id = id;
++#ifndef ENKI_WASM
++  a->ready[0] = a->ready[1] = -1;
++#endif
++  a->index = ax_arrlenu(sys->actors);
++  ax_arrpush(sys->actors, a);
++  return a;
++}
++
++static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
++                             bool adopted, er_actor* parent) {
++  ER_POOL_LOCK(sys);
++  ax_assume(sys->next_id != UINT64_MAX, "actor ids exhausted");
++  er_actor* a = er_record(sys, sys->next_id++, true);
++  a->observed = parent == NULL;
++  a->parent = parent ? parent->id + 1 : 0;
++  ER_POOL_UNLOCK(sys);
+   a->heap = heap;
+   a->t = t;
+@@ -177,14 +433,39 @@ static er_actor* er_register(er_scheduler* sys, pl_heap* heap, pl_thread* t,
+   pl_gc_add_root_source(heap, er_actor_roots, a);
+   a->self_handle = er_actor_handle(a, a);
+-  if (sys->all_tail != NULL)
+-    sys->all_tail->all_next = a;
+-  else
+-    sys->all_head = a;
+-  sys->all_tail = a;
++  if (!adopted)
++    heap->gc2_owned_roots = 2;
+   return a;
+ }
+
+-er_actor* er_scheduler_actor(er_scheduler* sys) {
+-  pl_heap* heap = pl_heap_new(sys->cfg.heap_cells, sys->store);
++static size_t er_reserve_spares(er_scheduler* sys, size_t n) {
++  ER_POOL_LOCK(sys);
++  if (n > sys->spare_slots)
++    n = sys->spare_slots;
++  sys->spare_slots -= n;
++  ER_POOL_UNLOCK(sys);
++  return n;
++}
++
++static void er_return_spares(er_scheduler* sys, pl_heap** heaps, size_t kept,
++                             size_t reserved) {
++  ER_POOL_LOCK(sys);
++  sys->spare_slots += reserved - kept;
++  for (size_t i = 0; i < kept; i++)
++    ax_arrpush(sys->spare_heaps, heaps[i]);
++  ER_POOL_UNLOCK(sys);
++}
++
++static er_actor* er_spawn(er_scheduler* sys, er_actor* parent) {
++  pl_heap* heap = NULL;
++  ER_POOL_LOCK(sys);
++  if (ax_arrlen(sys->spare_heaps)) {
++    heap = ax_arrpop(sys->spare_heaps);
++    sys->spare_slots++;
++  }
++  ER_POOL_UNLOCK(sys);
++  if (heap)
++    pl_heap_attach(heap, sys->store);
++  else
++    heap = pl_heap_new(sys->cfg.heap_cells, sys->store);
+   pl_thread* t = pl_thread_new(heap);
+   t->rplan_f = true; /* actors exist to perform effects */
+@@ -192,5 +473,9 @@ er_actor* er_scheduler_actor(er_scheduler* sys) {
+   t->rplan_file_mounts = sys->cfg.file_mounts;
+   pl_thread_set_host_scope(t, (void*)sys->cfg.file_root_c);
+-  return er_register(sys, heap, t, false);
++  return er_register(sys, heap, t, false, parent);
++}
++
++er_actor* er_scheduler_actor(er_scheduler* sys) {
++  return er_spawn(sys, NULL);
+ }
+
+@@ -198,5 +483,25 @@ er_actor* er_scheduler_adopt(er_scheduler* sys, pl_thread* t) {
+   ax_assume(pl_heap_store(t->heap) == sys->store,
+             "er_scheduler_adopt: thread heap is not on the system store");
+-  return er_register(sys, t->heap, t, true);
++  return er_register(sys, t->heap, t, true, NULL);
++}
++
++static void er_dispose_scope(er_scope* scope);
++
++void er_scheduler_wait_cleanup(er_scheduler* sys) {
++#ifndef ENKI_WASM
++  ER_POOL_LOCK(sys);
++  if (sys->pending) {
++    pl_store_mutator_blocking(sys->store);
++    while (sys->pending)
++      pthread_cond_wait(&sys->pool_cv, &sys->pool_mu);
++  }
++  ER_POOL_UNLOCK(sys);
++#else
++  while (sys->retired) {
++    er_scope* scope = sys->retired;
++    sys->retired = scope->next;
++    er_dispose_scope(scope);
++  }
++#endif
+ }
+
+@@ -206,9 +511,16 @@ void er_scheduler_free(er_scheduler* sys) {
+   ax_assume(sys->mt == NULL,
+             "er_scheduler_free: free the MT executor before the scheduler");
++  er_scheduler_wait_cleanup(sys);
+   pl_store_mutator_enter(sys->store);
+   pl_store_gc_del_roots(sys->store, er_gc2_roots, sys);
+   er_http_teardown(sys); /* before the actors: transfers reference them */
+-  for (er_actor* a = sys->all_head; a != NULL;) {
+-    er_actor* next = a->all_next;
++  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
++    er_actor* a = sys->actors[i];
++#ifndef ENKI_WASM
++    if (a->ready[0] >= 0)
++      er_mailbox_unwatch(a);
++    if (a->wait)
++      er_wait_free(a->wait);
++#endif
+     for (er_msg* m = a->mbox_head; m != NULL;) {
+       er_msg* mn = m->next;
+@@ -226,8 +538,19 @@ void er_scheduler_free(er_scheduler* sys) {
+       }
+     }
++    free(a->owned);
+     free(a);
+-    a = next;
+   }
++  ax_arrfree(sys->actors);
++  while (sys->vacant) {
++    er_actor* a = sys->vacant;
++    sys->vacant = a->qnext;
++    free(a);
++  }
++  while (ax_arrlen(sys->spare_heaps))
++    pl_heap_free(ax_arrpop(sys->spare_heaps));
++  ax_arrfree(sys->spare_heaps);
+ #ifndef ENKI_WASM
++  pthread_cond_destroy(&sys->pool_cv);
++  pthread_mutex_destroy(&sys->pool_mu);
+   pthread_cond_destroy(&sys->cv);
+   pthread_mutex_destroy(&sys->mu);
+@@ -239,10 +562,20 @@ void er_scheduler_free(er_scheduler* sys) {
+ /* ── Small accessors ───────────────────────────────────────────────────── */
+
++static bool er_cancelled(const er_actor* a) {
++  return a->cancelled ||
++         (a->source && (!a->source->owned ||
++                        a->source->owned->ticket != a->joined));
++}
++
++static bool er_retired(const er_actor* a) {
++  return a->receiving && er_cancelled(a);
++}
++
+ pl_thread* er_actor_thread(er_actor* a) {
+-  return a->t;
++  return er_retired(a) ? NULL : a->t;
+ }
+
+ er_actor_status er_actor_state(const er_actor* a) {
+-  return a->status;
++  return er_retired(a) ? ER_ACTOR_HALTED : a->status;
+ }
+
+@@ -252,11 +585,28 @@ uint64_t er_actor_id(const er_actor* a) {
+
+ er_actor* er_scheduler_actor_by_id(er_scheduler* sys, uint64_t id) {
+-  for (er_actor* a = sys->all_head; a != NULL; a = a->all_next)
+-    if (a->id == id)
+-      return a;
+-  return NULL;
++  ER_POOL_LOCK(sys);
++  er_actor* a = NULL;
++  if (id < sys->next_id) {
++    /* Lookup is a cold host operation. The only missing ids are finished
++     * zero-result children. Materialize their public state on demand. */
++    for (size_t i = 0; i < ax_arrlenu(sys->actors); i++)
++      if (sys->actors[i]->id == id) {
++        a = sys->actors[i];
++        break;
++      }
++    if (!a) {
++      a = er_record(sys, id, false);
++      a->status = ER_ACTOR_HALTED;
++      a->reaped = true;
++    }
++    a->observed = true;
++  }
++  ER_POOL_UNLOCK(sys);
++  return a;
+ }
+
+ pl_val er_actor_result(er_actor* a) {
++  if (er_retired(a))
++    return 0;
+   ax_assume(a->status == ER_ACTOR_HALTED, "er_actor_result: not halted");
+   return a->reaped ? a->result : pl_thread_result(a->t);
+@@ -272,19 +622,11 @@ static bool er_trace(void) {
+ }
+
++static void er_lend_heap(er_actor* a) {
++  if (a->heap->gc2_owned_roots == a->heap->nroots)
++    pl_gc_freeze(a->heap);
++}
++
+ void er_enqueue(er_actor* a) {
+-#ifndef ENKI_WASM
+-  if (a->owner != NULL) {
+-    if (er_trace())
+-      fprintf(stderr, "[trace] wake-bound actor=%llu\n",
+-              (unsigned long long)a->id);
+-    ax_assume(a->qnext == NULL, "er_enqueue: bound actor is globally queued");
+-    if (!a->owner->ready) {
+-      a->owner->ready = true;
+-      a->owner->ex->ready_bound++;
+-    }
+-    pthread_cond_signal(&a->owner->cv);
+-    return;
+-  }
+-#endif
++  er_lend_heap(a);
+   if (er_trace())
+     fprintf(stderr, "[trace] enqueue actor=%llu\n", (unsigned long long)a->id);
+@@ -357,10 +699,10 @@ static const char er_handle_type;
+ typedef struct er_capability {
+   uint64_t scope;
+-  er_actor* target; /* NULL after CloseHandle */
++  er_ref target; /* NULL slot after CloseHandle */
+ } er_capability;
+
+ pl_val er_actor_handle(er_actor* owner, er_actor* target) {
+   ax_assume(owner->sys == target->sys, "capability crosses scheduler scopes");
+-  er_capability cap = {.scope = owner->sys->scope, .target = target};
++  er_capability cap = {.scope = owner->sys->scope, .target = {target, target->id}};
+   pl_thread* t = owner->t;
+   return pl_mk_wormhole(t, &er_handle_type, &cap, sizeof(cap));
+@@ -378,7 +720,13 @@ static er_capability* er_handle_cap(er_actor* a, pl_val h) {
+ }
+
++/* Resolve under scheduler ownership. A closed wrapper is invalid, while
++ * a valid wrapper for a finished actor still names a silent mailbox. */
++static er_actor* er_resolve(er_ref ref) {
++  return ref.slot && ref.slot->id == ref.id ? ref.slot : NULL;
++}
++
+ static er_actor* er_handle_get(er_actor* a, pl_val h) {
+   er_capability* cap = er_handle_cap(a, h);
+-  return cap == NULL ? NULL : cap->target;
++  return cap ? er_resolve(cap->target) : NULL;
+ }
+
+@@ -444,8 +792,29 @@ static bool er_pin_payload(er_actor* a, pl_val v, pl_val* out) {
+ static void er_recv_ready(er_actor* a);
+
++static void er_link_parked(er_actor* a) {
++  er_scope* scope = a->source->owned;
++  a->scope_link = &scope->members;
++  a->scope_next = scope->members;
++  if (scope->members)
++    scope->members->scope_link = &a->scope_next;
++  scope->members = a;
++}
++
++static void er_unlink_parked(er_actor* a) {
++  if (!a->scope_link)
++    return;
++  *a->scope_link = a->scope_next;
++  if (a->scope_next)
++    a->scope_next->scope_link = a->scope_link;
++  a->scope_link = NULL;
++  a->scope_next = NULL;
++}
++
+ /* Append to the mailbox; wake the receiver if it is parked on Recv. */
+ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
+-                       er_actor* const* caps) {
+-  er_msg* m = malloc(sizeof(er_msg) + (size_t)ncaps * sizeof(er_actor*));
++                       const er_ref* caps) {
++  if (er_cancelled(to) || to->reaped)
++    return;
++  er_msg* m = malloc(sizeof(er_msg) + (size_t)ncaps * sizeof(er_ref));
+   ax_assume(m != NULL, "oom");
+   m->payload = payload;
+@@ -454,8 +823,7 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
+   for (uint32_t i = 0; i < ncaps; i++)
+     m->caps[i] = caps[i];
+-  if (to->reaped) { /* nobody will ever read it: do not let it accumulate */
+-    free(m);
+-    return;
+-  }
++#ifndef ENKI_WASM
++  bool empty = to->mbox_head == NULL;
++#endif
+   if (to->mbox_tail != NULL)
+     to->mbox_tail->next = m;
+@@ -463,4 +831,10 @@ static void er_deliver(er_actor* to, pl_val payload, uint32_t ncaps,
+     to->mbox_head = m;
+   to->mbox_tail = m;
++#ifndef ENKI_WASM
++  if (empty)
++    er_signal_mail(to);
++  if (to->wait)
++    return; /* mail interrupts Await but is consumed only by Recv */
++#endif
+   /* an http-parked actor is not waiting on Recv; its mail just queues */
+   if (to->status == ER_ACTOR_BLOCKED && to->http == NULL)
+@@ -476,4 +850,7 @@ static void er_recv_ready(er_actor* a) {
+   er_msg* m = a->mbox_head;
+   ax_assume(m != NULL, "er_recv_ready: empty mailbox");
++  er_unlink_parked(a);
++  a->receiving = false;
++  pl_gc_thaw(a->heap);
+   a->mbox_head = m->next;
+   if (a->mbox_head == NULL)
+@@ -512,5 +889,26 @@ static void er_recv_ready(er_actor* a) {
+ /* ── Coordination-effect service ───────────────────────────────────────── */
+
++static void er_leave_scope(er_actor* a) {
++  if (!a->source)
++    return;
++  a->cancelled = er_cancelled(a);
++  if (!a->cancelled) {
++    er_unlink_parked(a);
++    er_actor* owner = a->source;
++    if (--owner->owned->enrolled == 0) {
++      ER_POOL_LOCK(a->sys);
++      bool finished = owner->owned->owner_finished;
++      free(owner->owned);
++      owner->owned = NULL;
++      if (finished)
++        er_recycle_actor(a->sys, owner);
++      ER_POOL_UNLOCK(a->sys);
++    }
++  }
++  a->source = NULL;
++}
++
+ static void er_crash(er_actor* a) {
++  er_leave_scope(a);
+   a->status = ER_ACTOR_CRASHED; /* never resumed */
+ }
+@@ -526,5 +924,5 @@ void er_crash_msg(er_actor* a, const char* msg) {
+ /* The machine has already evaluated the row spine and each capability at
+  * depth zero, allowing suspension. Unwrap only; no nested forcing here. */
+-static int64_t er_load_caps(er_actor* a, size_t capslot, er_actor*** out) {
++static int64_t er_load_caps(er_actor* a, size_t capslot, er_ref** out) {
+   *out = NULL;
+   pl_cell* row = pl_as(PL_TAG_APP, a->t->vstack[capslot]);
+@@ -532,13 +930,13 @@ static int64_t er_load_caps(er_actor* a, size_t capslot, er_actor*** out) {
+     return 0;
+   uint32_t n = pl_app_n(row);
+-  er_actor** caps = malloc((size_t)n * sizeof(er_actor*));
++  er_ref* caps = malloc((size_t)n * sizeof(*caps));
+   ax_assume(caps != NULL, "oom");
+   for (uint32_t i = 0; i < n; i++) {
+-    er_actor* target = er_handle_get(a, pl_app_args(row)[i]);
+-    if (target == NULL) {
++    er_capability* cap = er_handle_cap(a, pl_app_args(row)[i]);
++    if (!cap || !cap->target.slot) {
+       free(caps);
+       return -1;
+     }
+-    caps[i] = target;
++    caps[i] = cap->target;
+   }
+   *out = caps;
+@@ -547,10 +945,11 @@ static int64_t er_load_caps(er_actor* a, size_t capslot, er_actor*** out) {
+
+ /* An MT service begins under the scheduler mutex so it can mutate actor and
+- * queue state.  Actor-private evaluation/store work may block, though, and
+- * the actor already owns this worker; drop the global mutex around that work
+- * so the replacement pool can keep scheduling unrelated actors. */
++ * queue state.  Drop the mutex around private store work and blocking host
++ * calls so other workers can keep scheduling unrelated actors. Only an
++ * actual host wait should defer GC. In-memory snapshots can drain while
++ * the collector waits for the enclosing mutator scope to finish. */
+ static void er_service_unlock(er_scheduler* sys, bool locked) {
+-  pl_store_mutator_blocking(sys->store);
+ #ifdef ENKI_WASM
++  AX_UNUSED(sys);
+   AX_UNUSED(locked);
+ #else
+@@ -582,4 +981,87 @@ static void er_service_relock(er_scheduler* sys, bool locked) {
+ }
+
++static void er_reap(er_scheduler* sys, er_actor* a, bool locked, bool stopped);
++
++/* One scope being drained, one ready. Apply pressure before opening a
++ * new scope and check again at the cut for concurrent producers. No
++ * scheduler or GC lock is held while the sweep thread catches up. */
++static void er_retirement_room(er_scheduler* sys, bool locked) {
++#ifndef ENKI_WASM
++  enum { limit = 2 };
++  ER_POOL_LOCK(sys);
++  while (sys->pending >= limit) {
++    ER_POOL_UNLOCK(sys);
++    er_service_unlock(sys, locked);
++    pl_store_mutator_park(sys->store);
++    ER_POOL_LOCK(sys);
++    while (sys->pending >= limit)
++      pthread_cond_wait(&sys->pool_cv, &sys->pool_mu);
++    ER_POOL_UNLOCK(sys);
++    pl_store_mutator_unpark(sys->store);
++    er_service_relock(sys, locked);
++    ER_POOL_LOCK(sys);
++  }
++  ER_POOL_UNLOCK(sys);
++#else
++  AX_UNUSED(sys);
++  AX_UNUSED(locked);
++#endif
++}
++
++static pl_val er_join_scope(er_actor* parent, er_actor* owner, er_actor* child) {
++  if (!owner || !child || child->parent != parent->id + 1 || child == owner ||
++      child->source || child->cancelled || child->reaped ||
++      child->status == ER_ACTOR_CRASHED || er_cancelled(owner) || owner->reaped ||
++      owner->status == ER_ACTOR_CRASHED)
++    return 0;
++  if (!owner->owned) {
++    owner->owned = calloc(1, sizeof(er_scope));
++    ax_assume(owner->owned != NULL, "oom");
++  }
++  er_scope* scope = owner->owned;
++  if (!scope->enrolled) {
++    ax_assume(owner->sys->next_ticket < PL_NAT63_MAX, "scope tickets exhausted");
++    scope->ticket = ++owner->sys->next_ticket;
++  }
++  scope->enrolled++;
++  child->source = owner;
++  child->joined = scope->ticket;
++  if (child->receiving)
++    er_link_parked(child);
++  return scope->ticket;
++}
++
++#ifndef ENKI_WASM
++static void er_dispose_batch(pl_retirement* batch) {
++  er_dispose_scope((er_scope*)batch);
++}
++#endif
++
++/* After the cut nobody can deliver to, unlink, or execute a parked member.
++ * The sweeper takes the entire list. Live members own their current slice. */
++static pl_val er_cancel_scope(er_actor* owner) {
++  er_scope* scope = owner->owned;
++  if (!scope || !scope->enrolled)
++    return 0;
++  er_scheduler* sys = owner->sys;
++  pl_val ticket = scope->ticket;
++  owner->owned = NULL;
++  if (!scope->members) {
++    free(scope);
++    return ticket;
++  }
++#ifndef ENKI_WASM
++  ER_POOL_LOCK(sys);
++  sys->pending++;
++  ER_POOL_UNLOCK(sys);
++  scope->batch.dispose = er_dispose_batch;
++  pl_store_retire(sys->store, &scope->batch);
++#else
++  scope->next = sys->retired;
++  sys->retired = scope;
++#endif
++  return ticket;
++}
++
+ /* Service the request parked by PL_RUN_BLOCKED.  The request spine and
+  * its args live in the actor's heap: every arg used across a reserve or
+@@ -594,4 +1076,148 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+   pl_val* args = pl_app_args(p);
+
++  if (er_op_is(name, "ActorTrace")) {
++    ax_assume(argc == 2, "ActorTrace arity");
++    er_actor* left = er_handle_get(a, args[0]);
++    er_actor* right = er_handle_get(a, args[1]);
++    if (sys->mode != ER_MODE_LIVE || !left || !right) {
++      er_crash_msg(a, "ActorTrace requires two live capabilities");
++      return;
++    }
++    /* The tracer compares slot addresses across the unlocked handshake. */
++    sys->tracing++;
++    er_service_unlock(sys, locked);
++    pl_store_mutator_park(sys->store);
++    pl_retention report;
++    bool ok = pl_store_retention(sys->store, left, right, &report);
++    pl_store_mutator_unpark(sys->store);
++    er_service_relock(sys, locked);
++    sys->tracing--;
++    if (!ok) {
++      pl_thread_deposit(t, 0);
++    } else {
++      pl_val fields[32 + 128];
++      for (unsigned i = 0; i < 32; i++)
++        fields[i] = report.bytes[i];
++      for (unsigned i = 0; i < 128; i++)
++        fields[32 + i] = report.sources[i];
++      enum { count = sizeof(fields) / sizeof(fields[0]) };
++      pl_gc_reserve(t, PL_APP_CELLS(count));
++      PL_GC_FORBID(t);
++      pl_val result = pl_mk_app_from(t, 0, count, fields);
++      PL_GC_ALLOW(t);
++      pl_thread_deposit(t, result);
++    }
++    a->status = ER_ACTOR_RUNNABLE;
++    er_enqueue(a);
++    return;
++  }
++  if (er_op_is(name, "ActorTrim")) {
++    ax_assume(argc == 1, "ActorTrim arity");
++    if (sys->mode != ER_MODE_LIVE) {
++      er_crash_msg(a, "ActorTrim requires live mode");
++      return;
++    }
++    size_t before = (a->heap->free - a->heap->from) * sizeof(pl_cell);
++    if (pl_is_nat63(args[0]) && before > args[0]) {
++      er_service_unlock(sys, locked);
++      pl_gc_trim(t);
++      er_service_relock(sys, locked);
++    }
++    size_t after = (a->heap->free - a->heap->from) * sizeof(pl_cell);
++    pl_thread_deposit(t, before > after ? before - after : 0);
++    a->status = ER_ACTOR_RUNNABLE;
++    er_enqueue(a);
++    return;
++  }
++  if (er_op_is(name, "ActorStats")) {
++    /* Observations are local to this live process. Replay has no workers
++     * or matching collection schedule, so refuse a nondeterministic read. */
++    if (sys->mode != ER_MODE_LIVE) {
++      er_crash_msg(a, "ActorStats requires live mode");
++      return;
++    }
++    size_t threads = 0;
++    if (sys->mt)
++      for (er_mt_worker* w = sys->mt->worker_head; w; w = w->next)
++        threads++;
++    pl_gc2_stats gc = pl_store_gc_stats(sys->store);
++    size_t n = 0;
++    for (er_msg* m = a->mbox_head; m; m = m->next)
++      n++;
++    pl_val fields[] = {a->id,
++                       a->slices,
++                       n,
++                       (size_t)(a->heap->free - a->heap->from) *
++                           sizeof(pl_cell),
++                       gc.collections,
++                       gc.live_bytes,
++                       sys->mt ? sys->mt->workers : 0,
++                       threads,
++                       gc.allocated_total,
++                       gc.reclaimed_bytes,
++                       gc.pause_ns,
++                       gc.max_pause_ns,
++                       gc.trace_ns,
++                       gc.cycle_ns,
++                       gc.pending_spans,
++                       gc.verified,
++                       gc.excess_bytes,
++                       gc.remembered_hits,
++                       gc.reserve_hits,
++                       gc.young_collections,
++                       gc.allocated_bytes,
++                       gc.external_bytes,
++                       gc.span_bytes,
++                       gc.capacity_bytes,
++                       gc.sweeping,
++                       a->heap->gc1_cycles};
++    enum { count = sizeof(fields) / sizeof(fields[0]) };
++    pl_gc_reserve(t, PL_APP_CELLS(count));
++    PL_GC_FORBID(t);
++    pl_val stats = pl_mk_app_from(t, 0, count, fields);
++    PL_GC_ALLOW(t);
++    pl_thread_deposit(t, stats);
++    a->status = ER_ACTOR_RUNNABLE;
++    er_enqueue(a);
++    return;
++  }
++  bool until = er_op_is(name, "Until");
++  if (until || er_op_is(name, "Await")) {
++#ifndef ENKI_WASM
++    /* Until takes an absolute monotonic deadline. Mail interrupts either
++     * wait without being consumed. Only live execution observes the clock. */
++    uint64_t key = until ? 0 : pl_nat_u64_clamp(args[0]);
++    int fd = -1;
++    if (sys->mode == ER_MODE_LIVE && !a->mbox_head &&
++        (!key ||
++         (key <= AX_FD_MAX && ax_fd_acquire((size_t)key - 1, &fd) == 0))) {
++      uint64_t now = er_now_ns();
++      uint64_t deadline = pl_nat_u64_clamp(args[until ? 0 : 1]);
++      if (!until) {
++        if (deadline > UINT32_MAX)
++          deadline = UINT32_MAX;
++        deadline = now + deadline * 1000000;
++      } else if (deadline <= now) {
++        pl_thread_deposit(t, now);
++        a->status = ER_ACTOR_RUNNABLE;
++        er_enqueue(a);
++        return;
++      }
++      er_wait* w = calloc(1, sizeof(*w));
++      ax_assume(w, "oom");
++      *w = (er_wait){a, sys->waits, deadline, key ? (size_t)key - 1 : 0, fd,
++                     until};
++      sys->waits = a->wait = w;
++      er_lend_heap(a);
++      a->status = ER_ACTOR_BLOCKED;
++      pthread_cond_signal(&sys->cv);
++      return;
++    }
++#endif
++    pl_thread_deposit(t, until ? 0 : (a->mbox_head ? 2 : 3));
++    a->status = ER_ACTOR_RUNNABLE;
++    er_enqueue(a);
++    return;
++  }
+   if (er_op_is(name, "Self")) {
+     pl_thread_deposit(t, a->self_handle);
+@@ -603,7 +1229,11 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+   if (er_op_is(name, "Recv")) {
+     ax_assume(argc == 1, "Recv arity");
+-    if (a->mbox_head == NULL)
+-      a->status = ER_ACTOR_BLOCKED; /* park; a deliver will wake us */
+-    else
++    if (a->mbox_head == NULL) {
++      a->receiving = true;
++      if (a->source)
++        er_link_parked(a);
++      a->status = ER_ACTOR_BLOCKED;
++      er_lend_heap(a);
++    } else
+       er_recv_ready(a);
+     return;
+@@ -612,9 +1242,10 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+   if (er_op_is(name, "Send")) {
+     ax_assume(argc == 2, "Send arity");
+-    er_actor* to = er_handle_get(a, args[0]);
+-    if (to == NULL) {
++    er_capability* cap = er_handle_cap(a, args[0]);
++    if (!cap || !cap->target.slot) {
+       er_crash_msg(a, "invalid actor handle");
+       return;
+     }
++    er_ref dest = cap->target;
+     pl_val payload;
+     pl_val payload_arg = args[1];
+@@ -626,5 +1257,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       return;
+     }
+-    er_deliver(to, payload, 0, NULL); /* receiver wakes (and queues) first */
++    er_actor* to = er_resolve(dest);
++    if (to)
++      er_deliver(to, payload, 0, NULL); /* receiver wakes first */
+     pl_thread_deposit(t, 0);
+     a->status = ER_ACTOR_RUNNABLE;
+@@ -635,14 +1268,15 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+   if (er_op_is(name, "SendCaps")) {
+     ax_assume(argc == 3, "SendCaps arity");
+-    er_actor* to = er_handle_get(a, args[0]);
+-    if (to == NULL) {
++    er_capability* cap = er_handle_cap(a, args[0]);
++    if (!cap || !cap->target.slot) {
+       er_crash_msg(a, "invalid actor handle");
+       return;
+     }
++    er_ref dest = cap->target;
+     /* root msg and caps before any forcing/reserve moves the request */
+     size_t base = t->vsp;
+     pl_vpush(t, args[1]);
+     pl_vpush(t, args[2]);
+-    er_actor** caps;
++    er_ref* caps;
+     er_service_unlock(sys, locked);
+     int64_t ncaps = er_load_caps(a, base + 1, &caps);
+@@ -660,5 +1294,7 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       return;
+     }
+-    er_deliver(to, payload, (uint32_t)ncaps, caps);
++    er_actor* to = er_resolve(dest);
++    if (to)
++      er_deliver(to, payload, (uint32_t)ncaps, caps);
+     free(caps);
+     pl_thread_deposit(t, 0);
+@@ -679,5 +1315,5 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       return;
+     }
+-    er_actor* child = er_scheduler_actor(sys);
++    er_actor* child = er_spawn(sys, a);
+     er_actor_start(child, fn); /* child queued before the parent resumes */
+     pl_val h = er_actor_handle(a, child);
+@@ -712,4 +1348,5 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       size_t base = t->vsp;
+       pl_vpush(t, args[0]);
++      pl_store_mutator_blocking(sys->store);
+       er_service_unlock(sys, locked);
+       result = pl_rplan_read_bat(t, t->vstack[base]);
+@@ -757,4 +1394,5 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       size_t base = t->vsp;
+       pl_vpush(t, args[0]);
++      pl_store_mutator_blocking(sys->store);
+       er_service_unlock(sys, locked);
+       ok = pl_rplan_read_folder(t, t->vstack[base], &result);
+@@ -787,4 +1425,5 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+       uint64_t secs = pl_nat_u64_clamp(args[0]);
+       struct timespec ts = {.tv_sec = (time_t)secs, .tv_nsec = 0}, rem;
++      pl_store_mutator_blocking(sys->store);
+       er_service_unlock(sys, locked);
+       pl_store_mutator_park(sys->store);
+@@ -802,11 +1441,42 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+   if (er_op_is(name, "CloseHandle")) {
+     ax_assume(argc == 1, "CloseHandle arity");
+-    pl_val h = args[0];
+-    /* unknown handles are a silent no-op; even handle 0 may be closed
+-     * (Recv reads the inbox directly, without a capability lookup). */
+-    er_capability* cap = er_handle_cap(a, h);
+-    if (cap != NULL)
+-      cap->target = NULL;
+-    pl_thread_deposit(t, 0);
++    pl_val h = pl_resolve(args[0]);
++    pl_cell* form = pl_as(PL_TAG_APP, h);
++    pl_val reply = 0;
++    if (form && pl_app_n(form) == 2 &&
++        er_name_is(pl_app_head(form), "JoinScope")) {
++      er_actor* source = er_handle_get(a, pl_app_args(form)[0]);
++      if (source && !source->owned) {
++        er_retirement_room(sys, locked);
++        source = er_handle_get(a, pl_app_args(form)[0]);
++      }
++      er_actor* child = er_handle_get(a, pl_app_args(form)[1]);
++      reply = er_join_scope(a, source, child);
++    } else if (form && pl_app_n(form) == 1 &&
++               er_name_is(pl_app_head(form), "CancelScope")) {
++      if (er_handle_get(a, pl_app_args(form)[0]) == a) {
++        if (a->owned && a->owned->members)
++          er_retirement_room(sys, locked);
++        reply = er_cancel_scope(a);
++      }
++    } else if (form && pl_app_n(form) == 1 &&
++               er_name_is(pl_app_head(form), "StopParked")) {
++      er_capability* cap = er_handle_cap(a, pl_app_args(form)[0]);
++      /* Race delivery under the scheduler lock. Only Spawn grants the
++       * parent this right. Leave the handle usable if delivery won. */
++      er_actor* child = cap ? er_resolve(cap->target) : NULL;
++      if (child && child->parent == a->id + 1 && child->receiving &&
++          !er_cancelled(child)) {
++        cap->target.slot = NULL;
++        child->receiving = false;
++        er_reap(sys, child, locked, true);
++        reply = 1;
++      }
++    } else {
++      er_capability* cap = er_handle_cap(a, h);
++      if (cap) /* Ordinary close is local, including handle 0. */
++        cap->target.slot = NULL;
++    }
++    pl_thread_deposit(t, reply);
+     a->status = ER_ACTOR_RUNNABLE;
+     er_enqueue(a);
+@@ -826,11 +1496,9 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+ /*
+  * A halted spawned actor is never resumed and nothing reads its thread or
+- * heap again: free them, its unread mailbox and its self handle's root,
+- * keeping only the result (snapshotted into the store and rooted by
+- * er_gc2_roots) and the actor record that capabilities and ids still name.
+- * Without this every actor ever spawned kept its thread stacks and trimmed
+- * semispaces until er_scheduler_free, so a program spawning one per request
+- * grew without bound.  Capabilities held by other actors keep naming the
+- * record; a send to it is dropped in er_deliver.
++ * heap again. Drop the thread, mailbox, self handle and all heap roots.
++ * Only empty, detached mappings are reusable. A nonzero result is
++ * snapshotted into the store and rooted by er_gc2_roots. A private
++ * zero-result slot becomes reusable after teardown. Old capabilities
++ * retain the creation id even when the slot serves a new actor.
+  *
+  * Runs inside the store mutator scope of the slice that finished, so nothing
+@@ -838,10 +1506,32 @@ static void er_service(er_scheduler* sys, er_actor* a, bool locked) {
+  * locks and then the scheduler mutex (er_gc2_roots), so nothing here touches
+  * the store while it holds that mutex: the snapshot is taken and the thread
+- * and heap are freed with it released, as every service does
+- * (er_service_unlock), and only the actor record changes under it.  The actor
++ * and heap are released outside it, as in other services. The actor
+  * is marked halted together with its result, so nobody sees one without the
+  * other.
+  */
+-static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
++static pl_thread* er_detach(er_actor* a, pl_val result) {
++  pl_thread* t = a->t;
++  er_leave_scope(a);
++  a->status = ER_ACTOR_HALTED;
++  a->result = a->cancelled ? 0 : result;
++  a->mbox_head = a->mbox_tail = NULL;
++  a->t = NULL;
++  a->heap = NULL;
++  a->reaped = true;
++  return t;
++}
++
++static void er_drop_thread(pl_thread* t) {
++  er_actor* a = t->host;
++  /* Removing the root source finishes any outstanding GC loan first. */
++  pl_gc_del_root_source(t->heap, er_actor_roots, a);
++  a->self_handle = 0;
++  t->host = NULL;
++  t->rplan_no_resources = false;
++  t->rplan_effect_f = NULL;
++  pl_thread_free(t);
++}
++
++static void er_reap(er_scheduler* sys, er_actor* a, bool locked, bool stopped) {
+   if (a->adopted || a->reaped) {
+     a->status = ER_ACTOR_HALTED;
+@@ -849,20 +1539,16 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
+   }
+   pl_val result = 0;
+-  er_service_unlock(sys, locked);
+-  (void)er_pin_payload(a, pl_thread_result(a->t), &result);
+-  er_service_relock(sys, locked);
++  if (!stopped) {
++    er_service_unlock(sys, locked);
++    (void)er_pin_payload(a, pl_thread_result(a->t), &result);
++    er_service_relock(sys, locked);
++  }
+
++  /* A join or cancellation can race the unlocked result snapshot. */
+   er_msg* mail = a->mbox_head;
+-  pl_thread* t = a->t;
+   pl_heap* heap = a->heap;
+-  a->status = ER_ACTOR_HALTED;
+-  a->result = result;
+-  a->mbox_head = a->mbox_tail = NULL;
+-  a->self_handle = 0;
+-  a->t = NULL;
+-  a->heap = NULL;
+-  a->reaped = true;
+-
++  pl_thread* t = er_detach(a, result);
+   er_service_unlock(sys, locked);
++  bool recycle = heap->cells == sys->cfg.heap_cells && er_reserve_spares(sys, 1);
+   while (mail != NULL) {
+     er_msg* next = mail->next;
+@@ -870,11 +1556,69 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
+     mail = next;
+   }
+-  pl_gc_del_root_source(heap, er_actor_roots, a);
+-  t->host = NULL;
+-  t->rplan_no_resources = false;
+-  t->rplan_effect_f = NULL;
+-  pl_thread_free(t);
+-  pl_heap_free(heap);
++  er_drop_thread(t);
++  if (recycle)
++    heap = pl_heap_recycle(heap);
++  else
++    pl_heap_free(heap);
++  if (recycle)
++    er_return_spares(sys, &heap, heap != NULL, 1);
+   er_service_relock(sys, locked);
++  ER_POOL_LOCK(sys);
++  er_recycle_actor(sys, a);
++  ER_POOL_UNLOCK(sys);
++}
++
++/* Only the sweeper touches a closed receiver's detached thread and
++ * list links. Its source and ticket reject late delivery until reuse,
++ * then the capability's creation id rejects it before dereference. */
++static void er_dispose_scope(er_scope* scope) {
++  enum { batch_size = 512 };
++  er_scheduler* sys = scope->members->sys;
++  pl_heap* heaps[batch_size];
++  er_actor* actors[batch_size];
++  size_t count = 0, n = 0;
++  pl_store_mutator_enter(sys->store);
++  while (scope->members && count < batch_size) {
++    er_actor* a = scope->members;
++    actors[count++] = a;
++    scope->members = a->scope_next;
++    pl_heap* h = a->heap;
++    er_drop_thread(a->t);
++    a->scope_link = NULL;
++    a->scope_next = NULL;
++    a->heap = NULL;
++    a->t = NULL;
++    a->reaped = true;
++    if (h->cells == sys->cfg.heap_cells)
++      heaps[n++] = h;
++    else
++      pl_heap_free(h);
++  }
++  ER_POOL_LOCK(sys);
++  for (size_t i = 0; i < count; i++)
++    er_recycle_actor(sys, actors[i]);
++  ER_POOL_UNLOCK(sys);
++  size_t reserved = er_reserve_spares(sys, n);
++  while (n > reserved)
++    pl_heap_free(heaps[--n]);
++  size_t kept = pl_heap_recycle_batch(heaps, reserved);
++  pl_store_mutator_leave(sys->store);
++  er_return_spares(sys, heaps, kept, reserved);
++  if (scope->members) {
++#ifndef ENKI_WASM
++    pl_store_retire(sys->store, &scope->batch);
++#else
++    scope->next = sys->retired;
++    sys->retired = scope;
++#endif
++    return;
++  }
++  free(scope);
++#ifndef ENKI_WASM
++  ER_POOL_LOCK(sys);
++  sys->pending--;
++  pthread_cond_broadcast(&sys->pool_cv);
++  ER_POOL_UNLOCK(sys);
++#endif
+ }
+
+@@ -882,4 +1626,9 @@ static void er_reap(er_scheduler* sys, er_actor* a, bool locked) {
+ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
+                     bool locked) {
++  a->slices++;
++  if (er_cancelled(a)) {
++    er_reap(sys, a, locked, true);
++    return;
++  }
+   switch (s) {
+   case PL_RUN_YIELDED:
+@@ -887,5 +1636,5 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
+     break;
+   case PL_RUN_DONE:
+-    er_reap(sys, a, locked); /* the result stays readable (er_actor_result) */
++    er_reap(sys, a, locked, false);
+     break;
+   case PL_RUN_EXN:
+@@ -899,4 +1648,34 @@ static void er_step(er_scheduler* sys, er_actor* a, pl_run_status s,
+ }
+
++#ifndef ENKI_WASM
++static bool er_more_events(er_scheduler* sys) {
++  return sys->waits || er_http_outstanding(sys);
++}
++#endif
++
++static bool er_service_idle(er_scheduler* sys) {
++#ifdef ENKI_WASM
++  er_scheduler_wait_cleanup(sys);
++#endif
++  if (er_wait_pump(sys, false, true))
++    return true;
++  return er_http_idle(sys);
++}
++
++static er_run_reason er_quiescence(er_scheduler* sys, bool spawned_only) {
++  er_run_reason reason = ER_RUN_IDLE;
++  ER_POOL_LOCK(sys);
++  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++) {
++    er_actor* it = sys->actors[i];
++    if ((!spawned_only || (!it->adopted && it->started)) &&
++        er_actor_state(it) == ER_ACTOR_BLOCKED) {
++      reason = ER_RUN_QUIESCENT;
++      break;
++    }
++  }
++  ER_POOL_UNLOCK(sys);
++  return reason;
++}
++
+ static er_run_reason er_deterministic_run(er_scheduler* sys) {
+   pl_store_mutator_enter(sys->store);
+@@ -906,15 +1685,12 @@ static er_run_reason er_deterministic_run(er_scheduler* sys) {
+     pl_store_mutator_enter(sys->store);
+     er_http_pump(sys);
++    (void)er_wait_pump(sys, false, false);
+     er_actor* a = er_dequeue(sys);
+     if (a == NULL) {
+-      if (er_http_idle(sys))
+-        continue; /* an http completion made someone runnable */
+-      for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
+-        if (it->status == ER_ACTOR_BLOCKED) {
+-          pl_store_mutator_leave(sys->store);
+-          return ER_RUN_QUIESCENT;
+-        }
++      if (er_service_idle(sys))
++        continue; /* maintenance or an external completion */
++      er_run_reason reason = er_quiescence(sys, false);
+       pl_store_mutator_leave(sys->store);
+-      return ER_RUN_IDLE;
++      return reason;
+     }
+     ax_assume(!a->adopted,
+@@ -933,12 +1709,5 @@ er_run_reason er_scheduler_run(er_scheduler* sys) {
+ #ifndef ENKI_WASM
+ static er_run_reason er_run_reason_locked(er_scheduler* sys) {
+-  for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
+-    if (!it->adopted && it->started && it->status == ER_ACTOR_BLOCKED)
+-      return ER_RUN_QUIESCENT;
+-  return ER_RUN_IDLE;
+-}
+-
+-static bool er_mt_has_runnable_spawned_locked(er_mt_executor* ex) {
+-  return ex->sys->qhead != NULL || ex->ready_bound != 0;
++  return er_quiescence(sys, true);
+ }
+
+@@ -946,15 +1715,15 @@ static void er_mt_wake_all_locked(er_mt_executor* ex) {
+   pthread_cond_broadcast(&ex->sys->cv);
+   pthread_cond_broadcast(&ex->controller_cv);
+-  for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
+-    pthread_cond_signal(&w->cv);
++  if (ex->shutdown)
++    for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next)
++      pthread_cond_signal(&w->cv);
+ }
+
+-/* A worker state transition may unblock the drive caller, but runnable work
+- * already signals its exact destination in er_enqueue (the shared cv for a
+- * general actor, the private cv for a bound actor).  Broadcasting the shared
+- * cv here woke every general worker after every slice with no additional work.
+- */
++/* run waits for completion, which broadcasts separately. A driven
++ * root is signalled directly by er_enqueue. Only the last busy worker
++ * can make the controller's quiescence or shutdown predicate true. */
+ static void er_mt_notify_controller_locked(er_mt_executor* ex) {
+-  pthread_cond_signal(&ex->controller_cv);
++  if (ex->root && ex->busy_workers == 0)
++    pthread_cond_signal(&ex->controller_cv);
+ }
+
+@@ -974,6 +1743,5 @@ static void er_mt_spawn_general_locked(er_mt_executor* ex) {
+ }
+
+-/* Restore the configured shared-pool width after a GENERAL worker becomes
+- * dedicated.  Reuse a parked spare before growing to a new peak. */
++/* Reuse a parked spare before growing to a new peak of concurrent calls. */
+ static void er_mt_promote_general_locked(er_mt_executor* ex) {
+   for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next) {
+@@ -988,63 +1756,35 @@ static void er_mt_promote_general_locked(er_mt_executor* ex) {
+ }
+
+-static void er_mt_bind_locked(er_mt_worker* w, er_actor* a) {
+-  er_mt_executor* ex = w->ex;
+-  ax_assume(a->sys == ex->sys, "effect actor belongs to another scheduler");
+-  if (a->owner != NULL) {
+-    ax_assume(a->owner == w && w->actor == a && w->role == ER_MT_BOUND,
+-              "effect actor has two executor owners");
+-    return;
+-  }
+-  ax_assume(!a->adopted, "the adopted root owns the caller thread");
+-  ax_assume(w->role == ER_MT_GENERAL && w->actor == NULL,
+-            "only a general worker can bind an actor");
+-  ax_assume(!w->ready, "general worker has a private runnable actor");
+-  ax_assume(ex->general_workers > 0, "general worker count underflow");
+-  ex->general_workers--;
+-  w->role = ER_MT_BOUND;
+-  w->actor = a;
+-  a->owner = w;
+-  er_mt_promote_general_locked(ex);
+-  ax_assume(ex->general_workers == ex->workers,
+-            "effect binding failed to replenish the shared pool");
+-}
+-
+-/* The plan evaluator calls this immediately before every host-effect body.
+- * A spawned actor permanently claims its current worker before a direct
+- * handler can enter a blocking syscall.  The root already owns its caller. */
++/* Compensate for a potentially blocking host call, including an op whose
++ * body parks a request for er_service. Direct calls yield at the evaluator's
++ * next safe point. Nested C entries finish on the same stack first. */
+ static void er_actor_rplan_effect(pl_thread* t) {
+   pl_store_mutator_blocking(pl_heap_store(t->heap));
+-  er_actor* a = t->host;
+-  if (a == NULL)
+-    return;
+-  a->effectful = true;
+   er_mt_worker* w = er_current_worker;
+-  if (w == NULL || a->adopted || a->owner == w)
++  er_actor* a = t->host;
++  if (w == NULL || a == NULL || a->adopted || a->sys != w->ex->sys)
+     return;
+-  er_scheduler* sys = a->sys;
+-  if (w->holds_mu) {
+-    er_mt_bind_locked(w, a);
+-    return;
+-  }
+-  pthread_mutex_lock(&sys->mu);
+-  er_mt_bind_locked(w, a);
+-  pthread_mutex_unlock(&sys->mu);
+-}
+
+-static void er_mt_release_bound_locked(er_mt_worker* w) {
+-  er_actor* a = w->actor;
+-  ax_assume(w->role == ER_MT_BOUND && a != NULL && a->owner == w,
+-            "releasing an unbound worker");
+-  ax_assume(!w->ready, "releasing a runnable bound actor");
+-  ax_assume(a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED,
+-            "effectful actor released before termination");
+-  a->owner = NULL;
+-  w->actor = NULL;
+-  w->role = ER_MT_SPARE;
++  t->fuel = 1;
++  if (w->role == ER_MT_BLOCKING)
++    return;
++  er_mt_executor* ex = w->ex;
++  if (!w->holds_mu)
++    pthread_mutex_lock(&ex->sys->mu);
++  ax_assume(w->role == ER_MT_GENERAL && ex->general_workers > 0,
++            "host call outside the shared pool");
++  w->role = ER_MT_BLOCKING;
++  ex->general_workers--;
++  er_mt_promote_general_locked(ex);
++  ax_assume(ex->general_workers == ex->workers,
++            "host call failed to replenish the shared pool");
++  if (!w->holds_mu)
++    pthread_mutex_unlock(&ex->sys->mu);
+ }
+
+ static void er_mt_maybe_complete_locked(er_mt_executor* ex) {
+-  if (!ex->running || ex->root != NULL || ex->busy_workers != 0 ||
+-      er_mt_has_runnable_spawned_locked(ex) || er_http_outstanding(ex->sys))
++  if (ex->resident || !ex->running || ex->root != NULL ||
++      ex->busy_workers != 0 ||
++      ex->sys->qhead != NULL || er_more_events(ex->sys))
+     return;
+   ex->reason = er_run_reason_locked(ex->sys);
+@@ -1063,85 +1803,68 @@ static void* er_mt_worker_main(void* arg) {
+     if (ex->shutdown)
+       break;
+-    if (!ex->running) {
+-      if (w->role == ER_MT_GENERAL)
+-        pthread_cond_wait(&sys->cv, &sys->mu);
+-      else
+-        pthread_cond_wait(&w->cv, &sys->mu);
+-      continue;
+-    }
+-
+-    er_actor* a = NULL;
+-    if (w->role == ER_MT_BOUND) {
+-      a = w->actor;
+-      if (a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED) {
+-        er_mt_release_bound_locked(w);
+-        continue;
+-      }
+-      if (a->status != ER_ACTOR_RUNNABLE) {
+-        er_mt_maybe_complete_locked(ex);
+-        if (ex->running)
+-          pthread_cond_wait(&w->cv, &sys->mu);
+-        continue;
+-      }
+-      ax_assume(w->ready && ex->ready_bound > 0,
+-                "bound runnable actor is not on its private queue");
+-      w->ready = false;
+-      ex->ready_bound--;
+-    } else if (w->role == ER_MT_SPARE) {
++    if (w->role == ER_MT_SPARE) {
+       pthread_cond_wait(&w->cv, &sys->mu);
+       continue;
+-    } else {
+-      a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
+-      if (a == NULL) {
+-        ex->busy_workers++;
+-        w->holds_mu = false;
+-        pthread_mutex_unlock(&sys->mu);
+-        pl_store_mutator_enter(sys->store);
+-        pthread_mutex_lock(&sys->mu);
+-        bool pumped = er_http_mt_pump(sys);
+-        pthread_mutex_unlock(&sys->mu);
+-        pl_store_mutator_leave(sys->store);
+-        (void)pl_store_gc_poll(sys->store);
+-        pthread_mutex_lock(&sys->mu);
+-        w->holds_mu = true;
+-        ex->busy_workers--;
+-        /* We dropped mu even when no pump ran. The controller may have
+-         * observed busy_workers, or work may have arrived in that interval. */
+-        er_mt_notify_controller_locked(ex);
+-        if (pumped) {
+-          er_mt_maybe_complete_locked(ex);
+-          er_mt_notify_controller_locked(ex);
+-          continue;
+-        }
+-        er_mt_maybe_complete_locked(ex);
+-        if (ex->running && sys->qhead == NULL)
+-          pthread_cond_wait(&sys->cv, &sys->mu);
+-        continue;
+-      }
+-      ax_assume(!a->adopted, "er_mt_executor_run: adopted actors run under "
+-                             "er_mt_executor_drive");
+-      ax_assume(a->owner == NULL, "bound actor entered the global run queue");
+-      if (a->effectful)
+-        er_mt_bind_locked(w, a);
++    }
++    if (!ex->running) {
++      pthread_cond_wait(&sys->cv, &sys->mu);
++      continue;
+     }
+
++    er_actor* a = ex->root == NULL ? er_dequeue(sys) : er_dequeue_spawned(sys);
++    if (a == NULL) {
++      ex->busy_workers++;
++      w->holds_mu = false;
++      pthread_mutex_unlock(&sys->mu);
++      pl_store_mutator_enter(sys->store);
++      pthread_mutex_lock(&sys->mu);
++      bool pumped = er_wait_pump(sys, true, true);
++      if (er_http_mt_pump(sys))
++        pumped = true;
++      pthread_mutex_unlock(&sys->mu);
++      pl_store_mutator_leave(sys->store);
++      (void)pl_store_gc_poll(sys->store);
++      pthread_mutex_lock(&sys->mu);
++      w->holds_mu = true;
++      ex->busy_workers--;
++      er_mt_maybe_complete_locked(ex);
++      er_mt_notify_controller_locked(ex);
++      if (pumped)
++        continue;
++      if (ex->running && sys->qhead == NULL)
++        pthread_cond_wait(&sys->cv, &sys->mu);
++      continue;
++    }
+     ex->busy_workers++;
++    bool queued = sys->qhead != NULL;
+     w->holds_mu = false;
+     pthread_mutex_unlock(&sys->mu);
+-    pl_store_mutator_enter(sys->store);
+-    pl_run_status s = pl_thread_run(a->t, sys->cfg.quantum);
+-    pthread_mutex_lock(&sys->mu);
+-    w->holds_mu = true;
+-    er_step(sys, a, s, true);
+-    w->holds_mu = false;
+-    pthread_mutex_unlock(&sys->mu);
+-    pl_store_mutator_leave(sys->store);
+-    (void)pl_store_gc_poll(sys->store);
++    do {
++      ax_assume(!a->adopted, "er_mt_executor_run: adopted actors run under "
++                             "er_mt_executor_drive");
++      pl_store_mutator_enter(sys->store);
++      pl_run_status s = pl_thread_run(a->t, sys->cfg.quantum);
++      if (queued && s == PL_RUN_YIELDED)
++        pl_gc_remember_yield(a->heap);
++      pthread_mutex_lock(&sys->mu);
++      w->holds_mu = true;
++      er_step(sys, a, s, true);
++      (void)er_wait_pump(sys, true, false);
++      /* Claim the next FIFO entry while we still have the lock. Keep the
++       * per-slice safepoint and hand control back when drive stops. */
++      if (w->role == ER_MT_BLOCKING)
++        w->role = ER_MT_SPARE;
++      a = ex->running && !ex->shutdown && w->role == ER_MT_GENERAL
++              ? (ex->root ? er_dequeue_spawned(sys) : er_dequeue(sys))
++              : NULL;
++      queued = sys->qhead != NULL;
++      w->holds_mu = false;
++      pthread_mutex_unlock(&sys->mu);
++      pl_store_mutator_leave(sys->store);
++      (void)pl_store_gc_poll(sys->store);
++    } while (a);
+     pthread_mutex_lock(&sys->mu);
+     w->holds_mu = true;
+     ex->busy_workers--;
+-    if (w->role == ER_MT_BOUND && w->actor == a &&
+-        (a->status == ER_ACTOR_HALTED || a->status == ER_ACTOR_CRASHED))
+-      er_mt_release_bound_locked(w);
+     er_mt_maybe_complete_locked(ex);
+     er_mt_notify_controller_locked(ex);
+@@ -1187,5 +1910,6 @@ void er_mt_executor_free(er_mt_executor* ex) {
+   er_scheduler* sys = ex->sys;
+   pthread_mutex_lock(&sys->mu);
+-  ax_assume(!ex->entered && !ex->running && ex->busy_workers == 0,
++  ax_assume(ex->resident ||
++                (!ex->entered && !ex->running && ex->busy_workers == 0),
+             "er_mt_executor_free: executor is running");
+   ex->shutdown = true;
+@@ -1197,19 +1921,4 @@ void er_mt_executor_free(er_mt_executor* ex) {
+
+   pthread_mutex_lock(&sys->mu);
+-  for (er_mt_worker* w = ex->worker_head; w != NULL; w = w->next) {
+-    if (w->actor == NULL)
+-      continue;
+-    er_actor* a = w->actor;
+-    ax_assume(a->owner == w, "executor teardown lost actor ownership");
+-    a->owner = NULL;
+-    w->actor = NULL;
+-    if (w->ready) {
+-      ax_assume(ex->ready_bound > 0, "bound-ready count underflow");
+-      ex->ready_bound--;
+-      w->ready = false;
+-    }
+-    if (a->status == ER_ACTOR_RUNNABLE)
+-      er_enqueue(a);
+-  }
+   ax_assume(sys->mt == ex, "executor detached from scheduler");
+   sys->mt = NULL;
+@@ -1226,6 +1935,6 @@ void er_mt_executor_free(er_mt_executor* ex) {
+ }
+
+-er_run_reason er_mt_executor_run(er_mt_executor* ex) {
+-  ax_assume(ex != NULL, "er_mt_executor_run: executor required");
++static void er_mt_begin(er_mt_executor* ex, bool resident) {
++  ax_assume(ex != NULL, "er_mt_begin: executor required");
+   er_scheduler* sys = ex->sys;
+   ax_assume(sys->mode == ER_MODE_LIVE,
+@@ -1236,8 +1945,19 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
+             "er_mt_executor_run: executor already running");
+   ex->entered = true;
++  ex->resident = resident;
+   ex->root = NULL;
+   ex->reason = ER_RUN_IDLE;
+   ex->running = true;
+   er_mt_wake_all_locked(ex);
++}
++
++void er_mt_executor_listen(er_mt_executor* ex) {
++  er_mt_begin(ex, true);
++  pthread_mutex_unlock(&ex->sys->mu);
++}
++
++er_run_reason er_mt_executor_run(er_mt_executor* ex) {
++  er_mt_begin(ex, false);
++  er_scheduler* sys = ex->sys;
+   er_mt_maybe_complete_locked(ex);
+   while (ex->running)
+@@ -1281,4 +2001,5 @@ er_run_reason er_mt_executor_run(er_mt_executor* ex) {
+  * arming recorded, so the embedder can re-arm the thread cleanly. */
+ static void er_root_unwind(er_actor* root) {
++  root->receiving = false;
+   pl_thread_abandon(root->t);
+   root->status = ER_ACTOR_RUNNABLE;
+@@ -1295,7 +2016,8 @@ static er_drive_status er_deterministic_drive(er_scheduler* sys,
+     pl_store_mutator_enter(sys->store);
+     er_http_pump(sys);
++    (void)er_wait_pump(sys, false, false);
+     er_actor* a = er_dequeue(sys);
+     if (a == NULL) {
+-      if (er_http_idle(sys))
++      if (er_service_idle(sys))
+         continue; /* an http completion made someone runnable */
+       /* root is parked on Recv and nothing runnable can ever wake it */
+@@ -1369,4 +2091,5 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
+       switch (s) {
+       case PL_RUN_YIELDED:
++        er_lend_heap(root);
+         root->status = ER_ACTOR_RUNNABLE;
+         break;
+@@ -1394,5 +2117,5 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
+
+     if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
+-        !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
++        sys->qhead == NULL && !er_more_events(sys)) {
+       pthread_mutex_unlock(&sys->mu);
+       pl_store_mutator_enter(sys->store);
+@@ -1402,5 +2125,5 @@ er_drive_status er_mt_executor_drive(er_mt_executor* ex, er_actor* root) {
+        * we entered the mutator scope, including across a GC handshake. */
+       if (root->status == ER_ACTOR_BLOCKED && ex->busy_workers == 0 &&
+-          !er_mt_has_runnable_spawned_locked(ex) && !er_http_outstanding(sys)) {
++          sys->qhead == NULL && !er_more_events(sys)) {
+         er_root_unwind(root);
+         out = ER_DRIVE_DEADLOCK;
+@@ -1658,7 +2381,9 @@ void er_scheduler_record(er_scheduler* sys, er_log* log) {
+   log->quantum = sys->cfg.quantum;
+   sys->mode = ER_MODE_RECORD;
+-  for (er_actor* a = sys->all_head; a; a = a->all_next)
+-    if (a->t != NULL) /* a reaped actor has no thread */
+-      a->t->rplan_no_resources = true;
++  ER_POOL_LOCK(sys);
++  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++)
++    if (er_actor_thread(sys->actors[i]) != NULL)
++      sys->actors[i]->t->rplan_no_resources = true;
++  ER_POOL_UNLOCK(sys);
+   sys->rec = log;
+   pl_set_io_hook(er_io_hook);
+@@ -1672,7 +2397,9 @@ void er_scheduler_replay(er_scheduler* sys, const er_log* log) {
+             "er_scheduler_replay: live http transfers exist");
+   sys->mode = ER_MODE_REPLAY;
+-  for (er_actor* a = sys->all_head; a; a = a->all_next)
+-    if (a->t != NULL) /* a reaped actor has no thread */
+-      a->t->rplan_no_resources = true;
++  ER_POOL_LOCK(sys);
++  for (ptrdiff_t i = 0; i < ax_arrlen(sys->actors); i++)
++    if (er_actor_thread(sys->actors[i]) != NULL)
++      sys->actors[i]->t->rplan_no_resources = true;
++  ER_POOL_UNLOCK(sys);
+   sys->play = log;
+   sys->cursor = 0;
+@@ -1710,5 +2437,6 @@ void er_scheduler_inject(er_scheduler* sys, er_actor* to, pl_val payload) {
+   pthread_mutex_lock(&sys->mu);
+ #endif
+-  if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED) {
++  if (to->status == ER_ACTOR_HALTED || to->status == ER_ACTOR_CRASHED ||
++      er_retired(to)) {
+ #ifndef ENKI_WASM
+     pthread_mutex_unlock(&sys->mu);
+diff --git a/pkg/enki/src/actor_internal.h b/pkg/enki/src/actor_internal.h
+index 4ba8743..b475bea 100644
+--- a/pkg/enki/src/actor_internal.h
++++ b/pkg/enki/src/actor_internal.h
+@@ -17,9 +17,15 @@
+ #include "plan/value.h"
+
++/* A slot stays allocated until teardown. Its creation id changes on reuse. */
++typedef struct er_ref {
++  er_actor* slot;
++  uint64_t id;
++} er_ref;
++
+ typedef struct er_msg {
+   pl_val payload; /* nat63 or store-resident; strong GC2 root */
+   struct er_msg* next;
+   uint32_t ncaps;
+-  er_actor* caps[]; /* actor refs, translated at send */
++  er_ref caps[]; /* actor refs, translated at send */
+ } er_msg;
+
+@@ -27,22 +33,50 @@ typedef struct er_http_xfer er_http_xfer; /* http.c */
+ typedef struct er_mt_worker er_mt_worker;
+
++/* Only empty Recv waiters can transfer to the sweeper. Active members
++ * validate their numeric ticket against the stable source actor. */
++typedef struct er_scope {
++#ifndef ENKI_WASM
++  pl_retirement batch;
++#else
++  struct er_scope* next;
++#endif
++  er_actor* members;
++  uint64_t ticket;
++  size_t enrolled;
++  bool owner_finished; /* release this slot when its last member leaves */
++} er_scope;
++
+ struct er_actor {
+   er_scheduler* sys;
++  uint64_t parent; /* spawning actor id + 1, zero for host actors */
++  size_t index;    /* position in the dense root set */
++  /* A source owns one open cancellation scope. Only a child's parent
++   * can enroll it. Membership is independent of delegated handles. */
++  er_scope* owned;
++  er_actor* source;
++  uint64_t joined;
++  er_actor** scope_link;
++  er_actor* scope_next;
+   uint64_t id; /* creation order; deterministic tie-break key */
+   pl_heap* heap;
+   pl_thread* t;
+   er_actor_status status;
++  uint64_t slices;
++#ifndef ENKI_WASM
++  int ready[2]; /* pipe for a passive host endpoint, both -1 if unwatched */
++  struct er_wait* wait;
++#endif
++  bool observed; /* a raw pointer escaped to the host */
+   bool started;
++  bool cancelled; /* retire at a scheduler boundary, never interrupt I/O */
++  bool receiving; /* parked specifically on an empty Recv */
+   bool adopted;      /* embedder-owned thread/heap; never HALTED, never freed */
+   er_msg* mbox_head; /* arrival-order FIFO (matches reaver's Chan) */
+   er_msg* mbox_tail;
+-  pl_val self_handle;  /* rooted wormhole; 0 remains a legacy self alias */
+-  er_http_xfer* http;  /* non-NULL: parked on a Fetch, not on Recv */
+-  bool effectful;      /* has initiated a descriptor-marked host effect */
+-  er_mt_worker* owner; /* dedicated MT worker after the first effect */
+-  bool reaped;         /* halted: thread, heap, mailbox and self handle freed */
+-  pl_val result; /* a reaped actor's result, store-resident (a GC2 root) */
++  pl_val self_handle; /* rooted wormhole; 0 remains a legacy self alias */
++  er_http_xfer* http; /* non-NULL: parked on a Fetch, not on Recv */
++  bool reaped;        /* halted: no thread, heap, mailbox or self handle */
++  pl_val result;      /* a reaped actor's result, store-resident (a GC2 root) */
+   er_actor* qnext;
+-  er_actor* all_next;
+ };
+
+@@ -79,4 +113,7 @@ struct er_scheduler {
+   er_config cfg;
+ #ifndef ENKI_WASM
++  struct er_wait* waits;
++  bool polling;
++  uint64_t polled_ms;
+   pthread_mutex_t mu;
+   pthread_cond_t cv;
+@@ -84,7 +121,18 @@ struct er_scheduler {
+   er_actor* qhead; /* run queue */
+   er_actor* qtail;
+-  er_actor* all_head; /* every actor, creation order */
+-  er_actor* all_tail;
+-  uint64_t next_id;
++  er_actor** actors; /* dense live and observable records, under pool_mu */
++  er_actor* vacant;  /* reusable private Spawn records, linked by qnext */
++  uint64_t next_id;  /* creation order, independent of record reuse */
++  size_t tracing;    /* ActorTrace loans stable addresses across unlock */
++  pl_heap** spare_heaps; /* detached, empty, scheduler-sized */
++  size_t spare_slots; /* capacity left, accounting for returns in progress */
++#ifndef ENKI_WASM
++  pthread_mutex_t pool_mu; /* spare heaps and outstanding retirements */
++  pthread_cond_t pool_cv;
++  size_t pending;
++#else
++  er_scope* retired; /* cooperative fallback */
++#endif
++  uint64_t next_ticket; /* zero means no cancellation receipt */
+   uint64_t scope; /* process-unique capability lifetime, not persisted */
+   er_mode mode;
+@@ -107,5 +155,5 @@ struct er_scheduler {
+ typedef enum {
+   ER_MT_GENERAL = 0, /* draws actors from the shared run queue */
+-  ER_MT_BOUND,       /* runs exactly one effectful actor */
++  ER_MT_BLOCKING,    /* replaced for the current host call */
+   ER_MT_SPARE,       /* retained for the next general-worker replacement */
+ } er_mt_worker_role;
+@@ -118,6 +166,4 @@ struct er_mt_worker {
+ #endif
+   er_mt_worker_role role;
+-  er_actor* actor;
+-  bool ready;    /* bound actor is runnable but not in an active slice */
+   bool holds_mu; /* this worker currently owns ex->sys->mu */
+   er_mt_worker* next;
+@@ -133,8 +179,8 @@ struct er_mt_executor {
+   er_mt_worker* worker_head;
+   size_t general_workers;
+-  size_t ready_bound;  /* runnable actors on private worker queues */
+   size_t busy_workers; /* outside sys->mu in an actor slice or CURLM pump */
+   bool entered;        /* a run/drive API call is in progress */
+   bool running;        /* workers may execute this generation */
++  bool resident;       /* stay available for future host injections */
+   bool shutdown;
+   er_run_reason reason;
+diff --git a/pkg/enki/src/http.c b/pkg/enki/src/http.c
+index 67aef39..9609a48 100644
+--- a/pkg/enki/src/http.c
++++ b/pkg/enki/src/http.c
+@@ -1062,4 +1062,5 @@ bool er_http_mt_pump(er_scheduler* sys) {
+     return false;
+   sys->http_pumping = true;
++  int timeout_ms = sys->waits ? 4 : 100;
+   pl_store_mutator_blocking(sys->store);
+   pthread_mutex_unlock(&sys->mu);
+@@ -1067,5 +1068,6 @@ bool er_http_mt_pump(er_scheduler* sys) {
+   curl_multi_perform(sys->curlm, &running);
+   pl_store_mutator_park(sys->store);
+-  curl_multi_poll(sys->curlm, NULL, 0, 100, NULL); /* bounded: stay stealable */
++  curl_multi_poll(sys->curlm, NULL, 0, timeout_ms,
++                  NULL); /* bounded: stay stealable */
+   pl_store_mutator_unpark(sys->store);
+   curl_multi_perform(sys->curlm, &running);
+@@ -1122,12 +1124,8 @@ bool er_http_idle(er_scheduler* sys) {
+     ax_assume(e->kind == ER_EV_HTTP && e->op == er_mote("Fetch"),
+               "er_log: replay divergence at a Fetch completion");
+-    er_actor* a = NULL;
+-    for (er_actor* it = sys->all_head; it != NULL; it = it->all_next)
+-      if (it->http != NULL && it->id == e->actor) {
+-        a = it;
+-        break;
+-      }
+-    ax_assume(a != NULL, "er_log: replayed Fetch completion for an actor "
+-                         "that is not fetch-parked");
++    er_actor* a = er_scheduler_actor_by_id(sys, e->actor);
++    ax_assume(a != NULL && a->http != NULL,
++              "er_log: replayed Fetch completion for an actor "
++              "that is not fetch-parked");
+     ax_assume(memcmp(e->args_hash, a->http->args_hash, 32) == 0,
+               "er_log: replay divergence at a Fetch completion");
+diff --git a/pkg/plan/include/plan/heap.h b/pkg/plan/include/plan/heap.h
+index 6791ebc..cd70dd3 100644
+--- a/pkg/plan/include/plan/heap.h
++++ b/pkg/plan/include/plan/heap.h
+@@ -238,4 +238,5 @@ struct pl_thread {
+   uint64_t profile_lane;
+   bool profile_json_named;
++  bool op_memo_refs; /* op_memo may contain a pointer-valued name */
+
+   /* The reference vMode: op 82 (rplan I/O) is callable only in RPLAN
+@@ -376,6 +377,27 @@ static inline void pl_cache_stat_env_roots(pl_thread* t, size_t slots) {
+ #endif
+
++#define PL_HEAP_MIN_CELLS 4096
+ pl_heap* pl_heap_new(size_t cells, pl_store* store);
++/* Consumes a threadless heap. Returns a detached, empty heap after both
++ * spaces reset to zero, or frees it and returns NULL. The only valid next
++ * operations on a recycled heap are pl_heap_attach and pl_heap_free. */
++pl_heap* pl_heap_recycle(pl_heap* h);
++/* Consumes all inputs, packing only reset heaps into the returned prefix. */
++size_t pl_heap_recycle_batch(pl_heap** heaps, size_t count);
++void pl_heap_attach(pl_heap* h, pl_store* store);
+ void pl_heap_free(pl_heap* h);
++/* Allow an interactive heap to reuse faulted pages across GC1 flips. The
++ * limit is a prefix in cells per space. Zero restores default discard. */
++void pl_heap_set_reuse_limit(pl_heap* h, size_t cells);
++/* Scheduler-owned yielded continuation, still inside its mutator scope.
++ * Only the thread and its actor may supply roots. */
++void pl_gc_remember_yield(pl_heap* h);
++/* A frozen owner lends GC2 read access to its whole continuation, including
++ * its registered root callbacks. Thaw inside the mutator scope before any
++ * change, including updates to the callbacks' external state. */
++void pl_gc_freeze(pl_heap* h);
++/* Opt in to publishing the edges now while the heap is hot. */
++void pl_gc_publish(pl_heap* h);
++void pl_gc_thaw(pl_heap* h);
+ pl_store* pl_heap_store(pl_heap* h);
+
+@@ -400,8 +422,17 @@ struct pl_heap {
+   size_t live_cells;
+   pl_store* store;
+-  pl_heap* gc2_next;
++  size_t gc2_index;
++  /* A scheduler-owned actor can remember store edges at Recv or yield.
++   * Invalidate before deposit, local GC, root changes or resumption. */
++  pl_val* gc2_roots;
++  bool gc2_frozen, gc2_valid;
++  uint16_t discard_slot; /* last deferred inactive space, one-based */
++  struct gc2_job* gc2_job;
++  size_t gc2_owned_roots; /* scheduler contract, zero for untrusted hosts */
+   pl_thread* threads;
+   pl_root_entry* roots;
+   size_t nroots, rootcap;
++  size_t reuse_limit;
++  uint64_t gc1_cycles; /* evacuations, including growth and trimming */
+ #ifndef NDEBUG
+   int forbid_depth;
+diff --git a/pkg/plan/include/plan/store.h b/pkg/plan/include/plan/store.h
+index d59b2c3..6867aee 100644
+--- a/pkg/plan/include/plan/store.h
++++ b/pkg/plan/include/plan/store.h
+@@ -77,8 +77,9 @@ typedef struct pl_store {
+ #endif
+   struct pl_gc2* gc2;
+-  pl_heap* heaps; /* registered gc1 heaps; protected by mu */
++  pl_heap** heaps; /* dense GC1 registry, protected by mu */
+   uint8_t* lo;
+   uint8_t* hi;
+   uintptr_t native_lo, native_hi;
++  size_t native_code_count; /* highest registered dense PIN id plus one */
+   pl_intern_entry* intern;             /* stb_ds hashmap: hash -> PIN val */
+   pl_code_targets_entry* code_targets; /* law hash -> all runtime PINs */
+@@ -122,4 +123,9 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+                               const uint8_t entry_hash[32], pl_val* entry,
+                               char* err, size_t err_cap);
++/* Load a trusted bundle before starting workers, without replacing the
++ * destination's backend or durable root. A failure can leave interned PINs. */
++bool pl_store_import_bundle(pl_store* s, const uint8_t* bytes, size_t len,
++                            const uint8_t entry_hash[32], pl_val* entry,
++                            char* err, size_t err_cap);
+ /* NULL on failure (path must be an existing directory). */
+ pl_store* pl_store_new_lmdb(const char* path, size_t map_size);
+@@ -147,5 +153,5 @@ bool pl_store_get_usage(pl_store* s, pl_store_usage* out, char* err,
+ void pl_store_free(pl_store* s);
+
+-/* GC2: non-moving, STW mark / concurrent sweep. Heap root sources are
++/* GC2: non-moving, root handshake / concurrent trace and sweep. Heap root sources are
+  * included automatically. Register host values that survive a collection;
+  * intern/code-target registries are weak, not lifetime handles.
+@@ -157,5 +163,5 @@ void pl_store_free(pl_store* s);
+  * executors supply their own scopes.
+  * No collection occurs merely because an allocator was called. poll is a
+- * safe-boundary operation; collect requests a synchronous mark handshake.
++ * safe-boundary operation; collect requests a synchronous root handshake.
+  * Root callbacks run stopped and must not allocate, enter, or modify roots.
+  * All attached heaps must be idle outside a scope. Registration and teardown
+@@ -188,5 +194,39 @@ void pl_store_gc_run_finalizers(pl_store* s);
+ /* Update estimated foreign bytes retained by a resource wormhole. */
+ void pl_store_gc_charge(pl_store* s, pl_val resource, size_t bytes);
+-void pl_store_gc_wait(pl_store* s); /* wait for concurrent sweep */
++void pl_store_gc_wait(pl_store* s); /* wait for trace and sweep */
++
++#ifndef ENKI_WASM
++/* Transfer a detached resource batch to the existing sweep thread. The
++ * callback runs outside allocator locks and owns its node. It must bound
++ * its work, bracket heap access with a mutator scope, and never wait for
++ * a collection. The submitter must fence completion before store teardown. */
++typedef struct pl_retirement {
++  struct pl_retirement* next;
++  void (*dispose)(struct pl_retirement*);
++} pl_retirement;
++void pl_store_retire(pl_store* s, pl_retirement* batch);
++#endif
++/* On-demand full epoch. A bucket counts allocator bytes once, indexed by
++ * the OR of all paths to the object: heap A/B (1/2), mail or result A/B
++ * (4/8), and every other root including late promotions (16). Owner tokens
++ * are opaque and must be stable for the duration of the call. */
++typedef struct pl_retention {
++  size_t bytes[32];
++  /* For A shared outside B, a disjoint breakdown by all remaining paths.
++   * OR of other actors (1), host (2), programs (4), reply (8), current
++   * publication (16), queued publication (32) and late promotion (64). */
++  size_t sources[128];
++} pl_retention;
++typedef enum pl_delivery_root {
++  PL_ROOT_REPLY,
++  PL_ROOT_CURRENT,
++  PL_ROOT_QUEUED,
++} pl_delivery_root;
++void pl_visit_delivery(pl_root_visit visit, void* ctx, pl_delivery_root kind,
++                       pl_val* slot);
++bool pl_store_retention(pl_store* s, const void* a, const void* b,
++                        pl_retention* out);
++void pl_visit_owned(pl_root_visit visit, void* ctx, const void* owner,
++                    pl_val* slot);
+ /* Allocation budget between cycles; 0 disables automatic requests. Explicit
+  * requests still work. Default: 64 MiB, or the last live size if larger. */
+@@ -196,4 +236,8 @@ typedef struct pl_gc2_stats {
+   size_t external_bytes; /* includes pending native finalizers */
+   uint64_t collections, reclaimed_bytes;
++  uint64_t allocated_total, pause_start_ns, pause_ns, max_pause_ns, trace_ns, cycle_ns;
++  uint64_t verified, excess_bytes, remembered_hits, reserve_hits, young_collections;
++  uint64_t deferred, max_deferred_ns;
++  size_t pending_spans;
+   bool sweeping;
+ } pl_gc2_stats;
+diff --git a/pkg/plan/include/plan/value.h b/pkg/plan/include/plan/value.h
+index d373123..82e0539 100644
+--- a/pkg/plan/include/plan/value.h
++++ b/pkg/plan/include/plan/value.h
+@@ -317,4 +317,5 @@ static inline pl_val pl_pin_body(pl_cell* p) {
+  * released only after all its evaluators have stopped. */
+ extern pl_cell* pl_native_code_slots;
++extern uint64_t pl_native_code_revision;
+ static inline pl_cell* pl_pin_code_slot(pl_cell* p) {
+ #ifndef ENKI_WASM
+@@ -346,6 +347,8 @@ static inline void pl_pin_set_code(pl_cell* p, void* code) {
+   p = pl_pin_resolved(p);
+   ax_assume(!pl_pin_is_proxy(p), "pl_pin_set_code on an unresolved PIN proxy");
+-  __atomic_store_n(pl_pin_code_slot(p), (pl_cell)(uintptr_t)code,
+-                   __ATOMIC_RELEASE);
++  pl_cell* slot = pl_pin_code_slot(p);
++  __atomic_store_n(slot, (pl_cell)(uintptr_t)code, __ATOMIC_RELEASE);
++  if (slot != &p[6])
++    __atomic_add_fetch(&pl_native_code_revision, 1, __ATOMIC_RELEASE);
+ }
+ static inline uint32_t pl_pin_npins(pl_cell* p) {
+diff --git a/pkg/plan/src/eval.c b/pkg/plan/src/eval.c
+index b73f377..0249d97 100644
+--- a/pkg/plan/src/eval.c
++++ b/pkg/plan/src/eval.c
+@@ -1976,4 +1976,6 @@ ret_opent: {
+       pl_raise_msgf(t, "no primop %llu (argc %u)", (unsigned long long)opset,
+                     argc);
++    if (!pl_is_nat63(name))
++      t->op_memo_refs = true;
+     *memo = (struct pl_op_memo){
+         .name = name, .opset = opset, .argc = argc, .idx = idx};
+@@ -2526,4 +2528,5 @@ static void pl_thread_unwind_run(pl_thread* t) {
+
+ void pl_thread_start(pl_thread* t, pl_val v) {
++  pl_gc_thaw(t->heap);
+   ax_assume(!t->suspendable && t->centry_depth == 0,
+             "pl_thread_start: thread is running");
+@@ -2564,4 +2567,5 @@ void pl_thread_start_apply(pl_thread* t, pl_val f, size_t argc,
+
+ void pl_thread_abandon(pl_thread* t) {
++  pl_gc_thaw(t->heap);
+   ax_assume(!t->suspendable && t->centry_depth == 0,
+             "pl_thread_abandon: thread is running");
+@@ -2572,4 +2576,5 @@ void pl_thread_abandon(pl_thread* t) {
+
+ void pl_thread_deposit(pl_thread* t, pl_val response) {
++  pl_gc_thaw(t->heap);
+   ax_assume(t->status == PL_RUN_BLOCKED,
+             "pl_thread_deposit: thread is not blocked");
+@@ -2607,4 +2612,5 @@ pl_run_status pl_thread_run(pl_thread* t, uint64_t fuel) {
+             "start it or deposit a response first",
+             (int)t->status);
++  pl_gc_thaw(t->heap);
+   /* the per-step check pre-decrements, so fuel 1 would yield before the
+    * first step and the thread could never progress */
+diff --git a/pkg/plan/src/gc2.c b/pkg/plan/src/gc2.c
+index 1c58b21..9eddd72 100644
+--- a/pkg/plan/src/gc2.c
++++ b/pkg/plan/src/gc2.c
+@@ -8,4 +8,5 @@
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #ifndef ENKI_WASM
+ #include <sys/mman.h>
+@@ -45,5 +46,6 @@ typedef struct gc2_slot {
+   gc2_finalizer* finalizer;
+   uint32_t next;
+-  bool marked;
++  bool oracle;
++  uint16_t paths;
+ } gc2_slot;
+
+@@ -52,13 +54,46 @@ typedef struct gc2_span {
+   size_t offset, bytes, stride, klass;
+   uint32_t count, used, free_head;
+-  bool available;
+-  gc2_slot slots[];
++  bool available, sealed;
++  uint32_t marked;
++  struct gc2_summary** summaries;
++  gc2_slot* slots;
++  uint64_t marks[];
+ } gc2_span;
+
++static bool marked(const gc2_span* sp, uint32_t i) {
++  return (sp->marks[i / 64] >> (i % 64)) & 1;
++}
++
++static void clear_marks(gc2_span* sp) {
++  memset(sp->marks, 0, ((sp->count + 63) / 64) * sizeof(uint64_t));
++  sp->marked = 0;
++}
++
++/* A job belongs to the store until the next handshake. Either the marker
++ * or the heap's owner takes the snapshot, whichever needs it first. */
++typedef struct gc2_job {
++  pl_heap* heap;
++  pl_val* edges;
++  bool host, done, waiting;
++  uint8_t source;
++} gc2_job;
++
++/* Never queue more than 4 MiB of inactive actor pages per store. */
++enum { DISCARD_SLOTS = 128 };
++
+ struct pl_gc2 {
++  gc2_job* jobs;
++  size_t njobs, capacity;
++  pl_cell* native_codes;
++  uint64_t code_revision;
+ #ifndef ENKI_WASM
+   pthread_mutex_t mu;
+   pthread_cond_t cv;
+   pthread_t sweeper;
++  pl_retirement *retire_head, *retire_tail;
++  size_t discard_head, discard_n;
++#ifdef __linux__
++  pl_cell *discard[DISCARD_SLOTS], *discarding;
++#endif
+ #endif
+   bool shutdown, sweeping;
+@@ -67,6 +102,20 @@ struct pl_gc2 {
+   gc2_span* spans;
+   gc2_span* available[GC2_CLASSES];
+-  gc2_span** work;
+-  size_t work_n;
++  gc2_span* work;
++  size_t span_count, work_n, cut;
++  /* One sealed generation for large stable stores. Only PINs have
++   * mutable outgoing edges (proxy targets and code attachments). */
++  size_t old_cut, old_bytes;
++  pl_val* old_pins;
++  unsigned age;
++  bool young;
++  /* Only old objects can be traced. New allocations go into fresh or
++   * already swept slabs. escaped is protected by store.mu. */
++  struct gc2_trace* trace;
++  pl_val* escaped;
++  bool classic, verify;
++  uint64_t* bits;
++  size_t bit_words;
++  uint64_t started;
+   size_t serial, allocated_since, threshold, budget;
+   pl_gc2_stats stats;
+@@ -78,4 +127,5 @@ struct pl_gc2 {
+   size_t active, blocking;
+   bool stopped;
++  uint64_t pending_since, deferred, max_deferred_ns;
+   bool requested; /* atomic via __atomic builtins */
+   pl_root_entry* roots;
+@@ -87,10 +137,18 @@ typedef struct gc2_scope {
+   bool blocking;
+   bool parked; /* inside a syscall that touches neither heap nor store */
++  /* A worker can take a short run from one size class without either
++   * allocator lock. The lease cannot cross a park, rollback or root cut. */
++  gc2_span* slab;
++  size_t last_cells;
++  uint32_t slots[16];
++  unsigned used, count;
+   struct gc2_scope* next;
+ } gc2_scope;
+ #ifdef ENKI_WASM
+ static gc2_scope* scopes;
++static gc2_scope primary;
+ #else
+ static _Thread_local gc2_scope* scopes;
++static _Thread_local gc2_scope primary;
+ #endif
+
+@@ -110,5 +168,5 @@ void pl_store_mutator_enter(pl_store* s) {
+     return;
+   }
+-  sc = malloc(sizeof(*sc));
++  sc = primary.store ? malloc(sizeof(*sc)) : &primary;
+   ax_assume(sc != NULL, "oom");
+   struct pl_gc2* g = s->gc2;
+@@ -122,4 +180,5 @@ void pl_store_mutator_enter(pl_store* s) {
+ }
+
++static void flush_reserve(struct pl_gc2* g, gc2_scope* sc);
+ void pl_store_mutator_leave(pl_store* s) {
+   if (!s)
+@@ -133,6 +192,10 @@ void pl_store_mutator_leave(pl_store* s) {
+     return;
+   *at = sc->next;
++  flush_reserve(s->gc2, sc);
+   bool blocking = sc->blocking;
+-  free(sc);
++  if (sc == &primary)
++    primary.store = NULL;
++  else
++    free(sc);
+   struct pl_gc2* g = s->gc2;
+   GC2_LOCK(&g->world_mu);
+@@ -168,4 +231,5 @@ void pl_store_mutator_park(pl_store* s) {
+     return;
+   struct pl_gc2* g = s->gc2;
++  flush_reserve(g, sc);
+   GC2_LOCK(&g->world_mu);
+   sc->parked = true;
+@@ -240,5 +304,5 @@ static void available(struct pl_gc2* g, gc2_span* sp) {
+ }
+
+-static void span_free(pl_store* s, gc2_span* sp) {
++static void span_free(pl_store* s, gc2_span* sp, bool sweeping) {
+   struct pl_gc2* g = s->gc2;
+   unavailable(g, sp);
+@@ -253,9 +317,18 @@ static void span_free(pl_store* s, gc2_span* sp) {
+     g->pages[p] = NULL;
+ #ifndef ENKI_WASM
+-  /* Discard only whole, empty extents. Never discard live slab neighbours. */
++  /* Detached but still reserved in the buddy. Let allocators proceed
++   * during page discard. Rollback walks the span list under this lock. */
++  if (sweeping)
++    GC2_UNLOCK(&g->mu);
+   (void)madvise(s->lo + sp->offset, sp->bytes, MADV_DONTNEED);
++  if (sweeping)
++    GC2_LOCK(&g->mu);
++#else
++  AX_UNUSED(sweeping);
+ #endif
+   ax_buddy_free(&g->buddy, sp->offset, sp->bytes);
++  g->span_count--;
+   g->stats.span_bytes -= sp->bytes;
++  free(sp->summaries);
+   free(sp);
+ }
+@@ -269,5 +342,8 @@ static void slot_free(struct pl_gc2* g, gc2_span* sp, uint32_t i) {
+   }
+   sp->slots[i].serial = 0;
+-  sp->slots[i].marked = false;
++  if (sp->summaries) {
++    free(sp->summaries[i]);
++    sp->summaries[i] = NULL;
++  }
+   sp->slots[i].next = sp->free_head;
+   sp->free_head = i;
+@@ -276,14 +352,48 @@ static void slot_free(struct pl_gc2* g, gc2_span* sp, uint32_t i) {
+ }
+
++static uint64_t gc2_now(void) {
++#ifdef ENKI_WASM
++  return 0;
++#else
++  struct timespec t;
++  clock_gettime(CLOCK_MONOTONIC, &t);
++  return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
++#endif
++}
++
+ static void sweep_span(pl_store* s, gc2_span* sp) {
+   struct pl_gc2* g = s->gc2;
+-  for (uint32_t i = 0; i < sp->count; i++) {
+-    if (sp->slots[i].serial && !sp->slots[i].marked) {
+-      slot_free(g, sp, i);
+-      g->stats.reclaimed_bytes += sp->stride;
++  /* The old availability lists were detached at the epoch boundary. */
++  sp->available = false;
++  sp->avail_prev = sp->avail_next = NULL;
++  /* A full sweep seals every survivor. Any refill, including a worker
++   * reservation, breaks the seal. The oracle still checks every slot. */
++  if (g->young && sp->sealed && !g->verify) {
++    available(g, sp);
++    return;
++  }
++  if (g->verify || sp->marked != sp->used) {
++    for (uint32_t i = 0; i < sp->count; i++) {
++      gc2_slot* slot = &sp->slots[i];
++      if (!slot->serial)
++        continue;
++      bool live = marked(sp, i) || (g->young && slot->serial <= g->old_cut);
++      if (g->verify) {
++        ax_assume(!slot->oracle || live, "gc2 missed reachable object");
++        if (!slot->oracle && live)
++          g->stats.excess_bytes += sp->stride;
++        slot->oracle = false;
++      }
++      if (!live) {
++        slot_free(g, sp, i);
++        g->stats.reclaimed_bytes += sp->stride;
++      }
+     }
+   }
++  clear_marks(sp);
++  if (!g->young)
++    sp->sealed = true;
+   if (!sp->used)
+-    span_free(s, sp);
++    span_free(s, sp, true);
+   else
+     available(g, sp);
+@@ -291,4 +401,52 @@ static void sweep_span(pl_store* s, gc2_span* sp) {
+
+ #ifndef ENKI_WASM
++static void trace_epoch(pl_store* s);
++void pl_store_retire(pl_store* s, pl_retirement* batch) {
++  struct pl_gc2* g = s->gc2;
++  batch->next = NULL;
++  pthread_mutex_lock(&g->mu);
++  if (g->retire_tail)
++    g->retire_tail->next = batch;
++  else
++    g->retire_head = batch;
++  g->retire_tail = batch;
++  pthread_cond_broadcast(&g->cv);
++  pthread_mutex_unlock(&g->mu);
++}
++
++#ifdef __linux__
++/* Only the owner changes h->discard_slot or reuses its space. The
++ * sweeper receives just an address. Keep the front slot reserved until
++ * madvise returns so a reused mapping cannot be discarded by mistake. */
++bool pl_gc2_discard_later(pl_heap* h) {
++  struct pl_gc2* g = h->store->gc2;
++  pthread_mutex_lock(&g->mu);
++  if (g->discard_n == DISCARD_SLOTS) {
++    pthread_mutex_unlock(&g->mu);
++    return false;
++  }
++  size_t i = (g->discard_head + g->discard_n) % DISCARD_SLOTS;
++  g->discard[i] = h->to;
++  h->discard_slot = (uint16_t)(i + 1);
++  if (++g->discard_n == 1)
++    pthread_cond_broadcast(&g->cv);
++  pthread_mutex_unlock(&g->mu);
++  return true;
++}
++
++void pl_gc2_reclaim_space(pl_heap* h) {
++  struct pl_gc2* g = h->store->gc2;
++  size_t i = (size_t)h->discard_slot - 1;
++  pthread_mutex_lock(&g->mu);
++  /* A recycled queue position may now refer to a different heap. */
++  while (g->discarding == h->to)
++    pthread_cond_wait(&g->cv, &g->mu);
++  if (g->discard[i] == h->to)
++    g->discard[i] = NULL;
++  h->discard_slot = 0;
++  pthread_mutex_unlock(&g->mu);
++}
++#endif
++
+ static void* sweep_main(void* arg) {
+   pl_store* s = arg;
+@@ -296,18 +454,54 @@ static void* sweep_main(void* arg) {
+   pthread_mutex_lock(&g->mu);
+   for (;;) {
+-    while (!g->sweeping && !g->shutdown)
++    while (!g->sweeping && !g->retire_head && !g->discard_n && !g->shutdown)
+       pthread_cond_wait(&g->cv, &g->mu);
+     if (g->shutdown)
+       break;
+-    while (g->work_n) {
+-      gc2_span* sp = g->work[--g->work_n];
++#ifdef __linux__
++    if (!g->sweeping && !g->retire_head && g->discard_n) {
++      size_t i = g->discard_head;
++      pl_cell* space = g->discard[i];
++      if (space) {
++        g->discarding = space;
++        pthread_mutex_unlock(&g->mu);
++        (void)madvise(space, PL_HEAP_MIN_CELLS * sizeof(pl_cell), MADV_DONTNEED);
++        pthread_mutex_lock(&g->mu);
++        g->discarding = NULL;
++        g->discard[i] = NULL;
++        pthread_cond_broadcast(&g->cv);
++      }
++      g->discard_head = (i + 1) % DISCARD_SLOTS;
++      g->discard_n--;
++      continue;
++    }
++#endif
++    /* Always finish a pending GC epoch before taking another batch. */
++    if (!g->sweeping) {
++      pl_retirement* batch = g->retire_head;
++      g->retire_head = batch->next;
++      if (!g->retire_head)
++        g->retire_tail = NULL;
++      pthread_mutex_unlock(&g->mu);
++      batch->dispose(batch);
++      pthread_mutex_lock(&g->mu);
++      continue;
++    }
++    if (g->trace) {
++      pthread_mutex_unlock(&g->mu);
++      trace_epoch(s);
++      pthread_mutex_lock(&g->mu);
++    }
++    while (g->work) {
++      gc2_span* sp = g->work;
++      g->work = sp->next;
++      g->work_n--;
+       sweep_span(s, sp);
+-      /* One slab/extent per lock hold; allocation can also assist below. */
+       pthread_mutex_unlock(&g->mu);
+       pthread_mutex_lock(&g->mu);
+     }
+-    free(g->work);
+-    g->work = NULL;
+-    g->sweeping = false;
++    if (g->verify)
++      g->stats.verified++;
++    g->stats.cycle_ns = gc2_now() - g->started;
++    __atomic_store_n(&g->sweeping, false, __ATOMIC_RELEASE);
+     pthread_cond_broadcast(&g->cv);
+   }
+@@ -339,7 +533,14 @@ void pl_gc2_init(pl_store* s, size_t capacity) {
+   g->stats.capacity_bytes = capacity;
+ #ifdef ENKI_WASM
++  g->classic = true;
+   g->threshold = g->budget = (size_t)8 << 20;
+ #else
++  const char* mode = getenv("ENKI_GC2");
++  g->classic = mode && !strcmp(mode, "classic");
++  g->verify = mode && !strcmp(mode, "verify");
+   g->threshold = g->budget = (size_t)64 << 20;
++  const char* floor = getenv("ENKI_GC2_BYTES");
++  if (floor && *floor)
++    g->threshold = g->budget = strtoull(floor, NULL, 10);
+   ax_assume(pthread_mutex_init(&g->mu, NULL) == 0, "gc2 mutex");
+   ax_assume(pthread_cond_init(&g->cv, NULL) == 0, "gc2 cond");
+@@ -382,5 +583,6 @@ void pl_gc2_destroy(pl_store* s) {
+   struct pl_gc2* g = s->gc2;
+   pl_store_gc_wait(s);
+-  ax_assume(!g->active && !g->stopped && !s->heaps && !ax_arrlen(g->roots),
++  ax_assume(!g->active && !g->stopped && !ax_arrlen(s->heaps) &&
++                !ax_arrlen(g->roots),
+             "gc2 teardown with live participants");
+ #ifndef ENKI_WASM
+@@ -396,4 +598,5 @@ void pl_gc2_destroy(pl_store* s) {
+       if (g->spans->slots[i].serial)
+         slot_free(g, g->spans, i);
++    free(g->spans->summaries);
+     free(g->spans);
+     g->spans = next;
+@@ -407,4 +610,9 @@ void pl_gc2_destroy(pl_store* s) {
+   ax_buddy_destroy(&g->buddy);
+   free(g->pages);
++  free(g->bits);
++  ax_arrfree(s->heaps);
++  free(g->jobs);
++  ax_arrfree(g->native_codes);
++  ax_arrfree(g->old_pins);
+   ax_arrfree(g->roots);
+ #ifndef ENKI_WASM
+@@ -417,8 +625,53 @@ void pl_gc2_destroy(pl_store* s) {
+ }
+
++static void charge(struct pl_gc2* g, size_t bytes) {
++  g->stats.allocated_total += bytes;
++  g->stats.allocated_bytes += bytes;
++  g->allocated_since = bytes > SIZE_MAX - g->allocated_since
++                           ? SIZE_MAX
++                           : g->allocated_since + bytes;
++  if (g->threshold && g->allocated_since >= g->budget)
++    __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
++}
++
++static void flush_reserve(struct pl_gc2* g, gc2_scope* sc) {
++  if (!sc || !sc->slab)
++    return;
++  gc2_span* sp = sc->slab;
++  GC2_LOCK(&g->mu);
++  charge(g, sc->used * sp->stride);
++  g->stats.reserve_hits += sc->used;
++  while (sc->count > sc->used) {
++    gc2_slot* slot = &sp->slots[sc->slots[--sc->count]];
++    slot->serial = 0;
++    slot->next = sp->free_head;
++    sp->free_head = (uint32_t)(slot - sp->slots);
++    sp->used--;
++  }
++  available(g, sp);
++  sc->slab = NULL;
++  sc->used = sc->count = 0;
++  GC2_UNLOCK(&g->mu);
++}
++
++pl_cell* pl_gc2_take(pl_store* s, size_t cells) {
++  gc2_scope* sc = scope_for(s);
++  if (!sc || !sc->slab || !cells ||
++      cells > sc->slab->stride / sizeof(pl_cell) || cells != sc->last_cells)
++    return NULL;
++  gc2_span* sp = sc->slab;
++  uint32_t i = sc->slots[sc->used++];
++  if (sc->used == sc->count)
++    flush_reserve(s->gc2, sc);
++  return (pl_cell*)(s->lo + sp->offset + i * sp->stride);
++}
++
+ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+   struct pl_gc2* g = s->gc2;
+   if (!cells || cells > SIZE_MAX / sizeof(pl_cell))
+     return NULL;
++  gc2_scope* sc = scope_for(s);
++  if (sc && sc->slab)
++    flush_reserve(g, sc);
+   size_t bytes = cells * sizeof(pl_cell), klass = 0;
+   while (klass < GC2_CLASSES && classes[klass] < bytes)
+@@ -426,10 +679,5 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+   GC2_LOCK(&g->mu);
+   gc2_span* sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+-  /* Sweep before growing/reusing a span. No new allocation is ever placed
+-   * in a span still on this epoch's sweep queue. */
+-  while (!sp && g->work_n) {
+-    sweep_span(s, g->work[--g->work_n]);
+-    sp = klass < GC2_CLASSES ? g->available[klass] : NULL;
+-  }
++  /* Do not drain unrelated size classes on the allocating thread. */
+   if (!sp) {
+     size_t actual;
+@@ -442,6 +690,9 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+     size_t stride = klass < GC2_CLASSES ? classes[klass] : actual;
+     uint32_t count = (uint32_t)(actual / stride);
+-    sp = calloc(1, sizeof(*sp) + count * sizeof(gc2_slot));
++    size_t words = (count + 63) / 64;
++    sp = calloc(1, sizeof(*sp) + words * sizeof(uint64_t) +
++                       count * sizeof(gc2_slot));
+     ax_assume(sp != NULL, "oom");
++    sp->slots = (gc2_slot*)(sp->marks + words);
+     sp->offset = offset;
+     sp->bytes = actual;
+@@ -457,4 +708,5 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+     for (size_t p = offset / GC2_PAGE; p < (offset + actual) / GC2_PAGE; p++)
+       g->pages[p] = sp;
++    g->span_count++;
+     g->stats.span_bytes += actual;
+     available(g, sp);
+@@ -465,14 +717,25 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+   ax_assume(g->serial < SIZE_MAX, "gc2 allocation serial overflow");
+   sp->slots[i].serial = ++g->serial;
+-  sp->slots[i].marked = false;
++  sp->sealed = false;
+   sp->used++;
++  if (sc && sc->last_cells == cells && klass < GC2_CLASSES) {
++    /* Assign serials at refill under store.mu. A different worker's
++     * rollback cannot invalidate this reservation. The owner flushes
++     * before taking a checkpoint or discarding a transaction. */
++    unsigned limit = sp->stride <= 256 ? 16 : 4;
++    while (sc->count < limit && sp->free_head != GC2_NONE) {
++      sc->slab = sp;
++      uint32_t j = sc->slots[sc->count++] = sp->free_head;
++      sp->free_head = sp->slots[j].next;
++      ax_assume(g->serial < SIZE_MAX, "gc2 serial overflow");
++      sp->slots[j].serial = ++g->serial;
++      sp->used++;
++    }
++  }
++  if (sc)
++    sc->last_cells = cells;
+   if (sp->free_head == GC2_NONE)
+     unavailable(g, sp);
+-  g->stats.allocated_bytes += sp->stride;
+-  g->allocated_since = sp->stride > SIZE_MAX - g->allocated_since
+-                           ? SIZE_MAX
+-                           : g->allocated_since + sp->stride;
+-  if (g->threshold && g->allocated_since >= g->budget)
+-    __atomic_store_n(&g->requested, true, __ATOMIC_RELEASE);
++  charge(g, sp->stride);
+   pl_cell* out = (pl_cell*)(s->lo + sp->offset + i * sp->stride);
+   GC2_UNLOCK(&g->mu);
+@@ -481,4 +744,5 @@ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells) {
+
+ size_t pl_gc2_checkpoint(pl_store* s) {
++  flush_reserve(s->gc2, scope_for(s));
+   GC2_LOCK(&s->gc2->mu);
+   size_t serial = s->gc2->serial;
+@@ -488,7 +752,9 @@ size_t pl_gc2_checkpoint(pl_store* s) {
+
+ void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
++  flush_reserve(s->gc2, scope_for(s));
+   struct pl_gc2* g = s->gc2;
+   GC2_LOCK(&g->mu);
+-  ax_assume(checkpoint <= g->serial, "invalid gc2 checkpoint");
++  ax_assume(checkpoint >= g->cut && checkpoint <= g->serial,
++            "invalid gc2 checkpoint");
+   /* Load transactions retain store.mu throughout. Other allocations take
+    * that same lock; post-checkpoint objects are unpublished and swept/fresh. */
+@@ -503,5 +769,5 @@ void pl_gc2_rollback(pl_store* s, size_t checkpoint) {
+     if (changed) {
+       if (!sp->used)
+-        span_free(s, sp);
++        span_free(s, sp, false);
+       else
+         available(g, sp);
+@@ -536,6 +802,9 @@ bool pl_gc2_live(pl_store* s, pl_val v) {
+   if (addr >= s->native_lo && addr < s->native_hi)
+     return true;
+-  gc2_slot* slot = find_slot(s, v, NULL);
+-  return slot && slot->marked;
++  gc2_span* sp = NULL;
++  gc2_slot* slot = find_slot(s, v, &sp);
++  return slot && (slot->serial > s->gc2->cut ||
++                  marked(sp, (uint32_t)(slot - sp->slots)) ||
++                  (s->gc2->young && slot->serial <= s->gc2->old_cut));
+ }
+
+@@ -547,5 +816,29 @@ typedef struct gc2_range {
+   uintptr_t lo, hi;
+ } gc2_range;
++/* Only a requested inspection allocates these additional edge lists. */
++enum { OTHER_ACTORS = 5, HOST_ROOTS, PROGRAMS, REPLIES, CURRENT, QUEUED, LATE };
++typedef struct gc2_probe {
++  const void* a;
++  const void* b;
++  pl_val* edges[QUEUED];
++  pl_retention* out;
++} gc2_probe;
++
++static unsigned probe_source(gc2_probe* p, const void* owner) {
++  return !owner ? 0 : owner == p->a ? 1 : owner == p->b ? 2 : 0;
++}
++
++/* Move the size between buckets as paths meet. The original five-bit
++ * histogram stays compatible. Only shared bytes outside B need the detail. */
++static void attribute(pl_retention* r, unsigned paths, size_t delta) {
++  unsigned sources = paths >> 4;
++  r->bytes[(paths & 15) | (sources ? 16 : 0)] += delta;
++  if (sources && (paths & 5) && !(paths & 10))
++    r->sources[sources] += delta;
++}
++
+ typedef struct gc2_trace {
++  gc2_probe* probe;
++  unsigned source, color;
+   pl_store* store;
+   pl_val* todo;
+@@ -553,5 +846,9 @@ typedef struct gc2_trace {
+   gc2_seen* codes;
+   gc2_range* heaps;
+-  size_t nheaps;
++  size_t nheaps, live, hits;
++  gc2_range local;
++  uint64_t* bits;
++  pl_val* shared;
++  bool capture, epoch, borrowed;
+ } gc2_trace;
+
+@@ -562,4 +859,15 @@ static int range_cmp(const void* a, const void* b) {
+
+ static uintptr_t heap_end(gc2_trace* tr, uintptr_t addr) {
++  if (addr >= tr->local.lo && addr < tr->local.hi)
++    return tr->local.hi;
++  /* Only arbitrary synchronous host roots can require another heap.
++   * The concurrent marker never traverses the heap registry. */
++  if (tr->capture && !tr->borrowed) {
++    for (ptrdiff_t i = 0; i < ax_arrlen(tr->store->heaps); i++) {
++      pl_heap* h = tr->store->heaps[i];
++      if (addr >= (uintptr_t)h->from && addr < (uintptr_t)h->free)
++        return (uintptr_t)h->free;
++    }
++  }
+   size_t lo = 0, hi = tr->nheaps;
+   while (lo < hi) {
+@@ -586,20 +894,98 @@ static void trace_visit(pl_val* slot, void* ctx) {
+     return;
+   if (addr >= (uintptr_t)s->lo && addr < (uintptr_t)s->hi) {
++    if (tr->capture) {
++      if (tr->source)
++        ax_arrpush(tr->probe->edges[tr->source - 1], v);
++      else
++        ax_arrpush(tr->shared, v);
++      return;
++    }
+     gc2_span* sp = NULL;
+     gc2_slot* mark = find_slot(s, v, &sp);
+     ax_assume(mark != NULL, "gc2 root points at a freed/non-object address");
+-    if (mark->marked)
++    if (mark->serial > s->gc2->cut ||
++        (tr->epoch && s->gc2->young && mark->serial <= s->gc2->old_cut))
+       return;
+-    mark->marked = true;
+-    s->gc2->stats.live_bytes += sp->stride;
++    uint32_t i = (uint32_t)(mark - sp->slots);
++    bool seen = marked(sp, i);
++    if (tr->color) {
++      unsigned old = seen ? mark->paths : 0;
++      if (old & tr->color)
++        return;
++      if (old)
++        attribute(tr->probe->out, old, 0 - sp->stride);
++      mark->paths = (uint16_t)(old | tr->color);
++      attribute(tr->probe->out, mark->paths, sp->stride);
++    } else if (seen)
++      return;
++    if (!seen) {
++      sp->marks[i / 64] |= UINT64_C(1) << (i % 64);
++      sp->marked++;
++      tr->live += sp->stride;
++    }
+   } else {
+     ax_assume(!(addr & 7) && heap_end(tr, addr), "gc2 unregistered heap root");
+-    if (ax_hmgeti(tr->seen, addr) >= 0)
+-      return;
+-    ax_hmput(tr->seen, addr, true);
++    if (addr >= tr->local.lo && addr < tr->local.hi) {
++      /* Lazily touch only heaps with live local objects. A producer can
++       * leave many MiB of scratch behind a single store-resident root. */
++      if (!tr->bits) {
++        struct pl_gc2* g = s->gc2;
++        size_t words =
++            ((tr->local.hi - tr->local.lo) / sizeof(pl_cell) + 63) / 64;
++        if (tr->borrowed) {
++          tr->bits = calloc(words, sizeof(*tr->bits));
++          ax_assume(tr->bits, "oom");
++        } else {
++          if (words > g->bit_words) {
++            g->bits = realloc(g->bits, words * sizeof(*g->bits));
++            ax_assume(g->bits, "oom");
++            g->bit_words = words;
++          }
++          tr->bits = memset(g->bits, 0, words * sizeof(*g->bits));
++        }
++      }
++      size_t bit = (addr - tr->local.lo) / sizeof(pl_cell);
++      uint64_t mask = UINT64_C(1) << (bit % 64);
++      uint64_t* word = tr->bits + bit / 64;
++      if (*word & mask)
++        return;
++      *word |= mask;
++      __builtin_prefetch((const void*)addr);
++    } else {
++      if (ax_hmgeti(tr->seen, addr) >= 0)
++        return;
++      ax_hmput(tr->seen, addr, true);
++    }
+   }
+   ax_arrpush(tr->todo, v);
+ }
+
++void pl_visit_owned(pl_root_visit visit, void* ctx, const void* owner,
++                    pl_val* slot) {
++  gc2_trace* tr = ctx;
++  if (visit != trace_visit || !tr->probe) {
++    visit(slot, ctx);
++    return;
++  }
++  unsigned source = probe_source(tr->probe, owner);
++  unsigned prev = tr->source;
++  tr->source = source ? source + 2 : OTHER_ACTORS;
++  visit(slot, ctx);
++  tr->source = prev;
++}
++
++void pl_visit_delivery(pl_root_visit visit, void* ctx, pl_delivery_root kind,
++                       pl_val* slot) {
++  gc2_trace* tr = ctx;
++  if (visit != trace_visit || !tr->probe) {
++    visit(slot, ctx);
++    return;
++  }
++  unsigned prev = tr->source;
++  tr->source = REPLIES + (unsigned)kind;
++  visit(slot, ctx);
++  tr->source = prev;
++}
++
+ void pl_gc2_set_finalizer(pl_store* s, pl_val v, void (*drop)(void*),
+                           void* context) {
+@@ -674,4 +1060,100 @@ static void trace_edge(gc2_trace* tr, pl_val v, bool shared) {
+ }
+
++/* A normal APP containing only other normal APPs and NATs is immutable.
++ * Its exact closure stays live with its root. Never cross a PIN, code,
++ * resource or other mutable edge. Slot reuse frees the owner's summary.
++ * Only the single concurrent marker builds or reads these masks, while
++ * all pre-cut spans are detached from allocation. */
++typedef struct gc2_mask {
++  gc2_span* span;
++  uint32_t word;
++  uint64_t bits;
++} gc2_mask;
++
++typedef struct gc2_summary {
++  size_t count;
++  gc2_mask masks[];
++} gc2_summary;
++
++static gc2_summary* summarize(pl_store* s, pl_val root) {
++  gc2_mask masks[64];
++  pl_val stack[256];
++  stack[0] = root;
++  size_t n = 0, top = 1, nodes = 0, budget = 2048;
++  while (top) {
++    pl_val v = stack[--top];
++    gc2_span* sp = NULL;
++    gc2_slot* slot = find_slot(s, v, &sp);
++    if (!slot || slot->serial > s->gc2->cut || slot->finalizer)
++      return NULL;
++    uint32_t i = (uint32_t)(slot - sp->slots);
++    uint64_t bit = UINT64_C(1) << (i % 64);
++    size_t k = n;
++    while (k && (masks[k - 1].span != sp || masks[k - 1].word != i / 64))
++      k--;
++    if (!k) {
++      if (n == sizeof(masks) / sizeof(*masks))
++        return NULL;
++      masks[n++] = (gc2_mask){sp, i / 64, bit};
++    } else {
++      if (masks[k - 1].bits & bit)
++        continue;
++      masks[k - 1].bits |= bit;
++    }
++    nodes++;
++    pl_cell* p = pl_ptr(v);
++    if (pl_hdr_kind(p[0]) == PL_K_NAT)
++      continue;
++    uint32_t cells = pl_hdr_cells(p[0]);
++    if (pl_hdr_kind(p[0]) != PL_K_APP || !(pl_hdr_flags(p[0]) & PL_F_NORMAL) ||
++        cells < 3 || cells > sp->stride / sizeof(pl_cell) || cells > budget)
++      return NULL;
++    budget -= cells;
++    for (uint32_t j = 1; j < cells; j++) {
++      if (pl_is_nat63(p[j]))
++        continue;
++      if (top == sizeof(stack) / sizeof(*stack))
++        return NULL;
++      stack[top++] = p[j];
++    }
++  }
++  /* Sparse masks cost more than walking a small closure. */
++  if (nodes < 16 || nodes < 2 * n)
++    return NULL;
++  gc2_summary* out = malloc(sizeof(*out) + n * sizeof(*masks));
++  if (out) {
++    out->count = n;
++    memcpy(out->masks, masks, n * sizeof(*masks));
++  }
++  return out;
++}
++
++static bool mark_summary(gc2_trace* tr, pl_val root, gc2_span* owner,
++                         uint32_t index) {
++  gc2_summary* summary = owner->summaries ? owner->summaries[index] : NULL;
++  if (!summary) {
++    summary = summarize(tr->store, root);
++    if (!summary)
++      return false;
++    if (!owner->summaries) {
++      owner->summaries = calloc(owner->count, sizeof(*owner->summaries));
++      if (!owner->summaries) {
++        free(summary);
++        return false;
++      }
++    }
++    owner->summaries[index] = summary;
++  }
++  for (size_t i = 0; i < summary->count; i++) {
++    gc2_mask m = summary->masks[i];
++    uint64_t* word = &m.span->marks[m.word];
++    unsigned added = (unsigned)__builtin_popcountll(m.bits & ~*word);
++    *word |= m.bits;
++    m.span->marked += added;
++    tr->live += added * m.span->stride;
++  }
++  return true;
++}
++
+ static void trace_drain(gc2_trace* tr) {
+   while (ax_arrlen(tr->todo)) {
+@@ -681,7 +1163,9 @@ static void trace_drain(gc2_trace* tr) {
+     uint32_t cells = pl_hdr_cells(p[0]);
+     size_t available_bytes;
++    gc2_slot* slot = NULL;
++    gc2_span* sp = NULL;
+     if (shared) {
+-      gc2_span* sp = NULL;
+-      ax_assume(find_slot(tr->store, v, &sp) != NULL, "lost gc2 object");
++      slot = find_slot(tr->store, v, &sp);
++      ax_assume(slot != NULL, "lost gc2 object");
+       available_bytes = sp->stride;
+     } else {
+@@ -696,4 +1180,9 @@ static void trace_drain(gc2_trace* tr) {
+       break;
+     case PL_K_APP:
++      if (shared && tr->epoch && !tr->probe && !tr->store->gc2->young &&
++          cells >= PL_APP_CELLS(8) &&
++          mark_summary(tr, v, sp, (uint32_t)(slot - sp->slots)))
++        continue;
++      /* fall through */
+     case PL_K_ENV:
+       first = 1;
+@@ -718,4 +1207,7 @@ static void trace_drain(gc2_trace* tr) {
+       break;
+     case PL_K_PIN:
++      if (tr->epoch && !tr->store->gc2->young &&
++          (!tr->color || slot->paths == tr->color))
++        ax_arrpush(tr->store->gc2->old_pins, v);
+       if (pl_pin_is_proxy(p)) {
+         pl_val target = pl_pin_proxy_target(p);
+@@ -738,48 +1230,351 @@ static void trace_drain(gc2_trace* tr) {
+ }
+
+-static void mark_world(pl_store* s) {
++/* All weak reads serialize with final weak-table cleanup. A weak hit can
++ * become a new strong root even though the graph was dead at the cut. */
++void pl_gc2_promote(pl_store* s, pl_val v) {
+   struct pl_gc2* g = s->gc2;
+-  gc2_trace tr = {.store = s};
+-  g->stats.live_bytes = 0;
+-  for (gc2_span* sp = g->spans; sp; sp = sp->next)
+-    for (uint32_t i = 0; i < sp->count; i++)
+-      sp->slots[i].marked = false;
+-  for (pl_heap* h = s->heaps; h; h = h->gc2_next)
+-    ax_arrpush(tr.heaps, ((gc2_range){(uintptr_t)h->from, (uintptr_t)h->free}));
+-  tr.nheaps = (size_t)ax_arrlen(tr.heaps);
+-  if (tr.nheaps)
+-    qsort(tr.heaps, tr.nheaps, sizeof(*tr.heaps), range_cmp);
+-  for (pl_heap* h = s->heaps; h; h = h->gc2_next) {
++  if (g->trace && !pl_is_nat63(v)) {
++    gc2_slot* slot = find_slot(s, v, NULL);
++    if (slot && slot->serial <= g->cut)
++      ax_arrpush(g->escaped, v);
++  }
++}
++
++/* Called under save_mu. Keep the disappearing edge of a shared proxy
++ * even if the marker first sees it after target publication. Never read
++ * p[5] again once the target exists: its old body may have been swept. */
++void pl_gc2_resolve(pl_store* s, pl_cell* p, pl_val target) {
++  if (pl_store_owns(s, pl_make(PL_TAG_PIN, p))) {
++    pl_store_lock(s);
++    pl_gc2_promote(s, p[5]);
++    pl_gc2_promote(s, target);
++    pl_store_unlock(s);
++  }
++  pl_pin_set_target(p, target);
++}
++
++static void trace_heap(gc2_trace* tr, pl_heap* h) {
++  for (size_t i = 0; i < h->nroots; i++)
++    h->roots[i].fn(trace_visit, tr, h->roots[i].ctx);
++  for (pl_thread* t = h->threads; t; t = t->gc2_next) {
++    /* Only pointer keys are weak. Most threads have only immediate names. */
++    if (t->op_memo_refs) {
++      memset(t->op_memo, 0, sizeof(t->op_memo));
++      t->op_memo_refs = false;
++    }
++    for (size_t i = 0; i < t->fsp; i++)
++      if (t->fstack[i].kind == PL_F_EXEC || t->fstack[i].kind == PL_F_EXECV)
++        trace_code(tr, t->fstack[i].code);
++  }
++  if (tr->capture)
++    trace_drain(tr);
++}
++
++/* Each private traversal has its own bitmap. A large heap with a single
++ * store-resident root needs no bitmap at all. */
++static void remember(pl_heap* h) {
++  uint64_t bits[128];
++  size_t cells = (size_t)(h->free - h->from);
++  if (h->gc2_roots)
++    ax_dshead(h->gc2_roots)->length = 0;
++  gc2_trace tr = {.store = h->store,
++                  .local = {(uintptr_t)h->from, (uintptr_t)h->free},
++                  .shared = h->gc2_roots,
++                  .capture = true,
++                  .borrowed = true};
++  if (cells <= 8 * sizeof(bits))
++    tr.bits = memset(bits, 0, ((cells + 63) / 64) * sizeof(uint64_t));
++  trace_heap(&tr, h);
++  if (tr.bits != bits)
++    free(tr.bits);
++  h->gc2_roots = tr.shared;
++  h->gc2_valid = true;
++  ax_arrfree(tr.todo);
++  ax_hmfree(tr.codes);
++}
++
++void pl_gc_remember_yield(pl_heap* h) {
++  struct pl_gc2* g = h->store->gc2;
++  if (h->nroots != 2 || h->gc2_owned_roots != 2 || g->classic ||
++      (!__atomic_load_n(&g->sweeping, __ATOMIC_RELAXED) &&
++       !__atomic_load_n(&g->requested, __ATOMIC_RELAXED)) ||
++      (size_t)(h->free - h->from) > 8192)
++    return;
++  pl_gc_publish(h);
++}
++
++void pl_gc_publish(pl_heap* h) {
++  pl_gc_thaw(h);
++  if (h->store && !h->store->gc2->classic)
++    remember(h);
++  pl_gc_freeze(h);
++}
++
++#ifndef ENKI_WASM
++static void finish_job(struct pl_gc2* g, gc2_job* job) {
++  GC2_LOCK(&g->mu);
++  pl_heap* h = job->heap;
++  if (!h) {
++    job->waiting = true;
++    while (!job->done)
++      GC2_WAIT(&g->cv, &g->mu);
++    GC2_UNLOCK(&g->mu);
++    return;
++  }
++  job->heap = NULL;
++  GC2_UNLOCK(&g->mu);
++
++  if (!h->gc2_valid)
++    remember(h);
++  ptrdiff_t n = ax_arrlen(h->gc2_roots);
++  if (n)
++    memcpy(ax_arraddn(job->edges, n), h->gc2_roots, (size_t)n * sizeof(pl_val));
++
++  GC2_LOCK(&g->mu);
++  job->done = true;
++  __atomic_store_n(&h->gc2_job, NULL, __ATOMIC_RELEASE);
++  if (job->waiting)
++    GC2_BROADCAST(&g->cv);
++  GC2_UNLOCK(&g->mu);
++}
++#endif
++
++void pl_gc_freeze(pl_heap* h) {
++  h->gc2_frozen = true;
++}
++
++void pl_gc_thaw(pl_heap* h) {
++  if (!h->gc2_frozen)
++    return;
++#ifndef ENKI_WASM
++  /* A mutator scope excludes the next cut and hence job array reuse. */
++  gc2_job* job = __atomic_load_n(&h->gc2_job, __ATOMIC_ACQUIRE);
++  if (job)
++    finish_job(h->store->gc2, job);
++#endif
++  h->gc2_frozen = h->gc2_valid = false;
++}
++
++static void roots(pl_store* s, gc2_trace* result, bool capture, gc2_probe* probe) {
++  struct pl_gc2* g = s->gc2;
++  gc2_trace tr = {.store = s, .capture = capture, .probe = probe};
++  size_t n = (size_t)ax_arrlen(s->heaps);
++  if (capture) {
++    if (g->capacity < n) {
++      g->capacity = n + n / 2;
++      g->jobs = realloc(g->jobs, g->capacity * sizeof(*g->jobs));
++      ax_assume(g->jobs, "oom");
++    }
++    g->njobs = 0;
++  } else {
++    for (size_t i = 0; i < n; i++) {
++      pl_heap* h = s->heaps[i];
++      ax_arrpush(tr.heaps, ((gc2_range){(uintptr_t)h->from, (uintptr_t)h->free}));
++    }
++    tr.nheaps = (size_t)ax_arrlen(tr.heaps);
++    if (tr.nheaps)
++      qsort(tr.heaps, tr.nheaps, sizeof(*tr.heaps), range_cmp);
++  }
++  for (size_t i = n; i > 0; i--) {
++    pl_heap* h = s->heaps[i - 1];
++    if (i > 16)
++      __builtin_prefetch(&s->heaps[i - 17]->gc2_job, 1);
+ #ifndef NDEBUG
+     ax_assume(h->forbid_depth == 0, "gc2 inside a no-collect window");
+ #endif
+-    for (size_t i = 0; i < h->nroots; i++)
+-      h->roots[i].fn(trace_visit, &tr, h->roots[i].ctx);
+-    for (pl_thread* t = h->threads; t; t = t->gc2_next) {
+-      /* Identity cache entries are weak; address reuse must not hit them. */
+-      memset(t->op_memo, 0, sizeof(t->op_memo));
+-      for (size_t i = 0; i < t->fsp; i++)
+-        if (t->fstack[i].kind == PL_F_EXEC || t->fstack[i].kind == PL_F_EXECV)
+-          trace_code(&tr, t->fstack[i].code);
++    unsigned source = 0;
++    if (probe && h->threads && !h->threads->gc2_next)
++      source = probe_source(probe, h->threads->host);
++    if (probe && !source && h->gc2_owned_roots)
++      source = OTHER_ACTORS;
++    if (capture && h->gc2_frozen) {
++      tr.hits += h->gc2_valid;
++      if (h->gc2_valid && !h->gc2_roots)
++        continue;
++      gc2_job* job = &g->jobs[g->njobs++];
++      *job = (gc2_job){.heap = h, .host = !h->gc2_owned_roots, .source = (uint8_t)source};
++      __atomic_store_n(&h->gc2_job, job, __ATOMIC_RELEASE);
++      continue;
+     }
++    if (capture) {
++      tr.bits = NULL;
++      tr.local = (gc2_range){(uintptr_t)h->from, (uintptr_t)h->free};
++    }
++    if (source)
++      ax_hmfree(tr.codes);
++    tr.source = source;
++    trace_heap(&tr, h);
++    if (source)
++      ax_hmfree(tr.codes);
+   }
++  tr.source = 0;
++  tr.local = (gc2_range){0};
++  tr.bits = NULL;
+   for (ptrdiff_t i = 0; i < ax_arrlen(g->roots); i++)
+     g->roots[i].fn(trace_visit, &tr, g->roots[i].ctx);
+-  pl_store_gc_roots(s, trace_visit, trace_code_root, &tr);
++  if (!capture)
++    pl_store_gc_roots(s, trace_visit, trace_code_root, &tr);
++  else {
++    tr.source = probe ? PROGRAMS : 0;
++    trace_visit(&s->ix0_expr, &tr);
++    trace_visit(&s->ix1_expr, &tr);
++    tr.source = 0;
++    /* The dense native side table only changes real pointers through
++     * pl_pin_set_code. Warmup counters and pending sentinels cannot hold
++     * references. Reuse the handles until an attachment changes. */
++    uint64_t revision =
++        __atomic_load_n(&pl_native_code_revision, __ATOMIC_ACQUIRE);
++    if (s->native_code_count &&
++        (g->code_revision != revision ||
++         (size_t)ax_arrlen(g->native_codes) != s->native_code_count)) {
++      g->code_revision = revision;
++      ax_arrsetlen(g->native_codes, s->native_code_count);
++      memcpy(g->native_codes, pl_native_code_slots,
++             s->native_code_count * sizeof(pl_cell));
++    }
++  }
+   trace_drain(&tr);
+-  pl_store_gc_weak(s);
+   ax_arrfree(tr.heaps);
+-  ax_arrfree(tr.todo);
++  tr.nheaps = 0;
+   ax_hmfree(tr.seen);
+   ax_hmfree(tr.codes);
++  ax_arrfree(tr.todo);
++  tr.capture = false;
++  *result = tr;
+ }
+
++/* Reference implementation: traverse the complete live graph while all
++ * mutators are stopped. Verify mode records its verdict per old slot. */
++static void mark_world(pl_store* s) {
++  struct pl_gc2* g = s->gc2;
++  gc2_trace tr;
++  roots(s, &tr, false, NULL);
++  if (g->verify) {
++    for (gc2_span* sp = g->spans; sp; sp = sp->next) {
++      for (uint32_t i = 0; i < sp->count; i++)
++        sp->slots[i].oracle = marked(sp, i);
++      clear_marks(sp);
++    }
++  } else {
++    GC2_LOCK(&g->mu);
++    g->stats.live_bytes = tr.live;
++    GC2_UNLOCK(&g->mu);
++    pl_store_gc_weak(s);
++  }
++}
++
++#ifndef ENKI_WASM
++/* An opted-in host may resume independently of the actor queue. Finish
++ * those loans first so a frame need not wait behind a large actor pool.
++ * Each loan ends before its owner can mutate or destroy the heap. */
++static void trace_epoch(pl_store* s) {
++  struct pl_gc2* g = s->gc2;
++  gc2_trace* tr = g->trace;
++  uint64_t start = gc2_now();
++  tr->epoch = true;
++  tr->color = tr->probe ? 1u << (HOST_ROOTS - 1) : 0;
++  if (g->young)
++    tr->live = g->old_bytes;
++  for (size_t i = 0; i < g->njobs; i++)
++    if (g->jobs[i].host)
++      finish_job(g, &g->jobs[i]);
++  for (size_t i = 0; i < g->njobs; i++) {
++    gc2_job* job = &g->jobs[i];
++    if (!job->host)
++      finish_job(g, job);
++    for (ptrdiff_t k = 0; k < ax_arrlen(job->edges); k++) {
++      if (job->source)
++        ax_arrpush(tr->probe->edges[job->source - 1], job->edges[k]);
++      else
++        trace_visit(&job->edges[k], tr);
++    }
++    ax_arrfree(job->edges);
++  }
++  if (tr->probe) {
++    trace_drain(tr);
++    ax_hmfree(tr->codes);
++    tr->color = 1u << (PROGRAMS - 1);
++  }
++  for (ptrdiff_t i = 0; i < ax_arrlen(g->native_codes); i++)
++    if (g->native_codes[i] > (uintptr_t)PL_CODE_WARM_MAX)
++      trace_code(tr, (const pl_code*)g->native_codes[i]);
++  if (g->young) {
++    for (ptrdiff_t i = 0; i < ax_arrlen(g->old_pins); i++) {
++      pl_cell* p = pl_ptr(g->old_pins[i]);
++      if (pl_pin_is_proxy(p))
++        trace_edge(tr, pl_pin_proxy_target(p), true);
++      else
++        trace_code(tr, pl_pin_code(p));
++    }
++  } else {
++    ax_arrfree(g->old_pins);
++  }
++  /* Store-owned code and retired tables live until store teardown.
++   * Copy only their pointers under mu, then decode outside the lock. */
++  pl_store_trace_programs(s, trace_visit, trace_code_root, tr);
++  if (tr->probe) {
++    /* Drain a color completely before switching. Code constants may be
++     * reachable through several owners, just like ordinary store edges. */
++    trace_drain(tr);
++    for (unsigned i = 0; i < QUEUED; i++) {
++      ax_hmfree(tr->codes);
++      tr->color = 1u << i;
++      pl_val* edges = tr->probe->edges[i];
++      for (ptrdiff_t j = 0; j < ax_arrlen(edges); j++)
++        trace_visit(&edges[j], tr);
++      ax_arrfree(edges);
++      trace_drain(tr);
++    }
++    ax_hmfree(tr->codes);
++    tr->color = 1u << (HOST_ROOTS - 1);
++  }
++  for (;;) {
++    for (ptrdiff_t i = 0; i < ax_arrlen(tr->shared); i++)
++      trace_visit(&tr->shared[i], tr);
++    ax_arrfree(tr->shared);
++    trace_drain(tr);
++    pl_store_lock(s);
++    if (!g->escaped)
++      break;
++    if (tr->probe)
++      tr->color = 1u << (LATE - 1);
++    tr->shared = g->escaped;
++    g->escaped = NULL;
++    pl_store_unlock(s);
++    if (tr->probe)
++      ax_hmfree(tr->codes);
++  }
++  /* Never free a weak object between lookup and promotion. */
++  pl_store_gc_weak(s);
++  GC2_LOCK(&g->mu);
++  g->trace = NULL;
++  g->stats.trace_ns = gc2_now() - start;
++  g->stats.live_bytes = tr->live;
++  if (!g->young) {
++    g->old_cut = g->cut;
++    g->old_bytes = tr->live;
++    g->age = 0;
++  } else {
++    g->age++;
++    g->stats.young_collections++;
++  }
++  g->budget = tr->live > g->threshold ? tr->live : g->threshold;
++  GC2_UNLOCK(&g->mu);
++  pl_store_unlock(s);
++  ax_arrfree(tr->todo);
++  ax_hmfree(tr->codes);
++  free(tr);
++}
++#endif
++
+ void pl_store_gc_request(pl_store* s) {
+   __atomic_store_n(&s->gc2->requested, true, __ATOMIC_RELEASE);
+ }
+
+-static bool collect(pl_store* s, bool force) {
++static bool collect(pl_store* s, bool force, gc2_probe* probe) {
+   struct pl_gc2* g = s->gc2;
+-  ax_assume(scope_for(s) == NULL, "gc2 collection inside a mutator scope");
++  gc2_scope* scope = scope_for(s);
++  ax_assume(!scope || (probe && scope->parked),
++            "gc2 collection inside an active mutator scope");
+   GC2_LOCK(&g->world_mu);
+ #ifndef ENKI_WASM
+@@ -802,9 +1597,60 @@ retry:
+     return false;
+   }
++#ifndef ENKI_WASM
++  /* Prefer a natural gap between turns. A continuously occupied pool
++   * still gets a handshake after one short grace period. */
++  if (g->active && !g->classic) {
++    uint64_t now = gc2_now();
++    if (!g->pending_since)
++      g->pending_since = now;
++    if (now - g->pending_since < 20000000) {
++      if (!force) {
++        GC2_UNLOCK(&g->world_mu);
++        return false;
++      }
++      pthread_cond_wait(&g->world_cv, &g->world_mu);
++      goto retry;
++    }
++  }
++  /* Never wait for an older epoch with the mutator gate closed. */
++  if (__atomic_load_n(&g->sweeping, __ATOMIC_ACQUIRE)) {
++    GC2_UNLOCK(&g->world_mu);
++    if (!force)
++      return false;
++    pl_store_gc_wait(s);
++    GC2_LOCK(&g->world_mu);
++    goto retry;
++  }
++#endif
++  uint64_t start = gc2_now();
++  g->pending_since = 0;
+   g->stopped = true;
+ #ifndef ENKI_WASM
+-  while (g->active && !g->blocking)
+-    pthread_cond_wait(&g->world_cv, &g->world_mu);
+-  if (g->blocking) {
++  if (g->active) {
++    /* Do not turn one long snapshot into a global stop. A saturated
++     * worker pool gets a short window to drain, then new arrivals may
++     * enter again. The request remains pending. This timeout only
++     * applies before capture, never partway through a root snapshot. */
++    struct timespec deadline;
++    clock_gettime(CLOCK_REALTIME, &deadline);
++    deadline.tv_nsec += 20000;
++    if (deadline.tv_nsec >= 1000000000) {
++      deadline.tv_sec++;
++      deadline.tv_nsec -= 1000000000;
++    }
++    while (g->active && !g->blocking) {
++      int rc = g->classic ? pthread_cond_wait(&g->world_cv, &g->world_mu)
++                          : pthread_cond_timedwait(&g->world_cv, &g->world_mu,
++                                                   &deadline);
++      if (rc == ETIMEDOUT)
++        break;
++      ax_assume(!rc, "gc2 handshake wait");
++    }
++  }
++  if (g->blocking || g->active) {
++    uint64_t ns = gc2_now() - start;
++    g->deferred++;
++    if (ns > g->max_deferred_ns)
++      g->max_deferred_ns = ns;
+     g->stopped = false;
+     pthread_cond_broadcast(&g->world_cv);
+@@ -816,19 +1662,28 @@ retry:
+ #endif
+   GC2_UNLOCK(&g->world_mu);
+-  pl_store_gc_wait(s);
+-  /* No mutator can own save_mu/mu now. Follow the store's lock order. */
+-  pl_store_save_lock(s);
+-  pl_store_lock(s);
+-  GC2_LOCK(&g->mu);
+-  mark_world(s);
+-  size_t n = 0;
+-  for (gc2_span* sp = g->spans; sp; sp = sp->next)
+-    n++;
+-  g->work = n ? malloc(n * sizeof(*g->work)) : NULL;
+-  ax_assume(!n || g->work != NULL, "oom");
+-  for (gc2_span* sp = g->spans; sp; sp = sp->next) {
+-    unavailable(g, sp);
+-    g->work[g->work_n++] = sp;
++  /* No active scopes, no previous sweep, gate closed. Invoke host
++   * callbacks without holding allocator or store locks: the scheduler
++   * itself allocates while holding its mailbox mutex. */
++  g->cut = g->serial;
++  /* Explicit collection always requests an exact new baseline. Bound
++   * stale retention even for actors that never run a local GC. */
++  g->young =
++      !force && !g->classic && g->old_bytes >= ((size_t)16 << 20) && g->age < 3;
++  g->started = start;
++  if (g->classic || g->verify)
++    mark_world(s);
++  if (!g->classic) {
++    g->trace = calloc(1, sizeof(*g->trace));
++    ax_assume(g->trace != NULL, "oom");
++    roots(s, g->trace, true, probe);
+   }
++  GC2_LOCK(&g->mu);
++  if (g->trace)
++    g->stats.remembered_hits += g->trace->hits;
++  /* Detach all old spans in constant time. The list grows at the front
++   * and rollback can only unlink fresh, unpublished allocations. */
++  memset(g->available, 0, sizeof(g->available));
++  g->work = g->spans;
++  g->work_n = g->span_count;
+   g->stats.collections++;
+   g->allocated_since = 0;
+@@ -837,25 +1692,41 @@ retry:
+   __atomic_store_n(&g->requested, false, __ATOMIC_RELEASE);
+ #ifdef ENKI_WASM
+-  while (g->work_n)
+-    sweep_span(s, g->work[--g->work_n]);
+-  free(g->work);
+-  g->work = NULL;
++  while (g->work) {
++    gc2_span* sp = g->work;
++    g->work = sp->next;
++    g->work_n--;
++    sweep_span(s, sp);
++  }
+   g->sweeping = false;
+ #else
+-  g->sweeping = true;
++  __atomic_store_n(&g->sweeping, true, __ATOMIC_RELEASE);
++  GC2_LOCK(&g->world_mu);
++  g->stats.pause_start_ns = start;
++  g->stats.pause_ns = gc2_now() - start;
++  if (g->stats.pause_ns > g->stats.max_pause_ns)
++    g->stats.max_pause_ns = g->stats.pause_ns;
+   pthread_cond_signal(&g->cv);
+ #endif
+-  GC2_UNLOCK(&g->mu);
+-  pl_store_unlock(s);
+-  pl_store_save_unlock(s);
+-  GC2_LOCK(&g->world_mu);
+   g->stopped = false;
+   GC2_BROADCAST(&g->world_cv);
+   GC2_UNLOCK(&g->world_mu);
++  GC2_UNLOCK(&g->mu);
++  return true;
++}
++
++bool pl_store_retention(pl_store* s, const void* a, const void* b,
++                        pl_retention* out) {
++  *out = (pl_retention){0};
++  if (!a || s->gc2->classic)
++    return false;
++  gc2_probe probe = {.a = a, .b = b, .out = out};
++  if (!collect(s, true, &probe))
++    return false;
++  pl_store_gc_wait(s);
+   return true;
+ }
+
+ void pl_store_gc_collect(pl_store* s) {
+-  (void)collect(s, true);
++  (void)collect(s, true, NULL);
+ }
+
+@@ -864,5 +1735,5 @@ bool pl_store_gc_poll(pl_store* s) {
+   if (!__atomic_load_n(&s->gc2->requested, __ATOMIC_ACQUIRE))
+     return false;
+-  return collect(s, false);
++  return collect(s, false, NULL);
+ }
+
+@@ -881,6 +1752,11 @@ pl_gc2_stats pl_store_gc_stats(pl_store* s) {
+   GC2_LOCK(&g->mu);
+   pl_gc2_stats stats = g->stats;
++  stats.pending_spans = g->work_n;
+   stats.sweeping = g->sweeping;
+   GC2_UNLOCK(&g->mu);
++  GC2_LOCK(&g->world_mu);
++  stats.deferred = g->deferred;
++  stats.max_deferred_ns = g->max_deferred_ns;
++  GC2_UNLOCK(&g->world_mu);
+   return stats;
+ }
+diff --git a/pkg/plan/src/gc2_internal.h b/pkg/plan/src/gc2_internal.h
+index 6b6b78c..df5d0a1 100644
+--- a/pkg/plan/src/gc2_internal.h
++++ b/pkg/plan/src/gc2_internal.h
+@@ -5,13 +5,24 @@
+ void pl_gc2_set_finalizer(pl_store* s, pl_val v, void (*drop)(void*),
+                           void* context);
++#if defined(__linux__) && !defined(ENKI_WASM)
++bool pl_gc2_discard_later(pl_heap* h);
++void pl_gc2_reclaim_space(pl_heap* h);
++#endif
+ void pl_gc2_init(pl_store* s, size_t capacity);
+ void pl_gc2_destroy(pl_store* s);
++pl_cell* pl_gc2_take(pl_store* s, size_t cells);
+ pl_cell* pl_gc2_alloc(pl_store* s, size_t cells);
+ size_t pl_gc2_checkpoint(pl_store* s);
+ void pl_gc2_rollback(pl_store* s, size_t checkpoint);
++/* Weak-to-strong promotion under store.mu, and the sole mutable PLAN edge. */
++void pl_gc2_promote(pl_store* s, pl_val v);
++void pl_gc2_resolve(pl_store* s, pl_cell* proxy, pl_val target);
+ bool pl_gc2_live(pl_store* s, pl_val v);
+ void pl_gc2_visit_code(const pl_code* code, pl_root_visit visit, void* ctx);
+ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
+                        void (*visit_code)(const pl_code*, void*), void* ctx);
++void pl_store_trace_programs(pl_store* s, pl_root_visit visit,
++                             void (*visit_code)(const pl_code*, void*),
++                             void* ctx);
+ void pl_store_gc_weak(pl_store* s);
+ #endif
+diff --git a/pkg/plan/src/heap.c b/pkg/plan/src/heap.c
+index fb39489..86371f0 100644
+--- a/pkg/plan/src/heap.c
++++ b/pkg/plan/src/heap.c
+@@ -8,8 +8,11 @@
+ #ifndef ENKI_WASM
+ #include <sys/mman.h>
++#include <unistd.h>
+ #endif
+
+ #include "axsys/assume.h"
++#include "axsys/ds.h"
+ #include "axsys/perf.h"
++#include "gc2_internal.h"
+ #include "internal.h"
+ #include "plan/store.h"
+@@ -217,5 +220,5 @@ static pl_cell* pl_space_alloc(size_t cells) {
+             "heap address exceeds 56 bits");
+ #if defined(__linux__) && defined(MADV_HUGEPAGE)
+-  /* A semispace is discarded after every collection (pl_space_discard), so
++  /* By default a semispace is discarded after each collection, so
+    * each cycle touches the whole of it again.  With 4 KiB pages that is one
+    * fault for every 4 KiB allocated: a third of a build's time was spent in
+@@ -246,4 +249,26 @@ static void pl_space_free(pl_cell* space, size_t cells) {
+ #endif
+ }
++
++#ifndef ENKI_WASM
++/* Adjacent native mappings can be discarded or unmapped in one call. */
++static pl_cell* pl_spaces_base(pl_cell* a, pl_cell* b, size_t cells) {
++  if (a + cells == b)
++    return a;
++  return b + cells == a ? b : NULL;
++}
++#endif
++
++static void pl_spaces_free(pl_cell* from, pl_cell* to, size_t cells) {
++#ifndef ENKI_WASM
++  pl_cell* base = pl_spaces_base(from, to, cells);
++  if (base) {
++    pl_space_free(base, cells * 2);
++    return;
++  }
++#endif
++  pl_space_free(from, cells);
++  pl_space_free(to, cells);
++}
++
+ static void pl_space_discard(pl_cell* space, size_t cells) {
+ #ifdef ENKI_WASM
+@@ -266,6 +291,6 @@ static void pl_space_reuse(pl_cell* space, size_t cells) {
+
+ pl_heap* pl_heap_new(size_t cells, pl_store* store) {
+-  if (cells < 4096)
+-    cells = 4096;
++  if (cells < PL_HEAP_MIN_CELLS)
++    cells = PL_HEAP_MIN_CELLS;
+   pl_heap* h = calloc(1, sizeof(*h));
+   ax_assume(h != NULL, "oom");
+@@ -273,14 +298,61 @@ pl_heap* pl_heap_new(size_t cells, pl_store* store) {
+   h->from = pl_space_alloc(cells);
+   h->to = pl_space_alloc(cells);
++  pl_heap_attach(h, store);
++  return h;
++}
++
++void pl_heap_attach(pl_heap* h, pl_store* store) {
++  ax_assume(!h->store && !h->free, "heap already attached");
++#ifdef PL_HEAP_REUSE_BYTES
++  pl_heap_set_reuse_limit(h, PL_HEAP_REUSE_BYTES / sizeof(pl_cell));
++#endif
+   h->free = h->from;
+-  h->limit = h->from + cells;
++  h->limit = h->from + h->cells;
+   h->store = store;
+   if (store != NULL) {
+     pl_store_lock(store);
+-    h->gc2_next = store->heaps;
+-    store->heaps = h;
++    h->gc2_index = (size_t)ax_arrlen(store->heaps);
++    ax_arrpush(store->heaps, h);
+     pl_store_unlock(store);
+   }
+-  return h;
++}
++
++void pl_heap_set_reuse_limit(pl_heap* h, size_t cells) {
++#ifndef ENKI_WASM
++  /* A partial discard must start on a page boundary. */
++  long bytes = sysconf(_SC_PAGESIZE);
++  ax_assume(bytes >= (long)sizeof(pl_cell), "invalid native page size");
++  cells -= cells % ((size_t)bytes / sizeof(pl_cell));
++#endif
++  h->reuse_limit = cells;
++}
++
++static void pl_reclaim_space(pl_heap* h) {
++#if defined(__linux__) && !defined(ENKI_WASM)
++  if (h->discard_slot)
++    pl_gc2_reclaim_space(h);
++#else
++  (void)h;
++#endif
++}
++
++static void pl_heap_detach(pl_heap* h) {
++  pl_reclaim_space(h);
++  pl_gc_thaw(h);
++  ax_assume(h->threads == NULL, "free heap before its threads");
++  if (h->store != NULL) {
++    pl_store_lock(h->store);
++    size_t i = h->gc2_index;
++    ax_assume(h->store->heaps[i] == h, "unregistered heap");
++    pl_heap* last = ax_arrpop(h->store->heaps);
++    if (last != h) {
++      h->store->heaps[i] = last;
++      last->gc2_index = i;
++    }
++    pl_store_unlock(h->store);
++  }
++  ax_arrfree(h->gc2_roots);
++  free(h->roots);
++  *h = (pl_heap){.from = h->from, .to = h->to, .cells = h->cells};
+ }
+
+@@ -288,21 +360,78 @@ void pl_heap_free(pl_heap* h) {
+   if (h == NULL)
+     return;
+-  ax_assume(h->threads == NULL, "free heap before its threads");
+-  if (h->store != NULL) {
+-    pl_store_lock(h->store);
+-    pl_heap** at = &h->store->heaps;
+-    while (*at != h) {
+-      ax_assume(*at != NULL, "unregistered heap");
+-      at = &(*at)->gc2_next;
+-    }
+-    *at = h->gc2_next;
+-    pl_store_unlock(h->store);
+-  }
+-  pl_space_free(h->from, h->cells);
+-  pl_space_free(h->to, h->cells);
+-  free(h->roots);
++  pl_heap_detach(h);
++  pl_spaces_free(h->from, h->to, h->cells);
+   free(h);
+ }
+
++pl_heap* pl_heap_recycle(pl_heap* h) {
++#if defined(__linux__) && !defined(ENKI_WASM)
++  /* Linux private anonymous mappings fault back as zero after DONTNEED.
++   * GC may have left data in either space, including the reuse prefix. */
++  pl_heap_detach(h);
++  pl_cell *a = h->from, *b = h->to;
++  size_t cells = h->cells, bytes = cells * sizeof(pl_cell);
++  pl_cell* base = pl_spaces_base(a, b, cells);
++  bool clean = base ? madvise(base, bytes * 2, MADV_DONTNEED) == 0
++                    : madvise(a, bytes, MADV_DONTNEED) == 0 &&
++                          madvise(b, bytes, MADV_DONTNEED) == 0;
++  if (clean)
++    return h;
++  pl_spaces_free(a, b, cells);
++  free(h);
++#else
++  pl_heap_free(h);
++#endif
++  return NULL;
++}
++
++#if defined(__linux__) && !defined(ENKI_WASM)
++static uintptr_t pl_pair_address(const pl_heap* h) {
++  return (uintptr_t)pl_spaces_base(h->from, h->to, h->cells);
++}
++
++static int pl_pair_order(const void* x, const void* y) {
++  uintptr_t a = pl_pair_address(*(pl_heap* const*)x);
++  uintptr_t b = pl_pair_address(*(pl_heap* const*)y);
++  return (a > b) - (a < b);
++}
++#endif
++
++size_t pl_heap_recycle_batch(pl_heap** heaps, size_t count) {
++  size_t kept = 0;
++#if defined(__linux__) && !defined(ENKI_WASM)
++  if (count > 1)
++    qsort(heaps, count, sizeof(*heaps), pl_pair_order);
++#endif
++  for (size_t i = 0; i < count;) {
++#if defined(__linux__) && !defined(ENKI_WASM)
++    /* Never bridge gaps. A split pair follows the single-heap path. */
++    uintptr_t base = pl_pair_address(heaps[i]);
++    if (base) {
++      size_t end = i;
++      size_t bytes = 0;
++      do {
++        pl_heap* h = heaps[end++];
++        pl_heap_detach(h);
++        bytes += 2 * h->cells * sizeof(pl_cell);
++      } while (end < count && pl_pair_address(heaps[end]) == base + bytes);
++      bool clean = madvise((void*)base, bytes, MADV_DONTNEED) == 0;
++      while (i < end) {
++        pl_heap* h = heaps[i++];
++        if (clean)
++          heaps[kept++] = h;
++        else
++          pl_heap_free(h);
++      }
++      continue;
++    }
++#endif
++    pl_heap* h = pl_heap_recycle(heaps[i++]);
++    if (h)
++      heaps[kept++] = h;
++  }
++  return kept;
++}
++
+ pl_store* pl_heap_store(pl_heap* h) {
+   return h->store;
+@@ -322,4 +451,5 @@ void pl_gc_allow(pl_heap* h) {
+
+ void pl_gc_add_root_source(pl_heap* h, pl_root_source src, void* src_ctx) {
++  pl_gc_thaw(h);
+   if (h->nroots == h->rootcap) {
+     h->rootcap = h->rootcap ? h->rootcap * 2 : 8;
+@@ -333,4 +463,7 @@ void pl_gc_del_root_source(pl_heap* h, pl_root_source src, void* src_ctx) {
+   for (size_t i = 0; i < h->nroots; i++) {
+     if (h->roots[i].fn == src && h->roots[i].ctx == src_ctx) {
++      pl_gc_thaw(h);
++      if (i < h->gc2_owned_roots)
++        h->gc2_owned_roots = 0;
+       h->roots[i] = h->roots[h->nroots - 1];
+       h->nroots--;
+@@ -579,9 +712,13 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
+   t->cache_stats.gc_collections++;
+ #endif
++  pl_gc_thaw(h);
+   for (size_t i = 0; i < h->nroots; i++)
+     h->roots[i].fn(pl_gc_visit, &gc, h->roots[i].ctx);
+   for (pl_thread* th = h->threads; th; th = th->gc2_next) {
+     /* Identity cache entries are weak; semispace reuse must not hit them. */
+-    memset(th->op_memo, 0, sizeof(th->op_memo));
++    if (th->op_memo_refs) {
++      memset(th->op_memo, 0, sizeof(th->op_memo));
++      th->op_memo_refs = false;
++    }
+   }
+   pl_cheney_scan(&gc);
+@@ -590,8 +727,10 @@ static void pl_collect_into(pl_thread* t, pl_heap* h, pl_cell* target) {
+       pl_collect_update_targets(&gc, h->roots[i].ctx);
+   h->live_cells = (size_t)(gc.target_free - target);
++  h->gc1_cycles++;
+   h->free = gc.target_free;
+ }
+
+-static void pl_gc_collect(pl_thread* t, pl_heap* h) {
++static void pl_gc_collect(pl_thread* t, pl_heap* h, bool defer) {
++  pl_reclaim_space(h);
+   pl_space_reuse(h->to, h->cells);
+   pl_collect_into(t, h, h->to);
+@@ -601,8 +740,20 @@ static void pl_gc_collect(pl_thread* t, pl_heap* h) {
+   h->limit = h->from + h->cells;
+
+-  pl_space_discard(h->to, h->cells);
++#if defined(__linux__) && !defined(ENKI_WASM)
++  /* Only automatic flips of small, private actor heaps can be deferred.
++   * Explicit collection, trimming and full queues release pages here. */
++  if (defer && h->cells == PL_HEAP_MIN_CELLS && !h->reuse_limit &&
++      h->gc2_owned_roots == 2 && h->nroots == 2 && h->store &&
++      pl_gc2_discard_later(h))
++    return;
++#else
++  (void)defer;
++#endif
++  if (h->cells > h->reuse_limit)
++    pl_space_discard(h->to + h->reuse_limit, h->cells - h->reuse_limit);
+ }
+
+ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
++  pl_reclaim_space(h);
+   size_t old_cells = h->cells;
+   size_t want = h->cells;
+@@ -619,6 +770,5 @@ static void pl_gc_grow(pl_thread* t, pl_heap* h, size_t need_cells) {
+   h->cells = want;
+   h->limit = h->from + want;
+-  pl_space_free(old_from, old_cells);
+-  pl_space_free(old_to, old_cells);
++  pl_spaces_free(old_from, old_to, old_cells);
+ }
+
+@@ -633,10 +783,12 @@ void pl_gc_reserve_slow(pl_thread* t, size_t cells) {
+   pl_heap* h = t->heap;
+ #ifdef PL_GC_STRESS
+-  pl_gc_collect(t, h);
++  pl_gc_collect(t, h, false);
+ #endif
+   if (ax_likely(h->free + cells <= h->limit))
+     return;
+-  pl_gc_collect(t, h);
+-  if (h->free + cells > h->limit)
++  pl_gc_collect(t, h, true);
++  /* A hot heap needs headroom for the next turn after evacuation. */
++  size_t spare = h->reuse_limit ? h->live_cells / 2 : 0;
++  if (cells + spare > pl_gc_headroom(t))
+     pl_gc_grow(t, h, cells);
+   ax_assume(h->free + cells <= h->limit, "heap exhausted after grow");
+@@ -662,20 +814,23 @@ bool pl_gc_collect_if_pressure(pl_thread* t, size_t allocation_floor_cells) {
+   if (allocated_cells == 0 || allocated_cells < threshold)
+     return false;
+-  pl_gc_collect(t, h);
++  pl_gc_collect(t, h, false);
+   return true;
+ }
+
+ void pl_gc_collect_now(pl_thread* t) {
+-  pl_gc_collect(t, t->heap);
++  pl_gc_collect(t, t->heap, false);
+ }
+
+ void pl_gc_trim(pl_thread* t) {
+   pl_heap* h = t->heap;
+-  pl_gc_collect(t, h);
++  pl_gc_collect(t, h, false);
+   size_t want = 4096;
+   while (want < h->live_cells + 4096)
+     want *= 2;
+-  if (want >= h->cells)
++  if (want >= h->cells) {
++    if (h->reuse_limit)
++      pl_space_discard(h->to, h->cells < h->reuse_limit ? h->cells : h->reuse_limit);
+     return;
++  }
+   size_t old_cells = h->cells;
+   pl_cell* old_from = h->from;
+@@ -687,6 +842,5 @@ void pl_gc_trim(pl_thread* t) {
+   h->cells = want;
+   h->limit = next + want;
+-  pl_space_free(old_from, old_cells);
+-  pl_space_free(old_to, old_cells);
++  pl_spaces_free(old_from, old_to, old_cells);
+ }
+
+@@ -722,10 +876,13 @@ static void pl_thread_roots(pl_root_visit visit, void* gc_ctx, void* src_ctx) {
+
+ pl_thread* pl_thread_new(pl_heap* h) {
++  pl_gc_thaw(h);
+   pl_thread* t = calloc(1, sizeof(*t));
+   ax_assume(t != NULL, "oom");
+   t->heap = h;
+-  t->vcap = 4096;
++  /* Every parked continuation keeps both stacks. Start with 14 KiB on
++   * standard builds. Deeper calls grow each stack independently. */
++  t->vcap = 512;
+   t->vstack = malloc(t->vcap * sizeof(pl_val));
+-  t->fcap = 4096;
++  t->fcap = 256;
+   t->fstack = malloc(t->fcap * sizeof(pl_frame));
+   ax_assume(t->vstack != NULL && t->fstack != NULL, "oom");
+@@ -748,4 +905,5 @@ void pl_thread_free(pl_thread* t) {
+   if (t == NULL)
+     return;
++  pl_gc_thaw(t->heap);
+   pl_profile_thread_free(t);
+ #ifdef PL_CACHE_STATS
+diff --git a/pkg/plan/src/internal.h b/pkg/plan/src/internal.h
+index 8ba563a..a8c2db0 100644
+--- a/pkg/plan/src/internal.h
++++ b/pkg/plan/src/internal.h
+@@ -121,4 +121,6 @@ pl_val pl_op82_close_handle(pl_thread* t, size_t ab);
+ pl_val pl_op83_read_folder(pl_thread* t, size_t ab);
+ pl_val pl_op83_fetch(pl_thread* t, size_t ab);
++pl_val pl_op83_await(pl_thread* t, size_t ab);
++pl_val pl_op83_actor_nat(pl_thread* t, size_t ab);
+ pl_val pl_op83_sleep(pl_thread* t, size_t ab);
+ pl_val pl_op83_blake3(pl_thread* t, size_t ab);
+diff --git a/pkg/plan/src/op.c b/pkg/plan/src/op.c
+index 470205d..13220d0 100644
+--- a/pkg/plan/src/op.c
++++ b/pkg/plan/src/op.c
+@@ -14,4 +14,5 @@
+ #include "axsys/util.h"
+ #include "internal.h"
++#include "gc2_internal.h"
+ #include "plan/build.h"
+ #include "plan/canon.h"
+@@ -39,4 +40,9 @@
+ #define ARG(i) (t->vstack[ab + (i)])
+
++/* Same closed-value boundary as Send. No mailbox, capability or pin hash. */
++static pl_val op_snapshot(pl_thread* t, size_t ab) {
++  return pl_store_snapshot_normal(t, ARG(0));
++}
++
+ /* ── Small helpers ─────────────────────────────────────────────────────── */
+
+@@ -869,5 +875,5 @@ static void pl_eq_publish(pl_store* store, pl_val proxy, pl_val target) {
+   pl_cell* p = pl_ptr(proxy);
+   if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
+-    pl_pin_set_target(p, target);
++    pl_gc2_resolve(store, p, target);
+   pl_store_save_unlock(store);
+ }
+@@ -1158,8 +1164,8 @@ static pl_val op_load(pl_thread* t, size_t ab) {
+ #define OP82(name, argc, mask, host)                                           \
+   {82, 0, name, argc, mask, 0, 0, 0, host, true, false, NULL}
+-/* coordination effects: the machine blocks instead of executing;
+- * deep is the initiation-time payload normalization */
+-#define OP82C(name, argc, mask, deep, body)                                    \
+-  {82, 0, name, argc, mask, deep, 0, 0, PL_HOST_OP_NONE, true, true, body}
++/* Mailbox requests suspend the actor without binding its worker. Keep the
++ * payload demands here: host I/O inside a payload still binds the sender. */
++#define OP82C(name, n, mask, deep, host, caps, body)                           \
++  {82, 0, name, n, mask, deep, host, caps, PL_HOST_OP_NONE, false, true, body}
+ /* Evaluator-local op 83 entries: no host-effect worker affinity. */
+ #define OP83_LOCAL(name, argc, mask, body)                                     \
+@@ -1302,12 +1308,9 @@ const pl_opdesc pl_ops[] = {
+      * effects within it — runs as the sender's own execution, before
+      * the request parks; the service pins already-normal values */
+-    OP82C("Spawn", 1, 0, 0b1, pl_op82_spawn),
+-    {82, 0, "Send", 2, 0, 0b10, 0b1, 0, PL_HOST_OP_NONE, true, true,
+-     pl_op82_send},
+-    {82, 0, "SendCaps", 3, 0, 0b10, 0b1, 0b100, PL_HOST_OP_NONE, true, true,
+-     pl_op82_send_caps},
+-    OP82C("Recv", 1, 0b1, 0, pl_op82_recv),
+-    {82, 0, "CloseHandle", 1, 0, 0, 0b1, 0, PL_HOST_OP_NONE, true, true,
+-     pl_op82_close_handle},
++    OP82C("Spawn", 1, 0, 0b1, 0, 0, pl_op82_spawn),
++    OP82C("Send", 2, 0, 0b10, 0b1, 0, pl_op82_send),
++    OP82C("SendCaps", 3, 0, 0b10, 0b1, 0b100, pl_op82_send_caps),
++    OP82C("Recv", 1, 0b1, 0, 0, 0, pl_op82_recv),
++    OP82C("CloseHandle", 1, 0, 0, 0b1, 0, pl_op82_close_handle),
+     OP82("Connect", 3, 0b111, PL_HOST_OP_CONNECT),
+
+@@ -1321,5 +1324,6 @@ const pl_opdesc pl_ops[] = {
+      */
+     OP83C("ReadFolder", 1, 0b1, 0, pl_op83_read_folder),
+-    OP83C("Fetch", 2, 0b11, 0b11, pl_op83_fetch),
++    {83, 0, "Fetch", 2, 0b11, 0b11, 0, 0, PL_HOST_OP_NONE, false, true,
++     pl_op83_fetch},
+     /* provisional: a blocking sleep, serviced synchronously in pkg/enki.
+      * Sleep remains index 126. */
+@@ -1352,5 +1356,5 @@ const pl_opdesc pl_ops[] = {
+     OP83_LOCAL_DEEP("BatEq", 2, 0b11, 0b11, op_bateq),
+     OP83_LOCAL_DEEP("BatHash", 1, 0b1, 0b1, op_bathash),
+-    OP82C("Self", 1, 0b1, 0, pl_op82_self),
++    OP82C("Self", 1, 0b1, 0, 0, 0, pl_op82_self),
+     /* Sequence on a host value: arg 0 to WHNF or a wormhole, then arg 1.
+      * Seq forces arg 0 as ordinary data and so rejects a capability; this is
+@@ -1403,4 +1407,15 @@ const pl_opdesc pl_ops[] = {
+ #include "../../mesa/include/ops.def"
+ #undef MESA_OP
++    OP83_LOCAL_DEEP("Snapshot", 1, 0b1, 0b1, op_snapshot),
++    {83, 0, "Await", 2, 0b11, 0, 0, 0, PL_HOST_OP_NONE, false, true,
++     pl_op83_await},
++    {83, 0, "ActorStats", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, false, true,
++     pl_op83_actor_nat},
++    {83, 0, "Until", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, false, true,
++     pl_op83_actor_nat},
++    {83, 0, "ActorTrace", 2, 0, 0, 0b11, 0, PL_HOST_OP_NONE, true, true,
++     pl_op82_send},
++    {83, 0, "ActorTrim", 1, 0b1, 0, 0, 0, PL_HOST_OP_NONE, false, true,
++     pl_op83_actor_nat},
+ };
+
+@@ -1549,11 +1564,4 @@ static bool nat_name_eq(pl_val v, const char* s) {
+ }
+
+-enum {
+-  PL_MESA_OP_COUNT = 0
+-#define MESA_OP(name) +1
+-#include "../../mesa/include/ops.def"
+-#undef MESA_OP
+-};
+-
+ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
+   pl_opbucket b = pl_op_lookup_bucket(opset, argc);
+@@ -1567,7 +1575,8 @@ int pl_op_lookup(uint64_t opset, pl_val name, uint32_t argc) {
+       return (int)i;
+   }
+-  if (opset == 83 && argc == 2) {
+-    for (size_t i = pl_nops - PL_MESA_OP_COUNT; i < pl_nops; i++)
+-      if (nat_name_eq(name, pl_ops[i].name_c))
++  if (opset == 83) {
++    /* The tail follows the fixed-index ops, including the Mesa table. */
++    for (size_t i = 168; i < pl_nops; i++)
++      if (pl_ops[i].argc == argc && nat_name_eq(name, pl_ops[i].name_c))
+         return (int)i;
+   }
+diff --git a/pkg/plan/src/pin.c b/pkg/plan/src/pin.c
+index b350d66..284dbad 100644
+--- a/pkg/plan/src/pin.c
++++ b/pkg/plan/src/pin.c
+@@ -9,4 +9,5 @@
+ #include "axsys/ds.h"
+ #include "internal.h"
++#include "gc2_internal.h"
+ #include "plan/build.h"
+ #include "plan/canon.h"
+@@ -639,5 +640,5 @@ static void save_publish_targets(save_ctx* c) {
+     pl_cell* p = pl_ptr(item->source);
+     if (pl_pin_is_proxy(p) && pl_pin_proxy_target(p) == 0)
+-      pl_pin_set_target(p, item->canonical);
++      pl_gc2_resolve(c->store, p, item->canonical);
+   }
+ }
+diff --git a/pkg/plan/src/rplan.c b/pkg/plan/src/rplan.c
+index f0bf4b8..3a346e2 100644
+--- a/pkg/plan/src/rplan.c
++++ b/pkg/plan/src/rplan.c
+@@ -960,4 +960,15 @@ pl_val pl_op83_fetch(pl_thread* t, size_t ab) {
+ }
+
++pl_val pl_op83_await(pl_thread* t, size_t ab) {
++  rp_want_nat(t, ARG(0));
++  rp_want_nat(t, ARG(1));
++  return rp_request(t, ab, 2);
++}
++
++pl_val pl_op83_actor_nat(pl_thread* t, size_t ab) {
++  rp_want_nat(t, ARG(0));
++  return rp_request(t, ab, 1);
++}
++
+ pl_val pl_op83_sleep(pl_thread* t, size_t ab) {
+   /* Seconds in arg 0; the wait happens at service time in pkg/enki.  Here we
+diff --git a/pkg/plan/src/store.c b/pkg/plan/src/store.c
+index 1737f3c..f90d0fa 100644
+--- a/pkg/plan/src/store.c
++++ b/pkg/plan/src/store.c
+@@ -639,6 +639,9 @@ void pl_store_save_unlock(pl_store* s) {
+
+ pl_cell* pl_store_try_alloc(pl_store* s, size_t cells) {
++  pl_cell* p = pl_gc2_take(s, cells);
++  if (p)
++    return p;
+   pl_store_lock(s);
+-  pl_cell* p = pl_gc2_alloc(s, cells);
++  p = pl_gc2_alloc(s, cells);
+   pl_store_unlock(s);
+   return p;
+@@ -718,4 +721,6 @@ pl_val pl_store_intern_get(pl_store* s, const uint8_t hash[32]) {
+   ptrdiff_t i = ax_hmgeti(s->intern, k);
+   pl_val value = i < 0 ? 0 : s->intern[i].value;
++  if (value)
++    pl_gc2_promote(s, value);
+   pl_store_unlock(s);
+   return value;
+@@ -1505,4 +1510,7 @@ void pl_store_register_canonical(pl_store* s, pl_val pin) {
+   ax_hmput(s->intern, key, pin);
+   ax_arrpush(s->pins, pin);
++  if (pl_addr(pin) >= s->native_lo && pl_addr(pin) < s->native_hi &&
++      p[6] >= s->native_code_count)
++    s->native_code_count = p[6] + 1;
+   if (pl_tag((pl_val)p[5]) == PL_TAG_LAW)
+     pl_store_index_hashed_law_locked(s, pin);
+@@ -1608,10 +1616,15 @@ static pl_val st_ix_expr(pl_store* s, pl_val p66, uint64_t name) {
+
+ static void pl_store_init_ix(pl_store* s) {
++  /* Publish both permanent GC2 roots once. Row evaluation must not
++   * queue behind snapshots and weak-table cleanup on every access. */
++  if (__atomic_load_n(&s->ix0_expr, __ATOMIC_ACQUIRE))
++    return;
+   pl_store_lock(s);
+   if (s->ix0_expr != 0)
+     goto done;
+   pl_val p66 = pl_store_pin_of_nat(s, 66);
+-  s->ix0_expr = st_ix_expr(s, p66, ax_s3('I', 'x', '0'));
++  pl_val ix0 = st_ix_expr(s, p66, ax_s3('I', 'x', '0'));
+   s->ix1_expr = st_ix_expr(s, p66, ax_s3('I', 'x', '1'));
++  __atomic_store_n(&s->ix0_expr, ix0, __ATOMIC_RELEASE);
+ done:
+   pl_store_unlock(s);
+@@ -1628,5 +1641,5 @@ pl_val pl_store_ix1_expr(pl_store* s) {
+ }
+
+-/* Called with the world stopped and store.mu held. Code generations and
++/* Called while all mutators and the sweeper are stopped. Code generations and
+  * their lock-free law tables retain their existing store lifetime for now.
+  * Their literal graphs must survive even when their original PIN dies. */
+@@ -1649,4 +1662,6 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
+   }
+   /* Native images are terminals, but their process-local code slots aren't. */
++  if (!s->native_hi)
++    return;
+   for (ptrdiff_t i = 0; i < ax_arrlen(s->pins); i++) {
+     uintptr_t p = pl_addr(s->pins[i]);
+@@ -1656,4 +1671,38 @@ void pl_store_gc_roots(pl_store* s, pl_root_visit visit,
+ }
+
++/* Take a stable view of the insert-only registries after the gate opens.
++ * A law is published last. Its entry and the containing table stay live
++ * across compiler replacement. The original STW traversal is the oracle. */
++void pl_store_trace_programs(pl_store* s, pl_root_visit visit,
++                             void (*visit_code)(const pl_code*, void*), void* ctx) {
++  pl_store_lock(s);
++  size_t n = ax_arrlenu(s->codes), m = ax_arrlenu(s->lawblk_retired);
++  pl_code** codes = n ? malloc(n * sizeof(*codes)) : NULL;
++  pl_lawblk_table** tables = malloc((m + 1) * sizeof(*tables));
++  ax_assume((!n || codes) && tables, "oom");
++  if (n)
++    memcpy(codes, s->codes, n * sizeof(*codes));
++  if (m)
++    memcpy(tables, s->lawblk_retired, m * sizeof(*tables));
++  tables[m] = s->lawblk;
++  pl_store_unlock(s);
++  for (size_t i = 0; i < n; i++)
++    visit_code(codes[i], ctx);
++  for (size_t i = 0; i <= m; i++) {
++    pl_lawblk_table* tb = tables[i];
++    if (!tb)
++      continue;
++    for (size_t k = 0; k < tb->cap; k++) {
++      pl_val law = __atomic_load_n(&tb->slots[k].law, __ATOMIC_ACQUIRE);
++      if (law) {
++        visit(&law, ctx);
++        visit_code(tb->slots[k].code, ctx);
++      }
++    }
++  }
++  free(tables);
++  free(codes);
++}
++
+ void pl_store_gc_weak(pl_store* s) {
+   for (ptrdiff_t i = ax_hmlen(s->intern); i-- > 0;)
+@@ -1719,4 +1768,5 @@ void pl_store_free(pl_store* s) {
+     return;
+   PL_STORE_PROFILE("store.close");
++  pl_store_gc_wait(s); /* The marker borrows store-owned code and tables. */
+   pl_store_cache_checkpoint(); /* rows compiled since the last Save */
+   if (s->compiler_t != NULL)
+diff --git a/pkg/plan/src/store_bundle.c b/pkg/plan/src/store_bundle.c
+index adeb20c..7a4e151 100644
+--- a/pkg/plan/src/store_bundle.c
++++ b/pkg/plan/src/store_bundle.c
+@@ -196,4 +196,8 @@ static pl_silo_reader bundle_reader_new(bundle_reader* r) {
+ }
+
++static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
++                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
++                          char* err, size_t err_cap);
++
+ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+                               const uint8_t entry_hash[32], pl_val* entry,
+@@ -214,4 +218,25 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+                                                 .close = bundle_close});
+   s->format = PL_STORE_FORMAT_BUNDLE_V1;
++  if (import_bundle(s, b, bytes, len, entry_hash, entry, err, err_cap))
++    return s;
++  pl_store_free(s);
++  return NULL;
++}
++
++bool pl_store_import_bundle(pl_store* s, const uint8_t* bytes, size_t len,
++                            const uint8_t entry_hash[32], pl_val* entry,
++                            char* err, size_t err_cap) {
++  *entry = 0;
++  bundle_store* b = calloc(1, sizeof(*b));
++  if (!b)
++    return bundle_error(err, err_cap, "out of memory importing bundle");
++  bool ok = import_bundle(s, b, bytes, len, entry_hash, entry, err, err_cap);
++  bundle_close(b);
++  return ok;
++}
++
++static bool import_bundle(pl_store* s, bundle_store* b, const uint8_t* bytes,
++                          size_t len, const uint8_t entry_hash[32], pl_val* entry,
++                          char* err, size_t err_cap) {
+   pl_store* scratch = pl_store_new_mem();
+   pl_heap* heap = pl_heap_new(1U << 16, s);
+@@ -293,9 +318,6 @@ pl_store* pl_store_new_bundle(const uint8_t* bytes, size_t len,
+   pl_heap_free(heap);
+   pl_store_free(scratch);
+-  if (!ok) {
+-    pl_store_free(s);
++  if (!ok)
+     *entry = 0;
+-    return NULL;
+-  }
+-  return s;
++  return ok;
+ }
+diff --git a/pkg/plan/src/store_native.c b/pkg/plan/src/store_native.c
+index 4ee73b4..3e3443d 100644
+--- a/pkg/plan/src/store_native.c
++++ b/pkg/plan/src/store_native.c
+@@ -10,4 +10,5 @@
+
+ pl_cell* pl_native_code_slots;
++uint64_t pl_native_code_revision;
+
+ static bool native_unavailable(char* err, size_t cap) {
+@@ -204,5 +205,6 @@ typedef struct native_store {
+
+ pl_cell* pl_native_code_slots;
++uint64_t pl_native_code_revision;
+ static pthread_mutex_t native_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+ static bool nerror(char* err, size_t cap, const char* fmt, ...) {

@@ -2,7 +2,7 @@
 
 Run `extras/mounts/actors/repl` from the Shrine checkout. It starts a local Eden console and one service at `/0x11/io/actors`. It opens no listening port or graphical window. EOF ends the session and releases its store.
 
-The launcher builds a release Wisp with Mesa disabled in `.check/actors` from the sibling Enki checkout. Override `ENKI_ROOT` or set `WISP` to a compatible executable. This needs Enki's native dependencies, including libsecp256k1. Use `SECP256K1_PREFIX` for a nonstandard prefix. The locked Enki predates these actor operations. The first boot also compiles Eden and caches its compiler image.
+The launcher uses Nix to build Wisp from [the same Enki source as Goo](../goo/host/enki.nix). Set `ENKI_ROOT` to an absolute path to test a compatible checkout or `WISP` to supply a prebuilt executable. The first boot also compiles Eden and caches its compiler image.
 
 With a matching Wisp, the equivalent command is
 
@@ -169,8 +169,7 @@ Enki's native live `Until` takes an absolute monotonic deadline in
 nanoseconds. It returns the wake time or zero if there is mail, leaving
 the message for `Recv`. Linux uses `ppoll`. Other native builds round the
 wait up to milliseconds. Use deterministic inputs for replay and WASM,
-where this live clock is unavailable. The matching sibling Enki checkout
-is required until the locked dependency includes `Until`.
+where this live clock is unavailable.
 
 ## Send structured edits from Eden
 
@@ -361,8 +360,8 @@ extras/mounts/actors/bench-gc2 /path/to/gallery.p6 8192 poll --actors
 extras/mounts/actors/bench-gc2 /path/to/gallery.p6 8192 force --actors
 ```
 
-The Linux benchmark needs the adjacent `gallery.p6.root` and a local Enki
-source tree (set `ENKI_ROOT` to override the sibling checkout). It drives
+The Linux benchmark needs the adjacent `gallery.p6.root` and native Enki
+build dependencies. It gets the source from Nix or `ENKI_ROOT`. It drives
 the Foil slider at 240 Hz, checks every prepared value and commits synthetic
 100,000-vertex PLAN snapshots on a second heap. Both modes request a
 collection 3 ms after the preceding one finishes. `poll` permits young

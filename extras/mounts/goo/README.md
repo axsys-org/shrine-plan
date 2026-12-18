@@ -8,7 +8,8 @@ surface you want to run.
 | Open [Goobase](#run-goobase-from-foil) on native Linux | `extras/mounts/goo/bin/petafab-gallery` |
 | Serve the same gallery in [WebAssembly](#run-the-local-browser-gallery) | `extras/mounts/goo/bin/petafab-wasm` |
 | Open [Hello Grove](#open-a-published-workspace-in-petafab) in a native window | `extras/mounts/goo/bin/petafab-workspace http://127.0.0.1:8137/hello-grove` |
-| Write a [native text-field app](#build-a-native-text-field-app) | `extras/mounts/goo/bin/petafab-gui` |
+| Build the [two-field editor stage](../petafab-editor/README.md) | `extras/mounts/petafab-engine/dev --live editor` |
+| Open the [native Field Journal](#field-journal) | `extras/mounts/goo/bin/petafab-gallery --page journal` |
 | Inspect the [engine and performance panel](../petafab-engine/README.md) | `extras/mounts/petafab-engine/dev gallery` |
 | Compile [standalone HTML](#standalone-compiler-and-html) | `extras/mounts/goo/bin/goo` |
 
@@ -180,8 +181,10 @@ The integrity tests exercise changed font bytes, changed definitions and unliste
 assets. These checks do not require the historical oracle tree.
 
 Run [Petafab’s Foil and gallery checks](#verify-goobase) for component changes.
-The standalone CLI's historical differential commands require a separate
-oracle checkout. Those fixtures are outside the mount.
+The standalone CLI's historical differential commands (`test`, `test-gate`,
+`test-layout`, `test-metrics` and `test-html`) require the old oracle checkout
+at the repository root under `goo/`. The current mount ships its own
+[type checks](TYPES.md) and [ordered rules](SEMANTICS.md#validation).
 
 ## Mount and production boundary
 
@@ -323,7 +326,7 @@ The mount's stylesheet applies to its browser shell only.
 
 On Linux, build the adjacent renderer with the in-process workspace entry
 point. Build the driver with the same C++ ABI and nlohmann JSON headers.
-Building the package requires Nix, the locked Enki inputs, Bash, Node, a
+Building the package requires Nix, the locked Enki inputs, Bash, jq, a
 C++20 compiler, pkg-config, SDL3, libxml2, libcurl, OpenSSL and libuuid.
 The launcher builds missing or stale local artifacts in `.check/goo-host`.
 To package them in advance, run the following from the repository root.
@@ -335,6 +338,19 @@ cmake --build ../NoGraphicsAPI/build-goo --target example_goo_atlas
 "$goo/host/export-pin" --test goo_app/workspace_tests
 ```
 
+The [development launchers](host/native) use the [same mount traversal](host/mount-files)
+as the exporter. The [input fingerprint](host/inputs) covers declared modules,
+Grove files, compiler and runtime sources, native headers and assets. A changed
+dependency with an older timestamp still rebuilds the package. Touching an
+unchanged file leaves the cache valid. Geometry and the native profiler use
+the same check. An explicit `GOO_HOST_BUILD` skips source discovery entirely.
+
+To use the same publication for a browser build, pass the completed native
+package as the second argument to `wasm/build-gallery`. The build copies the
+portable pins and generated display, text and shader inputs and compiles the
+matching WASM evaluator. A one-argument invocation publishes from source.
+See [the paired sweep](#compare-native-and-wasm-preparation) for both commands.
+
 [The gallery packer](host/pack.c) compiles the exported Foil program's reachable
 laws to P6 during the build. Native and WASM use the [same loader](host/gallery.h).
 Each checks the package against a build-time root before attaching bytecode.
@@ -342,8 +358,14 @@ Reflection still sees the original public pin. Set `PL_CODE_STATS=1` on native
 to check the entry and attached law count. An explicit native `--site DIRECTORY`
 uses that site's portable `wasm/checkbox.pin.json` with interpreted execution.
 
-The mount applies a [small Silo decoder patch](host/enki-silo.patch) to the
-locked Enki source when building either gallery runtime. Silo encodes a long
+[Both gallery runtimes](host/enki.nix) build from the Enki revision in
+`flake.lock`. The [temporary backport](host/enki-resident.patch) includes
+the native mailbox, snapshot and collector changes plus WASM coordination
+stubs. Remove it when updating to a lock that includes those changes.
+Wisp for publication still uses the locked compiler. Set `ENKI_ROOT` to
+an absolute path only to test a compatible replacement for both runtimes.
+The mount also applies a [Silo decoder patch](host/enki-silo.patch).
+Silo encodes a long
 application in groups of up to 15 arguments. Reserving its final extent once
 avoids allocating and copying each intermediate prefix. Wire validation,
 content hashes and the store limit stay unchanged. Recheck this patch when
@@ -358,8 +380,8 @@ and the native renderer. With `--perf-report FILE`, a clean workspace run
 should have zero requests and bytes under `ipc`.
 
 The [Foil cases](workspace_tests.foil) exercise the host and its reducers.
-The Python reference implementation is used for comparative benchmarks
-and tests only. The optional local recipe installer is also a separate tool.
+The [native regression fixture](scripts/check_workspace.py) supplies a local HTTP
+endpoint and opens the production window directly, without a compositor.
 
 To repeat the headless comparison, start a disposable Eden world from the
 root of this Shrine checkout. Both clients use the same HTTP mounts.
@@ -514,7 +536,7 @@ the publisher's `goo_virtual/viewport` function. [`goo_page_cache/touch`](virtua
 looks up the width, height and row interval in most-recent-first order.
 The native pin returns the
 seven fields of `goo_workspace/placement` directly, including the cache slot
-and hit flag. Only portable stepper clients need the document form.
+and hit flag. The Foil reducer returns typed state and errors directly.
 The reducer promotes a hit and recycles the least recently used slot on a
 miss once all four slots are occupied. A failed fetch never commits that move.
 The driver retains
@@ -524,10 +546,10 @@ after leaving the mounted range.
 
 Use `--page-report FILE` for the [in-process preparation timings](PORTABLE.md)
 and `--perf-report FILE` for [renderer measurements](PLATFORMS.md).
-The [older preparation harness](scripts/bench_virtual_prepare.py) measures
-the Python reference implementation. Keep its results separate from native
-driver timings. Neither preparation measurement includes GPU submission or
-presentation.
+The [preparation benchmark](scripts/bench_virtual_prepare.py) publishes its
+[workload and cache expectations](workspace_tests.foil) from Foil and drives
+the native window ABI. The harness records both placement time and total
+window time, excluding GPU submission and presentation.
 
 To reproduce the 240 Hz comparison, build the probe and reference fixture
 as in [Measure a local edit](#measure-a-local-edit). Select the compositor's
@@ -548,96 +570,44 @@ python3 "$checks/bench_virtual_prepare.py" http://127.0.0.1:8137/virtual-ledger 
   --local-pin --widths 616
 ```
 
-## Try the pinned transition in Petafab
+## Build an animated column
 
-From the Shrine checkout, use a Python environment with Pillow, set `WISP` to
-the Shrine Wisp executable, and build `example_goo_atlas` in the adjacent
-NoGraphicsAPI checkout. The launcher starts both resident workers and opens the
-real code panel one character short of wrapping.
+[Petafab Editor](../petafab-editor/README.md) runs the two-field demo as a Foil stage.
+Build once, then use [the native shell](../petafab-engine/README.md) or open the browser preview.
 
 ```sh
-python3 extras/mounts/goo/bin/petafab-motion --fullscreen
+extras/mounts/petafab-editor/build
+extras/mounts/petafab-engine/dev .check/petafab-editor
 ```
 
-Type `x` and press Backspace while the panel is expanding. The default column
-has 384 trailing siblings. `--siblings` selects another count, and `--petafab`
-and `--renderer` accept alternate checkout and binary paths.
+Type one character at the end of **Source** to wrap the line. Click **Result**
+while it moves, or press Backspace mid-wrap. Picking uses the last displayed
+position. A reversal starts at the current position on the pinned curve.
+The [editor tests](../petafab-editor/tests.foil) check these endpoints. The
+[column oracle](prepared_tests.foil) compares a single displacement with all
+384 sibling positions from full Goo layout in both directions.
 
-The fixture selects a 100 ms transition carrying a pinned scalar function.
-Petafab samples that function with elapsed progress and sends one displacement
-to the shader. An interrupted transition starts at the current edge position.
-To inspect the same function at arbitrary input positions, in either order,
-run the sampler directly. Input and output are millionths of full progress.
+A custom mount can depend on `petafab-editor` and expose its own factory.
+Supply two distinct field IDs, an initial focus index, the maximum column
+width in CSS pixels, a pinned transition and an update function. Delegate to
+`editor/update` to keep the standard input, selection, IME and undo behavior.
 
-```sh
-python3 extras/mounts/goo/scripts/motion_sampler.py --sample-at 0 400000 1000000 400000
-```
-
-Pass `--test-motion` to the launcher to replay wrap and Backspace and compare
-the submitted coordinates with a fresh full Shrine layout at the selected
-sibling count. Set `GOO_MOTION_TRACE` to a CSV path to retain the frame trace.
-
-## Build a native text-field app
-
-See [platform coverage](PLATFORMS.md) for the tested hosts, mobile release cases
-and repeatable checks for retained edits and idle rendering.
-
-Import `goo_app/gui` for editable fields arranged in a column. Each field has
-a stable ID, committed text, a caret and a selection anchor. A model holds the
-ordered fields and the index of the focused one. This is the complete Foil app
-contract for rendering a new column with standard editing behavior.
-
-```text
-- goo_app/gui
-- goo_app/motion
+```foil
+- petafab_editor/program
 
 + notes
-  + initial
-    ^ goo_gui/model
-    | goo_gui/model [(goo_gui/text_field "title" "Draft") (goo_gui/text_field "body" "First line")] 0
-  + transition
-    ^ goo_motion/transition
-    | goo_motion/transition 100000000 (pin goo_motion/cubic_out)
+  + program
+    \ ignored=nat
+    ^ {\ str str str str str str str str str}json
+    = seed (goo_gui/model [(goo_gui/text_field "title" "Draft") (goo_gui/text_field "body" "First line")] 0)
+      motion (goo_motion/transition 100000000 (pin goo_motion/cubic_out))
+      app (editor/application seed 224 motion editor/update)
+    | editor/dispatch editor/style app
 ```
 
-This two-field demo uses the Python [GUI worker](scripts/gui_worker.py) and
-[motion sampler](scripts/motion_sampler.py) over local sockets. The gallery
-and published workspace run their Foil programs in process. For a standalone
-editor built on the current stage, start with [Petafab Editor](../petafab-editor/README.md).
-
-Run the demo from the Shrine checkout with Python 3 and Wisp on `PATH`,
-or supply Wisp via `--wisp`.
-
-```sh
-extras/mounts/goo/bin/petafab-gui
-extras/mounts/goo/bin/petafab-gui --test
-```
-
-These commands use the adjacent NoGraphicsAPI build. The bundled demo starts
-one character short of a wrap in its first field. Type `x`, then click the
-second field as it moves. The replay performs this sequence and verifies which
-field received the click and the subsequent character.
-
-To run your own app, register its source in your mount and pass
-`--mount MOUNT --app MODULE NAMESPACE`. For the example above the namespace is
-`notes`. Use unique field IDs, reserve `column` for the parent, and provide a
-valid initial focus index. `--width` sets the column width in CSS pixels.
-For custom behavior, pass `--update ENTRY` to use a function in your app
-namespace with the same signature as `goo_gui/dispatch`. An update receives
-the model, operation, field ID, byte offset, and inserted text. Pointer actions
-name the field under the pointer. Keyboard actions name the field focused when
-the key was pressed. The update returns the new model and can delegate standard
-edits to the library.
-
-The initial native backend accepts printable ASCII and line feeds using Goo's
-measured monospace profile. It supports click and drag selection, Tab and
-Shift+Tab, keyboard editing and clipboard operations. Double-click selects the
-word under the pointer. Ctrl+Left and Ctrl+Right move by word. Add Shift to
-extend the selection, or use Ctrl+Backspace and Ctrl+Delete to erase by word.
-The code-field model groups letters, digits and underscores into identifiers
-and treats a run of punctuation as a separate word. The worker keeps the
-prepared display for focus and selection changes and prepares the column again
-when the field IDs or contents change.
+Publish with `PETAFAB_TYPE=1 extras/mounts/petafab-engine/build MOUNT MODULE notes/program OUTPUT --factory`.
+The stage presents two fields. Larger columns can use `goo_gui/column` directly
+and arrange their prepared nodes in a Goo surface.
 
 ## Edit a live Petafab window from Eden
 
@@ -890,8 +860,6 @@ Both windows should show the edit. For headless use, run
 `(cd .check/goo-host-eden && ./mesh-check --repl)` after the development
 build. This starts its own application with two mounted actors and zero
 views. See [runtime ownership and guards](../actors/README.md#shared-native-runtime).
-The native build uses the adjacent Enki checkout or `ENKI_ROOT` until
-the locked release includes the mailbox and resident executor APIs.
 
 Run `GOO_TEST_ACTOR=1 extras/mounts/goo/host/build-workspace` to exercise
 the native mailbox and SDL wake path during a build. The check needs no
@@ -1022,9 +990,17 @@ only those edits. The inspector resolves its local changes through Shrine's
 runs. An ordinary typed field grants no inspector permissions.
 
 A role selects its [Grove codecs](../codecs/value_codecs.grove). Read
-the underlying value with `card.field_text(slot)`, `card.nat_at(slot 0)` or
-`card.bool_at(slot .false)`. Grove shares the base text reader behind one
-compiled law. Missing and non-text fields return the empty string.
+with [the compact readers](../../../src/foil/stdlib/runtime/grove/fields.foil)
+`card.field_text(slot)`, `card.field_nat(slot 0)` or `card.field_flag(slot .false)`.
+Use `card.field_value(slot)` for the optional raw pail. Missing or foreign
+values return the requested fallback, or empty text for a text read.
+These laws share one lookup into the large base unit. The
+[observation pass](../../../src/reaver/foil-observe.rvr) recognizes them by
+module, name and arity.
+Choose the codec on the declaring role. For example, the slider uses
+`drag` as a flag and Tabs uses it as a numeric width preset. Keep text
+for drafts, formatted values and fields where empty differs from zero.
+Named checkpoints read the stored spelling using the destination codec.
 For read/write access use a
 [Grove field](../../../src/foil/stdlib/runtime/grove/access.foil).
 
@@ -1515,7 +1491,7 @@ Foil reads. This example uses the same boundary as [Tabs](styled_jz_tabs.foil).
  + label
    \ m=myth
    ^ str
-   ? m.bool_at('/enabled ./false) m.txt_at('/title) "Disabled"
+   ? m.field_flag('/enabled ./false) m.field_text('/title) "Disabled"
  + observed_label
    ^ derived/call[{\ myth ^ str}]
    | derived/observe[str] label
@@ -1548,6 +1524,10 @@ the predicate when collecting subscriptions. A path can be a literal,
 a captured key, or a conditional choice. An unsupported predicate watches
 both arms. Opaque uses of the record and unknown keys observe the whole
 record, represented by an empty path and published as `<owner>/record`.
+Inside an observed reader, `(grove_access/number '/count).get(m)` watches
+the same slot as `m.field_nat('/count 0)`. Direct `text`, `flag`, `numbers`
+and `separated` fields also participate. An externally supplied extractor
+can read any slot, so the compiler conservatively observes the record.
 Keep side effects outside the observed boundary.
 
 Use `derived/capture` for a painter that also takes bounds or children.
@@ -2151,17 +2131,45 @@ a built native gallery and the adjacent NoGraphicsAPI checkout.
 ```sh
 c++ -std=c++20 -O1 -I../NoGraphicsAPI/include \
     -I../NoGraphicsAPI/examples/goo_atlas/shrine \
+    extras/mounts/goo/scripts/check_virtual_list_events.cpp \
+    $(pkg-config --cflags --libs sdl3) -o .check/test-virtual-events
+.check/test-virtual-events
+c++ -std=c++20 -O1 -I../NoGraphicsAPI/include \
+    -I../NoGraphicsAPI/examples/goo_atlas/shrine \
     extras/mounts/petafab-goo/test-retained.cpp \
     $(pkg-config --cflags --libs sdl3) -o .check/test-retained
 .check/test-retained .check/goo-host
-.check/test-retained .check/goo-host --typing
-.check/test-retained .check/goo-host --table
-.check/test-retained .check/goo-host --columns
-.check/test-retained .check/goo-host --history
-.check/test-retained .check/goo-host --journal
+goo=extras/mounts/goo
+"$goo/host/export-pin" .check/bench.json goo_app/resize_bench goo_resize_bench/plan --text
+for mode in typing table columns history journal; do
+    .check/test-retained .check/goo-host "--$mode" .check/bench.json || break
+done
 ```
 
-The test runs the native input consumer offscreen. It interleaves edits and undo
+### Compare native and WASM preparation
+
+Use the native package and test executable built above. The [Foil workload](resize_bench.foil)
+defines the desktop height and width changes, the second desktop width
+boundary, a phone width change and a run of previously unseen widths.
+The [runner](wasm/bench-gallery.mjs) discovers routes from the published
+gallery and rejects different P6 files before sampling either host.
+
+```sh
+goo=extras/mounts/goo
+"$goo/wasm/build-gallery" .check/goobase .check/goo-host
+node "$goo/wasm/bench-gallery.mjs" .check/bench.json .check/goobase \
+    .check/test-retained .check/goo-host > .check/resize-results.json
+node "$goo/wasm/enki-test.mjs" .check/goobase/wasm --all --bench .check/bench.json
+```
+
+Each sequence has 16 warmups and 64 measured requests. The output includes
+every measured duration in milliseconds, nearest-rank p95, maximum and the
+number over 1/240 second. Native measures the in-process window request.
+WASM measures the same stage through Node. Neither clock includes GPU work
+or presentation. Run `petafab-engine/check gallery interaction` with
+`GOO_WASM_SITE=.check/goobase` for browser coverage.
+
+The separate `test-retained` correctness run exercises the native input consumer offscreen. It interleaves edits and undo
 in two copies of the same editor, closes one, and opens a fresh copy. It compares visible items,
 selection and copy effects, nested panes, overlays and bindings across full and
 retained preparation. It leaves the system clipboard alone.
@@ -2172,9 +2180,9 @@ Textarea and checks Undo. The timer surrounds the native input request and
 excludes rendering and presentation. Use the same build and machine for
 comparisons.
 
-Run `.check/test-retained .check/goo-host --charts` and
-`node extras/mounts/goo/wasm/enki-test.mjs SITE/wasm --charts` with matching
-drivers and gallery bundles. Each alternates widths 1000 ↔ 1001 and
+Append `--charts` to the `bench-gallery.mjs` command before the output
+redirection to run the focused Chart and Plot comparison on both targets.
+Each alternates widths 1000 ↔ 1001 and
 1001 ↔ 1002 at height 720 on both pages, warming up for 16 events before
 measuring 256. Times cover native window requests or WASM preparation
 through display-list delivery. GPU presentation is outside these tests.
@@ -2204,13 +2212,20 @@ compares dragged highlights with committed geometry. Set `GOO_EARLY_DRAG=1` to
 start rich drags before the worker acknowledges the press. Timings end at canvas
 submission. Measure the browser's actual refresh cadence separately.
 
-To audit exactly which routes a build contains, run `node extras/mounts/goo/wasm/catalog-inventory.mjs SITE` with its build directory. The command opens each registered route and compares it with the 49 Base and 92 styled reference entries. Add `--require-complete` to fail on missing entries.
+Run the [catalog check](../../design/goo-gpui-kit-parity.md) against a built site
+to compare registered routes with the Base and styled references. Use
+`--require-complete` to fail on missing entries and `--inspect` to open each
+inspector and verify its pickers.
 
 #### Field Journal
 
 Open `extras/mounts/goo/bin/petafab-gallery --page journal`. This native
 example uses the same local `bunny.mesh`, `model.vert` and `model.frag` as
 Bunny Market, under `PETAFAB_MODEL_DIR` (default `.check/goo-sculpt`).
+For the web gallery, follow [the same packaging steps](#bunny-market)
+and open `?page=journal`. Without a mesh, the orbit target shows a static
+poster. Use the model pack when checking camera or finish changes.
+
 Drag the rabbit, use Left, Right or Home while it has focus, or change
 the finish. Scroll until the top of the picture is cropped, then open
 **Casting notes**. The inserted paragraph sits above the picture and the
@@ -2243,13 +2258,21 @@ presentation and positioned record distinction in Liam's CLIM branch.
   authority. Inspecting or addressing a control still uses the existing Goo
   surface and its grant.
 * A drawing has a stable local key, a revision, measured height and local
-  paint. Change the revision for every input that affects the paint. Width
-  is checked separately. The clip, current offset and order belong to the
-  parent. The cold projection explicitly places each box and line.
+  paint. Change the revision for every input that affects the paint except
+  width. The parent owns clipping, scroll offset and order.
 * The [journal role](models.grove) inherits the scroll anchor and local pixel
   from `document_view`. Text selection uses a separate paragraph key and two
   source byte offsets. A changed wrap or an inserted paragraph preserves
   those offsets. Selection in the example stays within one paragraph.
+
+Use `goo_folio/fixed` when a width change requires new paint. For reusable
+measurements, pass `goo_folio/measured` a width interval and a function that
+places the result at the current width. Keep the measured content in that
+function and leave the old page out of it. The interval includes the lower
+bound and excludes the upper bound. [Rich text](folio.foil) intersects the
+wrap and line paint intervals after accounting for padding. Within that
+range only the hit box and drag binding need a new width. [The tests](journal_tests.foil)
+compare selection and placement with a fresh layout across breakpoints.
 
 `goo_folio/viewport` emits a bounded set of keyed children with one common
 clip and one screen of overscan on either side. Use it for short mixed
@@ -2264,7 +2287,9 @@ before a semantic edit. A common clip lets text, buttons and a sampled
 mesh share one draw root. The GPU reads the same quads and placements.
 A changed camera, material or target size refreshes the viewport texture.
 The fast path currently covers one immutable mesh viewport per window.
-Live mesh streams and additional models keep the direct indexed path.
+For live meshes or multiple models, every mesh uses the direct indexed
+path and the renderer records the pane again on scroll. That includes
+models in overscan that may become visible during the translation.
 Changes to the pane, density, atlas generation, animation or active editing
 can require a fresh recording. The placement ring and retirement clock
 advance together on recordings so replay cannot age out its own geometry.

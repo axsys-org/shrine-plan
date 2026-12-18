@@ -1,5 +1,6 @@
 ~~ next
 -* '/render/glass
+-* '/render/live
 -* '/render/projection
 -* '/geometry/scene
 -* '/goo_app/surface
@@ -82,9 +83,43 @@
    + abi
      ^ studio/stride
      | studio/capacity glass/stages
+   ' Resolve the actual Slang root once at mount. The native driver only
+   ' sees byte offsets and copies the two addresses and the scalar blocks.
+   + offsets
+     \ size=studio/stride root=live/field
+     ^ maybe[row[nat]]
+     ? (or (ne root.children.len 6) (or (mod root.stride 4) (gt root.stride 65536))) ./none
+     = get (live/member root.children)
+       valid
+         \ f=live/field n=nat alignment=nat
+         | and (eq f.bytes n) (and (not (mod f.offset alignment)) (le (add f.offset n) root.stride))
+       pointer
+         \ name=str target=str
+         ^ maybe[nat]
+         < f=_ (get name)
+         ? (not (and (valid f 8 8) (live/indirect f))) ./none
+         ? (ne f.children.at(0).type target) ./none
+         | ./some f.offset
+       words
+         \ name=str count=nat
+         ^ maybe[nat]
+         < f=_ (get name)
+         ? (ne f.count count) ./none
+         ? (not (valid f (? count (mul 4 count) 4) 4)) ./none
+         ? (ne f.children.len (? count 1 0)) ./none
+         = item (? count f.children.at(0) f)
+         ? (or (ne item.type "uint") (or (ne item.stride 4) item.children.len)) ./none
+         | ./some f.offset
+     < paths=_ (pointer "paths" "PathBand")
+     < labels=_ (pointer "labels" "Run")
+     < op=_ (words "op" 0)
+     < side=_ (words "side" 0)
+     < src=_ (words "src" size.images)
+     < arg=_ (words "arg" size.words)
+     | ./some [root.stride paths labels op side src arg]
    + resources
      @ names=row[str] labels=row[studio/caption] side=nat output=nat blit=nat capture=nat
-       stride=studio/stride stages=row[passes/draw]
+       stride=studio/stride stages=row[passes/draw] offsets=row[nat]
    + job
      @ stage=nat words=row[nat]
    + reply
@@ -141,7 +176,7 @@
      = design studio/design
        table g.stages.map(\ b=passes/binding b.draw)
        bank (studio/resources g.surfaces.map(path_show) studio/labels design.panel.clip.w ids.at(0)
-         glass/op.display glass/op.capture studio/abi table)
+         glass/op.display glass/op.capture studio/abi table row[nat]/empty)
      | ./some (studio/context design bank g)
    + invalidated
      \ g=passes/graph changed=nat
@@ -203,12 +238,17 @@
      ? (eq id 2) (done next.set_detail(turn))
      | done next.set_main(turn).set_moving(0)
    + program
-     @ run={\ maybe[studio/state] str nat nat nat row[nat] ^ studio/result}
+     @ run={\ maybe[studio/state] str nat nat nat row[nat] row[live/field] ^ studio/result}
    + prepare
      \ ignored=nat
      ^ studio/program
      = ctx (either/ok_val (maybe/ok_or "Invalid surface graph" (studio/bind glass/stages glass/output)))
-     | studio/program (studio/step ctx)
+     | studio/program
+     \ old=maybe[studio/state] cmd=str x=nat y=nat caret=nat params=row[nat] layout=row[live/field]
+     = run (\ c=studio/context (studio/step c old cmd x y caret params))
+     ? old.is_some (run ctx)
+     = offsets (either/ok_val (maybe/ok_or "Incompatible effect root" (studio/offsets ctx.resources.stride layout.at(0))))
+     | run ctx.set_resources(ctx.resources.set_offsets(offsets))
    + shader
      ^ str
      = size studio/abi
@@ -219,6 +259,11 @@
         "struct Run { Letter* letters; uint count; uint pad; };"
         (str/cat_all ["struct FX { PathBand* paths; Run* labels; uint op, side, src[" size.images.show "], arg[" size.words.show "]; };"])
         (studio/constants studio/design)
+        (glass/slots "gain" glass/gain)
+        (glass/slots "lens" glass/optics)
+        (glass/slots "glass" glass/frost_args)
+        (glass/slots "ui" glass/composite_args)
+        (str/cat_all ["static const uint sliderBase=" glass/chrome.len.show ";"])
         "GPU_ROOT(FX,root);"
         "#include ""slug.slang"""
         "struct ScreenVertex { float4 pos:SV_Position; float2 uv:TEXCOORD0; };"
@@ -256,13 +301,13 @@
         "#ifdef LIVE_BLOOM"
         "    sum*=LIVE_BLOOM;"
         "#endif"
-        "    return sum*float(root.arg[0])*.000043;"
+        "    return sum*float(root.arg[gain_bloom])*.000043;"
         "}"
         "float3 lens(float2 uv) {"
         "    float2 u=uv-.5;"
-        "    uv+=u*dot(u,u)*float(root.arg[1])*.00029;"
+        "    uv+=u*dot(u,u)*float(root.arg[lens_distortion])*.00029;"
         "    float z=readImage(1,uv).r;"
-        "    float coc=abs(z-root.arg[0]*.001)*.012;"
+        "    float coc=abs(z-root.arg[lens_focus]*.001)*.012;"
         "    float3 col=world(uv);"
         "    if(coc>.001) {"
         "        for(int i=1;i<=12;i++) col+=world(uv+ray(i)*coc);"
@@ -271,15 +316,15 @@
         "    return col+readImage(2,uv).rgb;"
         "}"
         "float3 glass(float2 uv) {"
-        "    float2 q=uv*canvas-float2(root.arg[0],root.arg[1])-panelHalf;"
+        "    float2 q=uv*canvas-float2(root.arg[glass_x],root.arg[glass_y])-panelHalf;"
         "    float d=box(q,panelHalf,radius);"
         "    float edge=glow(d,13);"
         "    float3 col=readImage(0,uv).rgb;"
         "    if(d<1){"
         "        float2 normal=readImage(1,uv).xy*2-1;"
         "        float2 bend=normalize(max(abs(q)-panelHalf+radius,0)*sign(q)+.0001);"
-        "        float2 v=uv-(bend*edge*.057+q*.00016+normal*.009)*float(root.arg[3])*.001;"
-        "        float radius=.000042*root.arg[2]+edge*.004;"
+        "        float2 v=uv-(bend*edge*.057+q*.00016+normal*.009)*float(root.arg[glass_refraction])*.001;"
+        "        float radius=.000042*root.arg[glass_frost]+edge*.004;"
         "        float3 frosted=readImage(0,v).rgb;"
         "        for(int i=1;i<=12;i++) frosted+=readImage(0,v+ray(i)*radius).rgb;"
         "        col=lerp(col,frosted/13,mask(d));"
@@ -302,7 +347,7 @@
         "    return cover;"
         "}"
         "float3 composite(float2 uv){"
-        "    float2 p=uv*canvas, q=p-float2(root.arg[0],root.arg[1]);"
+        "    float2 p=uv*canvas, q=p-float2(root.arg[ui_x],root.arg[ui_y]);"
         "    float3 c=readImage(0,uv).rgb;"
         "    float3 white=float3(1,.965,.924), accent=float3(1,.65,.31);"
         "    uint idx;"
@@ -311,8 +356,8 @@
         "        float a=ink(0,p-titleAt,idx);"
         "        float t=.5+.5*sin(.074*p.y+.0025*p.x);"
         "        float3 metal=lerp(float3(.88,.47,.21),white,smoothstep(.13,.72,t));"
-        "        metal=lerp(float3(.96,.82,.63),metal,float(root.arg[7])*.001);"
-        "        if(idx>=root.arg[3]&&idx<root.arg[4]) metal=float3(.46,.89,1);"
+        "        metal=lerp(float3(.96,.82,.63),metal,float(root.arg[ui_metallic])*.001);"
+        "        if(idx>=root.arg[ui_first]&&idx<root.arg[ui_end]) metal=float3(.46,.89,1);"
         "        c=lerp(c,metal,a);"
         "        c=lerp(c,white,ink(materialLabel+3,p-float2(detailAt.x,99),idx));"
         "    }"
@@ -324,22 +369,22 @@
         "    c+=glow(d,1.2)*.74+glow(d,9)*.12;"
         "    float2 b=p-toggleAt;"
         "    float btn=box(b,toggleHalf,toggleHalf.y);"
-        "    c=lerp(c,lerp(accent,white,root.arg[2]==4?.84:.33),mask(btn));"
-        "    if(abs(b.y)<toggleHalf.y-1) c=lerp(c,float3(.18,.076,.073),ink(materialLabel+(root.arg[5]!=0?2:1),b,idx));"
+        "    c=lerp(c,lerp(accent,white,root.arg[ui_hover]==4?.84:.33),mask(btn));"
+        "    if(abs(b.y)<toggleHalf.y-1) c=lerp(c,float3(.18,.076,.073),ink(materialLabel+(root.arg[ui_moving]!=0?2:1),b,idx));"
         "    } else {"
         "        c=lerp(c,white,ink(materialLabel,q-float2(91,36),idx));"
         "        c+=mask(box(q-float2(263,35),float2(27,2),2))*.5;"
         "        int i=clamp(int(floor((q.y-top)/pitch)),0,int(lastRow));"
         "        float2 row=q-float2(0,top+pitch*(i+.5));"
         "        if(abs(row.y)<pitch*.5){"
-        "            float t=saturate(root.arg[6+i]*.001);"
+        "            float t=saturate(root.arg[sliderBase+i]*.001);"
         "            float x=rail.x+rail.y*t;"
         "            c=lerp(c,white,ink(i+1,row-float2(71,0),idx));"
         "            float track=box(row-float2(rail.x+rail.y*.5,0),float2(rail.y*.5,2),2);"
         "            c=lerp(c,row.x<x?accent:c+.19,mask(track));"
         "            float r=length(row-float2(x,0));"
         "            c+=accent*glow(r,11)*.38;"
-        "            c=lerp(c,white,mask(r-(root.arg[2]==10+i?10:7)));"
+        "            c=lerp(c,white,mask(r-(root.arg[ui_hover]==10+i?10:7)));"
         "        }"
         "    }"
         "    return c;"

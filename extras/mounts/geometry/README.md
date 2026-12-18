@@ -139,12 +139,22 @@ from 0 to 1. The normal image `spin` timer can advance the yaw independently
 of Foil evaluation. A same-name RGBA image supplies the poster.
 
 The native example resolves keys under `PETAFAB_MODEL_DIR` (default
-`.check/goo-sculpt`). A window keeps four mesh slots. Replacing a slot waits
-for its last submission and never evicts a mesh from the current frame.
+`.check/goo-sculpt`). Windows on the same device share
+[geometry banks](#share-geometry-across-views) by pack name. A file-backed
+bank can retire once every drawing has released it and its GPU reads have
+completed.
+See [native rendering](../../design/goo-native-renderer.md#scrolling-and-meshes)
+for the difference between a cached viewport and direct mesh passes.
 The browser uploads a selected pack on first use. Both paths retain the
 geometry while pose and material change, and clear depth between models.
 
 ## Sculpt an indexed mesh
+
+The [standalone editor](../goo/host/sculpt/editor.hpp) mounts
+[`viewport/standalone`](viewport.foil) through the same Shrine actor host
+as [Terrain Studio](#how-terrain-studio-draws-a-stroke). Both use
+`sculpt/step`. The standalone driver consumes the raw point pages and
+brush patches for picking and partial redraw experiments.
 
 Run these from the Shrine root on Linux. The editor needs SDL3, Vulkan
 and the local NoGraphicsAPI checkout with `SubmitDesc::present_damage`,
@@ -258,10 +268,13 @@ finishes even if its view closes.
 
 The renderer borrows a `petafab::MeshView` on the UI thread. Consume it
 before the next publication. Never retain a pointer into the actor heap.
-The native gallery keeps four device-wide geometry slots. All windows
-submit to the same general queue. A slot remembers the timeline point of
-its latest reader. A CPU write or eviction waits for that point. Closing
-a window clears its timeline references before destroying its semaphore.
+The native gallery grows device-wide geometry banks on demand. A sleeping
+window or replay retains the meshes from its latest drawing. All windows
+submit to the same general queue. A bank remembers the timeline point of
+its latest reader. CPU writes wait for that point. Reclamation skips busy
+banks. A shared application with an attached memory probe controls eviction
+of live actor banks through `memory/relieve`. Closing a window releases its
+drawing and clears its timeline references before destroying its semaphore.
 Camera constants and depth attachments remain local to each window.
 
 | Renderer state | Transfer |
@@ -294,8 +307,8 @@ device=extras/mounts/geometry/device
   hardware support or execute a shader. Point `PETAFAB_ROOT` at the matching
   NoGraphicsAPI tree with `examples/goo_atlas/petafab/{live,pipeline}.h`
   and linked Slang reflection. Set `SLANGC` and `Vulkan_INCLUDE_DIR` for
-  toolchains outside the search path. Set `ENKI_ROOT` for a non-sibling
-  native Enki checkout or supply a matching `GOO_RUNTIME` and `WISP`.
+  toolchains outside the search path. Use [Goo's pinned runtime](../goo/host/enki.nix)
+  by default, or supply a matching `GOO_RUNTIME` and `WISP`.
 * `--material` builds a million particles and checks the shared four-byte
   edit via Eden on both vertex and mesh paths. Use Linux with Vulkan,
   mesh shader support and the native dependencies above. This check runs
@@ -554,9 +567,11 @@ Read the generation in the first result. For generation 1, run
 `(memory/owners (memory/capture eden) 1)`. This finds the published
 owner of the native bank. The generation is the model instance, not a
 pin hash. The host row counts the allocated capacity of the position
-and index vectors. The device row counts the mesh heap's usable range.
-Scratch, window depth attachments, driver overhead and atlas pages are
-outside this inventory. The actor and GC2 have their own counters.
+and index vectors. The device row counts the mesh's range in a shared
+buffer heap. Eviction releases that range for reuse. The device returns
+the heap when its last range is free. Unused capacity, scratch, window
+depth attachments, driver overhead and atlas pages are outside this
+inventory. The actor and GC2 have their own counters.
 
 Both windows share the same two banks. Edit one vertex and check that
 the revisions advance while the generation and byte counts stay put.
@@ -647,13 +662,16 @@ The editor accepts no remote edits. The read-only STL viewer is separate.
 
 ### Native rendering and measurement
 
-On open, the [standalone editor](../goo/host/sculpt/session.hpp) calls
-[`goo_run_snapshot`](../goo/host/plan.c) once. Enki copies the normalized
-state and reply together into its non-moving store region, preserving
-shared pages. This in-memory snapshot neither hashes nor publishes a root.
-The moving collector can then skip the initial mesh. Changed pages, tree
-paths and undo data still live in the edit heap, so its live size can
-increase as a stroke touches more of the mesh.
+The standalone actor uses [`checkpoint/retain`](../../../src/foil/stdlib/checkpoint.foil)
+when opening or publishing changed geometry, including undo. Enki shares
+the immutable pages between the state and the reply. Motion and camera
+events keep the same committed root.
+
+`--bench` and `--brush` call the [kernel](../goo/host/sculpt/session.hpp)
+directly to isolate evaluator costs. The [native profiler](../profiler-view/README.md)
+and `PETAFAB_PROFILE=1` also execute synchronously because the evaluator
+meter is thread-local. Use an ordinary build with `PETAFAB_MESH_TRACE=1`
+to measure the actor, delivery and rendering together.
 
 [Native drawing](../goo/host/sculpt/view.cpp) uses a depth attachment and
 one indexed draw. The [Slang vertex shader](../goo/host/sculpt/terrain.slang)
@@ -666,17 +684,18 @@ nearest tick with ties up, then clamp the result to 0–768.
 Releasing a changed disk submits the final lift without the highlight.
 The shader applies that lift to the old bank, so the frame can go out as
 soon as the button rises, even if the release height differs from the last
-motion. A single worker takes exclusive ownership of the Enki session for
-the Foil commit and decodes the changed pages. Point edits, unchanged
-releases and undo stay synchronous.
+motion. The window submits the commit to its actor. The mailbox callback
+decodes changed positions while Enki holds the immutable reply. Only the
+numeric changes survive the callback. Point edits, unchanged releases and
+undo stay synchronous.
 
-SDL continues to handle window events while the worker runs. The next
+SDL continues to handle window events while the actor runs. The next
 pick, undo and Eden inspection wait for the committed version. Adjacent
 pointer motions coalesce between button edges. The editor defers at most
 64 events before leaving further input in SDL. On completion the window
-thread consumes the reply before calling Enki again, waits for the last GPU
-reader and writes the changed positions. This handoff needs no second
-presentation. Closing joins the worker before releasing the session.
+thread consumes the staged changes, waits for the last GPU reader and writes
+the changed positions. This handoff needs no second presentation. Closing
+detaches the port and drains any active callback before freeing its buffers.
 
 The editor requests mailbox presentation on Wayland. Set
 `PETAFAB_PRESENT_MODE=fifo` for the FIFO comparison. With `wayland-client`,

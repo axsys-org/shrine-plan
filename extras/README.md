@@ -1,6 +1,6 @@
 # Shrine extras
 
-For the [Petafab engine](mounts/petafab-engine/README.md), start with the [Foil counter](mounts/petafab-starter/README.md), [developer guide](mounts/petafab-engine/DEVELOPING.md) or [live performance monitor](mounts/petafab-perf/README.md). [Runtime reflection](mounts/petafab-engine/REFLECTION.md) connects the live inspector and [Foil REPL](mounts/petafab-live/README.md) to the [retained editor](mounts/petafab-editor/README.md) and [Goobase](mounts/petafab-goo/README.md). The [optional type profile](mounts/petafab-type/README.md) supplies multilingual text. [Pelagic](mounts/pelagic/README.md) demonstrates shaders, audio and gestures. The [paint mount](mounts/goo-paint/README.md) supplies the common records for Goo and the engine.
+For **Mondo** development, use the [Petafab guide](mounts/petafab-engine/DEVELOPING.md) to choose a mount, run a [Goo component](mounts/petafab-goo/README.md) or author a [material and render passes](mounts/render/README.md#liquid-glass-studio).
 
 The [geometry mount](mounts/geometry/README.md) lets Foil programs pin, inspect and edit contours and triangle meshes independently of a renderer.
 

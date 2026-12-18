@@ -1,10 +1,16 @@
 # Petafab and Goo platform coverage
 
-Goo supplies prepared geometry, paint order, text positions and control bindings. Petafab's native editor consumes a column of prepared code fields. Its workspace launcher and Explorer also consume published list and follow panes. The Hello Grove replay checks both hosts' prepared views, control bindings and guarded Save through a fresh read. [Workspace launcher](README.md#open-a-published-workspace-in-petafab) · [Prepared display contract](PORTABLE.md) · [Native paint and atlas contract](../../design/goo-native-renderer.md)
+Goo supplies prepared geometry, paint order, text positions and control bindings. [Goobase](README.md#run-goobase-from-foil) runs the gallery on native Linux and in WebAssembly. The [workspace launcher](README.md#open-a-published-workspace-in-petafab) and Explorer consume published panes. The Hello Grove replay checks both hosts' prepared views, control bindings and guarded Save through a fresh read. See the [prepared display contract](PORTABLE.md) and [native renderer](../../design/goo-native-renderer.md).
 
 ## Where the editor runs
 
-The Linux gallery and workspace run Foil in process. The optional [live peer](../petafab-live/README.md) uses loopback HTTP. The separate GUI and motion demos use Unix worker sockets.
+The Linux gallery and workspace run Foil in process. The optional [live peer](../petafab-live/README.md) uses loopback HTTP.
+
+For a browser smoke test, package [Field Journal](README.md#field-journal)
+with the mesh and model shaders. Open Effects, return to the catalog, then
+open Field Journal and change the finish. Check that the model changes
+visibly. The WebGL2 path passed this check in Linux Firefox and WebKitGTK.
+Safari, mobile input and the WebGPU path need their own checks.
 
 | Target | Current path and evidence | Next device check |
 | --- | --- | --- |
@@ -96,7 +102,7 @@ All 56 complete local pages matched both the live full-preparation route and the
 
 The same 240 Hz headless Wayland fixture recorded the key, worker request, Foil call, scene reply, native frame and `wp_presentation` feedback on one monotonic clock. On the pre-fix key at capture p95 in a 64-page diagnostic walk, SDL dispatched at 0.24 ms, the native client received the scene at 18.22 ms, Vulkan submit-and-present returned at 19.25 ms, the compositor presented at 21.84 ms, and the first matching capture arrived at 31.73 ms. The local recipe accounted for 17.28 ms on that key. The previously reported 3.90 ms was the p95 of a separate worker-only sample. [Per-frame trace](scripts/trace_virtual_page.py) · [Sample alignment and phase durations](scripts/summarize_virtual_page_trace.py)
 
-The Linux local evaluator now defaults to skipping Enki's huge-page hint. The resident source and published Foil pin stay the same. In four counterbalanced pairs of 128 fresh pages per process, all 12 pre-fix evaluator header waits over 5 ms coincided with a minor fault and a 2 MiB gain in resident memory. The longest call took 50.35 ms. With the new default the longest was 3.45 ms, and every returned page matched byte for byte. Evaluator median went from 1.93 to 2.01 ms and p99 from 13.28 to 3.01 ms. Set `PL_HEAP_HUGE=1` explicitly to repeat the earlier policy. [Local evaluator](host/local_recipe.py) · [Heap-policy comparison](scripts/trace_recipe_heap.py)
+The Linux local evaluator now defaults to skipping Enki's huge-page hint. The resident source and published Foil pin stay the same. In four counterbalanced pairs of 128 fresh pages per process, all 12 pre-fix evaluator header waits over 5 ms coincided with a minor fault and a 2 MiB gain in resident memory. The longest call took 50.35 ms. With the new default the longest was 3.45 ms, and every returned page matched byte for byte. Evaluator median went from 1.93 to 2.01 ms and p99 from 13.28 to 3.01 ms. Set `PL_HEAP_HUGE=1` explicitly to repeat the earlier policy. [Local evaluator](host/workspace.cpp) · [Heap-policy comparison](scripts/trace_recipe_heap.py)
 
 | 100,000-row p95 | Petafab before | Petafab after | GPUI Kit in after run |
 | --- | ---: | ---: | ---: |
@@ -117,7 +123,7 @@ On the same 100,000-row editable ledger, both hosts timed the virtual Page Down 
 
 Petafab's four trial p95s ranged from 3.12 to 3.37 ms and Kit's from 8.86 to 9.91 ms. At the front and middle of the list, Petafab p95 was 3.14 and 3.34 ms, respectively. Kit measured 9.32 and 9.69 ms. These timestamps stop at headless compositor presentation. Physical panel scanout has a separate endpoint.
 
-The old 5.84 ms key spent 2.67 ms calling the local Foil evaluator and decoding a full prepared page. The ledger's pin now publishes one prepared Goo textbox and the terms that bind its index, position, key, label and width. The host expands only the requested window and shares the immutable parts of the prepared row. The scene reply also carries shorter stable identities. A nine-row deep reply shrank from 8,274 to 4,752 bytes. All 512 measured pages were fresh cache misses with zero evaluator calls and zero origin requests. Complete worker preparation across those pages took 0.42 ms p95. Publishers with dynamic row data can still serve Foil-evaluated pages. [Foil row plan](../virtual-ledger/recipe.foil) · [Host bindings](host/local_recipe.py)
+The old 5.84 ms key spent 2.67 ms calling the local Foil evaluator and decoding a full prepared page. The ledger's pin now publishes one prepared Goo textbox and the terms that bind its index, position, key, label and width. The host expands only the requested window and shares the immutable parts of the prepared row. The scene reply also carries shorter stable identities. A nine-row deep reply shrank from 8,274 to 4,752 bytes. All 512 measured pages were fresh cache misses with zero evaluator calls and zero origin requests. Complete worker preparation across those pages took 0.42 ms p95. Publishers with dynamic row data can still serve Foil-evaluated pages. [Foil row plan](../virtual-ledger/recipe.foil) · [Host bindings](host/workspace.cpp)
 
 On Petafab's p95-ranked key, first visible row index 50,065, input reached SDL in 0.092 ms. The worker reached the provider 0.071 ms later, bound the page in 0.041 ms, and projected and returned it in 0.215 ms. Native scene application through submit took 0.254 ms. The remaining 2.567 ms elapsed between submit returning and compositor presentation. The only key over budget took 4.392 ms, including 3.461 ms after submit. On Kit's p95-ranked key, 1.101 ms elapsed before dispatch, 0.760 ms from dispatch to the target row's paint marker, and 7.705 ms from that marker to presentation. The last Kit interval includes the rest of rendering, submission and compositor scheduling. [Timing and validation](scripts/compare_virtual_presentation.py)
 
@@ -170,19 +176,21 @@ For another 48 deep windows in the 100,000-row source, a request to Eden on loca
 
 The December 2026 Apple-target check used Linux-prepared glyph metrics and the same test atlas slots on both CPU architectures. At 2× scale the wrapped field moved the next field and all six of its glyphs by 36.3 pixels. The two frames contained 29 and 30 instances, and all 4,720 bytes matched. This checks the CPU paint code and shared instance layout. The Metal stages reach source generation on this machine. Compiling a `.metallib` requires the Apple Metal tools; verifying presentation requires an Apple graphics runtime.
 
-On the December 2026 Linux run, an idle 1280×800 editor on a private 240 Hz Wayland output went from 229–232 buffer submissions per second to zero. Initial, wrapped, restored and resized captures matched the original pixel for pixel. In three interleaved 500-edit trials on two fields, the median trial p50 for the worker round trip fell from 215 to 108 µs and the median trial p95 from 721 to 605 µs. These timings stop when the native client receives the updated caret. On a 256-field transport fixture, changing one selection took 24 bytes versus 22,938 for the full packet.
-
-Content edits still ask Foil to lay out the column. Petafab now requests only the code boxes, paint, font size and line data it consumes from that preparation. In the two-field, 160 px case, the edit that wraps the upper field and moves the lower one fell from 35.44 to 15.42 ms p95. Backspace restoring the original layout fell from 39.80 to 15.14 ms p95. Each measurement used 64 pairs after eight warmups. The native packets matched the full Shrine oracle byte for byte. This covers model dispatch, layout, JSON transfer and native packet encoding. For 240 Hz, the next experiment is to retain each unchanged field's prepared lines by ID, apply the edited field's height delta to the siblings below it, and use the full layout to check their positions after each edit.
-
-Set `WISP` to the Shrine runtime and build `example_goo_atlas` in the adjacent NoGraphicsAPI checkout. The selection check only needs Wisp. The idle check measures the live editor's Wayland surface.
+The native idle check opens the gallery's Input page and counts Wayland
+buffer attachments over three settled seconds. Run on an unobstructed output.
+The [two-field editor tests](../petafab-editor/tests.foil) cover retained
+wraps, reversals and custom field IDs. [Workspace tests](workspace_tests.foil)
+cover draft ownership, selection, validation and save retries.
 
 ```sh
-python3 extras/mounts/goo/scripts/check_gui_selection.py
-extras/mounts/goo/bin/petafab-gui --test
+extras/mounts/petafab-engine/check foil
+python3 extras/mounts/goo/scripts/check_workspace.py
 python3 extras/mounts/goo/scripts/check_idle_frames.py
 ```
 
-The GUI transport accepts the original full-snapshot greeting and a versioned greeting for retained selections. A new connection receives the complete initial snapshot. A focus-only reply is 12 bytes. Each changed field adds 12 bytes for its index, caret and anchor. The Foil model still walks the field list to detect changes. Content, field order or a new display preparation produces a full snapshot. The native client validates the complete selection update before replacing any caret. Host hit-testing continues to use the geometry of the displayed frame.
+Build the native host first or point `GOO_HOST_BUILD` at a built package.
+The workspace test supplies a private loopback fixture and exercises the
+production window ABI. It does not need a display.
 
 For Explorer's binding benchmark, pass the Mash checkout that supplies Playwright and optionally the previous adapter. In a touch-emulated Chromium viewport, synchronous DOM mounting and binding fell from 1.7 to 0.8 ms p95 for 32 controls and from 37.4 to 8.8 ms p95 for 384 controls (40 interleaved samples per version after warmup). A 384-control remount still exceeds the 4.17 ms frame interval at 240 Hz before style, paint or presentation. Long lists need to limit the number of controls remounted during scrolling.
 

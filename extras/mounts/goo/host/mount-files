@@ -1,0 +1,29 @@
+# Resolve each mount once, in publication order. The caller defines mount_file
+# to stage the file or include it in the native package fingerprint.
+declare -A seen=()
+mount_sources() {
+    local key=$1 src manifest rows dest leaf file
+    [[ $key =~ ^[a-z][a-z0-9_-]*$ ]] || exit 2
+    [[ ! ${seen[$key]:-} ]] || return 0
+    seen[$key]=1
+    src=$root/extras/mounts/$key
+    manifest=$src/mount.json
+    rows=$(jq -r '
+        [(.modules // {} | keys_unsorted[] | ["lib",.]), .grove[]?.root] as $roots
+        | if (.roots // $roots) != $roots then
+            error("\(.name): roots must match modules in declaration order followed by Grove roots")
+          else ((.dependencies[]? | ["dep",.]),
+                ((.files // {}) | to_entries[] | select(.key|startswith("src/")) | [.key,.value]),
+                (((.modules // {}) + (.tests // {})) | to_entries[] | ["src/foil/"+.key+".foil",.value]))
+          end | @tsv' "$manifest") || exit 2
+    mount_file "$key" "$manifest" ""
+    while IFS=$'\t' read -r dest leaf; do
+        [[ -n $dest ]] || continue
+        if [[ $dest == dep ]]; then mount_sources "$leaf"; continue; fi
+        [[ $dest =~ ^src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+$ && $dest != *..* && $leaf =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
+        mount_file "$key" "$src/$leaf" "$dest"
+    done <<< "$rows"
+    for file in "$src"/*.rvr; do
+        if [[ -f $file ]]; then mount_file "$key" "$file" "src/reaver/${file##*/}"; fi
+    done
+}

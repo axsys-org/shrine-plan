@@ -805,6 +805,13 @@ after 32 warmups, with no GPU submission or display timing included.
 
 ## Liquid-glass studio
 
+Use [a Goo brush](../goo-paint/README.md#paint-effects) for local color.
+Use a pass when a material samples another surface. In [glass.foil](glass.foil)
+the bloom, lens and frost declarations supply the slots for both the
+material actor and the pass graph. At publication `glass/slots` gives the
+Slang source names such as `lens_focus`. Moving a field in its declaration
+updates the argument index and the corresponding input path together.
+
 In [studio.foil](studio.foil), `studio/design` lays out the inset and
 toggle along the vertical axis and distributes the slider rail across
 the panel. `studio/hit` reads those bounds. `studio/constants` emits the
@@ -826,14 +833,8 @@ the composite pass's argument order. `studio/design` computes the slider
 count, rail geometry and panel height. The shader receives the position
 of the remaining text runs from this layout.
 
-Build with the instructions above. The native toolchain must include
-the mailbox and ActorTrim operations. To select the same local Enki
-checkout as the native session before running the checks, use
-
-```sh
-export WISP="$(nix --extra-experimental-features 'nix-command flakes' build \
-  --no-link --print-out-paths --impure --file extras/mounts/goo/host/engine.nix)/bin/wisp"
-```
+Follow the [build instructions](#run). The default build resolves the
+compiler and session from the same Enki pin.
 
 From the Shrine root, with an absolute STL path, launch the window with
 
@@ -898,11 +899,19 @@ The ten texture names are scoped to a mounted graph. `studio/bind` checks
 each use against the published operation signature and resolves the output
 path to an index. The first reply carries `studio/resources` with the stage
 table, surface names, canvas size, captions and display operation. The
-driver builds a texture table and one parameter block per effect. It
-writes the invariant header and image indices once. `studio/capacity`
-sizes the source and argument arrays in both the device blocks and Slang
-from the pass declarations. This graph needs three image slots and
-thirteen argument words.
+driver builds a texture table and one parameter block per effect.
+`studio/capacity` sizes the Slang source and argument arrays from the
+pass declarations. This graph needs three image slots and thirteen
+argument words.
+
+The [Slang build helper](../geometry/device/record.cpp) emits a
+`live/field` tree for the whole `FX` root with `@root`. The Grove scene
+uses the same helper for the pointee of `Root.finish`. At first mount
+[`studio/offsets`](studio.foil) checks the two pointer targets, scalar
+types, array shapes and byte ranges. The driver uses the resulting byte
+offsets to install addresses and image indices once. It patches the
+argument region on subsequent draws. A changed root layout requires
+rebuilding the package. Live swaps keep the installed ABI.
 
 `passes/emit` projects each affected stage into a numeric ID and its
 ordered parameter values. The stage table stays resident. The existing

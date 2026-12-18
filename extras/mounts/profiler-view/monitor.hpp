@@ -63,7 +63,7 @@ struct Window {
         last.semaphore = create_timeline_semaphore(device);
         if (!pso || !storage.owner || !last.semaphore || !samplers || !textures) return false;
         BumpAllocator alloc(storage.range,get_device_caps(device).root_alignment);
-        paths.init(alloc);
+        paths.init(alloc, true);
         for (auto &frame:frames) {
             frame.pool = create_command_pool(device);
             frame.quads = alloc.allocate<Quad>(capacity);
@@ -169,7 +169,11 @@ struct Window {
         auto *cmd=begin_commands(frame.pool);
         const auto target=acquire_swapchain(cmd,chain);
         if (!target.render_view) { deadline=now_ns()+4000000; return true; }
-        *frame.root.cpu={.quads=frame.quads.gpu,.to_clip={2.f/w,2.f/h},.edge_delta=0,.first_sibling=~0u,.paths=paths.bands.gpu};
+        auto& root = *frame.root.cpu;
+        root = {};
+        root.quads = frame.quads.gpu;
+        root.to_clip = {2.f/w,2.f/h};
+        root.paths = paths.bands.gpu;
         if (trace) write_timestamp(cmd, &frame.stamps[0]);
         set_sampler_descriptor_heap(cmd,samplers);
         set_texture_descriptor_heap(cmd,textures);

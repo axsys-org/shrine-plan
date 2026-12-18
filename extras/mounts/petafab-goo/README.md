@@ -104,11 +104,11 @@ files =
 
 A role name follows the story ID with dashes and slashes replaced by underscores. Here the three slots come from `mixed`. The `@tree` provides initial values. The numbers in `#meta` are inclusive upper bounds. Use `text`, `bool`, `otp` or a closed set such as `48px|Large|Medium|Small|XSmall` for other editors. Metadata never specifies storage offsets.
 
-[Publication](../goo/host/export.rvr) compiles the role schemas, contracts and template with the Grove backend. [Goo](../goo/roles.foil) checks declaration order and validates each initial record before binding it to a story. The catalog publishes the owner of each inherited field and the editing rules with the pin. Ordinary frames use the resident record. A direct reducer reads `card.field_text('/gov/goo/models/first)` and changes one slot with `goo_models/write`.
+[Publication](../goo/host/export.rvr) compiles the role schemas, contracts and template with the Grove backend. [Goo](../goo/roles.foil) checks declaration order and validates each initial record before binding it to a story. The catalog publishes the owner of each inherited field and the editing rules with the pin. Ordinary frames use the resident record. Use the [typed readers and writers](../goo/README.md#reduce-a-grove-record) for the declared slot codec.
 
 The [session checkpoint](../goo/catalog.foil) records each modified story by slug and saves only its differences from the published seed. Each difference names a slot by its canonical path. Removing the last edit drops that story from the checkpoint. Replaying a checkpoint uses the current seed for omitted fields. A checkpoint does not preserve a historical version of the gallery.
 
-Use `record_page` or `record_line` for compound models. The single-value constructors bind one text field at publication. Both the inspector's whole-state fork and the session loader read named slots. Legacy positional `catalog:+` sessions reset to the initial state. To preserve one, load it in the previous build and save a named `catalog:@` checkpoint before upgrading.
+Use `record_page` or `record_line` for compound models. The single-value constructors bind one text or natural field at publication. Both the inspector's whole-state fork and the session loader read named slots. Legacy positional `catalog:+` sessions reset to the initial state. To preserve one, load it in the previous build and save a named `catalog:@` checkpoint before upgrading.
 
 The retained stage can reuse effective content on view and resize. Its public token still identifies the original state and layer. Edits go through full dispatch. Heading, interaction gate and paint overrides use full preparation when they change the chrome or controls. The inspector itself also uses full preparation.
 

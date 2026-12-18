@@ -59,19 +59,12 @@ framing. Unicode and embedded NUL support are outside the agreed scope.
 
 ## Validation
 
-Build the package and the **test-only** production Haskell codec oracle:
+Run the [renderer profile checks](README.md#tests) for the prepared contract.
+The historical [codec comparison](host/codec_checks.py) additionally requires
+the external Haskell codec oracle and frozen semantic fixtures. The standalone
+mount does not ship those inputs.
 
-```sh
-extras/mounts/goo/bin/goo build
-goo/scripts/porting/build-codec-oracle.sh
-extras/mounts/goo/bin/goo test
-```
-
-The oracle imports `Goo.Codec` and `Goo.Measurement.validateSemantic` under Goo's
-locked Nix environment. It is never linked into or invoked by the production
-adapter. `host/codec_checks.py` compares exact binary64 bits for the three floating config fields, every other
-structural field exactly, and rejection
-behavior using all available frozen normalized/semantic outputs, adversarial
-field/edge cases and deterministic binary64 probes. Every accepted output is
-reparsed/re-encoded. Diagnostic wording is deliberately not a Haskell/Aeson
-compatibility surface; rejection currently reports a generic codec error.
+The comparison checks the three floating configuration fields by binary64
+bits, all other structural fields by equality, and rejection of invalid inputs.
+Accepted outputs must survive decoding and encoding again. Rejection messages
+may differ between implementations.

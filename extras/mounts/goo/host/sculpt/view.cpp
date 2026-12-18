@@ -471,7 +471,7 @@ static bool run(SDL_Window* window, LinuxWindow& native, Device* device, Wayland
                 using namespace goo_plan;
                 peer->take([&](const Json &request, const Json &) -> Json {
                     if (request.at("method") != "describe") return {{"status", 403}};
-                    const Value reply = step(scene.vm, Inspect);
+                    const Value reply = scene.request(Inspect);
                     if (!reply) return {{"status", 500}};
                     return {{"session", peer->session}, {"entry", peer->entry}, {"pin", peer->pin},
                             {"width", w}, {"height", h}, {"revision", goo_at(reply, 5)}, {"controls", Json::array()},

@@ -148,18 +148,27 @@ static void check_radio_tab_order()
         item.kind = item.id.size() == 1 ? "radio" : "button";
         item.group = "density";
         item.value = item.id == "c" ? "true" : "false";
+        // Foil supplies the current Tab stop for each radio group.
+        item.tab_entry = item.kind != "radio" || item.id == "c";
         view.items.push_back(item);
     }
-    view.tab(false);
+    SDL_Event tab{};
+    tab.type = SDL_EVENT_KEY_DOWN;
+    tab.key.key = SDLK_TAB;
+    bool redraw = false;
+    assert(view.event(tab, redraw));
     assert(view.focus == "before");
-    view.tab(false);
+    assert(view.event(tab, redraw));
     assert(view.focus == "c");
-    view.tab(false);
+    assert(view.event(tab, redraw));
     assert(view.focus == "after");
     view.items[3].value = "false";
-    view.tab(true);
+    view.items[3].tab_entry = false;
+    view.items[2].tab_entry = true;
+    tab.key.mod = SDL_KMOD_SHIFT;
+    assert(view.event(tab, redraw));
     assert(view.focus == "b");
-    view.tab(true);
+    assert(view.event(tab, redraw));
     assert(view.focus == "before");
 }
 
@@ -172,12 +181,14 @@ int main()
     goo_scene::Json scene;
     std::cin >> scene;
     goo_scene::View view;
+    view.width = view.height = 480;
     view.batch_drafts = true;
     for (const auto& node : scene) {
         goo_scene::Item item{};
         assert(goo_scene::decode_item(node, item));
         view.items.push_back(std::move(item));
     }
+    view.compile_display();
     auto& slider = view.items.at(1);
     assert(slider.maximum == 12 && slider.value.empty());
     bool redraw = false;
@@ -231,6 +242,7 @@ int main()
     view.inputs_locked = false;
     view.focus.clear();
     slider.enabled = false;
+    view.compile_display();
     key(SDLK_TAB);
     assert(view.focus == view.items.at(2).id);
     point(SDL_EVENT_MOUSE_BUTTON_DOWN, slider.x, y);
@@ -260,6 +272,7 @@ int main()
     point(SDL_EVENT_MOUSE_BUTTON_UP, toggle.x + 1, toggle.y + 1);
     assert(toggle.value == "false" && toggle.dirty);
     box.enabled = false;
+    view.compile_display();
     point(SDL_EVENT_MOUSE_BUTTON_DOWN, box.x + 1, box.y + 1);
     point(SDL_EVENT_MOUSE_BUTTON_UP, box.x + 1, box.y + 1);
     assert(view.focus.empty() && box.value == "true");
