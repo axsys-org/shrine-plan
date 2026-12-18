@@ -1,0 +1,788 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+
+ ' Coordinate/routing sheets, deterministic gesture recognition,
+ ' and pure per-surface input routing + coalescing queue.
+
+ + clim_sheets
+   + policy
+     & clim_sheets/policy/hit clim_sheets/policy/pass clim_sheets/policy/ignore
+     + hit
+       @
+     + pass
+       @
+     + ignore
+       @
+
+   + sheet
+     @ id=any matrix=geom/matrix clip=maybe[geom/rect]
+       policy=clim_sheets/policy children=row[clim_sheets/sheet]
+       region=geom/rect
+
+   + entry
+     @ id=any world=geom/matrix sheet=clim_sheets/sheet path=row[any]
+
+   + hit_entry
+     @ id=any local=geom/point path=row[any]
+
+   + entries_acc
+     \ parent=geom/matrix pax=row[any] node=clim_sheets/sheet
+       acc=list[clim_sheets/entry]
+     ^ list[clim_sheets/entry]
+     = world | geom/compose parent node.matrix
+       here  | pax.snoc(node.id)
+       acc1  | list/cons[clim_sheets/entry]
+                 (clim_sheets/entry node.id world node here) acc
+     % i=nat 0 out=list[clim_sheets/entry] acc1
+     ^ list[clim_sheets/entry]
+     ? (ge i node.children.len) out
+     | _ i.inc (clim_sheets/entries_acc world here node.children.at(i) out)
+
+   + index
+     \ root=clim_sheets/sheet
+     ^ row[clim_sheets/entry]
+     = all_entries
+         | (clim_sheets/entries_acc geom/identity row[any]/empty root ./nil).row.rev
+     % i=nat 0
+     ^ row[clim_sheets/entry]
+     ? (ge i all_entries.len) all_entries
+     = id all_entries.at(i).id
+       dup=bool
+         % j=nat 0
+         ^ bool
+         ? (ge j i) ./false
+         ? (equal id all_entries.at(j).id) ./true
+         | _ j.inc
+     ? dup
+       ; (Throw (* "duplicate-sheet-id" id))
+       all_entries
+     | _ i.inc
+
+   + lookup
+     \ root=clim_sheets/sheet id=any
+     ^ maybe[clim_sheets/entry]
+     = idx | clim_sheets/index root
+     % i=nat 0
+     ^ maybe[clim_sheets/entry]
+     ? (ge i idx.len) ./none
+     ? (equal idx.at(i).id id) (./some idx.at(i))
+     | _ i.inc
+
+   + convert
+     \ root=clim_sheets/sheet from=any to=any pt=geom/point
+     ^ either[str geom/point]
+     ? (clim_sheets/lookup root from)
+       > ./none (./err "missing-sheet")
+       > {./some src=_}
+         ? (clim_sheets/lookup root to)
+           > ./none (./err "missing-sheet")
+           > {./some dst=_}
+             ? (geom/inverse dst.world)
+               > ./none (./err "singular-target")
+               > {./some inv=_}
+                 | ./ok (geom/apply inv (geom/apply src.world pt))
+
+   + local_point
+     \ root=clim_sheets/sheet id=any surface_pt=geom/point
+     ^ maybe[geom/point]
+     ? (clim_sheets/lookup root id)
+       > ./none ./none
+       > {./some found=_}
+         ? (geom/inverse found.world)
+           > ./none ./none
+           > {./some inv=_} (./some (geom/apply inv surface_pt))
+
+   + hits_acc
+     \ parent=geom/matrix pax=row[any] pt=geom/point node=clim_sheets/sheet
+       acc=list[clim_sheets/hit_entry]
+     ^ list[clim_sheets/hit_entry]
+     = ignored=bool
+         ? node.policy
+           > ./ignore ./true
+           > ./hit    ./false
+           > ./pass   ./false
+     ? ignored acc
+     = world | geom/compose parent node.matrix
+     ? (geom/inverse world)
+       > ./none acc
+       > {./some inv=_}
+         = p    | geom/apply inv pt
+           here | pax.snoc(node.id)
+           clipped=bool
+             ? node.clip
+               > ./none ./false
+               > {./some cr=_} (not (geom/contains cr p))
+         ? clipped acc
+         = after_kids=list[clim_sheets/hit_entry]
+             % i=nat node.children.len out=list[clim_sheets/hit_entry] acc
+             ^ list[clim_sheets/hit_entry]
+             ? (eq i 0) out
+             = idx i.dec
+             | _ idx
+               (clim_sheets/hits_acc world here pt node.children.at(idx) out)
+           is_hit=bool
+             ? node.policy
+               > ./hit    (geom/contains node.region p)
+               > ./pass   ./false
+               > ./ignore ./false
+         ? is_hit
+           | list/cons[clim_sheets/hit_entry]
+             (clim_sheets/hit_entry node.id p here) after_kids
+         after_kids
+
+   + hit
+     \ root=clim_sheets/sheet pt=geom/point
+     ^ row[clim_sheets/hit_entry]
+     ; (clim_sheets/index root)
+     | (clim_sheets/hits_acc geom/identity row[any]/empty pt root ./nil).row.rev
+
+ + clim_input
+   ' Normalized input events, per-surface routing, and bounded coalescing queue.
+   + pointer_phase
+     & clim_input/pointer_phase/down clim_input/pointer_phase/move
+       clim_input/pointer_phase/up clim_input/pointer_phase/cancel
+     + down
+       @
+     + move
+       @
+     + up
+       @
+     + cancel
+       @
+
+   + pointer_payload
+     @ id=nat phase=clim_input/pointer_phase point=geom/point buttons=nat
+       pressure=maybe[geom/scalar] tilt=maybe[geom/point]
+
+   + scroll_payload
+     @ point=geom/point delta=geom/point unit=nat phase=nat momentum=nat
+
+   + gesture_payload
+     @ point=geom/point delta=geom/point scale=geom/scalar
+
+   + text_payload
+     @ kind=str session=nat epoch=nat before=nat after=nat
+       range={* nat nat} utf8=nat selection={* nat nat} sequence=maybe[nat]
+
+   + resize_payload
+     @ width=nat height=nat safe_top=nat safe_bottom=nat
+
+   + event_body
+     & clim_input/event_body/pointer clim_input/event_body/scroll
+       clim_input/event_body/gesture clim_input/event_body/key
+       clim_input/event_body/text clim_input/event_body/resize
+       clim_input/event_body/tick
+       clim_input/event_body/surface_lost clim_input/event_body/focus_lost
+     + pointer
+       @ payload=clim_input/pointer_payload
+     + scroll
+       @ payload=clim_input/scroll_payload
+     + gesture
+       @ payload=clim_input/gesture_payload
+     + key
+       @ payload=any
+     + text
+       @ payload=clim_input/text_payload
+     + resize
+       @ payload=clim_input/resize_payload
+     + tick
+       @
+     + surface_lost
+       @
+     + focus_lost
+       @
+
+   + event
+     @ monotonic_ns=nat surface=nat device=nat modifiers=nat
+       body=clim_input/event_body
+
+   + capture
+     @ pointer_id=nat owner=any
+
+   + preedit
+     @ range={* nat nat} utf8=nat selection={* nat nat}
+
+   + text_version
+     @ session=nat epoch=nat revision=nat
+
+   + state
+     @ surface=nat captures=row[clim_input/capture] focus=maybe[any]
+       preedit=maybe[clim_input/preedit]
+       text_ver=maybe[clim_input/text_version]
+       last_text_seq=nat
+
+   + action
+     & clim_input/action/pointer clim_input/action/capture
+       clim_input/action/cancel clim_input/action/focus_lost
+       clim_input/action/text_close clim_input/action/text
+       clim_input/action/text_ack clim_input/action/stale_text
+       clim_input/action/key clim_input/action/scroll
+       clim_input/action/gesture clim_input/action/wrong_surface
+     + pointer
+       @ owner=any payload=clim_input/pointer_payload event=clim_input/event
+     + capture
+       @ owner=any pointer_id=nat active=bool
+     + cancel
+       @ owner=any pointer_id=nat reason=str
+     + focus_lost
+       @ owner=any reason=str
+     + text_close
+       @ session=nat
+     + text
+       @ owner=any payload=clim_input/text_payload
+     + text_ack
+       @ session=nat epoch=nat revision=nat
+     + stale_text
+       @ session=nat epoch=nat before=nat
+     + key
+       @ owner=any payload=any
+     + scroll
+       @ owner=any payload=clim_input/scroll_payload
+     + gesture
+       @ owner=any payload=clim_input/gesture_payload
+     + wrong_surface
+       @ surface=nat
+
+   + make_state
+     \ surface=nat
+     ^ clim_input/state
+     | clim_input/state surface row[clim_input/capture]/empty
+       ./none ./none ./none 0
+
+   + set_focus
+     \ st=clim_input/state id=any
+     ^ clim_input/state
+     = f=maybe[any] (./some id)
+     | st.set_focus(f)
+
+   + set_text_session
+     \ st=clim_input/state session=nat epoch=nat revision=nat
+     ^ clim_input/state
+     = tv=maybe[clim_input/text_version]
+         | ./some (clim_input/text_version session epoch revision)
+     | st.set_preedit(./none).set_text_ver(tv)
+
+   + remove_pointer
+     \ pid=nat caps=row[clim_input/capture]
+     ^ row[clim_input/capture]
+     = keep (\ c=clim_input/capture (not (eq c.pointer_id pid)))
+     | caps.filter(keep)
+
+   + cancel_all
+     \ st=clim_input/state reason=str
+     ^ {* clim_input/state row[clim_input/action]}
+     = mk_cancel
+         \ c=clim_input/capture
+         ^ clim_input/action
+         | clim_input/action/cancel c.owner c.pointer_id reason
+       cancels st.captures.map(mk_cancel)
+       f_acts=row[clim_input/action]
+         ? st.focus
+           > ./none row[clim_input/action]/empty
+           > {./some f=_} [(clim_input/action/focus_lost f reason)]
+       t_acts=row[clim_input/action]
+         ? st.text_ver
+           > ./none row[clim_input/action]/empty
+           > {./some tv=_} [(clim_input/action/text_close tv.session)]
+       next | clim_input/state st.surface row[clim_input/capture]/empty
+                ./none ./none ./none st.last_text_seq
+     (* next (cancels.weld(f_acts).weld(t_acts)))
+
+   + has_id
+     \ ids=row[any] target=any
+     ^ bool
+     % i=nat 0
+     ^ bool
+     ? (ge i ids.len) ./false
+     ? (equal ids.at(i) target) ./true
+     | _ i.inc
+
+   + reconcile
+     \ st=clim_input/state root=clim_sheets/sheet
+     ^ {* clim_input/state row[clim_input/action]}
+     = idx  | clim_sheets/index root
+       live | idx.map(\ e=clim_sheets/entry e.id)
+       is_live (\ c=clim_input/capture (clim_input/has_id live c.owner))
+       is_dead (\ c=clim_input/capture (not (clim_input/has_id live c.owner)))
+       kept | st.captures.filter(is_live)
+       dead | st.captures.filter(is_dead)
+       focused=bool
+         ? st.focus
+           > ./none ./false
+           > {./some f=_} (clim_input/has_id live f)
+       mk_dead
+         \ c=clim_input/capture
+         ^ clim_input/action
+         | clim_input/action/cancel c.owner c.pointer_id "destroyed"
+       cancels dead.map(mk_dead)
+       f_acts=row[clim_input/action]
+         ? focused row[clim_input/action]/empty
+         ? st.focus
+           > ./none row[clim_input/action]/empty
+           > {./some f=_} [(clim_input/action/focus_lost f "destroyed")]
+       t_acts=row[clim_input/action]
+         ? focused row[clim_input/action]/empty
+         ? st.text_ver
+           > ./none row[clim_input/action]/empty
+           > {./some tv=_} [(clim_input/action/text_close tv.session)]
+       next_focus=maybe[any]
+         ? focused st.focus
+         ./none
+       next_pre=maybe[clim_input/preedit]
+         ? focused st.preedit
+         ./none
+       next_tv=maybe[clim_input/text_version]
+         ? focused st.text_ver
+         ./none
+       next
+         | clim_input/state st.surface kept next_focus next_pre next_tv
+           st.last_text_seq
+     (* next (cancels.weld(f_acts).weld(t_acts)))
+
+   + route_pointer
+     \ st=clim_input/state root=clim_sheets/sheet
+       p=clim_input/pointer_payload ev=clim_input/event
+     ^ {* clim_input/state row[clim_input/action]}
+     = id p.id
+       captured=maybe[any]
+         % i=nat 0
+         ^ maybe[any]
+         ? (ge i st.captures.len) ./none
+         ? (eq st.captures.at(i).pointer_id id) (./some st.captures.at(i).owner)
+         | _ i.inc
+       target=maybe[any]
+         ? captured
+           > {./some o=_} (./some o)
+           > ./none
+             = hs | clim_sheets/hit root p.point
+             ? (gt hs.len 0) (./some hs.at(0).id)
+             ./none
+     ? target
+       > ./none (* st row[clim_input/action]/empty)
+       > {./some owner=_}
+         ? (clim_sheets/local_point root owner p.point)
+           > ./none
+             = rem  | clim_input/remove_pointer id st.captures
+               next | st.set_captures(rem)
+             (* next [(clim_input/action/cancel owner id "singular")])
+           > {./some local=_}
+             = is_down=bool
+                 ? p.phase
+                   > ./down   ./true
+                   > ./move   ./false
+                   > ./up     ./false
+                   > ./cancel ./false
+               is_term=bool
+                 ? p.phase
+                   > ./up     ./true
+                   > ./cancel ./true
+                   > ./down   ./false
+                   > ./move   ./false
+               cap_item | clim_input/capture id owner
+               caps
+                 ? is_term (clim_input/remove_pointer id st.captures)
+                 ? is_down
+                   | (clim_input/remove_pointer id st.captures).snoc(cap_item)
+                 st.captures
+               p_act | clim_input/action/pointer owner (p.set_point(local)) ev
+               c_acts=row[clim_input/action]
+                 ? is_down [(clim_input/action/capture owner id ./true)]
+                 ? is_term [(clim_input/action/capture owner id ./false)]
+                 row[clim_input/action]/empty
+             (* (st.set_captures(caps)) (c_acts.cons(p_act)))
+
+   + route_text
+     \ st=clim_input/state p=clim_input/text_payload
+     ^ {* clim_input/state row[clim_input/action]}
+     = seq=nat
+         ? p.sequence
+           > ./none st.last_text_seq.inc
+           > {./some s=_} s
+       is_action | equal p.kind "Action"
+       expected_after | if is_action p.before p.before.inc
+     ? st.focus
+       > ./none (* st [(clim_input/action/stale_text p.session p.epoch p.before)])
+       > {./some owner=_}
+         ? st.text_ver
+           > ./none
+             (* st [(clim_input/action/stale_text p.session p.epoch p.before)])
+           > {./some tv=_}
+             = ok
+                 | and (gt seq st.last_text_seq)
+                   (and (and (eq tv.session p.session) (eq tv.epoch p.epoch))
+                     (and (eq tv.revision p.before) (eq p.after expected_after)))
+             ? (not ok)
+               (* st [(clim_input/action/stale_text p.session p.epoch p.before)])
+             = next_pre=maybe[clim_input/preedit]
+                 ? is_action st.preedit
+                 ? (equal p.kind "Composition")
+                   | ./some (clim_input/preedit p.range p.utf8 p.selection)
+                 ./none
+               next_tv | clim_input/text_version p.session p.epoch p.after
+               next
+                 | clim_input/state st.surface st.captures st.focus
+                   next_pre (./some next_tv) seq
+             (* next
+               [(clim_input/action/text owner p)
+                (clim_input/action/text_ack p.session p.epoch p.after)])
+
+   + route_clean
+     \ st=clim_input/state root=clim_sheets/sheet fallback=maybe[any]
+       ev=clim_input/event
+     ^ {* clim_input/state row[clim_input/action]}
+     ? (not (eq ev.surface st.surface))
+       (* st [(clim_input/action/wrong_surface ev.surface)])
+     ? ev.body
+       > {./pointer p=_} (clim_input/route_pointer st root p ev)
+       > {./text p=_}    (clim_input/route_text st p)
+       > {./key p=_}
+         = target | if st.focus.is_some st.focus fallback
+         ? target
+           > ./none (* st row[clim_input/action]/empty)
+           > {./some o=_} (* st [(clim_input/action/key o p)])
+       > ./surface_lost (clim_input/cancel_all st "surface-lost")
+       > ./focus_lost   (clim_input/cancel_all st "focus-lost")
+       > {./scroll p=_}
+         = hs | clim_sheets/hit root p.point
+         ? (eq hs.len 0) (* st row[clim_input/action]/empty)
+         (* st [(clim_input/action/scroll hs.at(0).id p)])
+       > {./gesture p=_}
+         = hs | clim_sheets/hit root p.point
+         ? (eq hs.len 0) (* st row[clim_input/action]/empty)
+         (* st [(clim_input/action/gesture hs.at(0).id p)])
+       > {./resize _} (* st row[clim_input/action]/empty)
+       > ./tick (* st row[clim_input/action]/empty)
+
+   + route
+     \ st=clim_input/state root=clim_sheets/sheet fallback=maybe[any]
+       ev=clim_input/event
+     ^ {* clim_input/state row[clim_input/action]}
+     = {* st1=_ a1=_} | clim_input/reconcile st root
+       {* st2=_ a2=_} | clim_input/route_clean st1 root fallback ev
+     (* st2 (a1.weld(a2)))
+
+   + queue
+     @ events=row[clim_input/event] capacity=nat coalesced=nat dropped=nat
+
+   + make_queue
+     \ capacity=nat
+     ^ clim_input/queue
+     ? (eq capacity 0)
+       ; (Throw "invalid-queue-capacity")
+       | clim_input/queue row[clim_input/event]/empty 1 0 0
+     | clim_input/queue row[clim_input/event]/empty capacity 0 0
+
+   + is_plain_motion
+     \ ev=clim_input/event
+     ^ bool
+     ? (not (eq ev.device 1)) ./false
+     ? ev.body
+       > {./pointer p=_}
+         = is_move=bool
+             ? p.phase
+               > ./move   ./true
+               > ./down   ./false
+               > ./up     ./false
+               > ./cancel ./false
+         | and is_move (and (not p.pressure.is_some) (not p.tilt.is_some))
+       > {./scroll _}   ./false
+       > {./gesture _}  ./false
+       > {./key _}      ./false
+       > {./text _}     ./false
+       > {./resize _}   ./false
+       > ./tick         ./false
+       > ./surface_lost ./false
+       > ./focus_lost   ./false
+
+   + can_merge_motion
+     \ a=clim_input/event b=clim_input/event
+     ^ bool
+     ? (not (and (clim_input/is_plain_motion a) (clim_input/is_plain_motion b)))
+       ./false
+     ? (not (and (eq a.surface b.surface)
+         (and (eq a.device b.device) (eq a.modifiers b.modifiers)))) ./false
+     ? a.body
+       > {./pointer pa=_}
+         ? b.body
+           > {./pointer pb=_} (and (eq pa.id pb.id) (eq pa.buttons pb.buttons))
+           > {./scroll _}   ./false
+           > {./gesture _}  ./false
+           > {./key _}      ./false
+           > {./text _}     ./false
+           > {./resize _}   ./false
+           > ./tick         ./false
+           > ./surface_lost ./false
+           > ./focus_lost   ./false
+       > {./scroll _}   ./false
+       > {./gesture _}  ./false
+       > {./key _}      ./false
+       > {./text _}     ./false
+       > {./resize _}   ./false
+       > ./tick         ./false
+       > ./surface_lost ./false
+       > ./focus_lost   ./false
+
+   + try_merge_scroll
+     \ a=clim_input/event b=clim_input/event
+     ^ maybe[clim_input/event]
+     ? (not (and (eq a.surface b.surface) (eq a.modifiers b.modifiers))) ./none
+     ? a.body
+       > {./scroll sa=_}
+         ? b.body
+           > {./scroll sb=_}
+             ? (and (eq sa.unit sb.unit)
+                 (and (eq sa.phase sb.phase) (eq sa.momentum sb.momentum)))
+               = d  | geom/point (geom/add sa.delta.x sb.delta.x)
+                        (geom/add sa.delta.y sb.delta.y)
+                 nb | clim_input/event_body/scroll (sb.set_delta(d))
+               | ./some (b.set_body(nb))
+             ./none
+           > {./pointer _}  ./none
+           > {./gesture _}  ./none
+           > {./key _}      ./none
+           > {./text _}     ./none
+           > {./resize _}   ./none
+           > ./tick         ./none
+           > ./surface_lost ./none
+           > ./focus_lost   ./none
+       > {./pointer _}  ./none
+       > {./gesture _}  ./none
+       > {./key _}      ./none
+       > {./text _}     ./none
+       > {./resize _}   ./none
+       > ./tick         ./none
+       > ./surface_lost ./none
+       > ./focus_lost   ./none
+
+   + replace_last
+     \ evs=row[clim_input/event] ev=clim_input/event
+     ^ row[clim_input/event]
+     | (evs.take(evs.len.dec)).snoc(ev)
+
+   + enqueue
+     \ q=clim_input/queue ev=clim_input/event
+     ^ {* clim_input/queue bool}
+     = evs q.events
+     ? (gt evs.len 0)
+       = last evs.at(evs.len.dec)
+       ? (clim_input/can_merge_motion last ev)
+         = next | clim_input/queue (clim_input/replace_last evs ev)
+                    q.capacity q.coalesced.inc q.dropped
+         (* next ./true)
+       ? (clim_input/try_merge_scroll last ev)
+         > {./some merged=_}
+           = next | clim_input/queue (clim_input/replace_last evs merged)
+                      q.capacity q.coalesced.inc q.dropped
+           (* next ./true)
+         > ./none
+           ? (lt evs.len q.capacity)
+             (* (q.set_events(evs.snoc(ev))) ./true)
+           (* (q.set_dropped(q.dropped.inc)) ./false)
+     ? (lt evs.len q.capacity)
+       (* (q.set_events(evs.snoc(ev))) ./true)
+     (* (q.set_dropped(q.dropped.inc)) ./false)
+
+   + drain
+     \ q=clim_input/queue count=nat
+     ^ {* clim_input/queue row[clim_input/event]}
+     = n | if (lt count q.events.len) count q.events.len
+     (* (q.set_events(q.events.drop(n))) (q.events.take(n)))
+
+ + clim_gestures
+   + active_pointer
+     @ id=nat origin=geom/point last=geom/point down_time=nat
+       dragging=bool long_pressed=bool
+
+   + gesture
+     & clim_gestures/gesture/click clim_gestures/gesture/drag
+       clim_gestures/gesture/pan clim_gestures/gesture/zoom
+       clim_gestures/gesture/long_press clim_gestures/gesture/scroll
+       clim_gestures/gesture/cancel
+     + click
+       @ pointer_id=nat point=geom/point
+     + drag
+       @ pointer_id=nat phase=str origin=geom/point point=geom/point
+         delta=geom/point
+     + pan
+       @ pointer_id=nat delta=geom/point
+     + zoom
+       @ center=geom/point scale=geom/scalar
+     + long_press
+       @ pointer_id=nat point=geom/point
+     + scroll
+       @ payload=clim_input/scroll_payload
+     + cancel
+       @ pointer_id=nat
+
+   + delta
+     \ a=geom/point b=geom/point
+     ^ geom/point
+     | geom/point (geom/sub a.x b.x) (geom/sub a.y b.y)
+
+   + distance2
+     \ a=geom/point b=geom/point
+     ^ geom/scalar
+     = d | clim_gestures/delta a b
+     | geom/add (geom/mul d.x d.x) (geom/mul d.y d.y)
+
+   + isqrt
+     \ n=nat
+     ^ nat
+     ? (eq n 0) 0
+     % x=nat n
+     ^ nat
+     = y | div (add x (div n x)) 2
+     ? (ge y x) x
+     | _ y
+
+   + sqrt
+     \ x=geom/scalar
+     ^ geom/scalar
+     ? (eq x.magnitude 0) geom/zero
+     = fx     | f32_sqrt (f32_from_rat 0 x.magnitude x.denominator)
+       scaled | f32_to_nat (f32_round (f32_mul fx (f32_from_nat 65536)))
+     | geom/make_scalar ./false scaled 65536
+
+   + midpoint
+     \ a=geom/point b=geom/point
+     ^ geom/point
+     | geom/point
+       (geom/div (geom/add a.x b.x) geom/two)
+       (geom/div (geom/add a.y b.y) geom/two)
+
+   + remove_active
+     \ id=nat xs=row[clim_gestures/active_pointer]
+     ^ row[clim_gestures/active_pointer]
+     = keep (\ p=clim_gestures/active_pointer (not (eq p.id id)))
+     | xs.filter(keep)
+
+   + find_active
+     \ id=nat xs=row[clim_gestures/active_pointer]
+     ^ maybe[clim_gestures/active_pointer]
+     % i=nat 0
+     ^ maybe[clim_gestures/active_pointer]
+     ? (ge i xs.len) ./none
+     ? (eq xs.at(i).id id) (./some xs.at(i))
+     | _ i.inc
+
+   + pinch
+     \ before=row[clim_gestures/active_pointer]
+       after=row[clim_gestures/active_pointer]
+     ^ row[clim_gestures/gesture]
+     ? (not (and (eq before.len 2) (eq after.len 2)))
+       row[clim_gestures/gesture]/empty
+     = a before.at(0)
+       b before.at(1)
+     ? (clim_gestures/find_active a.id after)
+       > ./none row[clim_gestures/gesture]/empty
+       > {./some aa=_}
+         ? (clim_gestures/find_active b.id after)
+           > ./none row[clim_gestures/gesture]/empty
+           > {./some bb=_}
+             = old | clim_gestures/distance2 a.last b.last
+               new | clim_gestures/distance2 aa.last bb.last
+             ? (and (not (geom/is_zero old)) (not (geom/is_zero new)))
+               = c | clim_gestures/midpoint aa.last bb.last
+                 s | clim_gestures/sqrt (geom/div new old)
+               [(clim_gestures/gesture/zoom c s)]
+             row[clim_gestures/gesture]/empty
+
+   + recognize
+     \ active=row[clim_gestures/active_pointer] ev=clim_input/event
+     ^ {* row[clim_gestures/active_pointer] row[clim_gestures/gesture]}
+     = now ev.monotonic_ns
+       mk_cancel
+         \ a=clim_gestures/active_pointer
+         ^ clim_gestures/gesture
+         | clim_gestures/gesture/cancel a.id
+       mk_lp
+         \ a=clim_gestures/active_pointer
+         ^ clim_gestures/gesture
+         | clim_gestures/gesture/long_press a.id a.last
+       mark_drag
+         \ x=clim_gestures/active_pointer
+         ^ clim_gestures/active_pointer
+         | x.set_dragging(./true)
+     ? ev.body
+       > ./surface_lost
+         (* row[clim_gestures/active_pointer]/empty active.map(mk_cancel))
+       > ./focus_lost
+         (* row[clim_gestures/active_pointer]/empty active.map(mk_cancel))
+       > ./tick
+         = is_ready
+             \ a=clim_gestures/active_pointer
+             ^ bool
+             | and (not a.dragging)
+               (and (not a.long_pressed) (ge now (add a.down_time 500000000)))
+           ready | active.filter(is_ready)
+           mark
+             \ a=clim_gestures/active_pointer
+             ^ clim_gestures/active_pointer
+             ? (is_ready a) (a.set_long_pressed(./true))
+             a
+           gests ready.map(mk_lp)
+         (* (active.map(mark)) gests)
+       > {./scroll p=_}  (* active [(clim_gestures/gesture/scroll p)])
+       > {./gesture p=_}
+         (* active
+           [(clim_gestures/gesture/pan 0 p.delta)
+            (clim_gestures/gesture/zoom p.point p.scale)])
+       > {./pointer p=_}
+         = id  p.id
+           pt  p.point
+           fnd | clim_gestures/find_active id active
+         ? p.phase
+           > ./down
+             = ap   | clim_gestures/active_pointer id pt pt now ./false ./false
+               next | (clim_gestures/remove_active id active).snoc(ap)
+               cs=row[clim_gestures/gesture]
+                 ? fnd.is_some [(clim_gestures/gesture/cancel id)]
+                 row[clim_gestures/gesture]/empty
+             (* next cs)
+           > ./cancel
+             ? fnd
+               > ./none (* active row[clim_gestures/gesture]/empty)
+               > {./some _}
+                 (* (clim_gestures/remove_active id active)
+                    [(clim_gestures/gesture/cancel id)])
+           > ./up
+             ? fnd
+               > ./none (* active row[clim_gestures/gesture]/empty)
+               > {./some a=_}
+                 = rem | clim_gestures/remove_active id active
+                   gs=row[clim_gestures/gesture]
+                     ? a.dragging
+                       [(clim_gestures/gesture/drag id "End" a.origin pt
+                          (clim_gestures/delta pt a.last))]
+                     ? a.long_pressed row[clim_gestures/gesture]/empty
+                     [(clim_gestures/gesture/click id pt)]
+                 (* rem gs)
+           > ./move
+             ? fnd
+               > ./none (* active row[clim_gestures/gesture]/empty)
+               > {./some a=_}
+                 = drag
+                     | or a.dragging
+                       (geom/le (geom/int 9) (clim_gestures/distance2 pt a.origin))
+                   upd  | a.set_last(pt).set_dragging(drag)
+                   next | (clim_gestures/remove_active id active).snoc(upd)
+                   zm   | clim_gestures/pinch active next
+                   final_act
+                     ? (gt zm.len 0) next.map(mark_drag)
+                     next
+                   drag_gs=row[clim_gestures/gesture]
+                     ? drag
+                       = ph=str
+                           ? a.dragging "Update"
+                           "Begin"
+                         base | if a.dragging a.last a.origin
+                       [(clim_gestures/gesture/drag id ph a.origin pt
+                           (clim_gestures/delta pt base))
+                        (clim_gestures/gesture/pan id
+                           (clim_gestures/delta pt a.last))]
+                     row[clim_gestures/gesture]/empty
+                 (* final_act (drag_gs.weld(zm)))
+       > {./key _}    (* active row[clim_gestures/gesture]/empty)
+       > {./text _}   (* active row[clim_gestures/gesture]/empty)
+       > {./resize _} (* active row[clim_gestures/gesture]/empty)

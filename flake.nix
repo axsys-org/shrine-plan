@@ -4,11 +4,11 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
-  # capabilities, libmesa is in the runtime as opset-83 operations), the warm-up and huge
-  # pages of a fast start (enki PR #70), and the enki-wasm browser runtime (enki PR #79).
+  # enki's lf/native-gui (enki PR #77, synced with enki main PR #59/#70/#79/#80):
+  # adds no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
+  # TryTimed, TryRecv, SeqHost, wormholes, Kelvin-8 libmesa, and enki-wasm.
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/lf/native-gui";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let

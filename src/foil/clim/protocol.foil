@@ -1,0 +1,1041 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/native
+-* '/clim/records
+-* '/clim/layout
+
+ ' Trusted CLIM semantic protocol:
+ ' - clim_registry: immutable scoped definitions with deterministic specificity
+ ' - clim_authored: validated pure geometry/records from untrusted source drafts
+ ' - clim_present: semantic presentation index with fault containment & refresh
+ ' - clim_commands: explicit command acquisition continuations & authorization
+ ' - clim_translators: direct registered object translators & contextual menus
+
+ + clim_registry
+   + rank
+     @ scope_len=nat specificity=nat priority=nat
+
+   + entry
+     @ id=str kind=str scope=row[any] type_opt=maybe[nat]
+       view_opt=maybe[str] priority=nat revision=nat source=str
+       provenance=any impl=any
+
+   + trace_item
+     @ id=str revision=nat rank=clim_registry/rank
+
+   + resolution
+     & clim_registry/resolution/missing clim_registry/resolution/resolved
+       clim_registry/resolution/ambiguous
+     + missing
+       @ trace=row[clim_registry/trace_item]
+     + resolved
+       @ entry=clim_registry/entry trace=row[clim_registry/trace_item]
+     + ambiguous
+       @ ids=row[str] trace=row[clim_registry/trace_item]
+
+   + evidence_item
+     @ entry=clim_registry/entry reason=str
+
+   + evidence
+     @ kind=str type_id=nat view=str scope=row[any]
+       registry_pin=pin[row[clim_registry/entry]] outcome=str
+       candidates=row[clim_registry/evidence_item]
+
+   + prefix
+     \ pre=row[any] pax=row[any]
+     ^ bool
+     ? (gt pre.len pax.len) ./false
+     | equal pre (pax.take(pre.len))
+
+   + install
+     \ reg=row[clim_registry/entry] def=clim_registry/entry
+     ^ row[clim_registry/entry]
+     = keep
+         \ old=clim_registry/entry
+         ^ bool
+         | not (and (equal old.id def.id) (equal old.scope def.scope))
+       nxt | (reg.filter(keep)).snoc(def)
+     ? (gt nxt.len 256)
+       ; (Throw "registry-budget")
+       reg
+     nxt
+
+   + revoke
+     \ reg=row[clim_registry/entry] id=str scope=row[any]
+     ^ row[clim_registry/entry]
+     = keep
+         \ e=clim_registry/entry
+         ^ bool
+         | not (and (equal e.id id) (equal e.scope scope))
+     | reg.filter(keep)
+
+   + rank_of
+     \ e=clim_registry/entry
+     ^ clim_registry/rank
+     = t_spec | if e.type_opt.is_some 1 0
+       v_spec | if e.view_opt.is_some 1 0
+     | clim_registry/rank e.scope.len (add t_spec v_spec) e.priority
+
+   + rank_gt
+     \ a=clim_registry/rank b=clim_registry/rank
+     ^ bool
+     ? (not (eq a.scope_len b.scope_len)) (gt a.scope_len b.scope_len)
+     ? (not (eq a.specificity b.specificity)) (gt a.specificity b.specificity)
+     | gt a.priority b.priority
+
+   + rank_eq
+     \ a=clim_registry/rank b=clim_registry/rank
+     ^ bool
+     | and (eq a.scope_len b.scope_len)
+       (and (eq a.specificity b.specificity) (eq a.priority b.priority))
+
+   + eligible
+     \ e=clim_registry/entry kind=str type_id=nat view=str scope=row[any]
+     ^ bool
+     ? (not (equal e.kind kind)) ./false
+     ? (not (clim_registry/prefix e.scope scope)) ./false
+     = ok_t=bool
+         ? e.type_opt
+           > ./none ./true
+           > {./some t=_} (eq t type_id)
+       ok_v=bool
+         ? e.view_opt
+           > ./none ./true
+           > {./some v=_} (equal v view)
+     | and ok_t ok_v
+
+   + resolve
+     \ reg=row[clim_registry/entry] kind=str type_id=nat view=str
+       scope=row[any] applicable={\ clim_registry/entry ^ bool}
+     ^ clim_registry/resolution
+     = pred
+         \ e=clim_registry/entry
+         ^ bool
+         ? (clim_registry/eligible e kind type_id view scope) (applicable e)
+         ./false
+       cands | reg.filter(pred)
+       mk_trace
+         \ e=clim_registry/entry
+         ^ clim_registry/trace_item
+         | clim_registry/trace_item e.id e.revision (clim_registry/rank_of e)
+       tr | cands.map(mk_trace)
+     ? (eq cands.len 0) (clim_registry/resolution/missing tr)
+     = best_rank=clim_registry/rank
+         % i=nat 1 best=clim_registry/rank (clim_registry/rank_of cands.at(0))
+         ^ clim_registry/rank
+         ? (ge i cands.len) best
+         = r | clim_registry/rank_of cands.at(i)
+         ? (clim_registry/rank_gt r best) (_ i.inc r)
+         | _ i.inc best
+       is_tied
+         \ e=clim_registry/entry
+         ^ bool
+         | clim_registry/rank_eq best_rank (clim_registry/rank_of e)
+       tied | cands.filter(is_tied)
+     ? (eq tied.len 1) (clim_registry/resolution/resolved tied.at(0) tr)
+     = ids | tied.map(\ e=clim_registry/entry e.id)
+     | clim_registry/resolution/ambiguous ids tr
+
+   + resolve_with_trace
+     \ reg=row[clim_registry/entry] kind=str type_id=nat view=str
+       scope=row[any] applicable={\ clim_registry/entry ^ bool}
+     ^ {* clim_registry/resolution clim_registry/evidence}
+     = check_one
+         \ e=clim_registry/entry
+         ^ clim_registry/evidence_item
+         ? (not (equal e.kind kind)) (clim_registry/evidence_item e "kind")
+         ? (not (clim_registry/prefix e.scope scope))
+           | clim_registry/evidence_item e "scope"
+         = bad_t=bool
+             ? e.type_opt
+               > ./none ./false
+               > {./some t=_} (not (eq t type_id))
+         ? bad_t (clim_registry/evidence_item e "type")
+         = bad_v=bool
+             ? e.view_opt
+               > ./none ./false
+               > {./some v=_} (not (equal v view))
+         ? bad_v (clim_registry/evidence_item e "view")
+         ? (clim_budget/run 100 applicable e)
+           > {./err _} (clim_registry/evidence_item e "applicability-failed")
+           > {./ok ok=_}
+             ? ok (clim_registry/evidence_item e "eligible")
+             | clim_registry/evidence_item e "inapplicable"
+       checked  | reg.map(check_one)
+       is_elig  (\ it=clim_registry/evidence_item (equal it.reason "eligible"))
+       accepted | (checked.filter(is_elig)).map(\ it=clim_registry/evidence_item it.entry)
+       res      | clim_registry/resolve accepted kind type_id view scope
+                    (\ e=clim_registry/entry ./true)
+       outcome=str
+         ? res
+           > {./missing _}     "Missing"
+           > {./resolved _ _}  "Resolved"
+           > {./ambiguous _ _} "Ambiguous"
+       best_opt=maybe[clim_registry/rank]
+         ? (eq accepted.len 0) ./none
+         % i=nat 1 b=clim_registry/rank (clim_registry/rank_of accepted.at(0))
+         ^ maybe[clim_registry/rank]
+         ? (ge i accepted.len) (./some b)
+         = r | clim_registry/rank_of accepted.at(i)
+         ? (clim_registry/rank_gt r b) (_ i.inc r)
+         | _ i.inc b
+       finalize
+         \ it=clim_registry/evidence_item
+         ^ clim_registry/evidence_item
+         ? (not (equal it.reason "eligible")) it
+         ? best_opt
+           > ./none it
+           > {./some best=_}
+             ? (not (clim_registry/rank_eq (clim_registry/rank_of it.entry) best))
+               | clim_registry/evidence_item it.entry "shadowed"
+             = tag=str
+                 ? (equal outcome "Resolved") "selected"
+                 "ambiguous"
+             | clim_registry/evidence_item it.entry tag
+       ev | clim_registry/evidence kind type_id view scope (pin reg) outcome
+              (checked.map(finalize))
+     (* res ev)
+
+   + views
+     \ reg=row[clim_registry/entry] type_id=nat scope=row[any]
+     ^ row[str]
+     % i=nat 0 acc=row[str] row[str]/empty
+     ^ row[str]
+     ? (ge i reg.len) acc
+     = e reg.at(i)
+     ? e.view_opt
+       > ./none (_ i.inc acc)
+       > {./some v=_}
+         ? (not (clim_registry/eligible e "Presenter" type_id v scope))
+           | _ i.inc acc
+         = has=bool
+             % j=nat 0
+             ^ bool
+             ? (ge j acc.len) ./false
+             ? (equal acc.at(j) v) ./true
+             | _ j.inc
+         ? has (_ i.inc acc)
+         | _ i.inc (acc.snoc(v))
+
+ + clim_authored
+   ' Validate source-authored geometry/records before rendering.
+   + coordinate
+     \ v=geom/scalar
+     ^ geom/scalar
+     ? (geom/le (geom/abs v) (geom/int 100000)) v
+     ; (Throw "authored-coordinate-range")
+     geom/zero
+
+   + check_point
+     \ p=geom/point
+     ^ geom/point
+     | geom/point (clim_authored/coordinate p.x) (clim_authored/coordinate p.y)
+
+   + matrix
+     \ m=geom/matrix
+     ^ geom/matrix
+     | geom/matrix
+       (clim_authored/coordinate m.a) (clim_authored/coordinate m.b)
+       (clim_authored/coordinate m.c) (clim_authored/coordinate m.d)
+       (clim_authored/coordinate m.tx) (clim_authored/coordinate m.ty)
+
+   + path
+     \ segs=row[medium/segment]
+     ^ row[medium/segment]
+     ? (gt segs.len 4096)
+       ; (Throw "authored-path-budget")
+       segs
+     = checked | medium/validate_path segs
+     % i=nat 0 open=bool ./false
+     ^ row[medium/segment]
+     ? (ge i checked.len) checked
+     = s checked.at(i)
+     ? s
+       > {./move p=_}
+         ; (Seq (clim_authored/check_point p) 0)
+         | _ i.inc ./true
+       > {./line p=_}
+         ? (not open)
+           ; (Throw "authored-path-contour")
+           checked
+         ; (Seq (clim_authored/check_point p) 0)
+         | _ i.inc ./true
+       > {./quadratic c=_ p=_}
+         ? (not open)
+           ; (Throw "authored-path-contour")
+           checked
+         ; (Seq (clim_authored/check_point c) (Seq (clim_authored/check_point p) 0))
+         | _ i.inc ./true
+       > {./cubic c1=_ c2=_ p=_}
+         ? (not open)
+           ; (Throw "authored-path-contour")
+           checked
+         ; (Seq (clim_authored/check_point c1)
+             (Seq (clim_authored/check_point c2) (Seq (clim_authored/check_point p) 0)))
+         | _ i.inc ./true
+       > ./close
+         ? (not open)
+           ; (Throw "authored-path-contour")
+           checked
+         | _ i.inc ./false
+
+   + drawing
+     \ d=medium/drawing depth=nat
+     ^ medium/drawing
+     ? (ge depth 24)
+       ; (Throw "authored-drawing-depth")
+       medium/empty
+     ? d
+       > ./empty medium/empty
+       > {./fill segs=_ p=_ rule=_}
+         | medium/fill (clim_authored/path segs) p.rgba rule
+       > {./stroke segs=_ p=_ st=_}
+         = w | clim_authored/coordinate st.width
+           m | clim_authored/coordinate st.miter
+         ? (or (geom/lt (geom/int 100000) w) (geom/lt (geom/int 10000) m))
+           ; (Throw "authored-stroke-range")
+           medium/empty
+         | medium/stroke (clim_authored/path segs) p.rgba st
+       > {./group cs=_}
+         ? (gt cs.len 512)
+           ; (Throw "authored-group-budget")
+           medium/empty
+         = v_child (\ ch=medium/drawing (clim_authored/drawing ch depth.inc))
+         | medium/group (cs.map(v_child))
+       > {./transform m=_ ch=_}
+         | medium/transform (clim_authored/matrix m)
+           (clim_authored/drawing ch depth.inc)
+       > {./clip r=_ ch=_}
+         | medium/clip r (clim_authored/drawing ch depth.inc)
+       > {./opacity a=_ ch=_}
+         | medium/opacity a (clim_authored/drawing ch depth.inc)
+       > {./glyphs _ _ _}
+         ; (Throw "unsupported-authored-drawing")
+         medium/empty
+       > {./image _ _ _}
+         ; (Throw "unsupported-authored-drawing")
+         medium/empty
+       > {./surface_paint _ _ _ _}
+         ; (Throw "unsupported-authored-drawing")
+         medium/empty
+       > {./hairline _ _}
+         ; (Throw "unsupported-authored-drawing")
+         medium/empty
+       > {./pinned _}
+         ; (Throw "unsupported-authored-drawing")
+         medium/empty
+
+ + clim_present
+   + object_ref
+     & clim_present/object_ref/local clim_present/object_ref/namespace
+     + local
+       @ value=any type_id=nat actor_id=maybe[any]
+     + namespace
+       @ path=row[any] type_id=nat mode=str revision=nat
+
+   + child_request
+     @ ref=clim_present/object_ref view=str key=any
+       matrix=maybe[geom/matrix]
+
+   + renderer_output
+     @ label=str children=row[clim_present/child_request]
+       extra_drawing=maybe[medium/drawing]
+
+   + presenter_impl
+     @ fn={\ clim_present/object_ref str ^ clim_present/renderer_output}
+
+   + snap_status
+     @ valid=bool diagnostic=str detail=any
+
+   + occurrence
+     @ path=row[any] ref=clim_present/object_ref view=str
+       presenter=maybe[{* str nat}] resolution=clim_registry/resolution
+       evidence=clim_registry/evidence identity=any scope=row[any]
+       diagnostic=maybe[str]
+
+   + diag_entry
+     @ path=row[any] message=str
+
+   + publication
+     @ record=clim_records/record occurrences=row[clim_present/occurrence]
+       diagnostics=row[clim_present/diag_entry]
+
+   + type_of
+     \ v=any
+     ^ nat
+     | nominal_brand v
+
+   + ref_type
+     \ r=clim_present/object_ref
+     ^ nat
+     ? r
+       > {./local _ t=_ _} t
+       > {./namespace _ t=_ _ _} t
+
+   + identity
+     \ r=clim_present/object_ref
+     ^ any
+     ? r
+       > {./namespace p=_ t=_ m=_ rev=_} (* "Namespace" p t m rev)
+       > {./local v=_ t=_ act=_}
+         ? act
+           > {./some a=_} (* "Actor" a t)
+           > ./none       (* "Value" (pin v) t)
+
+   + strip
+     \ rec=clim_records/record
+     ^ clim_records/record
+     = keep (\ a=clim_records/annotation (not (equal a.key "presentation")))
+       cs   rec.children.map(clim_present/strip)
+     | rec.set_children(cs).set_annotations(rec.annotations.filter(keep))
+
+   + generic
+     \ r=clim_present/object_ref view=str
+     ^ clim_present/renderer_output
+     ? r
+       > {./namespace _ _ _ _}
+         | clim_present/renderer_output "namespace reference"
+           row[clim_present/child_request]/empty ./none
+       > {./local v=_ _ _}
+         = lbl | clim_pretty/summary v
+         ? (equal view "Summary")
+           | clim_present/renderer_output lbl
+             row[clim_present/child_request]/empty ./none
+         = kids | clim_pretty/children v
+           mk_child
+             \ ch=clim_pretty/child_entry
+             ^ clim_present/child_request
+             = cr | clim_present/object_ref/local ch.value
+                      (clim_present/type_of ch.value) ./none
+             | clim_present/child_request cr view ch.label ./none
+         | clim_present/renderer_output lbl (kids.map(mk_child)) ./none
+
+   + has_seen
+     \ seen=row[{* any str}] id=any view=str
+     ^ bool
+     % i=nat 0
+     ^ bool
+     ? (ge i seen.len) ./false
+     = {* sid=_ sv=_} seen.at(i)
+     ? (and (equal sid id) (equal sv view)) ./true
+     | _ i.inc
+
+   + walk
+     \ defs=row[clim_registry/entry] scope=row[any]
+       snapshot={\ clim_present/object_ref ^ clim_present/snap_status}
+       label_fn={\ any str ^ clim_records/record}
+       r=clim_present/object_ref view=str key=any pax=row[any]
+       seen=row[{* any str}] depth=nat budget=nat
+     ^ {* clim_records/record row[clim_present/occurrence]
+          row[clim_present/diag_entry] nat}
+     = here | pax.snoc(key)
+       id   | clim_present/identity r
+       cyc  | clim_present/has_seen seen id view
+       st   | snapshot r
+       {* res=_ ev=_}
+         | clim_registry/resolve_with_trace defs "Presenter"
+           (clim_present/ref_type r) view scope (\ e=clim_registry/entry ./true)
+       sel_opt=maybe[clim_registry/entry]
+         ? res
+           > {./resolved e=_ _} (./some e)
+           > {./missing _}      ./none
+           > {./ambiguous _ _}  ./none
+       is_amb=bool
+         ? res
+           > {./ambiguous _ _} ./true
+           > {./resolved _ _}  ./false
+           > {./missing _}     ./false
+       walk_res={* clim_present/renderer_output maybe[str]}
+         ? (not st.valid)
+           (* (clim_present/renderer_output st.diagnostic
+                 row[clim_present/child_request]/empty ./none)
+              (./some st.diagnostic))
+         ? cyc
+           (* (clim_present/renderer_output "cycle"
+                 row[clim_present/child_request]/empty ./none)
+              (./some "cycle"))
+         ? (or (ge depth 8) (eq budget 0))
+           (* (clim_present/renderer_output "presentation-budget"
+                 row[clim_present/child_request]/empty ./none)
+              (./some "presentation-budget"))
+         ? is_amb
+           (* (clim_present/renderer_output "ambiguous-presenter"
+                 row[clim_present/child_request]/empty ./none)
+              (./some "ambiguous-presenter"))
+         ? sel_opt
+           > ./none (* (clim_present/generic r view) ./none)
+           > {./some def=_}
+             = run_p
+                 \ ignored=nat
+                 ^ clim_present/renderer_output
+                 ? (fit[clim_present/presenter_impl] def.impl)
+                   > ./none (clim_present/generic r view)
+                   > {./some pi=_}
+                     = fn  pi.fn
+                       ans | fn r view
+                     | DeepSeq ans ans
+             ? (clim_budget/run 100 run_p 0)
+               > {./ok o=_} (* o ./none)
+               > {./err why=_}
+                 = msg=str
+                     ? (equal why "timeout") "presenter-timeout"
+                     "presenter-failed"
+                 (* (clim_present/renderer_output msg
+                       row[clim_present/child_request]/empty ./none)
+                    (./some msg))
+       {* out=_ diag=_} walk_res
+       labeled | clim_present/strip (label_fn key out.label)
+       own=clim_records/record
+         ? out.extra_drawing
+           > ./none labeled
+           > {./some xd=_}
+             = ok_d | clim_authored/drawing xd 0
+               grp  | medium/group [labeled.drawing ok_d]
+             | labeled.set_drawing(grp)
+       init_h | geom/rect_height own.layout
+       init_w | geom/rect_width own.layout
+       seen1  | seen.snoc((* id view))
+       {* c_recs=_ c_occs=_ c_diags=_ rem_b=_ max_h=_ max_w=_}
+         % i=nat 0 recs=list[clim_records/record] ./nil
+           occs=row[clim_present/occurrence] row[clim_present/occurrence]/empty
+           diags=row[clim_present/diag_entry] row[clim_present/diag_entry]/empty
+           rb=nat budget.dec mh=geom/scalar init_h mw=geom/scalar init_w
+         ^ {* row[clim_records/record] row[clim_present/occurrence]
+              row[clim_present/diag_entry] nat geom/scalar geom/scalar}
+         ? (or (ge i out.children.len) (eq rb 0))
+           (* recs.row.rev occs diags rb mh mw)
+         = req out.children.at(i)
+           {* crec=_ coccs=_ cdiags=_ rb2=_}
+             | clim_present/walk defs scope snapshot label_fn req.ref req.view
+               req.key here seen1 depth.inc rb
+           mat=geom/matrix
+             ? req.matrix
+               > ./none (geom/translate (geom/int 12) mh)
+               > {./some m=_} m
+           placed | crec.set_matrix(mat)
+           tb     | geom/transform_bounds mat crec.layout
+           tb_w   | geom/rect_width tb
+           tb_h   | geom/rect_height tb
+           bx=geom/scalar
+             ? tb
+               > ./empty mw
+               > b=geom/rect/box (geom/max mw b.xmax)
+           by=geom/scalar
+             ? tb
+               > ./empty mh
+               > b=geom/rect/box (geom/max mh b.ymax)
+         | _ i.inc (list/cons[clim_records/record] placed recs)
+           (occs.weld(coccs)) (diags.weld(cdiags)) rb2 by bx
+       ann_p | clim_records/annotation "presentation" here
+       final_rec
+         | clim_records/make key own.matrix own.clip own.drawing
+           (own.children.weld(c_recs))
+           (geom/make_rect geom/zero geom/zero max_w max_h)
+           ./none (own.annotations.snoc(ann_p))
+       pres_tag=maybe[{* str nat}]
+         ? sel_opt
+           > ./none ./none
+           > {./some d=_} (./some (* d.id d.revision))
+       occ | clim_present/occurrence here r view pres_tag res ev id scope diag
+       my_diag=row[clim_present/diag_entry]
+         ? diag
+           > ./none row[clim_present/diag_entry]/empty
+           > {./some msg=_} [(clim_present/diag_entry here msg)]
+     (* final_rec (c_occs.cons(occ)) (my_diag.weld(c_diags)) rem_b)
+
+   + present
+     \ defs=row[clim_registry/entry] scope=row[any]
+       snapshot={\ clim_present/object_ref ^ clim_present/snap_status}
+       label_fn={\ any str ^ clim_records/record}
+       r=clim_present/object_ref view=str key=any
+     ^ clim_present/publication
+     = run_build
+         \ ignored=nat
+         ^ clim_present/publication
+         = {* rec=_ occs=_ diags=_ _}
+             | clim_present/walk defs scope snapshot label_fn r view key
+               row[any]/empty row[{* any str}]/empty 0 256
+         | clim_present/publication rec occs diags
+     ? (clim_budget/run 1000 run_build 0)
+       > {./ok pub=_} pub
+       > {./err _}
+         = ok_snap (\ x=clim_present/object_ref (clim_present/snap_status ./true "" 0))
+           fb_lbl  (\ k=any s=str (label_fn k "Presentation failed; F12 recovers"))
+           {* rec=_ occs=_ _ _}
+             | clim_present/walk row[clim_registry/entry]/empty scope ok_snap
+               fb_lbl r "Summary" key row[any]/empty row[{* any str}]/empty 0 16
+         | clim_present/publication rec occs
+           [(clim_present/diag_entry [key] "presentation-failed")]
+
+   + at
+     \ pub=clim_present/publication pt=geom/point
+     ^ row[clim_present/occurrence]
+     = hs | clim_records/hit pub.record pt
+     % i=nat 0 acc=row[clim_present/occurrence] row[clim_present/occurrence]/empty
+     ^ row[clim_present/occurrence]
+     ? (ge i hs.len) acc
+     = hp hs.at(i).path
+       match_fn (\ o=clim_present/occurrence (equal o.path hp))
+     | _ i.inc (acc.weld(pub.occurrences.filter(match_fn)))
+
+   + refresh
+     \ defs=row[clim_registry/entry] pub=clim_present/publication
+     ^ maybe[clim_present/publication]
+     % i=nat 0 acc=list[clim_present/occurrence] ./nil
+     ^ maybe[clim_present/publication]
+     ? (ge i pub.occurrences.len)
+       | ./some (pub.set_occurrences(acc.row.rev))
+     = occ pub.occurrences.at(i)
+       {* nxt=_ ev=_}
+         | clim_registry/resolve_with_trace defs "Presenter"
+           (clim_present/ref_type occ.ref) occ.view occ.scope
+           (\ e=clim_registry/entry ./true)
+       same=bool
+         ? occ.resolution
+           > {./missing _}
+             ? nxt
+               > {./missing _}     ./true
+               > {./resolved _ _}  ./false
+               > {./ambiguous _ _} ./false
+           > {./resolved oe=_ _}
+             ? nxt
+               > {./resolved ne=_ _} (equal oe ne)
+               > {./missing _}       ./false
+               > {./ambiguous _ _}   ./false
+           > {./ambiguous oids=_ _}
+             ? nxt
+               > {./ambiguous nids=_ _} (equal oids nids)
+               > {./missing _}          ./false
+               > {./resolved _ _}       ./false
+     ? (not same) ./none
+     = upd | occ.set_resolution(nxt).set_evidence(ev)
+     | _ i.inc (list/cons[clim_present/occurrence] upd acc)
+
+ + clim_commands
+   + arg_value
+     & clim_commands/arg_value/ref clim_commands/arg_value/omitted
+     + ref
+       @ obj=clim_present/object_ref
+     + omitted
+       @ type_id=nat
+
+   + domain
+     @ revision=any grants=row[any]
+       check_ref={\ clim_present/object_ref ^ bool}
+
+   + argument
+     @ name=str type_id=nat optional=bool
+       default_val=maybe[clim_commands/arg_value]
+       validate={\ clim_present/object_ref ^ bool}
+       parse={\ str clim_commands/domain ^ maybe[clim_present/object_ref]}
+       complete={\ str clim_commands/domain ^ row[clim_present/object_ref]}
+
+   + command
+     @ id=str name=str doc=str arguments=row[clim_commands/argument]
+       grants=row[any] confirm=bool
+       planner={\ row[clim_commands/arg_value] clim_commands/domain ^ any}
+       result_type=maybe[nat]
+
+   + phase
+     & clim_commands/phase/acquire clim_commands/phase/confirm
+       clim_commands/phase/ready clim_commands/phase/running
+     + acquire
+       @
+     + confirm
+       @
+     + ready
+       @
+     + running
+       @
+
+   + invocation
+     @ cmd=clim_commands/command args=row[clim_commands/arg_value]
+       phase=clim_commands/phase captured_rev=any token=nat
+       restored_focus=any diagnostic=maybe[str]
+
+   + outcome
+     & clim_commands/outcome/success clim_commands/outcome/failure
+       clim_commands/outcome/cancelled
+     + success
+       @ value=any
+     + failure
+       @ reason=str
+     + cancelled
+       @
+
+   + response
+     & clim_commands/response/cancel clim_commands/response/back
+       clim_commands/response/value clim_commands/response/text
+       clim_commands/response/default_arg clim_commands/response/confirm
+       clim_commands/response/execute clim_commands/response/complete
+     + cancel
+       @
+     + back
+       @
+     + value
+       @ v=clim_commands/arg_value
+     + text
+       @ input=str
+     + default_arg
+       @
+     + confirm
+       @
+     + execute
+       @
+     + complete
+       @ out=clim_commands/outcome
+
+   + action
+     & clim_commands/action/acquire clim_commands/action/diagnostic
+       clim_commands/action/restore_focus clim_commands/action/outcome
+       clim_commands/action/request
+     + acquire
+       @ token=nat phase=clim_commands/phase
+     + diagnostic
+       @ reason=str
+     + restore_focus
+       @ focus=any
+     + outcome
+       @ cmd_id=str out=clim_commands/outcome
+     + request
+       @ token=nat cmd_id=str plan=any
+
+   + session
+     @ serial=nat stack=row[clim_commands/invocation] focus=any
+       log=row[{* str str}]
+
+   + make_session
+     \ focus=any
+     ^ clim_commands/session
+     | clim_commands/session 0 row[clim_commands/invocation]/empty focus
+       row[{* str str}]/empty
+
+   + next_phase
+     \ cmd=clim_commands/command args=row[clim_commands/arg_value]
+     ^ clim_commands/phase
+     ? (lt args.len cmd.arguments.len) (clim_commands/phase/acquire)
+     ? cmd.confirm (clim_commands/phase/confirm)
+     (clim_commands/phase/ready)
+
+   + push
+     \ s=clim_commands/session cmd=clim_commands/command rev=any focus=any
+     ^ {* clim_commands/session row[clim_commands/action]}
+     ? (ge s.stack.len 16)
+       (* s [(clim_commands/action/diagnostic "acquisition-depth")])
+     = tok | s.serial.inc
+       ph  | clim_commands/next_phase cmd row[clim_commands/arg_value]/empty
+       inv | clim_commands/invocation cmd row[clim_commands/arg_value]/empty
+               ph rev tok s.focus ./none
+       ns  | clim_commands/session tok (s.stack.cons(inv)) focus s.log
+     (* ns [(clim_commands/action/acquire tok ph)])
+
+   + valid_arg
+     \ arg=clim_commands/argument v=clim_commands/arg_value
+     ^ bool
+     ? v
+       > {./omitted t=_} (and arg.optional (eq arg.type_id t))
+       > {./ref obj=_}
+         ? (not (eq arg.type_id (clim_present/ref_type obj))) ./false
+         ? (clim_budget/run 100 arg.validate obj)
+           > {./ok ok=_} ok
+           > {./err _}   ./false
+
+   + put_top
+     \ s=clim_commands/session inv=clim_commands/invocation
+       acts=row[clim_commands/action]
+     ^ {* clim_commands/session row[clim_commands/action]}
+     = tok | s.serial.inc
+       upd | inv.set_token(tok)
+       ns  | clim_commands/session tok ((s.stack.drop(1)).cons(upd)) s.focus s.log
+     (* ns acts)
+
+   + pop_top
+     \ s=clim_commands/session out=clim_commands/outcome
+     ^ {* clim_commands/session row[clim_commands/action]}
+     = inv  s.stack.at(0)
+       tok  s.serial.inc
+       rest s.stack.drop(1)
+       next_stack=row[clim_commands/invocation]
+         ? (eq rest.len 0) rest
+         = top_r | rest.at(0).set_token(tok)
+         | (rest.drop(1)).cons(top_r)
+       tag=str
+         ? out
+           > {./success _} "Success"
+           > {./failure _} "Failure"
+           > ./cancelled   "Cancelled"
+       log1 | s.log.snoc((* inv.cmd.id tag))
+       log2=row[{* str str}]
+         ? (gt log1.len 64)
+           = nd | sub log1.len 64
+           | log1.drop(nd)
+         log1
+       ns | clim_commands/session tok next_stack inv.restored_focus log2
+     (* ns [(clim_commands/action/restore_focus inv.restored_focus)
+            (clim_commands/action/outcome inv.cmd.id out)])
+
+   + has_grant
+     \ grants=row[any] g=any
+     ^ bool
+     % i=nat 0
+     ^ bool
+     ? (ge i grants.len) ./false
+     ? (equal grants.at(i) g) ./true
+     | _ i.inc
+
+   + execution_error
+     \ inv=clim_commands/invocation dom=clim_commands/domain
+     ^ maybe[str]
+     ? (not (equal inv.captured_rev dom.revision)) (./some "stale-snapshot")
+     ? (not (eq inv.args.len inv.cmd.arguments.len)) (./some "missing-arguments")
+     = bad_arg=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i inv.args.len) ./false
+         ? (not (clim_commands/valid_arg inv.cmd.arguments.at(i) inv.args.at(i))) ./true
+         | _ i.inc
+     ? bad_arg (./some "invalid-argument")
+     = chk dom.check_ref
+       bad_ref=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i inv.args.len) ./false
+         ? inv.args.at(i)
+           > {./omitted _} (_ i.inc)
+           > {./ref obj=_}
+             ? obj
+               > {./local _ _ _} (_ i.inc)
+               > {./namespace _ _ _ _}
+                 ? (chk obj) (_ i.inc)
+                 ./true
+     ? bad_ref (./some "stale-reference")
+     = bad_grant=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i inv.cmd.grants.len) ./false
+         ? (not (clim_commands/has_grant dom.grants inv.cmd.grants.at(i))) ./true
+         | _ i.inc
+     ? bad_grant (./some "authorization-denied")
+     ./none
+
+   + accept_value
+     \ s=clim_commands/session inv=clim_commands/invocation
+       v=clim_commands/arg_value
+     ^ {* clim_commands/session row[clim_commands/action]}
+     = arg inv.cmd.arguments.at(inv.args.len)
+     ? (clim_commands/valid_arg arg v)
+       = args1 | inv.args.snoc(v)
+         ph1   | clim_commands/next_phase inv.cmd args1
+         inv1  | inv.set_args(args1).set_phase(ph1).set_diagnostic(./none)
+       | clim_commands/put_top s inv1 row[clim_commands/action]/empty
+     = d=maybe[str] (./some "invalid-selection")
+     | clim_commands/put_top s (inv.set_diagnostic(d))
+       [(clim_commands/action/diagnostic "invalid-selection")]
+
+   + resume
+     \ s=clim_commands/session tok=nat resp=clim_commands/response
+       dom=clim_commands/domain
+     ^ {* clim_commands/session row[clim_commands/action]}
+     ? (eq s.stack.len 0)
+       (* s [(clim_commands/action/diagnostic "duplicate-or-stale-resume")])
+     = inv s.stack.at(0)
+     ? (not (eq tok inv.token))
+       (* s [(clim_commands/action/diagnostic "duplicate-or-stale-resume")])
+     = is_running=bool
+         ? inv.phase
+           > ./running ./true
+           > ./acquire ./false
+           > ./confirm ./false
+           > ./ready   ./false
+       is_acq=bool
+         ? inv.phase
+           > ./acquire ./true
+           > ./confirm ./false
+           > ./ready   ./false
+           > ./running ./false
+       is_conf=bool
+         ? inv.phase
+           > ./confirm ./true
+           > ./acquire ./false
+           > ./ready   ./false
+           > ./running ./false
+       is_ready=bool
+         ? inv.phase
+           > ./ready   ./true
+           > ./acquire ./false
+           > ./confirm ./false
+           > ./running ./false
+     ? resp
+       > ./cancel
+         ? is_running (* s [(clim_commands/action/diagnostic "request-already-dispatched")])
+         | clim_commands/pop_top s (clim_commands/outcome/cancelled)
+       > ./back
+         ? is_running (* s [(clim_commands/action/diagnostic "request-already-dispatched")])
+         = n_keep | if (gt inv.args.len 0) inv.args.len.dec 0
+           args1  | inv.args.take(n_keep)
+           inv1   | inv.set_args(args1).set_phase((clim_commands/phase/acquire)).set_diagnostic(./none)
+         | clim_commands/put_top s inv1 row[clim_commands/action]/empty
+       > {./value v=_}
+         ? (not is_acq) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         | clim_commands/accept_value s inv v
+       > {./text txt=_}
+         ? (not is_acq) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         = arg  inv.cmd.arguments.at(inv.args.len)
+           pfn  arg.parse
+           run  (\ ignored=nat (pfn txt dom))
+         ? (clim_budget/run 100 run 0)
+           > {./err _}
+             = d=maybe[str] (./some "parse-failed")
+             | clim_commands/put_top s (inv.set_diagnostic(d))
+               [(clim_commands/action/diagnostic "parse-failed")]
+           > {./ok mo=_}
+             ? mo
+               > ./none
+                 = d=maybe[str] (./some "parse-failed")
+                 | clim_commands/put_top s (inv.set_diagnostic(d))
+                   [(clim_commands/action/diagnostic "parse-failed")]
+               > {./some obj=_}
+                 | clim_commands/accept_value s inv (clim_commands/arg_value/ref obj)
+       > ./default_arg
+         ? (not is_acq) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         = arg inv.cmd.arguments.at(inv.args.len)
+         ? arg.default_val
+           > {./some dv=_} (clim_commands/accept_value s inv dv)
+           > ./none
+             ? arg.optional
+               | clim_commands/accept_value s inv
+                 (clim_commands/arg_value/omitted arg.type_id)
+             | clim_commands/put_top s inv
+               [(clim_commands/action/diagnostic "required-argument")]
+       > ./confirm
+         ? (not is_conf) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         = ph_r (clim_commands/phase/ready)
+         | clim_commands/put_top s (inv.set_phase(ph_r))
+           row[clim_commands/action]/empty
+       > ./execute
+         ? (not is_ready) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         ? (clim_commands/execution_error inv dom)
+           > {./some why=_}
+             = d=maybe[str] (./some why)
+             | clim_commands/put_top s (inv.set_diagnostic(d))
+               [(clim_commands/action/diagnostic why)]
+           > ./none
+             = plan_fn inv.cmd.planner
+               run     (\ ignored=nat (plan_fn inv.args dom))
+             ? (clim_budget/run 100 run 0)
+               > {./err _}
+                 = d=maybe[str] (./some "planning-failed")
+                 | clim_commands/put_top s (inv.set_diagnostic(d))
+                   [(clim_commands/action/diagnostic "planning-failed")]
+               > {./ok pl=_}
+                 = ph_run (clim_commands/phase/running)
+                   ntok   s.serial.inc
+                 | clim_commands/put_top s (inv.set_phase(ph_run))
+                   [(clim_commands/action/request ntok inv.cmd.id pl)]
+       > {./complete out=_}
+         ? (not is_running) (* s [(clim_commands/action/diagnostic "unexpected-response")])
+         | clim_commands/pop_top s out
+
+ + clim_translators
+   + impl
+     @ gesture=str
+       applicable={\ clim_present/object_ref any ^ bool}
+       translate={\ clim_present/object_ref any ^ clim_present/object_ref}
+       doc=str
+
+   + context
+     @ expected_type=nat scope=row[any] snapshot_token=any domain=any
+       validate_target={\ clim_present/object_ref ^ bool}
+
+   + candidate
+     @ id=str revision=nat scope=row[any] source=clim_present/object_ref
+       expected_type=nat gesture=str snapshot_token=any
+       entry=maybe[clim_registry/entry]
+
+   + candidates
+     \ defs=row[clim_registry/entry] src=clim_present/object_ref
+       ctx=clim_translators/context gesture=str
+     ^ row[clim_translators/candidate]
+     = src_t | clim_present/ref_type src
+       tgt_s | ctx.expected_type.show
+       is_ok
+         \ e=clim_registry/entry
+         ^ bool
+         ? (not (clim_registry/eligible e "Translator" src_t tgt_s ctx.scope)) ./false
+         ? (fit[clim_translators/impl] e.impl)
+           > ./none ./false
+           > {./some imp=_}
+             ? (not (equal imp.gesture gesture)) ./false
+             = app_fn imp.applicable
+               run    (\ ignored=nat (app_fn src ctx.domain))
+             ? (clim_budget/run 100 run 0)
+               > {./ok ok=_} ok
+               > {./err _}   ./false
+       elig | defs.filter(is_ok)
+     ? (gt elig.len 0)
+       = best_r=clim_registry/rank
+           % i=nat 1 b=clim_registry/rank (clim_registry/rank_of elig.at(0))
+           ^ clim_registry/rank
+           ? (ge i elig.len) b
+           = r | clim_registry/rank_of elig.at(i)
+           ? (clim_registry/rank_gt r b) (_ i.inc r)
+           | _ i.inc b
+         is_win
+           \ e=clim_registry/entry
+           ^ bool
+           | clim_registry/rank_eq best_r (clim_registry/rank_of e)
+         wins | elig.filter(is_win)
+         mk_c
+           \ e=clim_registry/entry
+           ^ clim_translators/candidate
+           | clim_translators/candidate e.id e.revision e.scope src
+             ctx.expected_type gesture ctx.snapshot_token (./some e)
+       | wins.map(mk_c)
+     ? (eq src_t ctx.expected_type)
+       [(clim_translators/candidate "identity" 0 row[any]/empty src
+           ctx.expected_type gesture ctx.snapshot_token ./none)]
+     row[clim_translators/candidate]/empty
+
+   + apply
+     \ defs=row[clim_registry/entry] cand=clim_translators/candidate
+       ctx=clim_translators/context
+     ^ either[str clim_present/object_ref]
+     ? (not (equal cand.snapshot_token ctx.snapshot_token))
+       | ./err "stale-translation-snapshot"
+     ? (or (not (eq cand.expected_type ctx.expected_type))
+         (not (clim_registry/prefix cand.scope ctx.scope)))
+       | ./err "translation-context-changed"
+     ? cand.entry
+       > ./none
+         = ok_fn ctx.validate_target
+         ? (clim_budget/run 100 ok_fn cand.source)
+           > {./ok ok=_}
+             ? ok (./ok cand.source)
+             | ./err "invalid-translation-target"
+           > {./err _} (./err "invalid-translation-target")
+       > {./some e=_}
+         = present=bool
+             % i=nat 0
+             ^ bool
+             ? (ge i defs.len) ./false
+             ? (equal defs.at(i) e) ./true
+             | _ i.inc
+         ? (not present) (./err "revoked-translation")
+         ? (fit[clim_translators/impl] e.impl)
+           > ./none (./err "translation-failed")
+           > {./some imp=_}
+             = tr_fn imp.translate
+               run   (\ ignored=nat (tr_fn cand.source ctx.domain))
+             ? (clim_budget/run 100 run 0)
+               > {./err _} (./err "translation-failed")
+               > {./ok val=_}
+                 ? (not (eq (clim_present/ref_type val) ctx.expected_type))
+                   | ./err "invalid-translation-target"
+                 = ok_fn ctx.validate_target
+                 ? (clim_budget/run 100 ok_fn val)
+                   > {./ok ok=_}
+                     ? ok (./ok val)
+                     | ./err "invalid-translation-target"
+                   > {./err _} (./err "invalid-translation-target")

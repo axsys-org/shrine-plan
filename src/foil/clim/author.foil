@@ -1,0 +1,170 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/compiler_services
+-* '/clim/native
+-* '/clim/protocol
+
+ ' M9 Live Overlay Management and Native Foil Live Authoring.
+ ' Compiles Foil expressions through compiler_services/capabilities under
+ ' TryTimed wall-clock containment, with safe preview/activate/rollback/recover.
+
+ + clim_meta
+   + pending_preview
+     @ base_epoch=nat registry=row[clim_registry/entry]
+       publication=clim_present/publication
+
+   + history_entry
+     @ epoch=nat registry=row[clim_registry/entry]
+
+   + state
+     @ base=row[clim_registry/entry] active=row[clim_registry/entry]
+       epoch=nat pending=maybe[clim_meta/pending_preview]
+       diagnostic=str safe_mode=bool stored=row[clim_registry/entry]
+       history=row[clim_meta/history_entry] enabled=bool
+
+   + init
+     \ reg=row[clim_registry/entry]
+     ^ clim_meta/state
+     | clim_meta/state reg reg 0 ./none "" ./false reg
+       [(clim_meta/history_entry 0 reg)] ./false
+
+   + preview
+     \ st=clim_meta/state def=clim_registry/entry
+       render={\ row[clim_registry/entry] ^ clim_present/publication}
+     ^ clim_meta/state
+     = run
+         \ ignored=nat
+         ^ clim_meta/pending_preview
+         = next_reg | clim_registry/install st.active def
+           pub      | render next_reg
+         ; (DeepSeq pub.record (DeepSeq pub.diagnostics 0))
+         ? (gt pub.diagnostics.len 0)
+           ; (Throw "preview-diagnostics")
+           | clim_meta/pending_preview st.epoch next_reg pub
+         | clim_meta/pending_preview st.epoch next_reg pub
+     ? (clim_budget/run 2000 run 0)
+       > {./err _}
+         = s1 | st.set_pending(./none)
+         | s1.set_diagnostic("preview-failed; last working view retained")
+       > {./ok pp=_}
+         = mp=maybe[clim_meta/pending_preview] (./some pp)
+           s1 | st.set_pending(mp)
+         | s1.set_diagnostic("preview ready; activate explicitly")
+
+   + publish
+     \ st=clim_meta/state reg=row[clim_registry/entry] msg=str
+     ^ clim_meta/state
+     = ep   st.epoch.inc
+       he   | clim_meta/history_entry ep reg
+       h1   | st.history.snoc(he)
+       h2=row[clim_meta/history_entry]
+         ? (gt h1.len 16)
+           = nd | sub h1.len 16
+           | h1.drop(nd)
+         h1
+     | clim_meta/state st.base reg ep ./none msg ./false reg h2 ./true
+
+   + activate
+     \ st=clim_meta/state
+     ^ clim_meta/state
+     ? st.pending
+       > ./none (st.set_diagnostic("no current preview"))
+       > {./some pp=_}
+         ? (eq pp.base_epoch st.epoch)
+           | clim_meta/publish st pp.registry "override active"
+         | st.set_pending(./none).set_diagnostic("no current preview")
+
+   + revert
+     \ st=clim_meta/state
+     ^ clim_meta/state
+     | clim_meta/state st.base st.base st.epoch.inc ./none
+       "overlay disabled; baseline restored" ./false st.stored st.history ./false
+
+   + recover
+     \ st=clim_meta/state
+     ^ clim_meta/state
+     | clim_meta/state st.base row[clim_registry/entry]/empty st.epoch.inc ./none
+       "safe mode: generic inspection" ./true st.stored st.history ./false
+
+   + resume
+     \ st=clim_meta/state
+     ^ clim_meta/state
+     | clim_meta/publish st st.stored "stored overlay enabled"
+
+   + rollback
+     \ st=clim_meta/state target=nat expected=nat
+     ^ {* clim_meta/state either[str nat]}
+     ? (not (eq expected st.epoch)) (* st (./err "conflict"))
+     ? (eq target 0)
+       (* (clim_meta/publish st st.base "rolled back to baseline") (./ok 0))
+     % i=nat 0
+     ^ {* clim_meta/state either[str nat]}
+     ? (ge i st.history.len) (* st (./err "missing-revision"))
+     = h st.history.at(i)
+     ? (eq h.epoch target)
+       (* (clim_meta/publish st h.registry "overlay revision restored") (./ok target))
+     | _ i.inc
+
+   + explain
+     \ pub=clim_present/publication pax=row[any]
+     ^ maybe[clim_present/occurrence]
+     % i=nat 0
+     ^ maybe[clim_present/occurrence]
+     ? (ge i pub.occurrences.len) ./none
+     ? (equal pub.occurrences.at(i).path pax) (./some pub.occurrences.at(i))
+     | _ i.inc
+
+ + clim_author
+   ' Native Foil live authoring through compiler_services + TryTimed.
+   + compiled
+     @ value=pail source=str name=str
+
+   + draft
+     @ name=str scope=row[any] expected_rev=nat source=str
+
+   + name_valid
+     \ name=str
+     ^ bool
+     = n name.len
+     ? (or (eq n 0) (gt n 64)) ./false
+     % i=nat 0
+     ^ bool
+     ? (ge i n) ./true
+     = ch name.at(i)
+       ok
+         | or (and (ge ch 97) (le ch 122))
+           (or (and (ge ch 48) (le ch 57))
+             (or (eq ch 45) (eq ch 95)))
+     ? ok (_ i.inc)
+     ./false
+
+   + compile_foil
+     \ caps=compiler_services/capabilities env_pin=maybe[pin[any]]
+       name=str source=str timeout_ms=nat
+     ^ either[str clim_author/compiled]
+     ? (gt source.len 32768) (./err "source-byte-budget")
+     = eval_fn caps.evaluate
+       run
+         \ ignored=nat
+         ^ either[str pail]
+         | eval_fn env_pin source
+     ? (clim_budget/run timeout_ms run 0)
+       > {./err why=_}
+         ? (equal why "timeout") (./err "compile-timeout")
+         | ./err "compile-fault"
+       > {./ok res=_}
+         ? res
+           > {./err msg=_} (./err msg)
+           > {./ok val=_}  (./ok (clim_author/compiled val source name))
+
+   + view_scope
+     \ base_scope=row[any] view_name=str
+     ^ row[any]
+     = tail=row[any] ["view" view_name]
+     | base_scope.weld(tail)
+
+   + occurrence_scope
+     \ base_scope=row[any] view_name=str semantic_id=any
+     ^ row[any]
+     = tail=row[any] ["view" view_name "occ" semantic_id]
+     | base_scope.weld(tail)
