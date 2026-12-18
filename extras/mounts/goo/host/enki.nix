@@ -18,14 +18,24 @@ let
   # The native backport is specific to this lock. A newer Enki with
   # both APIs can be consumed directly, without reapplying either patch.
   resident = lib.hasInfix "er_mt_executor_listen" (builtins.readFile (checkout + "/pkg/enki/include/enki/actor.h"));
+  # The publisher writes a native arena before pack exports the portable pin.
+  # Match its on-disk format, including a newer reader's legacy layout.
+  layouts = tree: lib.splitString "\n" (builtins.readFile (tree + "/pkg/plan/src/store_native.c"));
+  layout = lib.head (lib.concatMap
+    (line: let m = builtins.match "#define[[:blank:]]+N_LAYOUT[[:blank:]]+([0-9]+)u?" line;
+           in if m == null then [] else m) (layouts enki.outPath));
+  compatible = lib.any (line: builtins.match
+    "#define[[:blank:]]+N_LAYOUT(_V${layout})?[[:blank:]]+${layout}u?" line != null) (layouts checkout);
   coord = builtins.readFile (checkout + "/pkg/plan/src/rplan_coord.c");
   await = lib.hasInfix "pl_op83_await" coord;
   actorNat = lib.hasInfix "pl_op83_actor_nat" coord;
-  patches = if env == "" && ref.rev == "54a45f1dfa5b108daeb897167d3071f5797d132e"
+  patches = if env == "" && ref.rev == "ab4779403bd8a7beff0c67fd9952f56e683b7f8f"
     then [ ./enki-resident.patch ./enki-coord.patch ]
     else if !resident then throw (if env == ""
       then "The locked Enki lacks resident mailboxes. Review the Mondo backport for ${ref.rev}."
       else "ENKI_ROOT lacks the resident mailbox API. Unset it to use the locked build.")
+    else if env != "" && !compatible then
+      throw "ENKI_ROOT must read native arena layout v${layout} from the locked Wisp. Unset it to use the locked build."
     else if await != actorNat then throw "Enki has only part of the WASM coordination API."
     else lib.optional (!await) ./enki-coord.patch;
   src = pkgs.applyPatches {

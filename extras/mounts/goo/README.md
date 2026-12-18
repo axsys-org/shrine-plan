@@ -373,8 +373,10 @@ uses that site's portable `wasm/checkbox.pin.json` with interpreted execution.
 native mailbox, snapshot and collector changes. The [WASM patch](host/enki-coord.patch)
 supplies the matching coordination operations. A compatible newer lock
 can supply both APIs directly. Retire the backports when upgrading.
-Wisp for publication still uses the locked compiler. Set `ENKI_ROOT` to
-an absolute path only to test a compatible replacement for both runtimes.
+Wisp publishes with the locked compiler. Set `ENKI_ROOT` to an absolute
+path to test a compatible replacement for both runtimes. Its native
+reader must accept the publisher's arena layout (currently v3), even
+when packaging a WASM site. Leave it unset to use the pinned build.
 The mount also applies a [Silo decoder patch](host/enki-silo.patch).
 Silo encodes a long
 application in groups of up to 15 arguments. Reserving its final extent once
