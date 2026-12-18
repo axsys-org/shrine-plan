@@ -4,23 +4,18 @@ import os
 from pathlib import Path
 import secrets
 
+from eden_runtime import read_status
+
 
 CHECKPOINT = '.eden-checkpoint'
 STATUS = '.eden-status.json'
 
 
 def _status_checkpointed(world, attempt):
-    path = Path(world) / 'src' / STATUS
-    try:
-        text = path.read_text().strip()
-        if not text:
-            return False
-        data = json.loads(text.splitlines()[-1])
-        return (isinstance(data, dict)
+    data = read_status(Path(world) / 'src' / STATUS)
+    return bool(data
                 and data.get('event') in ('checkpointed', 'ready', 'resumed')
                 and data.get('attempt') == attempt)
-    except (OSError, ValueError):
-        return False
 
 
 def write_world(world, descriptor):

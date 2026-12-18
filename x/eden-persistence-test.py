@@ -3,20 +3,16 @@
 Set WISP and run this file. EDEN_TEST_WORLD may reuse a disposable test world
 to avoid recompiling the initial mount publication. Never select a personal world.
 """
-import fcntl
 import json
 import os
 import re
 from pathlib import Path
-import runpy
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import uuid
 import urllib.error
 import urllib.request
 
@@ -74,7 +70,7 @@ class NativeWorldTest(unittest.TestCase):
             def launch(port, fail=False):
                 nonlocal process
                 log = world / 'out.log'
-                offset = log.stat().st_size if log.exists() else 0
+                log.unlink(missing_ok=True)
                 output = work / ('launcher-' + str(port) + '.log')
                 with output.open('w') as stream:
                     process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
@@ -86,10 +82,11 @@ class NativeWorldTest(unittest.TestCase):
                 deadline = time.monotonic() + 900
                 last_probe_error = None
                 while time.monotonic() < deadline:
-                    text = log.read_text(errors='replace')[offset:] if log.exists() else ''
+                    text = log.read_text(errors='replace') if log.exists() else ''
                     if fail and process.poll() is not None:
-                        self.assertNotEqual(process.returncode, 0, text[-4000:])
-                        self.assertIn('startup-contract-route-failure', text)
+                        launcher_text = output.read_text(errors='replace')
+                        self.assertNotEqual(process.returncode, 0, text[-4000:] + launcher_text[-1000:])
+                        self.assertIn('startup-contract-route-failure', text + launcher_text)
                         return
                     self.assertIsNone(process.poll(), text[-4000:] + output.read_text()[-1000:])
                     if not fail and 'Eden: http://' in output.read_text(errors='replace'):
@@ -117,16 +114,17 @@ class NativeWorldTest(unittest.TestCase):
                 return subprocess.check_output([str(inspector), str(world / 'snap'), 'root'], text=True)
 
             try:
-                p = free_port()
-                launch(p)
+                launch(free_port())
                 stop()
                 retained = root_hash()
                 # Neither changed host bytes nor a failed reconnect may rewrite
                 # the saved program or any namespace/history reachable from it.
                 module.write_text('+ deliberately_invalid_host_replacement unknown_name\n')
-                launch(p)
+                launch(65534, fail=True)
+                self.assertEqual(root_hash(), retained)
+                launch(free_port())
                 stop()
-                print('Retained native root; captured-service retry passed.')
+                print('Startup preflight failure retained the exact native root; captured-service retry passed.')
             finally:
                 stop()
 

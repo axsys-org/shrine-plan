@@ -74,9 +74,8 @@ def announce_world(url, work, kept, mounts, timeout):
 
 def resumed(output, status=None):
     # A saved world announces resume after all configured services have started.
-    if status_ready(status, ('resumed',)):
-        return True
-    return 'EDEN-RESUMED' in output and 'HTTP foot listening' in output
+    return ('HTTP foot listening' in output
+            and (status_ready(status, ('resumed',)) or 'EDEN-RESUMED' in output))
 
 
 def main():
@@ -132,14 +131,16 @@ def main():
         hands = [parse_hand(text) for text in args.hand]
         if descriptor:
             given = {'--mount': (sorted(args.mount), sorted(descriptor['mounts'])) if args.mount else None,
-                     '--port': (args.port, descriptor['port']) if args.port is not None else None,
                      '--node': (args.node, descriptor['node']) if args.node is not None else None,
                      '--hand': (hands, descriptor.get('hands', [])) if args.hand else None}
             for flag, pair in given.items():
                 if pair and pair[0] != pair[1]:
                     raise ValueError(f'{flag} differs from the world kept in {world} '
                                      f'({pair[1]}); omit it or pass the same')
-            mounts, port, node_text, hands = descriptor['mounts'], descriptor['port'], descriptor['node'], descriptor.get('hands', [])
+            mounts = descriptor['mounts']
+            port = args.port if args.port is not None else descriptor['port']
+            node_text = descriptor['node']
+            hands = descriptor.get('hands', [])
         else:
             mounts, port, node_text = args.mount, args.port or 8130, args.node or '0x11'
         number, node = parse_node_identity(node_text)
@@ -180,56 +181,6 @@ def main():
             work = world
         else:
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
-        checkpoint = begin_world(world, mounts, port, node_text, hands) if world and not kept else ''
-        # Live core reload republishes the local kernel; a shared /sys library is immutable.
-        library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
-        if not kept:
-            with redirect_stdout(console):
-                template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
-                                         ['std', 'plangrm', 'eden', 'foil-bootstrap'], args.startup_timeout)
-                if library:
-                    template = stage_library(runtime, template, [
-                        (mount.name, {module: mount.root / leaf
-                                      for module, leaf in mount.manifest.get('modules', {}).items()})
-                        for mount in selected], args.startup_timeout, WARMUP)
-                else:
-                    template = stage_system(runtime, template, number, args.startup_timeout, WARMUP)
-            copy_snapshot(template, work / 'snap')
-        elif not (work / 'snap').is_dir():
-            raise ValueError(f'{work} has a world descriptor but no snap directory; remove world.json to boot it afresh')
-        # The source and the mounts' host workspaces are this checkout's,
-        # refreshed on every run; the snapshot is the world's.
-        # Preserve work/src/io/mesa (keys, mark, authority) across restarts.
-        preserved_mesa = None
-        if (work / 'src' / 'io' / 'mesa').is_dir():
-            preserved_mesa = Path(tempfile.mkdtemp(prefix='shrine-mesa-'))
-            shutil.copytree(work / 'src' / 'io' / 'mesa', preserved_mesa / 'mesa')
-        if (work / 'src').exists():
-            shutil.rmtree(work / 'src')
-        shutil.copytree(ROOT / 'src', work / 'src')
-        if preserved_mesa is not None:
-            (work / 'src' / 'io').mkdir(parents=True, exist_ok=True)
-            shutil.copytree(preserved_mesa / 'mesa', work / 'src' / 'io' / 'mesa')
-            shutil.rmtree(preserved_mesa)
-        if args.ring and not kept:
-            kept_mesa = work / 'src' / 'io' / 'mesa'
-            kept_mesa.mkdir(parents=True, exist_ok=True, mode=0o700)
-            placed = os.open(kept_mesa / 'ring', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(placed, 'wb') as out:
-                out.write(args.ring.read_bytes())
-        handed = work / 'src' / 'io' / 'mesa' / 'address'
-        if args.address:
-            host, _, mesa_port = args.address.rpartition(':')
-            if host.startswith('[') and host.endswith(']'):
-                host = host[1:-1]
-            if not host or ' ' in host or not mesa_port.isdigit():
-                raise ValueError('--address is HOST:PORT')
-            handed.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            handed.write_text(f'{host} {mesa_port}')
-        else:
-            handed.unlink(missing_ok=True)
-        for mount in selected:
-            shutil.rmtree(work / mount.name, ignore_errors=True)
         with ExitStack() as cleanup:
             lock = cleanup.enter_context((work / 'world.lock').open('a'))
             try:
@@ -237,7 +188,60 @@ def main():
             except BlockingIOError:
                 raise ValueError(f'This world is already running: {work}')
             if world:
+                # Re-read under lock so checkpoint recovery never races another launcher.
+                descriptor = read_world(world)
+                kept = bool(descriptor and descriptor['state'] == 'ready')
                 cleanup.callback(read_world, world)
+            checkpoint = begin_world(world, mounts, port, node_text, hands) if world and not kept else ''
+            # Live core reload republishes the local kernel; a shared /sys library is immutable.
+            library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
+            if not kept:
+                with redirect_stdout(console):
+                    template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
+                                             ['std', 'plangrm', 'eden', 'foil-bootstrap'], args.startup_timeout)
+                    if library:
+                        template = stage_library(runtime, template, [
+                            (mount.name, {module: mount.root / leaf
+                                          for module, leaf in mount.manifest.get('modules', {}).items()})
+                            for mount in selected], args.startup_timeout, WARMUP)
+                    else:
+                        template = stage_system(runtime, template, number, args.startup_timeout, WARMUP)
+                copy_snapshot(template, work / 'snap')
+            elif not (work / 'snap').is_dir():
+                raise ValueError(f'{work} has a world descriptor but no snap directory; remove world.json to boot it afresh')
+            # The source and the mounts' host workspaces are this checkout's,
+            # refreshed on every run; the snapshot is the world's.
+            # Preserve work/src/io/mesa (keys, mark, authority) across restarts.
+            preserved_mesa = None
+            if (work / 'src' / 'io' / 'mesa').is_dir():
+                preserved_mesa = Path(tempfile.mkdtemp(prefix='shrine-mesa-'))
+                shutil.copytree(work / 'src' / 'io' / 'mesa', preserved_mesa / 'mesa')
+            if (work / 'src').exists():
+                shutil.rmtree(work / 'src')
+            shutil.copytree(ROOT / 'src', work / 'src')
+            if preserved_mesa is not None:
+                (work / 'src' / 'io').mkdir(parents=True, exist_ok=True)
+                shutil.copytree(preserved_mesa / 'mesa', work / 'src' / 'io' / 'mesa')
+                shutil.rmtree(preserved_mesa)
+            if args.ring and not kept:
+                kept_mesa = work / 'src' / 'io' / 'mesa'
+                kept_mesa.mkdir(parents=True, exist_ok=True, mode=0o700)
+                placed = os.open(kept_mesa / 'ring', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(placed, 'wb') as out:
+                    out.write(args.ring.read_bytes())
+            handed = work / 'src' / 'io' / 'mesa' / 'address'
+            if args.address:
+                host, _, mesa_port = args.address.rpartition(':')
+                if host.startswith('[') and host.endswith(']'):
+                    host = host[1:-1]
+                if not host or ' ' in host or not mesa_port.isdigit():
+                    raise ValueError('--address is HOST:PORT')
+                handed.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                handed.write_text(f'{host} {mesa_port}')
+            else:
+                handed.unlink(missing_ok=True)
+            for mount in selected:
+                shutil.rmtree(work / mount.name, ignore_errors=True)
             with redirect_stdout(console):
                 prepared = prepare(selected, work, args.check, cleanup,
                                    {"node": node, "timeout": args.startup_timeout, "workspace": str(workspace)},
@@ -250,14 +254,17 @@ def main():
             launch_path = work / 'src' / '.eden-launch.json'
             status_path = work / 'src' / '.eden-status.json'
             status_path.unlink(missing_ok=True)
-            launch_path.write_text(json.dumps({
-                'scan_port': scan_port,
-                'scan_token': scan_token,
-                'http_port': port,
-                'hosts': hosts_payload,
-                'checkpoint_token': '' if kept else checkpoint,
-                'status_path': '.eden-status.json',
-            }))
+            launch_fd = os.open(launch_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(launch_fd, 'w') as out:
+                json.dump({
+                    'scan_port': scan_port,
+                    'scan_token': scan_token,
+                    'http_port': port,
+                    'hosts': hosts_payload,
+                    'checkpoint_token': '' if kept else checkpoint,
+                    'status_path': '.eden-status.json',
+                }, out)
+            cleanup.callback(launch_path.unlink, missing_ok=True)
             log_path = work / 'out.log'
             log = cleanup.enter_context(log_path.open('w'))
             def stop(process):
@@ -381,8 +388,8 @@ def main():
 (#run (begin
   (define eden-result (Try launch 0))
   (If (Eq 1 (Hd eden-result))
-    (Seq (write-text-file ".eden-status.json" {literal('{"event":"error","message":"Eden launch failed"}\n')})
-      (print ("EDEN-LAUNCH-RETURNED" eden-result))) 0)))
+    (Seq (print ("EDEN-LAUNCH-RETURNED" eden-result))
+      (write-text-file ".eden-status.json" {literal('{"event":"error","message":"Eden launch failed"}\n')})) 0)))
 '''
                 if terminal_mode:
                     (work / 'src/.eden-launch.rvr').write_text(script)

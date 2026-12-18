@@ -1,6 +1,7 @@
+import json
+import re
 import signal
 import sys
-import json
 
 
 def terminal_exit_status(returncode, result_path, log_path):
@@ -31,7 +32,6 @@ def runtime_exit_status(returncode, log_path):
           file=sys.stderr, flush=True)
     return returncode
 
-import re
 def read_status(status_path):
     """Read the structured lifecycle status event written by Eden, if present."""
     try:
@@ -53,11 +53,13 @@ def status_failed(status):
 
 
 def startup_ready(output, returned_marker, status=None):
+    if 'HTTP foot listening' not in output:
+        return False
     if status_ready(status, ('ready',)):
         return True
-    return ('HTTP foot listening' in output and bool(
+    return bool(
         re.search(r'^\((?:0\s+)?"EDEN-WORLD-READY"(?:\s|\))', output, re.M) or re.search(
-        r'^\("' + re.escape(returned_marker) + r'"\s+\(0(?:\s|\))', output, re.M)))
+        r'^\("' + re.escape(returned_marker) + r'"\s+\(0(?:\s|\))', output, re.M))
 
 def startup_failed(output, returned_marker, status=None):
     # Try returns (0 value) on success and (1 reason) on failure. Eden's entry

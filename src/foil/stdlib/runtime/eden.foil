@@ -1,6 +1,7 @@
 ~~ next
 -* '/vanes
 -* '/stdlib/json
+-* '/stdlib/runtime/eden_store
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/http_foot
@@ -175,7 +176,11 @@
      = req | helm/startup/register spec.pax spec.entry
        ;{* next=_ ack=_}
          | helm/enroll_with[namespace] access req spec.scanner state cur
-     next
+     ? ack.err
+       > {./some rej=_}
+         ; (error rej)
+         next
+       > ./none next
 
    + serve_keeping_creds
      ' Start the feet from the declarative core_feet table; keep sees
@@ -235,23 +240,30 @@
      ; (error (pails/t "Invalid Eden host arguments"))
      value
 
+   + host_argument_opt
+     \ item=json
+     ^ maybe[{* str row[str]}]
+     > pair=json/arr item ./none
+     ? (not (eq pair.xs.len 2)) ./none
+     > name=json/str pair.xs.at(0) ./none
+     > args=json/arr pair.xs.at(1) ./none
+     = seed=maybe[row[str]] (./some row[str]/empty)
+     < texts=_
+       | args.xs.fold seed
+       \ acc=maybe[row[str]] arg=json
+       ^ maybe[row[str]]
+       < prev=_ acc
+       > text=json/str arg ./none
+       | ./some prev.snoc(text.s)
+     | ./some (* name.s texts)
+
    + host_argument
      \ item=json
      ^ {* str row[str]}
      = bad={* str row[str]} (* "" row[str]/empty)
-     > pair=json/arr item (eden/host_error[{* str row[str]}] bad)
-     ? (not (eq pair.xs.len 2)) (eden/host_error[{* str row[str]}] bad)
-     > name=json/str pair.xs.at(0)
+     > {./some parsed=_} (eden/host_argument_opt item)
        | eden/host_error[{* str row[str]}] bad
-     > args=json/arr pair.xs.at(1)
-       | eden/host_error[{* str row[str]}] bad
-     = texts
-       | args.xs.map
-       \ arg=json
-       ^ str
-       > text=json/str arg (eden/host_error[str] "")
-       text.s
-     (* name.s texts)
+     parsed
 
    + host_arguments
      \ text=str
@@ -350,44 +362,30 @@
        ;done | WriteFile path bytes
      0
 
-   + json_field
-     \ key=str kvs=row[jkv]
-     ^ maybe[json]
-     = hits kvs.keep(\ kv=jkv equal[str](kv.k key))
-     ? (eq hits.len 0) ./none
-     | ./some hits.at(0).v
-
-   + json_str_at
-     \ key=str kvs=row[jkv]
-     ^ str
-     > {./some v=_} (eden/json_field key kvs) ""
-     > {json/str s=_} v ""
-     s
-
-   + json_nat_at
-     \ key=str kvs=row[jkv]
-     ^ nat
-     > {./some v=_} (eden/json_field key kvs) 0
-     > {json/num neg=_ n=_} v 0
-     ? neg 0 n
-
    + host_env_from_json
      ' Parse structured .eden-launch.json into a typed host_env.
      \ text=str
      ^ maybe[eden/host_env]
-     > {./ok doc=_ _} (parse text) ./none
-     > {json/obj kvs=_} doc ./none
-     = scan_port        | eden/json_nat_at "scan_port" kvs
-       scan_token       | eden/json_str_at "scan_token" kvs
-       http_port        | eden/json_nat_at "http_port" kvs
-       checkpoint_token | eden/json_str_at "checkpoint_token" kvs
-       status_path      | eden/json_str_at "status_path" kvs
-       hosts=row[{* str row[str]}]
-         ? (eden/json_field "hosts" kvs)
+     > {./some kvs=_} (json/parse_obj text) ./none
+     = scan_port        | json/get_nat "scan_port" 0 kvs
+       scan_token       | json/get_str "scan_token" kvs
+       http_port        | json/get_nat "http_port" 0 kvs
+       checkpoint_token | json/get_str "checkpoint_token" kvs
+       status_path      | json/get_str "status_path" kvs
+       hosts_opt=maybe[row[{* str row[str]}]]
+         ? (json/field "hosts" kvs)
            > {./some v=_}
-             > {json/arr items=_} v row[{* str row[str]}]/empty
-             | items.map eden/host_argument
-           > ./none row[{* str row[str]}]/empty
+             > {json/arr items=_} v ./none
+             = h_seed=maybe[row[{* str row[str]}]]
+                 (./some row[{* str row[str]}]/empty)
+             | items.fold h_seed
+               \ acc=maybe[row[{* str row[str]}]] item=json
+               ^ maybe[row[{* str row[str]}]]
+               < prev=_ acc
+               < parsed=_ (eden/host_argument_opt item)
+               | ./some prev.snoc(parsed)
+           > ./none (./some row[{* str row[str]}]/empty)
+     > {./some hosts=_} hosts_opt ./none
      | ./some
        (eden/host_env scan_port scan_token http_port hosts
          checkpoint_token status_path)
@@ -400,8 +398,9 @@
 
    + host_env_from_args
      ' Parse process-local launch resources passed to a resumed world.
-     ' Prefers .eden-launch.json when supplied (arg 0 alone or arg 4),
-     ' falling back to positional [scan_port, scan_token, hosts, port].
+     ' Single-arg .eden-launch.json fails closed if missing/malformed;
+     ' legacy 4-arg positional [scan_port, scan_token, hosts, port]
+     ' remains supported for older callers.
      \ args=row[str]
      ^ eden/host_env
      = json_arg=str
@@ -412,6 +411,9 @@
      ? loaded
        > {./some env=_} env
        > ./none
+         ? (eq args.len 1)
+           ; (eden/throw "Missing or invalid .eden-launch.json")
+           | eden/host_env 0 "" 0 row[{* str row[str]}]/empty "" ""
          = scan_port  | eden/arg_nat args 0
            scan_token | eden/arg_str args 1
            hosts      | eden/host_arguments (eden/arg_str args 2)
@@ -445,12 +447,12 @@
      ^ nat
      | Save (pin (eden/resume_root root.set_state(next)))
 
-   + start_host
+   + start_host_with
      ' Single host startup path shared by fresh boot and saved-world
-     ' resume. Derives and validates HTTP routes before Save, persists
-     ' only world_root, enrolls core_feet, and starts mount services
-     ' with fresh host_env.
-     \ root=eden/world_root env=eden/host_env
+     ' resume. Derives and validates HTTP routes before any Save,
+     ' persists only world_root when requested or state changed, enrolls
+     ' core_feet, and starts mount services with fresh host_env.
+     \ root=eden/world_root env=eden/host_env persist_initial=bool
      ^ nat
      = config | root..build_http(root.state)
      ; (Seq[nat] config.routes.len 0)
@@ -458,25 +460,40 @@
        creds | eden/http_out_creds env.hosts
        read  | eden/host_env_read env
        entry | http_foot/run_with_port config env.http_port
-     ; (keep root.state)
-     ; (eden/checkpoint env.checkpoint_token)
-     ; (eden/emit_status env.status_path "checkpointed"
-         env.checkpoint_token env.http_port "")
+     ; (? persist_initial (keep root.state) 0)
+     ; (? persist_initial (eden/checkpoint env.checkpoint_token) 0)
+     ; (? persist_initial
+         (eden/emit_status env.status_path "checkpointed"
+           env.checkpoint_token env.http_port "")
+         0)
      = ;helm
        | eden/serve_keeping_creds root.access read root.state entry
          creds keep
      | eden/start_services helm root.state.self root.boot env.hosts
 
+   + start_host
+     \ root=eden/world_root env=eden/host_env
+     ^ nat
+     | eden/start_host_with root env ./true
+
    + resume_root
      ' Launch a saved world_root with fresh process-local host_env.
+     ' Reconnects HTTP listener port and culls abandoned request records
+     ' before validating routes; never rewrites the saved root on failed
+     ' preflight or unchanged state.
      \ root=eden/world_root
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
      = ;env | eden/host_env_from_args args
      ; (root..setup(0))
-     = ;helm | eden/start_host root env
-     ; (eden/scan_mounts helm root.boot.mounts)
+     = live_state
+         ? (gt env.http_port 0) (eden_store/reconnect env.http_port root.state)
+         root.state
+       changed | not (eq live_state.local.top root.state.local.top)
+       live_root root.set_state(live_state)
+       ;helm     | eden/start_host_with live_root env changed
+     ; (eden/scan_mounts helm live_root.boot.mounts)
      ; (eden/emit_status env.status_path "resumed" "" env.http_port "")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.

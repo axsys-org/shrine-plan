@@ -24,13 +24,16 @@
    + op_accept_peer
      ' Admit or rotate a verified peer card. Creates on first contact,
      ' preserves existing /host and /port when omitted in input, and
-     ' rejects life downgrades with 'stale_life.
+     ' rejects life downgrades or same-life replay of a withdrawn peer
+     ' with 'stale_life.
      ^ weep_op
      | weep/upsert
      \ input=myth cur=myth
      = old_life cur.nat_at('/life 0)
        new_life input.nat_at('/life 0)
+       was_wd   (gt (cur.nat_at '/withdrawn 0) 0)
      ? (gt old_life new_life) (./err 'stale_life)
+     ? (and was_wd (eq old_life new_life)) (./err 'stale_life)
      | ./ok cur.meld(input)
 
    + op_set_stand
@@ -96,10 +99,13 @@
      \ who=nat pass=nat retry=bool items=row[gw_hand/seen_item]
      ^ row[gw_hand/seen_item]
      = rest
-       | items.keep
-       \ s=:/seen_item
-       | not (and (eq s.who_nat who) (eq s.pass_bar pass))
-     rest.snoc(:/seen_item(who pass retry))
+         | items.keep
+         \ s=:/seen_item
+         | not (and (eq s.who_nat who) (eq s.pass_bar pass))
+       trimmed
+         ? (ge rest.len 512) (rest.drop (sub rest.len 511))
+         rest
+     trimmed.snoc(:/seen_item(who pass retry))
 
    + clear_retryable
      \ items=row[gw_hand/seen_item]
@@ -142,7 +148,8 @@
      ? (and (equal[bool] rdy st.ready) (and (eq h st.btc_height) (eq bh st.btc_hash)))
        | hand/stay[gw_hand/state] st
      = rose  | and rdy (not st.ready)
-       seen2 (? rose (:/clear_retryable st.seen) st.seen)
+       adv   | and rdy (gt h st.btc_height)
+       seen2 (? (or rose adv) (:/clear_retryable st.seen) st.seen)
        st1    st.set_ready(rdy).set_btc_height(h).set_btc_hash(bh).set_seen(seen2)
        card   | :/ready_card st.domain rdy h bh
        mesa_p=path [self 'io 'mesa]
@@ -198,35 +205,52 @@
      m4
 
    + apply_one_result
-     \ self=iota here=path acc=hand/step[gw_hand/state] key=iota tree=axal[myth]
+     \ self=iota b=bowl acc=hand/step[gw_hand/state] key=iota tree=axal[myth]
      ^ hand/step[gw_hand/state]
      > {./some rec=_} tree.fil acc
-     = tk rec.nat_at('/ticket 0)
-     > {./some p=_} (:/find_pending tk acc.state.pending) acc
+     = tk    rec.nat_at('/ticket 0)
+       res_p=path (b.here.snoc 'res).snoc(key)
+     > {./some p=_} (:/find_pending tk acc.state.pending)
+       | hand/step[gw_hand/state] acc.cards.snoc(hand/emit_cull(res_p))
+         acc.state
      = verdict rec.txt_at('/verdict)
        world=iota ($x p.who_nat)
        card_p=path  [self 'io 'mesa world]
        stand_p=path [self 'io 'mesa world 'stand]
        knock_p=path [self 'io 'mesa world 'knock]
-       res_p=path   (here.snoc 'res).snoc(key)
        rem          | :/drop_pending tk acc.state.pending
+       c_res        | hand/emit_cull res_p
      ? (equal[str] verdict "accept")
-       = key_b  rec.nat_at('/key 0)
-         life   rec.nat_at('/life 1)
-         rift   rec.nat_at('/rift 0)
-         tip_h  rec.nat_at('/tip_height 0)
-         h_res  rec.txt_at('/host)
-         p_res  rec.nat_at('/port 0)
-         host   (? (gt p.host.len 0) p.host h_res)
-         port   (? (gt p.port 0) p.port p_res)
-         card   | :/build_peer_card key_b life rift p.pass_bar tip_h host port
+       = key_b    rec.nat_at('/key 0)
+         life     rec.nat_at('/life 1)
+         rift     rec.nat_at('/rift 0)
+         tip_h    rec.nat_at('/tip_height 0)
+         h_res    rec.txt_at('/host)
+         p_res    rec.nat_at('/port 0)
+         host     (? (gt p.host.len 0) p.host h_res)
+         port     (? (gt p.port 0) p.port p_res)
+         existing | b.peek_x card_p
+         stale=bool
+           > {./some cur=_} existing ./false
+           = old_life cur.nat_at('/life 0)
+             was_wd   (gt (cur.nat_at '/withdrawn 0) 0)
+           | or (gt old_life life) (and was_wd (eq old_life life))
+         c0=row[hand/card]
+           ? (or p.from_knock (and existing.is_none (b.peek_x knock_p).is_some))
+             [hand/emit_cull(knock_p)]
+           row[hand/card]/empty
+       ? stale
+         | hand/step[gw_hand/state] acc.cards.weld(c0).snoc(c_res)
+           acc.state.set_pending(rem)
+       = card   | :/build_peer_card key_b life rift p.pass_bar tip_h host port
          ok_st  | myth/sing '/status (pails/t "ok")
          c_card | hand/emit_weep card_p (:/op_ref self 'op_accept_peer) card
-         c_std  | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) ok_st
-         c_res  | hand/emit_cull res_p
-         c0=row[hand/card]
-           ? p.from_knock [hand/emit_cull(knock_p)]
-           row[hand/card]/empty
+         ' Creating card_p when a prior reject/unavailable /stand exists
+         ' must cull /stand instead of reparenting it in the same commit.
+         reparent | and existing.is_none (b.peek_x stand_p).is_some
+         c_std
+           ? reparent (hand/emit_cull stand_p)
+           | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) ok_st
          added  c0.snoc(c_card).snoc(c_std).snoc(c_res)
        | hand/step[gw_hand/state] acc.cards.weld(added) acc.state.set_pending(rem)
      ? (equal[str] verdict "reject")
@@ -234,7 +258,6 @@
          s0     | myth/sing '/barred (pails/n 1)
          s1     s0.put('/status pails/t("rejected")).put('/cause pails/t(cause))
          c_std  | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) s1
-         c_res  | hand/emit_cull res_p
          c0=row[hand/card]
            ? p.from_knock [hand/emit_cull(knock_p)]
            row[hand/card]/empty
@@ -245,11 +268,11 @@
          s0     | myth/sing '/status (pails/t "unavailable")
          s1     s0.put('/cause pails/t(cause))
          c_std  | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) s1
-         c_res  | hand/emit_cull res_p
          seen2  | :/put_seen p.who_nat p.pass_bar ./true acc.state.seen
          st2    acc.state.set_pending(rem).set_seen(seen2)
        | hand/step[gw_hand/state] acc.cards.snoc(c_std).snoc(c_res) st2
-     acc
+     | hand/step[gw_hand/state] acc.cards.snoc(c_res)
+       acc.state.set_pending(rem)
 
    + apply_results
      \ self=iota b=bowl st=:/state
@@ -258,7 +281,7 @@
        init     | hand/stay[gw_hand/state] st
      | res_tree.kid_tap.fold init
      \ acc=_ {* key=_ tree=_}
-     | :/apply_one_result self b.here acc key tree
+     | :/apply_one_result self b acc key tree
 
    + on_init
      \ b=bowl st=:/state
