@@ -641,6 +641,25 @@ class LiveOpsOrchestrationTests(unittest.TestCase):
             ))
             self.assertEqual(cli_out['self'], node_id)
 
+            # Verify live Foil HTML/SVG Ops Visualiser at /ops and /ops/ui/fragment
+            with urllib.request.urlopen(url + '/ops', timeout=15) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn('text/html', resp.headers.get('Content-Type', ''))
+                html_page = resp.read().decode('utf-8')
+            self.assertIn('<!doctype html>', html_page)
+            self.assertIn('<svg', html_page)
+            self.assertIn('h-ok', html_page)
+            self.assertIn('do-mock', html_page)
+            self.assertIn('rel-v1', html_page)
+            self.assertNotIn(secret_token, html_page)
+            with urllib.request.urlopen(url + '/ops/ui/fragment', timeout=15) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn('text/html', resp.headers.get('Content-Type', ''))
+                html_frag = resp.read().decode('utf-8')
+            self.assertIn('opsShell', html_frag)
+            self.assertIn('h-ok', html_frag)
+            self.assertNotIn('<!doctype html>', html_frag)
+
             # 3. Simulated HTTP 429 rate limit -> bounded Retry-After backoff -> succeeds cleanly
             mock_state.faults['shrine-intent:op-429'] = '429_once'
             code, res = http_json(url + '/ops/api/hosts/provision', {

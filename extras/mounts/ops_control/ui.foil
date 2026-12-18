@@ -1,0 +1,668 @@
+~~ next
+-* '/sys/types
+
+ ' Shrine Reactive UI (ui.foil) — unified client/server UI library for Foil 1.0.
+ '
+ ' One Foil module defines:
+ '   - authoritative shared state `S` (persisted & broadcast by Shrine server,
+ '     optimistically executed in the browser via wisp.wasm)
+ '   - zero-boilerplate ephemeral client UI state (`ui/bag`: drafts, filters,
+ '     search queries, selection, toggles, inline errors, pending status)
+ '   - declarative VDOM/SVG trees (`ui/node`) rendered identically to SSR HTML
+ '     on the server and reactively reconciled in the browser VDOM.
+
+ + ui
+   ' --- Client-side ephemeral UI bag (managed automatically per browser tab) ---
+
+   + entry
+     @ k=str v=str
+
+   + bag
+     ' Per-tab client UI state: named string slots, inline error, and sync status.
+     @ slots=row[ui/entry] err=str pending=bool
+
+     + empty
+       ^ ui/bag
+       | ui/bag row[ui/entry]/empty "" ./false
+
+     + get
+       ' Read a client UI slot ("" if unset).
+       \ key=str b=ui/bag
+       ^ str
+       % i=nat b.slots.len
+       ^ str
+       ? (eq i 0) ""
+       = p i.dec
+         e b.slots.at(p)
+       ? (equal e.k key) e.v
+       | _ p
+
+     + get_or
+       ' Read a client UI slot with a fallback default when empty.
+       \ key=str fallback=str b=ui/bag
+       ^ str
+       = v | b.get key
+       ? (eq v.len 0) fallback
+       v
+
+     + is
+       ' Check whether a client UI slot equals a given value.
+       \ key=str want=str b=ui/bag
+       ^ bool
+       | equal (b.get key) want
+
+     + is_or
+       ' Check whether a client UI slot (with fallback) equals want.
+       \ key=str fallback=str want=str b=ui/bag
+       ^ bool
+       | equal (b.get_or key fallback) want
+
+     + on
+       ' Read a boolean client toggle ("1" = true).
+       \ key=str b=ui/bag
+       ^ bool
+       | equal (b.get key) "1"
+
+     + nat_or
+       ' Read a natural number client slot with fallback.
+       \ key=str fallback=nat b=ui/bag
+       ^ nat
+       > {./some n=_} (nat/parse (b.get key)) fallback
+       n
+
+     + pos_or
+       ' Read a positive natural number (>= 1) client slot with fallback.
+       \ key=str fallback=nat b=ui/bag
+       ^ nat
+       = n | b.nat_or key fallback
+       ? (eq n 0) fallback
+       n
+
+     + q
+       ' Normalized lowercase trimmed search query from a slot (usually "q").
+       \ key=str b=ui/bag
+       ^ str
+       | (b.get key).trim_ascii.ascii_lower
+
+   ' --- Generic Undo/Redo History Container ---
+
+   + hist
+    !! a
+     @ cur=a past=row[a] future=row[a]
+
+     + of
+       \ x=a
+       ^ ui/hist[a]
+       | ui/hist[a] x row[a]/empty row[a]/empty
+
+     + set
+       \ next=a h=ui/hist[a]
+       ^ ui/hist[a]
+       | ui/hist[a] next (h.past.snoc h.cur) row[a]/empty
+
+     + undo
+       \ h=ui/hist[a]
+       ^ ui/hist[a]
+       ? (eq h.past.len 0) h
+       = last | h.past.at h.past.len.dec
+         p2   | (row/range 0 h.past.len.dec).map (\ i=_ (h.past.at i))
+         f2   | [h.cur].weld h.future
+       | ui/hist[a] last p2 f2
+
+     + redo
+       \ h=ui/hist[a]
+       ^ ui/hist[a]
+       ? (eq h.future.len 0) h
+       = nxt | h.future.at 0
+         f2  | (row/range 1 h.future.len).map (\ i=_ (h.future.at i))
+       | ui/hist[a] nxt (h.past.snoc h.cur) f2
+
+   ' --- Generic Auto-ID Entity Table (CRUD state container) ---
+
+   + rec
+    !! a
+     @ id=nat v=a
+
+   + tbl
+    !! a
+     @ next=nat rows=row[ui/rec[a]]
+
+     + of
+       ' Seed an entity table with auto-assigned IDs 1..N.
+       \ xs=row[a]
+       ^ ui/tbl[a]
+       = rs | (row/range 0 xs.len).map (\ i=_ (ui/rec[a] i.inc (xs.at i)))
+       | ui/tbl[a] xs.len.inc rs
+
+     + len
+       \ t=ui/tbl[a]
+       ^ nat
+       t.rows.len
+
+     + add
+       ' Insert a new record with auto-increment ID.
+       \ v=a t=ui/tbl[a]
+       ^ ui/tbl[a]
+       | ui/tbl[a] t.next.inc (t.rows.snoc (ui/rec[a] t.next v))
+
+     + upd
+       ' Update record matching id.
+       \ id=nat f={\ a ^ a} t=ui/tbl[a]
+       ^ ui/tbl[a]
+       | t.set_rows (t.rows.map (\ r=_ (? (eq r.id id) (r.set_v (f r.v)) r)))
+
+     + del
+       ' Delete record matching id.
+       \ id=nat t=ui/tbl[a]
+       ^ ui/tbl[a]
+       | t.set_rows (t.rows.keep (\ r=_ (not (eq r.id id))))
+
+     + keep
+       ' Keep only records whose value satisfies predicate f.
+       \ f={\ a ^ bool} t=ui/tbl[a]
+       ^ ui/tbl[a]
+       | t.set_rows (t.rows.keep (\ r=_ (f r.v)))
+
+     + filter
+       ' Return matching records without mutating the table.
+       \ f={\ a ^ bool} t=ui/tbl[a]
+       ^ row[ui/rec[a]]
+       | t.rows.keep (\ r=_ (f r.v))
+
+     + count
+       \ f={\ a ^ bool} t=ui/tbl[a]
+       ^ nat
+       | (t.filter f).len
+
+     + any
+       \ f={\ a ^ bool} t=ui/tbl[a]
+       ^ bool
+       | gt (t.count f) 0
+
+     + sum
+       \ f={\ a ^ nat} t=ui/tbl[a]
+       ^ nat
+       | row/fold[ui/rec[a] nat] 0 (\ acc=_ r=_ (add acc (f r.v))) t.rows
+
+     + find_or
+       ' Look up record by id, falling back to first entry of fallback row.
+       \ id=nat fallback=row[ui/rec[a]] t=ui/tbl[a]
+       ^ maybe[ui/rec[a]]
+       = hits | t.rows.keep (\ r=_ (eq r.id id))
+       ? (gt hits.len 0) (./some (hits.at 0))
+       ? (gt fallback.len 0) (./some (fallback.at 0))
+       ./none
+
+   ' --- Unified Client/Server Action Event ---
+
+   + ev
+     ' One dispatched action: op name, primary arg, multi-field form args,
+     ' server/client timestamp, and whether running authoritatively on server.
+     @ op=str arg=str args=row[str] now=nat is_server=bool
+
+     + at
+       ' Read the i-th form field argument ("" if out of bounds).
+       \ i=nat e=ui/ev
+       ^ str
+       ? (ge i e.args.len) ""
+       | e.args.at i
+
+     + trim
+       ' Read and trim the i-th form field argument.
+       \ i=nat e=ui/ev
+       ^ str
+       | (e.at i).trim_ascii
+
+     + trim_or
+       ' Read and trim the i-th form field argument, with fallback if empty.
+       \ i=nat fallback=str e=ui/ev
+       ^ str
+       = s | e.trim i
+       ? (eq s.len 0) fallback
+       s
+
+     + req
+       ' Require non-empty trimmed i-th arg (for Foil `<` propagation!).
+       \ i=nat msg=str e=ui/ev
+       ^ either[str str]
+       = s | e.trim i
+       ? (eq s.len 0) (./err msg)
+       | ./ok s
+
+     + req0
+       ' Require non-empty trimmed primary form arg.
+       \ msg=str e=ui/ev
+       ^ either[str str]
+       | e.req 0 msg
+
+     + nat_arg
+       ' Parse primary arg as nat (0 on invalid).
+       \ e=ui/ev
+       ^ nat
+       > {./some n=_} (nat/parse e.arg) 0
+       n
+
+     + is
+       ' Match action op name.
+       \ name=str e=ui/ev
+       ^ bool
+       | equal e.op name
+
+   ' --- Declarative Validation & Search Helpers ---
+
+   + check
+     ' Guard condition returning either[str nat] for `<` early-return.
+     \ cond=bool msg=str
+     ^ either[str nat]
+     ? cond (./ok 0)
+     | ./err msg
+
+   + srv_max
+     ' Authoritative server-side max-length guard (lets browser run optimistically!).
+     \ ev=ui/ev max_n=nat s=str msg=str
+     ^ either[str nat]
+     | ui/check (not (and ev.is_server (gt s.len max_n))) msg
+
+   + unknown
+     ! s
+     \ ev=ui/ev
+     ^ either[str s]
+     | ./err ("Unknown action: ".cat ev.op)
+
+   + has
+     ' Case-insensitive search match (always true when query is empty).
+     \ q=str text=str
+     ^ bool
+     | or (eq q.len 0) (text.ascii_lower.contains q)
+
+   + has2
+     ' Case-insensitive search match across two strings.
+     \ q=str a=str b=str
+     ^ bool
+     | or (eq q.len 0) (or (a.ascii_lower.contains q) (b.ascii_lower.contains q))
+
+   + cnt
+     ' Format "<n> <label>" (e.g. "3 remaining").
+     \ n=nat unit=str
+     ^ str
+     | str/cat_all [(nat/show n) " " unit]
+
+   + cnt_p
+     ' Format "<label> (<n>)" (e.g. "Undo (2)").
+     \ label=str n=nat
+     ^ str
+     | str/cat_all [label " (" (nat/show n) ")"]
+
+   ' --- Attributes, Actions, and VDOM Nodes ---
+
+   + prop
+     @ k=str v=str
+
+   + node
+     & ,/txt ,/el ,/frag ,/nil
+     + txt
+       @ s=str
+     + el
+       @ sel=str props=row[ui/prop] kids=row[ui/node]
+     + frag
+       @ kids=row[ui/node]
+     + nil
+       @
+
+   + app
+     ' A complete full-stack Shrine UI application.
+    !! s
+     @ title=str init=s step={\ ui/ev s ^ either[str s]} view={\ s ui/bag ^ ui/node}
+
+   ' --- Core Action & Slot Encoders ---
+
+   + go
+     ' Encode an action with a string argument: "op\targ".
+     \ op=str arg=str
+     ^ str
+     | op.cat(str/from_atom(9).cat(arg))
+
+   + go_nat
+     ' Encode an action with a nat argument.
+     \ op=str n=nat
+     ^ str
+     | ui/go op (nat/show n)
+
+   + kv
+     ' Encode a single local UI slot assignment for ui/set_many.
+     \ slot=str val=str
+     ^ ui/entry
+     | ui/entry slot val
+
+   + encode_sets
+     ' Encode multiple slot assignments separated by \x1f (unit separator).
+     \ pairs=row[ui/entry]
+     ^ str
+     = us=str | str/from_atom 31
+     | str/join us (pairs.map (\ e=_ (ui/go e.k e.v)))
+
+   ' --- Core Node Constructors ---
+
+   + none
+     ^ ui/node
+     ./nil
+
+   + txt
+     \ s=str
+     ^ ui/node
+     | ui/node/txt s
+
+   + nat_txt
+     \ n=nat
+     ^ ui/node
+     | ui/node/txt (nat/show n)
+
+   + frag
+     \ kids=row[ui/node]
+     ^ ui/node
+     | ui/node/frag kids
+
+   + v
+     ' Element by CSS selector ("div.card.active#main") with children.
+     \ sel=str kids=row[ui/node]
+     ^ ui/node
+     | ui/node/el sel row[ui/prop]/empty kids
+
+   + vp
+     ' Element by CSS selector with explicit props and children.
+     \ sel=str props=row[ui/prop] kids=row[ui/node]
+     ^ ui/node
+     | ui/node/el sel props kids
+
+   + t
+     ' Leaf text element by CSS selector: (ui/t "h2.title" "Hello").
+     \ sel=str s=str
+     ^ ui/node
+     | ui/node/el sel row[ui/prop]/empty [(ui/node/txt s)]
+
+   + p
+     \ k=str v=str
+     ^ ui/prop
+     | ui/prop k v
+
+   + prop_bool
+     \ k=str b=bool
+     ^ ui/prop
+     | ui/prop k (? b "1" "0")
+
+   + no_props
+     ^ row[ui/prop]
+     row[ui/prop]/empty
+
+   + no_kids
+     ^ row[ui/node]
+     row[ui/node]/empty
+
+   + vp_or
+     ' Render element with props & kids, or empty-state message when kids is empty.
+     \ sel=str props=row[ui/prop] empty_msg=str kids=row[ui/node]
+     ^ ui/node
+     ? (eq kids.len 0) (ui/t "p.uiEmpty" empty_msg)
+     | ui/node/el sel props kids
+
+   + key
+     ' Keyed element wrapper for stable VDOM reconciliation.
+     \ k=str sel=str kids=row[ui/node]
+     ^ ui/node
+     | ui/node/el sel [(ui/prop "key" k)] kids
+
+   + key_n
+     ' Keyed element wrapper using a nat ID.
+     \ id=nat sel=str kids=row[ui/node]
+     ^ ui/node
+     | ui/key (nat/show id) sel kids
+
+   ' --- Conditional & List Combinators ---
+
+   + when
+     \ cond=bool n=ui/node
+     ^ ui/node
+     ? cond n
+     ./nil
+
+   + pick_node
+     \ cond=bool a=ui/node b=ui/node
+     ^ ui/node
+     ? cond a
+     b
+
+   + cls_if
+     \ cond=bool yes=str no=str
+     ^ str
+     ? cond yes
+     no
+
+   + add_cls
+     \ cond=bool cls=str base=str
+     ^ str
+     ? cond (str/cat_all [base "." cls])
+     base
+
+   + local_btn
+     ' Button setting a client-only UI slot (zero server roundtrip).
+     \ sel=str slot=str val=str label=str
+     ^ ui/node
+     | ui/node/el sel
+       [(ui/prop "type" "button") (ui/prop "uiSet" (ui/go slot val))]
+       [(ui/node/txt label)]
+
+   + tabs
+     ' Client-bound segmented tab bar (first option is default).
+     \ u=ui/bag slot=str opts=row[str]
+     ^ ui/node
+     = def=str (? (eq opts.len 0) "" opts.at(0))
+       cur=str | u.get_or slot def
+       mk
+         \ o=str
+         ^ ui/node
+         | ui/local_btn
+             (ui/cls_if (equal cur o) "button.uiTab.active" "button.uiTab")
+             slot o o
+     | ui/node/el "div.uiTabs" row[ui/prop]/empty (opts.map mk)
+
+   + bar_item
+     @ label=str count=nat
+
+   + bars
+     ' Declarative inline SVG horizontal bar chart using ~| pug_html!
+     \ items=row[ui/bar_item]
+     ^ ui/node
+     = total
+         | row/fold[ui/bar_item nat] 0 (\ acc=_ it=_ (add acc it.count)) items
+       max_v
+         | row/fold[ui/bar_item nat] 1
+            (\ acc=_ it=_ (? (gt it.count acc) it.count acc))
+           items
+       row_h=nat 34
+       svg_h | add 16 (mul items.len row_h)
+       draw_bar
+         \ i=nat
+         ^ ui/node
+         = it  | items.at i
+           y   | add 10 (mul i row_h)
+           bw  | div (mul it.count 220) max_v
+           pct | (? (eq total 0) 0 (div (mul it.count 100) total))
+           lbl | str/cat_all [(nat/show it.count) " (" (nat/show pct) "%)"]
+           fw  | nat/show (? (and (gt it.count 0) (lt bw 4)) 4 bw)
+         ~| pug_html
+           g:
+             text.bar_lbl(x="0", y=(nat/show (add y 17))) it.label
+             rect.bar_bg(x="110", y=(nat/show (add y 4)), width="220", height="18", rx="4")
+             rect.bar_fill(x="110", y=(nat/show (add y 4)), width=fw, height="18", rx="4")
+             text.bar_val(x="338", y=(nat/show (add y 17))) lbl
+     ~| pug_html
+       svg.ui_bars(view_box=("0 0 420 ".cat (nat/show svg_h)), role="img"):
+         for i in (row/range 0 items.len):
+           use (draw_bar i)
+
+   ' --- Built-in JSON VDOM & SSR HTML Serializers (100% pure Foil 1.0) ---
+
+   + jq
+     ' Escape and double-quote a string as a JSON string literal.
+     \ s=str
+     ^ str
+     = q=str  | str/from_atom 34
+       bs=str | str/from_atom 92
+     = body
+       % i=nat 0 start=nat 0 acc=list[str] ./nil
+       ^ str
+       ? (ge i s.len)
+         ? (eq start 0) s
+         | str/cat_all (list/cons[str] (s.slice start (sub i start)) acc).row.rev
+       = c | s.at i
+       ? (or (eq c 34) (eq c 92))
+         = seg | s.slice start (sub i start)
+           esc | bs.cat (str/from_atom c)
+         | _ i.inc i.inc (list/cons[str] esc (list/cons[str] seg acc))
+       ? (eq c 10)
+         = seg | s.slice start (sub i start)
+         | _ i.inc i.inc (list/cons[str] (bs.cat "n") (list/cons[str] seg acc))
+       ? (eq c 13)
+         = seg | s.slice start (sub i start)
+         | _ i.inc i.inc (list/cons[str] (bs.cat "r") (list/cons[str] seg acc))
+       ? (eq c 9)
+         = seg | s.slice start (sub i start)
+         | _ i.inc i.inc (list/cons[str] (bs.cat "t") (list/cons[str] seg acc))
+       ? (lt c 32)
+         = seg | s.slice start (sub i start)
+           esc | str/cat_all [bs "u00" (hex/byte c)]
+         | _ i.inc i.inc (list/cons[str] esc (list/cons[str] seg acc))
+       | _ i.inc start acc
+     | q.cat(body).cat(q)
+
+   + html_esc
+     ' Escape &, <, >, " for safe SSR HTML output.
+     \ s=str
+     ^ str
+     % i=nat 0 start=nat 0 acc=list[str] ./nil
+     ^ str
+     ? (ge i s.len)
+       ? (eq start 0) s
+       | str/cat_all (list/cons[str] (s.slice start (sub i start)) acc).row.rev
+     = c | s.at i
+     ? (eq c 38)
+       | _ i.inc i.inc (list/cons[str] "&amp;" (list/cons[str] (s.slice start (sub i start)) acc))
+     ? (eq c 60)
+       | _ i.inc i.inc (list/cons[str] "&lt;" (list/cons[str] (s.slice start (sub i start)) acc))
+     ? (eq c 62)
+       | _ i.inc i.inc (list/cons[str] "&gt;" (list/cons[str] (s.slice start (sub i start)) acc))
+     ? (eq c 34)
+       | _ i.inc i.inc (list/cons[str] "&quot;" (list/cons[str] (s.slice start (sub i start)) acc))
+     | _ i.inc start acc
+
+   + prop_json
+     \ pr=ui/prop
+     ^ str
+     | str/cat_all ["[" (ui/jq pr.k) "," (ui/jq pr.v) "]"]
+
+   + to_json
+     ' Serialize a ui/node tree to compact VDOM JSON for browser reconciliation.
+     \ n=ui/node
+     ^ str
+     ? n
+       > ./nil "null"
+       > {./txt s=_}
+         | str/cat_all ["{" (ui/jq "t") ":" (ui/jq "txt") "," (ui/jq "s") ":" (ui/jq s) "}"]
+       > {./frag kids=_}
+         = ks | str/join "," (kids.map ui/to_json)
+         | str/cat_all ["{" (ui/jq "t") ":" (ui/jq "frag") "," (ui/jq "k") ":[" ks "]}"]
+       > {./el sel=_ props=_ kids=_}
+         = ps | str/join "," (props.map ui/prop_json)
+           ks | str/join "," (kids.map ui/to_json)
+         | str/cat_all
+             ["{" (ui/jq "t") ":" (ui/jq "el") ","
+              (ui/jq "s") ":" (ui/jq sel) ","
+              (ui/jq "p") ":[" ps "],"
+              (ui/jq "k") ":[" ks "]}"]
+
+   + split_sel
+     ' Parse "tag.c1.c2#id" into {* tag=str id=str cls=str}.
+     \ sel=str
+     ^ {* tag=str id=str cls=str}
+     = find_d
+       \ from=nat
+       ^ nat
+       % i=nat from
+       ^ nat
+       ? (ge i sel.len) sel.len
+       = c | sel.at i
+       ? (or (eq c 46) (eq c 35)) i
+       | _ i.inc
+     = te=nat  | find_d 0
+       tag=str (? (eq te 0) "div" (sel.slice 0 te))
+     % i=nat te idv=str "" clss=str ""
+     ^ {* tag=str id=str cls=str}
+     ? (ge i sel.len) (* tag idv clss)
+     = c   | sel.at i
+       e   | find_d i.inc
+       seg | sel.slice i.inc (sub e i.inc)
+     ? (eq c 35) (_ e seg clss)
+     = c2=str (? (eq clss.len 0) seg (str/cat_all [clss " " seg]))
+     | _ e idv c2
+
+   + find_prop
+     \ key=str props=row[ui/prop]
+     ^ str
+     % i=nat props.len
+     ^ str
+     ? (eq i 0) ""
+     = p  i.dec
+       pr (props.at p)
+     ? (equal pr.k key) pr.v
+     | _ p
+
+   + ssr_prop
+     \ pr=ui/prop
+     ^ str
+     = q=str | str/from_atom 34
+     ? (or (equal pr.k "key")
+         (or (equal pr.k "on-click")
+           (or (equal pr.k "onClick")
+             (or (equal pr.k "on-change")
+               (or (equal pr.k "onChange")
+                 (or (equal pr.k "on-submit")
+                   (or (equal pr.k "onSubmit")
+                     (or (equal pr.k "ui-bind")
+                       (or (equal pr.k "uiBind")
+                         (or (equal pr.k "ui-seed")
+                           (or (equal pr.k "uiSeed")
+                             (or (equal pr.k "ui-set")
+                               (or (equal pr.k "uiSet")
+                                 (or (equal pr.k "ui-fields")
+                                   (or (equal pr.k "uiFields")
+                                     (or (equal pr.k "ui-clear")
+                                       (or (equal pr.k "uiClear")
+                                         (or (equal pr.k "portal") (equal pr.k "hl")))))))))))))))))))
+       ""
+     ? (or (equal pr.k "disabled") (equal pr.k "checked"))
+       ? (equal pr.v "1") (str/cat_all [" " pr.k])
+       ""
+     | str/cat_all [" " pr.k "=" q (ui/html_esc pr.v) q]
+
+   + to_html
+     ' Serialize a ui/node tree directly to SSR HTML.
+     \ n=ui/node
+     ^ str
+     = q=str | str/from_atom 34
+     ? n
+       > ./nil ""
+       > {./txt s=_} (ui/html_esc s)
+       > {./frag kids=_} (str/cat_all (kids.map ui/to_html))
+       > {./el sel=_ props=_ kids=_}
+         = {* tag=_ id=_ cls=_} (ui/split_sel sel)
+           is_ta     | equal tag "textarea"
+           id_a=str  (? (eq id.len 0) "" (str/cat_all [" id=" q (ui/html_esc id) q]))
+           cls_a=str (? (eq cls.len 0) "" (str/cat_all [" class=" q (ui/html_esc cls) q]))
+           eff_ps    (? is_ta (props.keep (\ pr=_ (not (equal pr.k "value")))) props)
+           p_a=str   | str/cat_all (eff_ps.map ui/ssr_prop)
+           attrs=str | str/cat_all [id_a cls_a p_a]
+         ? (or (equal tag "input") (or (equal tag "br") (equal tag "hr")))
+           | str/cat_all ["<" tag attrs " />"]
+         = ta_val=str (? is_ta (ui/html_esc (ui/find_prop "value" props)) "")
+           inner=str  | str/cat_all (kids.map ui/to_html)
+         | str/cat_all ["<" tag attrs ">" ta_val inner "</" tag ">"]
