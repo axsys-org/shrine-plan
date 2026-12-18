@@ -34,7 +34,9 @@ launch can resume the checkpoint in any of these phases.
 A ready world may still have scans in flight. Each folder reports its own
 publication status under `/<node>/io/fs`.
 
-On resume the saved continuation sends one `EDEN-HOST` line over stdout.
+On resume, an explicit `--port` updates the candidate listener in `/<node>/io/http`.
+If startup preflight fails, the previous checkpoint keeps its port.
+The saved continuation sends one `EDEN-HOST` line over stdout.
 Its space-separated fields report the node, the port from `/<node>/io/http`, and
 the filesystem records that need host preparation. The launcher checks
 explicit node and port options against those fields, then replies on stdin

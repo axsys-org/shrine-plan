@@ -1,0 +1,294 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/mesa_peers
+
+ ' Pure chat business logic, domain types, namespace snapshot reader,
+ ' and atomic command planners for Shrine-over-Mesa chat (/mesa-chat).
+ '
+ ' Replicated chat layout (pure data pails only):
+ '   /<self>/our/<peer>/chat/m/<id>   -> /body, /ts, /seq, /reply
+ '   /<self>/our/public/chat/profile  -> /name, /bio, /updated
+ ' Local private chat metadata (not replicated):
+ '   /<self>/app/mesa_chat/peers/<peer> -> /alias, /last_read
+
+ + mesa_chat
+   ' --- Chat-specific paths ---
+
+   + profile_path
+     \ world=iota
+     ^ path
+     [world 'our 'public 'chat 'profile]
+
+   + public_chat_path
+     \ self=iota
+     ^ path
+     [self 'our 'public 'chat]
+
+   + peer_chat_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'our peer 'chat]
+
+   + msg_dir_path
+     \ from=iota to=iota
+     ^ path
+     [from 'our to 'chat 'm]
+
+   + peer_meta_path
+     \ self=iota peer=iota
+     ^ path
+     [self 'app 'mesa_chat 'peers peer]
+
+   ' --- Chat domain types ---
+
+   + chat_msg
+     @ id=str
+       from=str
+       mine=bool
+       ts=nat
+       seq=nat
+       body=str
+       reply=str
+
+   + chat_profile
+     @ name=str bio=str
+
+   + peer_meta
+     @ alias=str last_read=nat
+
+   + peer_thread
+     @ status=mesa_peers/peer_status
+       meta=mesa_chat/peer_meta
+       remote_profile=mesa_chat/chat_profile
+       msgs=row[mesa_chat/chat_msg]
+       unread=nat
+
+   + chat_snapshot
+     @ epoch=str
+       self=mesa_peers/self_status
+       own_profile=mesa_chat/chat_profile
+       peers=row[mesa_chat/peer_thread]
+       knocks=row[mesa_peers/knock_info]
+
+   + send_plan
+     @ cmds=row[foot_command] id=str ts=nat seq=nat
+
+   ' --- Message ordering & reads ---
+
+   + msg_less
+     \ a=:/chat_msg b=:/chat_msg
+     ^ bool
+     ? (lt a.ts b.ts) ./true
+     ? (gt a.ts b.ts) ./false
+     ? (lt a.seq b.seq) ./true
+     ? (gt a.seq b.seq) ./false
+     | lt (str/to_atom a.id) (str/to_atom b.id)
+
+   + insert_acc
+     @ rev_items=list[mesa_chat/chat_msg] placed=bool
+
+   + insert_msg
+     \ m=:/chat_msg sorted=row[mesa_chat/chat_msg]
+     ^ row[mesa_chat/chat_msg]
+     = acc0 | :/insert_acc ./nil ./false
+     = fin
+       | sorted.fold acc0
+       \ acc=:/insert_acc cur=:/chat_msg
+       ^ :/insert_acc
+       ? (and (not acc.placed) (:/msg_less m cur))
+         | :/insert_acc acc.rev_items.cons(m).cons(cur) ./true
+       | :/insert_acc acc.rev_items.cons(cur) acc.placed
+     = out (? fin.placed fin.rev_items fin.rev_items.cons(m))
+     out.row.rev
+
+   + sort_msgs
+     \ items=row[mesa_chat/chat_msg]
+     ^ row[mesa_chat/chat_msg]
+     | items.fold row[mesa_chat/chat_msg]/empty
+     \ acc=row[mesa_chat/chat_msg] m=:/chat_msg
+     ^ row[mesa_chat/chat_msg]
+     | :/insert_msg m acc
+
+   + read_dir_msgs
+     \ dir=path from=str mine=bool state=namespace
+     ^ row[mesa_chat/chat_msg]
+     = tree | ns_util/tree dir state
+     | tree.kid_tap.fold row[mesa_chat/chat_msg]/empty
+     \ out=row[mesa_chat/chat_msg] {* key=_ child=_}
+     ^ row[mesa_chat/chat_msg]
+     > {./some rec=_} child.fil out
+     = body rec.txt_at('/body)
+     ? (eq body.len 0) out
+     = id    | ns_util/show_seg key
+       ts    rec.nat_at('/ts 0)
+       seq   rec.nat_at('/seq 0)
+       reply rec.txt_at('/reply)
+     out.snoc(:/chat_msg(id from mine ts seq body reply))
+
+   + thread_msgs
+     \ peer=iota state=namespace
+     ^ row[mesa_chat/chat_msg]
+     = self   state.self
+       me_s   | ns_util/show_seg self
+       peer_s | ns_util/show_seg peer
+       out_p  | :/msg_dir_path self peer
+       in_p   | :/msg_dir_path peer self
+       mine   | :/read_dir_msgs out_p me_s ./true state
+       theirs | :/read_dir_msgs in_p peer_s ./false state
+       all    | :/sort_msgs mine.weld(theirs)
+     ? (gt all.len 250) (all.drop (sub all.len 250))
+     all
+
+   + count_unread
+     \ msgs=row[mesa_chat/chat_msg] last_read=nat
+     ^ nat
+     | msgs.fold 0
+     \ n=nat m=:/chat_msg
+     ^ nat
+     ? (and (not m.mine) (gt m.ts last_read)) n.inc
+     n
+
+   + read_profile
+     \ world=iota state=namespace
+     ^ :/chat_profile
+     = rec (ns_util/rec (:/profile_path world) state).fall(myth/new)
+     | :/chat_profile rec.txt_at('/name) rec.txt_at('/bio)
+
+   + read_peer_meta
+     \ self=iota peer=iota state=namespace
+     ^ :/peer_meta
+     = mp  | :/peer_meta_path self peer
+       rec (ns_util/rec mp state).fall(myth/new)
+     | :/peer_meta rec.txt_at('/alias) (rec.nat_at '/last_read 0)
+
+   + build_peer_thread
+     \ self=iota state=namespace ps=mesa_peers/peer_status
+     ^ :/peer_thread
+     = meta   | :/read_peer_meta self ps.peer state
+       rp     | :/read_profile ps.peer state
+       msgs   | :/thread_msgs ps.peer state
+       unread | :/count_unread msgs meta.last_read
+     | :/peer_thread ps meta rp msgs unread
+
+   + read_snapshot
+     \ state=namespace
+     ^ :/chat_snapshot
+     = self  state.self
+       wp    | mesa_peers/read_world_peers state
+       prof  | :/read_profile self state
+       peers wp.peers.map(:/build_peer_thread(self state))
+       ep_a  | nat/show state.local.top
+       ep_b  | nat/show wp.head_sum
+       epoch | str/cat_all [ep_a ":" ep_b]
+     | :/chat_snapshot epoch wp.self prof peers wp.knocks
+
+   ' --- Chat record builders & pure command planners ---
+
+   + msg_record
+     \ body=str ts=nat seq=nat reply=str
+     ^ myth
+     = rec | myth/sing '/body (pails/t body)
+       rec rec.put('/ts pails/n(ts)).put('/seq pails/n(seq))
+     ? (gt reply.len 0) rec.put('/reply pails/t(reply))
+     rec
+
+   + next_seq_in
+     \ dir=path state=namespace
+     ^ nat
+     = tree | ns_util/tree dir state
+     = mx
+       | tree.kid_tap.fold 0
+       \ best=nat {* _ child=_}
+       ^ nat
+       > {./some rec=_} child.fil best
+       = s rec.nat_at('/seq 0)
+       ? (gt s best) s
+       best
+     mx.inc
+
+   + build_send_cmds
+     \ self=iota peer=iota body=str reply=str now=nat seq=nat
+       lr=bool lc=bool lm=bool
+     ^ either[str :/send_plan]
+     = id_s | str/cat_all ["m_" (nat/show now) "_" (nat/show seq)]
+     > {./some seg=_} (ns_util/parse_seg id_s) (./err "bad message id")
+     = root_p | mesa_peers/our_peer_path self peer
+       chat_p | :/peer_chat_path self peer
+       m_p    | :/msg_dir_path self peer
+       msg_p  m_p.snoc(seg)
+       rec    | :/msg_record body now seq reply
+       cmds   row[foot_command]/empty
+       cmds   | ns_util/ensure root_p lr cmds
+       cmds   | ns_util/ensure chat_p lc cmds
+       cmds   | ns_util/ensure m_p lm cmds
+       cmds   cmds.snoc(task/vine(msg_p writ/make(rec)))
+     | ./ok (:/send_plan cmds id_s now seq)
+
+   + plan_send
+     \ self=iota peer=iota body=str reply=str now=nat state=namespace
+     ^ either[str :/send_plan]
+     ? (or (eq body.len 0) (gt body.len 4096))
+       | ./err "message body must be 1..4096 bytes"
+     ? (gt reply.len 128) (./err "reply id too long")
+     = root_p | mesa_peers/our_peer_path self peer
+       chat_p | :/peer_chat_path self peer
+       m_p    | :/msg_dir_path self peer
+       seq    | :/next_seq_in m_p state
+       lr     | ns_util/live root_p state
+       lc     | ns_util/live chat_p state
+       lm     | ns_util/live m_p state
+     | :/build_send_cmds self peer body reply now seq lr lc lm
+
+   + append_alias_cmd
+     \ self=iota peer=iota alias=str live_m=bool cmds=row[foot_command]
+     ^ row[foot_command]
+     ? (eq alias.len 0) cmds
+     = mp  | :/peer_meta_path self peer
+       rec | myth/sing '/alias (pails/t alias)
+     cmds.snoc(ns_util/upsert(mp rec live_m))
+
+   + build_peer_meta_cmds
+     \ self=iota peer=iota has_alias=bool alias=str has_read=bool
+       ts=nat lm=bool
+     ^ either[str row[foot_command]]
+     ? (gt alias.len 64) (./err "alias exceeds 64 bytes")
+     = mp  | :/peer_meta_path self peer
+       rec myth/new
+       rec (? has_alias rec.put('/alias pails/t(alias)) rec)
+       rec (? has_read rec.put('/last_read pails/n(ts)) rec)
+     ? (eq rec.keys.len 0) (./err "nothing to update")
+     | ./ok [(ns_util/upsert mp rec lm)]
+
+   + plan_peer_meta
+     \ peer=iota has_alias=bool alias=str has_read=bool ts=nat
+       state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+       lm   | ns_util/live (:/peer_meta_path self peer) state
+     | :/build_peer_meta_cmds self peer has_alias alias has_read ts lm
+
+   + build_profile_cmds
+     \ self=iota name=str bio=str now=nat lp=bool lc=bool lf=bool
+     ^ either[str row[foot_command]]
+     ? (gt name.len 64) (./err "display name exceeds 64 bytes")
+     ? (gt bio.len 200) (./err "bio exceeds 200 bytes")
+     = pub_p  | mesa_peers/our_public_path self
+       chat_p | :/public_chat_path self
+       prof_p | :/profile_path self
+       rec    | myth/sing '/name (pails/t name)
+       rec    rec.put('/bio pails/t(bio)).put('/updated pails/n(now))
+       cmds   row[foot_command]/empty
+       cmds   | ns_util/ensure pub_p lp cmds
+       cmds   | ns_util/ensure chat_p lc cmds
+       cmds   cmds.snoc(ns_util/upsert(prof_p rec lf))
+     | ./ok cmds
+
+   + plan_set_profile
+     \ name=str bio=str now=nat state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+       lp   | ns_util/live (mesa_peers/our_public_path self) state
+       lc   | ns_util/live (:/public_chat_path self) state
+       lf   | ns_util/live (:/profile_path self) state
+     | :/build_profile_cmds self name bio now lp lc lf

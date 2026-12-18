@@ -39,6 +39,7 @@
 (#bind incremental (#module foil-incremental))
 (define MountPlan incremental:MountPlan)
 (#bind modules (#module foil-modules))
+(#bind module-graph (#module foil-module-graph))
 (#bind ca (#module cairn))
 (#bind compiler-services (#module compiler-services))
 (#bind json (#module wire-json))
@@ -68,7 +69,8 @@
   [start OptionalHook]
   [publish OptionalHook]
   [terminal OptionalHook]
-  [install OptionalHook])
+  [install OptionalHook]
+  [hand-paths (tarr (tarr tstr))])
 
 (declare-row CoreBuild
   [state tany]
@@ -183,6 +185,26 @@
       (And (spelled? any? any? (json:jget-str "module" found))
         (And (json:shaped? "wire/json/arr" 1 path)
           (And (Sz (items path)) (all (text (spelled? any? any?)) (items path))))))))
+  (define (path? value)
+    (And (Sz (items value)) (all (text (spelled? any? any?)) (items value))))
+  (define (fields? valid? value)
+    (Or (Nil value)
+      (And (json:shaped? "wire/json/obj" 1 value)
+        (all (lambda (kv) (And (spelled? any? any? (_0 kv)) (valid? (_1 kv))))
+          (members value)))))
+  (define (crew? value)
+    (define pair (items value))
+    (And (Eq 2 (Sz pair))
+      (And (includes (Equal (json:jstr (_0 pair))) ["x" "y" "z"]) (path? (_1 pair)))))
+  (define (seed? value)
+    (Or (json:shaped? "wire/json/str" 1 value)
+      (Or (json:shaped? "wire/json/boo" 1 value)
+        (And (json:shaped? "wire/json/num" 2 value) (Nil (_0 value))))))
+  (listed "hands" (lambda (hand)
+    (And (path? (json:jget "path" hand))
+      (And (path? (json:jget "form" hand))
+        (And (fields? crew? (json:jget "crew" hand))
+             (fields? seed? (json:jget "seed" hand)))))))
   (want "name" (And (mount-name? name) (Equal name (json:jget-str "name" doc))))
   (want "version" (Eq 1 (json:jnat 0 (json:jget "version" doc))))
   (listed "dependencies" (text mount-name?))
@@ -216,7 +238,8 @@
       (members (json:jget "assets" doc)))
     (texts (json:jget "routes" doc))
     (hook "activate") (hook "http") (hook "start")
-    (hook "publish") (hook "terminal") (hook "install")))
+    (hook "publish") (hook "terminal") (hook "install")
+    (map (lambda (hand) (texts (json:jget "path" hand))) (items (json:jget "hands" doc)))))
 
 ;; Whether mounts fit together. spec-of answers a mount's descriptor, core
 ;; names the kernel's own modules, and names are the mounts in order.
@@ -256,8 +279,10 @@
        (Weld (map (lambda (module) ["lib" module]) own)
          (map (lambda (unit) (GroveUnit.root unit)) (MountSpec.grove spec))))
      (foldl (claim "duplicate-http-route" Equal name) (_2 held)
-       (MountSpec.routes spec))])
-  (DeepSeq (foldl admit [[] [] []] names) 0))
+       (MountSpec.routes spec))
+     (foldl (claim "duplicate-hand-path" Equal name) (_3 held)
+       (MountSpec.hand-paths spec))])
+  (DeepSeq (foldl admit [[] [] [] []] names) 0))
 
 ;; Reuse installed modules only when their sources, identities, versions and
 ;; dependency pins still match. Publish the dirty closure into a candidate;
@@ -270,12 +295,28 @@
     (define found (version x (quip:mk-path path) state))
     (If (Eq 1 (Sz found)) (_0 found) 0))
   (define sys (bootstrap:system-images system))
+  (define owners (modules:read 0))
+  ;; A shared /sys/lib publication is immutable: fail closed if a core/library
+  ;; module's source changed on disk instead of silently ignoring the edit.
+  ;; Only check modules registered in modules.tsv (skipping mount modules
+  ;; staged alongside the library, whose sources live in mount folders).
+  (If (bootstrap:library? system)
+    (DeepSeq (map (lambda (pair)
+      (define name (_0 pair))
+      (define perc (Unpin (_1 pair)))
+      (define tree (force (source:read-module name)))
+      (If (Equal tree (driver:perc-rex perc)) 0
+        (error ["core-reload-immutable-library" name])))
+      (filter (lambda (pair)
+        (And (find (lambda (entry) (Equal (_0 pair) (_0 entry))) owners)
+             (Nil (includes (Equal (_0 pair)) (map _0 bootstrap:system-roots))))) sys)) 0)
+    0)
   (define (root name)
     (define found (find (lambda (pair) (Equal name (_0 pair))) sys))
     (If found (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
       (resolve name)))
   (define origin (context:module-context (subject:sut-context (driver:perc-subject old))))
-  (define plan (incremental:prepare source:read-module (modules:read 0)
+  (define plan (incremental:prepare source:read-module owners
     (context:publication-key origin) (context:compiler-key origin) self
     root sys previous images ["stdlib/runtime"]))
   (Seq (print ("CORE-RELOAD" (Sz (publication:definition-names plan))
@@ -287,18 +328,104 @@
   (Seq (Ice pinned) (force ($CoreBuild candidate pinned))))
 
 
-;; Construct the compiler closures first, then use them to open the mounts.
-;; named are the mounts that the launcher names at this start.
-(define (prepare self system resolve slot port named terminal prior)
+;; Reuse pre-compiled mount-layer artifacts when every source tree, authority,
+;; root, publication/compiler key, fresh predecessor (0), moment (1), and direct
+;; dependency subject pin matches exactly. Any mismatch or live reload (prior>0)
+;; falls back to reload:compile for the dirty closure only.
+(define (compile-or-reuse staged-mounts-pin spec owners read resolve previous
+                          prepared imported images-prev core-cache)
+  (define precompiled
+    (If (IsPin staged-mounts-pin) (Unpin staged-mounts-pin) []))
+  (define to-compile (publication:definition-names prepared))
+  (If (Or (Nil (Sz precompiled)) (Nil (Sz to-compile)))
+    (Seq (print ["Mount publication" (MountSpec.name spec)
+      "compiled modules" (Sz to-compile)])
+      (reload:compile prepared images-prev core-cache))
+    (let* ((ctx (publication:compilation-context prepared))
+           (system-key (context:publication-key ctx))
+           (compiler-key (context:compiler-key ctx))
+           (who-opt (Ix 6 ctx))
+           (expected (publication:expected-cases prepared))
+           (sources (_1 prepared))
+           (find-img (lambda (imgs name)
+             (find (lambda (pair) (Equal name (_0 pair))) imgs)))
+           (all-candidates (merge-images imported precompiled))
+           (dep-pins (map (lambda (pair)
+             [(_0 pair) (iced (Pin (driver:perc-subject (Unpin (_1 pair)))))])
+             all-candidates))
+           (dep-pin-for (lambda (name)
+             (define found (find-img dep-pins name))
+             (If found (_1 (_0 found)) 0)))
+           (direct-hit? (lambda (pair)
+             (define name (_0 pair))
+             (define def-paths (_1 pair))
+             (define found (find-img precompiled name))
+             (define src-entry (find-img sources name))
+             (If (Nil (And found (And src-entry (IsPin (_1 (_0 found)))))) 0
+               (let* ((perc (driver:require-perc (Unpin (_1 (_0 found)))))
+                      (sut (driver:perc-subject perc))
+                      (unit (subject:sut-context sut))
+                      (origin (And unit (context:module-context unit)))
+                      (deps (map driver:import-module (driver:perc-imports perc))))
+                 (And origin
+                   (And (Equal (_1 (_0 src-entry)) (driver:perc-rex perc))
+                     (And (Equal (_0 (context:module ctx name)) (_0 unit))
+                       (And (Equal system-key (context:publication-key origin))
+                         (And (Equal compiler-key (context:compiler-key origin))
+                           (And (Equal who-opt (Ix 6 origin))
+                             (And (all (lambda (p) (Eq 0 (_0 (ca:getax p expected)))) def-paths)
+                               (And (Eq (Sz def-paths) (Sz (rowify (ca:tapax (_1 unit)))))
+                                 (And (all (lambda (p)
+                                        (let ((m (ca:getax p (_1 unit))))
+                                          (And m (Eq 1 (_0 m))))) def-paths)
+                                   (Equal (take (Sz deps) (subject:sut-prevs sut))
+                                          (rev (map dep-pin-for deps))))))))))))))))
+           (dep-graph (map (lambda (pair)
+             (define name (_0 pair))
+             (define found (find-img precompiled name))
+             [name (If (And found (IsPin (_1 (_0 found))))
+                     (driver:perc-dependencies (Unpin (_1 (_0 found)))) [])])
+             to-compile))
+           (direct-misses (map _0 (filter (lambda (pair) (Nil (direct-hit? pair))) to-compile)))
+           (dirty (module-graph:affected dep-graph direct-misses))
+           (hit-pairs (filter (lambda (pair) (Nil (includes (Equal (_0 pair)) dirty))) to-compile))
+           (miss-names (filter (lambda (name) (includes (Equal name) dirty)) (map _0 to-compile)))
+           (hits (map (lambda (pair) (need (find-img precompiled (_0 pair)))) hit-pairs)))
+      (Seq (print ["Mount publication" (MountSpec.name spec)
+        "compiled modules" (Sz miss-names) "reused staged" (Sz hits)])
+        (cond
+          ((Nil (Sz miss-names))
+            (publication:with-precompiled prepared driver:empty-foil-cache hits))
+          ((Nil (Sz hits))
+            (reload:compile prepared images-prev core-cache))
+          (else
+            (let* ((artifacts2 (Weld hits imported))
+                   (root2 (lambda (name)
+                     (define found (find-img artifacts2 name))
+                     (If found
+                       (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+                       (resolve name))))
+                   (miss-plan (source:prepare-publication-in owners read
+                     system-key compiler-key root2 artifacts2 previous miss-names))
+                   (miss-code (reload:compile miss-plan images-prev core-cache)))
+              (publication:with-precompiled prepared (_1 miss-code)
+                (Weld hits (_2 miss-code))))))))))
+
+;; Construct the compiler closures first, then use them to prepare the world.
+;; Mount publication reads captured records; initial scanning is the I/O step.
+(define (prepare-with self system staged-mounts-pin resolve slot port named terminal prior)
   (define local
     (Ifz prior (bootstrap:build-local self system resolve slot ["stdlib/runtime"])
       (rebuild-core self system resolve slot
         (ReloadBase.state (_0 prior)) (ReloadBase.images (_0 prior)))))
   (define core-code (CoreBuild.code local))
+  ;; Locally compiled or reloaded modules always take precedence over
+  ;; prebuilt /sys library images.
+  (define local-images
+    (If prior (publication:compiled-images (Unpin core-code))
+      (merge-images (_2 (Unpin core-code)) (_2 (bootstrap:publisher-code system)))))
   (define core-images
-    (merge-images (bootstrap:system-images system)
-      (If prior (publication:compiled-images (Unpin core-code))
-        (merge-images (_2 (Unpin core-code)) (_2 (bootstrap:publisher-code system))))))
+    (merge-images local-images (bootstrap:system-images system)))
   (define library-images
     (If (bootstrap:library? system) (bootstrap:system-images system) []))
   ;; Freeze bootstrap-owned inputs not already provided as artifacts (notably
@@ -396,9 +523,8 @@
       resolve (previous state) library-images base (local-only pinned) (map _0 own)))
     (define prepared (MountPlan.publication planned))
     (define imported (MountPlan.imports planned))
-    (Seq (print ["Mount publication" (MountSpec.name spec)
-      "compiled modules" (Sz (publication:definition-names prepared))]) 0)
-    (define code (reload:compile prepared (local-only previous-images) (_1 (Unpin core-code))))
+    (define code (compile-or-reuse staged-mounts-pin spec owners read resolve
+      (previous state) prepared imported (local-only previous-images) (_1 (Unpin core-code))))
     (define candidate
       (If (Sz (_2 code))
         (_0 (need-ok (publication:publish-local (Unpin core-pin)
@@ -556,17 +682,9 @@
     (define loaded
       (foldl (lambda (out mount)
         (define target (home (_0 mount)))
-        ;; Core replacement invalidates publication reuse even when files match.
-        (define pending
-          (If renew
-            ((tool ["source_mount" "write"]) target
-              ((tool ["myth" "sing"])
-                ((tool ["source_mount" "slot"]) (quip:IOTA-TS "snapshot"))
-                ((abi:pail-constructor core ["pails" "t"]) [""])) out)
-            out))
-        (define scanned ((tool ["source_mount" "scan"]) read-files target pending))
+        (define scanned ((tool ["source_mount" "scan"]) read-files target out))
         (define published
-          (If renew ((tool ["source_mount" "reconcile_one"]) (_0 made) target scanned)
+          (If renew ((tool ["source_mount" "reconcile_one_with"]) (_0 made) 1 target scanned)
             scanned))
         ((tool ["source_mount" "require_ready"]) [target] published))
         bound touched))
@@ -575,7 +693,8 @@
         (define binding (MountSpec.activate (spec-at out (_0 mount))))
         (If (And (Nil renew) (And (Nil (held (_0 mount))) (Sz binding)))
           (Seq (print ["Activating mount" (_0 mount)])
-            (need-ok ((hook names out binding) out))) out))
+            ((tool ["source_mount" "mark_activated"]) (home (_0 mount))
+              (need-ok ((hook names out binding) out)))) out))
         loaded touched))
     ;; Refresh runtime bindings after activation without reapplying seed data.
     (define installed
@@ -644,10 +763,13 @@
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"]) (_1 opened)
     core-images (_2 opened) terminal-hook world)))
 
+(define (prepare self system resolve slot port named terminal prior)
+  (prepare-with self system 0 resolve slot port named terminal prior))
+
 ;; given is what the launcher says of each mount at this start: its name and
 ;; the host arguments of this process.
-(define (mounted self system resolve slot port given install terminal)
-  (define built (prepare self system resolve slot port (map _0 given) terminal 0))
+(define (mounted self system staged-mounts-pin resolve slot port given install terminal)
+  (define built (prepare-with self system staged-mounts-pin resolve slot port (map _0 given) terminal 0))
   (define core (module (PreparedWorld.images built) "stdlib/runtime"))
   (define plan
     ((abi:constructor core ["eden" "launch"]) (PreparedWorld.state built)
@@ -660,17 +782,17 @@
       plan (map (lambda (pair) (grant (_0 pair) (_1 pair))) given)))
   ;; A plain row: the constructor of a declared row forces its fields, and the
   ;; runtime does not let a program force the helm's handle.
-  [server (PreparedWorld.terminal built) (PreparedWorld.images built)])
+  (SeqHost server [server (PreparedWorld.terminal built) (PreparedWorld.images built)]))
 
 (define (start-session self system resolve slot port given install)
-  (mounted self system resolve slot port given install ""))
+  (mounted self system 0 resolve slot port given install ""))
 (define (start self system resolve slot port given install)
   (RunningWorld.helm (start-session self system resolve slot port given install)))
 (define (start-terminal self system resolve slot port given install name)
-  (mounted self system resolve slot port given install name))
+  (mounted self system 0 resolve slot port given install name))
 ;; Fresh HTTP launch owns the root process after the REPL's #run handoff.
 (define (wait-stop ignored)
   (If (Le (Input 65536) 1) 0 (wait-stop 0)))
-(#export start start-session start-terminal prepare module wait-stop
+(#export mounted start start-session start-terminal prepare module wait-stop
          order describe fit
          MountHook GroveUnit MountSpec ReloadBase PreparedWorld RunningWorld)

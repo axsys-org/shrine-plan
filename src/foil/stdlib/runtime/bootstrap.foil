@@ -1,0 +1,145 @@
+~~ next
+-* '/vanes
+-* '/stdlib/json [at=json_source]
+-* '/stdlib/runtime/compiler_services
+-* '/stdlib/runtime/grove/dev
+-* '/stdlib/runtime/grove/draft
+-* '/stdlib/runtime/grove/install
+-* '/stdlib/runtime/grove/workbench
+-* '/stdlib/runtime/http_foot
+-* '/stdlib/runtime/source_mount
+
+ ' Typed mount orchestration behind a narrow Reaver compiler_port.
+ + bootstrap
+   + mount_unit
+     @ name=str folder=str manifest=str
+
+   + compiler_port
+     @ mount_ports=source_mount/ports
+       draft_ports=change_workbench/ports
+       slots=row[path]
+       inspect={\ pin[any] path ^ maybe[{* str str}]}
+       evaluate={\ maybe[pin[any]] str ^ either[str pail]}
+       activate={\ str namespace ^ either[any namespace]}
+       install={\ str path namespace ^ either[any namespace]}
+       http={\ str row[{* str nat}] namespace ^ maybe[http_foot/config]}
+
+   + mount_home
+     \ self=iota name=str
+     ^ path
+     [self 'io 'fs (source_mount/mount_key name)]
+
+   + manifest_routes
+     ' Parse declared HTTP route prefixes directly from mount.json.
+     \ manifest=str
+     ^ row[str]
+     = empty row[str]/empty
+     > {json_source/jres/ok doc=_ rest=_} (json_source/parse manifest) empty
+     > {json_source/json/arr items=_} (grove_dev/field "routes" doc) empty
+     | items.sift
+     \ item=json_source/json
+     > {json_source/json/str s=_} item ./none
+     | ./some s
+
+   + routes_declared
+     \ declared=row[str] routes=row[http_foot/route]
+     ^ bool
+     ? (not (eq routes.len declared.len)) ./false
+     = all_in
+         | routes.all
+         \ r=http_foot/route
+         | declared.any (\ p=str equal[str](r.prefix p))
+       prefixes=row[str] routes.map(\ r=http_foot/route r.prefix)
+     | and all_in (eq (row/uniq[str] prefixes).len prefixes.len)
+
+   + build_http_with
+     ' Derive and validate HTTP routes from live namespace state.
+     \ http_fn={\ str row[{* str nat}] namespace ^ maybe[http_foot/config]}
+       mounts=row[:/mount_unit] state=namespace
+     ^ http_foot/config
+     | mounts.fold http_foot/empty
+     \ cfg=http_foot/config m=:/mount_unit
+     = home     | :/mount_home state.self m.name
+       snap     | source_mount/snapshot home state
+       declared | :/manifest_routes m.manifest
+       fail     (\ ignored=nat
+                  error(pails/t(str/cat_all(["Undeclared mount routes: "
+                                             m.name]))))
+     ? (http_fn m.name snap state)
+       > ./none
+         ; (? (gt declared.len 0) (fail 0) 0)
+         cfg
+       > {./some routes=_}
+         = extra | http_foot/live_assets home m.manifest routes
+         ; (? (not (:/routes_declared declared extra.routes)) (fail 0) 0)
+         | http_foot/add_routes extra.routes cfg
+
+   + install_compiler_hand
+     \ port=:/compiler_port homes=row[path] state=namespace
+     ^ either[iota namespace]
+     = watch   (\ st=namespace grove_draft/dependencies(homes st))
+       publish (\ st=namespace
+                 grove_draft/reconcile(port.draft_ports
+                   source_mount/reconcile(port.mount_ports homes st)))
+     | publication_hand/install 'compiler watch publish state
+
+   + err_any
+     \ res=either[iota namespace]
+     ^ either[any namespace]
+     res.map_err(\ why=iota pails/q(why))
+
+   + converge_mounts
+     ' Deterministic mount convergence shared by fresh boot and reload.
+     \ port=:/compiler_port mounts=row[:/mount_unit]
+       reader={\ str ^ either[str row[fs_read/file]]}
+       reload=bool initial=namespace
+     ^ either[any namespace]
+     = comp_hand=path [initial.self 'compiler 'hands 'compiler]
+       cull_step=either[any namespace]
+         ? reload
+           | :/err_any (grove_install/change comp_hand ./cull initial)
+         | ./ok initial
+     < st0=_ cull_step
+     = preexisting
+         | mounts.sift
+         \ m=:/mount_unit
+         ? (source_mount/is_registered (:/mount_home st0.self m.name) st0)
+           (./some m.name) ./none
+       registered
+         | mounts.fold st0
+         \ st=namespace m=:/mount_unit
+         = home | :/mount_home st.self m.name
+         ? (source_mount/is_registered home st) st
+         | source_mount/register m.name m.folder m.manifest st
+       loaded
+         | mounts.fold registered
+         \ st=namespace m=:/mount_unit
+         = home      | :/mount_home st.self m.name
+           scanned   | source_mount/scan reader home st
+           published | source_mount/reconcile_one_with port.mount_ports
+                       reload home scanned
+         | source_mount/require_ready [home] published
+     < capable=_
+       | :/err_any
+         (compiler_services/install port.slots port.inspect port.evaluate
+           loaded)
+     < activated=_
+       | mounts.fold_ok capable
+       \ st=namespace m=:/mount_unit
+       ^ either[any namespace]
+       = home    | :/mount_home st.self m.name
+         already | or (source_mount/is_activated home st)
+                   (and reload (preexisting.any(\ n=str equal[str](n m.name))))
+         step=either[any namespace]
+           ? already (./ok st)
+           | port..activate(m.name st)
+       < next=_ step
+       | ./ok (source_mount/mark_activated home next)
+     < installed=_
+       | mounts.fold_ok activated
+       \ st=namespace m=:/mount_unit
+       ^ either[any namespace]
+       | port..install(m.name (:/mount_home st.self m.name) st)
+     = homes   mounts.map(\ m=:/mount_unit :/mount_home(installed.self m.name))
+       drafted | grove_draft/reconcile port.draft_ports installed
+     | :/err_any (:/install_compiler_hand port homes drafted)

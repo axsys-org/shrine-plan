@@ -216,12 +216,125 @@ if sys.platform == 'darwin':
 def copy_snapshot(source, dest):
     # PR #53 stores the committed snapshot in one native arena. Lock files
     # belong to the runtime opening the copy; cache metadata stays at source.
+    # Sources in /nix/store are 0444; ensure the copied arena is writable.
     dest.mkdir(parents=True)
     src = source / 'arena.dat'
     dst = dest / 'arena.dat'
     if _CLONEFILE is not None and _CLONEFILE(os.fsencode(src), os.fsencode(dst), 0) == 0:
+        os.chmod(dst, 0o644)
         return
-    shutil.copy2(src, dst)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o644)
+
+
+EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch']
+LIBRARY_SYSTEM_ROOTS = ['sys/slots', 'sys/types', 'sys/shrine']
+LIBRARY_KERNEL = ['stdlib/runtime']
+NIX_ARENA_ENV = {
+    'boot-arena': 'SHRINE_BOOT_ARENA',
+    'compiler-arena': 'SHRINE_COMPILER_ARENA',
+    'eden-modules-arena': 'SHRINE_EDEN_MODULES_ARENA',
+    'core-library-arena': 'SHRINE_CORE_LIBRARY_ARENA',
+}
+
+
+def foil_closure(roots, foil_root=None, extra_modules=None):
+    """Transitive Foil module closure as sorted (module_name, Path) pairs."""
+    import foil_layers
+    foil_root = Path(foil_root) if foil_root is not None else ROOT / 'src/foil'
+    extra = {name: Path(path) for name, path in (extra_modules or {}).items()}
+    seen = {}
+    pending = list(LIBRARY_SYSTEM_ROOTS) + list(roots)
+    while pending:
+        mod = pending.pop()
+        if mod in seen:
+            continue
+        path = extra.get(mod)
+        if path is None:
+            candidate = foil_root / (mod + '.foil')
+            if candidate.is_file():
+                path = candidate
+        if path is None or not path.is_file():
+            continue
+        seen[mod] = path
+        for dep, _ in foil_layers.imports(path.read_text()):
+            if dep not in seen:
+                pending.append(dep)
+    return sorted(seen.items())
+
+
+def _validate_nix_arena(out, wisp, expected_warmup=None):
+    out = Path(out)
+    if not (out / 'arena.dat').is_file() or not (out / 'wisp-path').is_file():
+        return None
+    try:
+        built_wisp = Path((out / 'wisp-path').read_text().strip()).resolve()
+        actual_wisp = Path(wisp).resolve()
+    except OSError:
+        return None
+    if built_wisp != actual_wisp:
+        return None
+    if expected_warmup is not None:
+        if not (out / 'warmup').is_file():
+            return None
+        if (out / 'warmup').read_text().strip() != str(expected_warmup):
+            return None
+    return out
+
+
+def nix_arena(attr, wisp, timeout, expected_warmup=None):
+    """Resolve a pre-built Nix arena derivation if enabled and matching wisp."""
+    if os.environ.get('SHRINE_NIX_CACHE', '1') == '0':
+        return None
+    env_var = NIX_ARENA_ENV.get(attr)
+    if env_var and os.environ.get(env_var):
+        return _validate_nix_arena(os.environ[env_var], wisp, expected_warmup)
+    if not (ROOT / 'flake.nix').is_file() or not (ROOT / 'flake.lock').is_file():
+        return None
+    if not Path(wisp).is_file():
+        return None
+    nix = shutil.which('nix')
+    if not nix:
+        return None
+    roots_dir = ROOT / '.check/nix-roots'
+    roots_dir.mkdir(parents=True, exist_ok=True)
+    gc_link = roots_dir / attr
+    cmd = [
+        nix, '--extra-experimental-features', 'nix-command flakes',
+        'build', '--no-update-lock-file', '--print-out-paths',
+        '--out-link', str(gc_link),
+        f'path:{ROOT}#{attr}',
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f'Nix arena {attr} unavailable ({error}); falling back to local staging',
+              file=sys.stderr, flush=True)
+        return None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+        print(f'Nix arena {attr} build failed; falling back to local staging: '
+              + ' | '.join(detail), file=sys.stderr, flush=True)
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    return _validate_nix_arena(lines[-1], wisp, expected_warmup)
+
+
+def _adopt_nix_arena(nix_out, template, metadata, cache):
+    directory = Path(tempfile.mkdtemp(prefix='adopt-', dir=cache))
+    try:
+        prepared = directory / 'snap'
+        copy_snapshot(nix_out, prepared)
+        for name, content in metadata.items():
+            (prepared / name).write_text(content)
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    return template
 
 
 def compiler_key(wisp, source=None):
@@ -240,6 +353,58 @@ def compiler_key(wisp, source=None):
     return 'compiler-sovereign-v3-' + digest(inputs)
 
 
+def modules_key(base_key, modules, extra=''):
+    files = [ROOT / 'src/reaver' / (m + '.rvr') for m in reaver_closure(modules)
+             if (ROOT / 'src/reaver' / (m + '.rvr')).exists()]
+    return hashlib.sha256((base_key + '\n' + ' '.join(modules) + '\n'
+                           + digest(files) + '\n' + extra).encode()).hexdigest()[:16]
+
+
+def library_key(base_key, mounts, warmup='1000'):
+    modules = [(module, Path(path)) for _, bag in mounts for module, path in sorted(bag.items())]
+    extra = {module: path for module, path in modules}
+    closure = foil_closure(LIBRARY_KERNEL + [module for module, _ in modules],
+                           ROOT / 'src/foil', extra)
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    described = hashlib.sha256(b'library-v2\0')
+    described.update((base_key + '\n' + str(effective_warmup) + '\n').encode())
+    manifest = ROOT / 'src/foil/modules.tsv'
+    described.update(b'modules.tsv\0' + manifest.read_bytes() + b'\0')
+    for module, path in closure:
+        described.update(module.encode() + b'\0' + path.read_bytes() + b'\0')
+    return described.hexdigest()[:16]
+
+
+def mount_layer_key(base_key, number, mounts, warmup='1000'):
+    modules = [(module, Path(path)) for _, bag in mounts for module, path in sorted(bag.items())]
+    extra = {module: path for module, path in modules}
+    core_mods = {m for m, _ in foil_closure(LIBRARY_KERNEL, ROOT / 'src/foil')}
+    closure = [(m, p) for m, p in foil_closure([m for m, _ in modules], ROOT / 'src/foil', extra)
+               if m not in core_mods]
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    described = hashlib.sha256(b'mount-layer-v1\0')
+    described.update((base_key + '\n' + str(number) + '\n' + str(effective_warmup) + '\n').encode())
+    manifest = ROOT / 'src/foil/modules.tsv'
+    described.update(b'modules.tsv\0' + manifest.read_bytes() + b'\0')
+    for module in sorted(extra):
+        described.update(b'root\0' + module.encode() + b'\0')
+    for module, path in closure:
+        described.update(module.encode() + b'\0' + path.read_bytes() + b'\0')
+    return described.hexdigest()[:16]
+
+
+def system_key(base_key, number, warmup='1000'):
+    closure = foil_closure(LIBRARY_KERNEL, ROOT / 'src/foil')
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    described = hashlib.sha256(b'system-v2\0')
+    described.update((base_key + '\n' + str(number) + '\n' + str(effective_warmup) + '\n').encode())
+    manifest = ROOT / 'src/foil/modules.tsv'
+    described.update(b'modules.tsv\0' + manifest.read_bytes() + b'\0')
+    for module, path in closure:
+        described.update(module.encode() + b'\0' + path.read_bytes() + b'\0')
+    return described.hexdigest()[:16]
+
+
 def stage(wisp, fresh, timeout):
     cache = ROOT / '.check'
     cache.mkdir(exist_ok=True)
@@ -251,6 +416,12 @@ def stage(wisp, fresh, timeout):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (template / 'ready').exists() and (template / 'arena.dat').is_file() and not fresh:
             return template
+        if not fresh:
+            nix_out = nix_arena('compiler-arena', wisp, timeout)
+            if nix_out is not None and key == compiler_key(wisp):
+                print(f'Using Nix compiler-arena: {nix_out}', flush=True)
+                return _adopt_nix_arena(nix_out, template,
+                                        dict(planhash=planhash, ready=key), cache)
         directory = Path(tempfile.mkdtemp(prefix='stage-', dir=cache))
         print(f'Staging {key}: {directory}', flush=True)
         boot_files = [ROOT / 'src/reaver' / (m + '.rvr')
@@ -298,11 +469,22 @@ def stage_modules(wisp, base, modules, timeout, extra=''):
     are compiled once for a checkout and a runtime, and a world starts from the result. `extra` is source
     the template's session runs after the binds (a name a later session expects to find defined)."""
     cache = ROOT / '.check'
-    files = [ROOT / 'src/reaver' / (m + '.rvr') for m in reaver_closure(modules)
-             if (ROOT / 'src/reaver' / (m + '.rvr')).exists()]
-    key = hashlib.sha256(((base / 'ready').read_text() + '\n' + ' '.join(modules) + '\n'
-                          + digest(files) + '\n' + extra).encode()).hexdigest()[:16]
+    cache.mkdir(exist_ok=True)
+    base_key = (base / 'ready').read_text() if base is not None else compiler_key(wisp)
+    key = modules_key(base_key, modules, extra)
     template = cache / ('template-modules-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        if (list(modules) == EDEN_STAGE_MODULES and extra == ''
+                and base_key == compiler_key(wisp)):
+            nix_out = nix_arena('eden-modules-arena', wisp, timeout)
+            if nix_out is not None and key == modules_key(compiler_key(wisp), modules, extra):
+                print(f'Using Nix eden-modules-arena: {nix_out}', flush=True)
+                return _adopt_nix_arena(nix_out, template, dict(ready=key), cache)
+    if base is None:
+        base = stage(wisp, False, timeout)
     with (cache / 'stage.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (template / 'ready').exists() and (template / 'arena.dat').is_file():
@@ -325,9 +507,6 @@ def stage_modules(wisp, base, modules, timeout, extra=''):
     return template
 
 
-LIBRARY_KERNEL = ['stdlib/runtime']
-
-
 def stage_library(wisp, base, mounts, timeout, warmup='1000'):
     """A world template that also holds the library: the kernel and these mounts' modules, compiled once.
 
@@ -337,17 +516,28 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
     authority (foil-bootstrap.rvr: build-library), from the sources of this checkout, and kept in a
     template beside the compiler's. A world started from it takes the library as its trusted publication
     and compiles only what does depend on its name and what it reads differently. `mounts` are (name,
-    {module: path}) pairs. Keyed by the kernel's sources, the mounts' module sources and the template it
-    is built on; built on the compiler under the tier worlds run."""
+    {module: path}) pairs. Keyed by the transitive Foil closure of the kernel and mounts' modules and the
+    template it is built on; built on the compiler under the tier worlds run."""
     cache = ROOT / '.check'
-    kernel = sorted((ROOT / 'src/foil').rglob('*.foil')) + [ROOT / 'src/foil/modules.tsv']
+    cache.mkdir(exist_ok=True)
     modules = [(module, Path(path)) for _, bag in mounts for module, path in sorted(bag.items())]
-    described = hashlib.sha256()
-    described.update(((base / 'ready').read_text() + '\n' + digest(kernel) + '\n').encode())
-    for module, path in modules:
-        described.update(module.encode() + b'\0' + path.read_bytes() + b'\0')
-    key = described.hexdigest()[:16]
+    eden_base_key = modules_key(compiler_key(wisp), EDEN_STAGE_MODULES)
+    base_key = (base / 'ready').read_text() if base is not None else eden_base_key
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    key = library_key(base_key, mounts, warmup)
     template = cache / ('template-library-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        if not modules and base_key == eden_base_key:
+            nix_out = nix_arena('core-library-arena', wisp, timeout,
+                                expected_warmup=effective_warmup)
+            if nix_out is not None and key == library_key(eden_base_key, mounts, warmup):
+                print(f'Using Nix core-library-arena: {nix_out}', flush=True)
+                return _adopt_nix_arena(nix_out, template, dict(ready=key), cache)
+    if base is None:
+        base = stage_modules(wisp, None, EDEN_STAGE_MODULES, timeout)
     with (cache / 'stage.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (template / 'ready').exists() and (template / 'arena.dat').is_file():
@@ -369,11 +559,139 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
                   '(print "TEST-RUN-DONE")\n')
         code, complete, seconds = run_process(
             [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
-            dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', warmup)))
+            dict(os.environ, PL_CODE_WARMUP=effective_warmup))
         log = (directory / 'out.log').read_text(errors='replace')
         if not verdict(log, code, complete)[0] or not re.search(r'^\((?:0\s+)?"LIBRARY-STAGED"', log, re.M):
             raise RuntimeError(f'staging the library failed: {directory}/out.log')
         print(f'Library staged in {seconds:.0f} s', flush=True)
+        prepared = directory / 'snap'
+        (prepared / 'ready').write_text(key)
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+        shutil.rmtree(directory, ignore_errors=True)
+    return template
+
+
+def stage_mount_layer(wisp, base, number, mounts, timeout, warmup='1000'):
+    """Incrementally layer mount Foil modules on top of the core library arena.
+
+    Keeps the core /sys library (stdlib/runtime) immutable and Nix-cacheable while
+    compiling only mount modules (and any non-core dependencies) under /<number>/lib.
+    When a prior mount layer exists for the same (core_library, node), seeds from it
+    so foil-incremental recompiles only the edited or newly added mount modules.
+    """
+    modules = [(module, Path(path)) for _, bag in mounts for module, path in sorted(bag.items())]
+    if base is None:
+        base = stage_library(wisp, None, [], timeout, warmup)
+    if not modules:
+        return base
+    cache = ROOT / '.check'
+    cache.mkdir(exist_ok=True)
+    base_key = (base / 'ready').read_text()
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    key = mount_layer_key(base_key, number, mounts, warmup)
+    template = cache / ('template-mounts-' + key)
+    seed_pointer = cache / f'mounts-latest-{base_key}-{number}.txt'
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        seed_snap = base
+        prior_expr = '[]'
+        if seed_pointer.is_file():
+            prior_name = seed_pointer.read_text().strip()
+            prior_tpl = cache / prior_name
+            if ((prior_tpl / 'ready').exists()
+                    and (prior_tpl / 'arena.dat').is_file()
+                    and (prior_tpl / 'has-staged-mounts').is_file()):
+                seed_snap = prior_tpl
+                prior_expr = 'staged_mounts'
+        directory = Path(tempfile.mkdtemp(prefix='stage-mounts-', dir=cache))
+        print(f'Staging mount layer {key}: {directory}', flush=True)
+        shutil.copytree(ROOT / 'src', directory / 'src')
+        for module, path in modules:
+            target = directory / 'src/foil' / (module + '.foil')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+        copy_snapshot(seed_snap, directory / 'snap')
+        names = ' '.join(rvr_string(module) for module, _ in modules)
+        source = (
+            '(#bind mount_tier (#module plangrm))\n(Install mount_tier:compileP6)\n'
+            '(#bind mount_bootstrap (#module foil-bootstrap))\n'
+            '(#bind mount_source (#module foil-source))\n'
+            '(#bind mount_quip (#module quip))\n'
+            '(#bind mount_std (#module std))\n(#import mount_std)\n'
+            f'(define (_mount_resolve name) (Weld [["x" {number}] ["ts" "lib"]] (mount_source:module-segments name)))\n'
+            f'(define staged_mounts (mount_bootstrap:build-mount-layer (mount_quip:IOTA-X {number}) staged_library _mount_resolve {prior_expr} [{names}]))\n'
+            '(print "TEST-RUN-DONE")\n'
+        )
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
+            dict(os.environ, PL_CODE_WARMUP=effective_warmup))
+        log = (directory / 'out.log').read_text(errors='replace')
+        match = re.search(r'^\((?:0\s+)?"MOUNT-LAYER-STAGED"\s+([0-9]+)\s+([0-9]+)\)', log, re.M)
+        if not verdict(log, code, complete)[0] or not match:
+            raise RuntimeError(f'staging mount layer failed: {directory}/out.log')
+        print(f'Mount layer staged in {seconds:.1f}s '
+              f'({match.group(1)} compiled, {match.group(2)} staged)', flush=True)
+        prepared = directory / 'snap'
+        (prepared / 'ready').write_text(key)
+        (prepared / 'has-staged-mounts').write_text('1\n')
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+        tmp_ptr = seed_pointer.with_suffix('.tmp')
+        tmp_ptr.write_text(template.name + '\n')
+        tmp_ptr.replace(seed_pointer)
+        shutil.rmtree(directory, ignore_errors=True)
+    return template
+
+
+def stage_system(wisp, base, number, timeout, warmup='1000'):
+    """A cached world template holding build-system for local/reloadable runtime worlds.
+
+    Used when --wire-port or EDEN_LIBRARY=world keeps stdlib/runtime under /<self>/lib
+    so live core reload preserves nominal type identity without recompiling build-system
+    from scratch on every launch.
+    """
+    cache = ROOT / '.check'
+    cache.mkdir(exist_ok=True)
+    eden_base_key = modules_key(compiler_key(wisp), EDEN_STAGE_MODULES)
+    base_key = (base / 'ready').read_text() if base is not None else eden_base_key
+    effective_warmup = os.environ.get('PL_CODE_WARMUP', warmup)
+    key = system_key(base_key, number, warmup)
+    template = cache / ('template-system-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+    if base is None:
+        base = stage_modules(wisp, None, EDEN_STAGE_MODULES, timeout)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        directory = Path(tempfile.mkdtemp(prefix='stage-sys-', dir=cache))
+        print(f'Staging system {key}: {directory}', flush=True)
+        shutil.copytree(ROOT / 'src', directory / 'src')
+        copy_snapshot(base, directory / 'snap')
+        source = ('(#bind sys_tier (#module plangrm))\n(Install sys_tier:compileP6)\n'
+                  '(#bind sys_eden (#module eden))\n(#bind sys_bootstrap (#module foil-bootstrap))\n'
+                  '(#bind sys_source (#module foil-source))\n(#bind sys_quip (#module quip))\n'
+                  '(#bind sys_std (#module std))\n(#import sys_std)\n'
+                  f'(define (_sys_resolve name) (Weld [["x" {number}] ["ts" "lib"]] (sys_source:module-segments name)))\n'
+                  f'(define _sys_slot [(sys_quip:IOTA-X {number}) (sys_quip:IOTA-TS "compiler") (sys_quip:IOTA-TS "artifact")])\n'
+                  '(define staged_system (sys_bootstrap:build-system (Pin sys_eden:start) _sys_resolve _sys_slot))\n'
+                  '(print ["SYSTEM-STAGED" (Sz (sys_bootstrap:system-images staged_system))])\n'
+                  '(print "TEST-RUN-DONE")\n')
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
+            dict(os.environ, PL_CODE_WARMUP=effective_warmup))
+        log = (directory / 'out.log').read_text(errors='replace')
+        if not verdict(log, code, complete)[0] or not re.search(r'^\((?:0\s+)?"SYSTEM-STAGED"', log, re.M):
+            raise RuntimeError(f'staging the system failed: {directory}/out.log')
+        print(f'System staged in {seconds:.0f} s', flush=True)
         prepared = directory / 'snap'
         (prepared / 'ready').write_text(key)
         if template.exists():
@@ -390,8 +708,9 @@ def rvr_string(value):
 
 def copy_template(source, dest):
     # Workers copy the immutable compiler template under its publication lock.
-    if source.name.startswith('template-'):
-        with (source.resolve().parent / 'stage.lock').open('r') as lock:
+    lock_path = source.resolve().parent / 'stage.lock'
+    if source.name.startswith('template-') and lock_path.exists():
+        with lock_path.open('r') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             copy_snapshot(source, dest)
     else:

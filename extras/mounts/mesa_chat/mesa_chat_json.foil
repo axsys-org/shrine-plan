@@ -1,0 +1,138 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+-* '/mesa_peers
+-* '/mesa_chat_core
+
+ ' JSON wire codec for Mesa Chat HTTP endpoints.
+ ' Separated from mesa_chat_core (business logic) and mesa_peers
+ ' (Mesa-generic peer protocol) so conversion stays isolated at the
+ ' HTTP boundary.
+
+ + mesa_chat_json
+   ' --- Incoming request decoding ---
+
+   + add_peer_input
+     @ admission=mesa_peers/admission_req alias=str
+
+   + parse_add_peer
+     \ kvs=row[jkv]
+     ^ either[str :/add_peer_input]
+     > {./some peer=_} (mesa_peers/parse_peer (json/get_str "peer" kvs))
+       | ./err "valid peer id required (0x... or hex)"
+     = key_s  | json/get_str "key" kvs
+       pass_s | json/get_str "pass" kvs
+       host   (json/get_str "host" kvs).trim_ascii
+       port   | json/get_nat "port" 0 kvs
+       life   | json/get_nat "life" 1 kvs
+       rift   | json/get_nat "rift" 0 kvs
+       alias  (json/get_str "alias" kvs).trim_ascii
+       vonly  | json/get_bool "verify_only" ./false kvs
+       key_n  (mesa_peers/parse_key key_s).fall(0)
+       pass_n (mesa_peers/parse_pass pass_s).fall(0)
+       use_v  | or vonly (and (eq key_n 0) (gt pass_n 0))
+     ? (and use_v (eq pass_n 0))
+       | ./err "groundwire verify requires a valid hex pass"
+     ? (and (not use_v) (eq key_n 0))
+       | ./err "valid 32-byte key (hex or bar decimal) required"
+     ? (and (not use_v) (or (eq host.len 0) (eq port 0)))
+       | ./err "host and port required for direct peer card"
+     ? (gt alias.len 64) (./err "alias exceeds 64 bytes")
+     = req
+       | mesa_peers/admission_req peer key_n host port life rift pass_n
+         use_v
+     | ./ok (:/add_peer_input req alias)
+
+   ' --- Outgoing domain-to-JSON encoding ---
+
+   + msg_to_json
+     \ m=mesa_chat/chat_msg
+     ^ json
+     | json/obj
+       [(json/kv_str "id" m.id) (json/kv_str "from" m.from)
+        (json/kv_bool "mine" m.mine) (json/kv_nat "ts" m.ts)
+        (json/kv_nat "seq" m.seq) (json/kv_str "body" m.body)
+        (json/kv_str "reply" m.reply)]
+
+   + self_to_json
+     \ s=mesa_peers/self_status prof=mesa_chat/chat_profile
+     ^ json
+     | json/obj
+       [(json/kv_str "id" (ns_util/show_seg s.id))
+        (json/kv_str "key_hex" (mesa_peers/bar_hex s.key))
+        (json/kv_str "key_dec" (nat/show s.key))
+        (json/kv_str "host" s.host)
+        (json/kv_nat "port" s.port)
+        (json/kv_str "domain" s.domain)
+        (json/kv_bool "managed" s.managed)
+        (json/kv_bool "ready" s.ready)
+        (json/kv_nat "btc_height" s.btc_height)
+        (json/kv_str "pass_hex" (mesa_peers/bar_hex s.pass))
+        (json/kv_str "name" prof.name)
+        (json/kv_str "bio" prof.bio)]
+
+   + peer_to_json
+     \ pt=mesa_chat/peer_thread
+     ^ json
+     = s          pt.status
+       pid        | ns_util/show_seg s.peer
+       has_m      | gt pt.msgs.len 0
+       last_t     (? has_m pt.msgs.at(pt.msgs.len.dec).ts 0)
+       last_p=str (? has_m pt.msgs.at(pt.msgs.len.dec).body "")
+     | json/obj
+       [(json/kv_str "id" pid)
+        (json/kv_str "alias" pt.meta.alias)
+        (json/kv_str "remote_name" pt.remote_profile.name)
+        (json/kv_str "remote_bio" pt.remote_profile.bio)
+        (json/kv_str "key_hex" (mesa_peers/bar_hex s.key))
+        (json/kv_str "host" s.host)
+        (json/kv_nat "port" s.port)
+        (json/kv_nat "life" s.life)
+        (json/kv_nat "rift" s.rift)
+        (json/kv_bool "withdrawn" s.withdrawn)
+        (json/kv_bool "barred" s.barred)
+        (json/kv_str "status" s.status)
+        (json/kv_str "cause" s.cause)
+        (json/kv_nat "head" s.head)
+        (json/kv_nat "tip_height" s.tip_height)
+        (json/kv_nat "last_read" pt.meta.last_read)
+        (json/kv_nat "unread" pt.unread)
+        (json/kv_nat "last_ts" last_t)
+        (json/kv_str "last_preview" last_p)
+        (json/kv_nat "msg_count" pt.msgs.len)]
+
+   + peer_msgs_kv
+     \ pt=mesa_chat/peer_thread
+     ^ jkv
+     = pid | ns_util/show_seg pt.status.peer
+     | jkv pid (json/arr (pt.msgs.map :/msg_to_json))
+
+   + knock_to_json
+     \ k=mesa_peers/knock_info
+     ^ json
+     | json/obj
+       [(json/kv_str "id" (ns_util/show_seg k.peer))
+        (json/kv_str "key_hex" (mesa_peers/bar_hex k.key))
+        (json/kv_str "key_dec" (nat/show k.key))
+        (json/kv_str "host" k.host)
+        (json/kv_nat "port" k.port)
+        (json/kv_nat "life" k.life)
+        (json/kv_str "pass_hex" (mesa_peers/bar_hex k.pass))]
+
+   + snapshot_to_json
+     \ snap=mesa_chat/chat_snapshot
+     ^ str
+     = doc
+       | json/obj
+         [(json/kv_str "epoch" snap.epoch)
+          (jkv "self" (:/self_to_json snap.self snap.own_profile))
+          (jkv "peers" (json/arr (snap.peers.map :/peer_to_json)))
+          (jkv "knocks" (json/arr (snap.knocks.map :/knock_to_json)))
+          (jkv "messages" (json/obj (snap.peers.map :/peer_msgs_kv)))]
+     | json_mod/show doc
+
+   + state_json
+     \ state=namespace
+     ^ str
+     | :/snapshot_to_json (mesa_chat/read_snapshot state)

@@ -1,28 +1,15 @@
 ~~ next
 -* '/vanes
 -* '/stdlib/runtime/tape
--* '/stdlib/json [at=json_source]
 -* '/stdlib/runtime/grove/dev
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/presentation/show
 -* '/stdlib/runtime/reads/assets
+-* '/stdlib/json [at=json_source]
 
- ' --- source_mount ---
-
- ' A source scan is retained even when its publication fails.
- ' A scan and a publication have separate clocks. reconcile_one ignores
- ' stale completions and compares files and imported compiler artifacts
- ' with the last successful input. Unchanged input can reuse the
- ' publication. If compilation fails, the newer scan reports its
- ' diagnostic while readers still see the previous assets and compiled
- ' output. Follow the failed and fixed states in
- ' tests/source_mount.foil.
-
+ ' Source mount ingestion, reconciliation, and declarative hand seating.
  + source_mount
-   ' Scan progress and published output can disagree. Inspect status_at
-   ' for the last attempt; use the publication field to identify the
-   ' last successful output. See reconcile_one for the failure path.
    + failure
      @ message=str cause=any
    + spec
@@ -30,10 +17,9 @@
    + status
      @ epoch=nat ready=bool message=str publication=nat
    + ports
-     ' The installed compiler supplies import identities; scanners
-     ' supply files.
      @ imports={\ path namespace ^ any}
        publish={\ path namespace ^ either[pail namespace]}
+
    + slot
      \ name=iota
      ^ path
@@ -46,14 +32,12 @@
    + record
      \ home=path state=namespace
      ^ myth
-     = tree | sovereign_peek_value home state
-     tree.fil.fall(myth/new)
+     (sovereign_peek_value home state).fil.fall(myth/new)
    + write
      \ home=path record=myth state=namespace
      ^ namespace
-     = res | grove_install/change home (writ/poke record) state
-     > {./ok next=_} res
-       | source_mount/crash state "Mount record write rejected"
+     > {./ok next=_} (grove_install/change home (writ/poke record) state)
+       | :/crash state "Mount record write rejected"
      next
    + current
      \ home=path state=namespace
@@ -68,26 +52,23 @@
      | tape/images ref state
 
    + snapshot
-     ' Missing files stay in history but never enter compiler input.
+     ' Current non-missing source files for a mount as (name, bar) pairs.
      \ home=path state=namespace
      ^ row[{* str nat}]
-     = empty  row[{* str nat}]/empty
-       record | source_mount/record home state
-     > {./some held=_} record.get(bond/res) empty
+     = empty row[{* str nat}]/empty
+     > {./some held=_} (:/record home state).get(bond/res) empty
      > report=fs/report held empty
      = tree
        | report.known.fold (axal/empty[nat])
        \ out=_ name=_
        ? report.missing.has(name) out
        = seg=iota ($ta name)
-         pax      report.target.snoc(seg)
-         item     | source_mount/record pax state
+         item     | :/record report.target.snoc(seg) state
          key=path [seg]
-         val      item.nat_at(bond/content 0)
-       out.put(key val)
+       out.put(key item.nat_at(bond/content 0))
      | tree.tap.map
-     \ {* key=_ bytes=_}
-     (* (str/from_atom (quip_val key.at(0))) bytes)
+     \ {* key=_ bytes=_} (* (str/from_atom (quip_val key.at(0))) bytes)
+
    + declaration
      ' A host hook and unresolved names belong to the directory adapter.
      ' Only the resolved safe references enter the tape's import list.
@@ -130,97 +111,117 @@
 
    + status_at
      \ home=path state=namespace
-     ^ source_mount/status
-     = rec   | source_mount/record home state
-       slot  | source_mount/slot 'status
-       found rec.get(slot).then(source_mount/status/try_from_pail)
-       dflt  | source_mount/status 0 ./false "Not scanned" 0
-     found.fall(dflt)
+     ^ :/status
+     = raw (:/record home state).get(:/slot('status))
+     raw.then(:/status/try_from_pail).fall(
+       :/status(0 ./false "Not scanned" 0))
+
    + status_record
-     \ status=source_mount/status
+     \ status=:/status
      ^ myth
-     = s_st    | source_mount/slot 'status
-       s_ep    | source_mount/slot 'epoch
-       s_rdy   | source_mount/slot 'ready
-       s_msg   | source_mount/slot 'message
-       s_pub   | source_mount/slot 'publication
-       rdy_n   (? status.ready 1 0)
-       r0=myth | myth/sing s_st status
-       r1=myth r0.put(s_ep pails/n(status.epoch))
-       r2=myth r1.put(s_rdy pails/n(rdy_n))
-       r3=myth r2.put(s_msg pails/t(status.message))
-     r3.put(s_pub pails/n(status.publication))
+     | myth/of
+       [(* (:/slot 'status) status)
+        (* (:/slot 'epoch) (pails/n status.epoch))
+        (* (:/slot 'ready) (pails/n (? status.ready 1 0)))
+        (* (:/slot 'message) (pails/t status.message))
+        (* (:/slot 'publication) (pails/n status.publication))]
+
    + code_matches
      \ slot=maybe[pail] target=any
      ^ bool
-     = hit (\ c=pails/code equal(c.v target))
-     slot.then(pails/code/try_from_pail).run(hit).fall(./false)
+     = c slot.then(pails/code/try_from_pail)
+     c.run(\ x=pails/code equal(x.v target)).fall(./false)
+
+   + manifest_from_files
+     \ files=row[{* str nat}] fallback=str
+     ^ str
+     = hits files.keep(\ {* name=_ _} equal[str](name "mount.json"))
+     ? (eq hits.len 0) fallback
+     = {* _ bytes=_} hits.at(0)
+     | bar/to_str bytes
+
    + reconcile_update
-     \ home=path record=myth prior=source_mount/status
-       report=fs/report files=row[{* str nat}] imported=any
-       fingerprint=any same=bool result=either[pail namespace]
-       state=namespace
+     \ home=path record=myth prior=:/status report=fs/report
+       files=row[{* str nat}] imported=any fingerprint=any same=bool
+       result=either[pail namespace] state=namespace
      ^ namespace
-     = next    result.fall(state)
-       fresh   | and result.is_ok (not same)
-       pub     (? fresh next.local.top prior.publication)
-       err=str "Publication failed; inspect diagnostic"
-       msg=str (? result.is_ok "Published" err)
-       status  | source_mount/status report.epoch result.is_ok msg pub
-     ' Remember attempted imports even on failure: retry only after a
-     ' new scan or dependency change, retaining the last successful
-     ' publication.
-     = s_imp   | source_mount/slot 'imports
-       s_snap  | source_mount/slot 'snapshot
-       s_diag  | source_mount/slot 'diagnostic
-       s_text  | source_mount/slot 'diagnostic_text
-       base    | source_mount/status_record status
-       u0=myth base.put(s_imp pails/code(imported))
-     = update=myth
-       ? result
-         > {./ok _}
-           = meta    record.txt_at(grove_dev/metadata_slot)
-             assets  | mount_assets/publish meta files
-             u1=myth u0.put(s_snap pails/code(fingerprint))
-             u2=myth u1.put(mount_assets/slot assets)
-             u3=myth u2.put(s_diag pails/t(""))
-           u3.put(s_text pails/t(""))
-         > {./err why=_}
-           = txt     | str/from_atom (show/pail why)
-             u1=myth u0.put(s_diag why)
-           u1.put(s_text pails/t(txt))
-     | source_mount/write home update next
-   + reconcile_one
-     \ ports=source_mount/ports home=path state=namespace
+     = meta | :/manifest_from_files files
+              record.txt_at(grove_dev/metadata_slot)
+       res1=either[pail namespace]
+         ? result
+           > {./err why=_} (./err why)
+           > {./ok candidate=_}
+             | (:/seat_hands meta candidate).map_err(
+                 \ why=iota pails/q(why))
+       next   res1.fall(state)
+       pub    (? (and res1.is_ok (not same))
+                next.local.top prior.publication)
+       msg=str (? res1.is_ok "Published"
+                 "Publication failed; inspect diagnostic")
+       status | :/status report.epoch res1.is_ok msg pub
+       u0     (:/status_record status).put(
+                :/slot('imports) pails/code(imported))
+       update=myth
+         ? res1
+           > {./ok _}
+             u0.gas(
+               [(* (:/slot 'snapshot) (pails/code fingerprint))
+                (* mount_assets/slot (mount_assets/publish meta files))
+                (* grove_dev/metadata_slot (pails/t meta))
+                (* (:/slot 'diagnostic) (pails/t ""))
+                (* (:/slot 'diagnostic_text) (pails/t ""))])
+           > {./err why=_}
+             u0.gas(
+               [(* (:/slot 'diagnostic) why)
+                (* (:/slot 'diagnostic_text)
+                   (pails/t (str/from_atom (show/pail why))))])
+     | :/write home update next
+
+   + is_registered
+     \ home=path state=namespace
+     ^ bool
+     (:/record home state).has_at(:/slot('spec))
+   + is_activated
+     \ home=path state=namespace
+     ^ bool
+     (:/record home state).bool_at(:/slot('activated) ./false)
+   + mark_activated
+     \ home=path state=namespace
      ^ namespace
-     = record | source_mount/record home state
-       prior  | source_mount/status_at home state
+     ? (:/is_activated home state) state
+     | :/write home (myth/sing (:/slot 'activated) (pails/b ./true)) state
+
+   + reconcile_one_with
+     \ ports=:/ports force=bool home=path state=namespace
+     ^ namespace
+     = record | :/record home state
+       prior  | :/status_at home state
      > {./some held=_} record.get(bond/res) state
      ? held
        > failure=fs/failure
          ? (not (gt failure.epoch prior.epoch)) state
-         = status
-           | source_mount/status failure.epoch ./false
-             failure.reason prior.publication
-         = rec | source_mount/status_record status
-         | source_mount/write home rec state
+         = st | :/status failure.epoch ./false failure.reason
+                prior.publication
+         | :/write home (:/status_record st) state
      > report=fs/report held state
      ? (lt report.epoch prior.epoch) state
-     = s_imp    | source_mount/slot 'imports
-       imported | pin ports..imports(home state)
-       prev_imp record.get(s_imp)
-       same_imp | source_mount/code_matches prev_imp imported
-     ? (and (eq report.epoch prior.epoch) same_imp) state
-     = files   | source_mount/snapshot home state
-       fp      | pin (* files imported)
-       s_snap  | source_mount/slot 'snapshot
-       prev_sn record.get(s_snap)
-       same    | source_mount/code_matches prev_sn fp
-     = result=either[pail namespace]
-       ? same (./ok state)
-       ports..publish(home state)
-     | source_mount/reconcile_update home record prior report files
-       imported fp same result state
+     = imported | pin ports..imports(home state)
+       same_imp | :/code_matches record.get(:/slot('imports)) imported
+     ? (and (not force) (and (eq report.epoch prior.epoch) same_imp)) state
+     = files | :/snapshot home state
+       fp    | pin (* files imported)
+       same  | and (not force)
+               (:/code_matches record.get(:/slot('snapshot)) fp)
+       res=either[pail namespace]
+         ? same (./ok state)
+         ports..publish(home state)
+     | :/reconcile_update home record prior report files imported fp
+       same res state
+
+   + reconcile_one
+     \ ports=:/ports home=path state=namespace
+     ^ namespace
+     | :/reconcile_one_with ports ./false home state
    + reconcile
      \ ports=source_mount/ports homes=row[path] state=namespace
      ^ namespace
@@ -239,17 +240,16 @@
    + rescan
      \ ignored=myth current=myth
      ^ myth
-     = next | pails/n current.nat_at(bond/epoch 0).inc
-     current.put(bond/epoch next).put(bond/pending pails/b(./true))
+     current.gas(
+       [(* bond/epoch (pails/n current.nat_at(bond/epoch 0).inc))
+        (* bond/pending (pails/b ./true))])
+
    + mount_key
-     ' Mount names may contain hyphens, which are bare text rather than
-     ' symbols.
      \ name=str
      ^ iota
-     = raw | str/cat_all ["/" name]
-     > {./some parts=_} (path_parse raw) ($ta name)
-     ? (eq parts.len 1) parts.at(0)
-     | $ta name
+     > {./some parts=_} (path_parse (str/cat_all ["/" name])) ($ta name)
+     ? (eq parts.len 1) parts.at(0) ($ta name)
+
    + manifest
      ' The descriptor text that the world holds for a mount. It is empty
      ' when the world does not hold the mount.
@@ -269,60 +269,161 @@
        u1=myth   u0.put(grove_dev/metadata_slot pails/t(manifest))
      | source_mount/write home u1 state
    + register
-     ' Create ingestion records without reading or publishing source.
+     ' Create ingestion records for a mount without scanning or compiling.
      \ name=str folder=str manifest=str state=namespace
      ^ namespace
-     = home=path   [state.self 'io 'fs (source_mount/mount_key name)]
-       target      home.snoc('source)
-       kfs=path    [state.self 'kook 'fs]
-       exts        | fs/extensions (mop/empty)
-       base=myth   | fs/cfg folder target exts kfs
-       spec        | source_mount/spec name manifest
-       s_spec      | source_mount/slot 'spec
-       c0=myth     base.put(s_spec spec)
-       cfg=myth    c0.put(grove_dev/metadata_slot pails/t(manifest))
+     = home=path [state.self 'io 'fs (:/mount_key name)]
+       kfs=path  [state.self 'kook 'fs]
+       base=myth | fs/cfg folder home.snoc('source)
+                   (fs/extensions mop/empty) kfs
+       cfg=myth  base.gas(
+                   [(* (:/slot 'spec) (:/spec name manifest))
+                    (* grove_dev/metadata_slot (pails/t manifest))])
      > {./ok ready=_} (grove_install/change home (writ/make cfg) state)
-       | source_mount/crash state "Mount installation rejected"
-     = no_in    row[{* slot=path ty=nat}]/empty
-       desc=str "Request a fresh source scan"
-       body     | op 'rescan 'host no_in 'scan desc source_mount/rescan
-       oper     | myth/sing system_vocabulary/op body
-       op_p     home.weld('/op/rescan)
-     = op_err=str "Mount operation installation rejected"
-     > {./ok ready=_} (grove_install/change op_p (writ/make oper) ready)
-       | source_mount/crash ready op_err
+       | :/crash state "Mount installation rejected"
+     = body | op 'rescan 'host row[{* slot=path ty=nat}]/empty 'scan
+              "Request a fresh source scan" :/rescan
+       oper | myth/sing system_vocabulary/op body
+     > {./ok ready=_}
+       (grove_install/change home.weld('/op/rescan) (writ/make oper) ready)
+       | :/crash ready "Mount operation installation rejected"
      ready
+
    + admitted
      \ result={* namespace feet/reply}
      ^ namespace
      = {* state=_ reply=_} result
      > reply=feet/result/committed reply.body
-       | source_mount/crash state "Invalid bootstrap scan reply"
-     ? reply.err.is_some
-       | source_mount/crash state "Bootstrap scan rejected"
+       | :/crash state "Invalid bootstrap scan reply"
+     ? reply.err.is_some (:/crash state "Bootstrap scan rejected")
      state
+
    + scan
-     ' Admit a scan through the same protocol as the live foot, without
-     ' actors. An installed compiler hand settles publication.
-     ' Core-reload candidates leave that hand absent and reconcile
-     ' explicitly with their new compiler.
+     ' Admit one scan through the live foot protocol without actors.
      \ reader={\ str ^ either[str row[fs_read/file]]} home=path
        state=namespace
      ^ namespace
      = req     | source_control/request '/request/0 home ./true
-       handled | source_control/handle req state
-       pending | source_mount/admitted handled
-       rec     | source_mount/record home pending
-       ;result | fs_foot/read_scan reader rec
-     = root=path [state.self 'io 'fs]
-       sreq      | fs_scan/request '/request/1 home.at(3) result
-     | source_mount/admitted (fs_scan/submit root sreq pending)
+       pending | :/admitted (source_control/handle req state)
+       ;result | fs_foot/read_scan reader (:/record home pending)
+       root=path [state.self 'io 'fs]
+       sreq    | fs_scan/request '/request/1 home.at(3) result
+     | :/admitted (fs_scan/submit root sreq pending)
+
    + require_ready
      \ homes=row[path] state=namespace
      ^ namespace
-     = ok
-       | homes.all
-       \ home=path
-       (source_mount/status_at home state).ready
-     ? ok state
-     | source_mount/crash state "Initial mount publication failed"
+     ? (homes.all (\ h=path (:/status_at h state).ready)) state
+     | :/crash state "Initial mount publication failed"
+
+   + hand_path
+     \ self=iota raw=json_source/json
+     ^ maybe[path]
+     > {json_source/json/arr items=_} raw ./none
+     ? (eq items.len 0) ./none
+     = segs
+       | items.map_ok
+       \ item=json_source/json
+       > {json_source/json/str s=_} item (./err 'invalid_hand_path)
+       | ./ok (:/mount_key s)
+     > {./ok p=_} segs ./none
+     ? (eq_iota p.at(0) 'sys) (./some p)
+     = pfx=path [self]
+     | ./some pfx.weld(p)
+
+   + hand_care
+     \ raw=json_source/json
+     ^ maybe[care]
+     > {json_source/json/str s=_} raw ./none
+     ? (equal[str] s "x") (./some ./x)
+     ? (equal[str] s "y") (./some ./y)
+     ? (equal[str] s "z") (./some ./z)
+     ./none
+
+   + hand_crew
+     \ self=iota entry=json_source/json
+     ^ either[iota crew]
+     = empty=crew mop/empty
+       bad=either[iota crew] (./err 'invalid_hand_crew)
+     ? (grove_dev/field "crew" entry)
+       > ./nul (./ok empty)
+       > {json_source/json/obj kvs=_}
+         | kvs.fold_ok empty
+         \ out=crew kv=_
+         > {json_source/json/arr pair=_} kv.v bad
+         ? (ne pair.len 2) bad
+         > {./some c=_} (:/hand_care pair.at(0)) bad
+         > {./some target=_} (:/hand_path self pair.at(1)) bad
+         = key=path [(:/mount_key kv.k)]
+         | ./ok (out.put key (dep c target))
+     bad
+
+   + hand_seed
+     \ entry=json_source/json base=myth
+     ^ myth
+     > {json_source/json/obj kvs=_} (grove_dev/field "seed" entry) base
+     | kvs.fold base
+     \ out=myth kv=_
+     = slot=path [(:/mount_key kv.k)]
+     ? kv.v
+       > {json_source/json/str s=_} out.put(slot pails/t(s))
+       > {json_source/json/num neg=_ n=_}
+         ? neg out out.put(slot pails/n(n))
+       > {json_source/json/boo b=_} out.put(slot pails/b(b))
+     out
+
+   + seat_one_hand
+     \ entry=json_source/json state=namespace
+     ^ either[iota namespace]
+     > {./some target=_}
+       (:/hand_path state.self (grove_dev/field "path" entry))
+       (./err 'invalid_hand_path)
+     > {./some form_p=_}
+       (:/hand_path state.self (grove_dev/field "form" entry))
+       (./err 'invalid_hand_form)
+     < deps=_ (:/hand_crew state.self entry)
+     = fp=row[path] [form_p]
+       want_k=pail  kook(fp)
+     ? (sovereign_care_value ./x target state).fil
+       > {./some existing=_}
+         = same_limb
+             > {./some h=_} existing.get(limb_slot) ./false
+             > k=kook h ./false
+             | equal[row[path]] k.refs fp
+           same_crew | equal[crew] (existing.crew_at crew_slot) deps
+         ? (and same_limb same_crew) (./ok state)
+         > {./some kt=_} (sovereign_care_value ./x form_p state).fil
+           (./err 'kook_unknown)
+         > {./some held=_} kt.get(system_vocabulary/form)
+           (./err 'kook_unknown)
+         > f=form held (./err 'kook_bad)
+         = p0 (? same_limb myth/new (myth/sing limb_slot want_k))
+           p1 (? same_crew p0 p0.put(crew_slot crew/pail(deps)))
+           edits axal/empty[note].put(target note/poke(p1))
+         < done=_ (namespace/step edits soul/empty state)
+         = attached | newly_attached_crew state done.state done.signs
+         ? (eq attached.wyt 0) (./ok done.state)
+         = guard (\ a=namespace b=namespace ./true)
+           next
+             | (invert attached).tap.fold done.state
+             \ cur_ns=_ {* sub=_ deps=_}
+             ? (isolated_hear_step sub deps soul/empty cur_ns guard ./true)
+               > {./ok turn=_} turn.state
+               > {./err why=_}
+                 | record_hand_fault sub why deps soul/empty guard cur_ns
+         | ./ok next
+       > ./none
+         = c1   (:/hand_seed entry myth/new).put(limb_slot want_k)
+           card (? (eq deps.size 0) c1 c1.put(crew_slot crew/pail(deps)))
+         | grove_install/change target (writ/make card) state
+
+   + seat_hands
+     ' Idempotently seat or reconcile declarative hands from mount.json.
+     \ manifest=str state=namespace
+     ^ either[iota namespace]
+     > {json_source/jres/ok doc=_ _} (json_source/parse manifest)
+       (./ok state)
+     > {json_source/json/arr entries=_} (grove_dev/field "hands" doc)
+       (./ok state)
+     | entries.fold_ok state
+     \ cur=_ entry=_ (:/seat_one_hand entry cur)

@@ -21,7 +21,7 @@ import urllib.request
 from eden_mounts import select, prepare, host_arguments, file_mounts, runtime_literal
 from eden_runtime import terminal_exit_status, runtime_exit_status, runtime_failed
 from namespace_identity import parse_node_identity
-from test_runner import stage, stage_modules, stage_library, copy_snapshot
+from test_runner import stage_mount_layer, stage_system, copy_snapshot
 from foil_wire import Compiler as WireCompiler, Server as WireServer
 from mount_wire import MountWire, EdenMountBridge
 
@@ -176,15 +176,17 @@ def main():
             work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
         # Live core reload republishes the local kernel; a shared /sys library is immutable.
         library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
+        has_staged_mounts = False
         if not kept:
             with redirect_stdout(console):
-                template = stage_modules(runtime, stage(runtime, False, args.startup_timeout),
-                                         ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch'], args.startup_timeout)
                 if library:
-                    template = stage_library(runtime, template, [
+                    template = stage_mount_layer(runtime, None, number, [
                         (mount.name, {module: mount.root / leaf
                                       for module, leaf in mount.manifest.get('modules', {}).items()})
                         for mount in selected], args.startup_timeout, WARMUP)
+                    has_staged_mounts = (template / 'has-staged-mounts').is_file()
+                else:
+                    template = stage_system(runtime, None, number, args.startup_timeout, WARMUP)
         with ExitStack() as cleanup:
             # A world kept nowhere leaves nothing behind once it has ended well
             # or was stopped. After a failure its folder stays, for the log.
@@ -286,7 +288,7 @@ def main():
             control = None
             if kept:
                 print(f'Resuming the world kept in {work}. Log: {log_path}', flush=True)
-                process = spawn([])
+                process = spawn([] if args.port is None else [str(args.port)])
                 node, port, held = request_from_world(process, log, args.startup_timeout)
                 for flag, given, actual in (('--node', args.node, node), ('--port', args.port, port)):
                     if given is not None and given != actual:
@@ -310,7 +312,7 @@ def main():
                 facts = [number, port, args.compiler, hosted, args.terminal or '', int(args.repl),
                          terminal_args, [control.port, control.token] if control else []]
                 script = ('(#bind launch (#module eden-launch))\n'
-                          f'(#run (launch:main {"staged_library" if library else 0} {runtime_literal(facts)}))\n')
+                          f'(#run (launch:main {"staged_library" if library else "staged_system"} {"staged_mounts" if has_staged_mounts else 0} {runtime_literal(facts)}))\n')
                 if terminal_mode:
                     (io / 'eden/launch.rvr').write_text(script)
                 process = spawn(['io/eden/launch.rvr'] if terminal_mode else [], script)

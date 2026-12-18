@@ -1,0 +1,323 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/helm
+-* '/stdlib/runtime/mesa_foot
+-* '/btc_bytes
+-* '/gw_pass
+
+ ' --- gw_hand ---
+ ' Flagship Groundwire verifier implemented as a pure reactive hand
+ ' (using hand/typed, writ/weep, bowl.peek_x, /out outbox cards, and
+ ' isolated Phase 2 hear delivery) instead of a polling foot.
+ '
+ ' Companion weep_ops published directly under /<self>/lib/gw_hand/*:
+ '   - op_accept_peer   : upsert /<self>/io/mesa/<peer> (keeps /host,
+ '                        /port; rejects life downgrades)
+ '   - op_set_stand     : upsert /<self>/io/mesa/<peer>/stand (keeps
+ '                        Mesa's /head; deletes /barred & /cause on "ok")
+ '   - op_withdraw_peer : update-only /<self>/io/mesa/<peer> /withdrawn=1
+ '   - op_set_ready     : upsert /<self>/io/mesa readiness & domain slots
+
+ + gw_hand
+   ' --- Published weep_ops for Mesa card & stand transitions ---
+
+   + op_accept_peer
+     ' Admit or rotate a verified peer card. Creates on first contact,
+     ' preserves existing /host and /port when omitted in input, and
+     ' rejects life downgrades or same-life replay of a withdrawn peer
+     ' with 'stale_life.
+     ^ weep_op
+     | weep/upsert
+     \ input=myth cur=myth
+     = old_life cur.nat_at('/life 0)
+       new_life input.nat_at('/life 0)
+       was_wd   (gt (cur.nat_at '/withdrawn 0) 0)
+     ? (gt old_life new_life) (./err 'stale_life)
+     ? (and was_wd (eq old_life new_life)) (./err 'stale_life)
+     | ./ok cur.meld(input)
+
+   + op_set_stand
+     ' Update /<self>/io/mesa/<peer>/stand without clobbering Mesa's
+     ' /head slot. Clears /barred and /cause when status is "ok".
+     ^ weep_op
+     | weep/upsert
+     \ input=myth cur=myth
+     = merged cur.meld(input)
+     ? (equal[str] (input.txt_at '/status) "ok")
+       | ./ok (merged.del '/barred).del('/cause)
+     | ./ok merged
+
+   + op_withdraw_peer
+     ' Mark an existing peer card withdrawn; rejects missing cards.
+     ^ weep_op
+     | weep/update
+     \ input=myth cur=myth
+     | ./ok cur.put('/withdrawn pails/n(1))
+
+   + op_set_ready
+     ' Upsert /domain, /managed, /ready, /btc_height, /btc_hash on
+     ' /<self>/io/mesa without disturbing /port, /ring, /mark, or /life.
+     ^ weep_op
+     weep/meld
+
+   ' --- Typed hand state (persisted at /sys/state) ---
+
+   + pending
+     @ ticket=nat
+       who_nat=nat
+       pass_bar=nat
+       host=str
+       port=nat
+       from_knock=bool
+
+   + seen_item
+     @ who_nat=nat pass_bar=nat retryable=bool
+
+   + state
+     @ domain=str
+       ready=bool
+       btc_height=nat
+       btc_hash=nat
+       next_ticket=nat
+       pending=row[gw_hand/pending]
+       seen=row[gw_hand/seen_item]
+
+   + init_state
+     \ domain=str
+     ^ :/state
+     | :/state domain ./false 0 0 1 row[gw_hand/pending]/empty
+       row[gw_hand/seen_item]/empty
+
+   + has_seen
+     \ who=nat pass=nat items=row[gw_hand/seen_item]
+     ^ bool
+     | items.any
+     \ s=:/seen_item
+     | and (eq s.who_nat who) (eq s.pass_bar pass)
+
+   + put_seen
+     \ who=nat pass=nat retry=bool items=row[gw_hand/seen_item]
+     ^ row[gw_hand/seen_item]
+     = rest
+         | items.keep
+         \ s=:/seen_item
+         | not (and (eq s.who_nat who) (eq s.pass_bar pass))
+       trimmed
+         ? (ge rest.len 512) (rest.drop (sub rest.len 511))
+         rest
+     trimmed.snoc(:/seen_item(who pass retry))
+
+   + clear_retryable
+     \ items=row[gw_hand/seen_item]
+     ^ row[gw_hand/seen_item]
+     items.keep(\ s=:/seen_item not(s.retryable))
+
+   + find_pending
+     \ ticket=nat items=row[gw_hand/pending]
+     ^ maybe[gw_hand/pending]
+     = hits items.keep(\ p=:/pending eq(p.ticket ticket))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + drop_pending
+     \ ticket=nat items=row[gw_hand/pending]
+     ^ row[gw_hand/pending]
+     items.keep(\ p=:/pending ne(p.ticket ticket))
+
+   + op_ref
+     \ self=iota name=iota
+     ^ path
+     [self 'lib 'gw_hand 'gw_hand name]
+
+   + ready_card
+     \ dom=str ready=bool h=nat bh=nat
+     ^ myth
+     = m0 | myth/sing '/domain (pails/t dom)
+       m1 m0.put('/managed pails/n(1))
+       m2 m1.put('/ready pails/n((? ready 1 0)))
+       m3 m2.put('/btc_height pails/n(h))
+     m3.put('/btc_hash pails/n(bh))
+
+   + sync_btc_tip
+     \ self=iota b=bowl st=:/state
+     ^ hand/step[gw_hand/state]
+     > {./some tip=_} (b.crew_record '/btc_tip) (hand/stay[gw_hand/state] st)
+     = rdy tip.bool_at('/ready ./false)
+       h   tip.nat_at('/height 0)
+       bh  tip.nat_at('/hash 0)
+     ? (and (equal[bool] rdy st.ready) (and (eq h st.btc_height) (eq bh st.btc_hash)))
+       | hand/stay[gw_hand/state] st
+     = rose  | and rdy (not st.ready)
+       adv   | and rdy (gt h st.btc_height)
+       seen2 (? (or rose adv) (:/clear_retryable st.seen) st.seen)
+       st1    st.set_ready(rdy).set_btc_height(h).set_btc_hash(bh).set_seen(seen2)
+       card   | :/ready_card st.domain rdy h bh
+       mesa_p=path [self 'io 'mesa]
+       act    | hand/emit_weep mesa_p (:/op_ref self 'op_set_ready) card
+     | hand/step[gw_hand/state] [act] st1
+
+   + intake_knocks
+     ' Reactively inspect /<self>/io/mesa/*/knock from hydrated crew
+     ' and emit outbox verification cards to ['out 'gw_verify ...].
+     ' Uses bowl.peek_x to check /<self>/io/groundwire/known/<peer>.
+     \ self=iota b=bowl st=:/state
+     ^ hand/step[gw_hand/state]
+     = me        | mesa_foot/id self
+       mesa_tree | b.crew_value '/mesa
+       init      | hand/stay[gw_hand/state] st
+     | mesa_tree.kid_tap.fold init
+     \ acc=hand/step[gw_hand/state] {* key=_ tree=_}
+     ^ hand/step[gw_hand/state]
+     = who_nat | quip_val key
+     ? (eq me who_nat) acc
+     > {./some rec=_} tree.dip('/knock).fil acc
+     = pass rec.nat_at('/pass 0)
+     ? (eq pass 0) acc
+     ? (:/has_seen who_nat pass acc.state.seen) acc
+     = tk    acc.state.next_ticket
+       host  rec.txt_at('/host)
+       port  rec.nat_at('/port 0)
+       known_p=path (b.here.snoc 'known).snoc(key)
+       is_known (b.peek_x known_p).is_some
+       reply_p=path (b.here.snoc 'res).snoc(($u tk))
+       tail_p=path  ['verify ($u tk)]
+       p0    | myth/sing '/ticket (pails/n tk)
+       p1    p0.put('/who pails/n(who_nat)).put('/pass pails/n(pass))
+       p2    p1.put('/known pails/b(is_known))
+       p3    p2.put('/reply_to pails/p(reply_p))
+       act   | hand/emit_out 'gw_verify tail_p p3
+       pend  | :/pending tk who_nat pass host port ./true
+       seen2 | :/put_seen who_nat pass ./false acc.state.seen
+       s1    acc.state.set_next_ticket(tk.inc)
+       s2    s1.set_pending(acc.state.pending.snoc(pend)).set_seen(seen2)
+     | hand/step[gw_hand/state] acc.cards.snoc(act) s2
+
+   + build_peer_card
+     \ live_key=nat life=nat rift=nat pass_bar=nat tip_h=nat
+       host=str port=nat
+     ^ myth
+     = m0 | myth/sing '/key (pails/n live_key)
+       m1 m0.put('/life pails/n(life)).put('/rift pails/n(rift))
+       m2 m1.put('/pass pails/n(pass_bar)).put('/withdrawn pails/n(0))
+       m3 m2.put('/tip_height pails/n(tip_h))
+       m4 (? (gt host.len 0) m3.put('/host pails/t(host)) m3)
+     ? (gt port 0) m4.put('/port pails/n(port))
+     m4
+
+   + apply_one_result
+     \ self=iota b=bowl acc=hand/step[gw_hand/state] key=iota tree=axal[myth]
+     ^ hand/step[gw_hand/state]
+     > {./some rec=_} tree.fil acc
+     = tk    rec.nat_at('/ticket 0)
+       res_p=path (b.here.snoc 'res).snoc(key)
+     > {./some p=_} (:/find_pending tk acc.state.pending)
+       | hand/step[gw_hand/state] acc.cards.snoc(hand/emit_cull(res_p))
+         acc.state
+     = verdict rec.txt_at('/verdict)
+       world=iota ($x p.who_nat)
+       card_p=path  [self 'io 'mesa world]
+       stand_p=path [self 'io 'mesa world 'stand]
+       knock_p=path [self 'io 'mesa world 'knock]
+       rem          | :/drop_pending tk acc.state.pending
+       c_res        | hand/emit_cull res_p
+     ? (equal[str] verdict "accept")
+       = key_b    rec.nat_at('/key 0)
+         life     rec.nat_at('/life 1)
+         rift     rec.nat_at('/rift 0)
+         tip_h    rec.nat_at('/tip_height 0)
+         h_res    rec.txt_at('/host)
+         p_res    rec.nat_at('/port 0)
+         host     (? (gt p.host.len 0) p.host h_res)
+         port     (? (gt p.port 0) p.port p_res)
+         existing | b.peek_x card_p
+         stale=bool
+           > {./some cur=_} existing ./false
+           = old_life cur.nat_at('/life 0)
+             was_wd   (gt (cur.nat_at '/withdrawn 0) 0)
+           | or (gt old_life life) (and was_wd (eq old_life life))
+         c0=row[hand/card]
+           ? (or p.from_knock (and existing.is_none (b.peek_x knock_p).is_some))
+             [hand/emit_cull(knock_p)]
+           row[hand/card]/empty
+       ? stale
+         | hand/step[gw_hand/state] acc.cards.weld(c0).snoc(c_res)
+           acc.state.set_pending(rem)
+       = card   | :/build_peer_card key_b life rift p.pass_bar tip_h host port
+         ok_st  | myth/sing '/status (pails/t "ok")
+         c_card | hand/emit_weep card_p (:/op_ref self 'op_accept_peer) card
+         ' Creating card_p when a prior reject/unavailable /stand exists
+         ' must cull /stand instead of reparenting it in the same commit.
+         reparent | and existing.is_none (b.peek_x stand_p).is_some
+         c_std
+           ? reparent (hand/emit_cull stand_p)
+           | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) ok_st
+         added  c0.snoc(c_card).snoc(c_std).snoc(c_res)
+       | hand/step[gw_hand/state] acc.cards.weld(added) acc.state.set_pending(rem)
+     ? (equal[str] verdict "reject")
+       = cause  rec.txt_at('/cause)
+         s0     | myth/sing '/barred (pails/n 1)
+         s1     s0.put('/status pails/t("rejected")).put('/cause pails/t(cause))
+         c_std  | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) s1
+         c0=row[hand/card]
+           ? p.from_knock [hand/emit_cull(knock_p)]
+           row[hand/card]/empty
+         added  c0.snoc(c_std).snoc(c_res)
+       | hand/step[gw_hand/state] acc.cards.weld(added) acc.state.set_pending(rem)
+     ? (equal[str] verdict "unavailable")
+       = cause  rec.txt_at('/cause)
+         s0     | myth/sing '/status (pails/t "unavailable")
+         s1     s0.put('/cause pails/t(cause))
+         c_std  | hand/emit_weep stand_p (:/op_ref self 'op_set_stand) s1
+         seen2  | :/put_seen p.who_nat p.pass_bar ./true acc.state.seen
+         st2    acc.state.set_pending(rem).set_seen(seen2)
+       | hand/step[gw_hand/state] acc.cards.snoc(c_std).snoc(c_res) st2
+     | hand/step[gw_hand/state] acc.cards.snoc(c_res)
+       acc.state.set_pending(rem)
+
+   + apply_results
+     \ self=iota b=bowl st=:/state
+     ^ hand/step[gw_hand/state]
+     = res_tree | b.crew_value '/results
+       init     | hand/stay[gw_hand/state] st
+     | res_tree.kid_tap.fold init
+     \ acc=_ {* key=_ tree=_}
+     | :/apply_one_result self b acc key tree
+
+   + on_init
+     \ b=bowl st=:/state
+     ^ hand/step[gw_hand/state]
+     = res_root=path (b.here.snoc 'res)
+     | hand/step[gw_hand/state] [hand/emit_make(res_root myth/new)] st
+
+   + on_hear
+     \ b=bowl st=:/state changed=row[dep]
+     ^ hand/step[gw_hand/state]
+     = self b.here.at(0)
+       r1   | :/sync_btc_tip self b st
+       r2   | :/intake_knocks self b r1.state
+       r3   | :/apply_results self b r2.state
+     | hand/step[gw_hand/state] (r1.cards.weld(r2.cards).weld(r3.cards)) r3.state
+
+   + crew_for
+     \ self=iota
+     ^ crew
+     | hand/crew
+     *
+       (* '/mesa ./z [self 'io 'mesa])
+       (* '/btc_tip ./x [self 'io 'btc 'tip])
+       (* '/results ./z [self 'io 'groundwire 'res])
+
+   + verifier_form
+     ' Published reactive Groundwire verifier form.
+     ^ form
+     = dec (\ p=pail (gw_hand/state/try_from_pail p))
+       enc (\ st=gw_hand/state st)
+       ini
+         \ b=bowl cur=myth
+         ^ gw_hand/state
+         = d0      cur.txt_at('/domain)
+           dom=str (? (eq d0.len 0) gw_pass/domain_tag d0)
+         | :/init_state dom
+       sp0 (hand/default_spec[gw_hand/state] dec enc ini)
+       sp  sp0.set_on_init(:/on_init).set_on_hear(:/on_hear)
+     | hand/typed[gw_hand/state] sp
