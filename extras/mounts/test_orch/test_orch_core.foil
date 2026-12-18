@@ -1,0 +1,267 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/ops_core
+
+ ' Native Test Orchestration layer (/<self>/ops/runs/<run-id>/...):
+ ' Manages multi-node DigitalOcean test runs as durable Shrine namespace
+ ' records, enforces host-count and TTL cost guardrails, records per-case
+ ' PASS/FAIL verdicts, and plans safe scoped teardown (reaping ONLY test
+ ' hosts, never ops hosts).
+
+ + test_orch_core
+   + runs_root
+     \ self=iota
+     ^ path
+     [self 'ops 'runs]
+
+   + run_path
+     \ self=iota run_id=str
+     ^ path
+     [self 'ops 'runs ($ta run_id)]
+
+   + run_spec_path
+     \ self=iota run_id=str
+     ^ path
+     [self 'ops 'runs ($ta run_id) 'spec]
+
+   + run_status_path
+     \ self=iota run_id=str
+     ^ path
+     [self 'ops 'runs ($ta run_id) 'status]
+
+   + run_host_slot_path
+     \ self=iota run_id=str slot_name=str
+     ^ path
+     [self 'ops 'runs ($ta run_id) 'hosts ($ta slot_name)]
+
+   + run_case_path
+     \ self=iota run_id=str case_id=str
+     ^ path
+     [self 'ops 'runs ($ta run_id) 'cases ($ta case_id)]
+
+   + run_spec
+     @ run_id=str
+       suite=str
+       release_id=str
+       provider_id=str
+       region=str
+       size=str
+       host_count=nat
+       timeout_s=nat
+       ttl_s=nat
+       keep_on_failure=bool
+       created_at=nat
+
+   + run_status
+     @ state=str
+       started_at=nat
+       finished_at=nat
+       passed=nat
+       failed=nat
+       summary=str
+
+   + run_case
+     @ case_id=str
+       passed=bool
+       duration_ms=nat
+       detail=str
+       recorded_at=nat
+
+   + run_slot
+     @ slot_name=str
+       host_id=str
+       instance_id=str
+
+   + run_view
+     @ spec=test_orch_core/run_spec
+       status=test_orch_core/run_status
+       slots=row[test_orch_core/run_slot]
+       cases=row[test_orch_core/run_case]
+
+   + is_known_suite
+     \ suite=str
+     ^ bool
+     ? (equal[str] suite "testnet-acceptance-v1") ./true
+     ? (equal[str] suite "mesa-two-node-v1") ./true
+     ? (equal[str] suite "mesa-chat-e2e-v1") ./true
+     ? (equal[str] suite "ops-resilience-v1") ./true
+     ./false
+
+   + decode_run
+     \ run_id=str child=axal[myth]
+     ^ :/run_view
+     = sp child.dip('/spec).fil.fall(myth/new)
+       st child.dip('/status).fil.fall(myth/new)
+       spec
+         | :/run_spec
+           run_id
+           sp.txt_at('/suite)
+           sp.txt_at('/release_id)
+           sp.txt_at('/provider_id)
+           sp.txt_at('/region)
+           sp.txt_at('/size)
+           (sp.nat_at '/host_count 1)
+           (sp.nat_at '/timeout_s 900)
+           (sp.nat_at '/ttl_s 1800)
+           (gt (sp.nat_at '/keep_on_failure 0) 0)
+           (sp.nat_at '/created_at 0)
+       status
+         | :/run_status
+           st.txt_at('/state)
+           (st.nat_at '/started_at 0)
+           (st.nat_at '/finished_at 0)
+           (st.nat_at '/passed 0)
+           (st.nat_at '/failed 0)
+           st.txt_at('/summary)
+       slots
+         | child.dip('/hosts).kid_tap.fold row[test_orch_core/run_slot]/empty
+         \ out=row[test_orch_core/run_slot] {* key=_ sub=_}
+         ^ row[test_orch_core/run_slot]
+         > {./some r=_} sub.fil out
+         out.snoc(:/run_slot(ops_core/seg_str(key) r.txt_at('/host_id) r.txt_at('/instance_id)))
+       cases
+         | child.dip('/cases).kid_tap.fold row[test_orch_core/run_case]/empty
+         \ out=row[test_orch_core/run_case] {* key=_ sub=_}
+         ^ row[test_orch_core/run_case]
+         > {./some r=_} sub.fil out
+         = c
+           | :/run_case
+             (ops_core/seg_str key)
+             (gt (r.nat_at '/passed 0) 0)
+             (r.nat_at '/duration_ms 0)
+             r.txt_at('/detail)
+             (r.nat_at '/recorded_at 0)
+         out.snoc(c)
+     | :/run_view spec status slots cases
+
+   + read_runs
+     \ self=iota state=namespace
+     ^ row[test_orch_core/run_view]
+     = tree | ns_util/tree (:/runs_root self) state
+     | tree.kid_tap.fold row[test_orch_core/run_view]/empty
+     \ out=row[test_orch_core/run_view] {* key=_ child=_}
+     ^ row[test_orch_core/run_view]
+     ? (not child.dip('/spec).fil.is_some) out
+     out.snoc(:/decode_run(ops_core/seg_str(key) child))
+
+   + read_run
+     \ self=iota run_id=str state=namespace
+     ^ maybe[test_orch_core/run_view]
+     = tree | ns_util/tree (:/run_path self run_id) state
+     ? (not tree.dip('/spec).fil.is_some) ./none
+     | ./some (:/decode_run run_id tree)
+
+   + plan_create_run
+     \ run_id=str suite=str release_id=str provider_id=str region=str
+       size=str host_count=nat timeout_s=nat ttl_s=nat keep_on_fail=bool
+       ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+       cfg  | ops_core/read_config self state
+     ? (not (ops_core/is_safe_id run_id)) (./err "invalid run_id")
+     ? (not (:/is_known_suite suite)) (./err "unknown test suite")
+     ? (ns_util/live (:/run_spec_path self run_id) state)
+       | ./err "run_id already exists"
+     ? (not (ops_core/is_pinned_release_id release_id))
+       | ./err "pinned release_id required"
+     > {./some rel=_} (ops_core/read_release self release_id state)
+       | ./err "unknown release_id"
+     ? (not rel.verified) (./err "release is not verified")
+     ? (not (ns_util/live (ops_core/provider_path self provider_id) state))
+       | ./err "unknown provider_id"
+     ? (not (ops_core/csv_contains cfg.allowed_sizes size))
+       | ./err "size rejected by ops policy"
+     ? (not (ops_core/csv_contains cfg.allowed_regions region))
+       | ./err "region rejected by ops policy"
+     ? (or (eq host_count 0) (gt (add (ops_core/count_active_hosts self state) host_count) cfg.max_hosts))
+       | ./err "requested host_count exceeds max_hosts budget"
+     = sp | myth/sing '/suite (pails/t suite)
+       sp sp.put('/release_id pails/t(release_id))
+       sp sp.put('/provider_id pails/t(provider_id))
+       sp sp.put('/region pails/t(region))
+       sp sp.put('/size pails/t(size))
+       sp sp.put('/host_count pails/n(host_count))
+       sp sp.put('/timeout_s pails/n(timeout_s))
+       sp sp.put('/ttl_s pails/n(ttl_s))
+       sp sp.put('/keep_on_failure pails/n((? keep_on_fail 1 0)))
+       sp sp.put('/created_at pails/n(ts))
+       st | myth/sing '/state (pails/t "allocating")
+       st st.put('/started_at pails/n(ts))
+       st st.put('/finished_at pails/n(0))
+       st st.put('/passed pails/n(0))
+       st st.put('/failed pails/n(0))
+       st st.put('/summary pails/t(""))
+       seq | ops_core/next_audit_seq self state
+       ac  | ops_core/audit_cmd self seq ts actor "start_run" run_id "" "allocating" suite
+     | ./ok
+       [(task/vine (:/run_spec_path self run_id) (writ/make sp))
+        (task/vine (:/run_status_path self run_id) (writ/make st))
+        ac]
+
+   + plan_bind_slot
+     \ run_id=str slot_name=str host_id=str instance_id=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (ns_util/live (:/run_spec_path self run_id) state))
+       | ./err "unknown run_id"
+     ? (not (ops_core/is_safe_id slot_name)) (./err "invalid slot_name")
+     = p    | :/run_host_slot_path self run_id slot_name
+       live | ns_util/live p state
+       m    | myth/sing '/host_id (pails/t host_id)
+       m    m.put('/instance_id pails/t(instance_id))
+     | ./ok [(ns_util/upsert p m live)]
+
+   + plan_record_case
+     \ run_id=str case_id=str passed=bool duration_ms=nat detail=str
+       ts=nat state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     > {./some rv=_} (:/read_run self run_id state)
+       | ./err "unknown run_id"
+     ? (not (ops_core/is_safe_id case_id)) (./err "invalid case_id")
+     = cp   | :/run_case_path self run_id case_id
+       live | ns_util/live cp state
+       cm   | myth/sing '/passed (pails/n (? passed 1 0))
+       cm   cm.put('/duration_ms pails/n(duration_ms))
+       cm   cm.put('/detail pails/t(detail))
+       cm   cm.put('/recorded_at pails/n(ts))
+       p_n  (? passed rv.status.passed.inc rv.status.passed)
+       f_n  (? passed rv.status.failed rv.status.failed.inc)
+       sm   | myth/sing '/state (pails/t "running")
+       sm   sm.put('/passed pails/n(p_n))
+       sm   sm.put('/failed pails/n(f_n))
+     | ./ok [(ns_util/upsert cp cm live) (task/vine (:/run_status_path self run_id) (writ/poke sm))]
+
+   + plan_finish_run
+     \ run_id=str final_state=str summary=str ts=nat actor=str state=namespace
+     ^ either[str row[foot_command]]
+     = self state.self
+     ? (not (ns_util/live (:/run_spec_path self run_id) state))
+       | ./err "unknown run_id"
+     = valid_st
+       | or (equal[str] final_state "passed")
+         (or (equal[str] final_state "failed")
+           (or (equal[str] final_state "aborted") (equal[str] final_state "tearing_down")))
+     ? (not valid_st) (./err "invalid final run state")
+     = sm  | myth/sing '/state (pails/t final_state)
+       sm  sm.put('/finished_at pails/n(ts))
+       sm  sm.put('/summary pails/t(summary))
+       seq | ops_core/next_audit_seq self state
+       ac  | ops_core/audit_cmd self seq ts actor "finish_run" run_id "" final_state summary
+     | ./ok [(task/vine (:/run_status_path self run_id) (writ/poke sm)) ac]
+
+   + find_expired_test_hosts
+     ' Identify ONLY role=="test" active hosts whose expires_at > 0 and <= now_s.
+     ' Never selects ops or worker hosts without test role.
+     \ self=iota now_s=nat state=namespace
+     ^ row[ops_core/host_view]
+     = hs | ops_core/read_hosts self state
+     | hs.filter
+     \ h=ops_core/host_view
+     ^ bool
+     = is_test   | equal[str] h.desired.role "test"
+       is_active | equal[str] h.desired.lifecycle "active"
+       expired   | and (gt h.desired.expires_at 0) (ge now_s h.desired.expires_at)
+       has_ext   | gt h.provider.external_id.len 0
+     | and (and is_test is_active) (and expired has_ext)

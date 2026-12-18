@@ -1,0 +1,252 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/mesa_peers
+-* '/ops_core
+
+ ' Automatic Mesa Enrolment & Heartbeat Watcher Foot (/<self>/io/ops_enrol).
+ '
+ ' Closes the native control loop with zero SSH after day-0:
+ '   1. Matches incoming Mesa stranger knocks against pending hosts' observed
+ '      provider IPs and admits the knock so encrypted Mesa sync delivers
+ '      /<worker>/our/<ops>/ops/enrol.
+ '   2. Runs ops_core/verify_enrolment_claim against the Mesa-authenticated
+ '      peer ID:
+ '        - On success: burns the single-use token, commits enrolled state,
+ '          transitions the provision op provider_ready -> ready, and writes
+ '          /<ops>/our/<worker>/ops/enrolled so the worker scrubs enrol.json.
+ '        - On failure (expired, bad token, wrong release, bad Ed25519 sig):
+ '          culls the peer card (blocking it in Mesa authority) and records
+ '          reject_reason.
+ '   3. Continuously ingests landed /<worker>/our/<ops>/ops/heartbeat records
+ '      into /<ops>/ops/hosts/<host_id>/observed.
+
+ + ops_enrol_wire
+   + tick
+     @ now_s=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       ops_enrol_wire/tick
+
+   + state
+     @ self=iota
+       parent=nat
+       busy=bool
+
+   + home_path
+     \ self=iota
+     ^ path
+     [self 'io 'ops_enrol]
+
+   + ticker
+     \ self=nat
+     ^ nat
+     = ;{* hello=_ caps=_} | Recv[nat] 0
+       foot                caps.at(0)
+     % go=nat 1
+     ; (Sleep 2)
+     = ;now_ns | Now 0
+     ; (SendCaps foot (ops_enrol_wire/tick (div now_ns 1000000000)) [0])
+     = ;{* keep=_ more=_} | Recv[nat] 0
+     ; (helm/close_caps more)
+     ? (eq keep 0) 0
+     | _ keep
+
+   + start_ticker
+     \ ignored=nat
+     ^ nat
+     = ;t | Spawn ops_enrol_wire/ticker
+     ; (SendCaps t 0 [0])
+     t
+
+   + ip_matches_pending
+     \ host_ip=str hosts=row[ops_core/host_view]
+     ^ bool
+     ? (eq host_ip.len 0) ./false
+     | hosts.any
+     \ h=ops_core/host_view
+     ^ bool
+     ? (not (equal[str] h.enrolment.state "pending")) ./false
+     ? (equal[str] host_ip "127.0.0.1") ./true
+     | or (equal[str] h.provider.ipv4_public host_ip)
+       (equal[str] h.provider.ipv4_private host_ip)
+
+   + find_provision_op_for_host
+     \ host_id=str ops=row[ops_core/op_rec]
+     ^ maybe[ops_core/op_rec]
+     = hits
+       | ops.filter
+       \ o=ops_core/op_rec
+       ^ bool
+       | and (equal[str] o.kind "provision")
+         (and (equal[str] o.target_host_id host_id)
+           (or (equal[str] o.state "provider_ready") (equal[str] o.state "submitted")))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + plan_knock_admissions
+     \ self=iota wp=mesa_peers/world_peers hosts=row[ops_core/host_view]
+       world=namespace
+     ^ row[foot_command]
+     | wp.knocks.fold row[foot_command]/empty
+     \ acc=row[foot_command] k=mesa_peers/knock_info
+     ^ row[foot_command]
+     ? (not (:/ip_matches_pending k.host hosts)) acc
+     ? (wp.peers.any (\ p=mesa_peers/peer_status ns_util/same_seg(p.peer k.peer))) acc
+     = lc | ns_util/live (mesa_peers/card_path self k.peer) world
+       lr | ns_util/live (mesa_peers/our_peer_path self k.peer) world
+       cs | mesa_peers/build_accept_knock_cmds self k lc lr
+     acc.weld(cs)
+
+   + plan_enrolment_checks
+     \ self=iota wp=mesa_peers/world_peers snap=ops_core/ops_snapshot
+       world=namespace now_s=nat
+     ^ row[foot_command]
+     | wp.peers.fold row[foot_command]/empty
+     \ acc=row[foot_command] p=mesa_peers/peer_status
+     ^ row[foot_command]
+     ? (or p.withdrawn p.barred) acc
+     = ep=path [p.peer 'our self 'ops 'enrol]
+     > {./some rec=_} (ns_util/rec ep world) acc
+     = hid rec.txt_at('/host_id)
+     ? (eq hid.len 0) acc
+     > {./some h=_} (ops_core/read_host self hid world) acc
+     ? (not (equal[str] h.enrolment.state "pending")) acc
+     ' Authoritative instance_id comes from Mesa peer identity, never untrusted claim text!
+     = peer_id | ns_util/show_seg p.peer
+       claim
+         | ops_core/enrol_claim
+           hid
+           rec.txt_at('/host_pubkey)
+           peer_id
+           (mesa_peers/bar_hex p.key)
+           p.host
+           p.port
+           rec.txt_at('/release_id)
+           rec.txt_at('/token)
+           rec.txt_at('/signature)
+           now_s
+     ? (ops_core/verify_enrolment_claim claim world)
+       > {./ok cmds=_}
+         = ack_p=path [self 'our p.peer 'ops 'enrolled]
+           ack_m      | myth/sing '/host_id (pails/t hid)
+           ack_m      ack_m.put('/instance_id pails/t(peer_id))
+           ack_m      ack_m.put('/enrolled_at pails/n(now_s))
+           ack_live   | ns_util/live ack_p world
+           c1         cmds.snoc((ns_util/upsert ack_p ack_m ack_live))
+           c2
+             ? (:/find_provision_op_for_host hid snap.operations)
+               > {./some op=_}
+                 = om | myth/sing '/state (pails/t "ready")
+                   om om.put('/updated_at pails/n(now_s))
+                 c1.snoc((task/vine (ops_core/op_path self op.op_id) (writ/poke om)))
+               > ./none c1
+         acc.weld(c2)
+       > {./err why=_}
+         ' Unauthorized/expired/wrong-release/bad-sig enrolment: block peer card in Mesa!
+         = rm   | task/vine (mesa_peers/card_path self p.peer) ./cull
+           em   | myth/sing '/reject_reason (pails/t why)
+           ew   | task/vine (ops_core/host_enrolment_path self hid) (writ/poke em)
+         acc.snoc(rm).snoc(ew)
+
+   + plan_heartbeats
+     \ self=iota snap=ops_core/ops_snapshot world=namespace now_s=nat
+     ^ row[foot_command]
+     | snap.hosts.fold row[foot_command]/empty
+     \ acc=row[foot_command] h=ops_core/host_view
+     ^ row[foot_command]
+     ? (not (equal[str] h.enrolment.state "enrolled")) acc
+     > {./some peer=_} (mesa_peers/parse_peer h.enrolment.instance_id) acc
+     = hp=path [peer 'our self 'ops 'heartbeat]
+     > {./some rec=_} (ns_util/rec hp world) acc
+     = hb_ts (rec.nat_at '/ts 0)
+     ? (le hb_ts h.observed.last_heartbeat_at) acc
+     = rel  rec.txt_at('/observed_release_id)
+       abi  rec.txt_at('/runtime_abi)
+       pfmt rec.txt_at('/persistence_format)
+       hlth rec.txt_at('/health)
+       up   (rec.nat_at '/uptime_s 0)
+       ep   (rec.nat_at '/epoch 0)
+       rift (rec.nat_at '/mesa_rift 0)
+       use_ts (? (gt hb_ts 0) hb_ts now_s)
+     ? (ops_core/plan_record_heartbeat h.host_id h.enrolment.instance_id rel abi pfmt hlth up ep rift use_ts world)
+       > {./ok cmds=_} acc.weld(cmds)
+       > {./err _} acc
+
+   + step_world
+     \ world=namespace st=ops_enrol_wire/state
+     ^ ops_enrol_wire/state
+     = ;now_ns | Now 0
+       now_s   | div now_ns 1000000000
+       wp      | mesa_peers/read_world_peers world
+       snap    | ops_core/read_snapshot world
+       c1      | :/plan_knock_admissions st.self wp snap.hosts world
+       c2      | :/plan_enrolment_checks st.self wp snap world now_s
+       c3      | :/plan_heartbeats st.self snap world now_s
+       cmds    c1.weld(c2).weld(c3)
+     ? (eq cmds.len 0) st
+     = q | feet/query/commit ./none cmds
+     ; (Send st.parent (feet/request '/ops_enrol/commit q))
+     st.set_busy(./true)
+
+   + loop
+     \ initial=ops_enrol_wire/state
+     ^ nat
+     % st=ops_enrol_wire/state initial
+     = ;{* msg=_ caps=_} | Recv[ops_enrol_wire/task] 0
+     = is_tick
+       ? msg
+         > t=ops_enrol_wire/tick ./true
+       ./false
+     ; (? is_tick 0 (helm/close_caps caps))
+     ? msg
+       > t=ops_enrol_wire/tick
+         ; (? (gt caps.len 0) (Send caps.at(0) 1) 0)
+         ; (helm/close_caps caps)
+         ? st.busy (_ st)
+         ; (Send st.parent (feet/request '/ops_enrol/scan ./snapshot))
+         | _ st
+       > reply=feet/reply
+         ? reply.body
+           > snap=feet/result/snapshot
+             = ;st1 | :/step_world snap.state st
+             | _ st1
+           > done=feet/result/committed
+             = st1 st.set_busy(./false)
+             | _ st1
+         = st1 st.set_busy(./false)
+         | _ st1
+     | _ st
+
+   + run
+     \ init=feet/init self=nat
+     ^ nat
+     = world_self init.home.at(0)
+       ;tk        (:/start_ticker 0)
+     ; (Trace "ops_enrol watcher foot active" 0)
+     ; (Send init.parent (feet/request '/ops_enrol/scan ./snapshot))
+     = st0 | ops_enrol_wire/state world_self init.parent ./false
+     | :/loop st0
+
+   + accepted
+     \ reply=any
+     ^ bool
+     ? reply
+       > ack=helm/startup/ack (not ack.err.is_some)
+     ./false
+
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home | :/home_path self
+       reg  | helm/startup/register home ops_enrol_wire/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? (not (:/accepted reply))
+       | error (pails/t "ops_enrol foot registration failed")
+     0

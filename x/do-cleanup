@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Out-of-band scoped cleanup helper for DigitalOcean testnet Droplets.
+
+Lists Droplets matching an explicit Shrine testnet tag and only destroys
+those explicitly confirmed by the operator (never touches untagged or foreign
+Droplets).
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.request
+
+DO_API = 'https://api.digitalocean.com/v2'
+
+
+def do_request(token: str, method: str, url: str):
+    req = urllib.request.Request(
+        url,
+        headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json'},
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode('utf-8')
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def list_by_tag(token: str, tag: str) -> list[dict]:
+    out = []
+    url = f'{DO_API}/droplets?tag_name={tag}&per_page=50'
+    while url:
+        _, page = do_request(token, 'GET', url)
+        out.extend(page.get('droplets', []))
+        url = page.get('links', {}).get('pages', {}).get('next', '')
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tag', default='shrine-testnet', help='Required ownership tag filter')
+    parser.add_argument('--include-ops', action='store_true', help='Also include shrine-role:ops Droplets')
+    parser.add_argument('--confirm-destroy', action='store_true', help='Actually DELETE listed Droplets (default: dry-run list)')
+    parser.add_argument('--do-token-env', default='DO_TOKEN')
+    args = parser.parse_args()
+
+    token = os.environ.get(args.do_token_env, '').strip()
+    if not token:
+        raise SystemExit(f'Set {args.do_token_env} first')
+
+    droplets = list_by_tag(token, args.tag)
+    targets = []
+    for d in droplets:
+        tags = set(d.get('tags', []))
+        if args.tag not in tags:
+            continue
+        if 'shrine-role:ops' in tags and not args.include_ops:
+            continue
+        targets.append(d)
+
+    summary = [
+        {'id': d['id'], 'name': d['name'], 'status': d['status'], 'tags': d.get('tags', [])}
+        for d in targets
+    ]
+    print(json.dumps({'tag': args.tag, 'matched': len(summary), 'droplets': summary}, indent=2))
+    if not args.confirm_destroy:
+        print('Dry run only. Pass --confirm-destroy to delete the exact Droplets listed above.')
+        return 0
+
+    for d in targets:
+        code, _ = do_request(token, 'DELETE', f'{DO_API}/droplets/{d["id"]}')
+        print(f'Deleted droplet {d["id"]} ({d["name"]}): HTTP {code}')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
