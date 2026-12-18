@@ -11,7 +11,8 @@ set -euo pipefail
 #   ./build-ios-aot.sh sim device   # builds specified targets
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENKI_DIR="/Users/test/dev/enki-three"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENKI_DIR="${ENKI_DIR:-$REPO_DIR/../enki-three}"
 BUNDLE="$SCRIPT_DIR/build/clim-ios.bundle"
 AOT_DIR="$SCRIPT_DIR/build/aot"
 HOST_DIR="$SCRIPT_DIR/build/host"
@@ -20,7 +21,7 @@ SHARDS=8
 
 unset CC CXX LD AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS CPPFLAGS
 unset NIX_CFLAGS_COMPILE NIX_LDFLAGS NIX_CC_WRAPPER_TARGET_HOST_arm64_apple_darwin
-export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 FORCE_REGEN=0
 TARGETS=()
@@ -35,8 +36,14 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
   TARGETS=(sim device)
 fi
 
-if [[ "$FORCE_REGEN" -eq 1 || ! -f "$AOT_DIR/clim_aot_table.c" || "$BUNDLE" -nt "$AOT_DIR/clim_aot_table.c" ]]; then
+if [[ ! -x "$HOST_DIR/plan_aot_gen" || "$SCRIPT_DIR/tools/plan_aot_gen.cpp" -nt "$HOST_DIR/plan_aot_gen" ]]; then
+  echo "==> Rebuilding stale plan_aot_gen via ios/build-ios-host-tools.sh..."
+  ENKI_DIR="$ENKI_DIR" bash "$SCRIPT_DIR/build-ios-host-tools.sh"
+fi
+
+if [[ "$FORCE_REGEN" -eq 1 || ! -f "$AOT_DIR/clim_aot_table.c" || "$BUNDLE" -nt "$AOT_DIR/clim_aot_table.c" || "$HOST_DIR/plan_aot_gen" -nt "$AOT_DIR/clim_aot_table.c" ]]; then
   echo "==> Generating AOT C sources from $BUNDLE..."
+  rm -f "$AOT_DIR"/clim_aot_*.c "$AOT_DIR/clim_aot.h"
   "$HOST_DIR/plan_aot_gen" "$BUNDLE" "$AOT_DIR" "$SHARDS"
 else
   echo "==> AOT C sources in $AOT_DIR are up to date (pass --regen to rebuild)."
@@ -76,6 +83,7 @@ compile_target() {
   fi
 
   mkdir -p "$obj_dir" "$lib_dir"
+  rm -f "$obj_dir"/clim_aot_*.o
   local incs="-I$ENKI_DIR/pkg/axsys/include -I$ENKI_DIR/pkg/plan/include -I$AOT_DIR"
   local flags="$common_arch -std=c23 -O2 -DNDEBUG -DPL_AOT -pthread -Wno-unused-function -Wno-unused-label"
 

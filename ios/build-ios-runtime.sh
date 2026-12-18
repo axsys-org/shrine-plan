@@ -8,10 +8,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-ENKI_DIR="/Users/test/dev/enki-three"
-NOGFX_DIR="/Users/test/dev/no-gfx"
-UPSTREAM_NOGFX="/nix/store/r81n518698dfr3fy2rs2dvxqfy3iv87x-source"
-HB_GPU_SHADER_INC="$ENKI_DIR/.worlds/shuin-talmud/src"
+ENKI_DIR="${ENKI_DIR:-$REPO_DIR/../enki-three}"
+NOGFX_DIR="${NOGFX_DIR:-$REPO_DIR/../no-gfx}"
+UPSTREAM_NOGFX="${UPSTREAM_NOGFX:-/nix/store/r81n518698dfr3fy2rs2dvxqfy3iv87x-source}"
+HB_GPU_SHADER_INC="${HB_GPU_SHADER_INC:-$ENKI_DIR/.worlds/shuin-talmud/src}"
 
 IOS_MIN_VER="26.0"
 NCPU="$(sysctl -n hw.ncpu)"
@@ -19,7 +19,7 @@ NCPU="$(sysctl -n hw.ncpu)"
 # Clear Nix compiler wrapper env vars so Xcode toolchain is used cleanly.
 unset CC CXX LD AR RANLIB STRIP NM CFLAGS CXXFLAGS LDFLAGS CPPFLAGS
 unset NIX_CFLAGS_COMPILE NIX_LDFLAGS NIX_CC_WRAPPER_TARGET_HOST_arm64_apple_darwin
-export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 build_target() {
   local target="$1"
@@ -46,26 +46,44 @@ build_target() {
 
   local deps_prefix="$SCRIPT_DIR/deps/$target"
   local out_dir="$SCRIPT_DIR/build/$target"
+  local gen_dir="$out_dir/generated"
   local obj_dir="$out_dir/obj"
   local lib_dir="$out_dir/lib"
-  mkdir -p "$obj_dir"/{axsys,plan,enki,nogfx,font,input} "$lib_dir"
+  mkdir -p "$gen_dir" "$obj_dir"/{axsys,plan,enki,nogfx,font,input} "$lib_dir"
 
   echo "================ Building iOS runtime for $target ($sdk) ================"
+
+  # Generate plangrm headers directly from ENKI_DIR so they never drift.
+  python3 "$ENKI_DIR/tools/plangrm/generate.py" --output "$gen_dir/plangrm_passes.inc"
+  python3 "$ENKI_DIR/tools/plangrm/version.py" "$gen_dir/plangrm_version.h" \
+    "$ENKI_DIR/pkg/plan/src/plangrm_native.c" \
+    "$ENKI_DIR/tools/plangrm/generate.py" \
+    "$ENKI_DIR/tools/plangrm/bst.rvr" \
+    "$ENKI_DIR/tools/plangrm/plangrm.rvr" \
+    "$ENKI_DIR/pkg/plan/src/nat.c" \
+    "$ENKI_DIR/pkg/plan/include/plan/plangrm.h" \
+    "$ENKI_DIR/pkg/plan/include/plan/bytecode.h" \
+    "$ENKI_DIR/pkg/plan/include/plan/value.h" \
+    "$ENKI_DIR/pkg/plan/include/plan/build.h"
 
   local common_arch="-arch arm64 -isysroot $sdk_path $minflag"
   local common_inc="-I$SCRIPT_DIR/shims -I$deps_prefix/include -I$deps_prefix/include/freetype2 -I$SCRIPT_DIR/deps/common/include -I$NOGFX_DIR/include"
   local axsys_inc="-I$ENKI_DIR/pkg/axsys/include"
-  local plan_inc="-I$ENKI_DIR/pkg/plan/include -I$ENKI_DIR/build/nogfx-release-sljit/generated $axsys_inc"
+  local plan_inc="-I$gen_dir -I$ENKI_DIR/pkg/plan/include $axsys_inc"
   local enki_inc="-I$ENKI_DIR/pkg/enki/include $plan_inc"
 
   local cflags_base="$common_arch -std=c23 -O2 -DNDEBUG -D_GNU_SOURCE -pthread -Wno-gnu-label-as-value -Wno-unused-function"
 
-  # 1. libaxsys.a
+  # 1. libaxsys.a (exclude WASM-only sources, matching enki Makefile)
   echo "--> [$target] libaxsys.a"
+  rm -f "$obj_dir"/axsys/*.o
   local pids=()
   for src in "$ENKI_DIR"/pkg/axsys/src/*.c; do
     local base
     base="$(basename "$src" .c)"
+    case "$base" in
+      profile_wasm) continue ;;
+    esac
     "$cc" $cflags_base $axsys_inc $common_inc -c "$src" -o "$obj_dir/axsys/${base}.o" &
     pids+=($!)
   done
@@ -73,12 +91,16 @@ build_target() {
   rm -f "$lib_dir/libaxsys.a"
   "$ar" rcs "$lib_dir/libaxsys.a" "$obj_dir"/axsys/*.o
 
-  # 2. libplan.a (+ bridge.cpp)
+  # 2. libplan.a (+ bridge.cpp; exclude WASM-only sources, matching enki Makefile)
   echo "--> [$target] libplan.a"
+  rm -f "$obj_dir"/plan/*.o
   pids=()
   for src in "$ENKI_DIR"/pkg/plan/src/*.c; do
     local base
     base="$(basename "$src" .c)"
+    case "$base" in
+      host_wasm_io|nat_wasm|host_wasm|store_silo_wasm|rplan_coord) continue ;;
+    esac
     "$cc" $cflags_base -DPL_AOT -DPL_NOGFX -DPL_STORE_REGION_BYTES='((size_t)1<<31)' -DCN_ARENA_CAP='((size_t)64<<20)' $plan_inc $common_inc -c "$src" -o "$obj_dir/plan/${base}.o" &
     pids+=($!)
   done
@@ -94,6 +116,7 @@ build_target() {
 
   # 3. libenki.a (replacing http.c with enki_http_ios.mm)
   echo "--> [$target] libenki.a"
+  rm -f "$obj_dir"/enki/*.o
   pids=()
   for name in actor bundle bundle_macos wisp; do
     "$cc" $cflags_base -DPL_AOT -DPL_NOGFX $enki_inc $common_inc \

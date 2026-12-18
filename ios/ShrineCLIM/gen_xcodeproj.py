@@ -3,8 +3,14 @@
 supporting BOTH arm64 iphonesimulator (Metal 3.2) and arm64 iphoneos (Metal 4.0)."""
 from pathlib import Path
 import json
+import os
 
 APP_DIR = Path(__file__).resolve().parent
+REPO_DIR = APP_DIR.parent.parent
+ENKI_DIR = str(Path(os.environ.get("ENKI_DIR", str(REPO_DIR.parent / "enki-three"))).resolve())
+NOGFX_DIR = str(Path(os.environ.get("NOGFX_DIR", str(REPO_DIR.parent / "no-gfx"))).resolve())
+DEVELOPMENT_TEAM = os.environ.get("DEVELOPMENT_TEAM", "9SPG2MB8RK")
+TEAM_LINE = f'\n\t\t\t\tDEVELOPMENT_TEAM = {DEVELOPMENT_TEAM};' if DEVELOPMENT_TEAM else ""
 PROJ_DIR = APP_DIR / "ShrineCLIM.xcodeproj"
 SCHEME_DIR = PROJ_DIR / "xcshareddata" / "xcschemes"
 PROJ_DIR.mkdir(parents=True, exist_ok=True)
@@ -179,7 +185,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				ARCHS = arm64;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
 				CLANG_ENABLE_OBJC_ARC = YES;
-				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_STYLE = Automatic;__TEAM_LINE__
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"PL_AOT=1",
 					"$(inherited)",
@@ -188,10 +194,10 @@ PBXPROJ = r"""// !$*UTF8*$!
 					"$(PROJECT_DIR)/../src",
 					"$(PROJECT_DIR)/../shims",
 					"$(PROJECT_DIR)/../build/aot",
-					"/Users/test/dev/no-gfx/include",
-					"/Users/test/dev/enki-three/pkg/axsys/include",
-					"/Users/test/dev/enki-three/pkg/plan/include",
-					"/Users/test/dev/enki-three/pkg/enki/include",
+					"__NOGFX_DIR__/include",
+					"__ENKI_DIR__/pkg/axsys/include",
+					"__ENKI_DIR__/pkg/plan/include",
+					"__ENKI_DIR__/pkg/enki/include",
 				);
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -244,7 +250,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				ARCHS = arm64;
 				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
 				CLANG_ENABLE_OBJC_ARC = YES;
-				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_STYLE = Automatic;__TEAM_LINE__
 				GCC_PREPROCESSOR_DEFINITIONS = (
 					"PL_AOT=1",
 					"$(inherited)",
@@ -253,10 +259,10 @@ PBXPROJ = r"""// !$*UTF8*$!
 					"$(PROJECT_DIR)/../src",
 					"$(PROJECT_DIR)/../shims",
 					"$(PROJECT_DIR)/../build/aot",
-					"/Users/test/dev/no-gfx/include",
-					"/Users/test/dev/enki-three/pkg/axsys/include",
-					"/Users/test/dev/enki-three/pkg/plan/include",
-					"/Users/test/dev/enki-three/pkg/enki/include",
+					"__NOGFX_DIR__/include",
+					"__ENKI_DIR__/pkg/axsys/include",
+					"__ENKI_DIR__/pkg/plan/include",
+					"__ENKI_DIR__/pkg/enki/include",
 				);
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -346,6 +352,12 @@ SCHEME = """<?xml version="1.0" encoding="UTF-8"?>
    </LaunchAction>
 </Scheme>
 """
+
+PBXPROJ = (
+    PBXPROJ.replace("__ENKI_DIR__", ENKI_DIR)
+    .replace("__NOGFX_DIR__", NOGFX_DIR)
+    .replace("__TEAM_LINE__", TEAM_LINE)
+)
 
 (PROJ_DIR / "project.pbxproj").write_text(PBXPROJ)
 (SCHEME_DIR / "ShrineCLIM.xcscheme").write_text(SCHEME)

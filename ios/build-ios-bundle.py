@@ -17,8 +17,8 @@ import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
-ENKI = Path("/Users/test/dev/enki-three")
-WISP_BUILD = ENKI / "build" / "nogfx-release-sljit"
+ENKI = Path(os.environ.get("ENKI_DIR", str(REPO.parent / "enki-three"))).resolve()
+WISP_BUILD = ENKI / "build" / "release-sljit"
 HOST_WISP = REPO / "ios" / "build" / "host" / "wisp"
 DEFAULT_WISP = HOST_WISP if HOST_WISP.exists() else (WISP_BUILD / "bin" / "wisp")
 WISP_BIN = Path(os.environ.get("WISP", str(DEFAULT_WISP)))
@@ -36,42 +36,18 @@ NODE_NUM = 17  # 0x11
 
 def build_export_tool():
     EXPORT_BIN.parent.mkdir(parents=True, exist_ok=True)
-    if EXPORT_BIN.exists() and EXPORT_BIN.stat().st_mtime >= EXPORT_SRC.stat().st_mtime:
+    if (
+        EXPORT_BIN.exists()
+        and EXPORT_BIN.stat().st_mtime >= EXPORT_SRC.stat().st_mtime
+        and EXPORT_BIN.stat().st_mtime >= WISP_BIN.stat().st_mtime
+    ):
         return
-    print("==> Building macOS host tool export_pack...")
-    otool = subprocess.check_output(["otool", "-L", str(WISP_BIN)], text=True)
-    lib_dirs = set()
-    for line in otool.splitlines()[1:]:
-        p = line.strip().split(" ", 1)[0]
-        if p.startswith("/nix/store/"):
-            lib_dirs.add(str(Path(p).parent))
-    nix_flags = [f"-L{d}" for d in sorted(lib_dirs)] + [f"-Wl,-rpath,{d}" for d in sorted(lib_dirs)]
-    extra_libs = []
-    mesa_lib = ENKI / "build" / "mesa" / "release" / "libenki_mesa.a"
-    if mesa_lib.exists():
-        extra_libs.append(str(mesa_lib))
-    for bdir in [ENKI / "build" / "debug", WISP_BUILD]:
-        if (bdir / "lib" / "libplan.a").exists():
-            plan_lib = str(bdir / "lib" / "libplan.a")
-            axsys_lib = str(bdir / "lib" / "libaxsys.a")
-            break
-    cmd = [
-        "clang", "-std=c23", "-O2",
-        f"-I{ENKI}/pkg/axsys/include",
-        f"-I{ENKI}/pkg/plan/include",
-        f"-I{ENKI}/pkg/plan/src",
-        f"-I{REPO}/ios/deps/sim/include",
-        str(EXPORT_SRC),
-        plan_lib,
-        axsys_lib,
-        *extra_libs,
-        *nix_flags,
-        "-L/opt/homebrew/lib",
-        "-lgmp", "-llmdb", "-lcrypto", "-lsodium", "-lblake3", "-lsecp256k1",
-        "-liconv", "-lc++", "-lpthread",
-        "-o", str(EXPORT_BIN),
-    ]
-    subprocess.run(cmd, check=True)
+    print("==> Rebuilding macOS host tools via ios/build-ios-host-tools.sh...")
+    subprocess.run(
+        ["bash", str(REPO / "ios" / "build-ios-host-tools.sh")],
+        env=dict(os.environ, ENKI_DIR=str(ENKI)),
+        check=True,
+    )
 
 
 def main():
@@ -163,10 +139,11 @@ def main():
                     "(#bind source (#module foil-source))",
                     "(#bind foil (#module foil-new-env))",
                     "(#bind publication (#module foil-publication))",
+                    "(#bind quip (#module quip))",
                     "(define PreparedWorld eden:PreparedWorld)",
                     f'(define (ios-resolve name) (Weld [["x" {NODE_NUM}] ["ts" "lib"]] (source:module-segments name)))',
-                    f'(define ios-slot [("x" {NODE_NUM}) ("ts" "compiler") ("ts" "artifact")])',
-                    f'(define built-world (eden:prepare ("x" {NODE_NUM}) staged_library ios-resolve ios-slot 8130 {runtime_literal(specs)} {scanner.port} {runtime_literal(scanner.token)} "" 0))',
+                    f'(define ios-slot [(quip:IOTA-X {NODE_NUM}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])',
+                    f'(define built-world (eden:prepare (quip:IOTA-X {NODE_NUM}) staged_library ios-resolve ios-slot 8130 {runtime_literal(specs)} {scanner.port} {runtime_literal(scanner.token)} "" 0))',
                     "(define shuin-ns (PreparedWorld.state built-world))",
                     '(print "SHUIN-WORLD-PREPARED")',
                     "(define sys-images (bootstrap:system-images staged_library))",

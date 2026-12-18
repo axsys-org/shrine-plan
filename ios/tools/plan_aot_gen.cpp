@@ -287,9 +287,11 @@ int main(int argc, char** argv) {
     fprintf(hf,
             "#ifndef CLIM_AOT_H\n"
             "#define CLIM_AOT_H\n"
+            "#include <stdint.h>\n"
             "#ifdef __cplusplus\n"
             "extern \"C\" {\n"
             "#endif\n"
+            "extern const uint8_t clim_aot_bundle_root[32];\n"
             "void clim_aot_register_all(void);\n"
             "#ifdef __cplusplus\n"
             "}\n"
@@ -325,6 +327,11 @@ int main(int argc, char** argv) {
               e.nops, static_cast<unsigned long long>(e.code_fp),
               e.fn_name.c_str());
     }
+    fprintf(tf,
+            "};\n\n"
+            "const uint8_t clim_aot_bundle_root[32] = {");
+    for (int k = 0; k < 32; k++)
+      fprintf(tf, "%s0x%02x", k ? "," : "", root_hash[k]);
     fprintf(tf,
             "};\n\n"
             "void clim_aot_register_all(void) {\n"

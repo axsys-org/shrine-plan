@@ -223,6 +223,18 @@ static void* shrine_vm_thread_main(void* arg) {
       return nullptr;
     }
 
+    if (memcmp(root_hash, clim_aot_bundle_root, 32) != 0) {
+      char got_hex[65], want_hex[65];
+      for (int i = 0; i < 32; i++) {
+        snprintf(got_hex + i * 2, 3, "%02x", root_hash[i]);
+        snprintf(want_hex + i * 2, 3, "%02x", clim_aot_bundle_root[i]);
+      }
+      NSLog(@"[ShrineCLIM] FATAL: bundle/AOT root mismatch (bundle=%s aot=%s); rebuild with ios/build-ios-aot.sh --regen",
+            got_hex, want_hex);
+      pl_store_free(store);
+      return nullptr;
+    }
+
     /* 32 MiB per semispace (grows on demand) — friendly to iPhone memory budget */
     pl_heap* heap = pl_heap_new((size_t)1 << 22, store);
     en_wisp* w = en_wisp_new(heap);
