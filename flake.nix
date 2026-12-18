@@ -23,11 +23,27 @@
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
       wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
+      arenasFor = system:
+        import ./nix/arenas.nix {
+          srcRoot = ./.;
+          pkgs = nixpkgs.legacyPackages.${system};
+          enkiPkg = runtimeFor system;
+        };
     in {
-      packages = forAllSystems (system: {
-        runtime = runtimeFor system;
-        runtime-wasm = wasmRuntimeFor system;
-      });
+      arenaClosures = (arenasFor "x86_64-linux").closures;
+      packages = forAllSystems (system:
+        let
+          arenas = arenasFor system;
+        in {
+          runtime = runtimeFor system;
+          runtime-wasm = wasmRuntimeFor system;
+          inherit (arenas)
+            boot-arena
+            compiler-arena
+            eden-modules-arena
+            core-library-arena
+            ;
+        });
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};

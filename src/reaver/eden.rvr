@@ -41,6 +41,7 @@
 (#bind incremental (#module foil-incremental))
 (define MountPlan incremental:MountPlan)
 (#bind modules (#module foil-modules))
+(#bind module-graph (#module foil-module-graph))
 (#bind ca (#module cairn))
 (#bind compiler-services (#module compiler-services))
 
@@ -157,9 +158,92 @@
   (Seq (Ice pinned) (force ($CoreBuild candidate pinned))))
 
 
+;; Reuse pre-compiled mount-layer artifacts when every source tree, authority,
+;; root, publication/compiler key, fresh predecessor (0), moment (1), and direct
+;; dependency subject pin matches exactly. Any mismatch or live reload (prior>0)
+;; falls back to reload:compile for the dirty closure only.
+(define (compile-or-reuse staged-mounts-pin spec owners read resolve previous
+                          prepared imported images-prev core-cache)
+  (define precompiled
+    (If (IsPin staged-mounts-pin) (Unpin staged-mounts-pin) []))
+  (define to-compile (publication:definition-names prepared))
+  (If (Or (Nil (Sz precompiled)) (Nil (Sz to-compile)))
+    (Seq (print ["Mount publication" (MountSpec.name spec)
+      "compiled modules" (Sz to-compile)])
+      (reload:compile prepared images-prev core-cache))
+    (let* ((ctx (publication:compilation-context prepared))
+           (system-key (context:publication-key ctx))
+           (compiler-key (context:compiler-key ctx))
+           (who-opt (Ix 6 ctx))
+           (expected (publication:expected-cases prepared))
+           (sources (_1 prepared))
+           (find-img (lambda (imgs name)
+             (find (lambda (pair) (Equal name (_0 pair))) imgs)))
+           (all-candidates (merge-images imported precompiled))
+           (dep-pins (map (lambda (pair)
+             [(_0 pair) (iced (Pin (driver:perc-subject (Unpin (_1 pair)))))])
+             all-candidates))
+           (dep-pin-for (lambda (name)
+             (define found (find-img dep-pins name))
+             (If found (_1 (_0 found)) 0)))
+           (direct-hit? (lambda (pair)
+             (define name (_0 pair))
+             (define def-paths (_1 pair))
+             (define found (find-img precompiled name))
+             (define src-entry (find-img sources name))
+             (If (Nil (And found (And src-entry (IsPin (_1 (_0 found)))))) 0
+               (let* ((perc (driver:require-perc (Unpin (_1 (_0 found)))))
+                      (sut (driver:perc-subject perc))
+                      (unit (subject:sut-context sut))
+                      (origin (And unit (context:module-context unit)))
+                      (deps (map driver:import-module (driver:perc-imports perc))))
+                 (And origin
+                   (And (Equal (_1 (_0 src-entry)) (driver:perc-rex perc))
+                     (And (Equal (_0 (context:module ctx name)) (_0 unit))
+                       (And (Equal system-key (context:publication-key origin))
+                         (And (Equal compiler-key (context:compiler-key origin))
+                           (And (Equal who-opt (Ix 6 origin))
+                             (And (all (lambda (p) (Eq 0 (_0 (ca:getax p expected)))) def-paths)
+                               (And (Eq (Sz def-paths) (Sz (rowify (ca:tapax (_1 unit)))))
+                                 (And (all (lambda (p)
+                                        (let ((m (ca:getax p (_1 unit))))
+                                          (And m (Eq 1 (_0 m))))) def-paths)
+                                   (Equal (take (Sz deps) (subject:sut-prevs sut))
+                                          (rev (map dep-pin-for deps))))))))))))))))
+           (dep-graph (map (lambda (pair)
+             (define name (_0 pair))
+             (define found (find-img precompiled name))
+             [name (If (And found (IsPin (_1 (_0 found))))
+                     (driver:perc-dependencies (Unpin (_1 (_0 found)))) [])])
+             to-compile))
+           (direct-misses (map _0 (filter (lambda (pair) (Nil (direct-hit? pair))) to-compile)))
+           (dirty (module-graph:affected dep-graph direct-misses))
+           (hit-pairs (filter (lambda (pair) (Nil (includes (Equal (_0 pair)) dirty))) to-compile))
+           (miss-names (filter (lambda (name) (includes (Equal name) dirty)) (map _0 to-compile)))
+           (hits (map (lambda (pair) (need (find-img precompiled (_0 pair)))) hit-pairs)))
+      (Seq (print ["Mount publication" (MountSpec.name spec)
+        "compiled modules" (Sz miss-names) "reused staged" (Sz hits)])
+        (cond
+          ((Nil (Sz miss-names))
+            (publication:with-precompiled prepared driver:empty-foil-cache hits))
+          ((Nil (Sz hits))
+            (reload:compile prepared images-prev core-cache))
+          (else
+            (let* ((artifacts2 (Weld hits imported))
+                   (root2 (lambda (name)
+                     (define found (find-img artifacts2 name))
+                     (If found
+                       (_0 (subject:sut-context (driver:perc-subject (Unpin (_1 (_0 found))))))
+                       (resolve name))))
+                   (miss-plan (source:prepare-publication-in owners read
+                     system-key compiler-key root2 artifacts2 previous miss-names))
+                   (miss-code (reload:compile miss-plan images-prev core-cache)))
+              (publication:with-precompiled prepared (_1 miss-code)
+                (Weld hits (_2 miss-code))))))))))
+
 ;; Construct the compiler closures first, then use them to prepare the world.
 ;; Mount publication reads captured records; initial scanning is the I/O step.
-(define (prepare self system resolve slot port specs scan-port scan-token terminal prior)
+(define (prepare-with self system staged-mounts-pin resolve slot port specs scan-port scan-token terminal prior)
   ;; Process-local host arguments must not enter saved compiler closures.
   (define specs (map (lambda (spec) (MountSpec.=host-arguments [] spec)) specs))
   (define local
@@ -240,9 +324,9 @@
       resolve (previous state) library-images core-images compiled-here (map _0 own)))
     (define prepared (MountPlan.publication planned))
     (define imported (MountPlan.imports planned))
-    (Seq (print ["Mount publication" (MountSpec.name spec)
-      "compiled modules" (Sz (publication:definition-names prepared))]) 0)
-    (define code (reload:compile prepared (images-at path state) (_1 (Unpin core-code))))
+    (define code
+      (compile-or-reuse staged-mounts-pin spec owners read resolve (previous state)
+        prepared imported (images-at path state) (_1 (Unpin core-code))))
     (define candidate
       (If (Sz (_2 code))
         (_0 (need-ok (publication:publish-local (Unpin core-pin)
@@ -387,8 +471,11 @@
   (force ($PreparedWorld current access core-images
     startup terminal-hook config-for)))
 
-(define (mounted-with self system resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path)
-  (define built (prepare self system resolve slot port specs scan-port scan-token terminal 0))
+(define (prepare self system resolve slot port specs scan-port scan-token terminal prior)
+  (prepare-with self system 0 resolve slot port specs scan-port scan-token terminal prior))
+
+(define (mounted-with-mounts self system staged-mounts-pin resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path)
+  (define built (prepare-with self system staged-mounts-pin resolve slot port specs scan-port scan-token terminal 0))
   (define core-pin (module-pin (PreparedWorld.images built) "stdlib/runtime"))
   (define core (Unpin core-pin))
   (define (tool path) (driver:get-perc path core))
@@ -409,12 +496,15 @@
   (SeqHost announced
     [server (PreparedWorld.terminal built) (PreparedWorld.images built)]))
 
+(define (mounted-with self system resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path)
+  (mounted-with-mounts self system 0 resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path))
+
 (define (mounted self system resolve slot port specs scan-port scan-token install terminal checkpoint)
   (define hosts (map (lambda (spec)
     [(MountSpec.name spec) (MountSpec.host-arguments spec)]) specs))
   (mounted-with self system resolve slot port specs hosts scan-port scan-token install terminal checkpoint ""))
 
-(define (start-launched self system resolve slot specs launch-path install terminal)
+(define (start-launched-with-mounts self system staged-mounts-pin resolve slot specs launch-path install terminal)
   (define policy (bootstrap:policy system))
   (define env-opt ((driver:get-perc ["eden" "host_env_from_file"] policy) launch-path))
   (If (Equal env-opt (abi:option policy "none"))
@@ -426,7 +516,10 @@
            (hosts (_3 env))
            (checkpoint (Ix 4 env))
            (status-path (Ix 5 env)))
-      (mounted-with self system resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path))))
+      (mounted-with-mounts self system staged-mounts-pin resolve slot port specs hosts scan-port scan-token install terminal checkpoint status-path))))
+
+(define (start-launched self system resolve slot specs launch-path install terminal)
+  (start-launched-with-mounts self system 0 resolve slot specs launch-path install terminal))
 
 (define (start self system resolve slot port specs scan-port scan-token install)
   (RunningWorld.helm
@@ -434,5 +527,5 @@
 ;; Fresh HTTP launch owns the root process after the REPL's #run handoff.
 (define (wait-stop ignored)
   (If (Le (Input 65536) 1) 0 (wait-stop 0)))
-(#export start start-launched prepare module wait-stop
+(#export start start-launched start-launched-with-mounts prepare prepare-with module wait-stop
          MountHook GroveUnit MountSpec ReloadBase PreparedWorld RunningWorld)
