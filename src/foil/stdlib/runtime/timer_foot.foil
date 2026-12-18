@@ -23,9 +23,6 @@
        tag=str
        fired_at=nat
 
-   + pending_retire
-     @ wire=path card_path=path drop_only=bool
-
    + task
      & feet/reply
        feet/fact
@@ -60,120 +57,60 @@
      ; (Try (\ x=nat (Send foot msg)) 0)
      | CloseHandle foot
 
-   + extract_cards
-     \ self=iota out=axal[saga]
-     ^ row[{* p=path c=out_card}]
-     = base=path [self 'out 'timer]
-     | out.tap.sift
-     \ {* rel=_ ver=_}
-     ? (eq rel.len 0) ./none
-     < held=_ (unpin ver.myth).get(bond/content)
-     > c=out_card held ./none
-     | ./some (* base.weld(rel) c)
-
    + launch_new
      \ sleep_fn={\ nat ^ nat}
-       parent=nat self=iota out=axal[saga] inflight=row[path]
-     ^ row[path]
-     = items | :/extract_cards self out
-     | items.fold inflight
-     \ seen=row[path] {* p=_ c=_}
-     ? (seen.any(\ q=path equal[path](q p))) seen
+       parent=nat self=iota out=axal[saga] st0=outbox_foot/state
+     ^ outbox_foot/state
+     = items | outbox_foot/extract self 'timer out
+     | items.fold st0
+     \ ;st=outbox_foot/state {* p=_ c=_}
+     ^ outbox_foot/state
+     ? (outbox_foot/seen p st) st
      ? (:/parse_alarm p c.payload)
-       > ./none
-         = no_w                   row[{* p=path w=writ}]/empty
-           cmd                    | foot_command/retire [p] no_w
-           cmds=row[foot_command] [cmd]
-           qry                    | feet/query/commit ./none cmds
-         ; (Send parent (feet/request '/timer/drop qry))
-         seen.snoc(p)
+       > ./none (outbox_foot/drop_card parent 'timer p st)
        > {./some al=_}
          = ;w | Spawn (:/waiter sleep_fn al)
          ; (SendCaps w 0 [0])
          ; (CloseHandle w)
-         seen.snoc(p)
-
-   + handle_reply
-     \ parent=nat reply=feet/reply seq=nat
-       inflight=row[path] pending=row[timer_foot/pending_retire]
-     ^ {* nat row[path] row[timer_foot/pending_retire]}
-     = hits pending.keep(\ pr=:/pending_retire equal[path](pr.wire reply.wire))
-     ? (eq hits.len 0) (* seq inflight pending)
-     = hit   hits.at(0)
-       rem_p pending.keep(\ pr=:/pending_retire not(equal[path](pr.wire reply.wire)))
-       bad=bool
-         ? reply.body
-           > c=feet/result/committed c.err.is_some
-         ./false
-     ? (and bad (not hit.drop_only))
-       = no_w                   row[{* p=path w=writ}]/empty
-         cmd                    | foot_command/retire [hit.card_path] no_w
-         cmds=row[foot_command] [cmd]
-         qry                    | feet/query/commit ./none cmds
-         wire=path              ['timer 'drop ($u seq)]
-         pr                     | :/pending_retire wire hit.card_path ./true
-       ; (Send parent (feet/request wire qry))
-       = out (* seq.inc inflight rem_p.snoc(pr))
-       out
-     = rest inflight.keep(\ p=path not(equal[path](p hit.card_path)))
-     (* seq rest rem_p)
+         | outbox_foot/track p st
 
    + continue_with
      ' Live loop entrypoint preserved across runtime_reload/foot handoff.
      \ sleep_fn={\ nat ^ nat}
        init=feet/init
-       inflight0=row[path]
-       pending0=row[timer_foot/pending_retire]
-       seq0=nat
+       st0=outbox_foot/state
        self=nat
      ^ nat
      = world init.home.at(0)
-     % inflight=row[path] inflight0
-       pending=row[timer_foot/pending_retire] pending0
-       seq=nat seq0
+     % st=outbox_foot/state st0
      ^ nat
      = ;{* msg=_ caps=_} | Recv[timer_foot/task] 0
      ; (helm/close_caps caps)
      ? msg
        > {feet/fact _ _ out=_}
-         = ;next | :/launch_new sleep_fn init.parent world out inflight
-         | _ next pending seq
+         = ;next | :/launch_new sleep_fn init.parent world out st
+         | _ next
        > fired=timer_foot/fired_msg
-         = card | :/fire_card fired.fired_at fired.tag
-           wr=writ
-             ? fired.op
-               > {./some op_p=_} (writ/weep op_p card)
-               > ./none (writ/make card)
-           writes=row[{* p=path w=writ}] [(* fired.target wr)]
-           cmd                           | foot_command/retire [fired.card_path] writes
-           cmds=row[foot_command]        [cmd]
-           qry                           | feet/query/commit ./none cmds
-           wire=path                     ['timer 'retire ($u seq)]
-           pr                            | :/pending_retire wire fired.card_path ./false
-         ; (Send init.parent (feet/request wire qry))
-         | _ inflight pending.snoc(pr) seq.inc
+         = card  | :/fire_card fired.fired_at fired.tag
+           ;next | outbox_foot/retire_reply init.parent 'timer
+                   fired.card_path fired.target fired.op card st
+         | _ next
        > reply=feet/reply
-         = ;{* next_s=_ next_i=_ next_p=_}
-           | :/handle_reply init.parent reply seq inflight pending
-         | _ next_i next_p next_s
+         = ;next | outbox_foot/handle_reply init.parent 'timer reply st
+         | _ next
        > swapped=runtime_reload/foot
-         swapped..resume((* init inflight pending seq self))
-       > i=feet/init (_ inflight pending seq)
+         swapped..resume((* init st self))
+       > i=feet/init (_ st)
 
    + continue
-     \ init=feet/init
-       inflight0=row[path]
-       pending0=row[timer_foot/pending_retire]
-       seq0=nat
-       self=nat
+     \ init=feet/init st0=outbox_foot/state self=nat
      ^ nat
-     | :/continue_with Sleep init inflight0 pending0 seq0 self
+     | :/continue_with Sleep init st0 self
 
    + run_with
      \ sleep_fn={\ nat ^ nat} init=feet/init self=nat
      ^ nat
-     | :/continue_with sleep_fn init row[path]/empty
-       row[timer_foot/pending_retire]/empty 1 self
+     | :/continue_with sleep_fn init outbox_foot/empty_state self
 
    + run
      \ init=feet/init self=nat

@@ -300,7 +300,7 @@
          ; (helm/close_caps caps)
          ./none
        > {./ok ready=_}
-         ? (Try ready.commit 0)
+         ? (Try ready.commit args)
            > {./err _}
              = msg | runtime_reload/failed "Reload commit failed"
              ; (Send caps.at(0) msg)
@@ -308,7 +308,7 @@
              ./none
          ; (Send caps.at(0) (runtime_reload/done ready.data))
          ; (helm/close_caps caps)
-         | ./some ready.resume
+         | ./some (\ ignored=nat (ready..resume(args)))
 
    + handle_service
      \ members=row[helm/member] call=foot_service/request caps=row[nat]
@@ -793,7 +793,7 @@
    + request
      @ prepare={\ any ^ either[str runtime_reload/prepared]}
    + prepared
-     @ commit={\ nat ^ nat} resume={\ nat ^ nat} data=any
+     @ commit={\ any ^ nat} resume={\ any ^ nat} data=any
    + done
      @ data=any
    + failed
@@ -810,3 +810,100 @@
        > query=runtime_reload/request msg ./false
        ./true
      | helm/forward_gateway ok self
+
+ + outbox_foot
+   ' Shared outbox card extraction, atomic retirement, drop-only fallback,
+   ' and reply tracking for dumb-pipe I/O feet (/io/http_out, /io/timer,
+   ' /io/btc).
+   + pending
+     @ wire=path card_path=path drop_only=bool
+
+   + state
+     @ inflight=row[path]
+       pending=row[outbox_foot/pending]
+       seq=nat
+
+   + empty_state
+     ^ outbox_foot/state
+     | outbox_foot/state row[path]/empty row[outbox_foot/pending]/empty 1
+
+   + seen
+     \ card_path=path st=outbox_foot/state
+     ^ bool
+     st.inflight.any(\ q=path equal[path](q card_path))
+
+   + track
+     \ card_path=path st=outbox_foot/state
+     ^ outbox_foot/state
+     st.set_inflight(st.inflight.snoc(card_path))
+
+   + extract
+     \ self=iota foot_name=iota out=axal[saga]
+     ^ row[{* p=path c=out_card}]
+     = base=path [self 'out foot_name]
+     | out.tap.sift
+     \ {* rel=_ ver=_}
+     ? (eq rel.len 0) ./none
+     < held=_ (unpin ver.myth).get(bond/content)
+     > c=out_card held ./none
+     | ./some (* base.weld(rel) c)
+
+   + drop_card
+     ' Tracked drop-only retirement for malformed outbox cards so the
+     ' path is cleanly removed from inflight once Helm replies.
+     \ parent=nat foot_name=iota card_path=path st=outbox_foot/state
+     ^ outbox_foot/state
+     = no_w                   row[{* p=path w=writ}]/empty
+       cmd                    | foot_command/retire [card_path] no_w
+       cmds=row[foot_command] [cmd]
+       qry                    | feet/query/commit ./none cmds
+       wire=path              [foot_name 'drop ($u st.seq)]
+       pr                     | outbox_foot/pending wire card_path ./true
+     ; (Send parent (feet/request wire qry))
+     | outbox_foot/state st.inflight.snoc(card_path) st.pending.snoc(pr)
+       st.seq.inc
+
+   + retire_reply
+     ' Atomically retire an outbox card and commit its reply write
+     ' (using writ/weep when reply_op is present, or writ/make).
+     \ parent=nat foot_name=iota card_path=path reply_to=path
+       reply_op=maybe[path] result_card=myth st=outbox_foot/state
+     ^ outbox_foot/state
+     = wr=writ
+         ? reply_op
+           > {./some op_p=_} (writ/weep op_p result_card)
+           > ./none (writ/make result_card)
+       writes=row[{* p=path w=writ}] [(* reply_to wr)]
+       cmd                           | foot_command/retire [card_path] writes
+       cmds=row[foot_command]        [cmd]
+       qry                           | feet/query/commit ./none cmds
+       wire=path                     [foot_name 'retire ($u st.seq)]
+       pr                            | outbox_foot/pending wire card_path ./false
+     ; (Send parent (feet/request wire qry))
+     | outbox_foot/state st.inflight st.pending.snoc(pr) st.seq.inc
+
+   + handle_reply
+     ' Correlate Helm's commit reply. If a retire+write commit was
+     ' rejected, retry once with a drop-only retire so the outbox card
+     ' never loops infinitely.
+     \ parent=nat foot_name=iota reply=feet/reply st=outbox_foot/state
+     ^ outbox_foot/state
+     = hits st.pending.keep(\ pr=outbox_foot/pending equal[path](pr.wire reply.wire))
+     ? (eq hits.len 0) st
+     = hit   hits.at(0)
+       rem_p st.pending.keep(\ pr=outbox_foot/pending not(equal[path](pr.wire reply.wire)))
+       bad=bool
+         ? reply.body
+           > c=feet/result/committed c.err.is_some
+         ./false
+     ? (and bad (not hit.drop_only))
+       = no_w                   row[{* p=path w=writ}]/empty
+         cmd                    | foot_command/retire [hit.card_path] no_w
+         cmds=row[foot_command] [cmd]
+         qry                    | feet/query/commit ./none cmds
+         wire=path              [foot_name 'drop ($u st.seq)]
+         pr                     | outbox_foot/pending wire hit.card_path ./true
+       ; (Send parent (feet/request wire qry))
+       | outbox_foot/state st.inflight rem_p.snoc(pr) st.seq.inc
+     = rest st.inflight.keep(\ p=path not(equal[path](p hit.card_path)))
+     | outbox_foot/state rest rem_p st.seq

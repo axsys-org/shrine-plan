@@ -42,9 +42,6 @@
      ^ row[http_out_foot/cred]
      | args.sift :/parse_cred
 
-   + pending_retire
-     @ wire=path card_path=path drop_only=bool
-
    + req
      @ card_path=path
        method=str
@@ -158,120 +155,64 @@
      ; (Try (\ x=nat (Send foot msg)) 0)
      | CloseHandle foot
 
-   + extract_cards
-     \ self=iota out=axal[saga]
-     ^ row[{* p=path c=out_card}]
-     = base=path [self 'out 'http_out]
-     | out.tap.sift
-     \ {* rel=_ ver=_}
-     ? (eq rel.len 0) ./none
-     < held=_ (unpin ver.myth).get(bond/content)
-     > c=out_card held ./none
-     | ./some (* base.weld(rel) c)
-
    + launch_new
      \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
-       parent=nat self=iota out=axal[saga] inflight=row[path]
-     ^ row[path]
-     = items | :/extract_cards self out
-     | items.fold inflight
-     \ seen=row[path] {* p=_ c=_}
-     ? (seen.any(\ q=path equal[path](q p))) seen
+       parent=nat self=iota out=axal[saga] st0=outbox_foot/state
+     ^ outbox_foot/state
+     = items | outbox_foot/extract self 'http_out out
+     | items.fold st0
+     \ ;st=outbox_foot/state {* p=_ c=_}
+     ^ outbox_foot/state
+     ? (outbox_foot/seen p st) st
      ? (:/parse_req p c.payload)
-       > ./none
-         = no_w                   row[{* p=path w=writ}]/empty
-           cmd                    | foot_command/retire [p] no_w
-           cmds=row[foot_command] [cmd]
-           qry                    | feet/query/commit ./none cmds
-         ; (Send parent (feet/request '/http_out/drop qry))
-         seen.snoc(p)
+       > ./none (outbox_foot/drop_card parent 'http_out p st)
        > {./some rq=_}
          = ;w | Spawn (:/worker run_req rq)
          ; (SendCaps w 0 [0])
          ; (CloseHandle w)
-         seen.snoc(p)
-
-   + handle_reply
-     \ parent=nat reply=feet/reply seq=nat
-       inflight=row[path] pending=row[http_out_foot/pending_retire]
-     ^ {* nat row[path] row[http_out_foot/pending_retire]}
-     = hits pending.keep(\ pr=:/pending_retire equal[path](pr.wire reply.wire))
-     ? (eq hits.len 0) (* seq inflight pending)
-     = hit   hits.at(0)
-       rem_p pending.keep(\ pr=:/pending_retire not(equal[path](pr.wire reply.wire)))
-       bad=bool
-         ? reply.body
-           > c=feet/result/committed c.err.is_some
-         ./false
-     ? (and bad (not hit.drop_only))
-       = no_w                   row[{* p=path w=writ}]/empty
-         cmd                    | foot_command/retire [hit.card_path] no_w
-         cmds=row[foot_command] [cmd]
-         qry                    | feet/query/commit ./none cmds
-         wire=path              ['http_out 'drop ($u seq)]
-         pr                     | :/pending_retire wire hit.card_path ./true
-       ; (Send parent (feet/request wire qry))
-       = out (* seq.inc inflight rem_p.snoc(pr))
-       out
-     = rest inflight.keep(\ p=path not(equal[path](p hit.card_path)))
-     (* seq rest rem_p)
+         | outbox_foot/track p st
 
    + continue
      ' Live loop entrypoint preserved across runtime_reload/foot handoff.
      \ creds=row[http_out_foot/cred]
        custom=maybe[{\ http_out_foot/req ^ http_out_foot/resp}]
        init=feet/init
-       inflight0=row[path]
-       pending0=row[http_out_foot/pending_retire]
-       seq0=nat
+       st0=outbox_foot/state
        self=nat
      ^ nat
      = world   init.home.at(0)
        run_req custom.fall((:/perform creds))
-     % inflight=row[path] inflight0
-       pending=row[http_out_foot/pending_retire] pending0
-       seq=nat seq0
+     % st=outbox_foot/state st0
      ^ nat
      = ;{* msg=_ caps=_} | Recv[http_out_foot/task] 0
      ; (helm/close_caps caps)
      ? msg
        > {feet/fact _ _ out=_}
-         = ;next | :/launch_new run_req init.parent world out inflight
-         | _ next pending seq
+         = ;next | :/launch_new run_req init.parent world out st
+         | _ next
        > done=http_out_foot/done_msg
-         = card | :/resp_card done.result
-           wr=writ
-             ? done.reply_op
-               > {./some op_p=_} (writ/weep op_p card)
-               > ./none (writ/make card)
-           writes=row[{* p=path w=writ}] [(* done.reply_to wr)]
-           cmd                           | foot_command/retire [done.card_path] writes
-           cmds=row[foot_command]        [cmd]
-           qry                           | feet/query/commit ./none cmds
-           wire=path                     ['http_out 'retire ($u seq)]
-           pr                            | :/pending_retire wire done.card_path ./false
-         ; (Send init.parent (feet/request wire qry))
-         | _ inflight pending.snoc(pr) seq.inc
+         = card  | :/resp_card done.result
+           ;next | outbox_foot/retire_reply init.parent 'http_out
+                   done.card_path done.reply_to done.reply_op card st
+         | _ next
        > reply=feet/reply
-         = ;{* next_s=_ next_i=_ next_p=_}
-           | :/handle_reply init.parent reply seq inflight pending
-         | _ next_i next_p next_s
+         = ;next | outbox_foot/handle_reply init.parent 'http_out reply st
+         | _ next
        > swapped=runtime_reload/foot
-         swapped..resume((* creds custom init inflight pending seq self))
-       > i=feet/init (_ inflight pending seq)
+         swapped..resume((* creds custom init st self))
+       > i=feet/init (_ st)
 
    + run_with
      \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
        init=feet/init self=nat
      ^ nat
      | :/continue row[http_out_foot/cred]/empty (./some run_req) init
-       row[path]/empty row[http_out_foot/pending_retire]/empty 1 self
+       outbox_foot/empty_state self
 
    + run
      \ creds=row[http_out_foot/cred] init=feet/init self=nat
      ^ nat
-     | :/continue creds ./none init row[path]/empty
-       row[http_out_foot/pending_retire]/empty 1 self
+     | :/continue creds ./none init outbox_foot/empty_state self
 
    + start_with
      \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
