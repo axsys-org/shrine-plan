@@ -1,7 +1,36 @@
 #!/bin/sh
 # Shared gate; see doc/testing.md and test-inventory.json.
-python3 "$(dirname "$0")/foil_layers.py" || exit $?
-python3 "$(dirname "$0")/foil_layers_test.py" || exit $?
-python3 "$(dirname "$0")/slot_catalog.py" --check || exit $?
-python3 "$(dirname "$0")/slot-catalog-test.py" || exit $?
-exec python3 "$(dirname "$0")/test_runner.py" "$@"
+# Run the four Python preflight checks in one interpreter process before exec'ing test_runner.py.
+DIR="$(dirname "$0")"
+python3 - "$DIR" <<'PY' || exit $?
+import importlib.util, sys, unittest
+from pathlib import Path
+
+xdir = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(xdir))
+
+import foil_layers, slot_catalog
+
+errors = foil_layers.check(xdir.parent / 'src/foil')
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    raise SystemExit(1)
+
+sys.argv = [str(xdir / 'slot_catalog.py'), '--check']
+if slot_catalog.main():
+    raise SystemExit(1)
+
+def run_test_file(filename):
+    spec = importlib.util.spec_from_file_location(Path(filename).stem.replace('-', '_'), xdir / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+run_test_file('foil_layers_test.py')
+run_test_file('slot-catalog-test.py')
+PY
+exec python3 "$DIR/test_runner.py" "$@"

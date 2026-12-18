@@ -9,6 +9,7 @@ for no-op cache hits and never computes dependency invalidation.
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -29,7 +30,7 @@ def inputs(source, template, wisp):
     namespace = hashlib.sha256(b'foil-test-snapshot/v2-incremental\0')
     namespace.update((template / 'ready').read_bytes())
     namespace.update(Path(__file__).read_bytes())
-    closure = runner.reaver_closure(['foil-test-cache', 'foil-test-runner'], source)
+    closure = runner.reaver_closure(['foil-test-cache', 'foil-test-runner', 'plangrm'], source)
     for path in sorted(source.rglob('*')):
         if not path.is_file():
             continue
@@ -91,7 +92,9 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 lines += ['(#bind test_measure (#module test-measure))',
                           timing.mark('begin', 'runtime.group', 'preparation')]
             if not previous:
-                loads = ['(#bind fixture_std (#module std))', '(#import fixture_std)',
+                loads = ['(#bind fixture_tier (#module plangrm))',
+                         '(Install fixture_tier:compileP6)',
+                         '(#bind fixture_std (#module std))', '(#import fixture_std)',
                          '(#bind fixture_builder (#module foil-test-cache))',
                          '(#bind runner (#module foil-test-runner))',
                          '(define fixture_cache (Pin fixture_builder:empty-images))']
@@ -106,9 +109,10 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             if phase_timings:
                 lines.append(timing.mark('end', 'runtime.group', 'preparation'))
             lines.append('(print "TEST-RUN-DONE")')
+            prep_env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
             code, complete, seconds = runner.run_process(
                 [wisp, '--file-root', str(source), 'snap', 'root', '_'], generation,
-                '\n'.join(lines) + '\n', timeout)
+                '\n'.join(lines) + '\n', timeout, env=prep_env)
             log = (generation / 'out.log').read_text(errors='replace')
             counts = re.findall(r'^\("TEST-CACHE"\s+' + runner.ATOM + r'\s+' + runner.ATOM + r'\)', log, re.M)
             if not runner.verdict(log, code, complete)[0] or len(counts) != 1:
