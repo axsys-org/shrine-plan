@@ -1,0 +1,582 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+-* '/ops_core
+-* '/ops_json
+-* '/ops_ui
+-* '/ops_enrol_wire
+
+ ' Ops Control mount: initializes /<self>/ops/* records and the
+ ' /<self>/ops/operations -> /<self>/out/do outbox herald at activate,
+ ' and serves the loopback /ops/api/* HTTP control plane.
+
+ + ops_mount
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ either[iota namespace]
+     | writes.fold_ok state
+     \ cur=namespace {* p=_ w=_}
+     ^ either[iota namespace]
+     | grove_install/change p w cur
+
+   + ensure_empty
+     \ p=path state=namespace acc=row[{* p=path w=writ}]
+     ^ row[{* p=path w=writ}]
+     ? (ns_util/live p state) acc
+     acc.snoc((* p (writ/make myth/new)))
+
+   + activate
+     \ state=namespace
+     ^ either[pail namespace]
+     = self state.self
+       none row[{* p=path w=writ}]/empty
+       w0   | :/ensure_empty (ops_core/root_path self) state none
+       w1   | :/ensure_empty (ops_core/providers_path self) state w0
+       w2   | :/ensure_empty (ops_core/releases_path self) state w1
+       w3   | :/ensure_empty (ops_core/hosts_path self) state w2
+       w4   | :/ensure_empty (ops_core/instances_path self) state w3
+       w5   | :/ensure_empty (ops_core/checkpoints_path self) state w4
+       w6   | :/ensure_empty (ops_core/audit_dir_path self) state w5
+       w7   | :/ensure_empty (ops_core/do_home_path self) state w6
+       w7b  | :/ensure_empty (ops_enrol_wire/home_path self) state w7
+       cfgp | ops_core/config_path self
+       w8
+         ? (ns_util/live cfgp state) w7b
+         w7b.snoc((* cfgp (writ/make (ops_core/default_config_myth self))))
+       horn | ops_core/do_horn_path self
+       lore | lore/line "Emits /out/do wake cards on /ops/operations changes"
+       hrec | form/card ops_core/do_herald lore
+       w9
+         ? (ns_util/live horn state) w8
+         w8.snoc((* horn (writ/make hrec)))
+       opsp | ops_core/ops_dir_path self
+       wrec | ops_core/ops_watch_record self
+       w10
+         ? (ns_util/live opsp state)
+           w9.snoc((* opsp (writ/poke wrec)))
+         w9.snoc((* opsp (writ/make wrec)))
+     ? (:/apply_writes w10 state)
+       > {./ok next=_} (./ok next)
+       > {./err why=_} (./err (pails/q why))
+
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     | ops_enrol_wire/start server self arguments
+
+   ' --- Helper: run pure planner on snapshot and commit ---
+
+   + run_plan
+     \ plan_fn={\ namespace ^ either[str row[foot_command]]}
+       extra=row[jkv]
+     ^ http_foot/action
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (plan_fn st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok cmds=_} (http_foot/snap_json [(json/kv_bool "ready" ./true)])
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok _}
+           ' Re-run planner inside snapshot->commit? Use direct snapshot via
+           ' commit closure; here we pass commands via a pure second-step
+           ' snapshot or build directly when stateless. Wait: http_foot/action
+           ' cannot return row[foot_command] through answer_kvs directly, so
+           ' each handler uses snapshot+commit cleanly.
+           | http_foot/json_ok extra
+     | ./after (./snapshot probe) next
+
+   ' --- POST handlers ---
+
+   + handle_register_provider
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = id      | json/get_str "id" kvs
+       kind    | json/get_str "kind" kvs
+       base    | json/get_str "api_base" kvs
+       region  | json/get_str "region" kvs
+       proj    | json/get_str "project_id" kvs
+       ssh_ids | json/get_str "ssh_key_ids" kvs
+       fw_id   | json/get_str "firewall_id" kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_register_provider id kind base region proj ssh_ids fw_id ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = p   | ops_core/provider_path self id
+             seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json
+             [(json/kv_bool "live" (ns_util/live p st))
+              (json/kv_nat "seq" seq)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = live | json/get_bool "live" ./false sk
+             seq  | json/get_nat "seq" 1 sk
+             p    | ops_core/provider_path self id
+             m    | myth/sing '/kind (pails/t kind)
+             m    m.put('/api_base pails/t(base))
+             m    m.put('/region pails/t(region))
+             m    m.put('/project_id pails/t(proj))
+             m    m.put('/ssh_key_ids pails/t(ssh_ids))
+             m    m.put('/firewall_id pails/t(fw_id))
+             m    m.put('/enabled pails/n(1))
+             ac   | ops_core/audit_cmd self seq ts who "register_provider" id "" "ok" base
+             cmds [(ns_util/upsert p m live) ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "provider_id" id)])
+     | ./after (./snapshot probe) next
+
+   + handle_register_release
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = id      | json/get_str "id" kvs
+       digest  | json/get_str "digest" kvs
+       label   | json/get_str "label" kvs
+       url     | json/get_str "url" kvs
+       sig     | json/get_str "manifest_sig" kvs
+       abi     | json/get_str "runtime_abi" kvs
+       pfmt    | json/get_str "persistence_format" kvs
+       shape   | json/get_str "sovereign_shape" kvs
+       ram     | json/get_nat "min_ram_mb" 2048 kvs
+       ver     | json/get_bool "verified" ./true kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_register_release id digest label url sig abi pfmt shape ram ver ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = p   | ops_core/release_path self id
+             seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json
+             [(json/kv_bool "live" (ns_util/live p st))
+              (json/kv_nat "seq" seq)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = live | json/get_bool "live" ./false sk
+             seq  | json/get_nat "seq" 1 sk
+             p    | ops_core/release_path self id
+             m    | myth/sing '/digest (pails/t digest)
+             m    m.put('/label pails/t(label))
+             m    m.put('/url pails/t(url))
+             m    m.put('/manifest_sig pails/t(sig))
+             m    m.put('/runtime_abi pails/t(abi))
+             m    m.put('/persistence_format pails/t(pfmt))
+             m    m.put('/sovereign_shape pails/t(shape))
+             m    m.put('/min_ram_mb pails/n(ram))
+             m    m.put('/verified pails/n((? ver 1 0)))
+             ac   | ops_core/audit_cmd self seq ts who "register_release" id "" "ok" digest
+             cmds [(ns_util/upsert p m live) ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "release_id" id)])
+     | ./after (./snapshot probe) next
+
+   + handle_provision
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = host_id  | json/get_str "host_id" kvs
+       op_id    | json/get_str "op_id" kvs
+       prov_id  | json/get_str "provider_id" kvs
+       region   | json/get_str "region" kvs
+       size     | json/get_str "size" kvs
+       image    | json/get_str "image" kvs
+       rel_id   | json/get_str "release_id" kvs
+       role     | json/get_str "role" kvs
+       mounts   | json/get_str "mounts" kvs
+       run_id   | json/get_str "run_id" kvs
+       tok_hash | json/get_str "token_hash" kvs
+       udata    | json/get_str "user_data" kvs
+       ttl_s    | json/get_nat "ttl_s" 3600 kvs
+       enr_ttl  | json/get_nat "enrol_ttl_s" 900 kvs
+       actor    | json/get_str "actor" kvs
+       who=str  (? (eq actor.len 0) "operator" actor)
+       img=str  (? (eq image.len 0) "ubuntu-24-04-x64" image)
+       r_s=str  (? (eq role.len 0) "worker" role)
+       m_s=str  (? (eq mounts.len 0) "mesa,ops_agent" mounts)
+       ts       now
+       h_exp    | add ts ttl_s
+       e_exp    | add ts enr_ttl
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_provision_host host_id op_id prov_id region size img rel_id r_s m_s run_id tok_hash e_exp h_exp udata ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json [(json/kv_nat "seq" seq)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = seq        | json/get_nat "seq" 1 sk
+             intent_tag | str/cat_all ["shrine-intent:" op_id]
+             d_rec      | myth/sing '/lifecycle (pails/t "active")
+             d_rec      d_rec.put('/provider_id pails/t(prov_id))
+             d_rec      d_rec.put('/region pails/t(region))
+             d_rec      d_rec.put('/size pails/t(size))
+             d_rec      d_rec.put('/image pails/t(img))
+             d_rec      d_rec.put('/release_id pails/t(rel_id))
+             d_rec      d_rec.put('/role pails/t(r_s))
+             d_rec      d_rec.put('/mounts pails/t(m_s))
+             d_rec      d_rec.put('/run_id pails/t(run_id))
+             d_rec      d_rec.put('/expires_at pails/n(h_exp))
+             d_rec      d_rec.put('/created_at pails/n(ts))
+             e_rec      | myth/sing '/state (pails/t "pending")
+             e_rec      e_rec.put('/token_hash pails/t(tok_hash))
+             e_rec      e_rec.put('/expires_at pails/n(e_exp))
+             e_rec      e_rec.put('/expected_release_id pails/t(rel_id))
+             p_rec      | myth/sing '/status (pails/t "pending")
+             o_rec      | myth/sing '/kind (pails/t "provision")
+             o_rec      o_rec.put('/target_host_id pails/t(host_id))
+             o_rec      o_rec.put('/provider_id pails/t(prov_id))
+             o_rec      o_rec.put('/actor pails/t(who))
+             o_rec      o_rec.put('/intent_tag pails/t(intent_tag))
+             o_rec      o_rec.put('/state pails/t("requested"))
+             o_rec      o_rec.put('/attempt_count pails/n(0))
+             o_rec      o_rec.put('/next_poll_at pails/n(0))
+             o_rec      o_rec.put('/created_at pails/n(ts))
+             o_rec      o_rec.put('/updated_at pails/n(ts))
+             o_rec      o_rec.put('/user_data pails/t(udata))
+             ac         | ops_core/audit_cmd self seq ts who "provision" host_id op_id "requested" size
+             cmds=row[foot_command]
+               [(task/vine (ops_core/host_desired_path self host_id) (writ/make d_rec))
+                (task/vine (ops_core/host_provider_path self host_id) (writ/make p_rec))
+                (task/vine (ops_core/host_enrolment_path self host_id) (writ/make e_rec))
+                (task/vine (ops_core/op_path self op_id) (writ/make o_rec))
+                ac]
+             ex
+               [(json/kv_str "host_id" host_id)
+                (json/kv_str "op_id" op_id)
+                (json/kv_str "intent_tag" intent_tag)]
+           | ./commit ./none cmds (http_foot/commit_json ex)
+     | ./after (./snapshot probe) next
+
+   + handle_reboot
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = host_id | json/get_str "host_id" kvs
+       op_id   | json/get_str "op_id" kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_reboot_host host_id op_id ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           > {./some h=_} (ops_core/read_host self host_id st)
+             | http_foot/json_error_resp 404 "unknown host"
+           = seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json
+             [(json/kv_nat "seq" seq)
+              (json/kv_str "provider_id" h.desired.provider_id)
+              (json/kv_str "external_id" h.provider.external_id)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = seq     | json/get_nat "seq" 1 sk
+             prov_id | json/get_str "provider_id" sk
+             ext_id  | json/get_str "external_id" sk
+             o_rec   | myth/sing '/kind (pails/t "reboot")
+             o_rec   o_rec.put('/target_host_id pails/t(host_id))
+             o_rec   o_rec.put('/provider_id pails/t(prov_id))
+             o_rec   o_rec.put('/actor pails/t(who))
+             o_rec   o_rec.put('/intent_tag pails/t(str/cat_all(["shrine-host:" host_id])))
+             o_rec   o_rec.put('/state pails/t("requested"))
+             o_rec   o_rec.put('/provider_ref pails/t(ext_id))
+             o_rec   o_rec.put('/attempt_count pails/n(0))
+             o_rec   o_rec.put('/next_poll_at pails/n(0))
+             o_rec   o_rec.put('/created_at pails/n(ts))
+             o_rec   o_rec.put('/updated_at pails/n(ts))
+             ac      | ops_core/audit_cmd self seq ts who "reboot" host_id op_id "requested" ext_id
+             cmds    [(task/vine (ops_core/op_path self op_id) (writ/make o_rec)) ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "op_id" op_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_decommission
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = host_id | json/get_str "host_id" kvs
+       ext_id  | json/get_str "confirm_external_id" kvs
+       op_id   | json/get_str "op_id" kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_decommission_host host_id ext_id op_id ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           > {./some h=_} (ops_core/read_host self host_id st)
+             | http_foot/json_error_resp 404 "unknown host"
+           = seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json
+             [(json/kv_nat "seq" seq)
+              (json/kv_str "provider_id" h.desired.provider_id)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = seq     | json/get_nat "seq" 1 sk
+             prov_id | json/get_str "provider_id" sk
+             d_upd   | myth/sing '/lifecycle (pails/t "decommissioning")
+             o_rec   | myth/sing '/kind (pails/t "decommission")
+             o_rec   o_rec.put('/target_host_id pails/t(host_id))
+             o_rec   o_rec.put('/provider_id pails/t(prov_id))
+             o_rec   o_rec.put('/actor pails/t(who))
+             o_rec   o_rec.put('/intent_tag pails/t(str/cat_all(["shrine-host:" host_id])))
+             o_rec   o_rec.put('/state pails/t("requested"))
+             o_rec   o_rec.put('/provider_ref pails/t(ext_id))
+             o_rec   o_rec.put('/attempt_count pails/n(0))
+             o_rec   o_rec.put('/next_poll_at pails/n(0))
+             o_rec   o_rec.put('/created_at pails/n(ts))
+             o_rec   o_rec.put('/updated_at pails/n(ts))
+             ac      | ops_core/audit_cmd self seq ts who "decommission" host_id op_id "requested" ext_id
+             cmds
+               [(task/vine (ops_core/host_desired_path self host_id) (writ/poke d_upd))
+                (task/vine (ops_core/op_path self op_id) (writ/make o_rec))
+                ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "op_id" op_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_enrol_verify
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = ts    now
+       claim
+         | ops_core/enrol_claim
+           (json/get_str "host_id" kvs)
+           (json/get_str "host_pubkey" kvs)
+           (json/get_str "instance_id" kvs)
+           (json/get_str "mesa_pubkey" kvs)
+           (json/get_str "mesa_host" kvs)
+           (json/get_nat "mesa_port" 0 kvs)
+           (json/get_str "release_id" kvs)
+           (json/get_str "token" kvs)
+           (json/get_str "signature" kvs)
+           ts
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/verify_enrolment_claim claim st)
+         > {./err why=_} (http_foot/json_error_resp 403 why)
+         > {./ok _}
+           = ip   | ops_core/instance_path self claim.instance_id
+             seq  | ops_core/next_audit_seq self st
+             h    (ops_core/read_host self claim.host_id st)
+             role h.run(\ hv=ops_core/host_view hv.desired.role).fall("worker")
+             erel h.run(\ hv=ops_core/host_view hv.enrolment.expected_release_id).fall("")
+           | http_foot/snap_json
+             [(json/kv_bool "i_live" (ns_util/live ip st))
+              (json/kv_nat "seq" seq)
+              (json/kv_str "role" role)
+              (json/kv_str "expected_release_id" erel)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = i_liv | json/get_bool "i_live" ./false sk
+             seq   | json/get_nat "seq" 1 sk
+             role  | json/get_str "role" sk
+             erel  | json/get_str "expected_release_id" sk
+             e_upd | myth/sing '/state (pails/t "enrolled")
+             e_upd e_upd.put('/token_hash pails/t(""))
+             e_upd e_upd.put('/host_pubkey pails/t(claim.host_pubkey_hex))
+             e_upd e_upd.put('/instance_id pails/t(claim.instance_id))
+             e_upd e_upd.put('/mesa_pubkey pails/t(claim.mesa_pubkey_hex))
+             e_upd e_upd.put('/mesa_host pails/t(claim.mesa_host))
+             e_upd e_upd.put('/mesa_port pails/n(claim.mesa_port))
+             e_upd e_upd.put('/enrolled_at pails/n(ts))
+             e_upd e_upd.put('/reject_reason pails/t(""))
+             i_rec | myth/sing '/host_id (pails/t claim.host_id)
+             i_rec i_rec.put('/desired_release_id pails/t(erel))
+             i_rec i_rec.put('/observed_release_id pails/t(claim.release_id))
+             i_rec i_rec.put('/role pails/t(role))
+             i_rec i_rec.put('/status pails/t("enrolled"))
+             i_rec i_rec.put('/last_seen_at pails/n(ts))
+             ip    | ops_core/instance_path self claim.instance_id
+             ac    | ops_core/audit_cmd self seq ts claim.instance_id "enrol" claim.host_id "" "enrolled" claim.release_id
+             cmds
+               [(task/vine (ops_core/host_enrolment_path self claim.host_id) (writ/poke e_upd))
+                (ns_util/upsert ip i_rec i_liv)
+                ac]
+           | ./commit ./none cmds
+             (http_foot/commit_json
+               [(json/kv_str "host_id" claim.host_id)
+                (json/kv_str "instance_id" claim.instance_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_heartbeat
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = host_id | json/get_str "host_id" kvs
+       inst_id | json/get_str "instance_id" kvs
+       rel_id  | json/get_str "release_id" kvs
+       abi     | json/get_str "runtime_abi" kvs
+       pfmt    | json/get_str "persistence_format" kvs
+       health  | json/get_str "health" kvs
+       uptime  | json/get_nat "uptime_s" 0 kvs
+       epoch   | json/get_nat "epoch" 0 kvs
+       rift    | json/get_nat "mesa_rift" 0 kvs
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (ops_core/plan_record_heartbeat host_id inst_id rel_id abi pfmt health uptime epoch rift ts st)
+         > {./err why=_} (http_foot/json_error_resp 403 why)
+         > {./ok _}
+           = op | ops_core/host_observed_path self host_id
+           | http_foot/snap_json [(json/kv_bool "live" (ns_util/live op st))]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = live | json/get_bool "live" ./false sk
+             op   | ops_core/host_observed_path self host_id
+             m    | myth/sing '/instance_id (pails/t inst_id)
+             m    m.put('/observed_release_id pails/t(rel_id))
+             m    m.put('/runtime_abi pails/t(abi))
+             m    m.put('/persistence_format pails/t(pfmt))
+             m    m.put('/health pails/t(health))
+             m    m.put('/uptime_s pails/n(uptime))
+             m    m.put('/last_heartbeat_at pails/n(ts))
+             m    m.put('/epoch pails/n(epoch))
+             m    m.put('/mesa_rift pails/n(rift))
+           | ./commit ./none [(ns_util/upsert op m live)]
+             (http_foot/commit_json [(json/kv_str "host_id" host_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_config
+     \ self=iota body=str
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = max_h | json/get_nat "max_hosts" 4 kvs
+       sizes | json/get_str "allowed_sizes" kvs
+       regs  | json/get_str "allowed_regions" kvs
+       env_t | json/get_str "env_tag" kvs
+       ttl   | json/get_nat "default_ttl_s" 3600 kvs
+       rpk   | json/get_str "release_pubkey" kvs
+     ? (or (eq max_h 0) (gt max_h 32))
+       | http_foot/json_error 400 "max_hosts must be 1..32"
+     = m | myth/sing '/max_hosts (pails/n max_h)
+       m (? (gt sizes.len 0) m.put('/allowed_sizes pails/t(sizes)) m)
+       m (? (gt regs.len 0) m.put('/allowed_regions pails/t(regs)) m)
+       m (? (gt env_t.len 0) m.put('/env_tag pails/t(env_t)) m)
+       m m.put('/default_ttl_s pails/n(ttl))
+       m (? (gt rpk.len 0) m.put('/release_pubkey pails/t(rpk)) m)
+     | ./commit ./none [(task/vine (ops_core/config_path self) (writ/poke m))]
+       (http_foot/commit_json row[jkv]/empty)
+
+   ' --- HTTP routing ---
+
+   + dispatch_post
+     \ self=iota url=str body=str now=nat
+     ^ http_foot/action
+     ? (equal[str] url "/ops/api/config")
+       | :/handle_config self body
+     ? (equal[str] url "/ops/api/providers/register")
+       | :/handle_register_provider self body now
+     ? (equal[str] url "/ops/api/releases/register")
+       | :/handle_register_release self body now
+     ? (equal[str] url "/ops/api/hosts/provision")
+       | :/handle_provision self body now
+     ? (equal[str] url "/ops/api/hosts/reboot")
+       | :/handle_reboot self body now
+     ? (equal[str] url "/ops/api/hosts/decommission")
+       | :/handle_decommission self body now
+     ? (equal[str] url "/ops/api/hosts/enrol-verify")
+       | :/handle_enrol_verify self body now
+     ? (equal[str] url "/ops/api/hosts/heartbeat")
+       | :/handle_heartbeat self body now
+     | http_foot/json_error 404 "Unknown ops API route"
+
+   + html_snapshot
+     \ read={\ namespace ^ {* nat str}}
+     ^ http_foot/action
+     | ./snapshot
+     \ state=namespace
+     ^ http_foot/answer
+     = {* status=_ body=_}
+       | (Try read state).fall((* 500 "Snapshot read failed"))
+     | http_response status (str/to_atom body) "text/html; charset=utf-8"
+
+   + dispatch_get
+     \ url=str
+     ^ http_foot/action
+     ? (equal[str] url "/ops/api/state")
+       = snap
+         \ st=namespace
+         ^ {* nat str}
+         (* 200 (ops_json/state_json st))
+       | http_foot/json_snapshot snap
+     ? (or (equal[str] url "/ops") (equal[str] url "/ops/ui"))
+       = page
+         \ st=namespace
+         ^ {* nat str}
+         (* 200 (ops_ui/render_page st))
+       | :/html_snapshot page
+     ? (equal[str] url "/ops/ui/fragment")
+       = frag
+         \ st=namespace
+         ^ {* nat str}
+         (* 200 (ops_ui/render_fragment st))
+       | :/html_snapshot frag
+     | http_foot/json_error 404 "Not found"
+
+   + http
+     \ files=row[{* str nat}] state=namespace
+     ^ http_foot/config
+     = self state.self
+     = plan
+       \ req=http_foot/request now=nat
+       ^ http_foot/action
+       = url (str/split_byte 63 req.target).at(0)
+       ? (equal[str] req.method "GET") (:/dispatch_get url)
+       ? (equal[str] req.method "POST") (:/dispatch_post self url req.body now)
+       | ./reply (http_driver/response 405 "GET or POST required")
+     | http_foot/add_routes [(http_foot/route "/ops" plan)] http_foot/empty

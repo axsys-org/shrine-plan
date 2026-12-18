@@ -1,0 +1,151 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+-* '/mesa_peers
+
+ ' Worker-side ops agent core: enrolment claim builder (Ed25519 signed),
+ ' heartbeat builder, and bounded Mesa command planner.
+ '
+ ' Security invariants:
+ '   - Worker holds NO DigitalOcean credentials and NO write authority into
+ '     the controller namespace.
+ '   - Worker authenticates the controller via pinned (controller_id,
+ '     controller_key) written to /<self>/io/mesa/<controller>.
+ '   - Worker publishes ONLY under /<self>/our/<controller>/ops/...
+
+ + ops_agent_core
+   + enrol_cfg
+     @ host_id=str
+       controller_id=iota
+       controller_key=nat
+       controller_host=str
+       controller_port=nat
+       release_id=str
+       runtime_abi=str
+       persistence_format=str
+       token=str
+       host_seed_hex=str
+
+   + agent_home
+     \ self=iota
+     ^ path
+     [self 'io 'ops_agent]
+
+   + enrol_publish_path
+     \ self=iota ctrl=iota
+     ^ path
+     [self 'our ctrl 'ops 'enrol]
+
+   + heartbeat_publish_path
+     \ self=iota ctrl=iota
+     ^ path
+     [self 'our ctrl 'ops 'heartbeat]
+
+   + cmd_result_path
+     \ self=iota ctrl=iota cmd_id=str
+     ^ path
+     [self 'our ctrl 'ops 'cmd_result ($ta cmd_id)]
+
+   + controller_ack_path
+     \ ctrl=iota self=iota
+     ^ path
+     [ctrl 'our self 'ops 'enrolled]
+
+   + controller_cmds_dir
+     \ ctrl=iota self=iota
+     ^ path
+     [ctrl 'our self 'ops 'cmd]
+
+   + canonical_enrol_msg
+     \ host_id=str instance_id=str release_id=str token_hash=str
+     ^ str
+     | str/cat_all
+       ["shrine-enrol-v1|" host_id "|" instance_id "|" release_id "|"
+        token_hash]
+
+   + parse_enrol_json
+     \ text=str
+     ^ either[str :/enrol_cfg]
+     > {./some kvs=_} (json/parse_obj text) (./err "invalid enrol.json")
+     = host_id  | json/get_str "host_id" kvs
+       ctrl_s   | json/get_str "controller_id" kvs
+       ckey_s   | json/get_str "controller_key" kvs
+       chost    | json/get_str "controller_host" kvs
+       cport    | json/get_nat "controller_port" 0 kvs
+       rel_id   | json/get_str "release_id" kvs
+       abi      | json/get_str "runtime_abi" kvs
+       pfmt     | json/get_str "persistence_format" kvs
+       token    | json/get_str "token" kvs
+       seed_hex | json/get_str "host_seed_hex" kvs
+     ? (eq host_id.len 0) (./err "missing host_id")
+     > {./some ctrl=_} (mesa_peers/parse_peer ctrl_s) (./err "invalid controller_id")
+     > {./some ckey=_} (mesa_peers/parse_key ckey_s) (./err "invalid controller_key")
+     ? (or (eq chost.len 0) (eq cport 0)) (./err "missing controller host/port")
+     ? (eq rel_id.len 0) (./err "missing release_id")
+     ? (eq token.len 0) (./err "missing enrolment token")
+     | ./ok (:/enrol_cfg host_id ctrl ckey chost cport rel_id abi pfmt token seed_hex)
+
+   + build_enrol_myth
+     \ self=iota cfg=:/enrol_cfg mesa_key=nat mesa_host=str mesa_port=nat
+       now_s=nat
+     ^ either[str myth]
+     > {./ok seed=_} (bar/from_hex cfg.host_seed_hex)
+       | ./err "invalid host_seed_hex"
+     ? (ne (bar/len seed) 32) (./err "host_seed must be 32 bytes")
+     = pub      | ed25519_public_key seed
+       pub_hex  | bar/to_hex pub
+       inst_id  | ns_util/show_seg self
+       tok_hash | bar/to_hex (sha256 (bar/from_str cfg.token))
+       msg_str  | :/canonical_enrol_msg cfg.host_id inst_id cfg.release_id tok_hash
+       sig      | ed25519_sign seed (bar/from_str msg_str)
+       sig_hex  | bar/to_hex sig
+       mkey_hex | mesa_peers/bar_hex mesa_key
+       m        | myth/sing '/host_id (pails/t cfg.host_id)
+       m        m.put('/host_pubkey pails/t(pub_hex))
+       m        m.put('/instance_id pails/t(inst_id))
+       m        m.put('/mesa_pubkey pails/t(mkey_hex))
+       m        m.put('/mesa_host pails/t(mesa_host))
+       m        m.put('/mesa_port pails/n(mesa_port))
+       m        m.put('/release_id pails/t(cfg.release_id))
+       m        m.put('/token pails/t(cfg.token))
+       m        m.put('/signature pails/t(sig_hex))
+       m        m.put('/ts pails/n(now_s))
+     | ./ok m
+
+   + build_heartbeat_myth
+     \ self=iota host_id=str release_id=str abi=str pfmt=str uptime_s=nat
+       epoch=nat rift=nat now_s=nat
+     ^ myth
+     = inst_id | ns_util/show_seg self
+       m       | myth/sing '/host_id (pails/t host_id)
+       m       m.put('/instance_id pails/t(inst_id))
+       m       m.put('/observed_release_id pails/t(release_id))
+       m       m.put('/runtime_abi pails/t(abi))
+       m       m.put('/persistence_format pails/t(pfmt))
+       m       m.put('/health pails/t("healthy"))
+       m       m.put('/uptime_s pails/n(uptime_s))
+       m       m.put('/epoch pails/n(epoch))
+       m       m.put('/mesa_rift pails/n(rift))
+     m.put('/ts pails/n(now_s))
+
+   + plan_enrol_bootstrap
+     ' Prepare controller Mesa card + /<self>/our/<ctrl> root + signed
+     ' enrolment claim in one atomic commit.
+     \ cfg=:/enrol_cfg state=namespace now_s=nat
+     ^ either[str row[foot_command]]
+     = self  state.self
+       wp    | mesa_peers/read_world_peers state
+     < claim=_ (:/build_enrol_myth self cfg wp.self.key wp.self.host wp.self.port now_s)
+     = req   | mesa_peers/admission_req cfg.controller_id cfg.controller_key cfg.controller_host cfg.controller_port 1 0 0 ./false
+     < pcmds=_ (mesa_peers/plan_add_peer req state)
+     = ep    | :/enrol_publish_path self cfg.controller_id
+       elive | ns_util/live ep state
+       ap    | :/agent_home self
+       am    | myth/sing '/host_id (pails/t cfg.host_id)
+       am    am.put('/controller_id pails/t(ns_util/show_seg(cfg.controller_id)))
+       am    am.put('/release_id pails/t(cfg.release_id))
+       am    am.put('/runtime_abi pails/t(cfg.runtime_abi))
+       am    am.put('/persistence_format pails/t(cfg.persistence_format))
+       am    am.put('/enrolled pails/n(0))
+     | ./ok (pcmds.snoc((ns_util/upsert ep claim elive)).snoc((task/vine ap (writ/poke am))))

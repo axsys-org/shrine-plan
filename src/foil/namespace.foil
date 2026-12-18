@@ -1104,19 +1104,20 @@
      ' watches, the entry being the watcher's sub-crew on that path
      ' (slot names and cares survive). The kernel declares it at
      ' /<self>/idx/deps over its whole authority and reads its reactions
-     ' from it. Interface paths and journal targets are not watched,
-     ' matching the reactive observer policy.
+     ' from it. Outbox paths and journal/outbox targets are not
+     ' watched, matching the reactive observer policy.
      + file
        \ name=path record=myth
        ^ myth
        ? (eq name.len 0) myth/new
-       = interface=path [name.at(0) 'io]
-         journal=path   [name.at(0) 'log]
-       ? (pith_prefix interface name) myth/new
+       = journal=path [name.at(0) 'log]
+         outbox=path  [name.at(0) 'out]
+       ? (pith_prefix outbox name) myth/new
        | record.crew_at('/sys/crew).tap.fold myth/new
        \ out=_ entry=_
        = target entry.val.p
        ? (pith_prefix journal target) out
+       ? (pith_prefix outbox target) out
        = prior out.crew_at(target)
        | out.put target (crew/pail prior.put(entry.key entry.val))
 
@@ -1131,7 +1132,7 @@
        ' comparing the stored wing itself would deep-compare compiled
        ' code on every commit.
        ^ nat
-       1
+       3
 
      + stamp
        ^ path
@@ -1162,6 +1163,125 @@
          | myth/nat_opt idx/deps/stamp
        ? stamp.run(eq(idx/deps/edition)).fall(./false) ./none
        | ./some (note/make idx/deps/declaration)
+
+ ' --- outbound cards (/out) ---
+
+ + outbox
+   + data_budget
+     ' Walk representations, never call values supplied by a handler or
+     ' foot. Charge actual visited nodes.
+     \ value=any depth=nat budget=nat
+     ^ maybe[nat]
+     ? (or (eq depth 0) (eq budget 0)) ./none
+     ? (rep_law value) ./none
+     ? (rep_pin value)
+       = contents | rep_unpin value
+       ' Atomic pins can encode native opcodes; only pinned structures
+       ' are data.
+       ? (not (rep_app contents)) ./none
+       | outbox/data_budget contents depth.dec budget.dec
+     ? (not (rep_app value)) (./some budget.dec)
+     = head | outbox/data_budget (rep_hd value) depth.dec budget.dec
+     < remaining=_ head
+     = count | rep_sz value
+     % i=nat 0
+       left=nat remaining
+     ^ maybe[nat]
+     ? (eq i count) (./some left)
+     < next=_ (outbox/data_budget (rep_ix i value) depth.dec left)
+     | _ i.inc next
+
+   + literal
+     \ value=any depth=nat budget=nat
+     ^ bool
+     outbox/data_budget(value depth budget).is_some
+
+   + parse
+     ' Recognize /out/<foot>[/<tail>...] and
+     ' /<self>/out/<foot>[/<tail>...].
+     \ self=iota dst=path
+     ^ maybe[{* foot=iota tail=path}]
+     ? (and (ge dst.len 2) (eq_iota dst.at(0) 'out))
+       | ./some (* dst.at(1) dst.drop(2))
+     ? (and (ge dst.len 3) (eq_iota dst.at(0) self))
+       ? (eq_iota dst.at(1) 'out)
+         | ./some (* dst.at(2) dst.drop(3))
+       ./none
+     ./none
+
+   + split
+     ' Separate /out cards from internal sinks and foreign moves.
+     \ self=iota effects=row[move]
+     ^ either[iota {* cards=list[card] rest=row[move]}]
+     = seed={* rev_cards=list[card] rev_rest=list[move]}
+       (* ./nil ./nil)
+     < done=_
+       | effects.fold_ok seed
+       \ {* rev_cards=_ rev_rest=_} effect=_
+       ^ either[iota {* rev_cards=list[card] rev_rest=list[move]}]
+       > {./some target=_} (outbox/parse self effect.dst)
+         | ./ok (* rev_cards rev_rest.cons(effect))
+       = {* foot=_ tail=_} target
+       ? effect.w
+         > {./make payload=_}
+           ? (not (outbox/literal payload 128 1048576))
+             | ./err 'executable_outbound_card
+           = item | card effect.src foot tail payload
+           | ./ok (* rev_cards.cons(item) rev_rest)
+         > {./poke payload=_}
+           ? (not (outbox/literal payload 128 1048576))
+             | ./err 'executable_outbound_card
+           = item | card effect.src foot tail payload
+           | ./ok (* rev_cards.cons(item) rev_rest)
+       | ./err 'invalid_outbound_card
+     = {* rev_cards=_ rev_rest=_} done
+     | ./ok (* rev_cards.reverse rev_rest.row.rev)
+
+   + confined
+     ' Every note in an outbox diff tree must sit beneath /<self>/out,
+     ' and culls only target cards strictly beneath /<self>/out/<foot>.
+     \ self=iota notes=axal[note]
+     ^ bool
+     = root=path [self 'out]
+     | notes.tap.all
+     \ {* name=_ change=_}
+     ? (not (pith_prefix root name)) ./false
+     ? change
+       > ./cull (gt name.len 3)
+     | ge name.len 3
+
+   + notes
+     ' Materialise emitted outbound cards at
+     ' /<self>/out/<foot>/<epoch>/<seq> and add validated foot retire
+     ' culls strictly beneath /<self>/out/<foot>.
+     \ self=iota epoch=nat cards=list[card] drops=row[path] before=sov
+     ^ either[iota axal[note]]
+     = out_root=path [self 'out]
+     = valid_drop
+       \ d=path
+       ^ bool
+       | and (pith_prefix out_root d) (gt d.len 3)
+     ? (not (drops.all valid_drop)) (./err 'invalid_outbox_drop)
+     = with_drops
+       | drops.fold axal/empty[note]
+       \ acc=_ d=_
+       | acc.put d ./cull
+     = seed={* seq=nat tree=axal[note]} (* 0 with_drops)
+     = {* seq=_ tree=_}
+       | cards.fold seed
+       \ {* seq=_ tree=_} item=_
+       = foot_root=path [self 'out item.foot]
+         live_root      (before.x_latest foot_root).is_known
+         slot=path      [self 'out item.foot ($u epoch) ($u seq)]
+       = t0
+         ? (or live_root tree.has(foot_root)) tree
+         | tree.put foot_root (note/make myth/new)
+       = entry
+         | out_card item.src item.foot item.tail epoch seq
+           item.payload
+       = rec=myth | myth/sing system_vocabulary/content entry
+       (* seq.inc t0.put(slot note/make(rec)))
+     | ./ok tree
 
  ' --- namespace ---
 
@@ -1381,12 +1501,13 @@
            > ./z (./known (namespace/records epoch name history))
 
    + permitted
-     ' The journal is written by commit, never by handler-produced
-     ' diffs.
+     ' The journal and outbox are written by commit, never by
+     ' handler-produced diffs.
      \ name=path state=namespace
      ^ bool
      ? (not (state.owns(name))) ./false
-     | not (pith_prefix [state.self 'log] name)
+     ? (pith_prefix [state.self 'log] name) ./false
+     | not (pith_prefix [state.self 'out] name)
 
    + trial
      ' The pure candidate commit. An event that changes anything also
@@ -1420,11 +1541,11 @@
      ? derived.has(name) out
      | out.put name change
 
-   + step
+   + step_with_out
      ' Check ownership before dispatch to the store and after cull
-     ' expansion. The preliminary candidate is pure; only the final
-     ' complete store returns.
-     \ diffs=axal[note] ctx=soul state=namespace
+     ' expansion. Outbox notes are kernel-materialised in the same epoch
+     ' alongside indexes and the journal entry.
+     \ diffs=axal[note] out_notes=axal[note] ctx=soul state=namespace
      ^ either[iota namespace/committed]
      = ok_diffs
        | diffs.tap.all
@@ -1435,15 +1556,18 @@
        | expanded.tap.all
        \ {* name=_ change=_} state.permitted(name)
      ? (not ok_exp) (./err 'protected_journal)
-     < staged=_ (namespace/trial diffs ctx state)
+     ? (not (outbox/confined state.self out_notes))
+       | ./err 'invalid_outbox_notes
+     = staged_in | namespace/merge_notes out_notes diffs
+     < staged=_ (namespace/trial staged_in ctx state)
      = {* raw=_ next=_ changes=_} staged
      ' A no-op must not mint a journal record and wake version
      ' watchers.
      ? (eq changes.wyt 0)
        | ./ok (namespace/committed state changes)
      ' Index content is derived here, in the same epoch as its
-     ' sources. The journal keeps the caller's diffs; replay
-     ' re-derives the rest.
+     ' sources. The journal keeps the caller's diffs and outbox notes;
+     ' replay re-derives the rest.
      < derived=_
        | idx/settle raw changes state.local next [state.self 'log]
      ' Index creation can derive far more notes than the caller
@@ -1451,8 +1575,8 @@
      ' precedence.
      = address=path [state.self 'log ($u next.top)]
      = event
-       | namespace_event state.system (pin diffs) state.local.top
-         ctx.now ctx.block
+       | namespace_event state.system (pin diffs) (pin out_notes)
+         state.local.top ctx.now ctx.block
      = record=myth | myth/sing system_vocabulary/content event
        merged      | namespace/merge_notes raw derived
        complete    | merged.put address (note/make record)
@@ -1460,6 +1584,23 @@
        | sov/step complete ctx state.local
      = {* committed=_ signs=_} result
      | ./ok (namespace/committed state.set_local(committed) signs)
+
+   + step_out
+     \ diffs=axal[note] cards=list[card] drops=row[path] ctx=soul
+       state=namespace
+     ^ either[iota namespace/committed]
+     < out_notes=_
+       | outbox/notes state.self state.local.top.inc cards drops
+         state.local
+     | namespace/step_with_out diffs out_notes ctx state
+
+   + step
+     ' Check ownership before dispatch to the store and after cull
+     ' expansion. The preliminary candidate is pure; only the final
+     ' complete store returns.
+     \ diffs=axal[note] ctx=soul state=namespace
+     ^ either[iota namespace/committed]
+     | namespace/step_with_out diffs axal/empty[note] ctx state
 
    + replay
      \ event=namespace_event ctx=soul state=namespace
@@ -1469,7 +1610,7 @@
      ? (not (eq event.predecessor state.local.top))
        | ./err 'journal_predecessor_mismatch
      < result=_
-       | namespace/step (unpin event.changes)
+       | namespace/step_with_out (unpin event.changes) (unpin event.out)
          ctx.set_now(event.now).set_block(event.block) state
      ? (eq result.state.local.top state.local.top)
        | ./err 'empty_journal_event
@@ -3555,6 +3696,38 @@
      children={\ care path worm ^ axal[myth]}
      hydrate={\ maybe[myth] worm ^ mop[path axal[saga] lt_pith]}
      permit={\ path ^ bool}
+     peek={\ care path ^ res[axal[saga]]}
+
+ + sovereign_peek_bounded
+   ' Pure, deterministic, committed-snapshot reader for bowl.peek.
+   ' Enforces node authority scoping (excluding /log, /out, /compiler,
+   ' /sys, peer stores, and virtual roots) and caps /y and /z traversals
+   ' at 512 live records without materializing unbounded subtrees.
+   \ ctx=soul c=care target=path state=namespace
+   ^ res[axal[saga]]
+   ? (not (state.permitted target)) ./unknown
+   ? (pith_prefix [state.self 'compiler] target) ./unknown
+   ? (equal[care] c ./x)
+     | namespace/page ./x ./none target state
+   = epoch   state.local.top
+     subtree | state.local.idx.dip target
+     is_y    | equal[care] c ./y
+     root_r  | ass/saga epoch (tome/hist subtree.fil)
+     init_o  | axal/new[saga] root_r
+     init_r  (? root_r.is_some 511 512)
+     tree=axal[saga]
+       % todo=list[{* p=path q=axal[tome]}] (sov/kids ('/) subtree).stream
+         out=axal[saga] init_o
+         rem=nat init_r
+       ^ axal[saga]
+       ? (or todo.is_nil (eq rem 0)) out
+       = {* at=_ branch=_} todo.head
+       > {./some record=_} (ass/saga epoch (tome/hist branch.fil))
+         | _ (sov/kids at branch).stream.weld(todo.tail) out rem
+       = next_o out.put(at record)
+       ? is_y (_ todo.tail next_o rem.dec)
+       | _ (sov/kids at branch).stream.weld(todo.tail) next_o rem.dec
+   ? (gt tree.wyt 0) (./known tree) ./unknown
 
  + sovereign_access
    \ ctx=soul state=namespace
@@ -3569,7 +3742,10 @@
      \ record=maybe[myth] transaction=worm
      | sovereign_crew_with ctx record state
    = permit (\ target=path state.permitted(target))
-   | dispatch_reader exact children hydrate permit
+   = look
+     \ car=care target=path
+     | sovereign_peek_bounded ctx car target state
+   | dispatch_reader exact children hydrate permit look
 
  + resolve_access
    ' Resolve a myth's kook slot against the NAMESPACE: each ref is a
@@ -3596,28 +3772,43 @@
    > f=form fp (./err 'kook_bad)
    | ./ok f
 
+ + record_with_mode
+   ' Compose a resolved note into the transaction with an explicit
+   ' change mode for parent gift delivery.
+   \ pax=path w=note md=mode wm=worm
+   ^ worm
+   = tl wm.toil
+     w2 (note_then tl.get(pax) w)
+     pz wm.prize
+     m2 (mode_then pz.get(pax) md)
+   wm.set_toil(tl.put(pax w2)).set_prize(pz.put(pax m2))
+
  + record
    ' Compose a resolved note into the transaction: one note per path,
    ' prize the composed change kind.
    \ pax=path w=note wm=worm
    ^ worm
-   = tl wm.toil
-     w2 (note_then tl.get(pax) w)
-     pz wm.prize
-     m2 (mode_then pz.get(pax) (note_mode w))
-   wm.set_toil(tl.put(pax w2)).set_prize(pz.put(pax m2))
+   | record_with_mode pax w (note_mode w) wm
 
  + ingest
    ' Route one activation's cards from node src: same-authority targets
-   ' join this transaction's queue; everything else leaves as an
-   ' outbound move carrying the one command.
+   ' (except /<self>/out/...) join this transaction's queue; /out/...
+   ' and foreign targets leave as outbound moves on worm.up.
    \ src=path cs=row[{* p=path q=writ}] wm=worm
    ^ worm
-   = seed={* dn=list[flue] up=list[move]} (* ./nil ./nil)
+   = seed={* dn=list[flue] up=list[move]} (* ./nil wm.up)
    = {* dn=_ up=_}
      | cs.fold seed
      \ {* dn=_ up=_} {* p=_ q=_}
+     = is_out
+       ? (and (ge p.len 2) (eq_iota p.at(0) 'out)) ./true
+       ? (and (ge p.len 3) (gt src.len 0))
+         ? (eq_iota src.at(0) p.at(0))
+           | eq_iota p.at(1) 'out
+         ./false
+       ./false
      = local
+       ? is_out ./false
        ? (pith_prefix src p) ./true
        ? (and (gt src.len 0) (gt p.len 0))
          | eq_iota src.at(0) p.at(0)
@@ -3626,7 +3817,7 @@
        = item | flue src p (./vine q)
        (* dn.cons(item) up)
      (* dn up.cons(move(src p q)))
-   wm.set_down(wm.down.weld(dn.row.rev)).set_up(wm.up.weld(up.row.rev))
+   wm.set_down(wm.down.weld(dn.row.rev)).set_up(up)
 
  + thread_forms
    ' Run a behavior chain in order. Each arm sees the preceding arm's
@@ -3682,7 +3873,13 @@
    < fs=row[form] (resolve_access cur wm1 access)
    = {* cards=_ out=_}
      | thread_forms fs cur (\ f=_ st=_ f..hear(b st rr))
-   = wm2 (record dst (./poke out) wm1)
+   = fault_s    system_vocabulary/fault
+     had_fault  cur.has(fault_s)
+     same_fault | equal (out.get fault_s) (cur.get fault_s)
+     wm2
+       ? (and had_fault (or (not (out.has fault_s)) same_fault))
+         | record_with_mode dst (./make (out.del fault_s)) ./dif wm1
+       | record dst (./poke out) wm1
    | ./ok (ingest dst cards wm2)
 
  + dispatch_warp
@@ -3703,6 +3900,62 @@
      | ./err 'warp_op_bad
    > overlay=op held (./err 'warp_op_bad)
    | initialize_access b overlay..fn(input cur0) wm1 access
+
+ + resolve_weep_op
+   ' Resolve a weep_op (or adapt a legacy op) from /sys/op at op_p.
+   \ op_p=path wm=worm access=dispatch_reader
+   ^ either[iota {\ myth maybe[myth] ^ either[iota myth]}]
+   > {./some definition=_} access..exact(op_p wm) (./err 'weep_op_unknown)
+   > {./some held=_} definition.get(system_vocabulary/op)
+     | ./err 'weep_op_bad
+   ? held
+     > wop=weep_op (./ok wop.fn)
+     > legacy=op
+       | ./ok
+       \ input=myth existing=maybe[myth]
+       | ./ok (legacy..fn input existing.fall(myth/new))
+   | ./err 'weep_op_bad
+
+ + kook_refs
+   ' Kook reference paths attached to a record (empty if none or non-kook).
+   \ rec=myth
+   ^ row[path]
+   > {./some h=_} rec.get(limb_slot) row[path]/empty
+   > k=kook h row[path]/empty
+   k.refs
+
+ + dispatch_weep
+   ' Upsert-with-an-overlay: pass (input, maybe[myth]) to weep_op (or
+   ' legacy op). Absent targets create via initialize_access; existing
+   ' targets replace slots (note/make) while prizing mode/dif and only
+   ' initializing newly attached kooks.
+   \ b=bowl dst=path wm1=worm access=dispatch_reader
+     op_p=path input=myth
+   ^ either[iota worm]
+   < run=_ (resolve_weep_op op_p wm1 access)
+   = existed access..exact(dst wm1)
+   < next=_ (run input existed)
+   ? existed
+     > ./none
+       | initialize_access b next wm1 access
+     > {./some cur=_}
+       < all_forms=_ (resolve_access next wm1 access)
+       = old_refs  | kook_refs cur
+         next_refs | kook_refs next
+         fresh_forms=row[form]
+           ? (eq next_refs.len 0) row[form]/empty
+           % i=nat 0 out=row[form] row[form]/empty
+           ^ row[form]
+           ? (ge i next_refs.len) out
+           ? (old_refs.any(\ o=path equal(o next_refs.at(i))))
+             (_ i.inc out)
+           | _ i.inc out.snoc(all_forms.at(i))
+       ? (eq fresh_forms.len 0)
+         | ./ok (record_with_mode dst (./make next) ./dif wm1)
+       = {* cards=_ out=_}
+         | thread_forms fresh_forms next (\ f=_ st=_ f..init(b st))
+       = wm2 | record_with_mode dst (./make out) ./dif wm1
+       | ./ok (ingest dst cards wm2)
 
  + dispatch_poke
    \ b=bowl dst=path wm1=worm access=dispatch_reader
@@ -3731,7 +3984,7 @@
      > {./some why=_} (./err why)
    = kk  access..children(./y f.dst wm)
      cw  access..hydrate(access..exact(f.dst wm) wm)
-     b   (bowl f.src f.dst wm.now wm.eny kk cw)
+     b   (bowl f.src f.dst wm.now wm.eny kk cw access.peek)
      dst f.dst
    ? f.job
      > {./take g=axal[mode]}
@@ -3744,6 +3997,8 @@
            | ./ok (record dst ./cull wm)
          > {./warp op=path input=myth}
            | dispatch_warp b dst wm access op input
+         > {./weep op=path input=myth}
+           | dispatch_weep b dst wm access op input
          > {./make t=myth}
            | initialize_access b t wm access
          > {./poke t=myth}
@@ -3821,7 +4076,7 @@
      access=dispatch_reader
    ^ either[iota {* fate=fate ack=maybe[path]}]
    = w0
-     | worm axal/empty[note] dn 0 row[move]/empty
+     | worm axal/empty[note] dn 0 (list/nil[move])
        axal/empty[mode] ctx.now ctx.eny
    % st=either[iota worm] (./ok w0) gas=nat fuel
    ^ either[iota {* fate=fate ack=maybe[path]}]
@@ -3837,7 +4092,7 @@
        | ./err 'grind_exhausted
      | _ (./ok (raid_access wm access)) gas.dec
    = tl wm.toil
-   | ./ok (* (fate tl.tap wm.up) ack)
+   | ./ok (* (fate tl.tap wm.up.row.rev) ack)
 
  + curb_ok
    ' A contract admits only the content-addressed brands it names.
@@ -3932,6 +4187,7 @@
    ? change
      > {./make m=_} (judged m).run(\ m2=_ writ/make(m2))
      > {./poke m=_} (judged m).run(\ m2=_ writ/poke(m2))
+     > {./weep op=_ i=_} (judged i).run(\ i2=_ writ/weep(op i2))
    | ./ok change
 
  + preconditions
@@ -3986,11 +4242,12 @@
    + fail
      @ why=iota
 
- + sovereign_run_event
+ + sovereign_run_event_with
    ' Ownership gates dispatch and all final diffs. Failed events expose
-   ' neither writes nor effects. The namespace commit journals its
-   ' system pin.
-   \ command=task ctx=soul state=namespace
+   ' neither writes nor effects. Outbound /out cards and any foot retire
+   ' drops commit atomically in the same epoch alongside indexes and the
+   ' journal entry.
+   \ command=task drops=row[path] ctx=soul state=namespace
    ^ sovereign_event
    ? (sovereign_kernel command ctx state)
      > {./err why=_} (./fail why)
@@ -4010,10 +4267,22 @@
          | ./fail 'write_outside_authority
        ? (guard_diffs effective state.local)
          > {./some why=_} (./fail why)
-       ? (namespace/step diffs ctx state)
+       ? (outbox/split state.self result.effects)
          > {./err why=_} (./fail why)
-         > {./ok committed=_}
-           | ./ripe committed.state result.effects committed.signs ack
+         > {./ok split=_}
+           = {* cards=_ rest=_} split
+           ? (namespace/step_out diffs cards drops ctx state)
+             > {./err why=_} (./fail why)
+             > {./ok committed=_}
+               | ./ripe committed.state rest committed.signs ack
+
+ + sovereign_run_event
+   ' Ownership gates dispatch and all final diffs. Failed events expose
+   ' neither writes nor effects. The namespace commit journals its
+   ' system pin.
+   \ command=task ctx=soul state=namespace
+   ^ sovereign_event
+   | sovereign_run_event_with command row[path]/empty ctx state
 
  + fires
    ' The grade a sign gives one care: nonzero means that care's
@@ -4059,7 +4328,7 @@
 
  + node_deps
    ' Dependencies declared by a record. Namespace policy filters the
-   ' local journal and driver facilities when constructing its indexes.
+   ' local journal and outbox when constructing its indexes.
    \ t=myth
    ^ row[dep]
    t.crew_at(crew_slot).vals
@@ -4067,15 +4336,15 @@
  + sovereign_observer
    \ target=path state=namespace
    ^ bool
-   ? (not (state.permitted(target))) ./false
-   | not (pith_prefix [state.self 'io] target)
+   state.permitted(target)
 
  + sovereign_dependencies
    \ record=myth state=namespace
    ^ row[dep]
    | (node_deps record).filter
    \ dependency=_
-   | not (pith_prefix [state.self 'log] dependency.p)
+   | and (not (pith_prefix [state.self 'log] dependency.p))
+     (not (pith_prefix [state.self 'out] dependency.p))
 
  + sovereign_hive
    ' The crew index derived from every record: the reference the
@@ -4454,18 +4723,15 @@
      = moved | not (eq after.local.top turn.state.local.top)
        pub   | or turn.published moved
      | ./ok (* turn.set_state(after).set_published(pub) rev_moves)
-   + event
+   + event_with
      ' Validate ordinary effects BEFORE invoking any authorized
      ' publisher. A publisher does not exempt other reactions in the
      ' turn from the guard.
-     \ command=task ctx=soul state=namespace
+     \ command=task drops=row[path] ctx=soul state=namespace
        guard={\ namespace namespace ^ bool} publish=bool
      ^ either[iota publication_hand/turn]
-     = result (sovereign_run_event command ctx state)
-     > {./ripe next=_ effects=_ signs=_ ack=_} result
-       ? result
-         > {./fail why=_} (./err why)
-         > {./ripe _ _ _ _} (./err 'invalid_event)
+     = result (sovereign_run_event_with command drops ctx state)
+     > {./ripe next=_ effects=_ signs=_ ack=_} result (./err result.why)
      ? (not (guard state next)) (./err 'publication_requires_authority)
      = no_moves row[move]/empty
        start    | publication_hand/turn next no_moves signs ack ./false
@@ -4488,6 +4754,13 @@
      = {* turn=_ rev_moves=_} done
      | ./ok turn.set_moves(rev_moves.row.rev)
 
+   + event
+     \ command=task ctx=soul state=namespace
+       guard={\ namespace namespace ^ bool} publish=bool
+     ^ either[iota publication_hand/turn]
+     | publication_hand/event_with command row[path]/empty ctx state
+       guard publish
+
  + sovereign_cycle
    \ t=task fuel=nat ctx=soul state=namespace
    ^ sovereign_gyre
@@ -4503,42 +4776,275 @@
    ^ sovereign_gyre
    | sovereign_cycle_with t fuel ctx state guard ./true
 
+ + merge_news
+   ' Merge two reaction news maps, deduplicating (care, subscriber) pairs.
+   \ a=axal[row[dep]] b=axal[row[dep]]
+   ^ axal[row[dep]]
+   | b.tap.fold a
+   \ out=_ {* p=_ items=_}
+   = cur out.get(p).fall(row[dep]/empty)
+   = merged
+     | items.fold cur
+     \ xs=_ item=_
+     ? (xs.any(\ x=_ equal(x item))) xs
+     xs.snoc(item)
+   | out.put p merged
+
+ + merge_signs
+   \ a=axal[sign] b=axal[sign]
+   ^ axal[sign]
+   = hi (\ x=nat y=nat (? (gt x y) x y))
+   | b.tap.fold a
+   \ out=_ {* p=_ s=_}
+   > {./some old=_} out.get(p) (out.put p s)
+   | out.put p (sign (hi old.x s.x) (hi old.y s.y) (hi old.z s.z))
+
+ + newly_attached_crew_for
+   ' Check one candidate subscriber path for newly attached crew deps
+   ' (including when /sys/limb itself was newly attached to an existing
+   ' crew-bearing record).
+   \ prev=namespace cur=namespace acc=axal[row[dep]] sub=path
+   ^ axal[row[dep]]
+   ? (not (sovereign_observer sub cur)) acc
+   ? (publication_hand/registered sub cur) acc
+   > {./some after_rec=_} (sovereign_peek_value sub cur).fil acc
+   ? (eq (kook_refs after_rec).len 0) acc
+   = after_crew after_rec.crew_at(crew_slot)
+   ? (eq after_crew.size 0) acc
+   = before_crew
+     > {./some before_rec=_} (sovereign_peek_value sub prev).fil
+       (mop/empty)
+     ? (eq (kook_refs before_rec).len 0) (mop/empty)
+     before_rec.crew_at(crew_slot)
+   | after_crew.tap.fold acc
+   \ out=_ entry=_
+   = d entry.val
+   ? (pith_prefix [cur.self 'log] d.p) out
+   ? (pith_prefix [cur.self 'out] d.p) out
+   = already
+     | before_crew.tap.any
+     \ old=_ equal(old.val d)
+   ? already out
+   = prior out.get(d.p).fall(row[dep]/empty)
+     item  | dep d.c sub
+   ? (prior.any(\ x=_ equal(x item))) out
+   | out.put d.p prior.snoc(item)
+
+ + newly_attached_crew
+   ' Emit initial hear news for any /sys/crew dependency newly added to
+   ' a behavior-bearing record in this step (excluding publication_hand).
+   \ prev=namespace cur=namespace sg=axal[sign]
+   ^ axal[row[dep]]
+   | sg.tap.fold (axal/empty[row[dep]])
+   \ acc=_ {* sub=_ grade=_}
+   ? (eq grade.x 0) acc
+   | newly_attached_crew_for prev cur acc sub
+
+ + newly_attached_crew_published
+   ' When a publication_hand or command_hand advanced the store outside
+   ' normal dispatch, check all current watchers for newly attached crew.
+   \ prev=namespace cur=namespace
+   ^ axal[row[dep]]
+   = subs | (invert (sovereign_watchers cur)).tap
+   | subs.fold (axal/empty[row[dep]])
+   \ acc=_ {* sub=_ _}
+   | newly_attached_crew_for prev cur acc sub
+
+ + single_sub_news
+   ' Build a one-subscriber news map from (sub, changed_deps).
+   \ sub=path deps=row[dep]
+   ^ axal[row[dep]]
+   | deps.fold (axal/empty[row[dep]])
+   \ out=_ d=_
+   = prior out.get(d.p).fall(row[dep]/empty)
+     item  | dep d.c sub
+   ? (prior.any(\ x=_ equal(x item))) out
+   | out.put d.p prior.snoc(item)
+
+ + record_hand_fault
+   ' Record a deterministic fault on sub_path after an isolated hear
+   ' failure. Runs sub_path's goof arm inside Try (ignoring emitted
+   ' cards) and DeepSeqs the result so lazy thunks cannot escape Try,
+   ' falling back to writing /sys/fault directly. Never fails the caller.
+   \ sub=path why=iota deps=row[dep] ctx=soul
+     guard={\ namespace namespace ^ bool} state=namespace
+   ^ namespace
+   > {./some cur_rec=_} (sovereign_peek_value sub state).fil state
+   = fault      | hand_fault why state.local.top deps
+     with_fault cur_rec.put(system_vocabulary/fault fault)
+     access     | sovereign_access ctx state
+     no_notes   axal/empty[note]
+     no_flues   row[flue]/empty
+     no_moves   list/nil[move]
+     no_modes   axal/empty[mode]
+     empty_wm   | worm no_notes no_flues 0 no_moves no_modes ctx.now ctx.eny
+   = run_goof
+     \ ignored=nat
+     ^ myth
+     > {./ok fs=_} (resolve_access cur_rec empty_wm access) with_fault
+     = kk               access..children(./y sub empty_wm)
+       cw               access..hydrate((./some with_fault) empty_wm)
+       b                | bowl sub sub ctx.now ctx.eny kk cw access.peek
+       {* cards=_ out=_} | thread_forms fs with_fault (\ f=_ st=_ f..goof(b st))
+       res
+         ? out.has(system_vocabulary/fault) out
+         out.put(system_vocabulary/fault fault)
+     | DeepSeq[myth] res res
+   = candidate_rec (Try run_goof 0).fall(with_fault)
+   = try_commit
+     \ rec=myth
+     ^ maybe[namespace]
+     = diffs axal/empty[note].put(sub note/make(rec))
+     ? (guard_diffs diffs state.local).is_some ./none
+     > {./ok done=_} (namespace/step diffs ctx state) ./none
+     ? (not (guard state done.state)) ./none
+     | ./some done.state
+   > {./some next=_} (try_commit candidate_rec)
+     (try_commit with_fault).fall(state)
+   next
+
+ + isolated_hear_step
+   \ sub=path deps=row[dep] ctx=soul state=namespace
+     guard={\ namespace namespace ^ bool} publish=bool
+   ^ either[iota publication_hand/turn]
+   = sub_news | single_sub_news sub deps
+     exec
+       \ ignored=nat
+       ^ either[iota publication_hand/turn]
+       = res
+         | publication_hand/event (task/hear sub_news) ctx state guard
+           publish
+       | DeepSeq[either[iota publication_hand/turn]] res res
+   ? (Try exec 0)
+     > {./err _} (./err 'hand_trapped)
+     > {./ok res=_}
+       ? res
+         > {./err why=_} (./err why)
+         > {./ok turn=_}
+           ? (gt turn.moves.len 0) (./err 'outbound_not_supported)
+           | ./ok turn
+
+ + sovereign_drain_news
+   ' Phase 2 isolated reactive drain shared by sovereign_cycle_retire
+   ' and sovereign_reconcile_guarded.
+   \ cur0=namespace prev0=namespace initial_news=axal[row[dep]]
+     moves0=list[row[move]] rounds0=list[axal[sign]] ack0=maybe[path]
+     fuel=nat ctx=soul guard={\ namespace namespace ^ bool} publish=bool
+   ^ sovereign_gyre
+   % cur=namespace cur0
+     prev=namespace prev0
+     pending=maybe[axal[row[dep]]] (./some initial_news)
+     moves=list[row[move]] moves0
+     rounds=list[axal[sign]] rounds0
+     sg=axal[sign] axal/empty[sign]
+     published=bool ./false
+     gas=nat fuel
+   ^ sovereign_gyre
+   = news=axal[row[dep]]
+     ? pending
+       > {./some n=_} n
+       > ./none
+         = base_news
+             ? published (sovereign_changes prev cur)
+             = direct  (sovereign_react sg cur)
+               derived (sovereign_derived cur)
+               lens    (lens_from_reader derived (sovereign_reader prev))
+             | (react_lens sg lens).tap.fold direct
+             \ out=_ {* p=_ q=_}
+             | out.put p q
+           primed
+             ? published (newly_attached_crew_published prev cur)
+             | newly_attached_crew prev cur sg
+         | merge_news base_news primed
+   = finish
+     \ spill=maybe[iota]
+     ^ sovereign_gyre
+     = all_moves
+       | row/bind[row[move] move] (\ chunk=_ chunk) moves.row.rev
+     | ./spun cur all_moves rounds.row.rev ack0 spill
+   ? (eq news.wyt 0) (finish ./none)
+   ? (eq gas 0) (finish (./some 'cycle_exhausted))
+   = subs    (invert news).tap
+     has_pub
+       | subs.any
+       \ {* sub=_ deps=_}
+       | publication_hand/registered sub cur
+     is_sec
+       \ w=iota
+       ^ bool
+       | or (eq_iota w 'publication_requires_authority)
+         (eq_iota w 'publication_hand_required)
+   = r_init={* r_st=namespace r_sg=axal[sign] r_pub=bool
+               r_mv=list[row[move]] r_spill=maybe[iota]}
+     (* cur axal/empty[sign] ./false moves ./none)
+   = r_after_ord
+     | subs.fold r_init
+     \ {* st=_ r_sg=_ r_pub=_ r_mv=_ r_spill=_} {* sub=_ deps=_}
+     ? r_spill.is_some (* st r_sg r_pub r_mv r_spill)
+     ? (publication_hand/registered sub cur) (* st r_sg r_pub r_mv ./none)
+     ? (isolated_hear_step sub deps ctx st guard publish)
+       > {./err why=_}
+         ' Ordinary subscriber faults isolate to /sys/fault, EXCEPT
+         ' authority/publication spoofing in a round that also wakes a
+         ' publication_hand: spill so an attacker cannot piggyback on a
+         ' trusted publication commit.
+         ? (and has_pub (is_sec why))
+           (* st r_sg r_pub r_mv (./some why))
+         = faulted | record_hand_fault sub why deps ctx guard st
+         (* faulted r_sg r_pub r_mv ./none)
+       > {./ok next=_}
+         = sg2 | merge_signs r_sg next.signs
+         (* next.state sg2 (or r_pub next.published) r_mv ./none)
+   = {* r_st=_ r_sg=_ r_pub=_ r_mv=_ r_spill=_}
+     | subs.fold r_after_ord
+     \ {* st=_ r_sg=_ r_pub=_ r_mv=_ r_spill=_} {* sub=_ deps=_}
+     ? r_spill.is_some (* st r_sg r_pub r_mv r_spill)
+     ? (not (publication_hand/registered sub cur)) (* st r_sg r_pub r_mv ./none)
+     = p_news | single_sub_news sub deps
+     ? (publication_hand/event (task/hear p_news) ctx st guard publish)
+       > {./err why=_} (* st r_sg r_pub r_mv (./some why))
+       > {./ok next=_}
+         = sg2 | merge_signs r_sg next.signs
+           mv2 (? (gt next.moves.len 0) r_mv.cons(next.moves) r_mv)
+         (* next.state sg2 (or r_pub next.published) mv2 ./none)
+   ? r_spill.is_some
+     | ./spun r_st
+       (row/bind[row[move] move] (\ chunk=_ chunk) r_mv.row.rev)
+       rounds.row.rev ack0 r_spill
+   ? (and (eq r_sg.wyt 0) (not r_pub))
+     | ./spun r_st
+       (row/bind[row[move] move] (\ chunk=_ chunk) r_mv.row.rev)
+       rounds.row.rev ack0 ./none
+   | _ r_st cur ./none r_mv rounds.cons(r_sg) r_sg r_pub gas.dec
+
+ + sovereign_cycle_retire
+   \ t=task drops=row[path] fuel=nat ctx=soul state=namespace
+     guard={\ namespace namespace ^ bool} publish=bool
+   ^ sovereign_gyre
+   ? (publication_hand/event_with t drops ctx state guard publish)
+     > {./err why=_} (./fail why)
+     > {./ok first=_}
+       = base_news
+           ? first.published (sovereign_changes state first.state)
+           = direct  (sovereign_react first.signs first.state)
+             derived (sovereign_derived first.state)
+             lens    (lens_from_reader derived (sovereign_reader state))
+           | (react_lens first.signs lens).tap.fold direct
+           \ out=_ {* p=_ q=_}
+           | out.put p q
+         primed
+           ? first.published (newly_attached_crew_published state first.state)
+           | newly_attached_crew state first.state first.signs
+         news | merge_news base_news primed
+       | sovereign_drain_news first.state state news (list/one first.moves)
+         (list/one first.signs) first.ack fuel ctx guard publish
+
  + sovereign_cycle_with
    \ t=task fuel=nat ctx=soul state=namespace
      guard={\ namespace namespace ^ bool} publish=bool
    ^ sovereign_gyre
-   ? (publication_hand/event t ctx state guard publish)
-     > {./err why=_} (./fail why)
-     > {./ok first=_}
-       % cur=namespace first.state
-         prev=namespace state
-         moves=list[row[move]] (list/one first.moves)
-         rounds=list[axal[sign]] (list/one first.signs)
-         sg=axal[sign] first.signs
-         published=bool first.published
-         gas=nat fuel
-       ^ sovereign_gyre
-       = news
-         ? published (sovereign_changes prev cur)
-         = direct  (sovereign_react sg cur)
-           derived (sovereign_derived cur)
-           lens    (lens_from_reader derived (sovereign_reader prev))
-         | (react_lens sg lens).tap.fold direct
-         \ out=_ {* p=_ q=_}
-         | out.put p q
-       = finish
-         \ spill=maybe[iota]
-         ^ sovereign_gyre
-         = all_moves
-           | row/bind[row[move] move] (\ chunk=_ chunk) moves.row.rev
-         | ./spun cur all_moves rounds.row.rev first.ack spill
-       ? (eq news.wyt 0) (finish ./none)
-       ? (eq gas 0) (finish (./some 'cycle_exhausted))
-       ? (publication_hand/event (task/hear news) ctx cur guard publish)
-         > {./err why=_} (finish (./some why))
-         > {./ok next=_}
-           | _ next.state cur moves.cons(next.moves)
-             rounds.cons(next.signs) next.signs next.published gas.dec
+   | sovereign_cycle_retire t row[path]/empty fuel ctx state guard
+     publish
 
  + trigger_changed
    \ before=namespace after=namespace trigger=dep
@@ -4557,6 +5063,25 @@
      next  (after.case(trigger.c trigger.p))
    | not (equal prior next)
 
+ + sovereign_reconcile_guarded
+   ' Catch watchers up once against the final state in Phase 2 isolated
+   ' hear under guard, without replaying intermediate publications.
+   \ before=namespace after=namespace ctx=soul
+     guard={\ namespace namespace ^ bool} publish=bool
+   ^ either[iota namespace]
+   ? (not (namespace/moved before after)) (./ok after)
+   = base_news (sovereign_changes before after)
+     primed    (newly_attached_crew_published before after)
+     news      | merge_news base_news primed
+   ? (eq news.wyt 0) (./ok after)
+   ? (sovereign_drain_news after before news (list/nil[row[move]])
+       (list/nil[axal[sign]]) ./none 128 ctx guard publish)
+     > {./fail why=_} (./err why)
+     > {./spun next=_ moves=_ rounds=_ ack=_ spill=_}
+       > ./none spill (./err 'publication_reaction_failed)
+       ? moves.len (./err 'publication_outbound_not_supported)
+       | ./ok next
+
  + sovereign_reconcile
    ' Source publication can commit several prepared batches outside
    ' dispatch. Catch watchers up once against the final state, using
@@ -4564,15 +5089,8 @@
    ' publications or scanning values.
    \ before=namespace after=namespace ctx=soul
    ^ either[iota namespace]
-   ? (not (namespace/moved before after)) (./ok after)
-   = news (sovereign_changes before after)
-   ? (eq news.wyt 0) (./ok after)
-   ? (sovereign_cycle (task/hear news) 128 ctx after)
-     > {./fail why=_} (./err why)
-     > {./spun next=_ moves=_ rounds=_ ack=_ spill=_}
-       > ./none spill (./err 'publication_reaction_failed)
-       ? moves.len (./err 'publication_outbound_not_supported)
-       | ./ok next
+   | sovereign_reconcile_guarded before after ctx
+     (\ a=namespace b=namespace ./true) ./true
 
  + sovereign_changes
    \ before=namespace after=namespace

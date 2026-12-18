@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Build a deterministic, versioned, signed portable Shrine release archive.
+
+Produces:
+  <output-dir>/shrine-<os>-<arch>-<short-digest>.tar.zst
+  <output-dir>/shrine-<os>-<arch>-<short-digest>.tar.zst.sha256
+  <output-dir>/manifest.json
+
+On x86_64-linux, gathers all runtime shared libraries via ldd into lib/ and
+sets RPATH/interpreter (via patchelf if present, or bundled loader wrapper) so
+the resulting artifact runs on stock Ubuntu 24.04 / Debian 12 with zero Nix,
+zero compiler toolchain, and zero git checkout.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'x'))
+
+DEFAULT_MOUNTS = ['mesa', 'ops_control', 'do_provider', 'ops_agent', 'test_orch']
+RUNTIME_ABI = 'enki-opset83-v1'
+PERSISTENCE_FORMAT = 'gc3-arena-layout-2'
+SOVEREIGN_SHAPE = 'sov-v3-rec-idx-top-cases'
+MESA_WIRE_VERSION = 'mesa-v1'
+
+
+def sha256_bytes(data: bytes) -> str:
+    return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return 'sha256:' + h.hexdigest()
+
+
+def git_commit() -> str:
+    try:
+        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    except Exception:
+        return 'unknown'
+
+
+def locked_enki_rev() -> str:
+    lock = ROOT / 'flake.lock'
+    if lock.is_file():
+        data = json.loads(lock.read_text())
+        return data.get('nodes', {}).get('enki', {}).get('locked', {}).get('rev', 'unknown')
+    return 'unknown'
+
+
+def bundle_linux_libs(binaries: list[Path], lib_dir: Path):
+    """Collect shared library closure for ELF binaries on Linux and make them relocatable."""
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    ldd_re = re.compile(r'=>\s+(/\S+)|\s+(/lib\S*ld-linux\S*|/nix/store/\S*ld-linux\S*)')
+    seen = {}
+    loader = None
+    for binary in binaries:
+        out = subprocess.check_output(['ldd', str(binary)], text=True)
+        for line in out.splitlines():
+            m = ldd_re.search(line)
+            if not m:
+                continue
+            src = Path(m.group(1) or m.group(2))
+            if not src.is_file():
+                continue
+            name = src.name
+            if 'ld-linux' in name:
+                loader = name
+            if name not in seen:
+                dst = lib_dir / name
+                shutil.copy2(src.resolve(), dst)
+                os.chmod(dst, 0o755)
+                seen[name] = dst
+            # Also gather dlopen'd NSS/DNS libs from the same glibc lib dir
+            if name.startswith('libc.so'):
+                glibc_dir = src.resolve().parent
+                for pat in ('libnss_dns.so*', 'libnss_files.so*', 'libresolv.so*'):
+                    for extra in glibc_dir.glob(pat):
+                        if extra.is_file() and extra.name not in seen:
+                            edst = lib_dir / extra.name
+                            shutil.copy2(extra.resolve(), edst)
+                            os.chmod(edst, 0o755)
+                            seen[extra.name] = edst
+
+    patchelf = shutil.which('patchelf')
+    if patchelf:
+        for binary in binaries:
+            os.chmod(binary, 0o755)
+            subprocess.run([patchelf, '--set-rpath', '$ORIGIN/../lib', str(binary)], check=True)
+            if loader and (lib_dir / loader).is_file():
+                # Keep standard /lib64/ld-linux-x86-64.so.2 on stock Ubuntu if compatible,
+                # or use a thin wrapper script invoking $HERE/../lib/<loader> for full Nix-libc portability.
+                real_bin = binary.parent / (binary.name + '.bin')
+                binary.rename(real_bin)
+                wrapper = (
+                    '#!/bin/sh\n'
+                    'HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+                    'if [ -z "${SSL_CERT_FILE:-}" ] && [ -f /etc/ssl/certs/ca-certificates.crt ]; then\n'
+                    '  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n'
+                    '  export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\n'
+                    'fi\n'
+                    'unset LD_LIBRARY_PATH\n'
+                    f'exec "$HERE/../lib/{loader}" --library-path "$HERE/../lib" "$HERE/{real_bin.name}" "$@"\n'
+                )
+                binary.write_text(wrapper)
+                os.chmod(binary, 0o755)
+        for lib in seen.values():
+            if 'ld-linux' not in lib.name:
+                subprocess.run([patchelf, '--set-rpath', '$ORIGIN', str(lib)], check=False)
+
+
+def copy_genesis_sources(genesis_dir: Path, mount_names: list[str]):
+    src_dst = genesis_dir / 'src'
+    for sub in ('plan', 'reaver', 'foil', 'namespace'):
+        s = ROOT / 'src' / sub
+        if s.is_dir():
+            shutil.copytree(s, src_dst / sub, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    mounts_dst = genesis_dir / 'extras' / 'mounts'
+    mounts_dst.mkdir(parents=True, exist_ok=True)
+    for name in mount_names:
+        m_src = ROOT / 'extras' / 'mounts' / name
+        if not m_src.is_dir():
+            raise SystemExit(f'build-release-linux: mount not found: {m_src}')
+        shutil.copytree(m_src, mounts_dst / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+
+
+def stage_genesis_arena(wisp: Path, mount_names: list[str], dest_arena: Path, timeout: int, stage_compiler: str = 'none'):
+    from test_runner import stage, stage_modules, stage_library, copy_snapshot, rvr_string, run_process, verdict
+    from eden_mounts import select
+
+    base = stage(str(wisp), False, timeout)
+    mod_tpl = stage_modules(str(wisp), base, ['std', 'plangrm', 'eden', 'foil-bootstrap'], timeout)
+    selected = select(ROOT / 'extras', mount_names)
+    if stage_compiler == 'P6':
+        lib_tpl = stage_library(
+            str(wisp),
+            mod_tpl,
+            [(m.name, {mod: m.root / leaf for mod, leaf in m.manifest.get('modules', {}).items()})
+             for m in selected],
+            timeout,
+            '1000',
+        )
+        dest_arena.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(lib_tpl / 'arena.dat', dest_arena)
+        return
+
+    modules = [(mod, m.root / leaf) for m in selected for mod, leaf in sorted(m.manifest.get('modules', {}).items())]
+    with tempfile.TemporaryDirectory(prefix='stage-release-lib-') as tmp:
+        d = Path(tmp)
+        shutil.copytree(ROOT / 'src', d / 'src')
+        for mod, path in modules:
+            target = d / 'src' / 'foil' / (mod + '.foil')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+        copy_snapshot(mod_tpl, d / 'snap')
+        names = ' '.join(rvr_string(n) for n in ['stdlib/runtime'] + [m for m, _ in modules])
+        install = '' if stage_compiler == 'none' else f'(#bind library_tier (#module plangrm))\n(Install library_tier:compile{stage_compiler})\n'
+        source = (
+            install
+            + '(#bind library_eden (#module eden))\n'
+            + '(#bind library_bootstrap (#module foil-bootstrap))\n'
+            + f'(define staged_library (library_bootstrap:build-library (Pin library_eden:start) [{names}]))\n'
+            + '(print ["LIBRARY-STAGED" (library_bootstrap:library-names staged_library)])\n'
+            + '(print "TEST-RUN-DONE")\n'
+        )
+        code, complete, seconds = run_process(
+            [str(wisp), '--file-root', str(d / 'src'), 'snap', 'root', '_'],
+            d, source, timeout, dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000')),
+        )
+        log = (d / 'out.log').read_text(errors='replace')
+        if not verdict(log, code, complete)[0] or not re.search(r'^\((?:0\s+)?"LIBRARY-STAGED"', log, re.M):
+            raise RuntimeError(f'staging release library failed (rc={code}, complete={complete}):\n' + log[-3000:])
+        print(f'Release library staged in {seconds:.0f} s (compiler={stage_compiler})', flush=True)
+        dest_arena.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(d / 'snap' / 'arena.dat', dest_arena)
+
+
+def collect_file_digests(stage_root: Path) -> dict:
+    digests = {}
+    for p in sorted(stage_root.rglob('*')):
+        if p.is_file():
+            rel = p.relative_to(stage_root).as_posix()
+            if rel in ('manifest.json', 'manifest.sig'):
+                continue
+            digests[rel] = sha256_file(p)
+    return digests
+
+
+def sign_manifest(manifest_path: Path, sig_path: Path, key_path: Path):
+    subprocess.run(
+        ['openssl', 'pkeyutl', '-sign', '-inkey', str(key_path),
+         '-rawin', '-in', str(manifest_path), '-out', str(sig_path)],
+        check=True,
+    )
+
+
+def create_deterministic_tar_zst(stage_root: Path, out_zst: Path):
+    out_zst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(suffix='.tar', delete=False) as tf:
+        tar_path = Path(tf.name)
+    try:
+        def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            info.uid = 0
+            info.gid = 0
+            info.uname = 'root'
+            info.gname = 'root'
+            info.mtime = 1700000000
+            return info
+
+        with tarfile.open(tar_path, 'w') as tar:
+            for p in sorted(stage_root.rglob('*')):
+                rel = p.relative_to(stage_root).as_posix()
+                tar.add(p, arcname=rel, recursive=False, filter=normalize)
+
+        if shutil.which('zstd'):
+            print(f'Compressing {tar_path.stat().st_size // (1024 * 1024)} MiB tarball with zstd -T0 -6…', file=sys.stderr, flush=True)
+            subprocess.run(['zstd', '-q', '-T0', '-6', '-f', str(tar_path), '-o', str(out_zst)], check=True)
+        else:
+            raise RuntimeError('zstd is required to compress release archive')
+    finally:
+        tar_path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--wisp', type=Path, default=None, help='Path to wisp binary (default: WISP env or nix build)')
+    parser.add_argument('--scry', type=Path, default=None, help='Path to scry binary (default: sibling of wisp)')
+    parser.add_argument('--output-dir', type=Path, default=ROOT / '.release-out')
+    parser.add_argument('--label', default='', help='Human release label (defaults to testnet-<git-short>)')
+    parser.add_argument('--mounts', default=','.join(DEFAULT_MOUNTS), help='Comma-separated release mounts')
+    parser.add_argument('--sign-key', type=Path, default=None, help='Ed25519 private key PEM to sign manifest.json')
+    parser.add_argument('--skip-stage', action='store_true',
+                        help='Skip arena.dat staging (uses --template-arena or placeholder for packaging tests)')
+    parser.add_argument('--template-arena', type=Path, default=None, help='Pre-built arena.dat to embed directly')
+    parser.add_argument('--stage-compiler', default='none', help='Compiler tier during genesis library staging (none or P1..P6; default none)')
+    parser.add_argument('--stage-timeout', type=int, default=900)
+    args = parser.parse_args()
+
+    wisp = args.wisp or (Path(os.environ['WISP']) if os.environ.get('WISP') else None)
+    if wisp is None:
+        which_wisp = shutil.which('wisp')
+        if which_wisp:
+            wisp = Path(which_wisp)
+        else:
+            out = subprocess.check_output(['nix', 'build', f'path:{ROOT}#runtime', '--no-link', '--print-out-paths'], text=True).strip()
+            wisp = Path(out) / 'bin' / 'wisp'
+    wisp = wisp.resolve()
+    scry = (args.scry or (wisp.parent / 'scry')).resolve()
+    if not wisp.is_file():
+        raise SystemExit(f'Missing wisp binary: {wisp}')
+
+    mount_names = [m.strip() for m in args.mounts.split(',') if m.strip()]
+    commit = git_commit()
+    label = args.label or f'testnet-{commit[:8]}'
+    cur_os = platform.system().lower()
+    raw_arch = platform.machine().lower()
+    arch = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'arm64': 'aarch64', 'aarch64': 'aarch64'}.get(raw_arch, raw_arch)
+    arch_tag = 'amd64' if arch == 'x86_64' else arch
+
+    with tempfile.TemporaryDirectory(prefix='shrine-release-stage-') as tmp:
+        stage_root = Path(tmp)
+        bin_dir = stage_root / 'bin'
+        bin_dir.mkdir(parents=True)
+
+        shutil.copy2(wisp, bin_dir / 'wisp')
+        os.chmod(bin_dir / 'wisp', 0o755)
+        bins_to_bundle = [bin_dir / 'wisp']
+        if scry.is_file():
+            shutil.copy2(scry, bin_dir / 'scry')
+            os.chmod(bin_dir / 'scry', 0o755)
+            bins_to_bundle.append(bin_dir / 'scry')
+
+        if cur_os == 'linux':
+            bundle_linux_libs(bins_to_bundle, stage_root / 'lib')
+
+        for tool in ('shrine-launch', 'shrine-mint', 'shrine-ctl'):
+            shutil.copy2(ROOT / 'deploy' / tool, bin_dir / tool)
+            os.chmod(bin_dir / tool, 0o755)
+
+        (stage_root / 'systemd').mkdir()
+        shutil.copy2(ROOT / 'deploy' / 'shrine@.service', stage_root / 'systemd' / 'shrine@.service')
+        shutil.copy2(ROOT / 'deploy' / 'install.sh', stage_root / 'install.sh')
+        os.chmod(stage_root / 'install.sh', 0o755)
+
+        genesis_dir = stage_root / 'genesis'
+        copy_genesis_sources(genesis_dir, mount_names)
+
+        arena_dst = genesis_dir / 'template' / 'arena.dat'
+        if args.template_arena:
+            arena_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.template_arena, arena_dst)
+        elif args.skip_stage:
+            arena_dst.parent.mkdir(parents=True, exist_ok=True)
+            arena_dst.write_bytes(b'SHRINE-TEST-PLACEHOLDER-ARENA')
+        else:
+            stage_genesis_arena(wisp, mount_names, arena_dst, args.stage_timeout, args.stage_compiler)
+
+        files_map = collect_file_digests(stage_root)
+        # Canonical release_id is the SHA-256 over the sorted file-digest table
+        canonical_tree = json.dumps(files_map, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        release_id = sha256_bytes(canonical_tree)
+        short = release_id.split(':')[1][:12]
+
+        manifest = {
+            'schema_version': 1,
+            'release_id': release_id,
+            'label': label,
+            'git_commit': commit,
+            'enki_rev': locked_enki_rev(),
+            'target': {
+                'os': cur_os,
+                'arch': arch,
+                'min_kernel': '5.15' if cur_os == 'linux' else '',
+                'min_ram_mb': 2048,
+                'min_disk_gb': 10,
+            },
+            'compatibility': {
+                'runtime_abi': RUNTIME_ABI,
+                'persistence_format': PERSISTENCE_FORMAT,
+                'sovereign_shape': SOVEREIGN_SHAPE,
+                'va_window_mode': 'fixed-with-aslr-retry',
+                'mesa_wire_version': MESA_WIRE_VERSION,
+                'compatible_from_persistence': [PERSISTENCE_FORMAT],
+            },
+            'genesis': {
+                'template_sha256': files_map['genesis/template/arena.dat'],
+                'mounts': mount_names,
+            },
+            'files': files_map,
+        }
+        manifest_path = stage_root / 'manifest.json'
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+
+        if args.sign_key:
+            sign_manifest(manifest_path, stage_root / 'manifest.sig', args.sign_key)
+
+        out_name = f'shrine-{cur_os}-{arch_tag}-{short}.tar.zst'
+        out_archive = args.output_dir / out_name
+        create_deterministic_tar_zst(stage_root, out_archive)
+        archive_digest = sha256_file(out_archive)
+        (args.output_dir / (out_name + '.sha256')).write_text(f'{archive_digest.split(":")[1]}  {out_name}\n')
+        shutil.copy2(manifest_path, args.output_dir / 'manifest.json')
+        if (stage_root / 'manifest.sig').is_file():
+            shutil.copy2(stage_root / 'manifest.sig', args.output_dir / 'manifest.sig')
+
+        summary = {
+            'ok': True,
+            'archive': str(out_archive),
+            'archive_sha256': archive_digest,
+            'release_id': release_id,
+            'label': label,
+            'signed': bool(args.sign_key),
+        }
+        print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

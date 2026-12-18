@@ -4,8 +4,9 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's lf/native-gui (enki PR #77): adds no-gfx graphics/font/input primops,
-  # native f32/rational/matrix/buffer primops, TryTimed, TryRecv, and SeqHost.
+  # enki's lf/native-gui (enki PR #77, synced with enki main PR #59/#70/#79/#80):
+  # adds no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
+  # TryTimed, TryRecv, SeqHost, wormholes, Kelvin-8 libmesa, and enki-wasm.
   inputs.enki = {
     url = "github:axsys-org/enki/lf/native-gui";
   };
@@ -21,8 +22,12 @@
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
+      wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
     in {
-      packages = forAllSystems (system: { runtime = runtimeFor system; });
+      packages = forAllSystems (system: {
+        runtime = runtimeFor system;
+        runtime-wasm = wasmRuntimeFor system;
+      });
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};

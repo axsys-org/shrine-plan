@@ -7,14 +7,127 @@
  ' --- grove_stencils ---
 
  ' Typed creation declarations, separate from receiver-updating actions.
+ ' Supports abstract stencils (@abstract or #abstract ;), concrete
+ ' stencils (backward-compatible grove_stencil_handler), and
+ ' provider-aware concrete stencils (#implements, #provider ->
+ ' grove/provider/handler).
  + grove_stencils
+   + info
+     @ receiver=rex result=rex fields=grove_roles/shape
+       code=maybe[row[rex]] is_abstract=bool
+       implements=maybe[rex] providers=row[grove/provider/param]
+
+   + provider_kind
+     \ span=rex/source_span tree=rex
+     ^ either[grove/error grove/provider/kind]
+     < word=_ (grove/word tree)
+     ? (eq word "authenticated_principal")
+       = k=grove/provider/kind ./authenticated_principal
+       | ./ok k
+     ? (eq word "next_collection_serial")
+       = k=grove/provider/kind ./next_collection_serial
+       | ./ok k
+     ? (eq word "timestamp")
+       = k=grove/provider/kind ./timestamp
+       | ./ok k
+     | grove/fail_span[grove/provider/kind] span
+       "Unknown stencil provider kind."
+
+   + parse_providers
+     \ body=list[grove/statement]
+     ^ either[grove/error row[grove/provider/param]]
+     < acc=_
+       | body.fold_ok row[grove/provider/param]/empty
+       \ out=row[grove/provider/param] stmt=grove/statement
+       ^ either[grove/error row[grove/provider/param]]
+       ? stmt
+         > {grove/comment at=_ text=_} (./ok out)
+         > {grove/property at=_ slot=_ value=_}
+           < name=_ (grove/word slot)
+           < kind=_ (:/provider_kind at value)
+           = reserved=row[str]
+             ["card" "current" "receiver" "created_at" "ctx"]
+           ? reserved.has(name)
+             | grove/fail_span[row[grove/provider/param]] at
+               "Provider parameter name is reserved."
+           ? out.any(\ p=_ eq(p.name name))
+             | grove/fail_span[row[grove/provider/param]] at
+               "Duplicate provider parameter."
+           | ./ok out.snoc(grove/provider/param(name kind))
+       | grove/fail_span[row[grove/provider/param]] rex/zero_span
+         "Invalid statement in #provider block."
+     | ./ok acc
+
+   + is_abstract_stmt
+     \ stmt=grove/statement
+     ^ bool
+     ? stmt
+       > {grove/tag at=_ kind=_} kind.is_abstract
+       > {grove/block at=_ kind=_ kids=_} kind.is_abstract
+     ./false
+
+   + analyze_abstract
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       span=rex/source_span body=list[grove/statement]
+       result=rex implements=maybe[rex]
+       providers=row[grove/provider/param]
+     ^ either[grove/error :/info]
+     ? implements.is_some
+       | grove/fail_span[:/info] span
+         "Abstract stencil cannot declare #implements."
+     ? providers.len
+       | grove/fail_span[:/info] span
+         "Abstract stencil cannot declare #provider."
+     = init={* maybe[rex] grove_roles/shape}
+       (* ./none (grove_roles/shape ./nil ./nil))
+     < res=_
+       | body.fold_ok init
+       \ acc={* maybe[rex] grove_roles/shape} stmt=grove/statement
+       ^ either[grove/error {* maybe[rex] grove_roles/shape}]
+       = {* receiver=_ fields=_} acc
+       ? stmt
+         > {grove/tag at=_ kind=_}
+           ? (or (or kind.is_stencil kind.is_abstract) kind.is_slot)
+             | ./ok acc
+           | ./err (grove/error/syntax at "Incompatible stencil tag.")
+         > {grove/comment at=_ text=_} (./ok acc)
+         > {grove/block at=_ kind=_ kids=_}
+           ? (or kind.is_meta kind.is_abstract) (./ok acc)
+           | ./err (grove/error/syntax at "Unsupported stencil block.")
+         > {grove/property at=_ slot=_ type=_}
+           < next=_
+             | grove_actions/analyze_prop root doc lookup at stmt fields
+           | ./ok (* receiver next)
+         > {grove/directive at=_ kind=_ target=_}
+           ? kind.is_for (./ok acc)
+           < recv=_
+             | grove_actions/analyze_dir root doc lookup at kind target
+               receiver
+           | ./ok (* (./some recv) fields)
+         > {grove/implementation at=_ trees=_}
+           | ./err
+             (grove/error/syntax at
+               "Abstract stencil cannot have a Foil implementation.")
+         > {grove/presentation at=_ ignored=_}
+           | ./err (grove/error/syntax at "Goo bodies require @view.")
+     = {* receiver=_ fields=_} res
+     > {./some recv=_} receiver
+       | grove/fail_span[:/info] span
+         "Stencil requires one #on role."
+     ? (fields.fields.any(\ f=_ eq(f.name "created_at")))
+       = msg=str "created_at is supplied by Shrine."
+       | grove/fail_span[:/info] span msg
+     | ./ok
+       (:/info recv (rex/normalize result) fields ./none
+         ./true ./none row[grove/provider/param]/empty)
+
    + analyze
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
        span=rex/source_span body=list[grove/statement]
-     ^ either[grove/error {* grove_actions/shape rex}]
+     ^ either[grove/error :/info]
      ? (grove/has_tag ./action body)
        = msg=str "A declaration cannot be both an action and a stencil."
-       | grove/fail_span[{* grove_actions/shape rex}] span msg
+       | grove/fail_span[:/info] span msg
      = outputs
        | body.keep
        \ stmt=_
@@ -23,14 +136,52 @@
        ./false
      ? (not (eq outputs.len 1))
        = msg=str "Stencil requires exactly one #for result role."
-       | grove/fail_span[{* grove_actions/shape rex}] span msg
+       | grove/fail_span[:/info] span msg
      = miss=str "Missing stencil result role."
      > {grove/directive at=_ kind=_ result=_} outputs.head
-       | grove/fail_span[{* grove_actions/shape rex}] span miss
+       | grove/fail_span[:/info] span miss
      < checked=_
        | grove_roles/parent root doc lookup row[str]/empty result
+     = impl_dirs
+       | body.keep
+       \ stmt=_
+       ? stmt
+         > {grove/directive at=_ kind=_ target=_} kind.is_implements
+       ./false
+     ? (gt impl_dirs.len 1)
+       | grove/fail_span[:/info] span "Duplicate #implements directive."
+     = impl_ref=maybe[rex]
+       ? impl_dirs.is_nil ./none
+       > {grove/directive at=_ kind=_ target=_} impl_dirs.head ./none
+       | ./some (rex/normalize target)
+     = prov_blocks
+       | body.keep
+       \ stmt=_
+       ? stmt
+         > {grove/block at=_ kind=_ kids=_} kind.is_provider
+       ./false
+     ? (gt prov_blocks.len 1)
+       | grove/fail_span[:/info] span "Duplicate #provider block."
+     = prov_res=either[grove/error row[grove/provider/param]]
+       ? prov_blocks.is_nil (./ok row[grove/provider/param]/empty)
+       > {grove/block at=_ kind=_ kids=_} prov_blocks.head
+         | ./ok row[grove/provider/param]/empty
+       | :/parse_providers kids
+     < providers=_ prov_res
+     = is_abs body.any(:/is_abstract_stmt)
+     ? is_abs
+       | :/analyze_abstract root doc lookup span body result
+         impl_ref providers
+     = stripped
+       | body.keep
+       \ stmt=_
+       ? stmt
+         > {grove/directive at=_ kind=_ target=_}
+           | and (not kind.is_for) (not kind.is_implements)
+         > {grove/block at=_ kind=_ kids=_} (not kind.is_provider)
+       ./true
      = translated
-       | body.keep(\ stmt=_ not(outputs.has(stmt))).map
+       | stripped.map
        \ stmt=_
        ? stmt
          > {grove/tag at=_ kind=_}
@@ -40,24 +191,224 @@
      < shape=_ (grove_actions/analyze root doc lookup span translated)
      ? (shape.fields.fields.any(\ f=_ eq(f.name "created_at")))
        = msg=str "created_at is supplied by Shrine."
-       | grove/fail_span[{* grove_actions/shape rex}] span msg
-     | ./ok (* shape (rex/normalize result))
+       | grove/fail_span[:/info] span msg
+     ? (shape.fields.fields.any(\ f=_ providers.any(\ p=_ eq(p.name f.name))))
+       | grove/fail_span[:/info] span
+         "Public argument conflicts with a #provider parameter."
+     | ./ok
+       (:/info shape.receiver (rex/normalize result)
+         shape.fields (./some shape.code) ./false impl_ref providers)
+
+   + fields_match
+     \ a=grove_role_schema b=grove_role_schema
+     ^ bool
+     ? (not (eq a.fields.len b.fields.len)) ./false
+     = idx | row/range 0 a.fields.len
+     = same_f
+       | idx.all
+       \ i=_
+       = fa a.fields.at(i)
+         fb b.fields.at(i)
+       | and (equal fa.slot fb.slot) (eq fa.optional fb.optional)
+     | and same_f (equal a.need b.need)
+
+   + check_implements
+     \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
+       span=rex/source_span receiver=path output=path
+       fields=grove_roles/shape impl_ref=maybe[rex]
+     ^ either[grove/error maybe[path]]
+     > {./some ref=_} impl_ref (./ok ./none)
+     < target=_ (grove_roles/resolve_ref root doc lookup ref)
+     > {./some card=_} lookup(target)
+       | grove/fail_span[maybe[path]] span
+         "Implemented stencil declaration not found."
+     > {./some held=_} card.get(system_vocabulary/grove/stencil)
+       | grove/fail_span[maybe[path]] span
+         "Implemented target is not a stencil."
+     > expected=grove_stencil_schema held
+       | grove/fail_span[maybe[path]] span
+         "Invalid implemented stencil schema."
+     ? (not (equal expected.receiver receiver))
+       | grove/fail_span[maybe[path]] span
+         "Stencil receiver does not match implemented contract."
+     ? (not (equal expected.result output))
+       | grove/fail_span[maybe[path]] span
+         "Stencil result does not match implemented contract."
+     = actual_fields
+       | fields.fields.map
+       \ f=_
+       | grove_role_field f.name f.slot f.optional
+     = actual_need
+       | fields.need.map(\ grp=_ grp.row).row
+     = actual | grove_role_schema actual_fields.row actual_need
+     ? (not (:/fields_match expected.arguments actual))
+       | grove/fail_span[maybe[path]] span
+         "Stencil public arguments do not match implemented contract."
+     | ./ok (./some target)
+
+   + provider_type
+     \ kind=grove/provider/kind
+     ^ rex
+     ? kind.is_authenticated_principal (rex/word "path")
+     ? kind.is_next_collection_serial (rex/word "nat")
+     | rex/word "nat"
+
+   + provider_accessor
+     \ kind=grove/provider/kind
+     ^ rex
+     ? kind.is_authenticated_principal
+       | rex/dot (rex/word "caller") (rex/word "ctx")
+     ? kind.is_next_collection_serial
+       | rex/dot (rex/word "sequence") (rex/word "ctx")
+     | rex/dot (rex/word "timestamp") (rex/word "ctx")
+
+   + provider_kind_code
+     \ kind=grove/provider/kind
+     ^ rex
+     ? kind.is_authenticated_principal (grove_emit/rel "authenticated_principal")
+     ? kind.is_next_collection_serial (grove_emit/rel "next_collection_serial")
+     | grove_emit/rel "timestamp"
+
+   + provider_meta_code
+     \ impl_path=maybe[path] providers=row[grove/provider/param]
+     ^ rex
+     = impl_rex=rex
+       ? impl_path
+         > ./none
+           | rex/rune "/" [(grove_emit/tapp "maybe" (rex/word "path")) (rex/word "none")]
+         > {./some p=_} (grove_emit/some (grove_roles/path_value p))
+     = p_rows
+       | providers.map
+       \ p=_
+       = ctor | rex/path ["grove" "provider" "param"]
+         k_rx | :/provider_kind_code p.kind
+       | rex/paren [ctor (rex/cord p.name) k_rx]
+     = p_ty   | rex/path ["grove" "provider" "param"]
+       p_list | grove_emit/row_of p_ty p_rows
+     | rex/rune "|" [(rex/path ["grove" "provider" "policy"]) impl_rex p_list]
+
+   + code_scoped_run
+     \ span=rex/source_span self=rex role=rex result=rex
+       fields=grove_roles/shape providers=row[grove/provider/param]
+     ^ rex
+     = types   fields.fields.map(\ field=_ field.type)
+       idx     | row/range 0 types.len
+       names   idx.map(\ i=_ str/cat_all(["arg" i.show]))
+       params0 idx.map(\ i=_ grove_emit/bind(names.at(i) types.at(i)))
+       p_base  params0.snoc(grove_emit/bind("receiver" role))
+       p_cr    | grove_emit/bind "created_at" (rex/word "nat")
+       p_prov
+         | providers.map
+         \ p=_
+         | grove_emit/bind p.name (:/provider_type p.kind)
+       params  p_base.snoc(p_cr).weld(p_prov)
+       args    names.map(rex/word)
+       impl    | grove_roles/member ["implementation"] self
+       call_a  args.cons(impl).snoc(rex/word("receiver"))
+       call_b  call_a.snoc(rex/word("created_at"))
+       call_c  call_b.weld(providers.map(\ p=_ rex/word(p.name)))
+     = body | rex/paren call_c
+       fn   | grove_emit/fun params result [body]
+     | grove_emit/located span fn
+
+   + code_scoped_apply
+     \ span=rex/source_span self=rex role=rex result=rex
+       fields=grove_roles/shape providers=row[grove/provider/param]
+     ^ rex
+     = names  fields.fields.map(\ field=_ rex/word(field.name)).row
+       invoke | grove_roles/member ["run"] self
+       call_a names.cons(invoke).snoc(rex/word("receiver"))
+       call_b call_a.snoc(rex/dot(rex/word("timestamp") rex/word("ctx")))
+       p_accs providers.map(\ p=_ :/provider_accessor(p.kind))
+       call_c call_b.weld(p_accs)
+       to_m   | grove_roles/member ["to_myth"] result
+       finish | rex/paren [to_m (rex/paren call_c)]
+       step   | grove_roles/read_step self
+       chain  fields.fields.reverse.fold(finish step)
+       myth_w | rex/word "myth"
+       p_ctx  | grove_emit/bind "ctx" (rex/path ["grove" "provider" "context"])
+       p_card | grove_emit/bind "card" myth_w
+       p_cur  | grove_emit/bind "current" myth_w
+       params [p_ctx p_card p_cur]
+       from_m | grove_roles/member ["from_myth"] role
+       f_cur  | rex/paren [from_m (rex/word "current")]
+       guard  | grove_emit/prop "receiver" f_cur
+       ret    | grove_emit/tapp "maybe" myth_w
+     | grove_emit/located span (grove_emit/fun params ret [guard chain])
 
    + code
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
-       span=rex/source_span name=str shape=grove_actions/shape
-       result=rex
-     ^ either[grove/error row[rex]]
+       span=rex/source_span name=str info=:/info
+     ^ either[grove/error {* row[rex] maybe[path]}]
      < receiver=_
-       | grove_roles/resolve_ref root doc lookup shape.receiver
-     < output=_ (grove_roles/resolve_ref root doc lookup result)
-     = args   | grove_roles/schema_code shape.fields
+       | grove_roles/resolve_ref root doc lookup info.receiver
+     < output=_ (grove_roles/resolve_ref root doc lookup info.result)
+     < impl_path=_
+       | :/check_implements root doc lookup span receiver
+         output info.fields info.implements
+     = args   | grove_roles/schema_code info.fields
        rec_v  | grove_roles/path_value receiver
        out_v  | grove_roles/path_value output
        word   | rex/word "grove_stencil_schema"
        schema | rex/rune "|" [word rec_v out_v args]
-     | ./ok
-       (grove_actions/code_decls span name (./some result) shape schema)
+     ? info.is_abstract
+       = decls=row[rex] [(grove_roles/decl "schema" schema)]
+       | ./ok (* decls ./none)
+     = trees=row[rex] info.code.fall(row[rex]/empty)
+       shape     | grove_actions/shape info.receiver info.fields trees
+       prov_code | :/provider_meta_code impl_path info.providers
+       prov_decl | grove_roles/decl "provider" prov_code
+     ? (eq info.providers.len 0)
+       = base
+         | grove_actions/code_decls span name (./some info.result) shape
+           schema
+       = full (? impl_path.is_some base.snoc(prov_decl) base)
+       | ./ok (* full impl_path)
+     = self  | rex/path [name]
+       run   | :/code_scoped_run span self info.receiver info.result info.fields info.providers
+       apply | :/code_scoped_apply span self info.receiver info.result info.fields info.providers
+       f_rex info.fields.fields.map(grove_roles/field_code).row
+     = scoped=row[rex]
+       *
+         (grove_roles/decl "implementation" (rex/group trees))
+         (grove_roles/decl "run" run)
+         (grove_roles/decl "fields" (rex/group f_rex))
+         (grove_roles/decl "apply" apply)
+         (grove_roles/decl "schema" schema)
+         prov_decl
+     | ./ok (* scoped impl_path)
+
+   + wrap_abstract
+     \ span=rex/source_span name=grove/name text=str
+       body=list[grove/statement] trees=row[rex]
+     ^ grove/item
+     = self   | rex/path [text]
+       schema | grove_roles/member ["schema"] self
+       s_key  | rex/cord (path_show system_vocabulary/grove/stencil)
+       prop   | grove/property span s_key schema
+       loc    trees.map(grove_roles/located(span))
+     | grove/wrap_decl span name body (list/one prop) loc
+
+   + wrap_with_provider
+     \ span=rex/source_span name=grove/name text=str
+       body=list[grove/statement] h_ctor=rex has_provider=bool
+       trees=row[rex]
+     ^ grove/item
+     = self    | rex/path [text]
+       schema  | grove_roles/member ["schema"] self
+       s_key   | rex/cord (path_show system_vocabulary/grove/stencil)
+       h_key   | rex/cord "/sys/grove/stencil_handler"
+       h_app   | grove_roles/member ["apply"] self
+       h_val   | rex/rune "|" [h_ctor h_app]
+       prop    | grove/property span s_key schema
+       handler | grove/property span h_key h_val
+       base    (list/one handler).cons(prop)
+       p_key   | rex/cord (path_show system_vocabulary/grove/stencil_provider)
+       p_val   | grove_roles/member ["provider"] self
+       p_prop  | grove/property span p_key p_val
+       m_list  (? has_provider base.snoc(p_prop) base)
+       loc     trees.map(grove_roles/located(span))
+     | grove/wrap_decl span name body m_list loc
 
    + prepare
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
@@ -66,19 +417,23 @@
        \ span=rex/source_span name=grove/name text=str
          body=list[grove/statement]
        ^ either[grove/error grove/item]
-       < analyzed=_ (grove_stencils/analyze root doc lookup span body)
-       = {* shape=_ result=_} analyzed
-       < trees=_
-         | grove_stencils/code root doc lookup span text shape result
+       < info=_ (:/analyze root doc lookup span body)
+       < built=_ (:/code root doc lookup span text info)
+       = {* trees=_ impl_path=_} built
+       ? info.is_abstract
+         | ./ok (:/wrap_abstract span name text body trees)
+       = has_prov=bool | or (gt info.providers.len 0) impl_path.is_some
+         h_ctor=rex
+           ? (gt info.providers.len 0) (rex/path ["grove" "provider" "handler"])
+           | rex/word "grove_stencil_handler"
        = wrapped
-         | grove_actions/wrap_handler span name text body
-           system_vocabulary/grove/stencil "/sys/grove/stencil_handler"
-           "grove_stencil_handler" trees
+         | :/wrap_with_provider span name text body h_ctor
+           has_prov trees
        | ./ok wrapped
      | grove/prepare_tagged ./stencil "Stencils need a name." pass doc
 
    + prepare_all
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
      ^ either[grove/error grove/document]
-     < doc=_ (grove_stencils/prepare root doc lookup)
+     < doc=_ (:/prepare root doc lookup)
      | grove_actions/prepare_all root doc lookup

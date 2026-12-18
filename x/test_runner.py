@@ -453,6 +453,52 @@ def stage_grove(wisp, base, mounts, timeout, node=17, warmup='1000'):
     return template
 
 
+def stage_system(wisp, base, number, timeout, warmup='1000'):
+    """A cached world template holding build-system for local/reloadable runtime worlds.
+
+    Used when --wire-port or EDEN_LIBRARY=world keeps stdlib/runtime under /<self>/lib
+    so live core reload preserves nominal type identity without recompiling build-system
+    from scratch on every launch.
+    """
+    cache = ROOT / '.check'
+    kernel = sorted((ROOT / 'src/foil').rglob('*.foil')) + [ROOT / 'src/foil/modules.tsv']
+    described = hashlib.sha256()
+    described.update(((base / 'ready').read_text() + '\n' + str(number) + '\n' + digest(kernel) + '\n').encode())
+    key = described.hexdigest()[:16]
+    template = cache / ('template-system-' + key)
+    with (cache / 'stage.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (template / 'ready').exists() and (template / 'arena.dat').is_file():
+            return template
+        directory = Path(tempfile.mkdtemp(prefix='stage-sys-', dir=cache))
+        print(f'Staging system {key}: {directory}', flush=True)
+        shutil.copytree(ROOT / 'src', directory / 'src')
+        copy_snapshot(base, directory / 'snap')
+        source = ('(#bind sys_tier (#module plangrm))\n(Install sys_tier:compileP6)\n'
+                  '(#bind sys_eden (#module eden))\n(#bind sys_bootstrap (#module foil-bootstrap))\n'
+                  '(#bind sys_source (#module foil-source))\n(#bind sys_quip (#module quip))\n'
+                  '(#bind sys_std (#module std))\n(#import sys_std)\n'
+                  f'(define (_sys_resolve name) (Weld [["x" {number}] ["ts" "lib"]] (sys_source:module-segments name)))\n'
+                  f'(define _sys_slot [(sys_quip:IOTA-X {number}) (sys_quip:IOTA-TS "compiler") (sys_quip:IOTA-TS "artifact")])\n'
+                  '(define staged_system (sys_bootstrap:build-system (Pin sys_eden:start) _sys_resolve _sys_slot))\n'
+                  '(print ["SYSTEM-STAGED" (Sz (sys_bootstrap:system-images staged_system))])\n'
+                  '(print "TEST-RUN-DONE")\n')
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
+            dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', warmup)))
+        log = (directory / 'out.log').read_text(errors='replace')
+        if not verdict(log, code, complete)[0] or not re.search(r'^\((?:0\s+)?"SYSTEM-STAGED"', log, re.M):
+            raise RuntimeError(f'staging the system failed: {directory}/out.log')
+        print(f'System staged in {seconds:.0f} s', flush=True)
+        prepared = directory / 'snap'
+        (prepared / 'ready').write_text(key)
+        if template.exists():
+            shutil.rmtree(template)
+        prepared.rename(template)
+        shutil.rmtree(directory, ignore_errors=True)
+    return template
+
+
 def rvr_string(value):
     # CLI selections are resolved through the inventory, never raw code.
     return '"' + value.replace('\\', '\\\\').replace('"', '""') + '"'

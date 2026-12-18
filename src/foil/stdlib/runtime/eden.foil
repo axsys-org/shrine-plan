@@ -1,9 +1,12 @@
 ~~ next
 -* '/vanes
 -* '/stdlib/json
+-* '/stdlib/runtime/eden_store
 -* '/stdlib/runtime/fs_foot
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/http_foot
+-* '/stdlib/runtime/http_out_foot
+-* '/stdlib/runtime/timer_foot
 
  ' --- eden ---
 
@@ -31,6 +34,53 @@
        (* 'fresh fresh/form)
        (* 'command command_hand/form)
 
+   + core_io_paths
+     ' Core dumb-pipe /io bindings ensured on both boot and refresh.
+     \ self=iota
+     ^ row[path]
+     [[self 'io 'http_out] [self 'io 'timer]]
+
+   + converge
+     ' Idempotently converge core behavior forms, optional HTTP port
+     ' configuration, core /io bindings, and optional initial seeds in
+     ' one admitted commit. Existing records are poked (preserving live
+     ' slots); absent records are created.
+     \ port_opt=maybe[nat] seeds=row[{* path myth}] state=namespace
+     ^ either[iota namespace]
+     = cards0 (axal/empty[myth]).gas(seeds)
+       forms  eden/forms
+     = cards1
+       | forms.fold cards0
+       \ out=_ {* name=_ form=_}
+       = pax=path  [state.self 'kook name]
+         card=myth out.get(pax).fall(myth/new)
+       | out.put pax card.put(bond/form form)
+     = cards2
+       ? port_opt
+         > {./some port=_}
+           = http=path    [state.self 'io 'http]
+             service=path [state.self 'kook 'hserve]
+             config       | http/cfg_port service service port
+             existing     cards1.get(http).fall(myth/new)
+             card         | myth/meld config existing
+           cards1.put(http card)
+         > ./none cards1
+     = cards
+       | (eden/core_io_paths state.self).fold cards2
+       \ out=_ pax=_
+       out.put(pax out.get(pax).fall(myth/new))
+     = edits
+       | cards.tap.fold (axal/empty[note])
+       \ out=_ {* pax=_ card=_}
+       = exists (sovereign_peek_value pax state).fil.is_some
+       ? exists
+         ? (eq card.size 0) out
+         | out.put pax (note/poke card)
+       | out.put pax (note/make card)
+     ? (eq edits.tap.len 0) (./ok state)
+     = step (namespace/step edits soul/empty state)
+     step.run(\ done=_ done.state)
+
    + boot
      ' The caller composes and validates data-only namespace chunks.
      ' Install all records and runtime bindings in one admitted commit.
@@ -42,44 +92,17 @@
        | ./err (eden/failed 'http 'invalid_port)
      > {./ok first=_} (namespace/create self local core)
        | ./err (eden/failed 'namespace 'invalid_namespace)
-     = empty (axal/empty[myth])
-       cards empty.gas(seeds)
-       forms eden/forms
-     = cards
-       | forms.fold cards
-       \ out=_ {* name=_ form=_}
-       = pax=path  [self 'kook name]
-         card=myth out.get(pax).fall(myth/new)
-       | out.put pax card.put(bond/form form)
-     = http=path    [self 'io 'http]
-       service=path [self 'kook 'hserve]
-       config       | http/cfg_port service service port
-       existing     cards.get(http).fall(myth/new)
-       card         | myth/meld config existing
-       cards        cards.put(http card)
-     = edits
-       | cards.tap.fold (axal/empty[note])
-       \ out=_ {* pax=_ card=_}
-       | out.put pax (note/make card)
-     = step (namespace/step edits soul/empty first)
-       fail (\ why=iota eden/failed('namespace why))
-     step.map_err(fail).run(\ done=_ done.state)
+     = fail (\ why=iota eden/failed('namespace why))
+     (eden/converge (./some port) seeds first).map_err(fail)
 
    + refresh
-     ' Replace core behavior closures without reinstalling application
-     ' data.
+     ' Replace core behavior closures and ensure core /io bindings
+     ' without reinstalling application data.
      \ state=namespace
      ^ either[iota namespace]
-     = forms eden/forms
-     = edits
-       | forms.fold (axal/empty[note])
-       \ out=_ {* name=_ form=_}
-       = pax=path [state.self 'kook name]
-         card     | myth/sing bond/form form
-       | out.put pax (note/poke card)
-     = step     (namespace/step edits soul/empty state)
+     = no_seeds row[{* path myth}]/empty
        why=iota 'core_refresh_failed
-     step.map_err(\ e=iota why).run(\ done=_ done.state)
+     (eden/converge ./none no_seeds state).map_err(\ e=iota why)
 
    + err
      @ msg=str
@@ -107,25 +130,80 @@
      | eden/serve_keeping helm/local_access fs_read/read (unpin held)
        (unpin foot) stage
 
-   + serve_keeping
-     ' Start the feet; keep sees every admitted state via
-     ' helm/run_keeping.
+   + core_foot
+     ' Declarative core foot descriptor shared by fresh boot, resume,
+     ' and live core reload.
+     @ pax=path
+       scanner=bool
+       entry={\ feet/init nat ^ nat}
+       required=bool
+
+   + core_feet
+     \ self=iota
+       read={\ str ^ either[str row[fs_read/file]]}
+       http_entry={\ feet/init nat ^ nat}
+       creds=row[http_out_foot/cred]
+     ^ row[eden/core_foot]
+     *
+       | eden/core_foot [self 'io 'fs] ./true (fs_foot/run_with read) ./true
+       | eden/core_foot [self 'io 'http] ./false http_entry ./true
+       | eden/core_foot [self 'io 'http_out] ./false
+         (http_out_foot/run creds) ./false
+       | eden/core_foot [self 'io 'timer] ./false timer_foot/run ./false
+
+   + core_foot_active
+     \ spec=eden/core_foot state=namespace
+     ^ bool
+     ? spec.required ./true
+     (sovereign_peek_value spec.pax state).fil.is_some
+
+   + enroll_missing_core_feet
+     ' Enroll any active core feet not yet present in Helm's roster.
+     ' Called inside Helm's actor during live core reload.
+     \ access=helm/access[namespace]
+       read={\ str ^ either[str row[fs_read/file]]}
+       http_entry={\ feet/init nat ^ nat}
+       creds=row[http_out_foot/cred]
+       state=namespace
+       members=row[helm/member]
+     ^ row[helm/member]
+     = specs | eden/core_feet state.self read http_entry creds
+     | specs.fold members
+     \ ;cur=row[helm/member] spec=eden/core_foot
+     ^ row[helm/member]
+     ? (not (eden/core_foot_active spec state)) cur
+     ? (cur.any(\ m=helm/member equal(m.pax spec.pax))) cur
+     = req | helm/startup/register spec.pax spec.entry
+       ;{* next=_ ack=_}
+         | helm/enroll_with[namespace] access req spec.scanner state cur
+     ? ack.err
+       > {./some rej=_}
+         ; (error rej)
+         next
+       > ./none next
+
+   + serve_keeping_creds
+     ' Start the feet from the declarative core_feet table; keep sees
+     ' every admitted state via helm/run_keeping.
      \ ports=helm/access[namespace]
        read={\ str ^ either[str row[fs_read/file]]}
        state=namespace entry={\ feet/init nat ^ nat}
+       creds=row[http_out_foot/cred]
        keep={\ namespace ^ nat}
      ^ nat
      = start
        \ self=nat
        ^ nat
        | helm/run_keeping[namespace] ports keep state self
-     = ;helm       | Spawn start
-       fs_pax=path [state.self 'io 'fs]
-       ht_pax=path [state.self 'io 'http]
-       scan_fn     | fs_foot/run_with read
-       scan        | helm/startup/register_scan fs_pax scan_fn
-       http_reg    | helm/startup/register ht_pax entry
-     = joins=row[helm/startup/request] [scan http_reg]
+     = ;helm | Spawn start
+       specs | eden/core_feet state.self read entry creds
+       joins=row[helm/startup/request]
+         | specs.sift
+         \ spec=eden/core_foot
+         ? (not (eden/core_foot_active spec state)) ./none
+         ? spec.scanner
+           | ./some (helm/startup/register_scan spec.pax spec.entry)
+         | ./some (helm/startup/register spec.pax spec.entry)
      = ;done
        | joins.fold 0
        \ ;ignored=_ req=_
@@ -135,6 +213,17 @@
        > {./some why=_} reply.err 0
        | error why
      helm
+
+   + serve_keeping
+     ' Start the feet; keep sees every admitted state via
+     ' helm/run_keeping.
+     \ ports=helm/access[namespace]
+       read={\ str ^ either[str row[fs_read/file]]}
+       state=namespace entry={\ feet/init nat ^ nat}
+       keep={\ namespace ^ nat}
+     ^ nat
+     | eden/serve_keeping_creds ports read state entry
+       row[http_out_foot/cred]/empty keep
 
    + service
      ' Saved entrypoints, with fresh host arguments supplied on each
@@ -151,23 +240,30 @@
      ; (error (pails/t "Invalid Eden host arguments"))
      value
 
+   + host_argument_opt
+     \ item=json
+     ^ maybe[{* str row[str]}]
+     > pair=json/arr item ./none
+     ? (not (eq pair.xs.len 2)) ./none
+     > name=json/str pair.xs.at(0) ./none
+     > args=json/arr pair.xs.at(1) ./none
+     = seed=maybe[row[str]] (./some row[str]/empty)
+     < texts=_
+       | args.xs.fold seed
+       \ acc=maybe[row[str]] arg=json
+       ^ maybe[row[str]]
+       < prev=_ acc
+       > text=json/str arg ./none
+       | ./some prev.snoc(text.s)
+     | ./some (* name.s texts)
+
    + host_argument
      \ item=json
      ^ {* str row[str]}
      = bad={* str row[str]} (* "" row[str]/empty)
-     > pair=json/arr item (eden/host_error[{* str row[str]}] bad)
-     ? (not (eq pair.xs.len 2)) (eden/host_error[{* str row[str]}] bad)
-     > name=json/str pair.xs.at(0)
+     > {./some parsed=_} (eden/host_argument_opt item)
        | eden/host_error[{* str row[str]}] bad
-     > args=json/arr pair.xs.at(1)
-       | eden/host_error[{* str row[str]}] bad
-     = texts
-       | args.xs.map
-       \ arg=json
-       ^ str
-       > text=json/str arg (eden/host_error[str] "")
-       text.s
-     (* name.s texts)
+     parsed
 
    + host_arguments
      \ text=str
@@ -222,59 +318,189 @@
      ? done 0
      | error (pails/t "Cannot record Eden checkpoint completion")
 
-   + serve_saved
-     ' Save the prepared world before starting actors. Fresh boot and
-     ' resume start the same services without saving host credentials.
-     ' Scans arrive through the ordinary compiler hand.
-     \ ports=helm/access[namespace]
-       read={\ str ^ either[str row[fs_read/file]]}
-       state=namespace entry={\ feet/init nat ^ nat}
-       setup={\ nat ^ nat} boot=eden/startup
-       hosts=row[{* str row[str]}] token=str
-     ^ nat
-     = keep | eden/keeper ports entry setup boot
-     ; (keep state)
-     ; (eden/checkpoint token)
-     = ;helm | eden/serve_keeping ports read state entry keep
-     | eden/start_services helm state.self boot hosts
+   + http_out_creds
+     \ hosts=row[{* str row[str]}]
+     ^ row[http_out_foot/cred]
+     = hits hosts.filter(\ {* name=_ args=_} equal[str](name "http_out"))
+     ? (eq hits.len 0) row[http_out_foot/cred]/empty
+     = {* _ args=_} hits.at(0)
+     | http_out_foot/parse_creds args
 
-   + keeper
-     ' The store root is the program that restarts this saved world.
-     \ ports=helm/access[namespace]
-       entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
+   + host_env
+     ' Process-local launch resources supplied fresh on every boot and
+     ' resume. Never persisted in Save or captured in compiler closures.
+     @ scan_port=nat
+       scan_token=str
+       http_port=nat
+       hosts=row[{* str row[str]}]
+       checkpoint_token=str
+       status_path=str
+
+   + read_file_text
+     \ file=str
+     ^ maybe[str]
+     ? (eq file "") ./none
+     = ;held | Try ReadFile file
+     > {./ok bytes=_} held ./none
+     ? (lt (wid bytes) 2) ./none
+     | ./some (http_foot/unbar bytes)
+
+   + emit_status
+     ' Write one structured JSON lifecycle event to the launcher status
+     ' file when configured (no-op when status_path is empty).
+     \ path=str event=str attempt=str port=nat message=str
+     ^ nat
+     ? (eq path "") 0
+     = kvs=row[jkv]
+         *
+           (jkv "event" (json/str event))
+           (jkv "attempt" (json/str attempt))
+           (jkv "port" (json/num ./false port))
+           (jkv "message" (json/str message))
+       line  | str/cat_all [(show (json/obj kvs)) (str/from_atom 10)]
+       bytes | helm/bar (str/to_atom line)
+       ;done | WriteFile path bytes
+     0
+
+   + host_env_from_json
+     ' Parse structured .eden-launch.json into a typed host_env.
+     \ text=str
+     ^ maybe[eden/host_env]
+     > {./some kvs=_} (json/parse_obj text) ./none
+     = scan_port        | json/get_nat "scan_port" 0 kvs
+       scan_token       | json/get_str "scan_token" kvs
+       http_port        | json/get_nat "http_port" 0 kvs
+       checkpoint_token | json/get_str "checkpoint_token" kvs
+       status_path      | json/get_str "status_path" kvs
+       hosts_opt=maybe[row[{* str row[str]}]]
+         ? (json/field "hosts" kvs)
+           > {./some v=_}
+             > {json/arr items=_} v ./none
+             = h_seed=maybe[row[{* str row[str]}]]
+                 (./some row[{* str row[str]}]/empty)
+             | items.fold h_seed
+               \ acc=maybe[row[{* str row[str]}]] item=json
+               ^ maybe[row[{* str row[str]}]]
+               < prev=_ acc
+               < parsed=_ (eden/host_argument_opt item)
+               | ./some prev.snoc(parsed)
+           > ./none (./some row[{* str row[str]}]/empty)
+     > {./some hosts=_} hosts_opt ./none
+     | ./some
+       (eden/host_env scan_port scan_token http_port hosts
+         checkpoint_token status_path)
+
+   + host_env_from_file
+     \ file=str
+     ^ maybe[eden/host_env]
+     = ;text | eden/read_file_text file
+     text.then(eden/host_env_from_json)
+
+   + host_env_from_args
+     ' Parse process-local launch resources passed to a resumed world.
+     ' Single-arg .eden-launch.json fails closed if missing/malformed;
+     ' legacy 4-arg positional [scan_port, scan_token, hosts, port]
+     ' remains supported for older callers.
+     \ args=row[str]
+     ^ eden/host_env
+     = json_arg=str
+         ? (eq args.len 1) args.at(0)
+         ? (ge args.len 5) args.at(4)
+         ""
+       ;loaded | eden/host_env_from_file json_arg
+     ? loaded
+       > {./some env=_} env
+       > ./none
+         ? (eq args.len 1)
+           ; (eden/throw "Missing or invalid .eden-launch.json")
+           | eden/host_env 0 "" 0 row[{* str row[str]}]/empty "" ""
+         = scan_port  | eden/arg_nat args 0
+           scan_token | eden/arg_str args 1
+           hosts      | eden/host_arguments (eden/arg_str args 2)
+           http_port  | eden/arg_nat args 3
+         | eden/host_env scan_port scan_token http_port hosts "" ""
+
+   + host_env_read
+     \ env=eden/host_env
+     ^ {\ str ^ either[str row[fs_read/file]]}
+     \ root=str
+     ^ either[str row[fs_read/file]]
+     | fs_read/remote env.scan_port env.scan_token root
+
+   + world_root
+     ' Persistent, host-independent world descriptor. Safe to pin and
+     ' Save: holds no credentials, ports, scanner tokens, or actor
+     ' handles. HTTP routes are derived from namespace state on each
+     ' launch instead of freezing a pre-shutdown route closure.
+     @ access=helm/access[namespace]
+       build_http={\ namespace ^ http_foot/config}
+       setup={\ nat ^ nat}
        boot=eden/startup
-     ^ {\ namespace ^ nat}
-     \ state=namespace
-     ^ nat
-     | Save (pin (eden/resume ports entry setup boot state))
+       state=namespace
 
-   + resume
-     ' Launch the saved code and state with new process-local
-     ' resources. Arguments: scanner port, scanner token, JSON mount
-     ' host arguments.
-     \ ports=helm/access[namespace]
-       entry={\ feet/init nat ^ nat} setup={\ nat ^ nat}
-       boot=eden/startup state=namespace
+   + keeper_root
+     ' The store root is the program that restarts this saved world
+     ' with fresh host_env supplied on the next launch.
+     \ root=eden/world_root
+     ^ {\ namespace ^ nat}
+     \ next=namespace
+     ^ nat
+     | Save (pin (eden/resume_root root.set_state(next)))
+
+   + start_host_with
+     ' Single host startup path shared by fresh boot and saved-world
+     ' resume. Derives and validates HTTP routes before any Save,
+     ' persists only world_root when requested or state changed, enrolls
+     ' core_feet, and starts mount services with fresh host_env.
+     \ root=eden/world_root env=eden/host_env persist_initial=bool
+     ^ nat
+     = config | root..build_http(root.state)
+     ; (Seq[nat] config.routes.len 0)
+     = keep  | eden/keeper_root root
+       creds | eden/http_out_creds env.hosts
+       read  | eden/host_env_read env
+       entry | http_foot/run_with_port config env.http_port
+     ; (? persist_initial (keep root.state) 0)
+     ; (? persist_initial (eden/checkpoint env.checkpoint_token) 0)
+     ; (? persist_initial
+         (eden/emit_status env.status_path "checkpointed"
+           env.checkpoint_token env.http_port "")
+         0)
+     = ;helm
+       | eden/serve_keeping_creds root.access read root.state entry
+         creds keep
+     | eden/start_services helm root.state.self root.boot env.hosts
+
+   + start_host
+     \ root=eden/world_root env=eden/host_env
+     ^ nat
+     | eden/start_host_with root env ./true
+
+   + resume_root
+     ' Launch a saved world_root with fresh process-local host_env.
+     ' Reconnects HTTP listener port and culls abandoned request records
+     ' before validating routes; never rewrites the saved root on failed
+     ' preflight or unchanged state.
+     \ root=eden/world_root
      ^ {\ row[str] ^ nat}
      \ args=row[str]
      ^ nat
-     = port  | eden/arg_nat args 0
-       token | eden/arg_str args 1
-       hosts | eden/host_arguments (eden/arg_str args 2)
-     = read
-       \ root=str
-       ^ either[str row[fs_read/file]]
-       | fs_read/remote port token root
-     ; (setup 0)
-     = ;helm
-       | eden/serve_saved ports read state entry setup boot hosts ""
-     ; (eden/scan_mounts helm boot.mounts)
+     = ;env | eden/host_env_from_args args
+     ; (root..setup(0))
+     = live_state
+         ? (gt env.http_port 0) (eden_store/reconnect env.http_port root.state)
+         root.state
+       changed | not (eq live_state.local.top root.state.local.top)
+       live_root root.set_state(live_state)
+       ;helm     | eden/start_host_with live_root env changed
+     ; (eden/scan_mounts helm live_root.boot.mounts)
+     ; (eden/emit_status env.status_path "resumed" "" env.http_port "")
      ; (Trace "EDEN-RESUMED" 0)
      ' The root stays alive until the launcher closes stdin.
      % kept=nat helm
      ^ nat
      = ;got | Input 65536
-     ? (le got 1) kept
+     ? (le got 1) 0
      | _ kept
 
    + arg_nat

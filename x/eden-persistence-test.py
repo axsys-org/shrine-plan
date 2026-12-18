@@ -3,20 +3,16 @@
 Set WISP and run this file. EDEN_TEST_WORLD may reuse a disposable test world
 to avoid recompiling the initial mount publication. Never select a personal world.
 """
-import fcntl
 import json
 import os
 import re
 from pathlib import Path
-import runpy
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import uuid
 import urllib.error
 import urllib.request
 
@@ -41,18 +37,20 @@ class NativeWorldTest(unittest.TestCase):
                 roots=[['lib', 'startup_contract']], routes=['/contract'],
                 http=dict(module='startup_contract', entry=['startup_contract', 'http']))))
             module = bag / 'main.foil'
-            module.write_text('''- http_foot
-+ startup_contract
-  + http
-    \\ files=row[[str nat]] state=namespace
-    ^ http_foot/config
-    = port (sovereign_peek [state.self 'io 'http] state).fil.fall(myth/new).nat_at(['port] 0)
-    ? (eq port 65534) (Seq[http_foot/config] (error (pails/t "startup-contract-route-failure")) http_foot/empty)
-    = request
-        \\ request=http_foot/request now=nat
-        ^ http_foot/action
-        | ./reply (http_driver/response 200 (str/cat_all ["captured:" (nat/show port)]))
-    | http_foot/add_routes [(http_foot/route "/contract" request)] http_foot/empty
+            module.write_text('''~~ next
+-* '/stdlib/runtime/http_foot
+
+ + startup_contract
+   + http
+     \\ files=row[{* str nat}] state=namespace
+     ^ http_foot/config
+     = port (sovereign_peek_value [state.self 'io 'http] state).fil.fall(myth/new).nat_at('/port 0)
+     ? (eq port 65534) (Seq[http_foot/config] (error (pails/t "startup-contract-route-failure")) http_foot/empty)
+     = request
+       \\ request=http_foot/request now=nat
+       ^ http_foot/action
+       | ./reply (http_driver/response 200 (str/cat_all ["captured:" (nat/show port)]))
+     | http_foot/add_routes [(http_foot/route "/contract" request)] http_foot/empty
 ''')
             world = work / 'world'
             runtime = os.environ['WISP']
@@ -72,7 +70,7 @@ class NativeWorldTest(unittest.TestCase):
             def launch(port, fail=False):
                 nonlocal process
                 log = world / 'out.log'
-                offset = log.stat().st_size if log.exists() else 0
+                log.unlink(missing_ok=True)
                 output = work / ('launcher-' + str(port) + '.log')
                 with output.open('w') as stream:
                     process = subprocess.Popen([sys.executable, str(ROOT / 'x/eden'),
@@ -84,10 +82,11 @@ class NativeWorldTest(unittest.TestCase):
                 deadline = time.monotonic() + 900
                 last_probe_error = None
                 while time.monotonic() < deadline:
-                    text = log.read_text(errors='replace')[offset:] if log.exists() else ''
+                    text = log.read_text(errors='replace') if log.exists() else ''
                     if fail and process.poll() is not None:
-                        self.assertNotEqual(process.returncode, 0, text[-4000:])
-                        self.assertIn('startup-contract-route-failure', text)
+                        launcher_text = output.read_text(errors='replace')
+                        self.assertNotEqual(process.returncode, 0, text[-4000:] + launcher_text[-1000:])
+                        self.assertIn('startup-contract-route-failure', text + launcher_text)
                         return
                     self.assertIsNone(process.poll(), text[-4000:] + output.read_text()[-1000:])
                     if not fail and 'Eden: http://' in output.read_text(errors='replace'):
@@ -142,8 +141,10 @@ class NativeWorldTest(unittest.TestCase):
                                   ('restored', 'PUBLICATION-RESTART-PASS')]:
                 log_path = work / (phase + '.log')
                 with log_path.open('w') as log, log_path.open(errors='replace') as observed:
-                    process = subprocess.Popen([runtime, '--file-root', str(source),
-                        'snap', 'root', '_', 'none', 'verify'], cwd=work,
+                    cmd = [runtime, '--file-root', str(source), 'snap', 'root', '_']
+                    if phase != 'initial':
+                        cmd += ['none', 'verify']
+                    process = subprocess.Popen(cmd, cwd=work,
                         stdin=subprocess.PIPE, stdout=log, stderr=log, text=True)
                     try:
                         if phase == 'initial':

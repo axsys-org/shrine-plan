@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Start a persistent Shrine world running Mesa Chat (/mesa-chat).
+
+On first run, mints a fresh Ed25519 Mesa key (`ring`) and saves the world
+identity inside `--dir`. Subsequent runs resume the exact same world, keys,
+friends, and chat history.
+
+Examples:
+  ./x/mesa-chat --dir ~/.shrine-chat --port 8130 --address 127.0.0.1:39461
+  ./x/mesa-chat --dir ~/.shrine-chat --port 8130 --address YOUR_IP:39461 --groundwire
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def enter_nix_if_needed(argv):
+    if os.environ.get('_EDEN_NIX_ROOT') == str(ROOT):
+        return
+    if os.environ.get('WISP') or shutil.which('wisp'):
+        return
+    nix = shutil.which('nix')
+    if not nix:
+        raise SystemExit('x/mesa-chat requires Nix on PATH or WISP set.')
+    print('Entering Eden Nix shell…', file=sys.stderr, flush=True)
+    (ROOT / '.check').mkdir(exist_ok=True)
+    os.execvpe(nix, [
+        nix, '--extra-experimental-features', 'nix-command flakes',
+        'develop', '--no-update-lock-file',
+        '--profile', str(ROOT / '.check/eden-env'), f'path:{ROOT}#eden',
+        '--command', 'env', f'_EDEN_NIX_ROOT={ROOT}',
+        'python3', str(ROOT / 'x/mesa-chat'), *argv,
+    ], os.environ)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dir', type=Path, required=True, metavar='DIR',
+                        help='Persistent directory storing your key (ring), node id, and Shrine world')
+    parser.add_argument('--port', type=int, default=8130, help='Local HTTP port for the web UI (default: 8130)')
+    parser.add_argument('--address', required=True, metavar='HOST:PORT',
+                        help='UDP host:port where friends reach your Mesa foot (e.g. 127.0.0.1:39461 or YOUR_IP:39461)')
+    parser.add_argument('--node', default='', help='Explicit 0x... node ID (overrides auto-mint on first run)')
+    parser.add_argument('--ring', type=Path, default=None, help='Existing 32-byte Ed25519 ring key file (for custom/Groundwire IDs)')
+    parser.add_argument('--groundwire', action='store_true', help='Also mount the Groundwire (%urbtc) Bitcoin verifier')
+    parser.add_argument('--compiler', default='none', help='Runtime compiler tier (default: none for fast startup; or P6)')
+    args = parser.parse_args()
+
+    enter_nix_if_needed(sys.argv[1:])
+
+    base = args.dir.expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    ring = base / 'ring'
+    node_file = base / 'node.txt'
+    world = base / 'world'
+
+    if node_file.is_file():
+        node = node_file.read_text().strip()
+    elif args.node and args.ring:
+        node = args.node.strip()
+        if not ring.exists():
+            shutil.copyfile(args.ring.expanduser().resolve(), ring)
+            os.chmod(ring, 0o600)
+        node_file.write_text(node + '\n')
+    else:
+        if ring.exists():
+            raise SystemExit(f'{ring} exists without {node_file}; pass --node or use a fresh --dir')
+        print(f'Minting new Mesa identity in {ring}…', flush=True)
+        out = subprocess.check_output(
+            [sys.executable, str(ROOT / 'x/mint'), str(ring)],
+            cwd=ROOT, text=True,
+        )
+        node = out.strip().splitlines()[-1]
+        node_file.write_text(node + '\n')
+
+    cmd = [
+        sys.executable, str(ROOT / 'x/eden'),
+        '--node', node,
+        '--world', str(world),
+        '--port', str(args.port),
+        '--address', args.address,
+        '--mount', 'mesa_chat',
+        '--compiler', args.compiler,
+    ]
+    if not (world / 'world.json').exists():
+        cmd.extend(['--ring', str(ring)])
+    if args.groundwire:
+        cmd.extend(['--mount', 'groundwire'])
+
+    print(f'Node:    {node}', flush=True)
+    print(f'Mesa:    {args.address} (UDP)', flush=True)
+    print(f'Chat UI: http://127.0.0.1:{args.port}/mesa-chat', flush=True)
+    os.execv(sys.executable, cmd)
+
+
+if __name__ == '__main__':
+    main()

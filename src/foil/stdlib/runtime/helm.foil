@@ -6,6 +6,7 @@
 
  + foot_command
    & task/vine task/vines foot_command/install foot_command/land
+     foot_command/retire
    + install
      ' Resolve an already published template at its expected version.
      @ source=path version=nat target=path
@@ -14,6 +15,10 @@
      ' atomic admission.
      @ peer=iota base=nat diffs=axal[note]
        writes=row[{* p=path w=writ}]
+   + retire
+     ' Cull completed outbound cards under this foot's /<self>/out
+     ' subtree and admit accompanying local writes in one atomic commit.
+     @ drops=row[path] writes=row[{* p=path w=writ}]
 
  + foot_service
    ' Transient data calls transfer a reply capability; namespace
@@ -41,7 +46,7 @@
        | helm/startup/ack (./some (feet/rejection reason))
 
    + member
-     @ pax=path actor=nat binding=axal[saga] endpoint=nat
+     @ pax=path actor=nat binding=axal[saga] out=axal[saga] endpoint=nat
        subscribed=bool notified=bool
 
    + watch
@@ -51,14 +56,30 @@
 
    + control
      & runtime_reload/request foot_service/request foot_service/call
-       fs_scan/deliver fs_scan/request feet/request source_control/request
-       helm/startup/register helm/startup/register_scan helm/startup/ack
-       helm/watch
+       fs_scan/deliver fs_scan/request feet/deliver feet/request
+       source_control/request helm/startup/register
+       helm/startup/register_scan helm/startup/ack helm/watch
+
+   + out_path
+     ' Map an enrolled /<self>/io/<foot>[/...] home to its paired
+     ' /<self>/out/<foot> outbox root.
+     \ pax=path
+     ^ maybe[path]
+     ? (and (ge pax.len 3) (eq_iota pax.at(1) 'io))
+       | ./some [pax.at(0) 'out pax.at(2)]
+     ./none
+
+   + out_snapshot
+     ! s
+     \ access=helm/access[s] pax=path state=s
+     ^ axal[saga]
+     > {./some root=_} (helm/out_path pax) axal/empty[saga]
+     | access..page(./y ./none root state).fall(axal/empty[saga])
 
    + bar
      \ text=nat
      ^ nat
-     | add text (bex (mul 8 (wid text)))
+     | bar/from_atom text
 
    + commit_reply
      \ wire=path result=either[iota namespace] before=namespace
@@ -74,8 +95,8 @@
            res | feet/result/committed ./none rev next
          (* next (feet/reply wire res))
 
-   + commit
-     \ wire=path expected=maybe[feet/revision]
+   + commit_from
+     \ caller=maybe[path] wire=path expected=maybe[feet/revision]
        commands=row[foot_command] state=namespace
      ^ {* namespace feet/reply}
      = evaluate
@@ -86,15 +107,21 @@
        ? stale (./err 'revision_conflict)
        ? (not (feet/literal commands 128 1048576))
          | ./err 'executable_payload
-       ? (not (feet/allowed commands state))
+       ? (not (feet/allowed_from caller commands state))
          | ./err 'publication_requires_authority
-       | feet/execute commands state
+       | feet/execute_from caller commands state
      = fail=either[iota namespace] (./err 'invalid_foot_request)
        result                      (Try evaluate 0).fall(fail)
      | helm/commit_reply wire result state
 
-   + handle
-     \ card=feet/request state=namespace
+   + commit
+     \ wire=path expected=maybe[feet/revision]
+       commands=row[foot_command] state=namespace
+     ^ {* namespace feet/reply}
+     | helm/commit_from ./none wire expected commands state
+
+   + handle_for
+     \ caller=maybe[path] card=feet/request state=namespace
      ^ {* namespace feet/reply}
      = wire card.wire
      = result=feet/result
@@ -103,7 +130,7 @@
            | feet/result/snapshot (feet/revision_of state) state
          > {./commit expected=_ commands=_}
            = {* next=_ reply=_}
-             | helm/commit wire expected commands state
+             | helm/commit_from caller wire expected commands state
            reply.body
          > {./peek car=_ cas=_ target=_}
            = pg | namespace/page car cas target state
@@ -117,10 +144,21 @@
          (* committed.state (feet/reply wire result))
      (* state (feet/reply wire result))
 
+   + handle_from
+     \ home=path card=feet/request state=namespace
+     ^ {* namespace feet/reply}
+     | helm/handle_for (./some home) card state
+
+   + handle
+     \ card=feet/request state=namespace
+     ^ {* namespace feet/reply}
+     | helm/handle_for ./none card state
+
    + access
     !! s
      @ page={\ care maybe[nat] path s ^ res[axal[saga]]}
        handle={\ feet/request s ^ {* s feet/reply}}
+       deliver={\ path feet/request s ^ {* s feet/reply}}
        version={\ s ^ nat}
        permit={\ path s ^ bool}
        revision={\ s ^ feet/revision}
@@ -138,8 +176,9 @@
      = ok
        \ target=path state=namespace
        | namespace/permitted target state
-     | helm/access[namespace] namespace/page helm/handle ver ok
-       feet/revision_of fs_scan/submit source_control/handle
+     | helm/access[namespace] namespace/page helm/handle
+       helm/handle_from ver ok feet/revision_of fs_scan/submit
+       source_control/handle
 
    + close_caps
      \ caps=row[nat]
@@ -194,7 +233,7 @@
          = w | helm/watch pax query.wire sub.enabled sub.after
          ; (SendCaps server w [foot])
          | _ 0
-     ; (SendCaps server query [foot])
+     ; (SendCaps server (feet/deliver pax query) [foot])
      | _ 0
 
    + forward_gateway
@@ -210,9 +249,9 @@
 
    + notify_with
      ! s
-     ' Compare committed %y snapshots. An absent binding is an empty
-     ' tree. Preserve registry order and deliver updates before the
-     ' write ack.
+     ' Compare committed %y snapshots for both the foot binding and its
+     ' /<self>/out/<foot> outbox. Preserve registry order and deliver
+     ' updates before the write ack.
      \ access=helm/access[s] state=s members=row[helm/member]
      ^ row[helm/member]
      = ;out
@@ -228,9 +267,12 @@
        = member  | ? deliver member.set_notified(./true) member
          pg      access..page(./y ./none member.pax state)
          binding pg.fall(axal/empty[saga])
-       ? (equal binding member.binding) out.cons(member)
-       ; (Send member.actor (feet/fact rev binding))
-       | out.cons member.set_binding(binding)
+         outbox  | helm/out_snapshot[s] access member.pax state
+         same_b  | equal binding member.binding
+         same_o  | equal outbox member.out
+       ? (and same_b same_o) out.cons(member)
+       ; (Send member.actor (feet/fact rev binding outbox))
+       | out.cons member.set_binding(binding).set_out(outbox)
      out.row.rev
 
    + enroll_with
@@ -245,11 +287,15 @@
        (* members (helm/startup/denied 'foot_already_registered))
      > {./known binding=_} access..page(./y ./none req.pax state)
        (* members (helm/startup/denied 'foot_binding_absent))
-     = ;foot     | Spawn (helm/start_foot req.entry)
+     = outbox    | helm/out_snapshot[s] access req.pax state
+       ;foot     | Spawn (helm/start_foot req.entry)
        ;endpoint | Spawn (helm/gateway req.pax scanner)
      ; (SendCaps endpoint 0 [0 foot])
      ; (SendCaps foot (feet/init binding 0 req.pax) [endpoint])
-     = member | helm/member req.pax foot binding endpoint ./false ./false
+     = boot_fact | feet/fact access..revision(state) binding outbox
+     ; (? (gt outbox.kid.size 0) (Send foot boot_fact) 0)
+     = member
+       | helm/member req.pax foot binding outbox endpoint ./false ./false
      (* members.snoc(member) (helm/startup/ack ./none))
 
    + run_keeping
@@ -320,8 +366,6 @@
        message=any
      ^ {* s row[helm/member] any}
      ? message
-       > ignored=runtime_reload/request
-         (* state members (helm/startup/denied 'invalid_reload))
        > req=helm/startup/register_scan
          = reg | helm/startup/register req.pax req.entry
          = ;{* roster=_ ack=_}
@@ -333,6 +377,9 @@
          (* state roster ack)
        > req=fs_scan/deliver
          = {* next=_ ans=_} access..scan(req.home req.query state)
+         (* next members ans)
+       > req=feet/deliver
+         = {* next=_ ans=_} access..deliver(req.home req.query state)
          (* next members ans)
        > req=source_control/request
          = {* next=_ ans=_} access..rescan(req state)
@@ -420,31 +467,11 @@
      ' Walk representations, never call values supplied by a foot.
      \ value=any depth=nat budget=nat
      ^ bool
-     feet/data_budget(value depth budget).is_some
+     | outbox/literal value depth budget
    + data_budget
-     ' Charge actual visited nodes. Dividing a budget between branches
-     ' rejects small, deep maps even when their total size is well
-     ' below the limit.
      \ value=any depth=nat budget=nat
      ^ maybe[nat]
-     ? (or (eq depth 0) (eq budget 0)) ./none
-     ? (rep_law value) ./none
-     ? (rep_pin value)
-       = contents | rep_unpin value
-       ' Atomic pins can encode native opcodes; only pinned structures
-       ' are data.
-       ? (not (rep_app contents)) ./none
-       | feet/data_budget contents depth.dec budget.dec
-     ? (not (rep_app value)) (./some budget.dec)
-     = head | feet/data_budget (rep_hd value) depth.dec budget.dec
-     < remaining=_ head
-     = count | rep_sz value
-     % i=nat 0
-       left=nat remaining
-     ^ maybe[nat]
-     ? (eq i count) (./some left)
-     < next=_ (feet/data_budget (rep_ix i value) depth.dec left)
-     | _ i.inc next
+     | outbox/data_budget value depth budget
    + protected
      \ state=namespace
      ^ row[path]
@@ -486,8 +513,17 @@
      ^ bool
      = roots | feet/protected state
      | not roots.any(\ root=path pith_prefix(root target))
-   + allowed
-     \ commands=row[foot_command] state=namespace
+   + retire_permitted
+     \ caller=maybe[path] drops=row[path] state=namespace
+     ^ bool
+     > {./some home=_} caller ./false
+     > {./some out_root=_} (helm/out_path home) ./false
+     ? (not (eq_iota out_root.at(0) state.self)) ./false
+     | drops.all
+     \ d=path
+     | and (pith_prefix out_root d) (gt d.len out_root.len)
+   + allowed_from
+     \ caller=maybe[path] commands=row[foot_command] state=namespace
      ^ bool
      | commands.all
      \ command=foot_command
@@ -503,6 +539,16 @@
          | writes.all
          \ {* target=_ wit=_}
          | feet/writable target state
+       > {./retire drops=_ writes=_}
+         ? (and (eq drops.len 0) (eq writes.len 0)) ./false
+         ? (not (feet/retire_permitted caller drops state)) ./false
+         | writes.all
+         \ {* target=_ wit=_}
+         | feet/writable target state
+   + allowed
+     \ commands=row[foot_command] state=namespace
+     ^ bool
+     | feet/allowed_from ./none commands state
    + admitted
      ' Every ordinary reaction round must preserve protected
      ' publications.
@@ -514,20 +560,28 @@
      = old | sovereign_care_value ./z root before
        new | sovereign_care_value ./z root after
      | equal old new
-   + run_guarded
-     \ command=task guard={\ namespace namespace ^ bool} state=namespace
+   + run_guarded_retire
+     \ command=task drops=row[path]
+       guard={\ namespace namespace ^ bool} state=namespace
      ^ either[iota namespace]
-     ? (sovereign_cycle_guarded command 128 soul/empty state guard)
+     = gyre
+       | sovereign_cycle_retire command drops 128 soul/empty state guard
+         ./true
+     ? gyre
        > {./fail why=_} (./err why)
        > {./spun next=_ moves=_ rounds=_ ack=_ spill=_}
          ? spill
            > {./some why=_} (./err why)
          ? moves.len (./err 'outbound_not_supported)
          | ./ok next
-   + execute
+   + run_guarded
+     \ command=task guard={\ namespace namespace ^ bool} state=namespace
+     ^ either[iota namespace]
+     | feet/run_guarded_retire command row[path]/empty guard state
+   + execute_from
      ' Only original write commands enter this path. Reactions are
      ' recomputed.
-     \ commands=row[foot_command] state=namespace
+     \ caller=maybe[path] commands=row[foot_command] state=namespace
      ^ either[iota namespace]
      ? (not (feet/literal commands 128 1048576))
        | ./err 'executable_payload
@@ -545,15 +599,27 @@
            | namespace/receive peer base diffs soul/empty candidate
          < wrote=_
            | feet/run_guarded (task/vines writes) feet/admitted held
-         | sovereign_reconcile wrote.set_peers(candidate.peers) wrote
-           soul/empty
-     = event=task
-       ? command
-         > command=task/vine command
-         > command=task/vines command
-         > {./install _ _ _} (task/vines row[{* p=path w=writ}]/empty)
-         > {./land _ _ _ _} (task/vines row[{* p=path w=writ}]/empty)
-     | feet/run_guarded event feet/admitted candidate
+         | sovereign_reconcile_guarded wrote.set_peers(candidate.peers) wrote
+           soul/empty feet/admitted ./true
+       > {./retire drops=_ writes=_}
+         ? (and (eq drops.len 0) (eq writes.len 0))
+           | ./err 'retire_empty
+         ? (not (feet/retire_permitted caller drops candidate))
+           | ./err 'publication_requires_authority
+         ? (eq writes.len 0)
+           < committed=_
+             | namespace/step_out axal/empty[note] ./nil drops
+               soul/empty candidate
+           ? (not (feet/admitted candidate committed.state))
+             | ./err 'publication_requires_authority
+           | ./ok committed.state
+         | feet/run_guarded_retire (task/vines writes) drops
+           feet/admitted candidate
+     | feet/run_guarded command feet/admitted candidate
+   + execute
+     \ commands=row[foot_command] state=namespace
+     ^ either[iota namespace]
+     | feet/execute_from ./none commands state
    + await
      ! a
      \ parent=nat wire=path query=feet/query
@@ -615,7 +681,7 @@
    + changed
      @ revision=feet/revision
    + fact
-     @ revision=feet/revision ax=axal[saga]
+     @ revision=feet/revision ax=axal[saga] out=axal[saga]
    + reply
      @ wire=path body=feet/result
    + result
@@ -640,6 +706,9 @@
            res done.set_revision(rev).set_state(state)
          reply.set_body(res)
      reply
+   + deliver
+     ' Constructed only by the fixed foot gateway.
+     @ home=path query=feet/request
    + request
      ' A wire is caller-relative correlation data, never a reply
      ' destination.
@@ -803,3 +872,94 @@
        > query=runtime_reload/request msg ./false
        ./true
      | helm/forward_gateway ok self
+
+ + outbox_foot
+   ' Shared outbox card extraction, atomic retirement, drop-only fallback,
+   ' and reply tracking for dumb-pipe I/O feet (/io/http_out, /io/timer,
+   ' /io/btc).
+   + pending
+     @ wire=path card_path=path drop_only=bool
+
+   + state
+     @ inflight=row[path]
+       pending=row[outbox_foot/pending]
+       seq=nat
+
+   + empty_state
+     ^ outbox_foot/state
+     | outbox_foot/state row[path]/empty row[outbox_foot/pending]/empty 1
+
+   + seen
+     \ card_path=path st=outbox_foot/state
+     ^ bool
+     st.inflight.any(\ q=path equal[path](q card_path))
+
+   + track
+     \ card_path=path st=outbox_foot/state
+     ^ outbox_foot/state
+     st.set_inflight(st.inflight.snoc(card_path))
+
+   + extract
+     \ self=iota foot_name=iota out=axal[saga]
+     ^ row[{* p=path c=out_card}]
+     = base=path [self 'out foot_name]
+     | out.tap.sift
+     \ {* rel=_ ver=_}
+     ? (eq rel.len 0) ./none
+     < held=_ (unpin ver.myth).get(bond/content)
+     > c=out_card held ./none
+     | ./some (* base.weld(rel) c)
+
+   + drop_card
+     ' Tracked drop-only retirement for malformed outbox cards so the
+     ' path is cleanly removed from inflight once Helm replies.
+     \ parent=nat foot_name=iota card_path=path st=outbox_foot/state
+     ^ outbox_foot/state
+     = no_w                   row[{* p=path w=writ}]/empty
+       cmd                    | foot_command/retire [card_path] no_w
+       cmds=row[foot_command] [cmd]
+       qry                    | feet/query/commit ./none cmds
+       wire=path              [foot_name 'drop ($u st.seq)]
+       pr                     | outbox_foot/pending wire card_path ./true
+     ; (Send parent (feet/request wire qry))
+     | outbox_foot/state st.inflight.snoc(card_path) st.pending.snoc(pr)
+       st.seq.inc
+
+   + retire_reply
+     ' Atomically retire an outbox card and commit its reply write
+     ' (using writ/weep when reply_op is present, or writ/make).
+     \ parent=nat foot_name=iota card_path=path reply_to=path
+       reply_op=maybe[path] result_card=myth st=outbox_foot/state
+     ^ outbox_foot/state
+     = wr=writ
+         ? reply_op
+           > {./some op_p=_} (writ/weep op_p result_card)
+           > ./none (writ/make result_card)
+       writes=row[{* p=path w=writ}] [(* reply_to wr)]
+       cmd                           | foot_command/retire [card_path] writes
+       cmds=row[foot_command]        [cmd]
+       qry                           | feet/query/commit ./none cmds
+       wire=path                     [foot_name 'retire ($u st.seq)]
+       pr                            | outbox_foot/pending wire card_path ./false
+     ; (Send parent (feet/request wire qry))
+     | outbox_foot/state st.inflight st.pending.snoc(pr) st.seq.inc
+
+   + handle_reply
+     ' Correlate Helm's commit reply. If a retire+write commit was
+     ' rejected, retry once with a drop-only retire so the outbox card
+     ' never loops infinitely.
+     \ parent=nat foot_name=iota reply=feet/reply st=outbox_foot/state
+     ^ outbox_foot/state
+     = hits st.pending.keep(\ pr=outbox_foot/pending equal[path](pr.wire reply.wire))
+     ? (eq hits.len 0) st
+     = hit   hits.at(0)
+       rem_p st.pending.keep(\ pr=outbox_foot/pending not(equal[path](pr.wire reply.wire)))
+       bad=bool
+         ? reply.body
+           > c=feet/result/committed c.err.is_some
+         ./false
+     = rest st.inflight.keep(\ p=path not(equal[path](p hit.card_path)))
+     ? (and bad (not hit.drop_only))
+       | outbox_foot/drop_card parent foot_name hit.card_path
+         (outbox_foot/state rest rem_p st.seq)
+     | outbox_foot/state rest rem_p st.seq
