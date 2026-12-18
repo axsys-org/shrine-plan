@@ -1,5 +1,6 @@
 ~~ next
 -* '/vanes
+-* '/stdlib/runtime/tape
 -* '/stdlib/runtime/grove/dev
 -* '/stdlib/runtime/helm
 -* '/stdlib/runtime/fs_foot
@@ -15,8 +16,6 @@
      @ name=str manifest=str
    + status
      @ epoch=nat ready=bool message=str publication=nat
-   + image
-     @ modules=any
    + ports
      @ imports={\ path namespace ^ any}
        publish={\ path namespace ^ either[pail namespace]}
@@ -40,15 +39,17 @@
      > {./ok next=_} (grove_install/change home (writ/poke record) state)
        | :/crash state "Mount record write rejected"
      next
+   + current
+     \ home=path state=namespace
+     ^ maybe[safe]
+     | tape/head (tape/home state.self home.at(3)) state
+
    + images
+     ' Compatibility for tools that start from a filesystem control.
      \ home=path state=namespace
      ^ maybe[any]
-     = raw (:/record home state).get(:/slot('image))
-     raw.then(:/image/try_from_pail).run(:/image/modules)
-   + save_images
-     \ home=path images=any state=namespace
-     ^ namespace
-     | :/write home (myth/sing (:/slot 'image) (:/image images)) state
+     < ref=_ (source_mount/current home state)
+     | tape/images ref state
 
    + snapshot
      ' Current non-missing source files for a mount as (name, bar) pairs.
@@ -67,6 +68,46 @@
        out.put(key item.nat_at(bond/content 0))
      | tree.tap.map
      \ {* key=_ bytes=_} (* (str/from_atom (quip_val key.at(0))) bytes)
+
+   + declaration
+     ' A host hook and unresolved names belong to the directory adapter.
+     ' Only the resolved safe references enter the tape's import list.
+     \ text=str
+     ^ str
+     > {jres/ok doc=_ rest=_} (json_source/parse text) ""
+     > value=json/obj doc ""
+     = kept
+       | value.kvs.keep
+       \ pair=jkv
+       | not (or (eq pair.k "dependencies") (eq pair.k "host"))
+     | json_source/show (json/obj kept)
+
+   + sync
+     ' Convert one completed scan to one versioned input. The caller
+     ' accepts this candidate only after publication succeeds.
+     \ home=path refs=row[safe] state=namespace
+     ^ either[iota namespace]
+     = text  | source_mount/manifest home state
+       files | source_mount/snapshot home state
+     = matched
+       | files.any
+       \ {* name=_ bytes=_}
+       | and (eq name "mount.json") (eq bytes (helm/bar (str/to_atom text)))
+     ? (not matched) (./err 'mount_descriptor_changed)
+     = kept
+       | files.keep
+       \ {* name=_ bytes=_}
+       | not (eq name "mount.json")
+     = meta | tape/metadata (source_mount/declaration text) refs
+       tree | tape/tree meta kept
+     | tape/install home.at(3) tree state
+
+   + watch
+     ' The control receives exactly one report for the completed batch.
+     ' Never subscribe the compiler to the individual staging files.
+     \ homes=row[path]
+     ^ row[dep]
+     homes.map(\ home=_ dep(./x home))
 
    + status_at
      \ home=path state=namespace
@@ -182,11 +223,20 @@
      ^ namespace
      | :/reconcile_one_with ports ./false home state
    + reconcile
-     \ ports=:/ports homes=row[path] state=namespace
+     \ ports=source_mount/ports homes=row[path] state=namespace
      ^ namespace
      | homes.fold state
-     \ state=namespace home=path (:/reconcile_one ports home state)
-
+     \ state=namespace home=path
+     ' An unrelated publication must not advance this folder's pins.
+     ' Only a fresh report can select new dependency cases.
+     = rec   | source_mount/record home state
+       prior | source_mount/status_at home state
+     > {./some held=_} rec.get(bond/res) state
+     ? held
+       > report=fs/report
+         ? (le report.epoch prior.epoch) state
+         | source_mount/reconcile_one ports home state
+     | source_mount/reconcile_one ports home state
    + rescan
      \ ignored=myth current=myth
      ^ myth
@@ -200,6 +250,24 @@
      > {./some parts=_} (path_parse (str/cat_all ["/" name])) ($ta name)
      ? (eq parts.len 1) parts.at(0) ($ta name)
 
+   + manifest
+     ' The descriptor text that the world holds for a mount. It is empty
+     ' when the world does not hold the mount.
+     \ home=path state=namespace
+     ^ str
+     = record | source_mount/record home state
+     record.txt_at(grove_dev/metadata_slot)
+   + restate
+     ' Replace the descriptor of a mount that the world holds. The next
+     ' scan publishes under the new descriptor.
+     \ name=str manifest=str state=namespace
+     ^ namespace
+     = home=path [state.self 'io 'fs (source_mount/mount_key name)]
+       spec      | source_mount/spec name manifest
+       s_spec    | source_mount/slot 'spec
+       u0=myth   | myth/sing s_spec spec
+       u1=myth   u0.put(grove_dev/metadata_slot pails/t(manifest))
+     | source_mount/write home u1 state
    + register
      ' Create ingestion records for a mount without scanning or compiling.
      \ name=str folder=str manifest=str state=namespace

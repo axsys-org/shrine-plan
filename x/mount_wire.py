@@ -4,6 +4,7 @@ import json
 import hmac
 import secrets
 import socket
+import subprocess
 import threading
 import time
 
@@ -11,8 +12,8 @@ from mount_tools import atomic_write, leaf_name
 
 
 class MountWire:
-    def __init__(self, compiler, mounts, live=None, timeout=600, refresh_core=None):
-        self.refresh_core = refresh_core
+    def __init__(self, compiler, mounts, live=None, timeout=600, scans=None):
+        self.scans = scans or {}
         self.compiler = compiler
         self.mounts = {m.name: m for m in mounts}
         self.live = live
@@ -51,6 +52,8 @@ class MountWire:
             _, error = self.checked(mount.name)
             if error:
                 return dict(error, reloaded=results)
+            if mount.name in self.scans:
+                self.scans[mount.name]()
             before = self.live(mount.name, False)
             self.live(mount.name, True)
             deadline = time.monotonic() + self.timeout
@@ -71,16 +74,17 @@ class MountWire:
     def request(self, request):
         if isinstance(request, dict) and request.get('op') == 'core/reload':
             with self.lock:
-                if self.live is None or self.refresh_core is None:
+                if self.live is None:
                     return {'ok': False, 'error': 'Core reload requires a live Eden wire.'}
                 for name in self.mounts:
                     _, error = self.checked(name)
                     if error:
                         return error
-                self.refresh_core()
                 try:
+                    for scan in self.scans.values():
+                        scan()
                     return self.live('@core', True)
-                except RuntimeError as error:
+                except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
                     return {'ok': False, 'error': str(error)}
         if not isinstance(request, dict) or request.get('op') not in ('mount/status', 'mount/save', 'mount/reload'):
             return self.compiler.request(request)
