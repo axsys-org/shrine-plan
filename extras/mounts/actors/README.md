@@ -76,6 +76,10 @@ extras/mounts/actors/check
 extras/mounts/actors/check --network
 ```
 
+`ACTORS_CHECK_TIMEOUT` bounds the whole check, including cold compiler
+publication. It defaults to 900 seconds. Use `ACTORS_CHECK_TIMEOUT=300`
+for a warm compiler image.
+
 The first command drives the public console through three 512-round batches, requires a collection, checks stale edits and remounts, and interrupts a background batch. The second uses Enki's loopback-only test fixture for 1,000 GET requests. Neither command needs Petafab. Enki's actor unit suite separately forces collection with 500 pipe waits, drains a passive host mailbox, and verifies readiness and cancellation with four workers and zero spares.
 
 ## Shared native runtime
