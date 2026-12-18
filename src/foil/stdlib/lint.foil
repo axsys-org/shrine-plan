@@ -21,60 +21,40 @@
        max_depth=nat
 
    + ctx
-     ' Walker context: the innermost declaration's height (0 at
-     ' module level), the rune nesting depth below it, whether the
-     ' node is in statement position, and whether it may take an heir
-     ' on its own margin without changing enclosing semantics.
+     ' Walker context: innermost decl height (0 at top), nesting depth,
+     ' statement position, and whether the node may take an heir.
      @ decl_lines=nat depth=nat statement=bool can_heir=bool
 
    + mark
-     ' A width sample: a line, the width a node reaches on it, and
-     ' the 0-based column that node starts at.
+     ' A width sample: line, width reached on it, and 0-based start col.
      @ line=nat width=nat col=nat
 
    + info
-     ' Width-pass fold result: the marks so far, the last line
-     ' touched, and that line's start offset when it is known.
+     ' Width-pass fold result: marks, last line, and its start offset.
      @ marks=row[lint/mark] last_line=nat last_start=maybe[nat]
+
+   + lines
+     ' Distinct code lines a subtree touches; count 0 is empty.
+     @ first=nat last=nat count=nat
 
    + default_rules
      ^ row[str]
-     *
-       "line-too-long"
-       "line-suspect"
-       "decl-children"
-       "decl-head-gap"
-       "rune-gap"
-       "gutter"
-       "margin-align"
-       "let-queenside"
-       "let-kingside-multiline"
-       "let-kingside-align"
-       "let-gap"
-       "wide-form"
-       "paren-call-arg"
-       "prefer-tall"
-       "too-simple"
-       "snake-case"
-       "deprecated-rune"
-       "decl-too-long"
-       "deep-nesting"
+     * "line-too-long" "line-suspect" "decl-children" "decl-head-gap"
+       "rune-gap" "gutter" "margin-align" "let-queenside"
+       "let-kingside-multiline" "let-kingside-align" "let-gap"
+       "wide-form" "paren-call-arg" "prefer-tall" "too-simple"
+       "snake-case" "deprecated-rune" "decl-too-long" "deep-nesting"
 
    + all_rules
      ' The default rules plus the ones gated on the guide's TODOs.
      ^ row[str]
-     = base lint/default_rules
-     base.weld(["lapidary" "ufcs-lift"])
+     lint/default_rules.weld(["lapidary" "ufcs-lift"])
 
    + error_rules
      ' The guide's hard rules: a cap, a never, two alwayses, tight args.
      ^ row[str]
-     *
-       "line-too-long"
-       "let-kingside-multiline"
-       "wide-form"
-       "paren-call-arg"
-       "snake-case"
+     * "line-too-long" "let-kingside-multiline" "wide-form"
+       "paren-call-arg" "snake-case"
 
    + default_config
      ^ lint/config
@@ -100,31 +80,19 @@
      ' Lint with every rule on, the TODO-gated ones included.
      \ tree=rex
      ^ lint/report
-     = cfg lint/default_config
-     | lint/check_with cfg.set_rules(lint/all_rules) tree
-
-   + is_space_or_nl
-     \ b=nat
-     ^ bool
-     | or (eq b 32) (or (eq b 10) (eq b 13))
-
-   + is_slug_open
-     \ text=str i=nat
-     ^ bool
-     ? (ne text.at(i) 39) ./false
-     ? (ge i.inc text.len) ./true
-     | lint/is_space_or_nl text.at(i.inc)
+     | lint/check_with lint/default_config.set_rules(lint/all_rules) tree
 
    + has_directive_header
      ' Does the first non-blank, non-comment line start with ~~?
      \ text=str
      ^ bool
+     = sp (\ b=nat or(eq(b 32) or(eq(b 10) eq(b 13))))
      % i=nat 0
      ^ bool
      ? (ge i text.len) ./false
      = b text.at(i)
-     ? (lint/is_space_or_nl b) (_ i.inc)
-     ? (lint/is_slug_open text i)
+     ? (sp b) (_ i.inc)
+     ? (and (eq b 39) (or (ge i.inc text.len) (sp text.at(i.inc))))
        = next
          % j=nat i
          ? (ge j text.len) j
@@ -150,28 +118,14 @@
    + check_with
      \ cfg=lint/config tree=rex
      ^ lint/report
-     = found | lint/width_rules cfg tree
-       seen  | lint/walk cfg lint/top_ctx tree
-       kept  | lint/enabled cfg found.weld(seen)
-       done  | lint/sorted kept
-       errs  | lint/of_level "error" done
-       warns | lint/of_level "warning" done
+     = top   | lint/ctx 0 0 ./true ./false
+       found | lint/width_rules cfg tree
+       seen  | lint/walk cfg top tree
+       kept  found.weld(seen).keep(\ d=_ cfg.rules.has(d.rule))
+       done  (list/sort_by[lint/diag] lint/diag_lte kept.stream).row
+       errs  done.keep(\ d=_ eq(d.level "error"))
+       warns done.keep(\ d=_ eq(d.level "warning"))
      | lint/report errs warns
-
-   + enabled
-     \ cfg=lint/config diags=row[lint/diag]
-     ^ row[lint/diag]
-     diags.keep(\ d=_ cfg.rules.has(d.rule))
-
-   + of_level
-     \ level=str diags=row[lint/diag]
-     ^ row[lint/diag]
-     diags.keep(\ d=_ eq(d.level level))
-
-   + sorted
-     \ diags=row[lint/diag]
-     ^ row[lint/diag]
-     (list/sort_by[lint/diag] lint/diag_lte diags.stream).row
 
    + diag_lte
      ' Line, then column, then rule id.
@@ -186,7 +140,10 @@
    + emit
      \ rule=str node=rex message=str
      ^ lint/diag
-     | lint/diag (lint/pos_span node) rule (lint/level_of rule) message
+     = sp   node.span
+       col  (lint/start_col node).inc
+       span | rex/make_span sp.line col sp.offset sp.length
+     | lint/diag span rule (lint/level_of rule) message
 
    + emit_at
      ' A finding at a bare line and 0-based column.
@@ -195,37 +152,33 @@
      = span | rex/make_span line col.inc 0 0
      | lint/diag span rule (lint/level_of rule) message
 
-   + pos_span
-     ' The node's span with the column moved to its 1-based start.
-     \ node=rex
-     ^ rex/source_span
-     = span node.span
-       col  (lint/start_col node).inc
-     | rex/make_span span.line col span.offset span.length
-
    + col_msg
      \ what=str col=nat
      ^ str
      | str/cat_all [what " belongs at column " col.inc.show]
 
+   + limit_msg
+     \ what=str got=nat cap=nat
+     ^ str
+     | str/cat_all [what " is " got.show " (limit " cap.show ")"]
+
    ' Geometry over start-only spans.
 
    + start_col
-     ' 0-based column of the node's first byte.  An open's span
-     ' column is its anchor (the rune's last byte); heirs and blocs
-     ' read their first kid.
+     ' 0-based column of the node's first byte.
      \ node=rex
      ^ nat
      ? node
        > {./open span=_ rune=_ kids=_} (sub span.column rune.len)
-       > {./heir span=_ kids=_} (lint/first_col span kids)
+       > {./heir span=_ kids=_}
+         ? (eq kids.len 0) span.column.dec
+         | lint/start_col kids.at(0)
        > {./bloc span=_ color=_ rune=_ head=_ items=_}
          | lint/start_col head
      node.span.column.dec
 
    + anchor_col
-     ' 0-based right-aligned anchor column: an open rune's last byte,
-     ' or start_col otherwise (Rex.Tree2 mixed-width margins).
+     ' 0-based right-aligned anchor column (open rune's last byte).
      \ node=rex
      ^ nat
      ? node
@@ -236,12 +189,6 @@
        > {./bloc span=_ color=_ rune=_ head=_ items=_}
          | lint/anchor_col head
      | lint/start_col node
-
-   + first_col
-     \ span=rex/source_span kids=row[rex]
-     ^ nat
-     ? (eq kids.len 0) span.column.dec
-     | lint/start_col kids.at(0)
 
    + first_line
      \ node=rex
@@ -279,58 +226,27 @@
      ? (lt a b) b
      a
 
-   + min2
-     \ a=nat b=nat
-     ^ nat
-     ? (lt b a) b
-     a
-
-   + own_last_line
-     \ node=rex
-     ^ nat
-     ? node
-       > {./leaf span=_ shape=_ text=_}
-         | add span.line (lint/count_nl text)
-     | lint/first_line node
-
-   + last_line_step
-     \ node=rex subs=row[nat]
-     ^ nat
-     | subs.fold (lint/own_last_line node) lint/max2
-
    + last_line
      ' The last source line a node touches, from its leaves.
      \ node=rex
      ^ nat
-     node.fold(lint/last_line_step)
+     | node.fold
+     \ n=rex subs=row[nat]
+     = own
+       ? n
+         > {./leaf span=_ shape=_ text=_} (add span.line (lint/count_nl text))
+       | lint/first_line n
+     | subs.fold own lint/max2
 
    + is_multiline
      \ node=rex
      ^ bool
      | lt (lint/first_line node) (lint/last_line node)
 
-   + height
-     \ node=rex
-     ^ nat
-     | add 1 (sub (lint/last_line node) (lint/first_line node))
-
-   + is_kind
-     ' Is the node a leaf of the given native kind?
-     \ kind=str node=rex
-     ^ bool
-     > {./some found=_} node.leaf_kind
-       ./false
-     | eq found kind
-
    + is_slug
      \ node=rex
      ^ bool
-     | lint/is_kind "slug" node
-
-   + is_word
-     \ node=rex
-     ^ bool
-     | lint/is_kind "word" node
+     node.leaf_kind.run(\ k=_ eq(k "slug")).fall(./false)
 
    + is_name
      ' A word that is not a number.
@@ -338,7 +254,7 @@
      ^ bool
      ? node
        > {./leaf span=_ shape=_ text=_}
-         ? (not (lint/is_word node)) ./false
+         ? (not node.leaf_kind.run(\ k=_ eq(k "word")).fall(./false)) ./false
          ? (eq text.len 0) ./false
          | not (digit_byte text.at(0))
      ./false
@@ -350,18 +266,11 @@
        > {./open span=_ rune=_ kids=_} ./true
      ./false
 
-   + is_brack
+   + is_lambda
      \ node=rex
      ^ bool
      ? node
-       > {./expr span=_ color=_ kids=_} (eq color "brack")
-     ./false
-
-   + is_paren
-     \ node=rex
-     ^ bool
-     ? node
-       > {./expr span=_ color=_ kids=_} (eq color "paren")
+       > {./open span=_ rune=_ kids=_} (eq rune "\")
      ./false
 
    + is_line_juxt
@@ -380,32 +289,24 @@
      ' body-line juxts spread out; a heir sub-block stays one kid.
      \ kids=row[rex]
      ^ row[rex]
-     | kids.fold row[rex]/empty lint/splice_one
-
-   + splice_one
+     | kids.fold row[rex]/empty
      \ acc=row[rex] kid=rex
-     ^ row[rex]
      ? (lint/is_slug kid) acc
      ? (lint/is_line_juxt kid) acc.weld(kid.children)
      acc.snoc(kid)
 
    + flat_heirs
-     ' Unwrap vertical heir chains into sibling statements (Haskell-mode
-     ' declaration bodies and match arms).
+     ' Unwrap vertical heir chains into sibling statements.
      \ kids=row[rex]
      ^ row[rex]
-     | kids.fold row[rex]/empty lint/flat_heir_one
-
-   + flat_heir_one
+     | kids.fold row[rex]/empty
      \ acc=row[rex] kid=rex
-     ^ row[rex]
      ? kid
        > {./heir span=_ items=_} acc.weld(lint/flat_heirs(items))
      acc.snoc(kid)
 
    + line_starts
-     ' Keep only the first node on each source line (Haskell-mode Rex
-     ' delivers continuation-line items flat rather than in a juxt).
+     ' Keep only the first node on each source line.
      \ kids=row[rex]
      ^ row[rex]
      % i=nat 0 prev=nat 0 out=row[rex] row[rex]/empty
@@ -416,8 +317,7 @@
      | _ i.inc line out.snoc(kid)
 
    + pairs
-     ' Pattern/value pairs of a = or % kid list; a dangling kid is
-     ' dropped (the compiler reports it).
+     ' Pattern/value pairs of a = or % kid list.
      \ kids=row[rex]
      ^ row[{* pat=rex val=rex}]
      = flat | lint/splice kids
@@ -431,47 +331,35 @@
    + width_rules
      \ cfg=lint/config tree=rex
      ^ row[lint/diag]
-     = all   tree.fold(lint/width_step).marks
-       lines | lint/line_widths all
-     lines.sift(lint/width_diag(cfg))
-
-   + width_diag
-     \ cfg=lint/config m=lint/mark
-     ^ maybe[lint/diag]
-     ? (gt m.width cfg.max_width)
-       | ./some (lint/width_at "line-too-long" cfg.max_width m)
+     = mk
+       \ rule=str cap=nat m=lint/mark
+       ^ maybe[lint/diag]
+       = head | str/cat_all ["line is " m.width.show " columns wide"]
+         msg  | str/cat_all [head " (limit " cap.show ")"]
+       | ./some (lint/emit_at rule m.line m.col msg)
+     = lines | lint/line_widths tree.fold(lint/width_step).marks
+     | lines.sift
+     \ m=lint/mark
+     ? (gt m.width cfg.max_width) (mk "line-too-long" cfg.max_width m)
      ? (gt m.width cfg.suspect_width)
-       | ./some (lint/width_at "line-suspect" cfg.suspect_width m)
+       | mk "line-suspect" cfg.suspect_width m
      ./none
-
-   + width_at
-     \ rule=str cap=nat m=lint/mark
-     ^ lint/diag
-     = cols m.width.show
-       text | str/cat_all ["line is " cols " columns wide"]
-       msg  | str/cat_all [text " (limit " cap.show ")"]
-     | lint/emit_at rule m.line m.col msg
 
    + line_widths
      ' One entry per line: the widest mark and the leftmost column.
      \ marks=row[lint/mark]
      ^ row[lint/mark]
-     = order | list/sort_by[lint/mark] lint/mark_lte marks.stream
+     = lte   (\ a=lint/mark b=lint/mark le(a.line b.line))
+       order | list/sort_by[lint/mark] lte marks.stream
      % rest=list[lint/mark] order out=list[lint/mark] ./nil
      ? rest.is_nil out.row.rev
-     = mark rest.head
-     ? out.is_nil (_ rest.tail out.cons(mark))
+     = m rest.head
+     ? out.is_nil (_ rest.tail out.cons(m))
      = last out.head
-     ? (lt last.line mark.line) (_ rest.tail out.cons(mark))
-     = width | lint/max2 last.width mark.width
-       col   | lint/min2 last.col mark.col
-       both  | lint/mark mark.line width col
-     | _ rest.tail out.tail.cons(both)
-
-   + mark_lte
-     \ a=lint/mark b=lint/mark
-     ^ bool
-     | le a.line b.line
+     ? (lt last.line m.line) (_ rest.tail out.cons(m))
+     = width | lint/max2 last.width m.width
+       col   (? (lt m.col last.col) m.col last.col)
+     | _ rest.tail out.tail.cons(lint/mark(m.line width col))
 
    + width_step
      \ node=rex subs=row[lint/info]
@@ -479,7 +367,12 @@
      = merged | lint/merge_info subs
      ? node
        > {./leaf span=_ shape=_ text=_} (lint/leaf_info span text node)
-       > {./open span=_ rune=_ kids=_} (lint/open_info span rune merged)
+       > {./open span=_ rune=_ kids=_}
+         = col   | sub span.column rune.len
+           marks merged.marks.cons(lint/mark(span.line span.column col))
+         ? (lt merged.last_line span.line)
+           | lint/info marks span.line (./some (sub span.offset col))
+         | lint/info marks merged.last_line merged.last_start
        > {./expr span=_ color=_ kids=_} (lint/bracket_info span merged)
        > {./nest span=_ color=_ rune=_ kids=_}
          ? (eq color "clear") merged
@@ -491,20 +384,13 @@
      ^ lint/info
      ? (eq subs.len 0) (lint/info row[lint/mark]/empty 0 ./none)
      ? (eq subs.len 1) subs.at(0)
-     = half | div subs.len 2
-       lo   | lint/merge_info subs.take(half)
-       hi   | lint/merge_info subs.drop(half)
-     | lint/merge_two lo hi
-
-   + merge_two
-     ' Later kids win ties, so the last line's start comes from the
-     ' last kid on it.
-     \ acc=lint/info next=lint/info
-     ^ lint/info
-     = marks acc.marks.weld(next.marks)
-     ? (lt next.last_line acc.last_line)
-       | lint/info marks acc.last_line acc.last_start
-     | lint/info marks next.last_line next.last_start
+     = half  | div subs.len 2
+       lo    | lint/merge_info subs.take(half)
+       hi    | lint/merge_info subs.drop(half)
+       marks lo.marks.weld(hi.marks)
+     ? (lt hi.last_line lo.last_line)
+       | lint/info marks lo.last_line lo.last_start
+     | lint/info marks hi.last_line hi.last_start
 
    + leaf_info
      \ span=rex/source_span text=str node=rex
@@ -513,73 +399,35 @@
        nl    | lint/count_nl text
        start | sub span.offset col
      ? (eq nl 0)
-       | lint/one_info span.line (add col span.length) col start
+       = m | lint/mark span.line (add col span.length) col
+       | lint/info [m] span.line (./some start)
      ? (lint/is_slug node)
-       | lint/slug_info span.line col text
+       = ls text.split_byte(10)
+       = marks
+         % i=nat 0 out=row[lint/mark] row[lint/mark]/empty
+         ? (eq i ls.len) out
+         = w | add col (add 2 ls.at(i).len)
+         | _ i.inc out.snoc(lint/mark(add(span.line i) w col))
+       | lint/info marks (add span.line ls.len.dec) ./none
      = first text.split_byte(10).at(0)
        wide  | lint/mark span.line (add col first.len.inc) col
      | lint/info [wide] (add span.line nl) ./none
 
-   + one_info
-     ' A single-line node with an exact end column.
-     \ line=nat width=nat col=nat start=nat
-     ^ lint/info
-     | lint/info [(lint/mark line width col)] line (./some start)
-
-   + slug_info
-     ' One mark per slug line: the tick, one space, then the text.
-     \ line=nat col=nat text=str
-     ^ lint/info
-     = lines text.split_byte(10)
-       marks | lint/slug_marks line col lines
-     | lint/info marks (add line lines.len.dec) ./none
-
-   + slug_marks
-     \ line=nat col=nat lines=row[str]
-     ^ row[lint/mark]
-     % i=nat 0 out=row[lint/mark] row[lint/mark]/empty
-     ? (eq i lines.len) out
-     = width | add col (add 2 lines.at(i).len)
-     | _ i.inc out.snoc(lint/mark(add(line i) width col))
-
-   + open_info
-     ' The rune's own width, for a rune alone on its line.
-     \ span=rex/source_span rune=str merged=lint/info
-     ^ lint/info
-     = col   | sub span.column rune.len
-       own   | lint/mark span.line span.column col
-       marks merged.marks.cons(own)
-     ? (lt merged.last_line span.line)
-       | lint/info marks span.line (./some (sub span.offset col))
-     | lint/info marks merged.last_line merged.last_start
-
    + bracket_info
-     ' A bracket form: single-line ones are exact; otherwise the
-     ' closer is charged to the last line the contents reach.
+     ' Single-line brackets are exact; multiline charge closer to end.
      \ span=rex/source_span merged=lint/info
      ^ lint/info
      ? (gt merged.last_line span.line)
-       | lint/closer_info span merged
+       > {./some ls=_} merged.last_start merged
+       = end | add span.offset span.length
+         own | lint/mark merged.last_line (sub end ls) span.column.dec
+       | lint/info merged.marks.cons(own) merged.last_line merged.last_start
      = col   span.column.dec
        start | sub span.offset col
        own   | lint/mark span.line (add col span.length) col
      | lint/info merged.marks.cons(own) span.line (./some start)
 
-   + closer_info
-     \ span=rex/source_span merged=lint/info
-     ^ lint/info
-     > {./some ls=_} merged.last_start
-       merged
-     = end   | add span.offset span.length
-       own   | lint/mark merged.last_line (sub end ls) span.column.dec
-       marks merged.marks.cons(own)
-     | lint/info marks merged.last_line merged.last_start
-
    ' The contextual walker: every other rule.
-
-   + top_ctx
-     ^ lint/ctx
-     | lint/ctx 0 0 ./true ./false
 
    + expr_ctx
      \ ctx=lint/ctx
@@ -594,21 +442,15 @@
 
    + deprecated
      ' Rule deprecated-rune: ?> guards, ||, and prefix ! negation.
-     ' An open `! a` poem is Foil 1.0's generic binder, not negation.
      \ cfg=lint/config node=rex
      ^ row[lint/diag]
-     > {./some rune=_} (lint/rune_of node)
-       row[lint/diag]/empty
+     > {./some rune=_} (lint/rune_of node) row[lint/diag]/empty
      ? (and (eq rune "!") (lint/is_open node)) row[lint/diag]/empty
-     ? cfg.deprecated_runes.has(rune)
-       [(lint/emit "deprecated-rune" node (lint/deprecated_msg rune))]
-     row[lint/diag]/empty
-
-   + deprecated_msg
-     \ rune=str
-     ^ str
-     = hint | lint/replacement rune
-     | str/cat_all ["deprecated rune " rune ": use " hint]
+     ? (not cfg.deprecated_runes.has(rune)) row[lint/diag]/empty
+     = msg
+       | str/cat_all ["deprecated rune " rune ": use "
+         (lint/replacement rune)]
+     [(lint/emit "deprecated-rune" node msg)]
 
    + replacement
      ' ?= ((lint/replacement "?>") "a > guard")
@@ -636,18 +478,18 @@
      ^ row[lint/diag]
      = ectx | lint/expr_ctx ctx
      ? node
-       > {./heir span=_ kids=_}
-         | lint/walk_heir cfg ctx kids
-       > {./open span=_ rune=_ kids=_}
-         | lint/poem cfg ctx node rune kids
+       > {./heir span=_ kids=_} (lint/walk_heir cfg ctx kids)
+       > {./open span=_ rune=_ kids=_} (lint/poem cfg ctx node rune kids)
        > {./expr span=_ color=_ kids=_}
-         | lint/expr_node cfg ctx node color kids
+         = own | lint/expr_rules cfg ctx node color kids
+         | own.weld (lint/walk_all cfg ectx kids)
        > {./tyte span=_ rune=_ kids=_}
-         | lint/tyte_node cfg ctx node rune kids
+         = own | lint/ufcs_rule node rune kids
+         | own.weld (lint/walk_all cfg ectx kids)
        > {./juxt span=_ kids=_}
-         | lint/juxt_node cfg ctx node kids
-       > {./pref span=_ rune=_ kid=_}
-         | lint/walk cfg ectx kid
+         = own | lint/tight_call_rules node kids
+         | own.weld (lint/walk_all cfg ectx kids)
+       > {./pref span=_ rune=_ kid=_} (lint/walk cfg ectx kid)
        > {./bloc span=_ color=_ rune=_ head=_ items=_}
          | lint/walk_all cfg ectx items.cons(head)
      | lint/walk_all cfg ectx node.children
@@ -660,73 +502,49 @@
        tail ctx.set_statement(./true)
      % i=nat 0 out=row[lint/diag] row[lint/diag]/empty
      ? (eq i kids.len) out
-     = is_last
-       ? last
-         > {./some idx=_} (eq i idx)
-       ./false
-     = kctx (? is_last tail mid)
+     = is_last last.run(\ idx=_ eq(i idx)).fall(./false)
+       kctx    (? is_last tail mid)
      | _ i.inc out.weld(lint/walk(cfg kctx kids.at(i)))
 
-   + juxt_node
-     \ cfg=lint/config ctx=lint/ctx node=rex kids=row[rex]
-     ^ row[lint/diag]
-     = own | lint/tight_call_rules node kids
-     | own.weld (lint/walk_all cfg lint/expr_ctx(ctx) kids)
-
    + tight_call_rules
-     ' Rule paren-call-arg: inside a tight call f(...), use tight calls
-     ' g(x) rather than nested (g x) or redundant double parens.
+     ' Rule paren-call-arg: inside f(...), use tight calls g(x).
      \ node=rex kids=row[rex]
      ^ row[lint/diag]
-     ? (lint/is_line_juxt node) row[lint/diag]/empty
-     ? (lt kids.len 2) row[lint/diag]/empty
-     | row/bind[rex lint/diag] lint/tight_call_group kids.drop(1)
-
-   + tight_call_group
-     \ group=rex
-     ^ row[lint/diag]
-     ? group
-       > {./expr span=_ color=_ kids=_}
-         ? (not (eq color "paren")) row[lint/diag]/empty
-         = solo | eq kids.len 1
-         | row/bind[rex lint/diag] (lint/tight_call_arg solo) kids
-     row[lint/diag]/empty
+     ? (or (lint/is_line_juxt node) (lt kids.len 2)) row[lint/diag]/empty
+     = f
+       \ group=rex
+       ^ row[lint/diag]
+       ? group
+         > {./expr span=_ color=_ kids=_}
+           ? (not (eq color "paren")) row[lint/diag]/empty
+           | row/bind[rex lint/diag] (lint/tight_call_arg (eq kids.len 1)) kids
+       row[lint/diag]/empty
+     | row/bind[rex lint/diag] f kids.drop(1)
 
    + tight_call_arg
      \ solo=bool arg=rex
      ^ row[lint/diag]
+     = drop=str "drop extra parens: write f(\\ x=_ ...)"
      ? arg
        > {./expr span=_ color=_ kids=_}
-         ? (not (eq color "paren")) row[lint/diag]/empty
-         ? (eq kids.len 0) row[lint/diag]/empty
+         ? (or (not (eq color "paren")) (eq kids.len 0))
+           row[lint/diag]/empty
          ? (and (ge kids.len 2) (lint/callable_head kids.at(0)))
-           = msg=str "use tight call f(x) inside (...) instead of (f x)"
-           [lint/emit("paren-call-arg" arg msg)]
-         ? (and solo (eq kids.len 1))
-           | lint/tight_solo_arg arg kids.at(0)
-         row[lint/diag]/empty
+           = m=str "use tight call f(x) inside (...) instead of (f x)"
+           [(lint/emit "paren-call-arg" arg m)]
+         ? (not (and solo (eq kids.len 1))) row[lint/diag]/empty
+         ? kids.at(0)
+           > {./open span=_ rune=_ kids=_}
+             ? (eq rune "\") [(lint/emit "paren-call-arg" arg drop)]
+             row[lint/diag]/empty
+         [(lint/emit "paren-call-arg" arg "redundant parentheses inside (...)")]
        > {./nest span=_ color=_ rune=_ kids=_}
          ? (and solo (and (eq color "paren") (eq rune "\")))
-           = msg=str "drop extra parens: write f(\\ x=_ ...)"
-           [lint/emit("paren-call-arg" arg msg)]
+           [(lint/emit "paren-call-arg" arg drop)]
          row[lint/diag]/empty
      row[lint/diag]/empty
 
-   + tight_solo_arg
-     \ arg=rex inner=rex
-     ^ row[lint/diag]
-     ? inner
-       > {./open span=_ rune=_ kids=_}
-         ? (eq rune "\")
-           = msg=str "drop extra parens: write f(\\ x=_ ...)"
-           [lint/emit("paren-call-arg" arg msg)]
-         row[lint/diag]/empty
-     = msg=str "redundant parentheses inside (...)"
-     [lint/emit("paren-call-arg" arg msg)]
-
    + callable_head
-     ' A callable head inside a parenthesized call: word, path,
-     ' specialized head, dotted receiver/method, constructor, or flip.
      \ head=rex
      ^ bool
      ? (lint/call_head head) ./true
@@ -745,39 +563,30 @@
        left | lint/walk_all cfg ctx kids.take(half)
      | left.weld (lint/walk_all cfg ctx kids.drop(half))
 
-   + expr_node
-     \ cfg=lint/config ctx=lint/ctx node=rex color=str kids=row[rex]
-     ^ row[lint/diag]
-     = own | lint/expr_rules cfg ctx node color kids
-     | own.weld (lint/walk_all cfg lint/expr_ctx(ctx) kids)
-
-   + tyte_node
-     \ cfg=lint/config ctx=lint/ctx node=rex rune=str kids=row[rex]
-     ^ row[lint/diag]
-     = own | lint/ufcs_rule node rune kids
-     | own.weld (lint/walk_all cfg lint/expr_ctx(ctx) kids)
-
    + poem
-     ' Split a rune's kids into operands (on its line) and body
-     ' (later lines), run the rune's rules, then descend.
+     ' Split a rune's kids into operands and body, check rules, descend.
      \ cfg=lint/config ctx=lint/ctx node=rex rune=str kids=row[rex]
      ^ row[lint/diag]
      = line  node.span.line
        start | lint/start_col node
        ops   kids.keep(\ k=_ eq(lint/first_line(k) line))
        body  kids.keep(\ k=_ gt(lint/first_line(k) line))
-       inner | lint/inner_ctx ctx node rune
-       own   | lint/poem_rules cfg ctx node rune start ops body
-       deep  | lint/deep_rule cfg ctx node rune
+       ht    | add 1 (sub (lint/last_line node) (lint/first_line node))
+     = inner
+       ? (eq rune "+") (lint/ctx ht 0 ./true ./false)
+       ctx.over_depth(inc).set_statement(./true).set_can_heir(./false)
+     = own
+       ? (eq rune "+") (lint/decl_rules cfg ctx node start ops body)
+       ? (eq rune "=") (lint/let_rules cfg ctx start ops body)
+       | lint/rune_rules cfg ctx rune start ops body
+     = deep  | lint/deep_rule cfg ctx node rune
        flat  | lint/too_simple cfg node rune start kids
        under | lint/walk_all cfg lint/expr_ctx(inner) ops
        below | lint/walk_body cfg inner ctx.can_heir rune ops body
      own.weld(deep).weld(flat).weld(under).weld(below)
 
    + walk_body
-     ' Walk body kids of a poem: * and | bodies are operands/elements,
-     ' and flat siblings sharing a line (Haskell mode) are not lone
-     ' statements.  Track can_heir for children that can take an heir.
+     ' Walk body kids of a poem, tracking statement position and heir.
      \ cfg=lint/config ctx=lint/ctx parent_heir=bool rune=str
        ops=row[rex] body=row[rex]
      ^ row[lint/diag]
@@ -803,132 +612,77 @@
      | or prev next
 
    + deep_rule
-     ' Rule deep-nesting: reported once per branch, at the first rune
-     ' poem nested deeper than the limit inside its declaration.
+     ' Rule deep-nesting: reported once per branch past max_depth.
      \ cfg=lint/config ctx=lint/ctx node=rex rune=str
      ^ row[lint/diag]
-     ? (eq ctx.decl_lines 0) row[lint/diag]/empty
-     ? (eq rune "+") row[lint/diag]/empty
+     ? (or (eq ctx.decl_lines 0) (eq rune "+")) row[lint/diag]/empty
      ? (ne ctx.depth cfg.max_depth) row[lint/diag]/empty
      = msg | lint/limit_msg "nesting depth" ctx.depth.inc cfg.max_depth
      [(lint/emit "deep-nesting" node msg)]
 
-   + limit_msg
-     \ what=str got=nat cap=nat
-     ^ str
-     | str/cat_all [what " is " got.show " (limit " cap.show ")"]
-
-   + inner_ctx
-     \ ctx=lint/ctx node=rex rune=str
-     ^ lint/ctx
-     ? (eq rune "+") (lint/ctx (lint/height node) 0 ./true ./false)
-     ctx.over_depth(inc).set_statement(./true).set_can_heir(./false)
-
-   + poem_rules
-     \ cfg=lint/config ctx=lint/ctx node=rex rune=str start=nat
-       ops=row[rex] body=row[rex]
-     ^ row[lint/diag]
-     ? (eq rune "+") (lint/decl_rules cfg ctx node start ops body)
-     ? (eq rune "=") (lint/let_rules cfg ctx start ops body)
-     | lint/rune_rules cfg ctx rune start ops body
-
-   ' Rules decl-children and decl-head-gap.
+   ' Rules decl-children, decl-head-gap, and decl-too-long.
 
    + decl_rules
      \ cfg=lint/config ctx=lint/ctx node=rex start=nat
        ops=row[rex] body=row[rex]
      ^ row[lint/diag]
-     = flat  | lint/flat_heirs body
-       head  | lint/head_gap start ops
-       kids  flat.bind(lint/decl_kid(start))
-       names | lint/name_rule cfg ctx ./false (lint/decl_names ops flat)
-       size  | lint/size_rule cfg node flat
+     = flat | lint/flat_heirs body
+       want | add start 2
+     = head
+       ? (eq ops.len 0) row[lint/diag]/empty
+       = name ops.at(0)
+       ? (eq (lint/start_col name) want) row[lint/diag]/empty
+       [(lint/emit "decl-head-gap" name "one space between + and the name")]
+     = kids
+       | flat.bind
+       \ kid=rex
+       ? (eq (lint/anchor_col kid) want) row[lint/diag]/empty
+       = msg | lint/col_msg "declaration body" want
+       [(lint/emit "decl-children" kid msg)]
+     = dhead  (if (eq ops.len 0) row[rex]/empty ops.take(1))
+       dnames dhead.weld(flat.bind(lint/generic_names))
+       names  | lint/name_rule cfg ctx ./false dnames
+       size   | lint/size_rule cfg node flat
      head.weld(kids).weld(names).weld(size)
 
    + size_rule
-     ' Rule decl-too-long: a leaf declaration (no nested +) over the
-     ' code-line limit; slugs and blank lines do not count.
+     ' Rule decl-too-long: leaf decls over max_decl_lines code lines.
      \ cfg=lint/config node=rex body=row[rex]
      ^ row[lint/diag]
-     ? body.any(lint/is_decl) row[lint/diag]/empty
+     = is_d
+       \ n=rex
+       ? n
+         > {./open span=_ rune=_ kids=_} (eq rune "+")
+       ./false
+     ? body.any(is_d) row[lint/diag]/empty
      = lines | lint/code_lines node
      ? (le lines cfg.max_decl_lines) row[lint/diag]/empty
-     = cap cfg.max_decl_lines
-       msg | lint/limit_msg "declaration length" lines cap
+     = msg | lint/limit_msg "declaration length" lines cfg.max_decl_lines
      [(lint/emit "decl-too-long" node msg)]
-
-   + is_decl
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_} (eq rune "+")
-     ./false
-
-   + lines
-     ' Distinct code lines a subtree touches: the first, the last,
-     ' and how many; count 0 is the empty result.
-     @ first=nat last=nat count=nat
 
    + code_lines
      \ node=rex
      ^ nat
-     node.fold(lint/lines_step).count
-
-   + lines_step
-     \ node=rex subs=row[lint/lines]
-     ^ lint/lines
-     | subs.fold (lint/own_lines node) lint/lines_join
-
-   + own_lines
-     ' A leaf covers its own lines (a slug none); a rune covers the
-     ' line it sits on; brackets and clumps add nothing themselves.
-     \ node=rex
-     ^ lint/lines
-     ? node
-       > {./leaf span=_ shape=_ text=_}
-         ? (lint/is_slug node) (lint/lines 0 0 0)
-         = nl | lint/count_nl text
-         | lint/lines span.line (add span.line nl) nl.inc
-       > {./open span=_ rune=_ kids=_}
-         | lint/lines span.line span.line 1
-     | lint/lines 0 0 0
-
-   + lines_join
-     ' Kids arrive in source order, so only the boundary line can be
-     ' shared between two results.
-     \ acc=lint/lines next=lint/lines
-     ^ lint/lines
-     ? (eq acc.count 0) next
-     ? (eq next.count 0) acc
-     = both (add acc.count next.count)
-     ? (eq acc.last next.first)
-       | lint/lines acc.first next.last both.dec
-     | lint/lines acc.first next.last both
-
-   + head_gap
-     ' A declaration's name sits one space after its rune.
-     \ start=nat ops=row[rex]
-     ^ row[lint/diag]
-     ? (eq ops.len 0) row[lint/diag]/empty
-     = name    ops.at(0)
-       msg=str "one space between + and the name"
-     ? (eq (lint/start_col name) (add start 2)) row[lint/diag]/empty
-     [(lint/emit "decl-head-gap" name msg)]
-
-   + decl_kid
-     \ start=nat kid=rex
-     ^ row[lint/diag]
-     = want | add start 2
-       msg  | lint/col_msg "declaration body" want
-     ? (eq (lint/anchor_col kid) want) row[lint/diag]/empty
-     [(lint/emit "decl-children" kid msg)]
-
-   + decl_names
-     ' Binding sites a declaration owns: its name and generic params.
-     \ ops=row[rex] body=row[rex]
-     ^ row[rex]
-     = head (if (eq ops.len 0) row[rex]/empty ops.take(1))
-     head.weld(body.bind(lint/generic_names))
+     = join
+       \ acc=lint/lines next=lint/lines
+       ? (eq acc.count 0) next
+       ? (eq next.count 0) acc
+       = both | add acc.count next.count
+       | lint/lines acc.first next.last
+         (if (eq acc.last next.first) both.dec both)
+     = step
+       \ n=rex subs=row[lint/lines]
+       = own
+         ? n
+           > {./leaf span=_ shape=_ text=_}
+             ? (lint/is_slug n) (lint/lines 0 0 0)
+             = nl | lint/count_nl text
+             | lint/lines span.line (add span.line nl) nl.inc
+           > {./open span=_ rune=_ kids=_}
+             | lint/lines span.line span.line 1
+         | lint/lines 0 0 0
+       | subs.fold own join
+     node.fold(step).count
 
    + generic_names
      \ kid=rex
@@ -939,18 +693,14 @@
          row[rex]/empty
        > {./expr span=_ color=_ kids=_}
          ? (eq kids.len 0) row[rex]/empty
-         ? (lint/is_generic kids.at(0)) kids.at(0).children
+         ? kids.at(0)
+           > {./open span=_ rune=_ kids=_}
+             ? (or (eq rune "@") (eq rune "@@")) kids
+             row[rex]/empty
          row[rex]/empty
      row[rex]/empty
 
-   + is_generic
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_} (or (eq rune "@") (eq rune "@@"))
-     ./false
-
-   ' Rules rune-gap and gutter, plus the binding sites of runes.
+   ' Rules rune-gap, gutter, margin-align, and binding sites.
 
    + rune_rules
      \ cfg=lint/config ctx=lint/ctx rune=str start=nat
@@ -988,30 +738,22 @@
          | lint/first_code code.at(0)
      node
 
-   + is_arm
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_} (eq rune ">")
-     ./false
-
    + body_kid_heir
-     ' Can body[i] take an heir at its own margin without changing the
-     ' semantics of its enclosing rune?
+     ' Can body[i] take an heir at its own margin safely?
      \ parent_heir=bool rune=str ops=row[rex] body=row[rex] i=nat
      ^ bool
      > {./some last_i=_} (lint/last_code_idx body) ./false
-     ? (ne i last_i) ./false
-     ? (lint/shares_line body i) ./false
+     ? (or (ne i last_i) (lint/shares_line body i)) ./false
      = one | eq (lint/code_count body) 1
      ? (eq rune "+") ./true
      ? (row/has[str] rune ["=" "<" "^"]) (and (eq ops.len 1) one)
-     ? (eq rune ">")
-       | and one (or (eq ops.len 1) (eq ops.len 2))
-     ? (eq rune "?") (not (lint/is_arm (lint/first_code body.at(i))))
+     ? (eq rune ">") (and one (or (eq ops.len 1) (eq ops.len 2)))
+     ? (eq rune "?")
+       ? (lint/first_code body.at(i))
+         > {./open span=_ rune=_ kids=_} (ne rune ">")
+       ./true
      ? (eq rune "|")
-       | and (not parent_heir)
-         (lint/is_lambda (lint/first_code body.at(i)))
+       | and (not parent_heir) (lint/is_lambda (lint/first_code body.at(i)))
      ./false
 
    + is_margin_rune
@@ -1022,31 +764,27 @@
          | row/has[str] rune ["|" "\" "=" "?" ">" "<" "%" "^" "*" ";"]
      ./false
 
-   + is_cont_rune
-     ' A rune that consumes a following same-margin sibling as its body.
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_}
-         ? (row/has[str] rune ["\" "=" "<" "%" "^" ";"]) ./true
-         ? (eq rune ">") (ge (lint/code_count kids) 2)
-         ? (eq rune "?") (lt (lint/code_count kids) 3)
-         ./false
-     ./false
-
    + margin_target
-     ' Find the leading rune of the trailing margin-alignable expression
-     ' in a | call's body, if any.
+     ' Leading rune of trailing margin-alignable expression in a | body.
      \ ops=row[rex] body=row[rex]
      ^ maybe[rex]
      = flat lint/flat_heirs(body).keep(\ k=_ not(lint/is_slug(k)))
      ? (eq flat.len 0) ./none
+     = cont
+       \ node=rex
+       ? node
+         > {./open span=_ rune=_ kids=_}
+           ? (row/has[str] rune ["\" "=" "<" "%" "^" ";"]) ./true
+           ? (eq rune ">") (ge (lint/code_count kids) 2)
+           ? (eq rune "?") (lt (lint/code_count kids) 3)
+           ./false
+       ./false
      = start_k
        % k=nat flat.len.dec
        ^ nat
        ? (eq k 0) 0
        = prev flat.at(k.dec)
-       ? (not (lint/is_cont_rune prev)) k
+       ? (not (cont prev)) k
        ? (eq (lint/first_line prev) (lint/first_line flat.at(k))) k
        | _ k.dec
      = head flat.at(start_k)
@@ -1055,32 +793,28 @@
      ? (lint/shares_line flat start_k) ./none
      | ./some head
 
-   + is_match_arm
-     ' A > match arm (not a 3-kid standalone guard > pat val else).
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_}
-         | and (eq rune ">") (le (lint/code_count kids) 2)
-     ./false
-
    + if_margin_target
-     ' Find an indented else (3-kid ?) or match fallthrough rune that
-     ' can align on ?'s margin as its heir without changing semantics.
+     ' Indented else or match fallthrough rune that can align on ?.
      \ ops=row[rex] body=row[rex]
      ^ maybe[rex]
      = flat lint/flat_heirs(body).keep(\ k=_ not(lint/is_slug(k)))
      ? (eq flat.len 0) ./none
-     ? (and (eq ops.len 1) (lint/is_match_arm flat.at(0)))
+     = arm
+       \ n=rex
+       ? n
+         > {./open span=_ rune=_ kids=_}
+           | and (eq rune ">") (le (lint/code_count kids) 2)
+       ./false
+     ? (and (eq ops.len 1) (arm flat.at(0)))
        % i=nat 1
        ^ maybe[rex]
        ? (eq i flat.len) ./none
-       ? (lint/is_match_arm flat.at(i)) (_ i.inc)
+       ? (arm flat.at(i)) (_ i.inc)
        = head flat.at(i)
        ? (or (not (lint/is_margin_rune head)) (lint/shares_line flat i))
          ./none
        | ./some head
-     ? (and (eq ops.len 2) (not (lint/is_match_arm ops.at(1))))
+     ? (and (eq ops.len 2) (not (arm ops.at(1))))
        ? (ne (lint/code_count body) 1) ./none
        = head | lint/first_code flat.at(0)
        ? (lint/is_margin_rune head) (./some head)
@@ -1088,8 +822,7 @@
      ./none
 
    + margin_rule
-     ' Rule margin-align: a rune that can sit on its parent rune's
-     ' margin as an heir without changing semantics must line up there.
+     ' Rule margin-align: runes that can sit on parent margin must do so.
      \ ctx=lint/ctx rune=str start=nat ops=row[rex] body=row[rex]
      ^ row[lint/diag]
      ? (not ctx.can_heir) row[lint/diag]/empty
@@ -1105,55 +838,33 @@
        ./none
      > {./some head=_} target row[lint/diag]/empty
      ? (le (lint/anchor_col head) start) row[lint/diag]/empty
-     = msg | lint/margin_msg head start
+     = r   lint/rune_of(head).fall("rune")
+       msg | str/cat_all ["align " r " on margin at column " start.inc.show]
      [(lint/emit "margin-align" head msg)]
 
-   + margin_msg
-     \ head=rex start=nat
-     ^ str
-     = r   lint/rune_of(head).fall("rune")
-       col start.inc.show
-     | str/cat_all ["align " r " on margin at column " col]
-
    + rune_gap
-     ' One space between a rune and its first operand; an import
-     ' rune may take two.
+     ' One space after a rune (imports may take two).
      \ rune=str start=nat ops=row[rex]
      ^ row[lint/diag]
      ? (eq ops.len 0) row[lint/diag]/empty
      ? (lint/is_slug ops.at(0)) row[lint/diag]/empty
      = got | sub (lint/start_col ops.at(0)) (add start rune.len)
-     ? (eq got 1) row[lint/diag]/empty
-     ? (if (eq rune "-") (eq got 2) 0) row[lint/diag]/empty
-     [(lint/emit "rune-gap" ops.at(0) (lint/gap_msg rune got))]
-
-   + gap_msg
-     \ rune=str got=nat
-     ^ str
-     | str/cat_all ["one space after " rune ", found " got.show]
+     ? (or (eq got 1) (and (eq rune "-") (eq got 2))) row[lint/diag]/empty
+     = msg | str/cat_all ["one space after " rune ", found " got.show]
+     [(lint/emit "rune-gap" ops.at(0) msg)]
 
    + gutter_rules
-     ' Inside a declaration a rune's body kids sit two columns in
-     ' from the rune (past a multi-byte rune).  Operand-list runes
-     ' may instead continue under their first operand.
+     ' Inside a decl, body kids sit +2 in (past multi-byte runes) or
+     ' align under the first operand for operand-list runes.
      \ ctx=lint/ctx rune=str start=nat ops=row[rex] body=row[rex]
      ^ row[lint/diag]
      ? (eq ctx.decl_lines 0) row[lint/diag]/empty
-     = flat | lint/line_starts (lint/flat_heirs body)
-       want | add start (lint/max2 2 rune.len)
-       alt  (if (lint/aligns rune ops) (lint/start_col ops.at(0)) want)
-       chk  (lint/gutter_kid rune start want alt)
-     flat.bind(chk)
-
-   + aligns
-     \ rune=str ops=row[rex]
-     ^ bool
-     ? (eq ops.len 0) ./false
-     | row/has[str] rune ["\" "^" ":" "@" "&" "%" "|" "*"]
-
-   + gutter_kid
-     \ rune=str start=nat want=nat alt=nat kid=rex
-     ^ row[lint/diag]
+     = flat   | lint/line_starts (lint/flat_heirs body)
+       want   | add start (lint/max2 2 rune.len)
+       arunes | row/has[str] rune ["\" "^" ":" "@" "&" "%" "|" "*"]
+       alt    (if (and (gt ops.len 0) arunes) (lint/start_col ops.at(0)) want)
+     | flat.bind
+     \ kid=rex
      ? (lint/is_slug kid) row[lint/diag]/empty
      = col | lint/start_col kid
      ? (or (eq col want) (eq col alt)) row[lint/diag]/empty
@@ -1170,8 +881,13 @@
      ? (or (eq rune ":") (eq rune "@")) all
      ? (eq rune "%") (lint/pairs all).map(\ {* pat=_ val=_} pat)
      ? (eq rune "<") all.take(1)
-     ? (eq rune ">") (lint/arm_heads ops)
-     row[rex]/empty
+     ? (not (eq rune ">")) row[rex]/empty
+     ? (eq ops.len 0) row[rex]/empty
+     ? ops.at(0)
+       > {./expr span=_ color=_ kids=_}
+         ? (or (eq color "paren") (eq color "curly")) kids.drop(1)
+         [ops.at(0)]
+     [ops.at(0)]
 
    + is_param
      ' A parameter shape: word, name=type, ;name, [a b], or {* a=_ b=_}.
@@ -1187,35 +903,19 @@
          | and (eq color "curly") (eq rune "*")
      ./false
 
-   + arm_heads
-     ' The pattern of a > arm: its first operand, minus a constructor.
-     \ ops=row[rex]
-     ^ row[rex]
-     ? (eq ops.len 0) row[rex]/empty
-     ? ops.at(0)
-       > {./expr span=_ color=_ kids=_}
-         ? (or (eq color "paren") (eq color "curly")) kids.drop(1)
-         [ops.at(0)]
-     [ops.at(0)]
-
-   ' Rules let-gap, let-queenside, let-kingside-multiline and
-   ' let-kingside-align.
+   ' Rules let-gap, let-queenside, let-kingside-multiline, let-kingside-align.
 
    + let_rules
      \ cfg=lint/config ctx=lint/ctx start=nat ops=row[rex] body=row[rex]
      ^ row[lint/diag]
-     = pats   (lint/pairs ops.weld(body)).map(\ {* pat=_ val=_} pat)
-       layout | lint/let_layout start ops body
-       gap    | lint/let_gap start ops
-       names  | lint/name_rule cfg ctx ./true pats
+     = pats (lint/pairs ops.weld(body)).map(\ {* pat=_ val=_} pat)
+     = layout
+       ? (eq ops.len 0) row[lint/diag]/empty
+       ? (eq ops.len 1) (lint/queenside start ops.at(0) body)
+       | lint/kingside start ops body
+     = gap   | lint/let_gap start ops
+       names | lint/name_rule cfg ctx ./true pats
      layout.weld(gap).weld(names)
-
-   + let_layout
-     \ start=nat ops=row[rex] body=row[rex]
-     ^ row[lint/diag]
-     ? (eq ops.len 0) row[lint/diag]/empty
-     ? (eq ops.len 1) (lint/queenside start ops.at(0) body)
-     | lint/kingside start ops body
 
    + let_gap
      ' = takes one space (kingside) or three (queenside).
@@ -1223,121 +923,76 @@
      ^ row[lint/diag]
      ? (eq ops.len 0) row[lint/diag]/empty
      = got | sub (lint/start_col ops.at(0)) start.inc
-     ? (eq got 1) row[lint/diag]/empty
-     ? (if (eq got 3) (eq ops.len 1) 0) row[lint/diag]/empty
-     [(lint/emit "let-gap" ops.at(0) (lint/let_gap_msg got))]
-
-   + let_gap_msg
-     \ got=nat
-     ^ str
+     ? (or (eq got 1) (and (eq got 3) (eq ops.len 1))) row[lint/diag]/empty
      = lead=str "one space (kingside) or three (queenside), found "
-     | str/cat_all [lead got.show]
+     [(lint/emit "let-gap" ops.at(0) lead.cat(got.show))]
 
    + queenside
-     ' Queenside: patterns four columns in from the =, values two,
-     ' each value one statement.  A single Foil 1.0 binding may put
-     ' both pattern and value at +2 (`= pat` / `  val`).
+     ' Queenside: patterns +4, values +2, or single binding both at +2.
      \ start=nat pat=rex body=row[rex]
      ^ row[lint/diag]
      = kids | lint/splice body.cons(pat)
        want | add start 2
        one  | and (eq kids.len 2) (eq (lint/start_col kids.at(0)) want)
-     ? (and one (eq (lint/anchor_col kids.at(1)) want))
-       row[lint/diag]/empty
-     = odd  | lint/queen_odd kids
+     ? (and one (eq (lint/anchor_col kids.at(1)) want)) row[lint/diag]/empty
+     = odd
+       ? (ne (mod kids.len 2) 1) row[lint/diag]/empty
+       = last kids.at(kids.len.dec)
+       [(lint/emit "let-queenside" last
+         "a queenside value must be one statement")]
      % i=nat 0 out=row[lint/diag] odd
      ? (eq i kids.len) out
      = kid  kids.at(i)
        even | eq (mod i 2) 0
        col  (if even (lint/start_col kid) (lint/anchor_col kid))
-       need (if even (add start 4) want)
-       what | lint/queen_what even
-       msg  | lint/col_msg what need
+       need     (if even (add start 4) want)
+       what=str (? even "queenside pattern" "queenside value")
+       msg      | lint/col_msg what need
      ? (eq col need) (_ i.inc out)
      | _ i.inc out.snoc(lint/emit("let-queenside" kid msg))
 
-   + queen_what
-     \ even=bool
-     ^ str
-     ? even "queenside pattern"
-     "queenside value"
-
-   + queen_odd
-     \ kids=row[rex]
-     ^ row[lint/diag]
-     ? (eq (mod kids.len 2) 1) (lint/queen_extra kids)
-     row[lint/diag]/empty
-
-   + queen_extra
-     ' An odd kid count: some value spilled into a second statement.
-     \ kids=row[rex]
-     ^ row[lint/diag]
-     = last    kids.at(kids.len.dec)
-       msg=str "a queenside value must be one statement"
-     [(lint/emit "let-queenside" last msg)]
-
    + kingside
-     ' Kingside: a multi-line value demands queenside for the whole
-     ' group; otherwise several bindings align their values and
-     ' their names.
+     ' Kingside: multiline demands queenside; otherwise align names/vals.
      \ start=nat ops=row[rex] body=row[rex]
      ^ row[lint/diag]
-     = all   | lint/pairs ops.weld(body)
-       vals  all.map(\ {* pat=_ val=_} val)
-       pats  all.drop(1).map(\ {* pat=_ val=_} pat)
-       multi | row/bind[rex lint/diag] lint/multiline_value vals
+     = all  | lint/pairs ops.weld(body)
+       vals all.map(\ {* pat=_ val=_} val)
+       pats all.drop(1).map(\ {* pat=_ val=_} pat)
+     = ml
+       \ v=rex
+       ^ row[lint/diag]
+       ? (not (lint/is_multiline v)) row[lint/diag]/empty
+       = msg=str "a value spans lines: go queenside"
+       [(lint/emit "let-kingside-multiline" v msg)]
+     = multi | row/bind[rex lint/diag] ml vals
      ? (gt multi.len 0) multi
-     = align | lint/align_values vals
-       names | lint/align_patterns (add start 2) pats
+     = chk
+       \ what=str want=nat kid=rex
+       ^ row[lint/diag]
+       ? (eq (lint/start_col kid) want) row[lint/diag]/empty
+       [(lint/emit "let-kingside-align" kid (lint/col_msg what want))]
+     = align
+       ? (lt vals.len 2) row[lint/diag]/empty
+       | row/bind[rex lint/diag] (chk "value" (lint/start_col vals.at(0))) vals
+     = names | row/bind[rex lint/diag] (chk "binding name" (add start 2)) pats
      align.weld(names)
-
-   + multiline_value
-     \ val=rex
-     ^ row[lint/diag]
-     = msg=str "a value spans lines: go queenside"
-     ? (not (lint/is_multiline val)) row[lint/diag]/empty
-     [(lint/emit "let-kingside-multiline" val msg)]
-
-   + align_values
-     \ vals=row[rex]
-     ^ row[lint/diag]
-     ? (lt vals.len 2) row[lint/diag]/empty
-     = want | lint/start_col vals.at(0)
-     vals.bind(lint/align_kid("value" want))
-
-   + align_patterns
-     \ want=nat pats=row[rex]
-     ^ row[lint/diag]
-     pats.bind(lint/align_kid("binding name" want))
-
-   + align_kid
-     \ what=str want=nat kid=rex
-     ^ row[lint/diag]
-     ? (eq (lint/start_col kid) want) row[lint/diag]/empty
-     [(lint/emit "let-kingside-align" kid (lint/col_msg what want))]
 
    ' Rules wide-form and prefer-tall.
 
    + expr_rules
      \ cfg=lint/config ctx=lint/ctx node=rex color=str kids=row[rex]
      ^ row[lint/diag]
-     ? (not (eq color "paren")) row[lint/diag]/empty
-     ? (eq kids.len 0) row[lint/diag]/empty
+     ? (or (not (eq color "paren")) (eq kids.len 0)) row[lint/diag]/empty
      = head kids.at(0)
-     ? (lint/wide_head cfg head)
-       [(lint/emit "wide-form" node "wide form: write the call tall")]
-     ? (not (lint/call_head head)) row[lint/diag]/empty
-     ? (lt kids.len 2) row[lint/diag]/empty
+     = wide
+       ? head
+         > {./open span=_ rune=_ kids=_} cfg.wide_runes.has(rune)
+       ./false
+     ? wide [(lint/emit "wide-form" node "wide form: write the call tall")]
+     ? (or (not (lint/call_head head)) (lt kids.len 2)) row[lint/diag]/empty
      ? (or ctx.statement (lint/is_multiline node))
        [(lint/emit "prefer-tall" node "prefer the tall form | f x y")]
      row[lint/diag]/empty
-
-   + wide_head
-     \ cfg=lint/config head=rex
-     ^ bool
-     ? head
-       > {./open span=_ rune=_ kids=_} cfg.wide_runes.has(rune)
-     ./false
 
    + call_head
      ' A word, a path, or a specialised one such as f[t].
@@ -1348,7 +1003,9 @@
        > {./tyte span=_ rune=_ kids=_} (eq rune "/")
        > {./juxt span=_ kids=_}
          ? (lt kids.len 2) ./false
-         ? (lint/call_head kids.at(0)) (lint/is_brack kids.at(1))
+         ? (not (lint/call_head kids.at(0))) ./false
+         ? kids.at(1)
+           > {./expr span=_ color=_ kids=_} (eq color "brack")
          ./false
      ./false
 
@@ -1359,67 +1016,40 @@
      \ cfg=lint/config node=rex rune=str start=nat kids=row[rex]
      ^ row[lint/diag]
      ? (not (row/has[str] rune ["|" "."])) row[lint/diag]/empty
-     ? (not (lint/is_multiline node)) row[lint/diag]/empty
-     ? kids.any(lint/is_lambda) row[lint/diag]/empty
-     > {./some width=_} (lint/flat_width node)
+     ? (or (not (lint/is_multiline node)) kids.any(lint/is_lambda))
        row[lint/diag]/empty
+     > {./some width=_} (lint/flat_width node) row[lint/diag]/empty
      ? (gt (add start width) cfg.flat_width) row[lint/diag]/empty
      [(lint/emit "too-simple" node "too simple for its height")]
 
-   + is_lambda
-     ' A lambda operand line takes the lines after it as its body,
-     ' so such a poem cannot be flattened without changing meaning.
-     \ node=rex
-     ^ bool
-     ? node
-       > {./open span=_ rune=_ kids=_} (eq rune "\")
-     ./false
-
    + flat_width
-     ' Width of the one-line rendering, or none when the node needs
-     ' vertical layout (slug, multi-line literal, heir, bloc).
+     ' One-line rendering width, or none when vertical layout is needed.
      \ node=rex
      ^ maybe[nat]
      ? node
        > {./leaf span=_ shape=_ text=_}
-         ? (gt (lint/count_nl text) 0) ./none
-         ? (lint/is_slug node) ./none
+         ? (or (gt (lint/count_nl text) 0) (lint/is_slug node)) ./none
          | ./some span.length
-       > {./open span=_ rune=_ kids=_}
-         | lint/flat_kids 1 rune.len.inc kids
+       > {./open span=_ rune=_ kids=_} (lint/flat_kids 1 rune.len.inc kids)
        > {./expr span=_ color=_ kids=_} (lint/flat_kids 1 2 kids)
        > {./nest span=_ color=_ rune=_ kids=_}
-         | lint/flat_nest color rune kids
+         | lint/flat_kids (add 2 rune.len) (if (eq color "clear") 0 2) kids
        > {./tyte span=_ rune=_ kids=_} (lint/flat_kids rune.len 0 kids)
        > {./juxt span=_ kids=_} (lint/flat_kids 0 0 kids)
-       > {./pref span=_ rune=_ kid=_} (lint/flat_pref rune kid)
+       > {./pref span=_ rune=_ kid=_}
+         | (lint/flat_width kid).run(\ w=_ add(rune.len w))
      ./none
 
-   + flat_nest
-     \ color=str rune=str kids=row[rex]
-     ^ maybe[nat]
-     = extra (if (eq color "clear") 0 2)
-     | lint/flat_kids (add 2 rune.len) extra kids
-
-   + flat_pref
-     \ rune=str kid=rex
-     ^ maybe[nat]
-     > {./some w=_} (lint/flat_width kid)
-       ./none
-     | ./some (add rune.len w)
-
    + flat_kids
-     ' extra plus the kids' widths with sep between; an open kid
-     ' that is not last needs parentheses.
+     ' extra plus kids' widths with sep; non-last open kids need parens.
      \ sep=nat extra=nat kids=row[rex]
      ^ maybe[nat]
      % i=nat 0 acc=nat extra
      ^ maybe[nat]
      ? (eq i kids.len) (./some acc)
-     > {./some w=_} (lint/flat_width kids.at(i))
-       ./none
+     > {./some w=_} (lint/flat_width kids.at(i)) ./none
      = last  | eq i.inc kids.len
-       paren (if (if (lint/is_open kids.at(i)) (not last) 0) 2 0)
+       paren (if (and (lint/is_open kids.at(i)) (not last)) 2 0)
        gap   (if (eq i 0) 0 sep)
      | _ i.inc (add acc (add w (add paren gap)))
 
@@ -1428,14 +1058,20 @@
    + name_rule
      \ cfg=lint/config ctx=lint/ctx local=bool pats=row[rex]
      ^ row[lint/diag]
-     = words | lint/patterns pats
-     words.bind(lint/name_check(cfg ctx local))
-
-   + patterns
-     ' The words bound by a row of pattern nodes.
-     \ nodes=row[rex]
-     ^ row[rex]
-     nodes.bind(lint/pattern_words)
+     | pats.bind(lint/pattern_words).bind
+     \ word=rex
+     ? word
+       > {./leaf span=_ shape=_ text=_}
+         = snake
+           ? (lint/is_snake text) row[lint/diag]/empty
+           [(lint/emit "snake-case" word text.cat(" is not snake_case"))]
+         = lapi
+           ? (or (not local) (eq ctx.decl_lines 0)) row[lint/diag]/empty
+           ? (ge ctx.decl_lines cfg.lapidary_lines) row[lint/diag]/empty
+           ? (le text.len cfg.lapidary_len) row[lint/diag]/empty
+           [(lint/emit "lapidary" word "prefer a 3-5 letter name here")]
+         snake.weld(lapi)
+     row[lint/diag]/empty
 
    + pattern_words
      \ node=rex
@@ -1445,50 +1081,23 @@
          ? (lint/is_name node) [node]
          row[rex]/empty
        > {./tyte span=_ rune=_ kids=_}
-         ? (eq kids.len 0) row[rex]/empty
-         ? (eq rune "=") (lint/pattern_words kids.at(0))
+         ? (and (gt kids.len 0) (eq rune "=")) (lint/pattern_words kids.at(0))
          row[rex]/empty
        > {./pref span=_ rune=_ kid=_}
          ? (eq rune ";") (lint/pattern_words kid)
          row[rex]/empty
        > {./open span=_ rune=_ kids=_}
-         ? (eq rune "*") (lint/patterns kids)
+         ? (eq rune "*") (row/bind[rex rex] lint/pattern_words kids)
          row[rex]/empty
        > {./nest span=_ color=_ rune=_ kids=_}
-         ? (and (eq color "curly") (eq rune "*")) (lint/patterns kids)
+         ? (and (eq color "curly") (eq rune "*"))
+           | row/bind[rex rex] lint/pattern_words kids
          row[rex]/empty
        > {./expr span=_ color=_ kids=_}
          ? (or (eq color "brack") (eq color "curly"))
-           | lint/patterns kids
+           | row/bind[rex rex] lint/pattern_words kids
          row[rex]/empty
      row[rex]/empty
-
-   + name_check
-     \ cfg=lint/config ctx=lint/ctx local=bool word=rex
-     ^ row[lint/diag]
-     ? word
-       > {./leaf span=_ shape=_ text=_}
-         = snake | lint/snake_diag word text
-           empty row[lint/diag]/empty
-           lapi  (if local (lint/lapidary cfg ctx word text) empty)
-         snake.weld(lapi)
-     row[lint/diag]/empty
-
-   + snake_diag
-     \ word=rex text=str
-     ^ row[lint/diag]
-     ? (lint/is_snake text) row[lint/diag]/empty
-     [(lint/emit "snake-case" word text.cat(" is not snake_case"))]
-
-   + lapidary
-     ' Short functions take 3-5 letter names (guide TODO; off by
-     ' default).
-     \ cfg=lint/config ctx=lint/ctx word=rex text=str
-     ^ row[lint/diag]
-     ? (eq ctx.decl_lines 0) row[lint/diag]/empty
-     ? (ge ctx.decl_lines cfg.lapidary_lines) row[lint/diag]/empty
-     ? (le text.len cfg.lapidary_len) row[lint/diag]/empty
-     [(lint/emit "lapidary" word "prefer a 3-5 letter name here")]
 
    + is_snake
      ' ?= ((lint/is_snake "foo_bar") 1)
@@ -1499,58 +1108,44 @@
      ? (eq name.len 0) ./false
      % i=nat 0
      ? (eq i name.len) ./true
-     ? (lint/snake_byte name.at(i) i) (_ i.inc)
+     = c  name.at(i)
+       lo | and (ge c "a") (le c "z")
+       ok | or lo (or (eq c 95) (and (gt i 0) (digit_byte c)))
+     ? ok (_ i.inc)
      ./false
-
-   + snake_byte
-     ' Lowercase or underscore anywhere; digits after the first byte.
-     \ c=nat i=nat
-     ^ bool
-     ? (if (ge c "a") (le c "z") 0) ./true
-     ? (eq c 95) ./true
-     ? (eq i 0) ./false
-     | digit_byte c
 
    ' Rule ufcs-lift (guide TODO; off by default).
 
    + ufcs_rule
      \ node=rex rune=str kids=row[rex]
      ^ row[lint/diag]
-     ? (not (eq rune ".")) row[lint/diag]/empty
-     ? (eq kids.len 0) row[lint/diag]/empty
-     ? (not (lint/deep_call kids.at(kids.len.dec))) row[lint/diag]/empty
-     [(lint/emit "ufcs-lift" node "lift the nested argument into a =")]
-
-   + deep_call
-     ' A method segment f(args) with a call nested two deep in an arg.
-     \ seg=rex
-     ^ bool
-     ? seg
+     ? (or (not (eq rune ".")) (eq kids.len 0)) row[lint/diag]/empty
+     ? kids.at(kids.len.dec)
        > {./juxt span=_ kids=_}
-         ? (lt kids.len 2) ./false
-         kids.at(1).children.any(lint/deep_arg)
-     ./false
-
-   + deep_arg
-     \ arg=rex
-     ^ bool
-     | ge (lint/call_depth arg) 2
+         ? (lt kids.len 2) row[lint/diag]/empty
+         = deep    kids.at(1).children.any(\ a=_ ge(lint/call_depth(a) 2))
+           msg=str "lift the nested argument into a ="
+         ? deep [(lint/emit "ufcs-lift" node msg)]
+         row[lint/diag]/empty
+     row[lint/diag]/empty
 
    + call_depth
      \ node=rex
      ^ nat
-     node.fold(lint/call_depth_step)
-
-   + call_depth_step
-     \ node=rex subs=row[nat]
-     ^ nat
-     = deepest subs.fold(0 lint/max2)
-     ? node
+     = is_p
+       \ n=rex
+       ? n
+         > {./expr span=_ color=_ kids=_} (eq color "paren")
+       ./false
+     | node.fold
+     \ n=rex subs=row[nat]
+     = d subs.fold(0 lint/max2)
+     ? n
        > {./expr span=_ color=_ kids=_}
-         ? (if (eq color "paren") (ge kids.len 2) 0) deepest.inc
-         deepest
+         ? (and (eq color "paren") (ge kids.len 2)) d.inc
+         d
        > {./juxt span=_ kids=_}
-         ? (lint/is_line_juxt node) deepest
-         ? (row/any[rex] lint/is_paren kids.drop(1)) deepest.inc
-         deepest
-     deepest
+         ? (lint/is_line_juxt n) d
+         ? (row/any[rex] is_p kids.drop(1)) d.inc
+         d
+     d

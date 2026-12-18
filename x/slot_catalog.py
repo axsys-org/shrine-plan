@@ -34,7 +34,7 @@ def load(path):
             raise ValueError(f'duplicate slot: {key}')
         seen.add(key)
         for field in ['title', 'summary']:
-            if not isinstance(slot[field], str) or not slot[field].strip() or '\n' in slot[field] or '\r' in slot[field]:
+            if not isinstance(slot[field], str) or not slot[field].strip() or '\n' in slot[field] or '\r' in slot[field] or '|' in slot[field] or '~' in slot[field]:
                 raise ValueError(f'{key}: {field} must be nonempty single-line text')
     for key in seen:
         if any(other.startswith(key + '/') for other in seen):
@@ -72,9 +72,8 @@ def declarations(slots, aliases=False, gutter=' '):
             lines.append(gutter + '  ' * depth + '+ ' + parts[depth])
         indent = gutter + '  ' * len(parts)
         if not aliases:
-            lines.extend(wrap_comment(indent, slot['title']))
-            lines.extend(wrap_comment(indent, slot['summary']))
-        lines.extend([indent + '^ path', indent + ("'" + slot['path'])])
+            lines.extend(wrap_comment(indent, f"{slot['title']}: {slot['summary']}"))
+        lines.append(indent + ("'" + slot['path']))
         prior = parts
     return '\n'.join(lines) + '\n'
 
@@ -121,53 +120,24 @@ def outputs(slots):
     def cord(value):
         return '"' + value.replace('"', '""') + '"'
 
-    def format_str_arg(value, indent, limit=72):
-        lit = cord(value)
-        if len((indent + lit).encode('utf-8')) <= limit:
-            return [indent + lit]
-        # Split into <= limit byte chunks wrapped in (str/cat_all [...])
-        chunks = []
-        cur = ''
-        max_chunk = limit - len((indent + '    ""').encode('utf-8'))
-        for word in value.split(' '):
-            piece = word if not cur else ' ' + word
-            if cur and len(cord(cur + piece).encode('utf-8')) > max_chunk:
-                chunks.append(cur + ' ')
-                cur = word
-            else:
-                cur = cur + piece
-        if cur:
-            chunks.append(cur)
-        out = [indent + '| str/cat_all']
-        for idx, ch in enumerate(chunks):
-            open_b = '[' if idx == 0 else ' '
-            close_b = ']' if idx == len(chunks) - 1 else ''
-            out.append(indent + '  ' + open_b + cord(ch) + close_b)
-        return out
-
-    def format_entry(slot):
-        head = "       | slot_documentation/entry '" + slot['path'] + ' ' + cord(slot['title'])
-        if len(head.encode('utf-8')) <= 72:
-            lines = [head]
+    blob = '~'.join(
+        f"{slot['path'][5:]}|{slot['title']}|{slot['summary']}"
+        for slot in slots
+    )
+    # Pack into <= 58-byte UTF-8 chunks so lines stay within 72 cols.
+    packed = []
+    cur = ''
+    for ch in blob:
+        cand = cur + ch
+        if cur and len(cord(cand).encode('utf-8')) > 60:
+            packed.append(cur)
+            cur = ch
         else:
-            lines = [
-                "       | slot_documentation/entry '" + slot['path'],
-                '         ' + cord(slot['title']),
-            ]
-        lines.extend(format_str_arg(slot['summary'], '         '))
-        return lines
+            cur = cand
+    if cur:
+        packed.append(cur)
 
-    chunks = []
-    cur_lines = []
-    for slot in slots:
-        entry_lines = format_entry(slot)
-        if cur_lines and len(cur_lines) + len(entry_lines) > 34:
-            chunks.append(cur_lines)
-            cur_lines = []
-        cur_lines.extend(entry_lines)
-    if cur_lines:
-        chunks.append(cur_lines)
-
+    chunks = [packed[i:i + 32] for i in range(0, len(packed), 32)]
     seed_lines = [
         banner.rstrip('\n'),
         ' + slot_documentation',
@@ -178,15 +148,15 @@ def outputs(slots):
         '',
     ]
     for idx, ch_lines in enumerate(chunks):
-        seed_lines.append(f'   + entries_{idx}')
-        seed_lines.append('     ^ row[{* path str str}]')
-        seed_lines.append('     *')
-        seed_lines.extend(ch_lines)
+        seed_lines.append(f'   + raw_{idx}')
+        seed_lines.append('     ^ str')
+        seed_lines.append('     | str/cat_all')
+        for j, piece in enumerate(ch_lines):
+            ob = '[' if j == 0 else ' '
+            cb = ']' if j == len(ch_lines) - 1 else ''
+            seed_lines.append('       ' + ob + cord(piece) + cb)
         seed_lines.append('')
-    seed_lines.append('   + entries')
-    seed_lines.append('     ^ row[{* path str str}]')
-    seed_lines.append('     = chunks=row[row[{* path str str}]]')
-    refs = [f'slot_documentation/entries_{idx}' for idx in range(len(chunks))]
+    refs = [f'slot_documentation/raw_{idx}' for idx in range(len(chunks))]
     row_lines = []
     cur_row = ''
     for ref in refs:
@@ -198,14 +168,31 @@ def outputs(slots):
             cur_row = cand
     if cur_row:
         row_lines.append(cur_row)
+    seed_lines.extend([
+        '   + seg',
+        '     \\ s=str',
+        '     ^ iota',
+        '     | $ts (str/to_atom s)',
+        '',
+        '   + parse',
+        '     \\ line=str',
+        '     ^ {* path str str}',
+        '     = fs   | str/split_byte 124 line',
+        '       segs | str/split_byte 47 fs.at(0)',
+        '       ps   segs.map(slot_documentation/seg)',
+        '     (* (system_vocabulary/locate ps) fs.at(1) fs.at(2))',
+        '',
+        '   + entries',
+        '     ^ row[{* path str str}]',
+        '     = parts=row[str]',
+    ])
     for idx, rl in enumerate(row_lines):
         open_b = '[' if idx == 0 else ' '
         close_b = ']' if idx == len(row_lines) - 1 else ''
         seed_lines.append('       ' + open_b + rl + close_b)
     seed_lines.extend([
-        '     | chunks.fold row[{* path str str}]/empty',
-        '     \\ acc=_ chunk=_',
-        '     | acc.weld chunk',
+        '     = blob | str/cat_all parts',
+        '     | (str/split_byte 126 blob).map(slot_documentation/parse)',
         '',
         '   + cards',
         '     ^ axal[myth]',
