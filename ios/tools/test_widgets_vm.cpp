@@ -593,8 +593,8 @@ int main(int argc, char** argv) {
            total_cache_hits);
   }
 
-  // 4. Verify Notes fixture (fixture=1) + legacy 6-argument boot compatibility.
-  printf("[4/4] Verifying Notes fixture boot and legacy 6-argument entry...\n");
+  // 4. Verify Notes workspace @pane fixture (fixture=1) + legacy 6-argument boot.
+  printf("[4/4] Verifying Notes workspace @pane fixture and legacy 6-argument entry...\n");
   {
     WidgetsVM vm;
     WidgetsVMConfig cfg{};
@@ -607,15 +607,30 @@ int main(int argc, char** argv) {
     auto r = vm.submit_sync(
         make_open(sess, 1, 1, "fedcba9876543210fedcba9876543210"));
     CHECK(r.ok && r.owner != nullptr, r.error.c_str());
-    ScreenView sv = inspect_screen(vm.store(), r.owner);
-    CHECK(sv.feed_count == 2, "notes fixture has 2 initial items");
+    {
+      StoreScope scope(vm.store());
+      NodeSummary root{};
+      CHECK(read_node_summary(r.owner->tree, root), "read notes root");
+      CHECK(root.kind == PropsTag::Adaptive && root.child_count == 2,
+            "notes workspace root is adaptive(600) with compact + wide branches");
+      NodeSummary wide{};
+      CHECK(read_node_summary(read_child_at(root.children, 1), wide),
+            "read wide split row");
+      CHECK(wide.kind == PropsTag::Row && wide.child_count == 2,
+            "wide split has list + follow");
+      NodeSummary lst{};
+      CHECK(read_node_summary(read_child_at(wide.children, 0), lst),
+            "read notes list");
+      CHECK(lst.kind == PropsTag::List && lst.child_count == 2,
+            "notes list has 2 selectable items");
+    }
     r.owner->release();
     vm.shutdown();
 
     CHECK(WidgetsVM::verify_legacy_six_arg_entry(bundle_path, err),
           ("legacy 6-arg verification failed: " + err).c_str());
   }
-  printf("    OK: Notes fixture and legacy 6-argument boot verified.\n");
+  printf("    OK: Notes workspace @pane fixture and legacy 6-argument boot verified.\n");
   printf("==> GATE A PASSED COMPLETELY!\n");
   return 0;
 }

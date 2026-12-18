@@ -2,8 +2,13 @@
 -* '/stdlib/base
 -* '/stdlib/runtime
 -* '/clim/native
+-* '/clim/goo/view
+-* '/clim/goo/pane
+-* '/clim/world/bridge
+-* '/clim/goo/interaction
 -* '/clim/widgets/model
 -* '/clim/widgets/abi
+-* '/clim/widgets/project
 
  ' Gate A stateful session continuation with ABI v2 frozen-tree handoff and
  ' verbatim subtree reuse across edits and refusals.
@@ -72,6 +77,52 @@
        last_outcome=nat
        last_message=maybe[str]
        has_last=bool
+       ist=goo_interaction/state
+       penv=widgets_project/proj_env
+       pane_target=path
+       compact_in_detail=bool
+
+   + initial_state
+     \ ns=namespace sess_id=nat
+     ^ widgets_session/session_state
+     | widgets_session/session_state
+         ns sess_id ./false ./false 0 "" 0 401 1 "" 0 ./none 1010 0 0 0 ./none ./false
+         goo_interaction/initial_state widgets_project/empty_env row[iota]/empty ./false
+
+   + project_notes_workspace
+     ' Project the real Notes @pane workspace via discover_goo_pane + widgets_project.
+     \ st=widgets_session/session_state
+     ^ {* st=widgets_session/session_state tree=any}
+     = gov  | clim_world/gov_published st.ns
+       gvs  | goo_interaction/to_goo_view_state st.ist
+       env0 | widgets_project/reset_bindings st.penv
+     ? (clim_world/discover_goo_pane st.ns st.pane_target gvs)
+       > ./none
+         = tree | widgets_session/make_diagnostic_screen "Notes workspace @pane not found"
+         | (* (st.set_penv(env0)) tree)
+       > {./some ps=_}
+         = {* env1=_ tree=_}
+             | widgets_project/project_pane_node st.ns gov env0 st.ist
+                 "notes" st.pane_target ps.root st.compact_in_detail
+         | (* (st.set_penv(env1)) tree)
+
+   + map_fields_for_form
+     \ env=widgets_project/proj_env form=goo_interaction/form_key
+       fields=row[widgets_model/field_value]
+     ^ either[str row[goo_interaction/field_snapshot]]
+     % i=nat 0 acc=list[goo_interaction/field_snapshot] ./nil
+     ^ either[str row[goo_interaction/field_snapshot]]
+     ? (ge i fields.len) (./ok acc.row.rev)
+     = fv fields.at(i)
+     ? (gt fv.text.len widgets_model/max_field_bytes)
+       | ./err "field exceeds 64 KiB budget"
+     ? (widgets_project/find_field_binding env fv.field)
+       > ./none (./err "undeclared or expired field token")
+       > {./some fb=_}
+         ? (not (goo_interaction/form_eq fb.form form))
+           | ./err "field belongs to a different form"
+         = sn | goo_interaction/field_snapshot fb.slot fv.edit_seq fv.text
+         | _ i.inc (list/cons[goo_interaction/field_snapshot] sn acc)
 
    + default_channels
      ^ row[widgets_model/option_item]
@@ -292,7 +343,16 @@
                       st.session_id ev.seq widgets_model/outcome_refused
                       (./some "unsupported fixture") tree
            | (* st pres)
-         = ch0=nat (? (eq op.fixture 1) 411 401)
+         ? (eq op.fixture 1)
+           = {* ns1=_ folder=_ _ _} | widgets_project/seed_notes_fixture st.ns
+             st1a | st.set_ns(ns1).set_opened(./true).set_fixture(1).set_nonce(op.nonce)
+             st1b | st1a.set_last_seq(ev.seq).set_pane_target(folder).set_compact_in_detail(./false)
+             {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1b
+             pres | widgets_abi/encode_presentation
+                      st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+             st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+           | (* st2 pres)
+         = ch0=nat 401
            st1a | st.set_opened(./true).set_fixture(op.fixture).set_nonce(op.nonce)
            st1b | st1a.set_last_seq(ev.seq).set_active_channel(ch0)
            st1  | st1b.set_list_gen(1).set_next_msg_key(1010)
@@ -313,6 +373,36 @@
                       st.session_id ev.seq widgets_model/outcome_refused
                       (./some "session not opened") tree
            | (* st pres)
+         ? (gt ed.text.len widgets_model/max_field_bytes)
+           = tree | widgets_session/fallback_tree prev_opt st "field too large"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "field exceeds 64 KiB budget") tree
+           | (* st pres)
+         ' Notes / generic Goo projected session edit path
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_field_binding st.penv ed.field)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown field"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired field handle") tree
+               | (* st pres)
+             > {./some fb=_}
+               = prev_seq | goo_interaction/draft_ack_for st.ist fb.form fb.slot
+               ? (le ed.edit_seq prev_seq)
+                 = tree | widgets_session/fallback_tree prev_opt st "stale edit"
+                   pres | widgets_abi/encode_presentation
+                            st.session_id ev.seq widgets_model/outcome_stale
+                            (./some "stale field edit sequence") tree
+                 | (* st pres)
+               = ist1 | goo_interaction/set_draft st.ist fb.form fb.slot ed.text ed.edit_seq fb.base_value
+                 st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                 {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                 pres | widgets_abi/encode_presentation
+                          st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
          ? (not (eq ed.field widgets_session/token_field_message))
            = tree | widgets_session/fallback_tree prev_opt st "unknown field"
              pres | widgets_abi/encode_presentation
@@ -324,12 +414,6 @@
              pres | widgets_abi/encode_presentation
                       st.session_id ev.seq widgets_model/outcome_stale
                       (./some "stale field edit sequence") tree
-           | (* st pres)
-         ? (gt ed.text.len widgets_model/max_field_bytes)
-           = tree | widgets_session/fallback_tree prev_opt st "field too large"
-             pres | widgets_abi/encode_presentation
-                      st.session_id ev.seq widgets_model/outcome_refused
-                      (./some "field exceeds 64 KiB budget") tree
            | (* st pres)
          = st1  | st.set_last_seq(ev.seq).set_draft_text(ed.text).set_draft_seq(ed.edit_seq)
            tree | widgets_session/rebuild_composer_only prev_opt st1
@@ -345,6 +429,71 @@
                       st.session_id ev.seq widgets_model/outcome_refused
                       (./some "session not opened") tree
            | (* st pres)
+         ' Notes / generic Goo projected session activate path
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_action_binding st.penv ac.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown action"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired action token") tree
+               | (* st pres)
+             > {./some ab=_}
+               ? ab.op
+                 > ps=widgets_project/action_op/pane_select
+                   = ist1 | goo_interaction/select_pane_item st.ist ps.pane_target ps.sel_key ps.selected
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1).set_compact_in_detail(./true)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > pd=widgets_project/action_op/pane_deck
+                   = ist1 | goo_interaction/select_pane_deck st.ist pd.pane_target pd.deck_key pd.idx
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > vt=widgets_project/action_op/view_tab
+                   = ist1 | goo_interaction/select_view_tab st.ist vt.target vt.slot
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > widgets_project/action_op/nav_back
+                   = st1 | st.set_last_seq(ev.seq).set_compact_in_detail(./false)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > ga=widgets_project/action_op/goo_action
+                   ? (widgets_session/map_fields_for_form st.penv ga.adm.form ac.fields)
+                     > {./err why=_}
+                       = tree | widgets_session/fallback_tree prev_opt st why
+                         pres | widgets_abi/encode_presentation
+                                  st.session_id ev.seq widgets_model/outcome_refused
+                                  (./some why) tree
+                       | (* st pres)
+                     > {./ok snaps=_}
+                       = res | goo_interaction/execute_action st.ns st.ist ga.adm snaps st.nonce 1700000000
+                         out_c=nat
+                           ? res.committed widgets_model/outcome_committed
+                           ? res.ok widgets_model/outcome_ok
+                           widgets_model/outcome_refused
+                         msg_opt=maybe[str]
+                           ? res.refused (./some res.message)
+                           ./none
+                         st1 | st.set_ns(res.ns).set_ist(res.state).set_last_seq(ev.seq)
+                         {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                         pres | widgets_abi/encode_presentation
+                                  st2a.session_id ev.seq out_c msg_opt tree
+                         st2  | widgets_session/remember_last st2a raw_ev out_c msg_opt
+                       | (* st2 pres)
          ? (eq ac.action widgets_session/token_action_send)
            ? (ge st.receipt_count widgets_model/max_receipts)
              = tree | widgets_session/fallback_tree prev_opt st "journal full"
@@ -434,6 +583,22 @@
          | (* st2 pres)
 
        > bk=widgets_model/intent/back
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_action_binding st.penv bk.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "nothing to pop"
+                 st1  | st.set_last_seq(ev.seq)
+                 pres | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_stale
+                          (./some "no active back binding") tree
+               | (* st1 pres)
+             > {./some _}
+               = st1 | st.set_last_seq(ev.seq).set_compact_in_detail(./false)
+                 {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                 pres | widgets_abi/encode_presentation
+                          st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
          = tree | widgets_session/fallback_tree prev_opt st "nothing to pop"
            st1  | st.set_last_seq(ev.seq)
            pres | widgets_abi/encode_presentation
@@ -473,8 +638,7 @@
      \ ns=namespace
      ^ any
      = sess_id=nat 1
-       st0 | widgets_session/session_state
-               ns sess_id ./false ./false 0 "" 0 401 1 "" 0 ./none 1010 0 0 0 ./none ./false
+       st0 | widgets_session/initial_state ns sess_id
        next (\ next_arg=any (widgets_session/step_fn st0 next_arg))
        hello | widgets_abi/encode_hello sess_id
        pair=row[any] [next hello]

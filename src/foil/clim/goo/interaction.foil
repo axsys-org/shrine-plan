@@ -1,0 +1,496 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/goo/view
+-* '/clim/goo/pane
+-* '/clim/world/bridge
+
+ ' Shared Goo interaction semantics for both native UIKit widgets and desktop:
+ ' per-target form drafts, pure input merge, captured-version action admission,
+ ' pure become transitions, and pane selection/deck/tab reducers.
+ '
+ ' Strictly below clim/widgets/* and clim/desktop/* in the Foil layer DAG.
+
+ + goo_interaction
+   + max_receipts
+     ^ nat
+     1024
+
+   + form_key
+     @ target=path recipe=path group_route=row[nat]
+
+   + form_eq
+     \ a=goo_interaction/form_key b=goo_interaction/form_key
+     ^ bool
+     | and (equal[path] a.target b.target)
+         (and (equal[path] a.recipe b.recipe)
+           (equal[row[nat]] a.group_route b.group_route))
+
+   + target_draft
+     @ form=goo_interaction/form_key
+       slot=path
+       text=str
+       edit_seq=nat
+       base_value=str
+       dirty=bool
+       cleared_through=maybe[nat]
+
+   + state
+     @ drafts=row[goo_interaction/target_draft]
+       view_overrides=row[clim_goo_view/slot_override]
+       pane_selections=row[clim_goo_view/pane_sel_entry]
+       invocation_seq=nat
+       receipt_count=nat
+       last_status=str
+
+   + initial_state
+     ^ goo_interaction/state
+     | goo_interaction/state
+         row[goo_interaction/target_draft]/empty
+         row[clim_goo_view/slot_override]/empty
+         row[clim_goo_view/pane_sel_entry]/empty
+         1 0 ""
+
+   + to_goo_view_state
+     ' Project overrides and pane selections into clim_goo_view/state for
+     ' discover_goo_pane / eval_pane_node interoperability.
+     \ st=goo_interaction/state
+     ^ clim_goo_view/state
+     | clim_goo_view/state
+         row[clim_goo_view/draft_entry]/empty
+         ./none ./none st.last_status ./false
+         st.view_overrides st.pane_selections
+
+   + is_blank
+     \ s=str
+     ^ bool
+     = n s.len
+     % i=nat 0
+     ^ bool
+     ? (ge i n) ./true
+     = b | load8 i s
+       ws | or (eq b 32) (or (eq b 9) (or (eq b 10) (eq b 13)))
+     ? ws (_ i.inc)
+     ./false
+
+   ' ---- Per-Target Drafts (§5: independent drafts per (target, recipe, group, slot)) ----
+
+   + find_draft
+     \ st=goo_interaction/state form=goo_interaction/form_key slot=path
+     ^ maybe[goo_interaction/target_draft]
+     % i=nat 0
+     ^ maybe[goo_interaction/target_draft]
+     ? (ge i st.drafts.len) ./none
+     = d st.drafts.at(i)
+     ? (and (goo_interaction/form_eq d.form form) (equal[path] d.slot slot))
+       | ./some d
+     | _ i.inc
+
+   + draft_text_for
+     \ st=goo_interaction/state form=goo_interaction/form_key slot=path fallback=str
+     ^ str
+     ? (goo_interaction/find_draft st form slot)
+       > {./some d=_} (? d.dirty d.text fallback)
+       > ./none       fallback
+
+   + draft_ack_for
+     \ st=goo_interaction/state form=goo_interaction/form_key slot=path
+     ^ nat
+     ? (goo_interaction/find_draft st form slot)
+       > {./some d=_} d.edit_seq
+       > ./none       0
+
+   + draft_cleared_for
+     \ st=goo_interaction/state form=goo_interaction/form_key slot=path
+     ^ maybe[nat]
+     ? (goo_interaction/find_draft st form slot)
+       > {./some d=_} d.cleared_through
+       > ./none       ./none
+
+   + set_draft
+     \ st=goo_interaction/state form=goo_interaction/form_key slot=path
+       text=str edit_seq=nat base_value=str
+     ^ goo_interaction/state
+     = prev_ct=maybe[nat] (goo_interaction/draft_cleared_for st form slot)
+       keep
+         \ d=goo_interaction/target_draft
+         ^ bool
+         | not (and (goo_interaction/form_eq d.form form) (equal[path] d.slot slot))
+       ent | goo_interaction/target_draft form slot text edit_seq base_value ./true prev_ct
+       nxt | (st.drafts.filter(keep)).snoc(ent)
+     | st.set_drafts(nxt)
+
+   + clear_submitted_drafts
+     ' Clear ONLY submitted drafts whose edit_seq <= submitted_seq; preserve
+     ' any newer local edit typed while submission was in flight (§5 Rule 5).
+     \ st=goo_interaction/state form=goo_interaction/form_key
+       submitted=row[{* slot=path seq=nat}]
+     ^ goo_interaction/state
+     = find_sub
+         \ sl=path
+         ^ maybe[nat]
+         % i=nat 0
+         ^ maybe[nat]
+         ? (ge i submitted.len) ./none
+         = {* s=_ q=_} submitted.at(i)
+         ? (equal[path] s sl) (./some q)
+         | _ i.inc
+       next_drafts=row[goo_interaction/target_draft]
+         % i=nat 0 acc=list[goo_interaction/target_draft] ./nil
+         ^ row[goo_interaction/target_draft]
+         ? (ge i st.drafts.len) acc.row.rev
+         = d st.drafts.at(i)
+         ? (not (goo_interaction/form_eq d.form form))
+           | _ i.inc (list/cons[goo_interaction/target_draft] d acc)
+         ? (find_sub d.slot)
+           > ./none
+             | _ i.inc (list/cons[goo_interaction/target_draft] d acc)
+           > {./some sub_seq=_}
+             = ct=maybe[nat] (./some sub_seq)
+               d1=goo_interaction/target_draft
+                 ? (le d.edit_seq sub_seq)
+                   | goo_interaction/target_draft d.form d.slot "" sub_seq "" ./false ct
+                 | d.set_cleared_through(ct)
+             | _ i.inc (list/cons[goo_interaction/target_draft] d1 acc)
+     | st.set_drafts(next_drafts)
+
+   ' ---- View Overrides & Pane Selections ----
+
+   + view_override_for
+     \ st=goo_interaction/state target=path
+     ^ maybe[path]
+     % i=nat 0
+     ^ maybe[path]
+     ? (ge i st.view_overrides.len) ./none
+     = e st.view_overrides.at(i)
+     ? (equal[path] e.target target) (./some e.slot)
+     | _ i.inc
+
+   + select_view_tab
+     \ st=goo_interaction/state target=path slot=path
+     ^ goo_interaction/state
+     = keep (\ e=clim_goo_view/slot_override (not (equal[path] e.target target)))
+       ent  | clim_goo_view/slot_override target slot
+       nxt  | (st.view_overrides.filter(keep)).snoc(ent)
+     | st.set_view_overrides(nxt)
+
+   + clear_view_override
+     \ st=goo_interaction/state target=path
+     ^ goo_interaction/state
+     = keep (\ e=clim_goo_view/slot_override (not (equal[path] e.target target)))
+     | st.set_view_overrides((st.view_overrides.filter(keep)))
+
+   + pane_selection_for
+     \ st=goo_interaction/state pane_target=path key=path
+     ^ maybe[path]
+     % i=nat 0
+     ^ maybe[path]
+     ? (ge i st.pane_selections.len) ./none
+     = e st.pane_selections.at(i)
+     ? (and (equal[path] e.pane_target pane_target) (equal[path] e.key key))
+       | ./some e.selected
+     | _ i.inc
+
+   + select_pane_item
+     \ st=goo_interaction/state pane_target=path sel_key=path selected=path
+     ^ goo_interaction/state
+     = keep
+         \ e=clim_goo_view/pane_sel_entry
+         ^ bool
+         | not (and (equal[path] e.pane_target pane_target) (equal[path] e.key sel_key))
+       ent | clim_goo_view/pane_sel_entry pane_target sel_key selected
+       s1  | st.set_pane_selections(((st.pane_selections.filter(keep)).snoc(ent)))
+     | goo_interaction/clear_view_override s1 selected
+
+   + select_pane_deck
+     \ st=goo_interaction/state pane_target=path deck_key=path idx=nat
+     ^ goo_interaction/state
+     = tok | $ts (str/to_atom idx.show)
+       keep
+         \ e=clim_goo_view/pane_sel_entry
+         ^ bool
+         | not (and (equal[path] e.pane_target pane_target) (equal[path] e.key deck_key))
+       ent | clim_goo_view/pane_sel_entry pane_target deck_key [tok]
+     | st.set_pane_selections(((st.pane_selections.filter(keep)).snoc(ent)))
+
+   ' ---- Rich View Selection & Input Support Checks ----
+
+   + is_supported_input_kind
+     \ kind=str
+     ^ bool
+     | or (eq kind.len 0)
+         (or (equal kind "text")
+           (or (equal kind "multiline")
+             (or (equal kind "textarea")
+               (equal kind "line"))))
+
+   + collect_rich_form_info
+     ' Collect (defaults, allowed_slots, has_unsupported_input) for a form
+     ' matching target/recipe/group_route. Placeholders are NEVER defaults!
+     \ nodes=row[clim_world/rich_node] form=goo_interaction/form_key
+     ^ {* defaults=row[{* path str}] slots=row[path] unsupported=bool}
+     % i=nat 0 defs=list[{* path str}] ./nil sls=list[path] ./nil bad=bool ./false
+     ^ {* row[{* path str}] row[path] bool}
+     ? (ge i nodes.len) (* defs.row.rev sls.row.rev bad)
+     = rn nodes.at(i)
+       same_owner=bool
+         ? rn.origin
+           > {./some o=_}
+             = grp=row[nat] rn.meta.invocation_group.fall(row[nat]/empty)
+             | and (equal[path] o.target form.target)
+                 (and (equal[path] o.recipe form.recipe)
+                   (equal[row[nat]] grp form.group_route))
+           > ./none ./false
+       {* defs1=_ sls1=_ bad1=_}
+         ? (and same_owner (equal rn.base.kind "input"))
+           = ok_k | goo_interaction/is_supported_input_kind rn.meta.input_kind
+             def_v=str (? (gt rn.base.text.len 0) rn.base.text rn.meta.default_val)
+             d1=list[{* path str}]
+               ? (gt rn.base.slot.len 0)
+                 | list/cons[{* path str}] (* rn.base.slot def_v) defs
+               defs
+             s1=list[path]
+               ? (gt rn.base.slot.len 0) (list/cons[path] rn.base.slot sls)
+               sls
+           | (* d1 s1 (or bad (not ok_k)))
+         | (* defs sls bad)
+       {* c_defs=_ c_sls=_ c_bad=_}
+         | goo_interaction/collect_rich_form_info rn.children form
+       defs2=list[{* path str}]
+         % j=nat 0 a=list[{* path str}] defs1
+         ^ list[{* path str}]
+         ? (ge j c_defs.len) a
+         | _ j.inc (list/cons[{* path str}] c_defs.at(j) a)
+       sls2=list[path]
+         % j=nat 0 a=list[path] sls1
+         ^ list[path]
+         ? (ge j c_sls.len) a
+         | _ j.inc (list/cons[path] c_sls.at(j) a)
+     | _ i.inc defs2 sls2 (or bad1 c_bad)
+
+   + find_rich_view_exact_slot
+     \ all=row[clim_world/rich_view_snapshot] want_slot=path
+     ^ maybe[clim_world/rich_view_snapshot]
+     % i=nat 0
+     ^ maybe[clim_world/rich_view_snapshot]
+     ? (ge i all.len) ./none
+     = v all.at(i)
+     ? (equal[path] v.origin.slot want_slot) (./some v)
+     | _ i.inc
+
+   + rich_view_score
+     \ v=clim_world/rich_view_snapshot
+     ^ nat
+     = sl v.origin.slot
+       tail=str
+         ? (gt sl.len 0) (str/from_atom (iota_show (sl.at(sl.len.dec))))
+         ""
+       has_in=bool
+         % i=nat 0
+         ^ bool
+         ? (ge i v.nodes.len) ./false
+         ? (clim_goo_view/find_node_by_kind [v.nodes.at(i).base] "input" "input").is_some ./true
+         | _ i.inc
+       s_rev   | if (clim_world/str_contains tail "review") 5 0
+       s_det   | if (or (clim_world/str_contains tail "detail")
+                   (or (clim_world/str_contains tail "study")
+                     (or (clim_world/str_contains tail "sheet") (clim_world/str_contains tail "content")))) 3 0
+       s_noin  | if has_in 0 2
+       s_nosum | if (clim_world/str_contains tail "summary") 0 1
+     | add s_rev (add s_det (add s_noin s_nosum))
+
+   + select_rich_view
+     \ all=row[clim_world/rich_view_snapshot] preferred_slot=maybe[path]
+     ^ maybe[clim_world/rich_view_snapshot]
+     ? (eq all.len 0) ./none
+     ? preferred_slot
+       > {./some want=_}
+         ? (goo_interaction/find_rich_view_exact_slot all want)
+           > {./some found=_} (./some found)
+           > ./none           (./some all.at(0))
+       > ./none
+         = best_idx=nat
+             % i=nat 1 bi=nat 0 bs=nat (goo_interaction/rich_view_score all.at(0))
+             ^ nat
+             ? (ge i all.len) bi
+             = sc | goo_interaction/rich_view_score all.at(i)
+             ? (gt sc bs) (_ i.inc i sc)
+             | _ i.inc bi bs
+         | ./some all.at(best_idx)
+
+   ' ---- Captured Action Admission & Execution (§5) ----
+
+   + field_snapshot
+     @ slot=path edit_seq=nat text=str
+
+   + admission
+     @ target=path
+       subject=path
+       writable=bool
+       recipe=path
+       control_route=row[nat]
+       expected_ver=nat
+       displayed_ver=nat
+       publication=nat
+       form=goo_interaction/form_key
+       defaults=row[{* path str}]
+       allowed_slots=row[path]
+       become=maybe[path]
+       has_invoke=bool
+       enabled=bool
+       require_non_blank_slot=maybe[path]
+
+   + action_outcome
+     @ ok=bool
+       committed=bool
+       refused=bool
+       ns=namespace
+       state=goo_interaction/state
+       message=str
+       invocation_id=str
+
+   + merge_form_inputs
+     \ defaults=row[{* path str}] st=goo_interaction/state
+       form=goo_interaction/form_key snaps=row[goo_interaction/field_snapshot]
+     ^ row[{* str str}]
+     = find_snap
+         \ sl=path
+         ^ maybe[str]
+         % i=nat 0
+         ^ maybe[str]
+         ? (ge i snaps.len) ./none
+         ? (equal[path] snaps.at(i).slot sl) (./some snaps.at(i).text)
+         | _ i.inc
+       has_key
+         \ xs=list[{* str str}] k=str
+         ^ bool
+         % rest=list[{* str str}] xs
+         ^ bool
+         ? rest.is_nil ./false
+         = {* rk=_ _} rest.head
+         ? (equal rk k) ./true
+         | _ rest.tail
+       acc0=list[{* str str}]
+         % i=nat 0 acc=list[{* str str}] ./nil
+         ^ list[{* str str}]
+         ? (ge i defaults.len) acc
+         = {* sl=_ def_v=_} defaults.at(i)
+           k   | clim_world/path_str sl
+           val=str
+             ? (find_snap sl)
+               > {./some sv=_} sv
+               > ./none        (goo_interaction/draft_text_for st form sl def_v)
+         ? (has_key acc k) (_ i.inc acc)
+         | _ i.inc (list/cons[{* str str}] (* k val) acc)
+       acc1=list[{* str str}]
+         % i=nat 0 acc=list[{* str str}] acc0
+         ^ list[{* str str}]
+         ? (ge i st.drafts.len) acc
+         = d st.drafts.at(i)
+         ? (or (not (goo_interaction/form_eq d.form form)) (not d.dirty)) (_ i.inc acc)
+         = k | clim_world/path_str d.slot
+         ? (has_key acc k) (_ i.inc acc)
+         = val=str
+             ? (find_snap d.slot)
+               > {./some sv=_} sv
+               > ./none        d.text
+         | _ i.inc (list/cons[{* str str}] (* k val) acc)
+     % i=nat 0 acc=list[{* str str}] acc1
+     ^ row[{* str str}]
+     ? (ge i snaps.len) acc.row.rev
+     = sn snaps.at(i)
+       k  | clim_world/path_str sn.slot
+     ? (has_key acc k) (_ i.inc acc)
+     | _ i.inc (list/cons[{* str str}] (* k sn.text) acc)
+
+   + validate_snapshots
+     \ allowed=row[path] snaps=row[goo_interaction/field_snapshot]
+     ^ either[str unit]
+     % i=nat 0 seen=row[path] row[path]/empty
+     ^ either[str unit]
+     ? (ge i snaps.len) (./ok unit)
+     = sl snaps.at(i).slot
+     ? (not (clim_world/path_has allowed sl))
+       | ./err "undeclared field in activate"
+     ? (clim_world/path_has seen sl)
+       | ./err "duplicate field in activate"
+     | _ i.inc (seen.snoc(sl))
+
+   + execute_action
+     \ ns=namespace st=goo_interaction/state adm=goo_interaction/admission
+       snaps=row[goo_interaction/field_snapshot] nonce=str now_sec=nat
+     ^ goo_interaction/action_outcome
+     ? (not adm.enabled)
+       | goo_interaction/action_outcome ./false ./false ./true ns st
+           "Action disabled (unsupported field or missing writable subject)." ""
+     ' Pure `become` transition: switch view override without mutating namespace!
+     ? (not adm.has_invoke)
+       ? adm.become
+         > {./some next_slot=_}
+           = st1 | goo_interaction/select_view_tab st adm.target next_slot
+           | goo_interaction/action_outcome ./true ./false ./false ns st1
+               "Switched view." ""
+         > ./none
+           | goo_interaction/action_outcome ./true ./false ./false ns st
+               "No-op action." ""
+     ' Mutation path: enforce writable subject, receipt cap, and field validation.
+     ? (not adm.writable)
+       | goo_interaction/action_outcome ./false ./false ./true ns st
+           "This presentation has no writable source object." ""
+     ? (ge st.receipt_count goo_interaction/max_receipts)
+       | goo_interaction/action_outcome ./false ./false ./true ns st
+           "Receipt journal full (1,024 limit)." ""
+     ? (goo_interaction/validate_snapshots adm.allowed_slots snaps)
+       > {./err why=_}
+         | goo_interaction/action_outcome ./false ./false ./true ns st why ""
+       > {./ok _}
+         = inputs | goo_interaction/merge_form_inputs adm.defaults st adm.form snaps
+           blank_refused=bool
+             ? adm.require_non_blank_slot
+               > ./none ./false
+               > {./some req_sl=_}
+                 = rk | clim_world/path_str req_sl
+                 % i=nat 0
+                 ^ bool
+                 ? (ge i inputs.len) ./true
+                 = {* k=_ v=_} inputs.at(i)
+                 ? (equal k rk) (goo_interaction/is_blank v)
+                 | _ i.inc
+         ? blank_refused
+           | goo_interaction/action_outcome ./false ./false ./true ns st
+               "Cannot submit blank content." ""
+         = inv_id | str/cat_all ["ui-" nonce "-" st.invocation_seq.show]
+           res    | clim_world/submit_goo_action_captured
+                      ns adm.target adm.subject adm.recipe adm.control_route
+                      adm.expected_ver adm.displayed_ver adm.publication
+                      inputs inv_id now_sec
+           st0    | st.set_invocation_seq(st.invocation_seq.inc)
+         ? (not res.ok)
+           ' Refusal preserves all drafts untouched!
+           | goo_interaction/action_outcome ./false ./false ./true ns
+               (st0.set_last_status(res.message)) res.message inv_id
+         = sub_seqs=row[{* slot=path seq=nat}]
+             % i=nat 0 acc=list[{* slot=path seq=nat}] ./nil
+             ^ row[{* slot=path seq=nat}]
+             ? (ge i snaps.len) acc.row.rev
+             = sn snaps.at(i)
+             | _ i.inc (list/cons[{* slot=path seq=nat}] (* sn.slot sn.edit_seq) acc)
+           ' Also record any dirty draft on the form not explicitly in snaps
+           sub_seqs_all=row[{* slot=path seq=nat}]
+             % i=nat 0 acc=list[{* slot=path seq=nat}] ./nil
+             ^ row[{* slot=path seq=nat}]
+             ? (ge i st0.drafts.len)
+               = extra acc.row.rev
+               | sub_seqs.weld(extra)
+             = d st0.drafts.at(i)
+             ? (and (goo_interaction/form_eq d.form adm.form) d.dirty)
+               | _ i.inc (list/cons[{* slot=path seq=nat}] (* d.slot d.edit_seq) acc)
+             | _ i.inc acc
+           st1 | goo_interaction/clear_submitted_drafts st0 adm.form sub_seqs_all
+           st2 | st1.set_receipt_count(st1.receipt_count.inc).set_last_status(res.message)
+           st3=goo_interaction/state
+             ? adm.become
+               > {./some next_slot=_} (goo_interaction/select_view_tab st2 adm.target next_slot)
+               > ./none               st2
+         | goo_interaction/action_outcome ./true ./true ./false res.state st3
+             res.message inv_id
