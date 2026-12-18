@@ -1,0 +1,174 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/mesa_peers
+-* '/ops_agent_core
+
+ ' Worker-side ops_agent foot (/io/ops_agent):
+ '   1. Reads one-time `io/ops/enrol.json` on startup, configures the
+ '      controller's pinned Mesa card, and publishes the signed enrolment claim.
+ '   2. Scrubs `io/ops/enrol.json` once `/<ctrl>/our/<self>/ops/enrolled` lands.
+ '   3. Publishes periodic authenticated heartbeats at `/<self>/our/<ctrl>/ops/heartbeat`.
+
+ + ops_agent_wire
+   + tick
+     @ now_s=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       ops_agent_wire/tick
+
+   + state
+     @ self=iota
+       parent=nat
+       started_s=nat
+       enrol_sent=bool
+       enrol_scrubbed=bool
+       busy=bool
+
+   + read_enrol_file
+     \ ignored=nat
+     ^ str
+     = path_s=str "io/ops/enrol.json"
+       ;got       | Try ReadFile path_s
+     ? got
+       > {./err _} ""
+       > {./ok bytes=_} (bar/to_str bytes).trim_ascii
+
+   + scrub_enrol_file
+     \ ignored=nat
+     ^ nat
+     = path_s=str "io/ops/enrol.json"
+       ;_         | Try (\ p=str WriteFile(p 1)) path_s
+     0
+
+   + ticker
+     \ self=nat
+     ^ nat
+     = ;{* hello=_ caps=_} | Recv[nat] 0
+       foot                caps.at(0)
+     % go=nat 1
+     ; (Sleep 5)
+     = ;now_ns | Now 0
+     ; (SendCaps foot (ops_agent_wire/tick (div now_ns 1000000000)) [0])
+     = ;{* keep=_ more=_} | Recv[nat] 0
+     ; (helm/close_caps more)
+     ? (eq keep 0) 0
+     | _ keep
+
+   + start_ticker
+     \ ignored=nat
+     ^ nat
+     = ;t | Spawn ops_agent_wire/ticker
+     ; (SendCaps t 0 [0])
+     t
+
+   + step_world
+     \ world=namespace st=ops_agent_wire/state
+     ^ ops_agent_wire/state
+     = ;now_ns | Now 0
+       now_s   | div now_ns 1000000000
+       ap      | ops_agent_core/agent_home st.self
+       arec    (ns_util/rec ap world).fall(myth/new)
+       ctrl_s  arec.txt_at('/controller_id)
+       host_id arec.txt_at('/host_id)
+       rel_id  arec.txt_at('/release_id)
+       abi     arec.txt_at('/runtime_abi)
+       pfmt    arec.txt_at('/persistence_format)
+     ' Step 1: if not yet sent, wait until Mesa publishes self key, then bootstrap from io/ops/enrol.json
+     ? (not st.enrol_sent)
+       = wp | mesa_peers/read_world_peers world
+       ? (eq wp.self.key 0) st
+       = ;raw (:/read_enrol_file 0)
+       ? (gt raw.len 0)
+         ? (ops_agent_core/parse_enrol_json raw)
+           > {./ok cfg=_}
+             ? (ops_agent_core/plan_enrol_bootstrap cfg world now_s)
+               > {./ok cmds=_}
+                 = q | feet/query/commit ./none cmds
+                 ; (Send st.parent (feet/request '/agent/enrol q))
+                 st.set_enrol_sent(./true).set_busy(./true)
+               > {./err _} st
+           > {./err _} st
+       st.set_enrol_sent(./true)
+     ' Step 2: check controller enrolment ack & emit heartbeat
+     > {./some ctrl=_} (mesa_peers/parse_peer ctrl_s) st
+     = ack_live | ns_util/live (ops_agent_core/controller_ack_path ctrl st.self) world
+       ;scrubbed
+         ? (and ack_live (not st.enrol_scrubbed))
+           ; (:/scrub_enrol_file 0)
+           ./true
+         st.enrol_scrubbed
+       uptime | (? (ge now_s st.started_s) (sub now_s st.started_s) 0)
+       hb_m   | ops_agent_core/build_heartbeat_myth st.self host_id rel_id abi pfmt uptime world.local.top 0 now_s
+       hb_p   | ops_agent_core/heartbeat_publish_path st.self ctrl
+       hb_liv | ns_util/live hb_p world
+       cmds   [(ns_util/upsert hb_p hb_m hb_liv)]
+       q      | feet/query/commit ./none cmds
+     ; (Send st.parent (feet/request '/agent/hb q))
+     st.set_enrol_scrubbed(scrubbed).set_busy(./true)
+
+   + loop
+     \ initial=ops_agent_wire/state
+     ^ nat
+     % st=ops_agent_wire/state initial
+     = ;{* msg=_ caps=_} | Recv[ops_agent_wire/task] 0
+     = is_tick
+       ? msg
+         > t=ops_agent_wire/tick ./true
+       ./false
+     ; (? is_tick 0 (helm/close_caps caps))
+     ? msg
+       > t=ops_agent_wire/tick
+         ; (? (gt caps.len 0) (Send caps.at(0) 1) 0)
+         ; (helm/close_caps caps)
+         ? st.busy (_ st)
+         ; (Send st.parent (feet/request '/agent/scan ./snapshot))
+         | _ st
+       > reply=feet/reply
+         ? reply.body
+           > snap=feet/result/snapshot
+             = ;st1 | :/step_world snap.state st
+             | _ st1
+           > done=feet/result/committed
+             = st1 st.set_busy(./false)
+             | _ st1
+         = retry_enrol | equal[path] reply.wire '/agent/enrol
+           st1         st.set_busy(./false)
+           st2         (? retry_enrol st1.set_enrol_sent(./false) st1)
+         | _ st2
+     | _ st
+
+   + run
+     \ init=feet/init self=nat
+     ^ nat
+     = world_self init.home.at(0)
+       ;now_ns    | Now 0
+       now_s      | div now_ns 1000000000
+       ;tk        (:/start_ticker 0)
+     ; (Trace "ops_agent foot active" 0)
+     ; (Send init.parent (feet/request '/agent/scan ./snapshot))
+     = st0 | ops_agent_wire/state world_self init.parent now_s ./false ./false ./false
+     | :/loop st0
+
+   + accepted
+     \ reply=any
+     ^ bool
+     ? reply
+       > ack=helm/startup/ack (not ack.err.is_some)
+     ./false
+
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home | ops_agent_core/agent_home self
+       reg  | helm/startup/register home ops_agent_wire/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? (not (:/accepted reply))
+       | error (pails/t "ops_agent foot registration failed")
+     0

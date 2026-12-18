@@ -1,0 +1,219 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/json [at=json_mod]
+-* '/ops_core
+-* '/test_orch_core
+-* '/test_orch_json
+
+ + test_orch_mount
+   + activate
+     \ state=namespace
+     ^ either[pail namespace]
+     = p | test_orch_core/runs_root state.self
+     ? (ns_util/live p state) (./ok state)
+     ? (grove_install/change p (writ/make myth/new) state)
+       > {./ok next=_} (./ok next)
+       > {./err why=_} (./err (pails/q why))
+
+   + handle_start
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = run_id  | json/get_str "run_id" kvs
+       suite   | json/get_str "suite" kvs
+       rel_id  | json/get_str "release_id" kvs
+       prov_id | json/get_str "provider_id" kvs
+       region  | json/get_str "region" kvs
+       size    | json/get_str "size" kvs
+       hcnt    | json/get_nat "host_count" 2 kvs
+       tmo     | json/get_nat "timeout_s" 900 kvs
+       ttl     | json/get_nat "ttl_s" 1800 kvs
+       keep    | json/get_bool "keep_on_failure" ./false kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (test_orch_core/plan_create_run run_id suite rel_id prov_id region size hcnt tmo ttl keep ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json [(json/kv_nat "seq" seq)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = seq | json/get_nat "seq" 1 sk
+             sp  | myth/sing '/suite (pails/t suite)
+             sp  sp.put('/release_id pails/t(rel_id))
+             sp  sp.put('/provider_id pails/t(prov_id))
+             sp  sp.put('/region pails/t(region))
+             sp  sp.put('/size pails/t(size))
+             sp  sp.put('/host_count pails/n(hcnt))
+             sp  sp.put('/timeout_s pails/n(tmo))
+             sp  sp.put('/ttl_s pails/n(ttl))
+             sp  sp.put('/keep_on_failure pails/n((? keep 1 0)))
+             sp  sp.put('/created_at pails/n(ts))
+             st  | myth/sing '/state (pails/t "allocating")
+             st  st.put('/started_at pails/n(ts))
+             st  st.put('/finished_at pails/n(0))
+             st  st.put('/passed pails/n(0))
+             st  st.put('/failed pails/n(0))
+             st  st.put('/summary pails/t(""))
+             ac  | ops_core/audit_cmd self seq ts who "start_run" run_id "" "allocating" suite
+             cmds
+               [(task/vine (test_orch_core/run_spec_path self run_id) (writ/make sp))
+                (task/vine (test_orch_core/run_status_path self run_id) (writ/make st))
+                ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "run_id" run_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_slot
+     \ self=iota body=str
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = run_id  | json/get_str "run_id" kvs
+       slot_n  | json/get_str "slot" kvs
+       host_id | json/get_str "host_id" kvs
+       inst_id | json/get_str "instance_id" kvs
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (test_orch_core/plan_bind_slot run_id slot_n host_id inst_id st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = p | test_orch_core/run_host_slot_path self run_id slot_n
+           | http_foot/snap_json [(json/kv_bool "live" (ns_util/live p st))]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = live | json/get_bool "live" ./false sk
+             p    | test_orch_core/run_host_slot_path self run_id slot_n
+             m    | myth/sing '/host_id (pails/t host_id)
+             m    m.put('/instance_id pails/t(inst_id))
+           | ./commit ./none [(ns_util/upsert p m live)]
+             (http_foot/commit_json [(json/kv_str "slot" slot_n)])
+     | ./after (./snapshot probe) next
+
+   + handle_case
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = run_id  | json/get_str "run_id" kvs
+       case_id | json/get_str "case_id" kvs
+       passed  | json/get_bool "passed" ./false kvs
+       dur     | json/get_nat "duration_ms" 0 kvs
+       detail  | json/get_str "detail" kvs
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (test_orch_core/plan_record_case run_id case_id passed dur detail ts st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           > {./some rv=_} (test_orch_core/read_run self run_id st)
+             | http_foot/json_error_resp 404 "unknown run"
+           = cp | test_orch_core/run_case_path self run_id case_id
+           | http_foot/snap_json
+             [(json/kv_bool "live" (ns_util/live cp st))
+              (json/kv_nat "passed" rv.status.passed)
+              (json/kv_nat "failed" rv.status.failed)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = live | json/get_bool "live" ./false sk
+             p_0  | json/get_nat "passed" 0 sk
+             f_0  | json/get_nat "failed" 0 sk
+             p_n  (? passed p_0.inc p_0)
+             f_n  (? passed f_0 f_0.inc)
+             cp   | test_orch_core/run_case_path self run_id case_id
+             cm   | myth/sing '/passed (pails/n (? passed 1 0))
+             cm   cm.put('/duration_ms pails/n(dur))
+             cm   cm.put('/detail pails/t(detail))
+             cm   cm.put('/recorded_at pails/n(ts))
+             sm   | myth/sing '/state (pails/t "running")
+             sm   sm.put('/passed pails/n(p_n))
+             sm   sm.put('/failed pails/n(f_n))
+             cmds [(ns_util/upsert cp cm live) (task/vine (test_orch_core/run_status_path self run_id) (writ/poke sm))]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "case_id" case_id)])
+     | ./after (./snapshot probe) next
+
+   + handle_finish
+     \ self=iota body=str now=nat
+     ^ http_foot/action
+     > {./some kvs=_} (json/parse_obj body)
+       | http_foot/json_error 400 "expected JSON object"
+     = run_id  | json/get_str "run_id" kvs
+       state_s | json/get_str "state" kvs
+       summary | json/get_str "summary" kvs
+       actor   | json/get_str "actor" kvs
+       who=str (? (eq actor.len 0) "operator" actor)
+       ts      now
+     = probe
+       \ st=namespace
+       ^ http_foot/answer
+       ? (test_orch_core/plan_finish_run run_id state_s summary ts who st)
+         > {./err why=_} (http_foot/json_error_resp 400 why)
+         > {./ok _}
+           = seq | ops_core/next_audit_seq self st
+           | http_foot/snap_json [(json/kv_nat "seq" seq)]
+     = next
+       \ ans=http_foot/answer
+       ^ http_foot/action
+       ? (http_foot/answer_kvs ans)
+         > {./err act=_} act
+         > {./ok sk=_}
+           = seq | json/get_nat "seq" 1 sk
+             sm  | myth/sing '/state (pails/t state_s)
+             sm  sm.put('/finished_at pails/n(ts))
+             sm  sm.put('/summary pails/t(summary))
+             ac  | ops_core/audit_cmd self seq ts who "finish_run" run_id "" state_s summary
+             cmds [(task/vine (test_orch_core/run_status_path self run_id) (writ/poke sm)) ac]
+           | ./commit ./none cmds (http_foot/commit_json [(json/kv_str "run_id" run_id) (json/kv_str "state" state_s)])
+     | ./after (./snapshot probe) next
+
+   + dispatch_post
+     \ self=iota url=str body=str now=nat
+     ^ http_foot/action
+     ? (equal[str] url "/runs/api/start") (:/handle_start self body now)
+     ? (equal[str] url "/runs/api/slot") (:/handle_slot self body)
+     ? (equal[str] url "/runs/api/case") (:/handle_case self body now)
+     ? (equal[str] url "/runs/api/finish") (:/handle_finish self body now)
+     | http_foot/json_error 404 "Unknown runs API route"
+
+   + dispatch_get
+     \ url=str
+     ^ http_foot/action
+     ? (or (equal[str] url "/runs") (equal[str] url "/runs/api/list"))
+       = snap
+         \ st=namespace
+         ^ {* nat str}
+         (* 200 (test_orch_json/runs_list_json st))
+       | http_foot/json_snapshot snap
+     | http_foot/json_error 404 "Not found"
+
+   + http
+     \ files=row[{* str nat}] state=namespace
+     ^ http_foot/config
+     = self state.self
+     = plan
+       \ req=http_foot/request now=nat
+       ^ http_foot/action
+       = url (str/split_byte 63 req.target).at(0)
+       ? (equal[str] req.method "GET") (:/dispatch_get url)
+       ? (equal[str] req.method "POST") (:/dispatch_post self url req.body now)
+       | ./reply (http_driver/response 405 "GET or POST required")
+     | http_foot/add_routes [(http_foot/route "/runs" plan)] http_foot/empty

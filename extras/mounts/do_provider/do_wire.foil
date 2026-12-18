@@ -1,0 +1,607 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/ops_core
+-* '/do_http
+
+ ' DigitalOcean Provider Foot (/io/do + /out/do).
+ '
+ ' Consumes atomic /<self>/out/do/* outbox cards (including boot_fact on
+ ' controller restart) and polls in-progress DO actions on a bounded ticker.
+ ' Executes direct HTTPS/JSON calls via native Fetch (enki op 83).
+ '
+ ' Security invariant: the DigitalOcean Bearer token is read ONLY from the
+ ' host-local 0600 file `io/do/token` into actor memory and is NEVER stored
+ ' in namespace records, outbox cards, diagnostics, or logs.
+
+ + do_wire
+   + tick
+     @ now_s=nat
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       do_wire/tick
+
+   + state
+     @ self=iota
+       parent=nat
+       token=str
+       pending_drops=row[path]
+       busy=bool
+       in_flight_scan=bool
+
+   + read_token_file
+     ' Read Bearer token from host-local file `io/do/token` (never in arena).
+     \ ignored=nat
+     ^ str
+     = path_s=str "io/do/token"
+       ;got       | Try ReadFile path_s
+     ? got
+       > {./err _} ""
+       > {./ok bytes=_} (bar/to_str bytes).trim_ascii
+
+   + ticker
+     ' Periodic wake actor (every 1s) for polling DO actions and
+     ' recovering pending operations after restart.
+     \ self=nat
+     ^ nat
+     = ;{* hello=_ caps=_} | Recv[nat] 0
+       foot                caps.at(0)
+     % go=nat 1
+     ; (Sleep 1)
+     = ;now_ns | Now 0
+       now_s   | div now_ns 1000000000
+     ; (SendCaps foot (do_wire/tick now_s) [0])
+     = ;{* keep=_ more=_} | Recv[nat] 0
+     ; (helm/close_caps more)
+     ? (eq keep 0) 0
+     | _ keep
+
+   + start_ticker
+     \ ignored=nat
+     ^ nat
+     = ;t | Spawn do_wire/ticker
+     ; (SendCaps t 0 [0])
+     t
+
+   + out_drops
+     \ self=iota out=axal[saga]
+     ^ row[path]
+     = base=path [self 'out 'do]
+     | out.tap.sift
+     \ {* rel=_ ver=_}
+     ? (eq rel.len 0) ./none
+     | ./some base.weld(rel)
+
+   + merge_drops
+     \ a=row[path] b=row[path]
+     ^ row[path]
+     | b.fold a
+     \ acc=row[path] p=path
+     ^ row[path]
+     ? (acc.any (\ x=path equal[path](x p))) acc
+     acc.snoc(p)
+
+   + do_fetch
+     \ method=str url=str token=str body=str
+     ^ do_http/http_outcome
+     = h_ct   (* (bar/from_str "Content-Type") (bar/from_str "application/json"))
+       h_acc  (* (bar/from_str "Accept") (bar/from_str "application/json"))
+       hdrs0  [h_ct h_acc]
+       hdrs
+         ? (gt token.len 0)
+           = auth | str/cat_all ["Bearer " token]
+           hdrs0.snoc((* (bar/from_str "Authorization") (bar/from_str auth)))
+         hdrs0
+       b_row  (? (eq body.len 0) row[nat]/empty [(bar/from_str body)])
+       req    (* (bar/from_str method) (bar/from_str url) hdrs b_row)
+       cfg    (* [10000] 25000 0 [1048576])
+       ;res   | Fetch req cfg
+     | do_http/classify_response res
+
+   + clip
+     \ s=str max_len=nat
+     ^ str
+     ? (le s.len max_len) s
+     | s.slice 0 max_len
+
+   + find_provider
+     \ id=str ps=row[ops_core/provider_rec]
+     ^ maybe[ops_core/provider_rec]
+     = hits ps.filter(\ p=ops_core/provider_rec equal[str](p.id id))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + find_host
+     \ id=str hs=row[ops_core/host_view]
+     ^ maybe[ops_core/host_view]
+     = hits hs.filter(\ h=ops_core/host_view equal[str](h.host_id id))
+     ? (eq hits.len 0) ./none
+     | ./some hits.at(0)
+
+   + op_poke
+     \ self=iota op_id=str m=myth
+     ^ {* p=path w=writ}
+     (* (ops_core/op_path self op_id) (writ/poke m))
+
+   + prov_poke
+     \ self=iota host_id=str m=myth
+     ^ {* p=path w=writ}
+     (* (ops_core/host_provider_path self host_id) (writ/poke m))
+
+   + rate_write
+     \ self=iota prov_id=str rate=do_http/rate_info err=str
+     ^ {* p=path w=writ}
+     = m | myth/sing '/rate_limit_rem (pails/n rate.remaining)
+       m m.put('/rate_limit_reset pails/n(rate.reset_ts))
+       m m.put('/last_error pails/t(err))
+     (* (ops_core/provider_path self prov_id) (writ/poke m))
+
+   ' --- Ambiguous Create Reconciliation ---
+   ' Queries paginated GET /droplets?tag_name=<intent_tag> before ever
+   ' deciding whether creation succeeded. Never blindly re-POSTs.
+
+   + reconcile_by_intent
+     \ api_base=str token=str intent_tag=str
+     ^ maybe[do_http/droplet_obs]
+     = url0 | str/cat_all [api_base "/droplets?tag_name=" intent_tag "&per_page=50"]
+     % page_url=str url0
+       hops=nat 0
+     ^ maybe[do_http/droplet_obs]
+     ? (or (eq page_url.len 0) (ge hops 5)) ./none
+     = ;out | :/do_fetch "GET" page_url token ""
+     ? out
+       > {./ok status=_ body=_ rate=_}
+         ? (do_http/parse_droplet_list body)
+           > {./err _} ./none
+           > {./ok lp=_}
+             ? (gt lp.droplets.len 0) (./some lp.droplets.at(0))
+             | _ lp.next_url hops.inc
+     ./none
+
+   ' --- Execute one actionable operation ---
+
+   + exec_provision_requested
+     \ self=iota cfg=ops_core/ops_config prov=ops_core/provider_rec
+       h=ops_core/host_view op=ops_core/op_rec token=str now_s=nat
+     ^ row[{* p=path w=writ}]
+     = ops_tag  | str/cat_all ["shrine-ops:" cfg.ops_short_id]
+       host_tag | str/cat_all ["shrine-host:" h.host_id]
+       tags     [cfg.env_tag ops_tag host_tag op.intent_tag]
+       name     | str/cat_all ["shrine-" h.host_id]
+       body
+         | do_http/build_create_body name h.desired.region h.desired.size
+           h.desired.image prov.ssh_key_ids tags op.user_data
+       url      | str/cat_all [prov.api_base "/droplets"]
+       ;tr      | Trace (str/cat_all ["DO POST /droplets name=" name " ud_len=" (nat/show op.user_data.len) " body_len=" (nat/show body.len)]) 0
+       ;res     | :/do_fetch "POST" url token body
+       att      op.attempt_count.inc
+     ? res
+       > {./ok status=_ rbody=_ rate=_}
+         ? (do_http/parse_droplet_response rbody)
+           > {./ok d=_}
+             = om | myth/sing '/state (pails/t "submitted")
+               om om.put('/provider_ref pails/t(d.external_id))
+               om om.put('/action_ref pails/t(d.action_id))
+               om om.put('/attempt_count pails/n(att))
+               om om.put('/next_poll_at pails/n(add(now_s 3)))
+               om om.put('/updated_at pails/n(now_s))
+               om om.put('/error_code pails/t(""))
+               om om.put('/error_detail pails/t(""))
+               pm | myth/sing '/external_id (pails/t d.external_id)
+               pm pm.put('/status pails/t(d.status))
+               pm pm.put('/ipv4_public pails/t(d.ipv4_public))
+               pm pm.put('/ipv4_private pails/t(d.ipv4_private))
+               pm pm.put('/last_observed_at pails/n(now_s))
+               pm pm.put('/raw_diag pails/t(:/clip(rbody 400)))
+               pm pm.put('/last_error pails/t(""))
+             [(:/op_poke self op.op_id om)
+              (:/prov_poke self h.host_id pm)
+              (:/rate_write self prov.id rate "")]
+           > {./err why=_}
+             = om | myth/sing '/state (pails/t "needs_attention")
+               om om.put('/error_code pails/t("malformed_provider_response"))
+               om om.put('/error_detail pails/t(:/clip(why 200)))
+               om om.put('/updated_at pails/n(now_s))
+             [(:/op_poke self op.op_id om)]
+       > {./rate_limited ra=_ rate=_}
+         = ;ent | Entropy 1
+           back | do_http/compute_backoff_s att ra ent
+           exhausted | ge att 8
+           st_s=str (? exhausted "failed" "requested")
+           om | myth/sing '/state (pails/t st_s)
+           om om.put('/attempt_count pails/n(att))
+           om om.put('/next_poll_at pails/n(add(now_s back)))
+           om om.put('/updated_at pails/n(now_s))
+           om om.put('/error_code pails/t("rate_limited_429"))
+           om om.put('/error_detail pails/t(str/cat_all(["retry_after=" (nat/show back) "s"])))
+         [(:/op_poke self op.op_id om)
+          (:/rate_write self prov.id rate "rate_limited_429")]
+       > {./ambiguous code=_ detail=_}
+         ' Ambiguous create: inspect provider inventory by unique intent tag
+         ' before deciding. Adopt if present; stop for reconciliation if absent.
+         = ;found | :/reconcile_by_intent prov.api_base token op.intent_tag
+         ? found
+           > {./some d=_}
+             = st_s=str (? (and (equal[str] d.status "active") (gt d.ipv4_public.len 0)) "provider_ready" "submitted")
+               om | myth/sing '/state (pails/t st_s)
+               om om.put('/provider_ref pails/t(d.external_id))
+               om om.put('/attempt_count pails/n(att))
+               om om.put('/next_poll_at pails/n(add(now_s 3)))
+               om om.put('/updated_at pails/n(now_s))
+               om om.put('/error_code pails/t("recovered_after_ambiguous"))
+               om om.put('/error_detail pails/t(code))
+               pm | myth/sing '/external_id (pails/t d.external_id)
+               pm pm.put('/status pails/t(d.status))
+               pm pm.put('/ipv4_public pails/t(d.ipv4_public))
+               pm pm.put('/ipv4_private pails/t(d.ipv4_private))
+               pm pm.put('/last_observed_at pails/n(now_s))
+             [(:/op_poke self op.op_id om) (:/prov_poke self h.host_id pm)]
+           > ./none
+             = om | myth/sing '/state (pails/t "needs_attention")
+               om om.put('/attempt_count pails/n(att))
+               om om.put('/updated_at pails/n(now_s))
+               om om.put('/error_code pails/t("ambiguous_create"))
+               om om.put('/error_detail pails/t(:/clip(str/cat_all([code ": " detail]) 240)))
+             [(:/op_poke self op.op_id om)]
+       > {./client_err st_c=_ detail=_}
+         = om | myth/sing '/state (pails/t "failed")
+           om om.put('/attempt_count pails/n(att))
+           om om.put('/updated_at pails/n(now_s))
+           om om.put('/error_code pails/t(str/cat_all(["http_" (nat/show st_c)])))
+           om om.put('/error_detail pails/t(:/clip(detail 240)))
+         [(:/op_poke self op.op_id om)]
+       > {./not_found detail=_}
+         = om | myth/sing '/state (pails/t "failed")
+           om om.put('/updated_at pails/n(now_s))
+           om om.put('/error_code pails/t("http_404"))
+           om om.put('/error_detail pails/t(:/clip(detail 240)))
+         [(:/op_poke self op.op_id om)]
+
+   + inspect_droplet_for_op
+     \ self=iota prov=ops_core/provider_rec host_id=str op=ops_core/op_rec
+       token=str now_s=nat
+     ^ row[{* p=path w=writ}]
+     = url  | str/cat_all [prov.api_base "/droplets/" op.provider_ref]
+       ;res | :/do_fetch "GET" url token ""
+       att  op.attempt_count.inc
+     ? res
+       > {./ok status=_ rbody=_ rate=_}
+         ? (do_http/parse_droplet_response rbody)
+           > {./ok d=_}
+             = ready | and (equal[str] d.status "active") (gt d.ipv4_public.len 0)
+               ;ent  | Entropy 1
+               back  | do_http/compute_backoff_s att 0 ent
+               t_out | ge att 25
+               st_s=str
+                 ? ready "provider_ready"
+                 ? t_out "failed"
+                 "submitted"
+               om | myth/sing '/state (pails/t st_s)
+               om om.put('/attempt_count pails/n(att))
+               om om.put('/next_poll_at pails/n(add(now_s back)))
+               om om.put('/updated_at pails/n(now_s))
+               om (? t_out om.put('/error_code pails/t("provider_timeout")) om)
+               pm | myth/sing '/external_id (pails/t d.external_id)
+               pm pm.put('/status pails/t(d.status))
+               pm pm.put('/ipv4_public pails/t(d.ipv4_public))
+               pm pm.put('/ipv4_private pails/t(d.ipv4_private))
+               pm pm.put('/last_observed_at pails/n(now_s))
+               pm pm.put('/raw_diag pails/t(:/clip(rbody 400)))
+             [(:/op_poke self op.op_id om)
+              (:/prov_poke self host_id pm)
+              (:/rate_write self prov.id rate "")]
+           > {./err _} row[{* p=path w=writ}]/empty
+       > {./rate_limited ra=_ rate=_}
+         = ;ent | Entropy 1
+           back | do_http/compute_backoff_s att ra ent
+           om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+           om   om.put('/attempt_count pails/n(att))
+           om   om.put('/updated_at pails/n(now_s))
+           om   om.put('/error_code pails/t("rate_limited_429"))
+         [(:/op_poke self op.op_id om)
+          (:/rate_write self prov.id rate "rate_limited_429")]
+     = ;ent | Entropy 1
+       back | do_http/compute_backoff_s att 0 ent
+       om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+       om   om.put('/attempt_count pails/n(att))
+       om   om.put('/updated_at pails/n(now_s))
+     [(:/op_poke self op.op_id om)]
+
+   + exec_poll_submitted
+     \ self=iota prov=ops_core/provider_rec op=ops_core/op_rec token=str
+       now_s=nat
+     ^ row[{* p=path w=writ}]
+     ? (eq op.action_ref.len 0)
+       | :/inspect_droplet_for_op self prov op.target_host_id op token now_s
+     = url  | str/cat_all [prov.api_base "/actions/" op.action_ref]
+       ;res | :/do_fetch "GET" url token ""
+       att  op.attempt_count.inc
+     ? res
+       > {./ok status=_ rbody=_ rate=_}
+         ? (do_http/parse_action_response rbody)
+           > {./ok act=_}
+             ? (equal[str] act.status "completed")
+               ? (equal[str] op.kind "reboot")
+                 = om | myth/sing '/state (pails/t "ready")
+                   om om.put('/updated_at pails/n(now_s))
+                   om om.put('/error_code pails/t(""))
+                 [(:/op_poke self op.op_id om)
+                  (:/rate_write self prov.id rate "")]
+               | :/inspect_droplet_for_op self prov op.target_host_id op token now_s
+             ? (equal[str] act.status "errored")
+               = om | myth/sing '/state (pails/t "failed")
+                 om om.put('/updated_at pails/n(now_s))
+                 om om.put('/error_code pails/t("provider_action_errored"))
+               [(:/op_poke self op.op_id om)]
+             = ;ent | Entropy 1
+               back | do_http/compute_backoff_s att 0 ent
+               t_out | ge att 25
+               st_s=str (? t_out "failed" "submitted")
+               om   | myth/sing '/state (pails/t st_s)
+               om   om.put('/attempt_count pails/n(att))
+               om   om.put('/next_poll_at pails/n(add(now_s back)))
+               om   om.put('/updated_at pails/n(now_s))
+               om   (? t_out om.put('/error_code pails/t("provider_timeout")) om)
+             [(:/op_poke self op.op_id om)
+              (:/rate_write self prov.id rate "")]
+           > {./err _} row[{* p=path w=writ}]/empty
+       > {./rate_limited ra=_ rate=_}
+         = ;ent | Entropy 1
+           back | do_http/compute_backoff_s att ra ent
+           om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+           om   om.put('/attempt_count pails/n(att))
+           om   om.put('/updated_at pails/n(now_s))
+           om   om.put('/error_code pails/t("rate_limited_429"))
+         [(:/op_poke self op.op_id om)
+          (:/rate_write self prov.id rate "rate_limited_429")]
+     = ;ent | Entropy 1
+       back | do_http/compute_backoff_s att 0 ent
+       om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+       om   om.put('/attempt_count pails/n(att))
+       om   om.put('/updated_at pails/n(now_s))
+     [(:/op_poke self op.op_id om)]
+
+   + exec_reboot_requested
+     \ self=iota prov=ops_core/provider_rec op=ops_core/op_rec token=str
+       now_s=nat
+     ^ row[{* p=path w=writ}]
+     = url  | str/cat_all [prov.api_base "/droplets/" op.provider_ref "/actions"]
+       body do_http/build_reboot_body
+       ;res | :/do_fetch "POST" url token body
+       att  op.attempt_count.inc
+     ? res
+       > {./ok status=_ rbody=_ rate=_}
+         ? (do_http/parse_action_response rbody)
+           > {./ok act=_}
+             = om | myth/sing '/state (pails/t "submitted")
+               om om.put('/action_ref pails/t(act.action_id))
+               om om.put('/attempt_count pails/n(att))
+               om om.put('/next_poll_at pails/n(add(now_s 3)))
+               om om.put('/updated_at pails/n(now_s))
+             [(:/op_poke self op.op_id om)
+              (:/rate_write self prov.id rate "")]
+           > {./err why=_}
+             = om | myth/sing '/state (pails/t "failed")
+               om om.put('/error_code pails/t("malformed_action_response"))
+               om om.put('/error_detail pails/t(:/clip(why 200)))
+               om om.put('/updated_at pails/n(now_s))
+             [(:/op_poke self op.op_id om)]
+       > {./rate_limited ra=_ rate=_}
+         = ;ent | Entropy 1
+           back | do_http/compute_backoff_s att ra ent
+           om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+           om   om.put('/attempt_count pails/n(att))
+           om   om.put('/error_code pails/t("rate_limited_429"))
+         [(:/op_poke self op.op_id om)
+          (:/rate_write self prov.id rate "rate_limited_429")]
+     = om | myth/sing '/state (pails/t "failed")
+       om om.put('/error_code pails/t("reboot_failed"))
+       om om.put('/updated_at pails/n(now_s))
+     [(:/op_poke self op.op_id om)]
+
+   + exec_decommission_requested
+     ' Verify ownership tags BEFORE issuing DELETE so foreign resources
+     ' can never be destroyed.
+     \ self=iota cfg=ops_core/ops_config prov=ops_core/provider_rec
+       op=ops_core/op_rec token=str now_s=nat
+     ^ row[{* p=path w=writ}]
+     = url   | str/cat_all [prov.api_base "/droplets/" op.provider_ref]
+       ;insp | :/do_fetch "GET" url token ""
+       ops_t | str/cat_all ["shrine-ops:" cfg.ops_short_id]
+       hst_t | str/cat_all ["shrine-host:" op.target_host_id]
+     ? insp
+       > {./not_found _}
+         = om | myth/sing '/state (pails/t "ready")
+           om om.put('/updated_at pails/n(now_s))
+           om om.put('/error_code pails/t("already_gone"))
+           dm | myth/sing '/lifecycle (pails/t "decommissioned")
+           pm | myth/sing '/status (pails/t "deleted")
+           pm pm.put('/last_observed_at pails/n(now_s))
+         [(:/op_poke self op.op_id om)
+          (* (ops_core/host_desired_path self op.target_host_id) (writ/poke dm))
+          (:/prov_poke self op.target_host_id pm)]
+       > {./ok status=_ rbody=_ rate=_}
+         ? (do_http/parse_droplet_response rbody)
+           > {./ok d=_}
+             ? (not (do_http/verify_ownership_tags d.tags ops_t hst_t))
+               = om | myth/sing '/state (pails/t "failed")
+                 om om.put('/updated_at pails/n(now_s))
+                 om om.put('/error_code pails/t("refused_foreign_resource"))
+                 om om.put('/error_detail pails/t("droplet lacks expected shrine ownership tags"))
+               [(:/op_poke self op.op_id om)]
+             = ;del | :/do_fetch "DELETE" url token ""
+             ? del
+               > {./ok _ _ _}
+                 = om | myth/sing '/state (pails/t "ready")
+                   om om.put('/updated_at pails/n(now_s))
+                   om om.put('/error_code pails/t(""))
+                   dm | myth/sing '/lifecycle (pails/t "decommissioned")
+                   pm | myth/sing '/status (pails/t "deleted")
+                   pm pm.put('/last_observed_at pails/n(now_s))
+                 [(:/op_poke self op.op_id om)
+                  (* (ops_core/host_desired_path self op.target_host_id) (writ/poke dm))
+                  (:/prov_poke self op.target_host_id pm)]
+               > {./not_found _}
+                 = om | myth/sing '/state (pails/t "ready")
+                   om om.put('/updated_at pails/n(now_s))
+                   dm | myth/sing '/lifecycle (pails/t "decommissioned")
+                   pm | myth/sing '/status (pails/t "deleted")
+                 [(:/op_poke self op.op_id om)
+                  (* (ops_core/host_desired_path self op.target_host_id) (writ/poke dm))
+                  (:/prov_poke self op.target_host_id pm)]
+               > {./rate_limited ra=_ drate=_}
+                 = ;ent | Entropy 1
+                   back | do_http/compute_backoff_s op.attempt_count.inc ra ent
+                   om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+                   om   om.put('/error_code pails/t("rate_limited_429"))
+                 [(:/op_poke self op.op_id om)
+                  (:/rate_write self prov.id drate "rate_limited_429")]
+             = om | myth/sing '/state (pails/t "needs_attention")
+               om om.put('/error_code pails/t("delete_ambiguous"))
+               om om.put('/updated_at pails/n(now_s))
+             [(:/op_poke self op.op_id om)]
+           > {./err _}
+             = om | myth/sing '/state (pails/t "failed")
+               om om.put('/error_code pails/t("malformed_inspect_response"))
+             [(:/op_poke self op.op_id om)]
+       > {./rate_limited ra=_ rate=_}
+         = ;ent | Entropy 1
+           back | do_http/compute_backoff_s op.attempt_count.inc ra ent
+           om   | myth/sing '/next_poll_at (pails/n (add now_s back))
+           om   om.put('/error_code pails/t("rate_limited_429"))
+         [(:/op_poke self op.op_id om)
+          (:/rate_write self prov.id rate "rate_limited_429")]
+     = om | myth/sing '/state (pails/t "needs_attention")
+       om om.put('/error_code pails/t("inspect_before_delete_failed"))
+       om om.put('/updated_at pails/n(now_s))
+     [(:/op_poke self op.op_id om)]
+
+   + process_one_op
+     \ snap=ops_core/ops_snapshot op=ops_core/op_rec token=str now_s=nat
+     ^ row[{* p=path w=writ}]
+     > {./some prov=_} (:/find_provider op.provider_id snap.providers)
+       row[{* p=path w=writ}]/empty
+     ? (not prov.enabled) row[{* p=path w=writ}]/empty
+     ? (and (equal[str] op.kind "provision") (equal[str] op.state "requested"))
+       > {./some h=_} (:/find_host op.target_host_id snap.hosts)
+         row[{* p=path w=writ}]/empty
+       | :/exec_provision_requested snap.self snap.config prov h op token now_s
+     ? (and (or (equal[str] op.kind "provision") (equal[str] op.kind "reboot")) (equal[str] op.state "submitted"))
+       | :/exec_poll_submitted snap.self prov op token now_s
+     ? (and (equal[str] op.kind "reboot") (equal[str] op.state "requested"))
+       | :/exec_reboot_requested snap.self prov op token now_s
+     ? (and (equal[str] op.kind "decommission") (equal[str] op.state "requested"))
+       | :/exec_decommission_requested snap.self snap.config prov op token now_s
+     row[{* p=path w=writ}]/empty
+
+   + pick_due_op
+     \ ops=row[ops_core/op_rec] now_s=nat
+     ^ maybe[ops_core/op_rec]
+     = due
+       | ops.filter
+       \ op=ops_core/op_rec
+       ^ bool
+       = active | or (equal[str] op.state "requested") (equal[str] op.state "submitted")
+       | and active (ge now_s op.next_poll_at)
+     ? (eq due.len 0) ./none
+     | ./some due.at(0)
+
+   + commit_step
+     \ parent=nat drops=row[path] writes=row[{* p=path w=writ}]
+     ^ bool
+     ? (and (eq drops.len 0) (eq writes.len 0)) ./false
+     = cmd=foot_command
+       (? (gt drops.len 0) (foot_command/retire drops writes) (task/vines writes))
+       query | feet/query/commit ./none [cmd]
+     ; (Send parent (feet/request '/do/commit query))
+     ./true
+
+   + on_snapshot
+     \ world=namespace st=do_wire/state
+     ^ do_wire/state
+     = ;now_ns | Now 0
+       now_s   | div now_ns 1000000000
+       snap    | ops_core/read_snapshot world
+       ;token  (? (gt st.token.len 0) st.token (:/read_token_file 0))
+       st1     st.set_token(token).set_in_flight_scan(./false)
+     = ;writes
+       ? (:/pick_due_op snap.operations now_s)
+         > {./some op=_} (:/process_one_op snap op token now_s)
+         > ./none row[{* p=path w=writ}]/empty
+     = ;sent | :/commit_step st1.parent st1.pending_drops writes
+     st1.set_busy(sent).set_pending_drops(row[path]/empty)
+
+   + trigger_scan
+     \ st=do_wire/state
+     ^ do_wire/state
+     ? (or st.busy st.in_flight_scan) st
+     ; (Send st.parent (feet/request '/do/scan ./snapshot))
+     st.set_in_flight_scan(./true)
+
+   + loop
+     \ initial=do_wire/state
+     ^ nat
+     % st=do_wire/state initial
+     = ;{* msg=_ caps=_} | Recv[do_wire/task] 0
+     = is_tick
+       ? msg
+         > t=do_wire/tick ./true
+       ./false
+     ; (? is_tick 0 (helm/close_caps caps))
+     ? msg
+       > {feet/fact revision=_ binding=_ out=_}
+         = drops | :/out_drops st.self out
+           st1   st.set_pending_drops(:/merge_drops(st.pending_drops drops))
+           ;st2  | :/trigger_scan st1
+         | _ st2
+       > t=do_wire/tick
+         ; (? (gt caps.len 0) (Send caps.at(0) 1) 0)
+         ; (helm/close_caps caps)
+         = ;st1 | :/trigger_scan st
+         | _ st1
+       > reply=feet/reply
+         ? reply.body
+           > snap=feet/result/snapshot
+             = ;st1 | :/on_snapshot snap.state st
+             | _ st1
+           > done=feet/result/committed
+             = st1 st.set_busy(./false)
+               ;st2 (? (gt st1.pending_drops.len 0) (:/trigger_scan st1) st1)
+             | _ st2
+         = st1 st.set_busy(./false)
+         | _ st1
+     | _ st
+
+   + run
+     \ init=feet/init self=nat
+     ^ nat
+     = world_self init.home.at(0)
+       ;tok       (:/read_token_file 0)
+       ;tk        (:/start_ticker 0)
+     ; (Trace "DO provider foot active" 0)
+     = st0  | do_wire/state world_self init.parent tok row[path]/empty ./false ./false
+       ;st1 | :/trigger_scan st0
+     | :/loop st1
+
+   + accepted
+     \ reply=any
+     ^ bool
+     ? reply
+       > ack=helm/startup/ack (not ack.err.is_some)
+     ./false
+
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home | ops_core/do_home_path self
+       reg  | helm/startup/register home do_wire/run
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? (not (:/accepted reply))
+       | error (pails/t "DO provider foot registration failed")
+     0

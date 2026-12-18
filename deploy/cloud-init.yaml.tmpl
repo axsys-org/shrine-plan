@@ -1,0 +1,145 @@
+#cloud-config
+# Shrine minimal fail-fast bootstrap for stock Ubuntu 24.04 LTS x86_64.
+# SECURITY INVARIANT: Never place persistent DigitalOcean API tokens or
+# controller private keys in cloud-init user-data (readable via DO metadata).
+__EXTRA_SSH_KEYS_YAML__package_update: true
+packages:
+  - curl
+  - zstd
+  - ca-certificates
+  - python3
+  - openssl
+  - ufw
+  - iptables
+
+write_files:
+  - path: /usr/local/sbin/shrine-bootstrap.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      exec > >(tee -a /var/log/shrine-bootstrap.log) 2>&1
+
+      ROLE="__ROLE__"
+      HOST_ID="__HOST_ID__"
+      RELEASE_URL="__RELEASE_URL__"
+      RELEASE_SHA256="__RELEASE_SHA256__"
+      RELEASE_PUBKEY_B64="__RELEASE_PUBKEY_B64__"
+      MOUNTS_JSON='__MOUNTS_JSON__'
+      MESA_PORT="__MESA_PORT__"
+      HTTP_PORT="__HTTP_PORT__"
+      ENROL_JSON='__ENROL_JSON__'
+      START_NOW="__START_IMMEDIATELY__"
+
+      echo "[shrine-bootstrap] role=$ROLE host_id=$HOST_ID sha256=$RELEASE_SHA256"
+
+      # 1. Create unprivileged shrine system user and directory layout.
+      if ! id -u shrine >/dev/null 2>&1; then
+        useradd --system --home /var/lib/shrine --shell /usr/sbin/nologin shrine
+      fi
+      mkdir -p /opt/shrine /etc/shrine/secrets /var/lib/shrine/host /var/lib/shrine/instances
+      chown -R shrine:shrine /var/lib/shrine /etc/shrine/secrets
+      chmod 0750 /var/lib/shrine /etc/shrine/secrets
+
+      # 2. Firewall: allow ONLY SSH (22/tcp) and Mesa UDP; deny external HTTP/MCP.
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw allow 22/tcp
+      ufw allow "${MESA_PORT}/udp"
+      ufw --force enable
+
+      # 3. Restrict link-local metadata (169.254.169.254) to root only.
+      iptables -C OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT 2>/dev/null || \
+        iptables -I OUTPUT 1 -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT
+
+      # 4. Download & verify pinned release archive.
+      ARCHIVE="/tmp/shrine-release-${RELEASE_SHA256}.tar.zst"
+      curl --fail --silent --show-error --location --retry 3 --output "$ARCHIVE" "$RELEASE_URL"
+      PUBKEY_ARG=""
+      if [ -n "$RELEASE_PUBKEY_B64" ]; then
+        printf '%s' "$RELEASE_PUBKEY_B64" | base64 -d > /etc/shrine/release.pub.pem
+        chmod 0644 /etc/shrine/release.pub.pem
+        PUBKEY_ARG="--pubkey /etc/shrine/release.pub.pem"
+      fi
+
+      TMP_INSTALL="/tmp/shrine-extract-$$"
+      mkdir -p "$TMP_INSTALL"
+      zstd -d -c "$ARCHIVE" | tar -xf - -C "$TMP_INSTALL" install.sh
+      bash "$TMP_INSTALL/install.sh" --archive "$ARCHIVE" --sha256 "$RELEASE_SHA256" $PUBKEY_ARG
+      rm -rf "$TMP_INSTALL" "$ARCHIVE"
+
+      # 5. Durable host Ed25519 identity (idempotent -- never overwrite).
+      if [ ! -f /var/lib/shrine/host/host.key ]; then
+        openssl genpkey -algorithm ED25519 -out /var/lib/shrine/host/host.key
+        openssl pkey -in /var/lib/shrine/host/host.key -pubout -out /var/lib/shrine/host/host.pub
+        chown shrine:shrine /var/lib/shrine/host/host.key /var/lib/shrine/host/host.pub
+        chmod 0600 /var/lib/shrine/host/host.key
+        chmod 0644 /var/lib/shrine/host/host.pub
+      fi
+
+      # 6. Mint durable Shrine Mesa key & node ID (idempotent -- never overwrite).
+      NODE_FILE="/var/lib/shrine/host/node.txt"
+      if [ -f "$NODE_FILE" ]; then
+        NODE_ID="$(cat "$NODE_FILE")"
+      else
+        TMP_RING="/var/lib/shrine/host/initial.ring"
+        NODE_ID="$(su -s /bin/sh shrine -c "/opt/shrine/current/bin/shrine-mint '$TMP_RING'")"
+        mkdir -p "/var/lib/shrine/instances/${NODE_ID}/mesa"
+        mv "$TMP_RING" "/var/lib/shrine/instances/${NODE_ID}/mesa/ring"
+        chmod 0600 "/var/lib/shrine/instances/${NODE_ID}/mesa/ring"
+        printf '%s\n' "$NODE_ID" > "$NODE_FILE"
+        chown -R shrine:shrine "/var/lib/shrine/instances/${NODE_ID}" "$NODE_FILE"
+      fi
+
+      # 7. Write worker enrolment file (if worker role) with host Ed25519 raw seed.
+      ENROL_PATH=""
+      if [ "$ROLE" = "worker" ] && [ -n "$ENROL_JSON" ] && [ "$ENROL_JSON" != "{}" ]; then
+        ENROL_PATH="/var/lib/shrine/instances/${NODE_ID}/enrol.json"
+        if [ ! -f "$ENROL_PATH" ] && [ ! -f "/var/lib/shrine/instances/${NODE_ID}/world.json" ]; then
+          python3 - "$ENROL_PATH" "$ENROL_JSON" <<'PY'
+      import json, os, subprocess, sys
+      out_path, raw = sys.argv[1], sys.argv[2]
+      doc = json.loads(raw)
+      # Extract 32-byte raw Ed25519 seed from PKCS#8 PEM via openssl asn1parse/der tail
+      der = subprocess.check_output(['openssl', 'pkey', '-in', '/var/lib/shrine/host/host.key', '-outform', 'DER'])
+      doc['host_seed_hex'] = der[-32:].hex()
+      fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+      with os.fdopen(fd, 'w') as f:
+          json.dump(doc, f)
+      PY
+          chown shrine:shrine "$ENROL_PATH"
+        fi
+      fi
+
+      # 8. Write /etc/shrine/host.json (idempotent).
+      python3 - "$HOST_ID" "$ROLE" "$NODE_ID" "$HTTP_PORT" "$MESA_PORT" "$MOUNTS_JSON" "$ENROL_PATH" <<'PY'
+      import json, sys
+      host_id, role, node, http_port, mesa_port, mounts_raw, enrol_path = sys.argv[1:]
+      cfg = {
+          'host_id': host_id,
+          'role': role,
+          'node': node,
+          'http_port': int(http_port),
+          'mesa_port': int(mesa_port),
+          'mesa_host': 'auto',
+          'mounts': json.loads(mounts_raw),
+          'compiler': 'P1',
+          'state_dir': '/var/lib/shrine',
+          'do_token_file': '/etc/shrine/secrets/do-token' if role == 'ops' else '',
+          'enrol_file': enrol_path,
+      }
+      with open('/etc/shrine/host.json', 'w') as f:
+          json.dump(cfg, f, indent=2, sort_keys=True)
+          f.write('\n')
+      PY
+      chmod 0644 /etc/shrine/host.json
+
+      # 9. Enable systemd supervision (and start immediately for worker hosts).
+      systemctl enable "shrine@${ROLE}.service"
+      if [ "$START_NOW" = "true" ]; then
+        systemctl start "shrine@${ROLE}.service"
+      fi
+      echo "[shrine-bootstrap] complete node=$NODE_ID role=$ROLE"
+
+runcmd:
+  - /usr/local/sbin/shrine-bootstrap.sh
