@@ -1,0 +1,230 @@
+~~ next
+-* '/stdlib/runtime/helm
+
+ ' --- http_out_foot ---
+ ' Generic dumb-pipe outbound HTTP foot registered at /<self>/io/http_out.
+ ' Hands emit outbox cards to ['out 'http_out ...] carrying request data
+ ' and an optional credential name (never a secret). Credentials live
+ ' strictly in the foot's startup actor closure. Results commit back
+ ' atomically alongside outbox retirement via foot_command/retire.
+
+ + http_out_foot
+   + cred
+     ' Host-supplied credential held only in actor memory.
+     @ name=str bearer=str allow_prefix=str
+
+   + parse_cred
+     ' Parse "name=bearer" or "name=bearer@https://allowed.prefix/".
+     \ raw=str
+     ^ maybe[http_out_foot/cred]
+     < eq_i=_ (str/find "=" raw)
+     ? (eq eq_i 0) ./none
+     = name raw.slice(0 eq_i)
+       rest raw.slice(eq_i.inc (sub raw.len eq_i.inc))
+     ? (str/find "@" rest)
+       > {./some at_i=_}
+         = bearer rest.slice(0 at_i)
+           pfx    rest.slice(at_i.inc (sub rest.len at_i.inc))
+         | ./some (:/cred name bearer pfx)
+       > ./none (./some (:/cred name rest ""))
+
+   + parse_creds
+     \ args=row[str]
+     ^ row[http_out_foot/cred]
+     | args.sift :/parse_cred
+
+   + req
+     @ card_path=path
+       method=str
+       url=str
+       body=str
+       content_type=str
+       credential=str
+       deadline_ms=nat
+       reply_to=path
+       reply_op=maybe[path]
+
+   + resp
+     @ ok=bool status=nat body=str err=str
+
+   + done_msg
+     @ card_path=path
+       reply_to=path
+       reply_op=maybe[path]
+       result=http_out_foot/resp
+
+   + task
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+       http_out_foot/done_msg
+
+   + has_prefix
+     \ prefix=str text=str
+     ^ bool
+     ? (eq prefix.len 0) ./true
+     ? (lt text.len prefix.len) ./false
+     | equal[str] (text.slice 0 prefix.len) prefix
+
+   + find_cred
+     \ creds=row[http_out_foot/cred] name=str url=str
+     ^ either[str maybe[str]]
+     ? (eq name.len 0) (./ok ./none)
+     = hits creds.keep(\ c=:/cred equal[str](c.name name))
+     ? (eq hits.len 0) (./err "unknown credential")
+     = c hits.at(0)
+     ? (not (:/has_prefix c.allow_prefix url))
+       | ./err "credential url not permitted"
+     | ./ok (./some c.bearer)
+
+   + parse_req
+     \ card_path=path payload=myth
+     ^ maybe[http_out_foot/req]
+     = url payload.txt_at('/url)
+     ? (eq url.len 0) ./none
+     > {./some reply_to=_} (payload.path_at '/reply_to) ./none
+     = m0      payload.txt_at('/method)
+       mth=str (? (eq m0.len 0) "GET" m0)
+       bdy payload.txt_at('/body)
+       ct  payload.txt_at('/content_type)
+       crd payload.txt_at('/credential)
+       dl0 payload.nat_at('/deadline_ms 0)
+       dl  (? (eq dl0 0) 30000 dl0)
+       op  payload.path_at('/reply_op)
+     | ./some (:/req card_path mth url bdy ct crd dl reply_to op)
+
+   + resp_card
+     \ r=http_out_foot/resp
+     ^ myth
+     = m0 | myth/sing '/ok (pails/b r.ok)
+       m1 m0.put('/status pails/n(r.status)).put('/body pails/t(r.body))
+     ? (eq r.err.len 0) m1
+     m1.put('/err pails/t(r.err))
+
+   + perform
+     \ creds=row[http_out_foot/cred] rq=http_out_foot/req
+     ^ http_out_foot/resp
+     ? (:/find_cred creds rq.credential rq.url)
+       > {./err why=_} (:/resp ./false 0 "" why)
+       > {./ok tok=_}
+         = h0=row[{* nat nat}]
+             (? (eq rq.content_type.len 0)
+               row[{* nat nat}]/empty
+               [(* (bar/from_str "Content-Type")
+                  (bar/from_str rq.content_type))])
+           h1
+             ? tok
+               > {./some b=_}
+                 = hdr (str/cat_all ["Bearer " b])
+                 h0.snoc((* (bar/from_str "Authorization")
+                            (bar/from_str hdr)))
+               > ./none h0
+           b_arg=row[nat]
+             (? (eq rq.body.len 0) row[nat]/empty
+               [(bar/from_str rq.body)])
+           req_val
+             (* (bar/from_str rq.method) (bar/from_str rq.url) h1 b_arg)
+           cfg_val (* [5000] rq.deadline_ms 0 [1048576])
+           ;res    (Fetch req_val cfg_val)
+         ? res
+           > {./err code=_}
+             = msg | str/cat_all ["HTTP transport error " (nat/show code)]
+             | :/resp ./false 0 "" msg
+           > {./ok ans=_}
+             = {* status=_ _ _ bytes=_} ans
+             | :/resp ./true status (bar/to_str bytes) ""
+
+   + worker
+     \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
+       rq=http_out_foot/req self=nat
+     ^ nat
+     = ;{* _ caps=_} | Recv[nat] 0
+       foot          caps.at(0)
+       err_resp      | :/resp ./false 0 "" "HTTP worker failed"
+       ;resp         (Try run_req rq).fall(err_resp)
+       msg           | :/done_msg rq.card_path rq.reply_to rq.reply_op resp
+     ; (Try (\ x=nat (Send foot msg)) 0)
+     | CloseHandle foot
+
+   + launch_new
+     \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
+       parent=nat self=iota out=axal[saga] st0=outbox_foot/state
+     ^ outbox_foot/state
+     = items | outbox_foot/extract self 'http_out out
+     | items.fold st0
+     \ ;st=outbox_foot/state {* p=_ c=_}
+     ^ outbox_foot/state
+     ? (outbox_foot/seen p st) st
+     ? (:/parse_req p c.payload)
+       > ./none (outbox_foot/drop_card parent 'http_out p st)
+       > {./some rq=_}
+         = ;w | Spawn (:/worker run_req rq)
+         ; (SendCaps w 0 [0])
+         ; (CloseHandle w)
+         | outbox_foot/track p st
+
+   + continue
+     ' Live loop entrypoint preserved across runtime_reload/foot handoff.
+     \ creds=row[http_out_foot/cred]
+       custom=maybe[{\ http_out_foot/req ^ http_out_foot/resp}]
+       init=feet/init
+       st0=outbox_foot/state
+       self=nat
+     ^ nat
+     = world   init.home.at(0)
+       run_req custom.fall((:/perform creds))
+     % st=outbox_foot/state st0
+     ^ nat
+     = ;{* msg=_ caps=_} | Recv[http_out_foot/task] 0
+     ; (helm/close_caps caps)
+     ? msg
+       > {feet/fact _ _ out=_}
+         = ;next | :/launch_new run_req init.parent world out st
+         | _ next
+       > done=http_out_foot/done_msg
+         = card  | :/resp_card done.result
+           ;next | outbox_foot/retire_reply init.parent 'http_out
+                   done.card_path done.reply_to done.reply_op card st
+         | _ next
+       > reply=feet/reply
+         = ;next | outbox_foot/handle_reply init.parent 'http_out reply st
+         | _ next
+       > swapped=runtime_reload/foot
+         swapped..resume((* creds custom init st self))
+       > i=feet/init (_ st)
+
+   + run_with
+     \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
+       init=feet/init self=nat
+     ^ nat
+     | :/continue row[http_out_foot/cred]/empty (./some run_req) init
+       outbox_foot/empty_state self
+
+   + run
+     \ creds=row[http_out_foot/cred] init=feet/init self=nat
+     ^ nat
+     | :/continue creds ./none init outbox_foot/empty_state self
+
+   + start_with
+     \ run_req={\ http_out_foot/req ^ http_out_foot/resp}
+       server=nat self=iota
+     ^ nat
+     = home=path [self 'io 'http_out]
+       reg       | helm/startup/register home (:/run_with run_req)
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? reply.err.is_some (error (pails/t "http_out_foot registration failed"))
+     0
+
+   + start
+     \ creds=row[http_out_foot/cred] server=nat self=iota
+     ^ nat
+     = home=path [self 'io 'http_out]
+       reg       | helm/startup/register home (:/run creds)
+     ; (SendCaps server reg [0])
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     ? reply.err.is_some (error (pails/t "http_out_foot registration failed"))
+     0

@@ -57,143 +57,148 @@ def main():
         'def scan(root, bag):\n'
         '    if (root / "scan-failure").exists():\n'
         '        raise OSError("Probe scan unavailable")\n')
-    (mount / 'main.foil').write_text(r'''- stdlib/runtime
-+ probe
-  + reject_publication
-    ^ bool
-    .false
-  + count
-    \ key=iota state=namespace
-    ^ nat
-    | (sovereign_peek_value [state.self 'user key] state).fil.fall(myth/new).nat_at('/value 0)
-  + bump
-    \ key=iota state=namespace
-    ^ either[pail namespace]
-    ? (grove_install/change [state.self 'user key]
-        (writ/make (myth/sing '/value (pails/n (probe/count key state).inc))) state)
-     > (./err why) (./err (pails/q why))
-     > (./ok next) (./ok next)
-  + publish
-    \ home=path manifest=str state=namespace
-    ^ either[str namespace]
-    > (./ok next) (probe/bump 'publications state) (./err "Cannot record publication")
-    ? probe/reject_publication (./err "Publication hook rejected candidate")
-    | ./ok next
-  + activate
-    \ state=namespace
-    ^ either[pail namespace]
-    ? !(eq (probe/count 'publications state) 1) (./err (pails/t "Publication must precede activation"))
-    | probe/bump 'activations state
-  + install
-    \ home=path state=namespace
-    ^ either[pail namespace]
-    ? !(eq (probe/count 'activations state) 1) (./err (pails/t "Activation must run exactly once before installation"))
-    | probe/bump 'installations state
-  + hooks
-    \ state=namespace
-    ^ [nat str]
-    = keys=row[iota] ['publications 'activations 'installations]
-    [200 (str/join ":" keys.map((\ key=iota (probe/count key state).show)))]
-  + services
-    \ state=namespace
-    ^ [nat str]
-    > (./some service) (compiler_services/get state) [500 "Missing compiler services"]
-    ? (maybe/is_some (sovereign_peek_value [state.self 'weft 'goo_documentation_reader] state).fil)
-      [500 "Headless boot installed documentation adapter"]
-    ? (maybe/is_some (sovereign_peek_value (goo_value/compiler_path state.self) state).fil)
-      [500 "Headless boot installed value adapter"]
-    = target=path [state.self 'lib 'apps 'probe 'main 'probe 'reject_publication]
-      card (sovereign_peek_value target state).fil.fall(myth/new)
-    > (./some image) (compiler_services/artifact service.slots card) [500 "Missing probe artifact"]
-    = inspect service.inspect
-      evaluate service.evaluate
-    > (./some metadata) (inspect image target) [500 "Missing definition metadata"]
-    = [source kind] metadata
-    ? !(and source.len kind.len) [500 "Empty definition metadata"]
-    ? (maybe/is_some (inspect image [state.self 'missing])) [500 "Unknown definition inspected"]
-    ? !(either/is_err (evaluate .none "undefined_compiler_service_test_name")) [500 "Invalid expression accepted"]
-    > (./ok value) (evaluate (./some image) "(pails/b probe/reject_publication)") [500 "Artifact evaluation failed"]
-    ? !(equal value (pails/b .false)) [500 "Wrong artifact evaluation"]
-    > (./ok value) (evaluate .none "(pails/n read_fuel)") [500 "Default evaluation failed"]
-    > number=pails/n value [500 "Wrong default evaluation type"]
-    [200 number.n.show]
-  + read
-    \ target=path version=nat state=namespace
-    ^ [nat str]
-    > (./known tree) (sovereign_value .x version target state) [404 "missing"]
-    [200 (tree.fil.fall(myth/new).nat_at(['value] 0)).show]
-  + typed
-    \ target=path version=nat state=namespace
-    ^ [nat str]
-    > (./known tree) (sovereign_value .x version target state) [404 "missing"]
-    > (./some record) tree.fil [500 "missing record"]
-    > (./some text) record.get('/json) [500 "missing json"]
-    > value=json/str text [500 "json identity changed"]
-    > (./some finding) record.get('/lint) [500 "missing lint"]
-    > diag=lint/diag finding [500 "lint identity changed"]
-    > (./some template_value) record.get('/template) [500 "missing template"]
-    > template=grove_template template_value [500 "template identity changed"]
-    ? !(eq template.version 1) [500 "template value changed"]
-    > (./some route_value) record.get('/route) [500 "missing route"]
-    > route=goo/route route_value [500 "route identity changed"]
-    ? !(equal route.name "kept") [500 "route value changed"]
-    > (./some lore_value) record.get('/lore) [500 "missing compiler lore"]
-    > doc=lore lore_value [500 "lore identity changed"]
-    ? !(equal doc.head "kept") [500 "compiler lore value changed"]
-    [200 value.s.cat(diag.message)]
-  + hand
-    ^ command_hand/grant
-    | command_hand/grant
-      \ input=pail state=namespace
-      > number=pails/n input [state 400 "Expected number"]
-      = target=path [state.self 'user 'hand_value]
-      > (./ok first) (grove_install/change target
-          (writ/make (myth/sing '/value number)) state)
-        [state 409 "First write failed"]
-      = value (sovereign_peek_value target first).fil.fall(myth/new)
-        next_number value.nat_at('/value 0).inc
-      > (./ok next) (grove_install/change target
-          (writ/poke (myth/sing '/value (pails/n next_number))) first)
-        [state 409 "Second write failed"]
-      [next 200 (str/cat_all [next_number.show ":" read_fuel.show])]
-  + http
-    \ files=row[[str nat]] state=namespace
-    ^ http_foot/config
-    = target=path [state.self 'user 'kept]
-      route
-        \ request=http_foot/request now=nat
-        ^ http_foot/action
-        ? (equal request.target "/probe/services")
-          | http_foot/json_snapshot probe/services
-        ? (equal request.target "/probe/hooks")
-          | http_foot/json_snapshot probe/hooks
-        ? (equal request.target "/probe/hand")
-          | ./invoke '/apps/probe/main/probe/hand
-            (pails/n (nat/parse request.body).fall(0))
-        ? (equal request.target "/probe/hand-read")
-          | http_foot/json_snapshot (probe/read [state.self 'user 'hand_value] 0)
-        ? (equal request.method "POST")
-          = record (myth/sing '/value (pd (nat/parse request.body).fall(0)))
-            record record.put('/json (json/str "json"))
-            record record.put('/lint (lint/diag rex/zero_span "rule" "warning" "lint"))
-            record record.put('/template (grove_template 1 []))
-            record record.put('/route (goo/route "kept" [] []))
-            record record.put('/lore (lore "kept" [] []))
-          | ./commit .none [(task/vine target (writ/make record))]
-            (\ reply=feet/result/committed
-             ^ http_foot/action
-             | ./reply (http_driver/response (? reply.err.is_some 409 200) "written"))
-        ? (equal request.target "/probe/typed")
-          | http_foot/json_snapshot (probe/typed target 0)
-        ? (equal request.target "/probe/typed-history")
-          | http_foot/json_snapshot (probe/typed target 1)
-        ? (equal request.target "/probe/fuel")
-          | ./reply (http_driver/response 200 read_fuel.show)
-        | http_foot/json_snapshot (probe/read target (? (equal request.target "/probe/history") 1 0))
-    | http_foot/add_routes [(http_foot/route "/probe" route)] http_foot/empty
+    (mount / 'main.foil').write_text(r'''~~ next
+-* '/stdlib/runtime
+
+ + probe
+   + reject_publication
+     ^ bool
+     ./false
+   + count
+     \ key=iota state=namespace
+     ^ nat
+     | (sovereign_peek_value [state.self 'user key] state).fil.fall(myth/new).nat_at('/value 0)
+   + bump
+     \ key=iota state=namespace
+     ^ either[pail namespace]
+     ? (grove_install/change [state.self 'user key]
+         (writ/make (myth/sing '/value (pails/n (probe/count key state).inc))) state)
+       > {./err why=_} (./err (pails/q why))
+       > {./ok next=_} (./ok next)
+   + publish
+     \ home=path manifest=str state=namespace
+     ^ either[str namespace]
+     > {./ok next=_} (probe/bump 'publications state) (./err "Cannot record publication")
+     ? probe/reject_publication (./err "Publication hook rejected candidate")
+     | ./ok next
+   + activate
+     \ state=namespace
+     ^ either[pail namespace]
+     ? (not (eq (probe/count 'publications state) 1)) (./err (pails/t "Publication must precede activation"))
+     | probe/bump 'activations state
+   + install
+     \ home=path state=namespace
+     ^ either[pail namespace]
+     ? (not (eq (probe/count 'activations state) 1)) (./err (pails/t "Activation must run exactly once before installation"))
+     | probe/bump 'installations state
+   + hooks
+     \ state=namespace
+     ^ {* nat str}
+     = keys=row[iota] ['publications 'activations 'installations]
+     (* 200 (str/join ":" keys.map((\ key=iota (probe/count key state).show))))
+   + services
+     \ state=namespace
+     ^ {* nat str}
+     > {./some service=_} (compiler_services/get state) (* 500 "Missing compiler services")
+     ? (maybe/is_some (sovereign_peek_value [state.self 'weft 'goo_documentation_reader] state).fil)
+       (* 500 "Headless boot installed documentation adapter")
+     ? (maybe/is_some (sovereign_peek_value (goo_value/compiler_path state.self) state).fil)
+       (* 500 "Headless boot installed value adapter")
+     = target=path [state.self 'lib 'apps 'probe 'main 'probe 'reject_publication]
+       card (sovereign_peek_value target state).fil.fall(myth/new)
+     > {./some image=_} (compiler_services/artifact service.slots card) (* 500 "Missing probe artifact")
+     = inspect service.inspect
+       evaluate service.evaluate
+     > {./some metadata=_} (inspect image target) (* 500 "Missing definition metadata")
+     = {* source=_ kind=_} metadata
+     ? (not (and source.len kind.len)) (* 500 "Empty definition metadata")
+     ? (maybe/is_some (inspect image [state.self 'missing])) (* 500 "Unknown definition inspected")
+     ? (not (either/is_err (evaluate ./none "undefined_compiler_service_test_name"))) (* 500 "Invalid expression accepted")
+     > {./ok value=_} (evaluate (./some image) "(pails/b probe/reject_publication)") (* 500 "Artifact evaluation failed")
+     > flag=pails/b value (* 500 "Wrong artifact evaluation type")
+     ? flag.b (* 500 "Wrong artifact evaluation")
+     > {./ok value=_} (evaluate ./none "(pails/n read_fuel)") (* 500 "Default evaluation failed")
+     > number=pails/n value (* 500 "Wrong default evaluation type")
+     (* 200 number.n.show)
+   + read
+     \ target=path version=nat state=namespace
+     ^ {* nat str}
+     > {./known tree=_} (sovereign_value ./x version target state) (* 404 "missing")
+     (* 200 (tree.fil.fall(myth/new).nat_at('/value 0)).show)
+   + typed
+     \ target=path version=nat state=namespace
+     ^ {* nat str}
+     > {./known tree=_} (sovereign_value ./x version target state) (* 404 "missing")
+     > {./some record=_} tree.fil (* 500 "missing record")
+     > {./some text=_} record.get('/json) (* 500 "missing json")
+     > value=json/str text (* 500 "json identity changed")
+     > {./some finding=_} record.get('/lint) (* 500 "missing lint")
+     > diag=lint/diag finding (* 500 "lint identity changed")
+     > {./some template_value=_} record.get('/template) (* 500 "missing template")
+     > template=grove_template template_value (* 500 "template identity changed")
+     ? (not (eq template.version 1)) (* 500 "template value changed")
+     > {./some route_value=_} record.get('/route) (* 500 "missing route")
+     > route=goo/route route_value (* 500 "route identity changed")
+     ? (not (equal route.name "kept")) (* 500 "route value changed")
+     > {./some lore_value=_} record.get('/lore) (* 500 "missing compiler lore")
+     > doc=lore lore_value (* 500 "lore identity changed")
+     ? (not (equal doc.head "kept")) (* 500 "compiler lore value changed")
+     (* 200 value.s.cat(diag.message))
+   + hand
+     ^ command_hand/grant
+     | command_hand/grant
+       \ input=pail state=namespace
+       > number=pails/n input (* state 400 "Expected number")
+       = target=path [state.self 'user 'hand_value]
+       > {./ok first=_} (grove_install/change target
+           (writ/make (myth/sing '/value number)) state)
+         (* state 409 "First write failed")
+       = value (sovereign_peek_value target first).fil.fall(myth/new)
+         next_number value.nat_at('/value 0).inc
+       > {./ok next=_} (grove_install/change target
+           (writ/poke (myth/sing '/value (pails/n next_number))) first)
+         (* state 409 "Second write failed")
+       (* next 200 (str/cat_all [next_number.show ":" read_fuel.show]))
+   + http
+     \ files=row[{* str nat}] state=namespace
+     ^ http_foot/config
+     = target=path [state.self 'user 'kept]
+       route
+         \ request=http_foot/request now=nat
+         ^ http_foot/action
+         ? (equal request.target "/probe/services")
+           | http_foot/json_snapshot probe/services
+         ? (equal request.target "/probe/hooks")
+           | http_foot/json_snapshot probe/hooks
+         ? (equal request.target "/probe/hand")
+           | ./invoke '/apps/probe/main/probe/hand
+             (pails/n (nat/parse request.body).fall(0))
+         ? (equal request.target "/probe/hand-read")
+           | http_foot/json_snapshot (probe/read [state.self 'user 'hand_value] 0)
+         ? (equal request.method "POST")
+           = r0 (myth/sing '/value (pails/n (nat/parse request.body).fall(0)))
+             r1 r0.put('/json (json/str "json"))
+             r2 r1.put('/lint (lint/diag rex/zero_span "rule" "warning" "lint"))
+             r3 r2.put('/template (grove_template 1 row[{* path myth}]/empty))
+             r4 r3.put('/route (goo/route "kept" row[{* str path}]/empty row[iota]/empty))
+             record r4.put('/lore (lore "kept" row[str]/empty row[{* str str}]/empty))
+             fin
+               \ reply=feet/result/committed
+               ^ http_foot/action
+               | ./reply (http_driver/response (? reply.err.is_some 409 200) "written")
+             cmds=row[foot_command] [(task/vine target (writ/make record))]
+           | ./commit ./none cmds fin
+         ? (equal request.target "/probe/typed")
+           | http_foot/json_snapshot (probe/typed target 0)
+         ? (equal request.target "/probe/typed-history")
+           | http_foot/json_snapshot (probe/typed target 1)
+         ? (equal request.target "/probe/fuel")
+           | ./reply (http_driver/response 200 read_fuel.show)
+         | http_foot/json_snapshot (probe/read target (? (equal request.target "/probe/history") 1 0))
+     | http_foot/add_routes [(http_foot/route "/probe" route)] http_foot/empty
 ''')
     types = checkout / 'src/foil/types.foil'
-    types.write_text(types.read_text() + '\n+ reload_fixture\n  : value=nat\n')
+    types.write_text(types.read_text() + '\n + reload_fixture\n   @ value=nat\n')
     split = args.split_stdlib
     split_runtime = args.split_runtime
     foil = checkout / 'src/foil'
@@ -318,7 +323,7 @@ def main():
             print('Scan failure rejected candidate; repaired scan recovered: PASS', flush=True)
             source = mount / 'main.foil'
             good = source.read_text()
-            bad = good.replace('    ^ bool\n    .false', '    ^ bool\n    .true', 1)
+            bad = good.replace('     ^ bool\n     ./false', '     ^ bool\n     ./true', 1)
             assert bad != good
             before_hooks = hooks()
             source.write_text(bad)
@@ -334,7 +339,7 @@ def main():
             assert scanned['ok'] and scanned['reloaded'][0]['ready'], scanned
             # Returning to the last good input reuses its publication.
             assert hooks() == before_hooks, (hooks(), before_hooks)
-            source.write_text(good + '\n+ hook_revision 1\n')
+            source.write_text(good + '\n + hook_revision\n   ^ nat\n   1\n')
             scanned = wire_request({'op': 'mount/reload', 'mount': 'probe'}, wire_port, 1800)
             assert scanned['ok'] and scanned['reloaded'][0]['ready'], scanned
             assert hooks() == (before_hooks[0] + 1, 1, before_hooks[2]), hooks()
@@ -346,13 +351,13 @@ def main():
                 print('Restored split sources and module inventory', flush=True)
             core = checkout / 'src/foil/namespace.foil'
             original = core.read_text()
-            core.write_text(original.replace('\n  32768\n', '\n  32769\n'))
+            core.write_text(original.replace('\n   32768\n', '\n   32769\n'))
             runtime = checkout / 'src/foil/stdlib/runtime/helm.foil'
             runtime_before = runtime.read_text()
-            marker = '    | !((feet/protected state).any((\\ root=path (pith_prefix root target))))'
+            marker = '     | not roots.any(\\ root=path pith_prefix(root target))'
             assert runtime_before.count(marker) == 1
             runtime.write_text(runtime_before.replace(marker,
-                "    ? (equal[path] target [state.self 'user 'kept]) .false\n" + marker))
+                "     ? (equal[path] target [state.self 'user 'kept]) ./false\n" + marker))
             reload(True)
             retained()
             assert http('hand', 41) == '42:32769'
@@ -365,7 +370,7 @@ def main():
             assert http('fuel') == '32769'
             http('latest', 999, status=409)
             # Compilation failure cannot partially publish or change active routes.
-            core.write_text(original + '\n+ broken unknown_function(1)\n')
+            core.write_text(original + '\n + broken\n   ^ nat\n   (unknown_function 1)\n')
             reload(False)
             retained()
             assert http('fuel') == '32769'
@@ -373,15 +378,15 @@ def main():
             core.write_text(original)
             types = checkout / 'src/foil/types.foil'
             before = types.read_text()
-            types.write_text(before.replace('+ reload_fixture\n  : value=nat',
-                '+ reload_fixture\n  : value=nat extra=nat'))
+            types.write_text(before.replace(' + reload_fixture\n   @ value=nat',
+                ' + reload_fixture\n   @ value=nat extra=nat'))
             reload(False)
             retained()
             types.write_text(before)
             # A dependent mount failure rolls back the prepared core too.
             source = mount / 'main.foil'
             good = source.read_text()
-            source.write_text(good + '\n+ bad unknown_function(1)\n')
+            source.write_text(good + '\n + bad\n   ^ nat\n   (unknown_function 1)\n')
             reload(False)
             retained()
             assert http('fuel') == '32769'

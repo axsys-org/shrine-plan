@@ -1,6 +1,7 @@
+import json
+import re
 import signal
 import sys
-import json
 
 
 def terminal_exit_status(returncode, result_path, log_path):
@@ -31,16 +32,41 @@ def runtime_exit_status(returncode, log_path):
           file=sys.stderr, flush=True)
     return returncode
 
-import re
-def startup_ready(output, returned_marker):
-    return ('HTTP foot listening' in output and bool(
-        re.search(r'^\((?:0\s+)?"EDEN-WORLD-READY"(?:\s|\))', output, re.M) or re.search(
-        r'^\("' + re.escape(returned_marker) + r'"\s+\(0(?:\s|\))', output, re.M)))
+def read_status(status_path):
+    """Read the structured lifecycle status event written by Eden, if present."""
+    try:
+        text = status_path.read_text(errors='replace').strip()
+        if not text:
+            return None
+        data = json.loads(text.splitlines()[-1])
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
-def startup_failed(output, returned_marker):
+
+def status_ready(status, events):
+    return bool(status and status.get('event') in events)
+
+
+def status_failed(status):
+    return bool(status and status.get('event') == 'error')
+
+
+def startup_ready(output, returned_marker, status=None):
+    if 'HTTP foot listening' not in output:
+        return False
+    if status_ready(status, ('ready',)):
+        return True
+    return bool(
+        re.search(r'^\((?:0\s+)?"EDEN-WORLD-READY"(?:\s|\))', output, re.M) or re.search(
+        r'^\("' + re.escape(returned_marker) + r'"\s+\(0(?:\s|\))', output, re.M))
+
+def startup_failed(output, returned_marker, status=None):
     # Try returns (0 value) on success and (1 reason) on failure. Eden's entry
     # returns its spawned helm actor ID before the HTTP foot listens.
     # Success is not readiness: the caller must still prove the live listener.
+    if status_failed(status):
+        return True
     return bool(re.search(r'^\("ERROR"(?:\s|\))', output, re.M)
                 or re.search(r'^\("' + re.escape(returned_marker) + r'"\s+\(1(?:\s|\))', output, re.M)
                 or 'pump: listen failed' in output or 'bind/listen failed' in output)

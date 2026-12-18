@@ -1,6 +1,4 @@
 """Mount selection and launcher contracts, without Nix or a runtime."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -11,8 +9,11 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from eden_mounts import catalog, select, runtime_specs, ScanBridge, prepare, runtime_literal
-from eden_world import begin_world, read_world, write_world, CHECKPOINT
-from eden_runtime import startup_ready, startup_failed, terminal_exit_status
+from eden_world import begin_world, read_world, write_world, CHECKPOINT, STATUS
+from eden_runtime import (
+    startup_ready, startup_failed, terminal_exit_status,
+    read_status, status_ready, status_failed,
+)
 
 
 class MountTests(unittest.TestCase):
@@ -27,6 +28,30 @@ class MountTests(unittest.TestCase):
         failure = listening + '("DONE" (1 "activation failed"))\n'
         self.assertFalse(startup_ready(failure, 'DONE'))
         self.assertTrue(startup_failed(failure, 'DONE'))
+
+    def test_status_file_readiness_requires_http_listening(self):
+        status_path = self.root / STATUS
+        self.assertIsNone(read_status(status_path))
+        status_path.write_text('not-json\n')
+        self.assertIsNone(read_status(status_path))
+        status_path.write_text('{"event":"ready","attempt":"tok-1","port":8130}\n')
+        st = read_status(status_path)
+        self.assertTrue(status_ready(st, ('ready',)))
+        self.assertFalse(status_failed(st))
+        # Status alone must not claim ready before HTTP foot logs listening.
+        self.assertFalse(startup_ready('', 'DONE', st))
+        self.assertTrue(startup_ready('"HTTP foot listening"\n', 'DONE', st))
+        status_path.write_text('{"event":"error","message":"boom"}\n')
+        err = read_status(status_path)
+        self.assertTrue(status_failed(err))
+        self.assertTrue(startup_failed('', 'DONE', err))
+        # Checkpoint recovery accepts structured status event with matching attempt.
+        world = self.root / 'world'
+        (world / 'src').mkdir(parents=True)
+        attempt = begin_world(world, ['demo'], 8130, '0x11', [])
+        (world / 'src' / STATUS).write_text(json.dumps({'event': 'ready', 'attempt': attempt}) + '\n')
+        desc = read_world(world)
+        self.assertEqual(desc['state'], 'ready')
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -91,6 +116,29 @@ class MountTests(unittest.TestCase):
         self.assertEqual([m.name for m in select(self.root, ['right', 'left', 'right'])],
                          ['shared', 'right', 'left'])
         self.assertEqual(select(self.root, []), [])
+
+    def test_declarative_hands_validation_and_conflict_detection(self):
+        self.bag('good', hands=[{
+            'path': ['io', 'worker'],
+            'form': ['lib', 'good', 'worker_hand'],
+            'crew': {'src': ['z', ['io', 'mesa']]},
+            'seed': {'domain': 'urbtc', 'limit': 16, 'active': True},
+        }])
+        mounts = select(self.root, ['good'])
+        self.assertEqual(len(mounts), 1)
+        self.bag('dup', hands=[{
+            'path': ['io', 'worker'],
+            'form': ['lib', 'dup', 'other_hand'],
+        }])
+        with self.assertRaisesRegex(ValueError, 'Duplicate hand path'):
+            select(self.root, ['good', 'dup'])
+        self.bag('badcare', hands=[{
+            'path': ['io', 'bad'],
+            'form': ['lib', 'badcare', 'h'],
+            'crew': {'src': ['w', ['io', 'mesa']]},
+        }])
+        with self.assertRaisesRegex(ValueError, 'invalid hand crew entry'):
+            catalog(self.root)
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
     def test_descriptor_bytes_and_named_fields(self):

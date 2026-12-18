@@ -76,6 +76,40 @@ def catalog(root):
                          not isinstance(hook.get('entry'), list) or not hook['entry'] or
                          not all(isinstance(part, str) and part for part in hook['entry'])):
                 raise ValueError(f'{name}: invalid {key} entrypoint')
+        hands = data.get('hands', [])
+        if not isinstance(hands, list):
+            raise ValueError(f'{name}: hands must be an array')
+        seen_hands = set()
+        for hand in hands:
+            if not isinstance(hand, dict):
+                raise ValueError(f'{name}: hand entry must be an object')
+            for req_key in ('path', 'form'):
+                segs = hand.get(req_key)
+                if (not isinstance(segs, list) or not segs or
+                        not all(isinstance(s, str) and s for s in segs)):
+                    raise ValueError(f'{name}: hand {req_key} must be a nonempty path array')
+            hkey = tuple(hand['path'])
+            if hkey in seen_hands:
+                raise ValueError(f'{name}: duplicate hand path {hand["path"]}')
+            seen_hands.add(hkey)
+            crew = hand.get('crew', {})
+            if not isinstance(crew, dict):
+                raise ValueError(f'{name}: hand crew must be an object')
+            for ckey, cval in crew.items():
+                if (not isinstance(ckey, str) or not ckey or
+                        not isinstance(cval, list) or len(cval) != 2 or
+                        cval[0] not in ('x', 'y', 'z') or
+                        not isinstance(cval[1], list) or not cval[1] or
+                        not all(isinstance(s, str) and s for s in cval[1])):
+                    raise ValueError(f'{name}: invalid hand crew entry {ckey!r}')
+            seed = hand.get('seed', {})
+            if not isinstance(seed, dict):
+                raise ValueError(f'{name}: hand seed must be an object')
+            for skey, sval in seed.items():
+                if (not isinstance(skey, str) or not skey or
+                        not isinstance(sval, (str, int, bool)) or
+                        (isinstance(sval, int) and not isinstance(sval, bool) and sval < 0)):
+                    raise ValueError(f'{name}: invalid hand seed slot {skey!r}')
         result[name] = Mount(name, path.parent, data)
     def available_modules(name, seen):
         if name in seen or name not in result:
@@ -112,7 +146,7 @@ def select(root, names):
         order.append(available[name])
     for name in names:
         visit(name)
-    modules, roots, routes = {}, {}, {}
+    modules, roots, routes, hand_paths = {}, {}, {}, {}
     core = Path(__file__).resolve().parent.parent / 'src/foil'
     reserved = {str(p.relative_to(core).with_suffix('')) for p in core.rglob('*.foil')}
     for mount in order:
@@ -140,6 +174,11 @@ def select(root, names):
             if route in routes:
                 raise ValueError(f'Duplicate HTTP route {route}: {routes[route]} and {mount.name}')
             routes[route] = mount.name
+        for hand in data.get('hands', []):
+            hkey = tuple(hand['path'])
+            if hkey in hand_paths:
+                raise ValueError(f'Duplicate hand path {hand["path"]}: {hand_paths[hkey]} and {mount.name}')
+            hand_paths[hkey] = mount.name
     return order
 
 
