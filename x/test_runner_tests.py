@@ -564,5 +564,194 @@ class NamespaceIdentityTests(unittest.TestCase):
                 parse_node_identity(spelling)
 
 
+class ArenaCacheTests(unittest.TestCase):
+    def test_foil_closure_and_library_key_ignore_unrelated_foil_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            foil = root / 'src/foil'
+            (foil / 'sys').mkdir(parents=True)
+            (foil / 'stdlib').mkdir(parents=True)
+            (foil / 'tests').mkdir(parents=True)
+            (foil / 'modules.tsv').write_text('sys/slots\tsys\tsys/slots\n')
+            for mod in ('sys/slots', 'sys/types', 'sys/shrine'):
+                (foil / f'{mod}.foil').write_text(f'+ {mod.split("/")[-1]} 0\n')
+            (foil / 'stdlib/base.foil').write_text("-* '/sys/types\n+ base 1\n")
+            (foil / 'stdlib/runtime.foil').write_text("-* '/stdlib/base\n+ rt 2\n")
+            (foil / 'tests/unrelated.foil').write_text('+ t 1\n')
+            mount_mod = root / 'mount_app.foil'
+            mount_mod.write_text("-* '/stdlib/runtime\n+ app 3\n")
+            with patch.object(runner, 'ROOT', root):
+                closure = [m for m, _ in runner.foil_closure(['stdlib/runtime'])]
+                self.assertEqual(closure, ['stdlib/base', 'stdlib/runtime',
+                                           'sys/shrine', 'sys/slots', 'sys/types'])
+                k1 = runner.library_key('basekey', [])
+                (foil / 'tests/unrelated.foil').write_text('+ t 999\n')
+                k2 = runner.library_key('basekey', [])
+                self.assertEqual(k1, k2)
+                (foil / 'stdlib/base.foil').write_text("-* '/sys/types\n+ base 2\n")
+                k3 = runner.library_key('basekey', [])
+                self.assertNotEqual(k1, k3)
+                km1 = runner.library_key('basekey', [('demo', {'demo/app': mount_mod})])
+                mount_mod.write_text("-* '/stdlib/runtime\n+ app 4\n")
+                km2 = runner.library_key('basekey', [('demo', {'demo/app': mount_mod})])
+                self.assertNotEqual(km1, km2)
+
+    def test_copy_snapshot_makes_readonly_source_writable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            src = root / 'nix-arena'
+            src.mkdir()
+            arena = src / 'arena.dat'
+            arena.write_bytes(b'readonly-arena')
+            os.chmod(arena, 0o444)
+            dst = root / 'snap'
+            runner.copy_snapshot(src, dst)
+            copied = dst / 'arena.dat'
+            self.assertEqual(copied.read_bytes(), b'readonly-arena')
+            self.assertTrue(os.access(copied, os.W_OK))
+            os.chmod(arena, 0o644)
+
+    def test_copy_template_handles_readonly_dir_without_stage_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            src = root / 'template-nix-store'
+            src.mkdir()
+            arena = src / 'arena.dat'
+            arena.write_bytes(b'nix-template')
+            os.chmod(arena, 0o444)
+            dst = root / 'worker-snap'
+            runner.copy_template(src, dst)
+            self.assertEqual((dst / 'arena.dat').read_bytes(), b'nix-template')
+            self.assertTrue(os.access(dst / 'arena.dat', os.W_OK))
+            os.chmod(arena, 0o644)
+
+    def test_nix_arena_validation_checks_wisp_path_and_warmup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wisp = root / 'wisp'
+            wisp.write_bytes(b'fake-wisp')
+            other_wisp = root / 'other-wisp'
+            other_wisp.write_bytes(b'other-wisp')
+            arena = root / 'arena-out'
+            arena.mkdir()
+            (arena / 'arena.dat').write_bytes(b'prebuilt')
+            (arena / 'wisp-path').write_text(str(wisp) + '\n')
+            (arena / 'warmup').write_text('1000\n')
+            with patch.dict(os.environ, {'SHRINE_CORE_LIBRARY_ARENA': str(arena),
+                                         'SHRINE_NIX_CACHE': '1'}, clear=False):
+                self.assertEqual(runner.nix_arena('core-library-arena', str(wisp), 5, '1000'), arena)
+                self.assertIsNone(runner.nix_arena('core-library-arena', str(other_wisp), 5, '1000'))
+                self.assertIsNone(runner.nix_arena('core-library-arena', str(wisp), 5, '500'))
+            with patch.dict(os.environ, {'SHRINE_CORE_LIBRARY_ARENA': str(arena),
+                                         'SHRINE_NIX_CACHE': '0'}, clear=False):
+                self.assertIsNone(runner.nix_arena('core-library-arena', str(wisp), 5, '1000'))
+
+    def test_stage_library_adopts_nix_core_library_without_invoking_wisp(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'src/plan').mkdir(parents=True)
+            (root / 'src/reaver').mkdir(parents=True)
+            (root / 'src/foil/sys').mkdir(parents=True)
+            (root / 'src/foil/stdlib').mkdir(parents=True)
+            (root / 'x').mkdir(parents=True)
+            (root / 'x/stage-lib').write_text('# stub\n')
+            (root / 'src/plan/boot.plan').write_text('0\n')
+            for mod in ('std', 'quip', 'rex', 'foil-new-env', 'plangrm', 'eden', 'foil-bootstrap'):
+                (root / f'src/reaver/{mod}.rvr').write_text('0\n')
+            (root / 'src/foil/modules.tsv').write_text('sys/slots\tsys\tsys/slots\n')
+            for mod in ('sys/slots', 'sys/types', 'sys/shrine', 'stdlib/runtime'):
+                (root / f'src/foil/{mod}.foil').write_text('+ x 0\n')
+            wisp = root / 'wisp'
+            wisp.write_bytes(b'fake-wisp')
+            arena = root / 'nix-core-lib'
+            arena.mkdir()
+            (arena / 'arena.dat').write_bytes(b'prebuilt-core-lib')
+            os.chmod(arena / 'arena.dat', 0o444)
+            (arena / 'wisp-path').write_text(str(wisp) + '\n')
+            (arena / 'warmup').write_text('1000\n')
+            def fail_run(*_a, **_kw):
+                raise AssertionError('wisp should not run when Nix core-library-arena hits')
+            with patch.object(runner, 'ROOT', root), \
+                 patch.object(runner, 'run_process', fail_run), \
+                 patch.dict(os.environ, {'SHRINE_CORE_LIBRARY_ARENA': str(arena),
+                                         'SHRINE_NIX_CACHE': '1'}, clear=False):
+                tpl = runner.stage_library(str(wisp), None, [], 30, '1000')
+                self.assertEqual((tpl / 'arena.dat').read_bytes(), b'prebuilt-core-lib')
+                self.assertTrue(os.access(tpl / 'arena.dat', os.W_OK))
+                self.assertTrue((tpl / 'ready').is_file())
+            os.chmod(arena / 'arena.dat', 0o644)
+
+    def test_nix_arena_closures_match_python(self):
+        import subprocess
+        nix = shutil.which('nix')
+        if not nix:
+            self.skipTest('nix not available')
+        proc = subprocess.run(
+            [nix, '--extra-experimental-features', 'nix-command flakes',
+             'eval', '--no-update-lock-file', '--json', f'path:{runner.ROOT}#arenaClosures'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        closures = json.loads(proc.stdout)
+        self.assertEqual(closures['boot'], sorted(runner.reaver_closure(['std', 'quip', 'rex'])))
+        self.assertEqual(closures['compiler'], sorted(runner.reaver_closure(['foil-new-env', 'std', 'quip'])))
+        self.assertEqual(closures['eden-modules'], sorted(runner.reaver_closure(runner.EDEN_STAGE_MODULES)))
+        self.assertEqual(closures['core-library'],
+                         [m for m, _ in runner.foil_closure(runner.LIBRARY_KERNEL)])
+
+    def test_mount_layer_key_and_incremental_seeding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            foil = root / 'src/foil'
+            (foil / 'sys').mkdir(parents=True)
+            (foil / 'stdlib').mkdir(parents=True)
+            (foil / 'tests').mkdir(parents=True)
+            (foil / 'modules.tsv').write_text('sys/slots\tsys\tsys/slots\n')
+            for mod in ('sys/slots', 'sys/types', 'sys/shrine'):
+                (foil / f'{mod}.foil').write_text(f'+ {mod.split("/")[-1]} 0\n')
+            (foil / 'stdlib/runtime.foil').write_text("-* '/sys/types\n+ rt 1\n")
+            (foil / 'tests/unrelated.foil').write_text('+ u 1\n')
+            m1 = root / 'app1.foil'
+            m2 = root / 'app2.foil'
+            m1.write_text("-* '/stdlib/runtime\n+ a 1\n")
+            m2.write_text("-* '/stdlib/runtime\n- app1\n+ b 2\n")
+            base = root / '.check/template-library-core1'
+            base.mkdir(parents=True)
+            (base / 'arena.dat').write_bytes(b'core-arena')
+            (base / 'ready').write_text('core1')
+            calls = []
+            def fake_run(_cmd, directory, source, _timeout, _env=None):
+                calls.append(((directory / 'snap/arena.dat').read_bytes(), source))
+                (directory / 'snap/arena.dat').write_bytes(f'layer-{len(calls)}'.encode())
+                (directory / 'out.log').write_text(
+                    '("MOUNT-LAYER-STAGED" 1 1)\n' + runner.DONE + '\n')
+                return 0, True, 0.1
+            with patch.object(runner, 'ROOT', root), \
+                 patch.object(runner, 'run_process', fake_run):
+                # Empty mount modules returns base directly without running wisp.
+                self.assertEqual(runner.stage_mount_layer('wisp', base, 17, [('empty', {})], 30), base)
+                self.assertEqual(len(calls), 0)
+                # Key ignores unrelated test files, responds to mount edit or node change.
+                k1 = runner.mount_layer_key('core1', 17, [('m1', {'app1': m1})])
+                (foil / 'tests/unrelated.foil').write_text('+ u 2\n')
+                self.assertEqual(k1, runner.mount_layer_key('core1', 17, [('m1', {'app1': m1})]))
+                self.assertNotEqual(k1, runner.mount_layer_key('core1', 18, [('m1', {'app1': m1})]))
+                # First mount build starts from base with prior=[].
+                t1 = runner.stage_mount_layer('wisp', base, 17, [('m1', {'app1': m1})], 30)
+                self.assertEqual(calls[0][0], b'core-arena')
+                self.assertIn('_mount_resolve [] ["app1"]', calls[0][1])
+                self.assertTrue((t1 / 'has-staged-mounts').is_file())
+                # Identical call hits cache immediately.
+                self.assertEqual(runner.stage_mount_layer('wisp', base, 17, [('m1', {'app1': m1})], 30), t1)
+                self.assertEqual(len(calls), 1)
+                # Adding a second mount seeds from t1 with prior=staged_mounts!
+                t2 = runner.stage_mount_layer('wisp', base, 17, [('m1', {'app1': m1}), ('m2', {'app2': m2})], 30)
+                self.assertEqual(calls[1][0], b'layer-1')
+                self.assertIn('_mount_resolve staged_mounts ["app1" "app2"]', calls[1][1])
+                # Different node number starts fresh from base with prior=[].
+                runner.stage_mount_layer('wisp', base, 18, [('m1', {'app1': m1})], 30)
+                self.assertEqual(calls[2][0], b'core-arena')
+                self.assertIn('_mount_resolve [] ["app1"]', calls[2][1])
+
+
 if __name__ == '__main__':
     unittest.main()
