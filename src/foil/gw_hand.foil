@@ -5,6 +5,54 @@
 -* '/btc_bytes
 -* '/gw_pass
 
+ ' @component gw_hand
+ ' @title Groundwire Verifier (Example Hand)
+ ' @layer hands
+ ' @act 2 — Writing & Testing Reactive Hands
+ ' @reading 6
+ ' @summary Read this as the reference example of how to write a modern Shrine
+ '   hand. Instead of a custom polling actor, it stores typed state via
+ '   hand/typed, asks btc_io_foot for proofs via /out/btc cards, and updates
+ '   peer records through small, reusable weep_ops.
+ ' @guide `gw_hand.foil` is the flagship demonstration of why Shrine prefers
+ '   pure reactive hands over custom polling feet. Rather than managing a loop
+ '   and raw actor mailboxes, `gw_hand` separates its state transitions into
+ '   three crisp pieces: (1) companion `/lib` `weep_op`s (`op_accept_peer`,
+ '   `op_set_stand`, `op_withdraw_peer`, `op_set_ready`) that safely upsert
+ '   shared Mesa records without clobbering unrelated slots like `/head`,
+ '   `/host`, or `/port`;
+ ' @guide (2) strongly typed hand state (`gw_hand/state`) persisted at
+ '   `/sys/state` via `hand/typed`, tracking pending verification tickets and
+ '   a bounded 512-entry dedup cache; and (3) zero-socket async I/O — watching
+ '   `/<self>/io/btc/tip` + `/<self>/io/mesa/*`, emitting `/<self>/out/btc`
+ '   SPV proof queries, and handling replies purely inside `on_hear`.
+ ' @uses base — Uses hand/typed state helpers and weep upsert/update builders.
+ ' @uses helm — Uses shared outbox card helpers for /<self>/out/btc requests.
+ ' @uses btc_io_foot — [protocol] Sends SPV proof queries via /<self>/out/btc and watches /<self>/io/btc/tip.
+ ' @forbids eden — App logic never imports startup or disk-persistence machinery.
+ ' @forbids http_foot — App logic never opens or manages HTTP sockets.
+ ' @forbids fs_foot — App logic never reads the host filesystem directly.
+ ' @decision hand_over_foot — Writing Groundwire verification as a pure hand
+ '   instead of a polling foot removes actor boilerplate and makes every
+ '   protocol edge fast and deterministic to test with hand_test.
+ ' @verified_by tests/hand_reform
+ ' @example peer_lifecycle_and_replay — Walk `op_accept_peer` and `op_withdraw_peer` through first contact, rotation (preserving `/host`), downgrade rejection, and withdrawn same-life replay rejection
+ '   = c1_in (myth/sing '/life (pails/n 5)).put('/host (pails/t "10.0.0.1"))
+ '     r1    (either/ok_val (gw_hand/op_accept_peer..fn c1_in ./none))
+ '     r2    (either/ok_val (gw_hand/op_accept_peer..fn (myth/sing '/life (pails/n 6)) (./some r1)))
+ '     down  (gw_hand/op_accept_peer..fn (myth/sing '/life (pails/n 4)) (./some r2))
+ '     wd    (either/ok_val (gw_hand/op_withdraw_peer..fn myth/new (./some r2)))
+ '     rep   (gw_hand/op_accept_peer..fn (myth/sing '/life (pails/n 6)) (./some wd))
+ '   (* (r2.nat_at '/life 0) (r2.txt_at '/host) down rep)
+ ' @try Bump the final replay attempt `rep` from `life 6` to `life 7` and re-run to watch the withdrawn peer re-admit cleanly at a strictly higher life!
+ ' @example stand_update_preserves_head — Prove `op_set_stand` clears `/barred` and `/cause` on `"ok"` without wiping Mesa's `/head` slot
+ '   = e0       (myth/sing '/head (pails/n 999))
+ '     e1       (e0.put '/barred (pails/n 1))
+ '     existing (e1.put '/cause (pails/t "old_block"))
+ '     next     (either/ok_val (gw_hand/op_set_stand..fn (myth/sing '/status (pails/t "ok")) (./some existing)))
+ '   (* (next.nat_at '/head 0) (next.txt_at '/status) (next.has '/barred) (next.has '/cause))
+ ' @try Change `"ok"` to `"barred"` and re-run to see `/barred` and `/cause` stay intact while `/head` is still preserved.
+ '
  ' --- gw_hand ---
  ' Flagship Groundwire verifier implemented as a pure reactive hand
  ' (using hand/typed, writ/weep, bowl.peek_x, /out outbox cards, and
@@ -22,6 +70,8 @@
    ' --- Published weep_ops for Mesa card & stand transitions ---
 
    + op_accept_peer
+     ' @entry Example weep_op: creates or rotates a verified peer card while rejecting stale life numbers.
+     ' @notice Two subtle guards sit right before `cur.meld(input)`: rejecting `old_life > new_life` prevents downgrades, and rejecting `was_wd && old_life == new_life` blocks replaying a withdrawn peer's old pass!
      ' Admit or rotate a verified peer card. Creates on first contact,
      ' preserves existing /host and /port when omitted in input, and
      ' rejects life downgrades or same-life replay of a withdrawn peer
@@ -37,6 +87,8 @@
      | ./ok cur.meld(input)
 
    + op_set_stand
+     ' @entry Example weep_op: updates a peer's standing without wiping Mesa's `/head` slot.
+     ' @notice Because `op_set_stand` uses `weep/upsert`, `cur.meld(input)` keeps Mesa's `/head`, while `.del('/barred).del('/cause)` cleanly removes stale failure slots when `"ok"` arrives — something `writ/poke` alone could never do!
      ' Update /<self>/io/mesa/<peer>/stand without clobbering Mesa's
      ' /head slot. Clears /barred and /cause when status is "ok".
      ^ weep_op
@@ -74,6 +126,8 @@
      @ who_nat=nat pass_bar=nat retryable=bool
 
    + state
+     ' @entry Strongly typed hand state persisted automatically at `/sys/state` by `hand/typed`.
+     ' @notice `pending` holds in-flight Bitcoin SPV verification tickets and `seen` is a bounded 512-entry dedup cache — all plain Foil values with zero actor locks.
      @ domain=str
        ready=bool
        btc_height=nat

@@ -2,6 +2,43 @@
 -* '/stdlib/runtime/helm
 -* '/vanes
 
+ ' @component eden_store
+ ' @title Durable World Storage
+ ' @layer runtime
+ ' @act 3 — The Live Actor Runtime
+ ' @reading 8
+ ' @summary Wraps Helm so every accepted write is saved to disk before any
+ '   reply or notification goes out. On restart, it also clears leftover
+ '   in-flight HTTP request records from the previous process.
+ ' @guide Instead of tangling disk I/O into Helm's core actor loop,
+ '   `eden_store.foil` wraps `helm/access[s]` as a tiny 15-line decorator. Both
+ '   `handle` and `deliver` run the underlying Helm transition, compare
+ '   `access..version(next)` against `access..version(state)`, and skip saving
+ '   whenever the version didn't advance (such as read-only snapshots or
+ '   rejected commits). When the version *did* advance, `commit next` persists
+ '   the snapshot before any reply or subscription update leaves Helm.
+ ' @guide On process restart, `eden_store/reconnect` scans `/<self>/io/http`
+ '   for process-local pending HTTP request records (`'r<N>`) left behind by
+ '   the previous process, culls them, and updates the listener port cleanly.
+ ' @uses helm — Wraps Helm's handle and deliver hooks with a durable Save step.
+ ' @uses vanes — Rewrites the HTTP listener config record when reconnecting on a new port.
+ ' @forbids eden — Persistence stays a clean wrapper below full world startup.
+ ' @invariant persist_before_notify — No foot sees a commit reply or state
+ '   update until the new namespace version has been saved to disk.
+ ' @verified_by persist_before_notify tests/eden_store
+ ' @verified_by x/eden-persistence-test.py
+ ' @example persist_guard_and_request_names — Verify `eden_store/handle` only persists when the namespace version advances, and test abandoned HTTP request name matching
+ '   = pub (pin (system_publication 1 sov/new (system_publication/assigned sov/new)))
+ '     ns0 (namespace ($x 1) sov/new pub mop/empty)
+ '     snap_req (feet/request ['w1] ./snapshot)
+ '     wr_cmd=row[foot_command] [(task/vine [($x 1) 'note] (writ/make (myth/sing '/x (pails/n 1))))]
+ '     wr_req   (feet/request ['w2] (feet/query/commit ./none wr_cmd))
+ '     {* ns_snap=_ _} (eden_store/handle[namespace] helm/local_access (\ s=namespace s) snap_req ns0)
+ '     {* ns_wr=_ _}   (eden_store/handle[namespace] helm/local_access (\ s=namespace s) wr_req ns0)
+ '     reqs (* (eden_store/http_request_name 'r0) (eden_store/http_request_name 'r42) (eden_store/http_request_name 'r) (eden_store/http_request_name 'config))
+ '   (* ns_snap.local.top ns_wr.local.top reqs)
+ ' @try Replace `(\ s=namespace s)` in the `snap_req` call with `(\ s=namespace error(pails/t("should not save")))` to prove read-only snapshots never invoke `commit`!
+ '
  ' Persistence helpers for saved worlds:
  ' - handle/access wrap helm/access[s] so every admitted state change is
  '   saved before replies or notifications go out.
@@ -19,6 +56,9 @@
        nat/parse(text.slice(1 text.len)).is_some
 
    + handle
+     ' @entry Persist-before-notify decorator around Helm's request handler.
+     ' @notice Line 46 is the key optimization: `eq access..version(next) access..version(state)` skips disk saves for read-only peeks, snapshots, and rejected commits, while guaranteeing every real state advance saves *before* `answer` is returned.
+     ' @preserves persist_before_notify
      ! s
      \ access=helm/access[s] commit={\ s ^ s}
        card=feet/request state=s
@@ -30,6 +70,7 @@
      (* stored answer)
 
    + deliver
+     ' @preserves persist_before_notify
      ! s
      \ access=helm/access[s] commit={\ s ^ s}
        home=path card=feet/request state=s
@@ -63,6 +104,8 @@
      | feet/execute cmds state
 
    + reconnect
+     ' @entry Restart cleanup: culls abandoned `'r<N>` HTTP requests and updates the listener port.
+     ' @notice Abandoned TCP sockets cannot survive a process restart, so `reconnect` strips old `'r<N>` cards in one batch before opening the new port.
      ' Remove abandoned HTTP request records from the previous process
      ' and update the listener port. When nothing changed, no event
      ' runs.

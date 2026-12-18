@@ -1,0 +1,1676 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/json [at=lore_json]
+
+ ' @component lore_arch
+ ' @title Lore Architecture Checker
+ ' @layer runtime
+ ' @act appendix — How This Workbench Works
+ ' @reading 23
+ ' @summary Reads @directive doc comments out of every Foil and Reaver file,
+ '   checks that declared dependencies, forbidden boundaries, invariants, and
+ '   test targets actually match the real code, and formats text/JSON summaries.
+ ' @guide Shrine Lore is written natively in Foil with zero Python scripts. It
+ '   walks `src/foil/` and `src/reaver/` via `ReadFolder`/`ReadFile`, builds
+ '   the real transitive import graph, enforces every `@uses`, `@forbids`,
+ '   `@forbids_direct`, `@invariant`, `@preserves`, and `@verified_by` link,
+ '   and extracts live source excerpts for every `@entry` landmark.
+ ' @uses base — Uses string, row, bar, and ReadFolder/ReadFile helpers.
+ ' @forbids http_foot — Core parsing and checking stay pure with no HTTP coupling.
+ ' @forbids eden — Runs standalone without needing a live Eden world.
+ ' @invariant lore_zero_drift — Every documented dependency, forbidden edge,
+ '   invariant link, and test reference matches the real Foil and Reaver code.
+ ' @verified_by lore_zero_drift tests/lore
+ ' @example parse_live_foil_lore — Parse @directives and declarations directly from Foil source text
+ '   = src (str/join str/nl ["~~ next" " ' @component demo" " ' @act 1 — Demo" " ' @layer runtime" " + demo" "   0"])
+ '     m   (lore_arch/parse_foil "demo" "src/foil/demo.foil" src)
+ '   (* m.name m.tags.len m.decls.len)
+ ' @try Add another `' @summary ...` or `+ helper` line to `src` and re-run to watch `m.tags.len` and `m.decls.len` increment.
+ '
+ ' --- lore_arch ---
+
+ + lore_arch
+   ' --- Data types ---
+
+   + tag
+     @ kind=str key=str meta=str val=str line=nat decl_path=str
+
+   + decl_loc
+     @ name=str line=nat
+
+   + entry_excerpt
+     @ line=nat start_line=nat code=str
+
+   + module_info
+     @ name=str
+       lang=str
+       rel_path=str
+       imports=row[str]
+       dyn_refs=row[str]
+       decls=row[lore_arch/decl_loc]
+       tags=row[lore_arch/tag]
+       excerpts=row[lore_arch/entry_excerpt]
+       doctests=nat
+       lines=nat
+
+   + use_edge
+     @ target=str resolved=str purpose=str protocol=bool line=nat
+
+   + forbid_edge
+     @ target=str resolved=str reason=str direct=bool line=nat
+
+   + inv_pres
+     @ component=str decl=str rel_path=str line=nat
+
+   + inv_ver
+     @ target=str component=str
+
+   + invariant
+     @ id=str
+       statement=str
+       component=str
+       rel_path=str
+       line=nat
+       decl=str
+       preserved_by=row[lore_arch/inv_pres]
+       verified_by=row[lore_arch/inv_ver]
+
+   + pres_ref
+     @ invariant=str decl=str line=nat
+
+   + ver_ref
+     @ invariant=str target=str decl=str line=nat
+
+   + flow_item
+     @ id=str steps=str line=nat
+
+   + decision_item
+     @ id=str rationale=str line=nat
+
+   + boundary_item
+     @ id=str description=str decl=str line=nat
+
+   + entry_item
+     @ label=str notice=str decl=str line=nat start_line=nat code=str
+
+   + example_item
+     @ id=str caption=str code=str try_hint=str line=nat
+
+   + example_case
+     @ comp_id=str module=str ex_id=str code=str line=nat
+
+   + used_by_item
+     @ component=str purpose=str protocol=bool
+
+   + component
+     @ id=str
+       title=str
+       layer=str
+       reading=maybe[nat]
+       act_id=str
+       act_title=str
+       summary=str
+       guides=row[str]
+       module=str
+       lang=str
+       rel_path=str
+       lines=nat
+       doctests=nat
+       uses=row[lore_arch/use_edge]
+       forbids=row[lore_arch/forbid_edge]
+       invariants=row[lore_arch/invariant]
+       preserves=row[lore_arch/pres_ref]
+       verified_by=row[lore_arch/ver_ref]
+       flows=row[lore_arch/flow_item]
+       decisions=row[lore_arch/decision_item]
+       boundaries=row[lore_arch/boundary_item]
+       entries=row[lore_arch/entry_item]
+       examples=row[lore_arch/example_item]
+       used_by=row[lore_arch/used_by_item]
+       direct_imports=row[str]
+       transitive_imports=row[str]
+
+   + diag
+     @ severity=str
+       code=str
+       component=str
+       rel_path=str
+       line=nat
+       message=str
+
+   + model
+     @ modules=row[lore_arch/module_info]
+       components=row[lore_arch/component]
+       invariants=row[lore_arch/invariant]
+       diagnostics=row[lore_arch/diag]
+
+   + name_entry
+     @ alias=str key=str
+
+   + bfs_entry
+     @ key=str chain=row[str]
+
+   + raw_line
+     @ line=nat text=str
+
+   + scope_frame
+     @ indent=nat name=str
+
+   + block_acc
+     @ tags=list[lore_arch/tag] dts=nat cur=maybe[lore_arch/tag]
+
+   + pass_acc
+     @ comps=row[lore_arch/component]
+       invs=row[lore_arch/invariant]
+       diags=row[lore_arch/diag]
+
+   + tag_acc
+     @ uses=row[lore_arch/use_edge]
+       forbs=row[lore_arch/forbid_edge]
+       c_invs=row[lore_arch/invariant]
+       all_invs=row[lore_arch/invariant]
+       pres=row[lore_arch/pres_ref]
+       vers=row[lore_arch/ver_ref]
+       flows=row[lore_arch/flow_item]
+       decs=row[lore_arch/decision_item]
+       bounds=row[lore_arch/boundary_item]
+       ents=row[lore_arch/entry_item]
+       exs=row[lore_arch/example_item]
+       ds=row[lore_arch/diag]
+
+   ' --- Small string, row, and sorting helpers ---
+
+   + layer_order
+     ^ row[str]
+     ["vocabulary" "stdlib" "kernel" "runtime" "feet" "hands" "host" "compiler" "mount"]
+
+   + layer_rank
+     \ layer=str
+     ^ nat
+     = ord lore_arch/layer_order
+     % i=nat 0
+     ? (ge i ord.len) ord.len
+     ? (equal[str] ord.at(i) layer) i
+     | _ i.inc
+
+   + str_lt
+     \ a=str b=str
+     ^ bool
+     = lim (? (lt a.len b.len) a.len b.len)
+     % i=nat 0
+     ? (ge i lim) (lt a.len b.len)
+     = ca a.at(i)
+       cb b.at(i)
+     ? (lt ca cb) ./true
+     ? (gt ca cb) ./false
+     | _ i.inc
+
+   + sort_by
+     ! a
+     \ lt_fn={\ a a ^ bool} xs=row[a]
+     ^ row[a]
+     | xs.fold row[a]/empty
+     \ acc=row[a] item=a
+     % i=nat 0
+     ? (ge i acc.len) acc.snoc(item)
+     ? (lt_fn item acc.at(i))
+       | acc.take(i).snoc(item).weld(acc.drop(i))
+     | _ i.inc
+
+   + starts_with
+     \ pre=str s=str
+     ^ bool
+     ? (lt s.len pre.len) ./false
+     | equal[str] (s.slice 0 pre.len) pre
+
+   + ends_with
+     \ suf=str s=str
+     ^ bool
+     ? (lt s.len suf.len) ./false
+     | equal[str] (s.slice (sub s.len suf.len) suf.len) suf
+
+   + has_str
+     \ needle=str xs=row[str]
+     ^ bool
+     | xs.any (\ x=str equal[str](x needle))
+
+   + add_unique_str
+     \ x=str xs=row[str]
+     ^ row[str]
+     ? (lore_arch/has_str x xs) xs
+     xs.snoc(x)
+
+   + count_spaces
+     \ s=str
+     ^ nat
+     % i=nat 0
+     ? (ge i s.len) i
+     ? (eq s.at(i) 32) (_ i.inc)
+     i
+
+   + split_first_word
+     \ s=str
+     ^ {* head=str tail=str}
+     = t s.trim_ascii
+     % i=nat 0
+     ^ {* head=str tail=str}
+     ? (ge i t.len) (* t "")
+     ? (le t.at(i) 32)
+       = head t.slice(0 i)
+         rest t.slice(i (sub t.len i)).trim_ascii
+       (* head rest)
+     | _ i.inc
+
+   + strip_sep
+     \ s=str
+     ^ str
+     = t s.trim_ascii
+     ' UTF-8 em-dash (0xE2 0x80 0x94)
+     = emdash | str/from_atom (add 226 (add (mul 128 256) (mul 148 65536)))
+     ? (lore_arch/starts_with emdash t)
+       | t.slice(3 (sub t.len 3)).trim_ascii
+     ? (lore_arch/starts_with "--" t)
+       | t.slice(2 (sub t.len 2)).trim_ascii
+     ? (lore_arch/starts_with "- " t)
+       | t.slice(2 (sub t.len 2)).trim_ascii
+     ? (lore_arch/starts_with ":" t)
+       | t.slice(1 (sub t.len 1)).trim_ascii
+     t
+
+   + is_ident_char
+     \ c=nat
+     ^ bool
+     ? (and (ge c 97) (le c 122)) ./true
+     ? (and (ge c 65) (le c 90)) ./true
+     ? (and (ge c 48) (le c 57)) ./true
+     ? (eq c 95) ./true
+     ./false
+
+   + is_mod_char
+     \ c=nat
+     ^ bool
+     ? (lore_arch/is_ident_char c) ./true
+     ? (eq c 45) ./true
+     ? (eq c 46) ./true
+     ? (eq c 47) ./true
+     ./false
+
+   + is_rvr_name_char
+     \ c=nat
+     ^ bool
+     ? (lore_arch/is_ident_char c) ./true
+     ? (eq c 45) ./true
+     ? (eq c 58) ./true
+     ? (eq c 42) ./true
+     ? (eq c 33) ./true
+     ? (eq c 63) ./true
+     ? (eq c 60) ./true
+     ? (eq c 62) ./true
+     ? (eq c 47) ./true
+     ./false
+
+   + basename
+     \ s=str
+     ^ str
+     % i=nat s.len
+     ? (eq i 0) s
+     ? (eq s.at(i.dec) 47)
+       | s.slice i (sub s.len i)
+     | _ i.dec
+
+   + mod_key
+     \ lang=str name=str
+     ^ str
+     | str/cat_all [lang ":" name]
+
+   + strip_lang
+     \ key=str
+     ^ str
+     > {./some i=_} (str/find ":" key) key
+     | key.slice i.inc (sub key.len i.inc)
+
+   ' --- Directive parser (matches src/reaver/foil-lore.rvr) ---
+
+   + directive_kinds
+     ^ row[str]
+     ["component" "title" "layer" "reading" "act" "summary" "guide"
+      "uses" "forbids" "forbids_direct"
+      "invariant" "preserves" "verified_by"
+      "flow" "decision" "entry" "notice" "boundary" "example" "try"]
+
+   + keyed_directives
+     ^ row[str]
+     ["act" "uses" "forbids" "forbids_direct" "invariant" "flow" "decision" "boundary" "example"]
+
+   + parse_directive_line
+     \ raw=str line_no=nat decl_path=str
+     ^ maybe[lore_arch/tag]
+     ? (or (lt raw.len 2) (ne raw.at(0) 64)) ./none
+     = {* kind=_ rest=_} (lore_arch/split_first_word raw.slice(1 (sub raw.len 1)))
+     ? (not (lore_arch/has_str kind lore_arch/directive_kinds)) ./none
+     ? (lore_arch/has_str kind lore_arch/keyed_directives)
+       = {* k=_ v=_} (lore_arch/split_first_word rest)
+         sv (lore_arch/strip_sep v)
+       ? (equal[str] kind "example")
+         | ./some (lore_arch/tag kind k sv "" line_no decl_path)
+       | ./some (lore_arch/tag kind k "" sv line_no decl_path)
+     | ./some (lore_arch/tag kind "" "" rest line_no decl_path)
+
+   + parse_comment_block
+     \ raw_lines=row[lore_arch/raw_line] decl_path=str
+     ^ {* tags=row[lore_arch/tag] doctests=nat}
+     = seed (lore_arch/block_acc ./nil 0 ./none)
+     = done
+       | raw_lines.fold seed
+       \ st=lore_arch/block_acc item=lore_arch/raw_line
+       ^ lore_arch/block_acc
+       = raw     item.text
+         ln      item.line
+         trimmed raw.trim_ascii
+         indent  (lore_arch/count_spaces raw)
+         flushed
+           ? st.cur
+             > {./some t=_} st.tags.cons(t)
+             > ./none st.tags
+       ? (eq trimmed.len 0) (lore_arch/block_acc flushed st.dts ./none)
+       ? (lore_arch/starts_with "?=" trimmed) (lore_arch/block_acc flushed st.dts.inc ./none)
+       ? (and st.cur.is_some (ge indent 2))
+         = t2_opt=maybe[lore_arch/tag]
+             ? st.cur
+               > {./some t=_}
+                 = joined=str
+                     ? (equal[str] t.kind "example")
+                       = code_ln (raw.slice 2 (sub raw.len 2))
+                       ? (eq t.val.len 0) code_ln
+                       | str/cat_all [t.val str/nl code_ln]
+                     ? (eq t.val.len 0) trimmed
+                     | str/cat_all [t.val " " trimmed]
+                 | ./some (lore_arch/tag t.kind t.key t.meta joined t.line t.decl_path)
+               > ./none ./none
+         | lore_arch/block_acc st.tags st.dts t2_opt
+       ? (lore_arch/parse_directive_line raw ln decl_path)
+         > {./some parsed=_} (lore_arch/block_acc flushed st.dts (./some parsed))
+         > ./none (lore_arch/block_acc flushed st.dts ./none)
+     = final
+         ? done.cur
+           > {./some t=_} done.tags.cons(t)
+           > ./none done.tags
+     (* final.row.rev done.dts)
+
+   ' --- Foil source parser ---
+
+   + parse_foil_import
+     \ line=str
+     ^ maybe[str]
+     = t line.trim_ascii
+     ? (not (lore_arch/starts_with "-*" t)) ./none
+     = rest t.slice(2 (sub t.len 2)).trim_ascii
+     ? (not (lore_arch/starts_with "'/" rest)) ./none
+     = after rest.slice(2 (sub rest.len 2))
+     % i=nat 0
+     ^ maybe[str]
+     ? (or (ge i after.len) (not (lore_arch/is_mod_char after.at(i))))
+       ? (eq i 0) ./none
+       | ./some (after.slice 0 i)
+     | _ i.inc
+
+   + parse_foil_decl
+     \ line=str
+     ^ maybe[lore_arch/scope_frame]
+     = ind  (lore_arch/count_spaces line)
+       rest line.slice(ind (sub line.len ind))
+     ? (not (lore_arch/starts_with "+ " rest)) ./none
+     = after rest.slice(2 (sub rest.len 2)).trim_ascii
+     ? (eq after.len 0) ./none
+     = c0 after.at(0)
+       ok0 (or (and (ge c0 97) (le c0 122)) (or (and (ge c0 65) (le c0 90)) (eq c0 95)))
+     ? (not ok0) ./none
+     % i=nat 1
+     ^ maybe[lore_arch/scope_frame]
+     ? (or (ge i after.len) (not (lore_arch/is_ident_char after.at(i))))
+       | ./some (lore_arch/scope_frame ind (after.slice 0 i))
+     | _ i.inc
+
+   + pop_scope
+     \ indent=nat scope=row[lore_arch/scope_frame]
+     ^ row[lore_arch/scope_frame]
+     % cur=row[lore_arch/scope_frame] scope
+     ^ row[lore_arch/scope_frame]
+     ? (eq cur.len 0) cur
+     ? (le indent cur.at(cur.len.dec).indent)
+       | _ cur.take(cur.len.dec)
+     cur
+
+   + scope_path
+     \ scope=row[lore_arch/scope_frame]
+     ^ str
+     | str/join "/" (scope.map (\ x=lore_arch/scope_frame x.name))
+
+   + has_decl
+     \ name=str decls=row[lore_arch/decl_loc]
+     ^ bool
+     | decls.any (\ d=lore_arch/decl_loc equal[str](d.name name))
+
+   + trim_trailing_blank_lines
+     \ ls=row[str]
+     ^ row[str]
+     % n=nat ls.len
+     ^ row[str]
+     ? (eq n 0) row[str]/empty
+     ? (eq ls.at(n.dec).trim_ascii.len 0) (_ n.dec)
+     | ls.take n
+
+   + extract_foil_excerpt
+     \ raw_lines=row[str] entry_line=nat
+     ^ lore_arch/entry_excerpt
+     = n_lines raw_lines.len
+       idx0    (? (gt entry_line 0) entry_line.dec 0)
+       ' Walk back at most 8 lines to find the enclosing `+ decl` header
+       start_i=nat
+         % k=nat idx0
+         ^ nat
+         ? (lore_arch/parse_foil_decl raw_lines.at(k)).is_some k
+         ? (or (eq k 0) (ge (sub idx0 k) 8)) idx0
+         | _ k.dec
+       base_ind (lore_arch/count_spaces raw_lines.at(start_i))
+       lim      (add start_i 44)
+       max_end  (? (lt lim n_lines) lim n_lines)
+       end_i=nat
+         % j=nat start_i.inc
+         ^ nat
+         ? (ge j max_end) j
+         = ln_s raw_lines.at(j)
+           tr   ln_s.trim_ascii
+         ? (eq tr.len 0) (_ j.inc)
+         = ind (lore_arch/count_spaces ln_s)
+         ? (le ind base_ind) j
+         | _ j.inc
+       slice_l  (lore_arch/trim_trailing_blank_lines (raw_lines.drop(start_i).take((sub end_i start_i))))
+       code_txt (str/join str/nl slice_l)
+     | lore_arch/entry_excerpt entry_line start_i.inc code_txt
+
+   + extract_rvr_excerpt
+     \ raw_lines=row[str] entry_line=nat
+     ^ lore_arch/entry_excerpt
+     = n_lines raw_lines.len
+       idx0    (? (gt entry_line 0) entry_line.dec 0)
+       lim     (add idx0 36)
+       max_end (? (lt lim n_lines) lim n_lines)
+       end_i=nat
+         % j=nat idx0.inc seen_def=bool ./false
+         ^ nat
+         ? (ge j max_end) j
+         = ln_s   raw_lines.at(j)
+           is_def (lore_arch/starts_with "(define " ln_s)
+         ? (and seen_def is_def) j
+         ? (and seen_def (lore_arch/starts_with ";;" ln_s)) j
+         | _ j.inc (or seen_def is_def)
+       slice_l  (lore_arch/trim_trailing_blank_lines (raw_lines.drop(idx0).take((sub end_i idx0))))
+       code_txt (str/join str/nl slice_l)
+     | lore_arch/entry_excerpt entry_line idx0.inc code_txt
+
+   + build_excerpts
+     \ is_foil=bool raw_lines=row[str] tags=row[lore_arch/tag]
+     ^ row[lore_arch/entry_excerpt]
+     = etags (tags.keep (\ t=lore_arch/tag equal[str](t.kind "entry")))
+     | etags.map
+     \ t=lore_arch/tag
+     ^ lore_arch/entry_excerpt
+     ? is_foil (lore_arch/extract_foil_excerpt raw_lines t.line)
+     | lore_arch/extract_rvr_excerpt raw_lines t.line
+
+   + find_excerpt
+     \ ln=nat exs=row[lore_arch/entry_excerpt]
+     ^ maybe[lore_arch/entry_excerpt]
+     % i=nat 0
+     ^ maybe[lore_arch/entry_excerpt]
+     ? (ge i exs.len) ./none
+     ? (eq exs.at(i).line ln) (./some exs.at(i))
+     | _ i.inc
+
+   + parse_foil
+     ' @entry Extracts imports, nested declarations, and @directives from one .foil file.
+     \ name=str rel_path=str text=str
+     ^ lore_arch/module_info
+     = raw_lines | str/split_byte 10 text
+       n_lines   raw_lines.len
+     = flush
+         \ blk=row[lore_arch/raw_line] dpath=str
+           tags_acc=list[lore_arch/tag] dts=nat
+         ^ {* tags=list[lore_arch/tag] dts=nat}
+         ? (eq blk.len 0) (* tags_acc dts)
+         = {* new_tags=_ new_dts=_} (lore_arch/parse_comment_block blk dpath)
+           t2 (new_tags.fold tags_acc (\ a=list[lore_arch/tag] t=lore_arch/tag a.cons(t)))
+         (* t2 (add dts new_dts))
+     % idx=nat 0
+       imports=row[str] row[str]/empty
+       decls=row[lore_arch/decl_loc] row[lore_arch/decl_loc]/empty
+       scope=row[lore_arch/scope_frame] row[lore_arch/scope_frame]/empty
+       blk=row[lore_arch/raw_line] row[lore_arch/raw_line]/empty
+       blk_ind=maybe[nat] ./none
+       blk_path=str ""
+       tags_acc=list[lore_arch/tag] ./nil
+       dts=nat 0
+     ^ lore_arch/module_info
+     ? (ge idx n_lines)
+       = {* t_fin=_ d_fin=_} (flush blk blk_path tags_acc dts)
+         tags_row t_fin.row.rev
+         excerpts (lore_arch/build_excerpts ./true raw_lines tags_row)
+       | lore_arch/module_info name "foil" rel_path imports row[str]/empty
+         decls tags_row excerpts d_fin n_lines
+     = line   raw_lines.at(idx)
+       ln     idx.inc
+       m_imp  (lore_arch/parse_foil_import line)
+     ? m_imp
+       > {./some imp=_}
+         = {* t2=_ d2=_} (flush blk blk_path tags_acc dts)
+         | _ idx.inc (lore_arch/add_unique_str imp imports) decls scope
+           row[lore_arch/raw_line]/empty ./none "" t2 d2
+     = ind  (lore_arch/count_spaces line)
+       rest line.slice(ind (sub line.len ind))
+     ? (and (gt rest.len 0) (eq rest.at(0) 39))
+       = raw_body rest.slice(1 (sub rest.len 1))
+         body     (? (and (gt raw_body.len 0) (eq raw_body.at(0) 32))
+                    (raw_body.slice 1 (sub raw_body.len 1)) raw_body)
+         sc2      (lore_arch/pop_scope ind scope)
+         cpath    (lore_arch/scope_path sc2)
+         same_blk (and (gt blk.len 0)
+                    (and (equal[maybe[nat]] blk_ind (./some ind))
+                         (equal[str] blk_path cpath)))
+       ? same_blk
+         | _ idx.inc imports decls sc2 (blk.snoc (lore_arch/raw_line ln body)) blk_ind blk_path
+           tags_acc dts
+       = {* t2=_ d2=_} (flush blk blk_path tags_acc dts)
+       | _ idx.inc imports decls sc2 [(lore_arch/raw_line ln body)] (./some ind) cpath t2 d2
+     ' Non-comment line closes pending block
+     = {* t2=_ d2=_} (flush blk blk_path tags_acc dts)
+       trimmed line.trim_ascii
+     ? (eq trimmed.len 0)
+       | _ idx.inc imports decls scope row[lore_arch/raw_line]/empty ./none "" t2 d2
+     = m_decl (lore_arch/parse_foil_decl line)
+     ? m_decl
+       > {./some fr=_}
+         = sc2   (lore_arch/pop_scope fr.indent scope).snoc(fr)
+           full  (lore_arch/scope_path sc2)
+           dcls2 (? (lore_arch/has_decl full decls) decls (decls.snoc (lore_arch/decl_loc full ln)))
+         | _ idx.inc imports dcls2 sc2 row[lore_arch/raw_line]/empty ./none "" t2 d2
+     = sc2
+       ? (or (lore_arch/starts_with "~~" trimmed) (lore_arch/starts_with "-*" trimmed)) scope
+       | lore_arch/pop_scope ind scope
+     | _ idx.inc imports decls sc2 row[lore_arch/raw_line]/empty ./none "" t2 d2
+
+   ' --- Reaver source parser ---
+
+   + scan_while
+     \ pred={\ nat ^ bool} start=nat text=str
+     ^ nat
+     % i=nat start
+     ? (or (ge i text.len) (not (pred text.at(i)))) i
+     | _ i.inc
+
+   + scan_rvr_modules
+     \ text=str
+     ^ row[str]
+     = needle=str "(#module "
+     % i=nat 0 out=row[str] row[str]/empty
+     ^ row[str]
+     ? (ge i text.len) out
+     > {./some off=_} (str/find needle (text.slice i (sub text.len i))) out
+     = start  (add (add i off) needle.len)
+       j      (lore_arch/scan_while lore_arch/is_mod_char start text)
+       mod_nm (text.slice start (sub j start))
+       out2   (? (gt mod_nm.len 0) (lore_arch/add_unique_str mod_nm out) out)
+     | _ j out2
+
+   + scan_rvr_dyn_refs
+     \ text=str
+     ^ row[str]
+     ' Match `["mod" "sym"]` and `"stdlib/runtime..."` / `"namespace"` / `"vanes"`
+     = quoted_refs=row[str] ["stdlib/runtime" "namespace" "vanes"]
+       r0
+         | quoted_refs.fold row[str]/empty
+         \ acc=row[str] q=str
+         = pat (str/cat_all [str/quote q])
+         ? (str/find pat text).is_some (lore_arch/add_unique_str q acc)
+         acc
+     = open_pat (str/cat_all ["[" str/quote])
+     % i=nat 0 out=row[str] r0
+     ^ row[str]
+     ? (ge i text.len) out
+     > {./some off=_} (str/find open_pat (text.slice i (sub text.len i))) out
+     = s1   (add (add i off) 2)
+       j    (lore_arch/scan_while lore_arch/is_ident_char s1 text)
+       ok1  (and (gt j s1) (and (lt j text.len) (eq text.at(j) 34)))
+       out2
+         ? ok1
+           = tok  (text.slice s1 (sub j s1))
+             rest (text.slice j.inc (sub text.len j.inc)).trim_ascii
+             ok2  (and (gt rest.len 1) (eq rest.at(0) 34))
+           ? ok2 (lore_arch/add_unique_str tok out) out
+         out
+     | _ (add j 1) out2
+
+   + parse_rvr_define
+     \ line=str
+     ^ maybe[str]
+     ? (not (lore_arch/starts_with "(define " line)) ./none
+     = rest line.slice(8 (sub line.len 8)).trim_ascii
+       s    (? (and (gt rest.len 0) (eq rest.at(0) 40)) (rest.slice 1 (sub rest.len 1)) rest)
+     % i=nat 0
+     ^ maybe[str]
+     ? (or (ge i s.len) (not (lore_arch/is_rvr_name_char s.at(i))))
+       ? (eq i 0) ./none
+       | ./some (s.slice 0 i)
+     | _ i.inc
+
+   + parse_reaver
+     ' @entry Extracts #module imports, defines, and ;; @directives from one .rvr file.
+     \ name=str rel_path=str text=str
+     ^ lore_arch/module_info
+     = raw_lines | str/split_byte 10 text
+       n_lines   raw_lines.len
+       imports   (lore_arch/scan_rvr_modules text)
+       dyn_refs  (lore_arch/scan_rvr_dyn_refs text)
+     = flush
+         \ blk=row[lore_arch/raw_line] dpath=str
+           tags_acc=list[lore_arch/tag] dts=nat
+         ^ {* tags=list[lore_arch/tag] dts=nat}
+         ? (eq blk.len 0) (* tags_acc dts)
+         = {* new_tags=_ new_dts=_} (lore_arch/parse_comment_block blk dpath)
+           t2 (new_tags.fold tags_acc (\ a=list[lore_arch/tag] t=lore_arch/tag a.cons(t)))
+         (* t2 (add dts new_dts))
+     % idx=nat 0
+       decls=row[lore_arch/decl_loc] row[lore_arch/decl_loc]/empty
+       blk=row[lore_arch/raw_line] row[lore_arch/raw_line]/empty
+       blk_ind=maybe[nat] ./none
+       last_decl=str ""
+       tags_acc=list[lore_arch/tag] ./nil
+       dts=nat 0
+     ^ lore_arch/module_info
+     ? (ge idx n_lines)
+       = {* t_fin=_ d_fin=_} (flush blk last_decl tags_acc dts)
+         tags_row t_fin.row.rev
+         excerpts (lore_arch/build_excerpts ./false raw_lines tags_row)
+       | lore_arch/module_info name "reaver" rel_path imports dyn_refs
+         decls tags_row excerpts d_fin n_lines
+     = line raw_lines.at(idx)
+       ln   idx.inc
+       ind  (lore_arch/count_spaces line)
+       rest line.slice(ind (sub line.len ind))
+     ? (lore_arch/starts_with ";;" rest)
+       = k        (lore_arch/scan_while (\ c=nat eq(c 59)) 0 rest)
+         raw_body rest.slice(k (sub rest.len k))
+         body     (? (and (gt raw_body.len 0) (eq raw_body.at(0) 32))
+                    (raw_body.slice 1 (sub raw_body.len 1)) raw_body)
+         same_blk (and (gt blk.len 0) (equal[maybe[nat]] blk_ind (./some ind)))
+       ? same_blk
+         | _ idx.inc decls (blk.snoc (lore_arch/raw_line ln body)) blk_ind last_decl tags_acc dts
+       = {* t2=_ d2=_} (flush blk last_decl tags_acc dts)
+       | _ idx.inc decls [(lore_arch/raw_line ln body)] (./some ind) last_decl t2 d2
+     = m_def (lore_arch/parse_rvr_define line)
+     ? m_def
+       > {./some d_name=_}
+         = dcls2 (? (lore_arch/has_decl d_name decls) decls (decls.snoc (lore_arch/decl_loc d_name ln)))
+           has_comp (blk.any (\ item=lore_arch/raw_line lore_arch/starts_with("@component" item.text)))
+           target_p=str (? has_comp "" d_name)
+           {* t2=_ d2=_} (flush blk target_p tags_acc dts)
+         | _ idx.inc dcls2 row[lore_arch/raw_line]/empty ./none d_name t2 d2
+     = {* t2=_ d2=_} (flush blk last_decl tags_acc dts)
+       ld2=str (? (eq line.trim_ascii.len 0) "" last_decl)
+     | _ idx.inc decls row[lore_arch/raw_line]/empty ./none ld2 t2 d2
+
+   ' --- Native Foil repo scanner (ReadFolder + ReadFile) ---
+
+   + dir_ent_lt
+     \ a={* directory=nat name=str} b={* directory=nat name=str}
+     ^ bool
+     = {* directory=_ na=_} a
+       {* directory=_ nb=_} b
+     | lore_arch/str_lt na nb
+
+   + scan_foil_dir
+     \ fs_dir=str mod_prefix=str rel_prefix=str
+     ^ row[lore_arch/module_info]
+     = ;ents | ReadFolder fs_dir
+       sorted (lore_arch/sort_by[{* directory=nat name=str}] lore_arch/dir_ent_lt ents)
+     | sorted.fold row[lore_arch/module_info]/empty
+     \ ;acc=row[lore_arch/module_info] ent={* directory=nat name=str}
+     = {* is_dir=_ leaf=_} ent
+       child_fs  (str/cat_all [fs_dir "/" leaf])
+       child_rel (str/cat_all [rel_prefix "/" leaf])
+     ? (gt is_dir 0)
+       = child_mod (? (eq mod_prefix.len 0) leaf (str/cat_all [mod_prefix "/" leaf]))
+         ;sub_mods (lore_arch/scan_foil_dir child_fs child_mod child_rel)
+       | acc.weld sub_mods
+     ? (not (lore_arch/ends_with ".foil" leaf)) acc
+     = stem     (leaf.slice 0 (sub leaf.len 5))
+       mod_name (? (eq mod_prefix.len 0) stem (str/cat_all [mod_prefix "/" stem]))
+       ;bytes   (ReadFile child_fs)
+     ? (eq bytes 0) acc
+     = text (bar/to_str bytes)
+       info (lore_arch/parse_foil mod_name child_rel text)
+     | acc.snoc info
+
+   + scan_reaver_dir
+     \ fs_dir=str rel_prefix=str
+     ^ row[lore_arch/module_info]
+     = ;ents | ReadFolder fs_dir
+       sorted (lore_arch/sort_by[{* directory=nat name=str}] lore_arch/dir_ent_lt ents)
+     | sorted.fold row[lore_arch/module_info]/empty
+     \ ;acc=row[lore_arch/module_info] ent={* directory=nat name=str}
+     = {* is_dir=_ leaf=_} ent
+     ? (gt is_dir 0) acc
+     ? (not (lore_arch/ends_with ".rvr" leaf)) acc
+     = stem      (leaf.slice 0 (sub leaf.len 4))
+       child_fs  (str/cat_all [fs_dir "/" leaf])
+       child_rel (str/cat_all [rel_prefix "/" leaf])
+       ;bytes    (ReadFile child_fs)
+     ? (eq bytes 0) acc
+     = text (bar/to_str bytes)
+       info (lore_arch/parse_reaver stem child_rel text)
+     | acc.snoc info
+
+   + scan_repo_auto
+     ' Auto-detect whether Wisp --file-root is repo root (src/foil exists)
+     ' or src/ (foil exists directly).
+     \ ignored=nat
+     ^ {* mods=row[lore_arch/module_info] has_repo_root=bool}
+     = probe_p=str "src/foil"
+       ;probe_src | Try ReadFolder probe_p
+       has_src
+         ? probe_src
+           > {./ok ents=_} (gt ents.len 0)
+           > {./err _} ./false
+     ? has_src
+       = ;fm (lore_arch/scan_foil_dir "src/foil" "" "src/foil")
+         ;rm (lore_arch/scan_reaver_dir "src/reaver" "src/reaver")
+       (* (fm.weld rm) ./true)
+     = ;fm (lore_arch/scan_foil_dir "foil" "" "src/foil")
+       ;rm (lore_arch/scan_reaver_dir "reaver" "src/reaver")
+     (* (fm.weld rm) ./false)
+
+   ' --- Graph, Lookup & Verification ---
+
+   + find_mod
+     \ key=str mods=row[lore_arch/module_info]
+     ^ maybe[lore_arch/module_info]
+     % i=nat 0
+     ^ maybe[lore_arch/module_info]
+     ? (ge i mods.len) ./none
+     = m mods.at(i)
+     ? (equal[str] (lore_arch/mod_key m.lang m.name) key) (./some m)
+     | _ i.inc
+
+   + find_comp
+     \ cid=str comps=row[lore_arch/component]
+     ^ maybe[lore_arch/component]
+     % i=nat 0
+     ^ maybe[lore_arch/component]
+     ? (ge i comps.len) ./none
+     = c comps.at(i)
+     ? (equal[str] c.id cid) (./some c)
+     | _ i.inc
+
+   + find_comp_by_mod
+     \ mkey=str comps=row[lore_arch/component]
+     ^ maybe[str]
+     % i=nat 0
+     ^ maybe[str]
+     ? (ge i comps.len) ./none
+     = c comps.at(i)
+     ? (equal[str] (lore_arch/mod_key c.lang c.module) mkey) (./some c.id)
+     | _ i.inc
+
+   + find_inv
+     \ iid=str invs=row[lore_arch/invariant]
+     ^ maybe[lore_arch/invariant]
+     % i=nat 0
+     ^ maybe[lore_arch/invariant]
+     ? (ge i invs.len) ./none
+     = inv invs.at(i)
+     ? (equal[str] inv.id iid) (./some inv)
+     | _ i.inc
+
+   + lookup_name
+     \ alias=str idx=row[lore_arch/name_entry]
+     ^ maybe[str]
+     % i=nat 0
+     ^ maybe[str]
+     ? (ge i idx.len) ./none
+     ? (equal[str] idx.at(i).alias alias) (./some idx.at(i).key)
+     | _ i.inc
+
+   + put_name_default
+     \ alias=str key=str idx=row[lore_arch/name_entry]
+     ^ row[lore_arch/name_entry]
+     ? (lore_arch/lookup_name alias idx).is_some idx
+     idx.snoc((lore_arch/name_entry alias key))
+
+   + build_name_index
+     \ mods=row[lore_arch/module_info] comps=row[lore_arch/component]
+     ^ row[lore_arch/name_entry]
+     = i0
+         | comps.fold row[lore_arch/name_entry]/empty
+         \ acc=row[lore_arch/name_entry] c=lore_arch/component
+         acc.snoc((lore_arch/name_entry c.id (lore_arch/mod_key c.lang c.module)))
+       i1
+         | mods.fold i0
+         \ acc=row[lore_arch/name_entry] m=lore_arch/module_info
+         = k (lore_arch/mod_key m.lang m.name)
+           a1 (lore_arch/put_name_default m.name k acc)
+           a2 (lore_arch/put_name_default k k a1)
+         | lore_arch/put_name_default m.rel_path k a2
+     ' Unique basenames
+     | mods.fold i1
+     \ acc=row[lore_arch/name_entry] m=lore_arch/module_info
+     = base (lore_arch/basename m.name)
+       matches
+         | mods.keep
+         \ m2=lore_arch/module_info
+         | equal[str] (lore_arch/basename m2.name) base
+     ? (eq matches.len 1)
+       | lore_arch/put_name_default base (lore_arch/mod_key m.lang m.name) acc
+     acc
+
+   + find_bfs
+     \ key=str xs=row[lore_arch/bfs_entry]
+     ^ maybe[row[str]]
+     % i=nat 0
+     ^ maybe[row[str]]
+     ? (ge i xs.len) ./none
+     ? (equal[str] xs.at(i).key key) (./some xs.at(i).chain)
+     | _ i.inc
+
+   + transitive_imports
+     \ start_key=str mods=row[lore_arch/module_info]
+     ^ row[lore_arch/bfs_entry]
+     > {./some start=_} (lore_arch/find_mod start_key mods) row[lore_arch/bfs_entry]/empty
+     = lang start.lang
+       init
+         | start.imports.fold row[lore_arch/bfs_entry]/empty
+         \ acc=row[lore_arch/bfs_entry] imp=str
+         = k (lore_arch/mod_key lang imp)
+         ? (lore_arch/find_bfs k acc).is_some acc
+         acc.snoc((lore_arch/bfs_entry k [start.name imp]))
+     % q_idx=nat 0
+       visited=row[lore_arch/bfs_entry] init
+     ^ row[lore_arch/bfs_entry]
+     ? (ge q_idx visited.len) visited
+     = cur visited.at(q_idx)
+     > {./some cmod=_} (lore_arch/find_mod cur.key mods) (_ q_idx.inc visited)
+     = next_v
+         | cmod.imports.fold visited
+         \ acc=row[lore_arch/bfs_entry] imp=str
+         = nxt (lore_arch/mod_key lang imp)
+         ? (lore_arch/find_bfs nxt acc).is_some acc
+         acc.snoc((lore_arch/bfs_entry nxt cur.chain.snoc(imp)))
+     | _ q_idx.inc next_v
+
+   + parse_uses_flags
+     \ raw_val=str
+     ^ {* purpose=str protocol=bool}
+     ? (lore_arch/starts_with "[protocol]" raw_val)
+       (* (raw_val.slice 10 (sub raw_val.len 10)).trim_ascii ./true)
+     ? (lore_arch/starts_with "[runtime]" raw_val)
+       (* (raw_val.slice 9 (sub raw_val.len 9)).trim_ascii ./true)
+     (* raw_val ./false)
+
+   + verify_decl_in_mod
+     \ decl_part=str m=lore_arch/module_info
+     ^ bool
+     = suf (str/cat_all ["/" decl_part])
+     | m.decls.any
+     \ d=lore_arch/decl_loc
+     | or (equal[str] d.name decl_part) (lore_arch/ends_with suf d.name)
+
+   + verify_target_exists
+     \ ref=str has_repo_root=bool mods=row[lore_arch/module_info]
+     ^ bool
+     ? (eq ref.len 0) ./false
+     ? (lore_arch/find_mod (lore_arch/mod_key "foil" ref) mods).is_some ./true
+     ? (lore_arch/find_mod (lore_arch/mod_key "reaver" ref) mods).is_some ./true
+     ? (str/find ":" ref)
+       > {./some ci=_}
+         = mp ref.slice(0 ci)
+           dp ref.slice(ci.inc (sub ref.len ci.inc))
+         ? (lore_arch/find_mod (lore_arch/mod_key "foil" mp) mods)
+           > {./some m=_} (lore_arch/verify_decl_in_mod dp m)
+         ? (lore_arch/find_mod (lore_arch/mod_key "reaver" mp) mods)
+           > {./some m=_} (lore_arch/verify_decl_in_mod dp m)
+         ./false
+     ' Check module/decl slash split for Foil
+     = slash_ok=bool
+       = parts (str/split_byte 47 ref)
+       ? (lt parts.len 2) ./false
+       % cut=nat parts.len.dec
+       ^ bool
+       ? (eq cut 0) ./false
+       = mp (str/join "/" parts.take(cut))
+         dp (str/join "/" parts.drop(cut))
+       ? (lore_arch/find_mod (lore_arch/mod_key "foil" mp) mods)
+         > {./some m=_}
+           ? (lore_arch/verify_decl_in_mod dp m) ./true
+           (_ cut.dec)
+       | _ cut.dec
+     ? slash_ok ./true
+     ' Host script file path (e.g. x/core-reload-test.py)
+     ? has_repo_root
+       = ;bytes (ReadFile ref)
+       | gt bytes 0
+     ' When running inside --file-root src/, accept x/* script paths syntactically
+     | lore_arch/starts_with "x/" ref
+
+   + build_model
+     ' @entry Verifies all edges, forbidden boundaries, invariants, and test links across the scanned repo.
+     ' @preserves lore_zero_drift
+     \ mods_raw=row[lore_arch/module_info] has_repo_root=bool
+     ^ lore_arch/model
+     = mods
+         | lore_arch/sort_by[lore_arch/module_info]
+           (\ a=lore_arch/module_info b=lore_arch/module_info
+             lore_arch/str_lt((lore_arch/mod_key a.lang a.name) (lore_arch/mod_key b.lang b.name)))
+           mods_raw
+     ' Pass 1: collect components and invariants
+     = p1_seed (lore_arch/pass_acc row[lore_arch/component]/empty row[lore_arch/invariant]/empty row[lore_arch/diag]/empty)
+     = p1
+         | mods.fold p1_seed
+         \ pa=lore_arch/pass_acc m=lore_arch/module_info
+         ^ lore_arch/pass_acc
+         = comps pa.comps
+           invs  pa.invs
+           diags pa.diags
+           ctags (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "component")))
+         ? (eq ctags.len 0) pa
+         = cid ctags.at(0).val.trim_ascii
+         ? (eq cid.len 0)
+           = d (lore_arch/diag "error" "empty-component-id" "" m.rel_path ctags.at(0).line
+                 "@component directive requires a component id")
+           | pa.set_diags diags.snoc(d)
+         ? (lore_arch/find_comp cid comps).is_some
+           = d (lore_arch/diag "error" "duplicate-component" cid m.rel_path ctags.at(0).line
+                 (str/cat_all ["duplicate @component " cid]))
+           | pa.set_diags diags.snoc(d)
+         = title_ts (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "title")))
+           layer_ts (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "layer")))
+           read_ts  (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "reading")))
+           act_ts   (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "act")))
+           sum_ts   (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "summary")))
+           guide_ts (m.tags.keep (\ t=lore_arch/tag equal[str](t.kind "guide")))
+           title=str (? (gt title_ts.len 0) title_ts.at(0).val cid)
+           layer=str (? (gt layer_ts.len 0) layer_ts.at(0).val.trim_ascii "runtime")
+           act_id=str (? (gt act_ts.len 0) act_ts.at(0).key.trim_ascii "")
+           act_title=str (? (gt act_ts.len 0) act_ts.at(0).val.trim_ascii "")
+           summary  (str/join " " (sum_ts.map (\ t=lore_arch/tag t.val))).trim_ascii
+           guides   (guide_ts.map (\ t=lore_arch/tag t.val.trim_ascii))
+           r_parsed={* reading=maybe[nat] diags=row[lore_arch/diag]}
+             ? (gt read_ts.len 0)
+               ? (nat/parse read_ts.at(0).val.trim_ascii)
+                 > {./some n=_} (* (./some n) diags)
+                 > ./none
+                   = d (lore_arch/diag "error" "invalid-reading-order" cid m.rel_path read_ts.at(0).line
+                         (str/cat_all ["@reading must be an integer, got " read_ts.at(0).val]))
+                   (* ./none diags.snoc(d))
+             (* ./none diags)
+           {* reading=_ d_after_r=_} r_parsed
+           mkey (lore_arch/mod_key m.lang m.name)
+           trans_bfs (lore_arch/transitive_imports mkey mods)
+           trans_names (trans_bfs.map (\ e=lore_arch/bfs_entry lore_arch/strip_lang(e.key)))
+         = fold_seed
+             | lore_arch/tag_acc
+               row[lore_arch/use_edge]/empty
+               row[lore_arch/forbid_edge]/empty
+               row[lore_arch/invariant]/empty
+               invs
+               row[lore_arch/pres_ref]/empty
+               row[lore_arch/ver_ref]/empty
+               row[lore_arch/flow_item]/empty
+               row[lore_arch/decision_item]/empty
+               row[lore_arch/boundary_item]/empty
+               row[lore_arch/entry_item]/empty
+               row[lore_arch/example_item]/empty
+               d_after_r
+         = collected
+             | m.tags.fold fold_seed
+             \ st=lore_arch/tag_acc t=lore_arch/tag
+             ^ lore_arch/tag_acc
+             ? (equal[str] t.kind "uses")
+               = {* purp=_ proto=_} (lore_arch/parse_uses_flags t.val)
+                 u (lore_arch/use_edge t.key t.key purp proto t.line)
+               | st.set_uses st.uses.snoc(u)
+             ? (equal[str] t.kind "forbids")
+               = f (lore_arch/forbid_edge t.key t.key t.val ./false t.line)
+               | st.set_forbs st.forbs.snoc(f)
+             ? (equal[str] t.kind "forbids_direct")
+               = f (lore_arch/forbid_edge t.key t.key t.val ./true t.line)
+               | st.set_forbs st.forbs.snoc(f)
+             ? (equal[str] t.kind "invariant")
+               ? (eq t.key.len 0)
+                 = d (lore_arch/diag "error" "empty-invariant-id" cid m.rel_path t.line "@invariant requires an identifier")
+                 | st.set_ds st.ds.snoc(d)
+               ? (lore_arch/find_inv t.key st.all_invs).is_some
+                 = d (lore_arch/diag "error" "duplicate-invariant" cid m.rel_path t.line
+                       (str/cat_all ["duplicate @invariant " t.key]))
+                 | st.set_ds st.ds.snoc(d)
+               = inv (lore_arch/invariant t.key t.val cid m.rel_path t.line t.decl_path
+                       row[lore_arch/inv_pres]/empty row[lore_arch/inv_ver]/empty)
+               | st.set_c_invs(st.c_invs.snoc(inv)).set_all_invs(st.all_invs.snoc(inv))
+             ? (equal[str] t.kind "preserves")
+               = p (lore_arch/pres_ref t.val.trim_ascii t.decl_path t.line)
+               | st.set_pres st.pres.snoc(p)
+             ? (equal[str] t.kind "verified_by")
+               = vt t.val.trim_ascii
+                 {* w1=_ w2=_} (lore_arch/split_first_word vt)
+                 v (? (gt w2.len 0)
+                     (lore_arch/ver_ref w1 (lore_arch/strip_sep w2) t.decl_path t.line)
+                     (lore_arch/ver_ref "" vt t.decl_path t.line))
+               | st.set_vers st.vers.snoc(v)
+             ? (equal[str] t.kind "flow")
+               = fl (lore_arch/flow_item t.key t.val t.line)
+               | st.set_flows st.flows.snoc(fl)
+             ? (equal[str] t.kind "decision")
+               = dc (lore_arch/decision_item t.key t.val t.line)
+               | st.set_decs st.decs.snoc(dc)
+             ? (equal[str] t.kind "boundary")
+               = bd (lore_arch/boundary_item t.key t.val t.decl_path t.line)
+               | st.set_bounds st.bounds.snoc(bd)
+             ? (equal[str] t.kind "entry")
+               = lbl=str (? (gt t.val.len 0) t.val (? (gt t.decl_path.len 0) t.decl_path cid))
+                 ex_opt  (lore_arch/find_excerpt t.line m.excerpts)
+                 st_ln   (ex_opt.run(\ x=lore_arch/entry_excerpt x.start_line).fall(t.line))
+                 emp_c=str ""
+                 cd_txt  (ex_opt.run(\ x=lore_arch/entry_excerpt x.code).fall(emp_c))
+                 en      (lore_arch/entry_item lbl "" t.decl_path t.line st_ln cd_txt)
+               | st.set_ents st.ents.snoc(en)
+             ? (equal[str] t.kind "notice")
+               ? (eq st.ents.len 0) st
+               = last_e st.ents.at(st.ents.len.dec)
+                 n_txt=str (? (eq last_e.notice.len 0) t.val.trim_ascii (str/cat_all [last_e.notice " " t.val.trim_ascii]))
+                 upd_e  (last_e.set_notice n_txt)
+               | st.set_ents (st.ents.take(st.ents.len.dec).snoc upd_e)
+             ? (equal[str] t.kind "example")
+               = cap=str (? (and (eq t.val.len 0) (gt t.meta.len 0)) "" t.meta)
+                 cod=str (? (and (eq t.val.len 0) (gt t.meta.len 0)) t.meta t.val)
+                 ex (lore_arch/example_item t.key cap cod "" t.line)
+               | st.set_exs st.exs.snoc(ex)
+             ? (equal[str] t.kind "try")
+               ? (eq st.exs.len 0) st
+               = last_x st.exs.at(st.exs.len.dec)
+                 h_txt=str (? (eq last_x.try_hint.len 0) t.val.trim_ascii (str/cat_all [last_x.try_hint " " t.val.trim_ascii]))
+                 upd_x  (last_x.set_try_hint h_txt)
+               | st.set_exs (st.exs.take(st.exs.len.dec).snoc upd_x)
+             st
+         = comp (lore_arch/component cid title layer reading act_id act_title summary guides
+                  m.name m.lang m.rel_path
+                  m.lines m.doctests collected.uses collected.forbs collected.c_invs
+                  collected.pres collected.vers collected.flows collected.decs
+                  collected.bounds collected.ents collected.exs row[lore_arch/used_by_item]/empty
+                  m.imports trans_names)
+         | lore_arch/pass_acc comps.snoc(comp) collected.all_invs collected.ds
+
+     ' Pass 2: verify edges, boundaries, invariants, and compute reverse used_by
+     = comps1   (lore_arch/sort_by[lore_arch/component] (\ a=lore_arch/component b=lore_arch/component lore_arch/str_lt(a.id b.id)) p1.comps)
+       invs1    p1.invs
+       diags1   p1.diags
+       name_idx (lore_arch/build_name_index mods comps1)
+
+     = p2_seed (lore_arch/pass_acc comps1 invs1 diags1)
+     = p2
+         | comps1.fold p2_seed
+         \ pa2=lore_arch/pass_acc comp=lore_arch/component
+         ^ lore_arch/pass_acc
+         = cs pa2.comps
+           is pa2.invs
+           ds pa2.diags
+           mkey (lore_arch/mod_key comp.lang comp.module)
+         > {./some m=_} (lore_arch/find_mod mkey mods) pa2
+         = trans_bfs (lore_arch/transitive_imports mkey mods)
+           direct_keys (m.imports.map (\ imp=str lore_arch/mod_key(comp.lang imp)))
+
+         ' Check @uses & populate reverse used_by
+         = u_done
+             | comp.uses.fold (* row[lore_arch/use_edge]/empty cs ds)
+             \ {* u_out=_ cs_cur=_ ds_cur=_} u=lore_arch/use_edge
+             ^ {* row[lore_arch/use_edge] row[lore_arch/component] row[lore_arch/diag]}
+             > {./some rkey=_} (lore_arch/lookup_name u.target name_idx)
+               = d (lore_arch/diag "error" "unknown-uses-target" comp.id comp.rel_path u.line
+                     (str/cat_all ["@uses " u.target " does not match any known component or module"]))
+               (* u_out.snoc(u) cs_cur ds_cur.snoc(d))
+             = t_cid_opt (lore_arch/find_comp_by_mod rkey comps1)
+               resolved  t_cid_opt.fall((lore_arch/strip_lang rkey))
+               u2        (lore_arch/use_edge u.target resolved u.purpose u.protocol u.line)
+               cs2=row[lore_arch/component]
+                 ? t_cid_opt
+                   > {./some tcid=_}
+                     | cs_cur.map
+                     \ c0=lore_arch/component
+                     ? (not (equal[str] c0.id tcid)) c0
+                     = ub (lore_arch/used_by_item comp.id u.purpose u.protocol)
+                     | c0.set_used_by c0.used_by.snoc(ub)
+                   > ./none cs_cur
+             ? u.protocol (* u_out.snoc(u2) cs2 ds_cur)
+             = same_hit (lore_arch/find_bfs rkey trans_bfs).is_some
+               cross_hit
+                 > {./some tmod=_} (lore_arch/find_mod rkey mods) ./false
+                 | and (and (equal[str] comp.lang "reaver") (equal[str] tmod.lang "foil"))
+                   (or (lore_arch/has_str tmod.name m.dyn_refs)
+                     (or (lore_arch/has_str (lore_arch/basename tmod.name) m.dyn_refs)
+                       (or (lore_arch/has_str u.target m.dyn_refs)
+                           (lore_arch/has_str "stdlib/runtime" m.dyn_refs))))
+             ? (or same_hit cross_hit) (* u_out.snoc(u2) cs2 ds_cur)
+             = d (lore_arch/diag "error" "stale-uses-edge" comp.id comp.rel_path u.line
+                   (str/cat_all ["@uses " u.target " (" rkey ") is not imported or referenced by " comp.rel_path]))
+             (* u_out.snoc(u2) cs2 ds_cur.snoc(d))
+         = {* uses2=_ cs_u=_ ds_u=_} u_done
+
+         ' Check @forbids and @forbids_direct
+         = f_done
+             | comp.forbids.fold (* row[lore_arch/forbid_edge]/empty ds_u)
+             \ {* f_out=_ ds_cur=_} f=lore_arch/forbid_edge
+             ^ {* row[lore_arch/forbid_edge] row[lore_arch/diag]}
+             > {./some rkey=_} (lore_arch/lookup_name f.target name_idx)
+               = d (lore_arch/diag "error" "unknown-forbids-target" comp.id comp.rel_path f.line
+                     (str/cat_all ["@forbids " f.target " does not match any known component or module"]))
+               (* f_out.snoc(f) ds_cur.snoc(d))
+             = resolved (lore_arch/find_comp_by_mod rkey comps1).fall((lore_arch/strip_lang rkey))
+               f2 (lore_arch/forbid_edge f.target resolved f.reason f.direct f.line)
+             ? f.direct
+               ? (lore_arch/has_str rkey direct_keys)
+                 = d (lore_arch/diag "error" "forbidden-direct-dependency" comp.id comp.rel_path f.line
+                       (str/cat_all ["@forbids_direct " f.target " violated by direct import in " comp.rel_path " (" f.reason ")"]))
+                 (* f_out.snoc(f2) ds_cur.snoc(d))
+               (* f_out.snoc(f2) ds_cur)
+             ? (lore_arch/find_bfs rkey trans_bfs)
+               > {./some chain=_}
+                 = d (lore_arch/diag "error" "forbidden-dependency" comp.id comp.rel_path f.line
+                       (str/cat_all ["@forbids " f.target " violated via " (str/join " -> " chain) " (" f.reason ")"]))
+                 (* f_out.snoc(f2) ds_cur.snoc(d))
+             (* f_out.snoc(f2) ds_cur)
+         = {* forbs2=_ ds_f=_} f_done
+
+         ' Check @preserves
+         = pr_done
+             | comp.preserves.fold (* is ds_f)
+             \ {* is_cur=_ ds_cur=_} pr=lore_arch/pres_ref
+             ^ {* row[lore_arch/invariant] row[lore_arch/diag]}
+             ? (lore_arch/find_inv pr.invariant is_cur).is_none
+               = d (lore_arch/diag "error" "unknown-invariant" comp.id comp.rel_path pr.line
+                     (str/cat_all ["@preserves " pr.invariant " references undeclared invariant"]))
+               (* is_cur ds_cur.snoc(d))
+             = is2
+                 | is_cur.map
+                 \ inv=lore_arch/invariant
+                 ? (not (equal[str] inv.id pr.invariant)) inv
+                 = item (lore_arch/inv_pres comp.id pr.decl comp.rel_path pr.line)
+                 | inv.set_preserved_by inv.preserved_by.snoc(item)
+             (* is2 ds_cur)
+         = {* is_p=_ ds_p=_} pr_done
+
+         ' Check @verified_by
+         = v_done
+             | comp.verified_by.fold (* is_p ds_p)
+             \ {* is_cur=_ ds_cur=_} vr=lore_arch/ver_ref
+             ^ {* row[lore_arch/invariant] row[lore_arch/diag]}
+             = ds1=row[lore_arch/diag]
+                 ? (and (gt vr.invariant.len 0) (lore_arch/find_inv vr.invariant is_cur).is_none)
+                   = d (lore_arch/diag "error" "unknown-invariant" comp.id comp.rel_path vr.line
+                         (str/cat_all ["@verified_by references undeclared invariant " vr.invariant]))
+                   ds_cur.snoc(d)
+                 ds_cur
+               ok_t (lore_arch/verify_target_exists vr.target has_repo_root mods)
+             ? (not ok_t)
+               = d (lore_arch/diag "error" "missing-verifier" comp.id comp.rel_path vr.line
+                     (str/cat_all ["@verified_by target " vr.target " does not exist"]))
+               (* is_cur ds1.snoc(d))
+             ? (eq vr.invariant.len 0) (* is_cur ds1)
+             = is2
+                 | is_cur.map
+                 \ inv=lore_arch/invariant
+                 ? (not (equal[str] inv.id vr.invariant)) inv
+                 = already (inv.verified_by.any (\ x=lore_arch/inv_ver equal[str](x.target vr.target)))
+                 ? already inv
+                 | inv.set_verified_by inv.verified_by.snoc((lore_arch/inv_ver vr.target comp.id))
+             (* is2 ds1)
+         = {* is_v=_ ds_v=_} v_done
+
+         ' Update resolved uses/forbids on comp inside cs_u
+         = cs_fin
+             | cs_u.map
+             \ c0=lore_arch/component
+             ? (not (equal[str] c0.id comp.id)) c0
+             | c0.set_uses(uses2).set_forbids(forbs2)
+         | lore_arch/pass_acc cs_fin is_v ds_v
+
+     ' Sync enriched invariants (with preserved_by / verified_by) back onto owning components
+     = invs_sorted (lore_arch/sort_by[lore_arch/invariant] (\ a=lore_arch/invariant b=lore_arch/invariant lore_arch/str_lt(a.id b.id)) p2.invs)
+       comps_final
+         | p2.comps.map
+         \ c=lore_arch/component
+         = c_invs (invs_sorted.keep (\ inv=lore_arch/invariant equal[str](inv.component c.id)))
+         | c.set_invariants c_invs
+     | lore_arch/model mods comps_final invs_sorted p2.diags
+
+   + all_foil_examples
+     \ m=lore_arch/model
+     ^ row[lore_arch/example_case]
+     | m.components.fold row[lore_arch/example_case]/empty
+     \ acc=row[lore_arch/example_case] c=lore_arch/component
+     ^ row[lore_arch/example_case]
+     ? (not (equal[str] c.lang "foil")) acc
+     | c.examples.fold acc
+     \ out=row[lore_arch/example_case] ex=lore_arch/example_item
+     ^ row[lore_arch/example_case]
+     out.snoc((lore_arch/example_case c.id c.module ex.id ex.code ex.line))
+
+   + load_repo_model
+     \ ignored=nat
+     ^ lore_arch/model
+     = ;{* mods=_ has_repo_root=_} (lore_arch/scan_repo_auto 0)
+     | lore_arch/build_model mods has_repo_root
+
+   ' --- Human & Agent Formatters ---
+
+   + error_count
+     \ m=lore_arch/model
+     ^ nat
+     (m.diagnostics.keep (\ d=lore_arch/diag equal[str](d.severity "error"))).len
+
+   + format_check
+     \ m=lore_arch/model
+     ^ str
+     = errs (lore_arch/error_count m)
+       dlines
+         | m.diagnostics.map
+         \ d=lore_arch/diag
+         | str/cat_all ["ERROR [" d.code "] " d.rel_path ":" d.line.show ": " d.message]
+       summary
+         ? (gt errs 0)
+           | str/cat_all ["Lore check FAILED: " m.components.len.show " components, "
+               m.invariants.len.show " invariants, " errs.show " errors"]
+         | str/cat_all [m.components.len.show " components, " m.invariants.len.show
+             " invariants verified (" m.modules.len.show " modules scanned, 0 errors)"]
+     | str/cat_all [(str/join str/nl (dlines.snoc summary)) str/nl]
+
+   + comp_sort_key
+     \ a=lore_arch/component b=lore_arch/component
+     ^ bool
+     = ra a.reading.fall(999)
+       rb b.reading.fall(999)
+     ? (lt ra rb) ./true
+     ? (gt ra rb) ./false
+     | lore_arch/str_lt a.id b.id
+
+   + layer_lt
+     \ a=str b=str
+     ^ bool
+     = ra (lore_arch/layer_rank a)
+       rb (lore_arch/layer_rank b)
+     ? (lt ra rb) ./true
+     ? (gt ra rb) ./false
+     | lore_arch/str_lt a b
+
+   + format_map
+     \ layer_filter=str m=lore_arch/model
+     ^ str
+     = errs (lore_arch/error_count m)
+       head (str/cat_all ["# Shrine System Map (" m.components.len.show " components, "
+               m.invariants.len.show " invariants, " errs.show " errors)"])
+       filtered=row[lore_arch/component]
+         ? (eq layer_filter.len 0) m.components
+         | m.components.keep (\ c=lore_arch/component equal[str](c.layer layer_filter))
+       layers_u
+         | filtered.fold row[str]/empty
+         \ acc=row[str] c=lore_arch/component
+         ^ row[str]
+         | lore_arch/add_unique_str c.layer acc
+       layers (lore_arch/sort_by[str] lore_arch/layer_lt layers_u)
+       init_s=row[str] [head]
+       sections
+         | layers.fold init_s
+         \ acc=row[str] layer=str
+         ^ row[str]
+         = cs (lore_arch/sort_by[lore_arch/component] lore_arch/comp_sort_key
+                (filtered.keep (\ c=lore_arch/component equal[str](c.layer layer))))
+           s0 acc.snoc((str/cat_all [str/nl "## Layer: " layer]))
+         | cs.fold s0
+         \ out=row[str] c=lore_arch/component
+         ^ row[str]
+         = empty_s=str ""
+           rd (c.reading.run(\ n=nat str/cat_all([" [read #" n.show "]"])).fall(empty_s))
+           desc=str (? (gt c.summary.len 0) c.summary c.title)
+           l0 out.snoc((str/cat_all ["- **" c.id "** (`" c.rel_path "`, " c.lines.show "L)" rd " — " desc]))
+           l1
+             ? (eq c.uses.len 0) l0
+             = u_str (str/join ", " (c.uses.map (\ u=lore_arch/use_edge (? u.protocol (str/cat_all [u.resolved "*"]) u.resolved))))
+             l0.snoc((str/cat_all ["  uses: " u_str]))
+           l2
+             ? (eq c.forbids.len 0) l1
+             = f_str (str/join ", " (c.forbids.map (\ f=lore_arch/forbid_edge (? f.direct (str/cat_all [f.resolved "(direct)"]) f.resolved))))
+             l1.snoc((str/cat_all ["  forbids: " f_str]))
+           l3
+             ? (eq c.invariants.len 0) l2
+             = i_str (str/join ", " (c.invariants.map (\ inv=lore_arch/invariant inv.id)))
+             l2.snoc((str/cat_all ["  invariants: " i_str]))
+         l3
+     | str/cat_all [(str/join str/nl sections) str/nl]
+
+   + resolve_component
+     \ query=str m=lore_arch/model
+     ^ maybe[lore_arch/component]
+     ? (lore_arch/find_comp query m.components)
+       > {./some c=_} (./some c)
+     = q (? (lore_arch/starts_with "./" query) (query.slice 2 (sub query.len 2)) query)
+       suf (str/cat_all ["/" q])
+     % i=nat 0
+     ^ maybe[lore_arch/component]
+     ? (ge i m.components.len) ./none
+     = c m.components.at(i)
+     ? (or (equal[str] c.rel_path q) (or (equal[str] c.module q) (lore_arch/ends_with suf c.rel_path)))
+       | ./some c
+     | _ i.inc
+
+   + format_contract
+     \ query=str m=lore_arch/model
+     ^ str
+     > {./some c=_} (lore_arch/resolve_component query m)
+       | str/cat_all ["No @component found matching " str/quote query str/quote "." str/nl]
+     = empty_s=str ""
+       rd (c.reading.run(\ n=nat str/cat_all([", reading: #" n.show])).fall(empty_s))
+       l0
+         [ (str/cat_all ["# " c.title " (`@component " c.id "`)"])
+           (str/cat_all ["File: `" c.rel_path "` (" c.lines.show " lines, layer: `" c.layer "`" rd ")"]) ]
+       l1 (? (gt c.summary.len 0) l0.snoc((str/cat_all [str/nl c.summary])) l0)
+       l2
+         ? (eq c.uses.len 0) l1
+         | c.uses.fold (l1.snoc (str/cat_all [str/nl "## Uses"]))
+         \ acc=row[str] u=lore_arch/use_edge
+         = pr=str (? u.protocol " [protocol]" "")
+         acc.snoc((str/cat_all ["- `" u.target "`" pr " — " u.purpose]))
+       l3
+         ? (eq c.forbids.len 0) l2
+         | c.forbids.fold (l2.snoc (str/cat_all [str/nl "## Forbids"]))
+         \ acc=row[str] f=lore_arch/forbid_edge
+         = sc=str (? f.direct " (direct)" " (transitive)")
+         acc.snoc((str/cat_all ["- `" f.target "`" sc " — " f.reason]))
+       l4
+         ? (eq c.used_by.len 0) l3
+         | c.used_by.fold (l3.snoc (str/cat_all [str/nl "## Used By"]))
+         \ acc=row[str] u=lore_arch/used_by_item
+         acc.snoc((str/cat_all ["- `" u.component "` — " u.purpose]))
+       l5
+         ? (eq c.invariants.len 0) l4
+         | c.invariants.fold (l4.snoc (str/cat_all [str/nl "## Invariants"]))
+         \ acc=row[str] inv=lore_arch/invariant
+         = a1 acc.snoc((str/cat_all ["- **" inv.id "** (L" inv.line.show "): " inv.statement]))
+         ? (eq inv.verified_by.len 0) a1
+         = vs (str/join ", " (inv.verified_by.map (\ v=lore_arch/inv_ver str/cat_all(["`" v.target "`"]))))
+         a1.snoc((str/cat_all ["  verified by: " vs]))
+       l6
+         ? (eq c.flows.len 0) l5
+         | c.flows.fold (l5.snoc (str/cat_all [str/nl "## Flows"]))
+         \ acc=row[str] fl=lore_arch/flow_item
+         acc.snoc((str/cat_all ["- **" fl.id "**: `" fl.steps "`"]))
+       l7
+         ? (eq c.decisions.len 0) l6
+         | c.decisions.fold (l6.snoc (str/cat_all [str/nl "## Decisions"]))
+         \ acc=row[str] dc=lore_arch/decision_item
+         acc.snoc((str/cat_all ["- **" dc.id "**: " dc.rationale]))
+       l8
+         ? (eq c.entries.len 0) l7
+         | c.entries.fold (l7.snoc (str/cat_all [str/nl "## Reading Landmarks"]))
+         \ acc=row[str] e=lore_arch/entry_item
+         = d=str (? (gt e.decl.len 0) (str/cat_all [" (`" e.decl "`)"]) "")
+         acc.snoc((str/cat_all ["- L" e.line.show ": " e.label d]))
+       l9
+         ? (eq c.verified_by.len 0) l8
+         | c.verified_by.fold (l8.snoc (str/cat_all [str/nl "## Verified By"]))
+         \ acc=row[str] v=lore_arch/ver_ref
+         = inv=str (? (gt v.invariant.len 0) (str/cat_all [" [" v.invariant "]"]) "")
+         acc.snoc((str/cat_all ["- `" v.target "`" inv]))
+     | str/cat_all [(str/join str/nl l9) str/nl]
+
+   + format_tour
+     \ m=lore_arch/model
+     ^ str
+     = ordered (lore_arch/sort_by[lore_arch/component] lore_arch/comp_sort_key
+                 (m.components.keep (\ c=lore_arch/component c.reading.is_some)))
+       tour_init=row[str] ["# Shrine Reading Tour (Generated from Live `@reading` & `@entry` Lore)"]
+       lines
+         | ordered.fold tour_init
+         \ acc=row[str] c=lore_arch/component
+         = n  c.reading.fall(0)
+           a1 acc.snoc((str/cat_all [str/nl "## " n.show ". " c.title " (`" c.rel_path "`, " c.lines.show "L)"]))
+           a2 (? (gt c.summary.len 0) a1.snoc(c.summary) a1)
+           a3
+             ? (eq c.entries.len 0) a2
+             = lm=str "Landmarks:"
+             | c.entries.fold (a2.snoc lm)
+             \ out=row[str] e=lore_arch/entry_item
+             = d=str (? (gt e.decl.len 0) (str/cat_all [" — `" e.decl "`"]) "")
+             out.snoc((str/cat_all ["  - `" c.rel_path ":" e.line.show "` " e.label d]))
+           a4
+             ? (eq c.invariants.len 0) a3
+             = ivs (str/join ", " (c.invariants.map (\ i=lore_arch/invariant str/cat_all(["`" i.id "`"]))))
+             a3.snoc((str/cat_all ["Key invariants: " ivs]))
+         a4
+     | str/cat_all [(str/join str/nl lines) str/nl]
+
+   ' --- JSON serialization (stdlib/json) ---
+
+   + inv_pres_to_json
+     \ p=lore_arch/inv_pres
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "component" p.component)
+       (lore_json/json/kv_str "decl" p.decl)
+       (lore_json/json/kv_str "rel_path" p.rel_path)
+       (lore_json/json/kv_nat "line" p.line)
+
+   + inv_ver_to_json
+     \ v=lore_arch/inv_ver
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "target" v.target)
+       (lore_json/json/kv_str "component" v.component)
+
+   + inv_to_json
+     \ inv=lore_arch/invariant
+     ^ lore_json/json
+     = p_arr (lore_json/json/arr (inv.preserved_by.map lore_arch/inv_pres_to_json))
+       v_arr (lore_json/json/arr (inv.verified_by.map lore_arch/inv_ver_to_json))
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "id" inv.id)
+       (lore_json/json/kv_str "statement" inv.statement)
+       (lore_json/json/kv_str "component" inv.component)
+       (lore_json/json/kv_str "rel_path" inv.rel_path)
+       (lore_json/json/kv_nat "line" inv.line)
+       (lore_json/json/kv_str "decl" inv.decl)
+       (lore_json/jkv "preserved_by" p_arr)
+       (lore_json/jkv "verified_by" v_arr)
+
+   + use_to_json
+     \ u=lore_arch/use_edge
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "target" u.target)
+       (lore_json/json/kv_str "resolved" u.resolved)
+       (lore_json/json/kv_str "purpose" u.purpose)
+       (lore_json/json/kv_bool "protocol" u.protocol)
+       (lore_json/json/kv_nat "line" u.line)
+
+   + forbid_to_json
+     \ f=lore_arch/forbid_edge
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "target" f.target)
+       (lore_json/json/kv_str "resolved" f.resolved)
+       (lore_json/json/kv_str "reason" f.reason)
+       (lore_json/json/kv_nat "line" f.line)
+
+   + pres_to_json
+     \ p=lore_arch/pres_ref
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "invariant" p.invariant)
+       (lore_json/json/kv_str "decl" p.decl)
+       (lore_json/json/kv_nat "line" p.line)
+
+   + ver_to_json
+     \ v=lore_arch/ver_ref
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "invariant" v.invariant)
+       (lore_json/json/kv_str "target" v.target)
+       (lore_json/json/kv_str "decl" v.decl)
+       (lore_json/json/kv_nat "line" v.line)
+
+   + flow_to_json
+     \ fl=lore_arch/flow_item
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "id" fl.id)
+       (lore_json/json/kv_str "steps" fl.steps)
+       (lore_json/json/kv_nat "line" fl.line)
+
+   + dec_to_json
+     \ dc=lore_arch/decision_item
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "id" dc.id)
+       (lore_json/json/kv_str "rationale" dc.rationale)
+       (lore_json/json/kv_nat "line" dc.line)
+
+   + entry_to_json
+     \ e=lore_arch/entry_item
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "label" e.label)
+       (lore_json/json/kv_str "notice" e.notice)
+       (lore_json/json/kv_str "decl" e.decl)
+       (lore_json/json/kv_nat "line" e.line)
+       (lore_json/json/kv_nat "start_line" e.start_line)
+       (lore_json/json/kv_str "code" e.code)
+
+   + example_to_json
+     \ ex=lore_arch/example_item
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "id" ex.id)
+       (lore_json/json/kv_str "caption" ex.caption)
+       (lore_json/json/kv_str "code" ex.code)
+       (lore_json/json/kv_str "try_hint" ex.try_hint)
+       (lore_json/json/kv_nat "line" ex.line)
+
+   + used_by_to_json
+     \ u=lore_arch/used_by_item
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "component" u.component)
+       (lore_json/json/kv_str "purpose" u.purpose)
+       (lore_json/json/kv_bool "protocol" u.protocol)
+
+   + diag_to_json
+     \ d=lore_arch/diag
+     ^ lore_json/json
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "severity" d.severity)
+       (lore_json/json/kv_str "code" d.code)
+       (lore_json/json/kv_str "component" d.component)
+       (lore_json/json/kv_str "rel_path" d.rel_path)
+       (lore_json/json/kv_nat "line" d.line)
+       (lore_json/json/kv_str "message" d.message)
+
+   + comp_to_json
+     \ c=lore_arch/component
+     ^ lore_json/json
+     = rd_j    (c.reading.run(\ n=nat lore_json/json/num(./false n)).fall((lore_json/json/nul 0)))
+       uses_j  (lore_json/json/arr (c.uses.map lore_arch/use_to_json))
+       forbs_t (c.forbids.keep (\ f=lore_arch/forbid_edge not(f.direct)))
+       forbs_d (c.forbids.keep (\ f=lore_arch/forbid_edge f.direct))
+       invs_j  (lore_json/json/arr (c.invariants.map lore_arch/inv_to_json))
+       pres_j  (lore_json/json/arr (c.preserves.map lore_arch/pres_to_json))
+       vers_j  (lore_json/json/arr (c.verified_by.map lore_arch/ver_to_json))
+       flows_j (lore_json/json/arr (c.flows.map lore_arch/flow_to_json))
+       decs_j  (lore_json/json/arr (c.decisions.map lore_arch/dec_to_json))
+       ents_j  (lore_json/json/arr (c.entries.map lore_arch/entry_to_json))
+       exs_j   (lore_json/json/arr (c.examples.map lore_arch/example_to_json))
+       ub_j    (lore_json/json/arr (c.used_by.map lore_arch/used_by_to_json))
+     | lore_json/json/obj
+     *
+       (lore_json/json/kv_str "id" c.id)
+       (lore_json/json/kv_str "title" c.title)
+       (lore_json/json/kv_str "layer" c.layer)
+       (lore_json/jkv "reading" rd_j)
+       (lore_json/json/kv_str "act_id" c.act_id)
+       (lore_json/json/kv_str "act_title" c.act_title)
+       (lore_json/json/kv_str "summary" c.summary)
+       (lore_json/jkv "guides" (lore_json/json/arr (c.guides.map (\ g=str lore_json/json/str(g)))))
+       (lore_json/json/kv_str "module" c.module)
+       (lore_json/json/kv_str "lang" c.lang)
+       (lore_json/json/kv_str "rel_path" c.rel_path)
+       (lore_json/json/kv_nat "lines" c.lines)
+       (lore_json/json/kv_nat "doctests" c.doctests)
+       (lore_json/jkv "uses" uses_j)
+       (lore_json/jkv "forbids" (lore_json/json/arr (forbs_t.map lore_arch/forbid_to_json)))
+       (lore_json/jkv "forbids_direct" (lore_json/json/arr (forbs_d.map lore_arch/forbid_to_json)))
+       (lore_json/jkv "invariants" invs_j)
+       (lore_json/jkv "preserves" pres_j)
+       (lore_json/jkv "verified_by" vers_j)
+       (lore_json/jkv "flows" flows_j)
+       (lore_json/jkv "decisions" decs_j)
+       (lore_json/jkv "entries" ents_j)
+       (lore_json/jkv "examples" exs_j)
+       (lore_json/jkv "used_by" ub_j)
+
+   + comp_kv
+     \ c=lore_arch/component
+     ^ lore_json/jkv
+     | lore_json/jkv c.id (lore_arch/comp_to_json c)
+
+   + inv_kv
+     \ inv=lore_arch/invariant
+     ^ lore_json/jkv
+     | lore_json/jkv inv.id (lore_arch/inv_to_json inv)
+
+   + to_json
+     \ m=lore_arch/model
+     ^ str
+     = comps_obj (lore_json/json/obj (m.components.map lore_arch/comp_kv))
+       invs_obj  (lore_json/json/obj (m.invariants.map lore_arch/inv_kv))
+       diags_arr (lore_json/json/arr (m.diagnostics.map lore_arch/diag_to_json))
+       foil_n    (m.modules.keep (\ mod=lore_arch/module_info equal[str](mod.lang "foil"))).len
+       rvr_n     (m.modules.keep (\ mod=lore_arch/module_info equal[str](mod.lang "reaver"))).len
+       errs_n    (lore_arch/error_count m)
+       stats_obj (lore_json/json/obj [
+         (lore_json/json/kv_nat "total_modules" m.modules.len)
+         (lore_json/json/kv_nat "foil_modules" foil_n)
+         (lore_json/json/kv_nat "reaver_modules" rvr_n)
+         (lore_json/json/kv_nat "components" m.components.len)
+         (lore_json/json/kv_nat "invariants" m.invariants.len)
+         (lore_json/json/kv_nat "errors" errs_n)
+         (lore_json/json/kv_nat "warnings" 0)
+       ])
+       lo         lore_arch/layer_order
+       layers_arr (lore_json/json/arr (lo.map (\ s=str lore_json/json/str(s))))
+       root_obj (lore_json/json/obj [
+         (lore_json/jkv "components" comps_obj)
+         (lore_json/jkv "invariants" invs_obj)
+         (lore_json/jkv "diagnostics" diags_arr)
+         (lore_json/jkv "stats" stats_obj)
+         (lore_json/jkv "layer_order" layers_arr)
+         (lore_json/json/kv_str "map_markdown" (lore_arch/format_map "" m))
+         (lore_json/json/kv_str "tour_markdown" (lore_arch/format_tour m))
+       ])
+     | lore_json/show root_obj

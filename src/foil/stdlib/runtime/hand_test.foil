@@ -1,6 +1,84 @@
 ~~ next
 -* '/stdlib/runtime/helm
 
+ ' @component hand_test
+ ' @title In-Memory Hand Test Runner
+ ' @layer runtime
+ ' @act 2 — Writing & Testing Reactive Hands
+ ' @reading 5
+ ' @summary A small, zero-actor test harness for reactive hands. Lets you boot
+ '   a tiny namespace, seat a hand, send writes (make/poke/weep/cull), and
+ '   inspect its state or faults using the exact same rules Helm uses live.
+ ' @guide You should never need to boot Eden, open a socket, or touch disk to
+ '   test application logic. `hand_test.foil` is barely 106 lines long and
+ '   drives reactive hands through `feet/run_guarded` — the **exact same
+ '   guarded Phase 1 + isolated Phase 2 commit boundary** that Helm runs in
+ '   production.
+ ' @guide Use `hand_test/boot` to bind `/lib` `form`s and `weep_op`s,
+ '   `hand_test/seat` to attach a hand with its `crew` subscriptions (which
+ '   automatically primes its initial `hear`!), and `hand_test/make`, `poke`,
+ '   `weep`, `record`, `fault_at`, and `outbox` to drive and inspect every
+ '   transition deterministically in milliseconds.
+ ' @uses helm — Runs writes through Helm's guarded commit helper so tests match production behavior.
+ ' @uses namespace — Creates fresh minimal namespaces for isolated unit tests.
+ ' @forbids eden — Tests should never need full world startup or disk I/O.
+ ' @forbids http_foot — Tests stay purely in memory with no network sockets.
+ ' @example reactive_hand_and_crew_priming — Boot a world, seat a reactive hand watching `/src`, and watch automatic crew priming + Phase 2 `hear` fire
+ '   = s   ($x 1)
+ '     pub (pin (system_publication 1 sov/new (system_publication/assigned sov/new)))
+ '     f_p=path [s 'lib 'doubler]
+ '     src_p=path [s 'app 'src]
+ '     h_p=path   [s 'app 'doubler]
+ '     doubler
+ '       | def_form.set_hear
+ '       \ b=bowl cur=myth deps=row[dep]
+ '       ^ yell
+ '       = n (b.crew_record '/src).fall(myth/new).nat_at('/n 0)
+ '       | yell/only cur.put('/doubled pails/n((mul n 2)))
+ '     w0 (hand_test/boot s pub [(* f_p doubler)] row[{* p=path o=weep_op}]/empty)
+ '     w1 (either/ok_val (hand_test/make src_p (myth/sing '/n (pails/n 10)) w0))
+ '     w2 (either/ok_val (hand_test/seat h_p f_p (hand/crew [(* '/src ./x src_p)]) myth/new w1))
+ '     primed (hand_test/record h_p w2).fall(myth/new).nat_at('/doubled 0)
+ '     w3 (either/ok_val (hand_test/poke src_p (myth/sing '/n (pails/n 21)) w2))
+ '     after  (hand_test/record h_p w3).fall(myth/new).nat_at('/doubled 0)
+ '   (* primed after)
+ ' @try Change `(mul n 2)` to `(add n 100)` or poke `/n` a second time to verify Phase 2 `hear` reacts to every write.
+ ' @example phase2_fault_isolation — Prove a crashing subscriber hand lands on `/sys/fault` without rolling back Phase 1 or blocking healthy siblings
+ '   = s   ($x 1)
+ '     pub (pin (system_publication 1 sov/new (system_publication/assigned sov/new)))
+ '     f_ok=path  [s 'lib 'ok]
+ '     f_bad=path [s 'lib 'bad]
+ '     src_p=path [s 'app 'src]
+ '     h_ok=path  [s 'app 'h_ok]
+ '     h_bad=path [s 'app 'h_bad]
+ '     ok_form
+ '       | def_form.set_hear
+ '       \ b=bowl cur=myth deps=row[dep]
+ '       ^ yell
+ '       = v (b.crew_record '/src).fall(myth/new).nat_at('/v 0)
+ '       | yell/only cur.put('/seen pails/n(v))
+ '     bad_form
+ '       | def_form.set_hear
+ '       \ b=bowl cur=myth deps=row[dep]
+ '       ^ yell
+ '       = v (b.crew_record '/src).fall(myth/new).nat_at('/v 0)
+ '       ? (gt v 10)
+ '         ; (error (pails/t "subscriber exploded"))
+ '         | yell/only cur
+ '       | yell/only cur
+ '     cr (hand/crew [(* '/src ./x src_p)])
+ '     w0 (hand_test/boot s pub [(* f_ok ok_form) (* f_bad bad_form)] row[{* p=path o=weep_op}]/empty)
+ '     w1 (either/ok_val (hand_test/make src_p (myth/sing '/v (pails/n 5)) w0))
+ '     w2 (either/ok_val (hand_test/seat h_ok f_ok cr myth/new w1))
+ '     w3 (either/ok_val (hand_test/seat h_bad f_bad cr myth/new w2))
+ '     w4 (either/ok_val (hand_test/poke src_p (myth/sing '/v (pails/n 42)) w3))
+ '     src_v  (hand_test/record src_p w4).fall(myth/new).nat_at('/v 0)
+ '     ok_v   (hand_test/record h_ok w4).fall(myth/new).nat_at('/seen 0)
+ '     flt_cd (hand_test/fault_at h_bad w4).run(\ f=hand_fault ^ iota f.code).fall('none)
+ '   (* src_v ok_v flt_cd)
+ ' @try Lower `42` to `8` (below the crash threshold `10`) and re-run to watch `flt_cd` change from `'hand_trapped` back to `'none`.
+ ' @verified_by tests/hand_reform
+ '
  ' --- hand_test ---
  ' Lightweight in-memory harness for testing reactive hands, /lib
  ' forms/ops, writ/weep transitions, crew priming, outbox cards, and
@@ -11,6 +89,8 @@
      @ self=iota state=namespace
 
    + boot
+     ' @entry Boots an empty in-memory namespace with `/lib` forms and `weep_op`s installed atomically.
+     ' @notice Notice `boot` constructs a normal `namespace` and binds forms/ops directly at `/sys/form` and `/sys/op` via `namespace/step`, identical to real `/lib` publication.
      ' Boot a minimal single-node namespace with /lib forms and weep_ops
      ' bound in one atomic step.
      \ self=iota system=pin[system_publication]
@@ -31,6 +111,8 @@
      | hand_test/world self done.state
 
    + seat
+     ' @entry Seats a hand with its `/lib` form ref, `crew` subscriptions, and initial seed slots.
+     ' @notice Attaching `crew_slot` on `writ/make` automatically triggers initial `hear` priming against any already-existing watched paths.
      ' Seat a hand at target with its /lib form ref, initial crew, and
      ' seed slots, running init and automatic initial crew priming.
      \ target=path form_ref=path deps=crew seed=myth w=hand_test/world
@@ -40,6 +122,8 @@
      | hand_test/apply target (writ/make c1) w
 
    + apply
+     ' @entry Drives any `writ` through Helm's exact `feet/run_guarded` two-phase commit boundary.
+     ' @notice Because `hand_test/apply` calls `feet/run_guarded`, Phase 2 throws are caught and written onto `/sys/fault` exactly as in production Helm.
      ' Apply one writ through Helm's guarded Phase 1 + isolated Phase 2
      ' cycle (same boundary as live feet commits).
      \ target=path cmd=writ w=hand_test/world

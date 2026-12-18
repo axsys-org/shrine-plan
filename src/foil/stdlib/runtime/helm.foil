@@ -2,9 +2,78 @@
 -* '/vanes
 -* '/stdlib/runtime/grove/install
 
+ ' @component helm
+ ' @title Helm: Live State Coordinator
+ ' @layer runtime
+ ' @act 3 — The Live Actor Runtime
+ ' @reading 7
+ ' @summary The single actor that holds the live namespace in memory. External
+ '   feet never mutate state directly: they send data-only requests to Helm,
+ '   and Helm validates, commits, and pushes updated snapshots and outbox
+ '   cards back out to each foot. Also handles live hot-reloads safely.
+ ' @guide Rather than scattering locks or shared mutable state across services,
+ '   Shrine puts **one single-writer actor** (`helm`) in charge of the live
+ '   namespace. Bootstrap holds the full Helm handle; each enrolled I/O foot
+ '   receives only a scoped gateway tied to its `/<self>/io/<foot>` home and
+ '   automatically paired `/<self>/out/<foot>` outbox.
+ ' @guide Every incoming foot write runs through the strict 4-step admission
+ '   gauntlet in `helm/commit_from`: (1) expected revision CAS check, (2)
+ '   `feet/literal` pure-data scan (blocking closures and raw behaviors), (3)
+ '   `feet/allowed_from` authority check, and (4) `feet/execute_from` wrapped
+ '   inside `Try` so bad input can never crash Helm's actor loop.
+ ' @uses vanes — Uses built-in service record formats for HTTP, filesystem, and commands.
+ ' @uses namespace — Runs the pure two-phase commit and outbox retirement logic.
+ ' @forbids eden — Helm is the reusable coordinator; Eden wires Helm up, never the reverse.
+ ' @forbids http_foot — Helm talks to every foot through one generic protocol, never HTTP specifics.
+ ' @forbids fs_foot — Helm stays agnostic to how files are scanned on disk.
+ ' @forbids timer_foot — Helm stays agnostic to timer threads or clocks.
+ ' @forbids http_out_foot — Helm stays agnostic to outbound HTTP clients.
+ ' @invariant single_writer — Only Helm's main loop can advance the live
+ '   namespace; feet can only submit data-only requests and wait for a reply.
+ ' @invariant no_executable_foot_payloads — Before admitting any foot write,
+ '   Helm checks that the payload is pure data so a foot can never smuggle
+ '   executable code into the namespace.
+ ' @invariant atomic_reload — A live code reload prepares the full new state
+ '   and every foot's updated snapshot before switching; if anything fails,
+ '   the running world keeps going untouched.
+ ' @flow foot_commit — Foot sends a request -> Helm checks revision, data-only
+ '   payload, and permissions -> runs Phase 1 + Phase 2 commit -> pushes fresh
+ '   snapshots and outbox cards to enrolled feet.
+ ' @decision pure_try_boundary — Evaluating candidate commits and reloads
+ '   inside Try keeps Helm running even if a foot sends garbage or a reload
+ '   throws, without leaking live actor handles across the Try boundary.
+ ' @verified_by single_writer tests/helm
+ ' @verified_by no_executable_foot_payloads tests/helm
+ ' @verified_by atomic_reload x/core-reload-test.py
+ ' @example helm_admission_gauntlet — Run `helm/commit_from` on a valid write, a stale revision (`'revision_conflict`), and a smuggled `form` (`'executable_payload`)
+ '   = pub  (pin (system_publication 1 sov/new (system_publication/assigned sov/new)))
+ '     ns0  (namespace ($x 1) sov/new pub mop/empty)
+ '     rev0 (feet/revision_of ns0)
+ '     err_of
+ '       \ rep=feet/reply
+ '       ^ iota
+ '       ? rep.body
+ '         > c=feet/result/committed
+ '           > {./some p=_} c.err 'ok
+ '           > rej=feet/rejection p 'other
+ '           rej.reason
+ '         'other
+ '     cmd_ok=row[foot_command] [(task/vine [($x 1) 'note] (writ/make (myth/sing '/n (pails/n 1))))]
+ '     {* ns1=_ r1=_} (helm/commit_from ./none ['w1] (./some rev0) cmd_ok ns0)
+ '     {* ns2=_ r2=_} (helm/commit_from ./none ['w2] (./some rev0) cmd_ok ns1)
+ '     cmd_fn=row[foot_command] [(task/vine [($x 1) 'evil] (writ/make (myth/sing '/f def_form)))]
+ '     {* ns3=_ r3=_} (helm/commit_from ./none ['w3] ./none cmd_fn ns1)
+ '   (* ns1.local.top (err_of r1) (err_of r2) (err_of r3) ns3.local.top)
+ ' @try Change `rev0` in the second call (`r2`) to `(feet/revision_of ns1)` (or `./none`) and re-run to watch `'revision_conflict` turn into `'ok`.
+ ' @example outbox_path_pairing — See how `/<self>/io/<foot>` automatically maps to `/<self>/out/<foot>` while non-`/io` paths stay unpaired
+ '   (* (helm/out_path ['demo 'io 'timer]) (helm/out_path ['demo 'io 'btc 'sub]) (helm/out_path ['demo 'app 'state]))
+ ' @try Try passing a 2-segment path like `['demo 'io]` to verify it returns `./none` until a foot name is present.
+ '
  ' --- helm ---
 
  + foot_command
+   ' @entry The five data-only write actions a foot can ask Helm to run (single write, batch, install, peer land, outbox retire).
+   ' @notice Notice `foot_command/retire`: deleting completed `/<self>/out/<foot>` cards and writing the I/O result happen in one atomic commit, preventing duplicate execution or lost replies.
    & task/vine task/vines foot_command/install foot_command/land
      foot_command/retire
    + install
@@ -89,6 +158,10 @@
          (* next (feet/reply wire res))
 
    + commit_from
+     ' @entry Main admission gate: checks revision, pure-data payload, and permissions before committing.
+     ' @notice Watch the exact order inside `evaluate`: revision CAS first (`'revision_conflict`), then `feet/literal` (`'executable_payload`), then `feet/allowed_from` (`'publication_requires_authority`), all wrapped in `Try` so a throw maps cleanly to `'invalid_foot_request`.
+     ' @preserves single_writer
+     ' @preserves no_executable_foot_payloads
      \ caller=maybe[path] wire=path expected=maybe[feet/revision]
        commands=row[foot_command] state=namespace
      ^ {* namespace feet/reply}
@@ -285,6 +358,9 @@
      | helm/continue[s] access keep initial row[helm/member]/empty self
 
    + handle_reload
+     ' @entry Live reload handoff: prepares the new runtime inside Try and swaps all feet atomically.
+     ' @notice Two-step safety: `swap.prepare` runs inside `Try` first; only if preparation succeeds does `ready.commit` run, returning a continuation closure `ready..resume` that swaps Helm's loop without dropping in-flight connections.
+     ' @preserves atomic_reload
      ! s
      \ access=helm/access[s] keep={\ s ^ nat} state=s
        members=row[helm/member] self=nat swap=runtime_reload/request

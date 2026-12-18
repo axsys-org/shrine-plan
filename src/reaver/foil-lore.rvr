@@ -36,12 +36,72 @@
 
 ;;; Lore capture ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Strip leading spaces, one tick, and at most one space after the tick,
+;; preserving subsequent indentation for multi-line @directive continuations.
+(define (strip-tick-keep-indent line)
+  (define i (strip-spaces-at 0 line))
+  (define j (If (And (Lt i (Bytes line)) (Eq "'" (Load8 i line))) (Inc i) i))
+  (define k (If (And (Lt j (Bytes line)) (Eq " " (Load8 j line))) (Inc j) j))
+  (str-drop k line))
+
 ;; Strip a slug line down to its text: leading spaces, one tick,
 ;; trailing spaces after the tick.
 (define (strip-tick line)
   (define i (strip-spaces-at 0 line))
   (define j (If (And (Lt i (Bytes line)) (Eq "'" (Load8 i line))) (Inc i) i))
   (str-drop (strip-spaces-at j line) line))
+
+(define (trim-spaces s)
+  (define start (strip-spaces-at 0 s))
+  (define (end-at i)
+    (If (And (Gt i start) (Eq " " (Load8 (Dec i) s)))
+      (end-at (Dec i)) i))
+  (define end (end-at (Bytes s)))
+  (str-slice start (Sub end start) s))
+
+(define (split-first-token s)
+  (define t (trim-spaces s))
+  (define n (Bytes t))
+  (define (scan i)
+    (If (Or (Ge i n) (Eq " " (Load8 i t))) i (scan (Inc i))))
+  (define cut (scan 0))
+  [(str-slice 0 cut t) (trim-spaces (str-drop cut t))])
+
+(define (strip-sep s)
+  (define t (trim-spaces s))
+  (cond
+    ((str-prefix? "—" t) (trim-spaces (str-drop (Bytes "—") t)))
+    ((str-prefix? "--" t) (trim-spaces (str-drop 2 t)))
+    ((str-prefix? "- " t) (trim-spaces (str-drop 2 t)))
+    ((str-prefix? ":" t) (trim-spaces (str-drop 1 t)))
+    (else t)))
+
+(define directive-kinds
+  ["component" "title" "layer" "reading" "act" "summary" "guide"
+   "uses" "forbids" "forbids_direct"
+   "invariant" "preserves" "verified_by"
+   "flow" "decision" "entry" "notice" "boundary" "example" "try"])
+
+(define keyed-directives
+  ["act" "uses" "forbids" "forbids_direct" "invariant" "flow" "decision" "boundary" "example"])
+
+(define (known-directive? kind)
+  (If (find (lambda (k) (Equal k kind)) directive-kinds) 1 0))
+
+(define (keyed-directive? kind)
+  (If (find (lambda (k) (Equal k kind)) keyed-directives) 1 0))
+
+;; Parse a line starting with `@<known-kind>`; returns [kind key val] or 0.
+(define (parse-directive-line raw)
+  (If (Nil (And (Gt (Bytes raw) 1) (Eq "@" (Load8 0 raw)))) 0
+    (let* ((pair (split-first-token (str-drop 1 raw)))
+           (kind (_0 pair))
+           (rest (_1 pair)))
+      (If (Nil (known-directive? kind)) 0
+        (If (keyed-directive? kind)
+          (let ((kv (split-first-token rest)))
+            [kind (_0 kv) (strip-sep (_1 kv))])
+          [kind "" rest])))))
 
 (define (is-doctest-line? l) (str-prefix? "?=" l))
 
@@ -67,18 +127,68 @@
         (go start (Inc i) acc))))
   (go 0 0 []))
 
+(define (append-tag-val tag extra)
+  (define prev (_2 tag))
+  (define joined (Ifz (Bytes prev) extra (strcat [prev " " extra])))
+  [(_0 tag) (_1 tag) joined])
+
+(define (partition-lore-lines raw-lines)
+  ;; Walk lines preserving indentation for `@directive` continuation blocks
+  ;; (indented >= 2 spaces after an active `@directive`).
+  ;; Returns [body-lines doctest-lines tags].
+  (define (flush cur tags)
+    (If cur (snoc cur tags) tags))
+  (define state
+    (foldl (lambda (st raw)
+      (define body (_0 st))
+      (define dts (_1 st))
+      (define tags (_2 st))
+      (define cur (_3 st))
+      (define trimmed (trim-spaces raw))
+      (define indent (strip-spaces-at 0 raw))
+      (cond
+        ((Ifz (Bytes trimmed) 1 0)
+          [body dts (flush cur tags) 0])
+        ((is-doctest-line? trimmed)
+          [body (snoc (parse-doctest trimmed) dts) (flush cur tags) 0])
+        ((And cur (Ge indent 2))
+          [body dts tags (append-tag-val cur trimmed)])
+        (else
+          (let ((parsed (parse-directive-line raw)))
+            (If parsed
+              [body dts (flush cur tags) parsed]
+              [(snoc trimmed body) dts (flush cur tags) 0])))))
+      [[] [] [] 0] raw-lines))
+  [(_0 state) (_1 state) (flush (_3 state) (_2 state))])
+
+(define (find-tag kind tags)
+  (find (lambda (t) (Equal kind (_0 t))) tags))
+
 (define (parse-lore e[path text lspan])
-  (define lines (map strip-tick (split-slug-lines text)))
-  (define tests (map parse-doctest (filter is-doctest-line? lines)))
-  (define body
-    (filter (lambda (l) (And (Bytes l) (Nil (is-doctest-line? l)))) lines))
-  (define head (Ifz (Sz body) "" (_0 body)))
-  ["LORE" path head body tests lspan])
+  (define raw-lines (map strip-tick-keep-indent (split-slug-lines text)))
+  (define parts (partition-lore-lines raw-lines))
+  (define body (_0 parts))
+  (define tests (_1 parts))
+  (define tags (_2 parts))
+  (define fallback-summary (find-tag "summary" tags))
+  (define fallback-title (find-tag "title" tags))
+  (define head
+    (cond
+      ((Sz body) (_0 body))
+      (fallback-summary (_2 (_0 fallback-summary)))
+      (fallback-title (_2 (_0 fallback-title)))
+      (else "")))
+  ["LORE" path head body tests lspan tags])
 
 (define lore-path (Ix 1))
 (define lore-head (Ix 2))
 (define lore-body (Ix 3))
 (define lore-tests (Ix 4))
+(define lore-span (Ix 5))
+(define lore-tags (Ix 6))
+
+(define (lore-tags-of kind l)
+  (filter (lambda (t) (Equal kind (_0 t))) (lore-tags l)))
 
 (define (capture-lore rexn)
   (define (kids-of n)

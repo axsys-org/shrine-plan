@@ -1,6 +1,40 @@
 ~~ next
 -* '/stdlib/runtime/helm
 
+ ' @component timer_foot
+ ' @title Timer Foot
+ ' @layer feet
+ ' @act 4 — Dumb-Pipe I/O Feet
+ ' @reading 9
+ ' @summary A simple "dumb-pipe" timer driver at /<self>/io/timer. Hands drop
+ '   alarm cards under /<self>/out/timer; this foot sleeps in a worker actor
+ '   until the deadline, then removes the card and delivers a wakeup write
+ '   in one atomic step.
+ ' @guide Read `timer_foot.foil` first as the minimal ~150-line template for
+ '   every outbox-driven foot in Shrine. It follows the universal 4-step
+ '   **Dumb-Pipe Outbox Pattern**: (1) a pure hand writes a data-only card to
+ '   `/out/timer/<tag>`, (2) Helm materializes it at `/<self>/out/timer/<epoch>/<seq>`
+ '   and pushes an outbox snapshot to the foot, (3) `launch_new` spawns a
+ '   disposable `waiter` actor to sleep off the main loop, and (4) on wakeup,
+ '   the foot sends one `foot_command/retire` that atomically deletes the
+ '   outbox card and delivers the wakeup `poke`/`weep` to `/target`.
+ ' @uses helm — Watches /<self>/out/timer cards and commits atomic wakeup+retire updates through Helm.
+ ' @forbids eden — Stays a small standalone I/O foot with no dependency on world startup.
+ ' @forbids http_foot — Timers have nothing to do with inbound HTTP sockets.
+ ' @forbids fs_foot — Timers have nothing to do with filesystem scans.
+ ' @forbids_direct namespace — Never touches the namespace directly; all writes go through Helm.
+ ' @verified_by tests/outbox
+ ' @example timer_alarm_and_fire_codec — Parse valid vs. malformed alarm cards and inspect the wakeup payload written on retirement
+ '   = g0      (myth/sing '/target (pails/p ['demo 'app 'clock]))
+ '     g1      (g0.put '/delay_s (pails/n 30))
+ '     good_in (g1.put '/tag (pails/t "heartbeat"))
+ '     bad_in  (myth/sing '/delay_s (pails/n 30))
+ '     parsed  (timer_foot/parse_alarm ['demo 'out 'timer 'e1] good_in)
+ '     missed  (timer_foot/parse_alarm ['demo 'out 'timer 'e2] bad_in)
+ '     wakeup  (timer_foot/fire_card 1700000030 "heartbeat")
+ '   (* parsed.is_some missed.is_none (wakeup.nat_at '/fired_at 0) (wakeup.txt_at '/tag))
+ ' @try Remove `.put('/tag ...)` from `good_in` or return `parsed` directly to inspect the full `timer_foot/alarm` record.
+ '
  ' --- timer_foot ---
  ' Generic dumb-pipe timer/alarm foot registered at /<self>/io/timer.
  ' Hands emit outbox cards to ['out 'timer ...] with /delay_s, /target,
@@ -31,6 +65,8 @@
        timer_foot/fired_msg
 
    + parse_alarm
+     ' @entry Parses one materialized `/<self>/out/timer` card, failing closed (`./none`) if `/target` is absent.
+     ' @notice Notice optional `/op`: a hand can ask the timer foot to deliver either a plain `writ/poke` or a published `writ/weep` transition when the alarm fires.
      \ card_path=path payload=myth
      ^ maybe[timer_foot/alarm]
      > {./some target=_} (payload.path_at '/target) ./none
@@ -62,6 +98,10 @@
      | CloseHandle foot
 
    + launch_new
+     ' @entry Spawns one isolated `waiter` actor per unseen outbox card so sleeping never blocks the foot's main loop.
+     ' @notice In-flight tracking deduplicates cards across repeated Helm snapshots until `foot_command/retire` atomically deletes the card.
+     ' @preserves outbox_monotonic
+     ' @preserves single_writer
      \ sleep_fn={\ nat ^ nat}
        parent=nat self=iota out=axal[saga] st0=outbox_foot/state
      ^ outbox_foot/state

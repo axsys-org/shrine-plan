@@ -1,0 +1,344 @@
+;;;; Zero-Python Reaver bridge to invoke pure-Foil `stdlib/runtime/lore_workbench`
+;;;; with live modern (`~~ next`) Foil expression evaluation, clean type/value
+;;;; pretty-printing, and CI verification of every `@example` in the Reading Tour.
+;;;;
+;;;; @component lore_cli
+;;;; @title Lore CLI Bridge
+;;;; @layer host
+;;;; @act appendix — How This Workbench Works
+;;;; @reading 25
+;;;; @summary A tiny Reaver wrapper that compiles and caches lore_workbench and
+;;;;   the Shrine tour modules in a local snapshot so ./x/lore commands, live
+;;;;   Reading Tour Foil evaluations, and the CI example gate run directly inside
+;;;;   Foil with zero Python.
+;;;; @guide Because Foil itself runs pure computations and Wisp hosts the Foil
+;;;;   compiler in Reaver, lore-cli.rvr acts as a minimal 160-line bridge: it
+;;;;   precompiles the tour modules once, injects a modern (~~ next) Foil
+;;;;   evaluator with type-directed pretty-printing into lore_workbench/cli_with,
+;;;;   and exposes the exact same evaluator to foil-lore-examples-tests in CI.
+;;;; @uses lore_workbench — Dispatches ./x/lore commands and injects live Foil eval into lore_workbench/cli_with.
+;;;; @verified_by tests/lore
+;;;; @verified_by foil-lore-examples-tests
+(#bind std (#module std))
+(#import std)
+(#bind reef (#module reef))
+(#import reef)
+(#bind rex (#module rex))
+(#bind foil (#module foil-new-env))
+(#bind foil-subject (#module foil-subject))
+(#bind nt (#module foil-new-types))
+(#bind brand (#module shrine-brand))
+(#bind quip (#module quip))
+(#bind sast-next (#module foil-sast-next))
+(#bind elab (#module foil-new-elab))
+(#bind lower (#module foil-lower))
+(#bind cgen (#module codegen))
+(#bind test-cache (#module foil-test-cache))
+(#bind render (#module foil-render))
+
+;; Compile lore_workbench plus all core tour Foil modules into one shared cache.
+(define (prepare ignored)
+  (test-cache:prepare foil:empty-foil-cache []
+    ["stdlib/runtime/lore_workbench"
+     "stdlib/runtime/eden"
+     "stdlib/runtime/bootstrap"
+     "stdlib/runtime/hand_test"
+     "stdlib/runtime/compiler"
+     "gw_hand"
+     "btc_io_foot"]))
+
+;; Find a compiled module perc in cache by module name, falling back to eden.
+(define (find-perc cache mod-name)
+  (define hit (find (lambda (p) (Equal mod-name (foil:perc-name p)))
+                    (foil:cache-results cache)))
+  (If hit (_0 hit)
+    (test-cache:module cache "stdlib/runtime/eden")))
+
+;;; Clean Type & Type-Directed Value Formatting ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(define (str-slice off len src)
+  (Trunc (Mul 8 len) (Rsh src (Mul 8 off))))
+
+(define (str-prefix-at? i pre src)
+  (define n (Bytes pre))
+  (And (Le (Add i n) (Bytes src))
+       (Eq pre (str-slice i n src))))
+
+(define (digit-byte? c) (And (Ge c 48) (Le c 57)))
+
+(define (skip-digits i s)
+  (If (And (Lt i (Bytes s)) (digit-byte? (Load8 i s)))
+    (skip-digits (Inc i) s)
+    i))
+
+;; Strip internal `/foil-module<N>/`, `~/`, and `@x<N>` compiler noise from
+;; rendered Foil types so lab outputs show readable types like `(* nat str)`
+;; or `either[iota myth]` instead of `/foil-module47/nat`.
+(define (clean-type-text s)
+  (define n (Bytes s))
+  (define (go i start parts)
+    (cond
+      ((Ge i n)
+        (strcat (snoc (str-slice start (Sub n start) s) parts)))
+      ((str-prefix-at? i "/foil-module" s)
+        (let* ((d-end (skip-digits (Add i 12) s))
+               (after (If (And (Lt d-end n) (Eq 47 (Load8 d-end s)))
+                        (Inc d-end) d-end)))
+          (go after after (snoc (str-slice start (Sub i start) s) parts))))
+      ((str-prefix-at? i "~/" s)
+        (go (Add i 2) (Add i 2) (snoc (str-slice start (Sub i start) s) parts)))
+      ((str-prefix-at? i "@x" s)
+        (let ((d-end (skip-digits (Add i 2) s)))
+          (If (Gt d-end (Add i 2))
+            (go d-end d-end (snoc (str-slice start (Sub i start) s) parts))
+            (go (Inc i) start parts))))
+      (else (go (Inc i) start parts))))
+  (go 0 0 []))
+
+(define (quote-str s)
+  (define n (Bytes s))
+  (define (go i start parts)
+    (cond
+      ((Ge i n)
+        (strcat (Weld [34] (snoc 34 (snoc (str-slice start (Sub n start) s) parts)))))
+      ((Eq 10 (Load8 i s))
+        (go (Inc i) (Inc i) (Weld parts [(str-slice start (Sub i start) s) (strcat [92 "n"])])))
+      ((Eq 34 (Load8 i s))
+        (go (Inc i) (Inc i) (Weld parts [(str-slice start (Sub i start) s) (strcat [92 34])])))
+      (else (go (Inc i) start parts))))
+  (Ifz n (strcat [34 34]) (go 0 0 [])))
+
+(define (printable-ascii? v)
+  (define n (Bytes v))
+  (define (go i)
+    (Or (Ge i n)
+      (And (let ((c (Load8 i v))) (Or (Eq c 10) (And (Ge c 32) (Le c 126))))
+        (go (Inc i)))))
+  (And (IsNat v) (And (Gt n 0) (go 0))))
+
+;; Decode a shrine-brand constructor atom to a short, readable label like
+;; `./some`, `./none`, `./ok`, `./err`, `./true`, `./false`, or `shrine/myth`.
+(define (short-brand-name v)
+  (define dec (If (IsNat v) (brand:decode v) []))
+  (Ifz (Sz dec) 0
+    (let* ((segs (map (lambda (s) (_1 s)) (_0 (_0 dec))))
+           (clean (filter (lambda (seg)
+                    (Nil (str-prefix-at? 0 "foil-module" seg))) segs))
+           (k (Sz clean)))
+      (cond
+        ((Eq k 0) 0)
+        ((And (Ge k 2)
+              (includes (Equal (Ix (Sub k 2) clean))
+                ["maybe" "either" "bool" "list" "option"]))
+          (strcat ["./" (Ix (Dec k) clean)]))
+        ((And (Eq k 1) (Equal "unit" (_0 clean))) "unit")
+        ((Ge k 2)
+          (strcat [(Ix (Sub k 2) clean) "/" (Ix (Dec k) clean)]))
+        (else (_0 clean))))))
+
+;; True iff v is a kernel aura quip (hd in 256..269, arity 1).
+(define (is-quip-app? v)
+  (And (IsApp v)
+    (And (Eq 1 (Sz v))
+      (And (IsNat (Hd v))
+        (And (Ge (Hd v) 256) (Le (Hd v) 269))))))
+
+(define (safe-print-quip v)
+  (define tried (Try quip:print-quip v))
+  (If (Eq 1 (Hd tried)) 0 (strcat ["'" (_0 tried)])))
+
+(define (safe-print-path v)
+  (define tried (Try quip:print-path v))
+  (If (Eq 1 (Hd tried)) 0 (strcat ["'" (_0 tried)])))
+
+;; Unwrap type-ref (decoding /ty-ap!) or type-app to its base tail name.
+(define (type-tail-name t)
+  (define p
+    (cond
+      ((nt:type-ref? t)
+        (let* ((rp (nt:type-ref-path t))
+               (ap (foil-subject:ty-ap-decode rp)))
+          (If ap (_0 ap) rp)))
+      ((nt:type-app? t) (nt:ty-app-base t))
+      (else [])))
+  (Ifz (Sz p) "" (Ix (Dec (Sz p)) p)))
+
+;; Extract type arguments from either nt:type-app or a /ty-ap nt:type-ref.
+(define (type-arg-types t)
+  (cond
+    ((nt:type-app? t)
+      (map (lambda (a) (If (Eq "type" (nt:argument-kind a)) (nt:argument-value a) 0))
+           (nt:ty-app-arguments t)))
+    ((nt:type-ref? t)
+      (let ((ap (foil-subject:ty-ap-decode (nt:type-ref-path t))))
+        (If ap (map nt:type-ref (drop 1 ap)) [])))
+    (else [])))
+
+;; Fallback structural printer with brand, quip, and either decoding.
+(define (pretty-struct d v)
+  (cond
+    ((IsNat v)
+      (let ((bn (short-brand-name v)))
+        (cond
+          (bn bn)
+          ((And (printable-ascii? v) (Gt (Bytes v) 1)) (quote-str v))
+          (else (showNat v)))))
+    ((Or (IsLaw v) (And (IsPin v) (IsLaw (Unpin v)))) "<fn>")
+    ((IsPin v) (strcat ["#pin(" (pretty-struct (Dec d) (Unpin v)) ")"]))
+    ((Ifz d 1 0) "...")
+    ((is-quip-app? v)
+      (let ((q (safe-print-quip v)))
+        (If q q (render:render-plain v))))
+    (else
+      (let* ((h (Hd v))
+             (args (gen (Sz v) (lambda (i) (Ix i v))))
+             (rendered (map (pretty-struct (Dec d)) args)))
+        (cond
+          ((And (IsNat h) (Eq h 0))
+            (Ifz (Sz args) "[]"
+              (If (all is-quip-app? args)
+                (let ((ps (safe-print-path v)))
+                  (If ps ps (strcat ["[" (join-str " " rendered) "]"])))
+                (strcat ["[" (join-str " " rendered) "]"]))))
+          ((And (IsNat h) (And (Eq 1 (Sz args)) (Eq "ok" h)))
+            (strcat ["(./ok " (_0 rendered) ")"]))
+          ((And (IsNat h) (And (Eq 1 (Sz args)) (Eq "err" h)))
+            (strcat ["(./err " (_0 rendered) ")"]))
+          ((IsNat h)
+            (let ((bn (short-brand-name h)))
+              (If bn
+                (Ifz (Sz rendered) bn
+                  (strcat ["(" bn " " (join-str " " rendered) ")"]))
+                (strcat ["(" (pretty-struct (Dec d) h) " "
+                         (join-str " " rendered) ")"]))))
+          (else
+            (strcat ["(" (pretty-struct (Dec d) h) " "
+                     (join-str " " rendered) ")"])))))))
+
+;; Type-directed Foil value pretty-printer.
+(define (pretty-val-d d ty v)
+  (define tail (type-tail-name ty))
+  (define targs (type-arg-types ty))
+  (cond
+    ((Ifz d 1 0) "...")
+    ((nt:nat-type? ty)
+      (let ((au (nt:nat-aura ty)))
+        (cond
+          ((And (Equal au "ts") (And (IsNat v) (printable-ascii? v)))
+            (strcat ["'" v]))
+          ((IsNat v) (showNat v))
+          (else (pretty-struct d v)))))
+    ((nt:const-type? ty)
+      (cond
+        ((is-quip-app? v)
+          (let ((q (safe-print-quip v))) (If q q (pretty-struct d v))))
+        ((IsNat v)
+          (let ((bn (short-brand-name v)))
+            (cond
+              (bn bn)
+              ((And (printable-ascii? v) (Gt (Bytes v) 1)) (quote-str v))
+              (else (showNat v)))))
+        (else (pretty-struct d v))))
+    ((nt:fun-type? ty) "<fn>")
+    ((nt:pin-type? ty)
+      (If (IsPin v)
+        (strcat ["#pin(" (pretty-val-d (Dec d) (nt:pin-item ty) (Unpin v)) ")"])
+        (pretty-struct d v)))
+    ((Equal tail "str")
+      (If (IsNat v) (quote-str v) (pretty-struct d v)))
+    ((Equal tail "bool")
+      (let ((bn (short-brand-name v)))
+        (cond
+          (bn bn)
+          ((And (IsNat v) (Eq v 0)) "./false")
+          ((And (IsNat v) (Eq v 1)) "./true")
+          (else (pretty-struct d v)))))
+    ((Equal tail "iota")
+      (If (is-quip-app? v)
+        (let ((q (safe-print-quip v))) (If q q (pretty-struct d v)))
+        (If (And (IsNat v) (printable-ascii? v))
+          (strcat ["'" v])
+          (pretty-struct d v))))
+    ((Equal tail "path")
+      (If (And (IsApp v) (And (IsNat (Hd v)) (Eq 0 (Hd v))))
+        (let ((ps (safe-print-path v))) (If ps ps (pretty-struct d v)))
+        (If (And (IsNat v) (Eq v 0)) "'/" (pretty-struct d v))))
+    ((And (Equal tail "maybe") (Ge (Sz targs) 1))
+      (let* ((inner (_0 targs))
+             (bn (If (IsNat v) (short-brand-name v)
+                   (If (IsApp v) (short-brand-name (Hd v)) 0))))
+        (cond
+          ((Or (And (IsNat v) (Eq v 0)) (Equal bn "./none")) "./none")
+          ((And (IsApp v) (And (Eq 1 (Sz v)) inner))
+            (strcat ["(./some " (pretty-val-d (Dec d) inner (_0 v)) ")"]))
+          (else (pretty-struct d v)))))
+    ((And (Equal tail "either") (Ge (Sz targs) 2))
+      (let* ((err-ty (_0 targs))
+             (ok-ty  (_1 targs))
+             (h      (If (IsApp v) (Hd v) 0))
+             (bn     (If (IsApp v) (short-brand-name h) 0)))
+        (cond
+          ((And (IsApp v) (And (Eq 1 (Sz v)) (And (Or (And (IsNat h) (Eq "ok" h)) (Equal bn "./ok")) ok-ty)))
+            (strcat ["(./ok " (pretty-val-d (Dec d) ok-ty (_0 v)) ")"]))
+          ((And (IsApp v) (And (Eq 1 (Sz v)) (And (Or (And (IsNat h) (Eq "err" h)) (Equal bn "./err")) err-ty)))
+            (strcat ["(./err " (pretty-val-d (Dec d) err-ty (_0 v)) ")"]))
+          (else (pretty-struct d v)))))
+    ((nt:array-type? ty)
+      (If (And (IsApp v) (And (IsNat (Hd v)) (Eq 0 (Hd v))))
+        (let ((elem-ty (nt:array-item ty)))
+          (strcat ["[" (join-str " "
+            (gen (Sz v) (lambda (i) (pretty-val-d (Dec d) elem-ty (Ix i v))))) "]"]))
+        (If (And (IsNat v) (Eq v 0)) "[]" (pretty-struct d v))))
+    ((nt:row-type? ty)
+      (let ((items (nt:row-items ty)))
+        (If (And (IsApp v) (Eq (Sz v) (Sz items)))
+          (let* ((named (any (lambda (pair) (Nil (Eq (_0 pair) (_1 pair))))
+                          (imap (lambda (i it) [i (nt:row-item-face it)]) items)))
+                 (parts (imap (lambda (i it)
+                          (let ((fv (pretty-val-d (Dec d) (nt:row-item-value it) (Ix i v))))
+                            (If (Eq (nt:row-item-face it) i) fv
+                              (strcat [(render:atom-str (nt:row-item-face it)) "=" fv]))))
+                          items)))
+            (If named
+              (strcat ["{" (join-str " " parts) "}"])
+              (strcat ["(* " (join-str " " parts) ")"])))
+          (pretty-struct d v))))
+    (else (pretty-struct d v))))
+
+(define (pretty-val ty v) (pretty-val-d 6 ty v))
+
+;; Evaluate modern (`~~ next`) Foil expression text against a compiled module.
+(define (eval-next perc code-text)
+  (define sut (foil:perc-subject perc))
+  (define world (foil:perc-world perc))
+  (define rexn (rex:ParseRexNormWith "haskell" code-text))
+  (define ast (sast-next:parse-val-sast rexn))
+  (define tc (_1 (elab:elab-value (elab:compiler-for-with world sut) ast)))
+  (define ir (lower:lower-tc sut tc))
+  (define val (cgen:compile-expr ir))
+  (DeepSeq val [val (foil-subject:tc-ty tc)]))
+
+;; Evaluate one example: returns [ok clean-ty-str pretty-val-str].
+(define (eval-example cache mod-name code-text)
+  (define (go ignored)
+    (define perc (find-perc cache mod-name))
+    (define pair (eval-next perc code-text))
+    (define ty (_1 pair))
+    (define val (_0 pair))
+    [1 (clean-type-text (render:new-ty-text ty)) (pretty-val ty val)])
+  (define tried (Try go 0))
+  (If (Eq 1 (Hd tried))
+    [0 "" (clean-type-text (render:diag-text (_0 tried)))]
+    (_0 tried)))
+
+;; Build a Foil-callable evaluator: (mod-name code-text) -> [ok ty-str val-str].
+(define (make-eval cache)
+  (lambda (mod-name code-text) (eval-example cache mod-name code-text)))
+
+;; Invoke pure-Foil lore_workbench/cli_with with live Foil eval.
+(define (run cache cmd arg)
+  (define entry (test-cache:module cache "stdlib/runtime/lore_workbench"))
+  (define cli-fn (foil:get-perc ["lore_workbench" "cli_with"] entry))
+  (cli-fn (make-eval cache) cmd arg))
+
+(#export prepare eval-example clean-type-text pretty-val run)
