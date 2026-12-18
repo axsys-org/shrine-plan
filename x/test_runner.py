@@ -213,6 +213,12 @@ if sys.platform == 'darwin':
         _CLONEFILE = None
 
 
+def copy_tree(source, dest):
+    if _CLONEFILE is not None and _CLONEFILE(os.fsencode(source), os.fsencode(dest), 0) == 0:
+        return
+    shutil.copytree(source, dest)
+
+
 def copy_snapshot(source, dest):
     # PR #53 stores the committed snapshot in one native arena. Lock files
     # belong to the runtime opening the copy; cache metadata stays at source.
@@ -495,6 +501,7 @@ DEFAULT_WEIGHTS = {
     'foil-rex-tests': 2.5,
     'foil-sept-layout-tests': 3.0,
     'foil-semidoc-layout-tests': 2.0,
+    'foil:tests/gw_mesa': 45.0,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,
@@ -861,7 +868,7 @@ def main():
     # Modules load lazily, sometimes minutes into a group. Preserve one source
     # revision for all runtime groups while work continues in the checkout.
     copying = time.monotonic()
-    shutil.copytree(ROOT / 'src', root / 'src')
+    copy_tree(ROOT / 'src', root / 'src')
     source_copy_seconds = time.monotonic() - copying
     instrumenting = time.monotonic()
     if args.phase_timings:
