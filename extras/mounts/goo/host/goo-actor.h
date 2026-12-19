@@ -14,7 +14,52 @@ typedef struct {
     PinSession *input;
     ShrinePort *port;
     char *name;
+    void *context;
+    void (*call)(void *);
 } GooActor;
+
+// Acknowledge on the original port. No access to the owner thread's VM.
+static void return_foot(void *ctx) {
+    ShrinePort *p = ctx;
+    GooActor *a = p->context;
+    ShrineRuntime *r = p->runtime;
+    a->call(a->context);
+    pthread_mutex_lock(&r->lock);
+    ++p->replies;
+    pthread_mutex_unlock(&r->lock);
+    er_scheduler_inject(r->scheduler, r->service, p->reply);
+    pthread_mutex_lock(&r->lock);
+    --p->receiving;
+    pthread_cond_broadcast(&r->changed);
+    pthread_mutex_unlock(&r->lock);
+}
+
+static void dispatch_foot(ShrinePort *p) {
+    er_mt_executor_blocking(p->runtime->executor, return_foot, p);
+}
+
+// Report only on demand. Never allocate PLAN data under the mailbox lock.
+unsigned goo_runtime_jobs(GooRuntime *r, PinSession *s) {
+    unsigned count = 0;
+    pthread_mutex_lock(&r->live->lock);
+    // The owner cannot detach a port during this sample. Count publications
+    // only on request, keeping a read-only inspector off the event path.
+    for (size_t i = 1; i < r->live->count; ++i) {
+        ShrinePort *p = r->live->ports[i];
+        if (!p || !p->address) continue;
+        uint64_t replies = p->replies, waiting = p->dispatch ? p->receiving != 0 : p->waiting;
+        uint64_t queued = p->dispatch && p->waiting;
+        for (Publication *v = p->first; v; v = v->next) ++queued;
+        pthread_mutex_unlock(&r->live->lock);
+        goo_str(s, p->address, strlen(p->address));
+        goo_nat(s, waiting); goo_nat(s, queued); goo_nat(s, replies);
+        goo_wrap(s, 0, 4);
+        ++count;
+        pthread_mutex_lock(&r->live->lock);
+    }
+    pthread_mutex_unlock(&r->live->lock);
+    return count;
+}
 
 void goo_runtime_close(GooRuntime *r) {
     if (!r) return;
@@ -64,10 +109,9 @@ PinSession *goo_actor_begin(GooActor *a) {
     PinSession *s = a->input;
     pl_store_mutator_enter(s->store);
     goo_nat(s, a->port->slot);
-    if (a->name) {
+    if (!a->port->address) {
+        a->port->address = a->name;
         goo_str(s, a->name, strlen(a->name));
-        free(a->name);
-        a->name = NULL;
     } else goo_nat(s, 0);
     return s;
 }
@@ -80,6 +124,59 @@ static pl_val freeze_input(PinSession *s) {
     --t->vsp;
     t->result = 0;
     return message;
+}
+
+// The immutable envelope is rooted once. A wake may come from a shader
+// subscription on the reader thread, which cannot use the owner's VM.
+GooActor *goo_foot_open(GooRuntime *r, const char *name, void *ctx, void (*call)(void *)) {
+    if (!r) return NULL;
+    char address[128];
+    int n = snprintf(address, sizeof address, "/io/foot/%s/%zu", name, r->live->count);
+    if (n < 0 || (size_t)n >= sizeof address) return NULL;
+    GooActor *a = goo_actor_open(r, address, ctx, NULL);
+    if (!a) return NULL;
+    PinSession *s = goo_actor_begin(a);
+    goo_nat(s, 1);
+    a->context = ctx;
+    a->call = call;
+    a->port->context = a;
+    a->port->dispatch = dispatch_foot;
+    a->port->current = freeze_input(s);
+    pl_store_mutator_leave(s->store);
+    goo_actor_begin(a);
+    goo_nat(s, 2);
+    a->port->reply = freeze_input(s);
+    pl_store_mutator_leave(s->store);
+    return a;
+}
+
+bool goo_foot_signal(GooActor *a, bool check_only) {
+    if (!a) return false;
+    ShrinePort *p = a->port;
+    ShrineRuntime *r = p->runtime;
+    pthread_mutex_lock(&r->lock);
+    bool busy = p->waiting || p->receiving;
+    bool post = !check_only && !p->waiting;
+    if (post) p->waiting = true;
+    pthread_mutex_unlock(&r->lock);
+    if (post) er_scheduler_inject(r->scheduler, r->service, p->current);
+    return check_only ? busy : true;
+}
+
+// Session-owned services outlive their subscribers. A private service
+// instead receives a final 0, ordered after any pending request. Never wait
+// for a network reply on close. Ports are monotonic within a runtime.
+void goo_actor_detach(GooActor *a) {
+    if (a && a->port->address) {
+        PinSession *s = a->input;
+        pl_store_mutator_enter(s->store);
+        goo_nat(s, 0);
+        goo_str(s, "detach", 6);
+        goo_nat(s, a->port->slot);
+        er_scheduler_inject(a->port->runtime->scheduler, a->port->runtime->service, freeze_input(s));
+        pl_store_mutator_leave(s->store);
+    }
+    goo_actor_close(a);
 }
 
 static pl_val post_input(PinSession *s, ShrinePort *port, ShrineReceive done) {

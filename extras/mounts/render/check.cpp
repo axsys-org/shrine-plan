@@ -1,6 +1,7 @@
 #include "renderer.hpp"
 #ifdef LIVE_SHADER
 #include "finish.hpp"
+#include <atomic>
 #endif
 
 struct TestService : Service {
@@ -184,11 +185,43 @@ static void test(Device* d,char** paths) {
         proof.save("initial.ppm");
 #ifdef LIVE_SHADER
         check(SDL_Init(SDL_INIT_EVENTS),SDL_GetError());
+        {
+            // Blocking feet leave Foil and collection runnable. Repeated
+            // signals while occupied coalesce and closing revokes the tail.
+            const auto deadline=SDL_GetTicks()+5000;
+            std::atomic<unsigned> busy=0, calls=0;
+            std::atomic<bool> release=false;
+            auto block=[&](std::stop_token stop) {
+                ++busy;
+                ++calls;
+                while (!release && !stop.stop_requested() && SDL_GetTicks()<deadline) SDL_Delay(1);
+                --busy;
+            };
+            NativeFoot a(service.app.get(),"proof",block), b(service.app.get(),"proof",block),
+                       c(service.app.get(),"proof",block);
+            check(a.signal() && b.signal() && c.signal(),"foot admission");
+            while (busy<3 && SDL_GetTicks()<deadline) SDL_Delay(1);
+            check(busy==3 && a.signal() && a.signal(),"concurrent feet");
+            check(service.read()==start,"actor starvation during native effect");
+            goo_runtime_collect(service.app.get());
+            a.close();
+            check(busy==2 && calls==3,"cancel active foot and discard pending wake");
+            for (int i=0; i<500; ++i) check(b.signal(),"repeat demand");
+            release=true;
+            while ((b.busy() || c.busy()) && SDL_GetTicks()<deadline) SDL_Delay(1);
+            check(!busy && calls==4,"expected exactly one follow-up after acknowledgement");
+        }
         LiveShader finish;
         open_finish(finish,service,proof,Format::rgba8_unorm);
+        unsigned revision=0;
         auto change=[&](const char* expr){
             auto status=text(goo_runtime_eval(service.app.get(),expr));
             check(status=="202",status.c_str());
+            // Without polling there can be no installation. Repeating the
+            // same source must join the pending revision, even if built.
+            check(text(goo_runtime_eval(service.app.get(),expr))=="202","repeat source");
+            check(text(goo_runtime_eval(service.app.get(),"(live/inspect eden finishes/steel).requested"))
+                ==std::to_string(++revision),"duplicate shader demand");
             auto deadline=SDL_GetTicks()+15000;
             while(!finish.poll(proof.pso,{})) {
                 check(SDL_GetTicks()<deadline,"finish swap timeout");

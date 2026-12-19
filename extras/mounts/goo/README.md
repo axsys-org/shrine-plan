@@ -230,9 +230,16 @@ destination recipes and pending saves. An uncertain save keeps the original
 invocation and arguments. A conflict releases the lock and preserves the
 draft. Only a valid receipt advances the view.
 
-The [native driver](host/workspace.cpp) performs HTTP requests to Eden,
-checks published data, binds installed row templates, and places the prepared
-geometry. Both the workspace and [native gallery](host/gallery.hpp) call a
+A private [Foil actor](../../../src/foil/stdlib/runtime/workspace_io.foil)
+per workspace or remote pane uses the HTTP foot's [transfer operation](../../../src/foil/stdlib/runtime/http_transfer.foil).
+Enki parks the actor during network I/O. The host alone supplies URLs. Eden
+can inspect the completion count and last status at `/io/workspace/<id>`.
+Closing detaches the reply port and revokes the actor’s current and future
+fetches. A disconnected client cannot undo a POST already accepted by the server.
+
+The [native driver](host/workspace.cpp) checks published data, binds installed
+row templates and places the prepared geometry. Both the workspace and
+[native gallery](host/gallery.hpp) call a
 resident Foil pin through the same [PLAN adapter](host/plan.c). The renderer
 loads the driver directly. It receives [typed items and scroll panes](host/frame.hpp)
 in memory, without a scene socket or a Python or Node host. The gallery's
@@ -260,12 +267,17 @@ The [native loader](host/plan.c) installs their bytecode once.
   the pane slot, row index and seed for each mounted field. A batch becomes
   visible only when every pane and form edit passes. Restoring the seed
   removes the override. Retiring a pane releases its drafts and focus.
-- `place` takes a pane's page history and seven numbers. A page fetch must
-  succeed before the driver commits the new history. Projection reads the
-  current draft from PLAN by pane slot, row index and full field identity.
-  A borrowed value lives only until the next evaluator call.
+- [`advance`](workspace.foil) chooses reuse, build, wait, fetch, decode or install.
+  Each mounted pane retains one outstanding read keyed by width, height and
+  row bounds within its revision. Pixel offsets can change without a new
+  request. A miss keeps overlapping rows drawable. On `ready`, Foil compares
+  the requested key with the current viewport before decoding or installing.
+  Returning to that interval can reuse the read. Only completed pages enter the cache.
+  Closing releases this state. No viewport reads enter persistent history.
+  Project drafts by pane slot, row index and full field identity before the
+  next evaluator call.
 
-Keep `host.pin.json`, `workspace.so` and `plan.so` together. The driver
+Keep `viewport.p6`, `host.pin.json`, `workspace.so` and `plan.so` together. The driver
 checks the bundle against the root embedded at build time before installing
 code. Rebuild the package when changing the workspace engine, driver or
 Enki revision. Publishing another application uses the same package.
@@ -354,6 +366,26 @@ Grove files, compiler and runtime sources, native headers and assets. A changed
 dependency with an older timestamp still rebuilds the package. Touching an
 unchanged file leaves the cache valid. Geometry and the native profiler use
 the same check. An explicit `GOO_HOST_BUILD` skips source discovery entirely.
+
+The workspace and standalone gallery builds share Wisp snapshots in
+`.check/goo-publications`. Set `GOO_EXPORT_CACHE` to a private directory to
+relocate them, or to `0` to test a cold export. A cold export still uses
+installed Nix dependencies. Keep these executable caches local to a
+trusted checkout.
+
+- [Publication](host/publish.rvr) reuses the parsed Rex of byte-identical
+  files. Shrine's `prepare-fresh` checks owners, imports and affected modules.
+  The gallery retains projected Grove models against the projector and model source.
+- [Staging](host/stage-publication) skips the planner when all selected
+  sources match. Changing Wisp, the compiler or trusted library invalidates
+  the foundation. Refreshes use a private copy under a per-target lock.
+  An arena over twice its cold size is rebuilt at the next export.
+- [Packing](host/pack.c) reuses bytecode for identical law pins from the
+  previous bundle under the same packer and runtime. It traverses the
+  current roots each time so unused laws drop out.
+
+Feet, hands and overlays can share compiled code. Live grants, external
+responses and session state stay outside this cache.
 
 To use the same publication for a browser build, pass the completed native
 package as the second argument to `wasm/build-gallery`. The build copies the
@@ -1070,13 +1102,12 @@ The following Foil retains a table's measured column widths.
     | next.value.left
 ```
 
-A projection stores its reader, slot, last observed pail and result.
-Keep it in the mounted component's cache and pass the current effective
-record to `refresh`. Unrelated edits keep the result. Removing a slot
-invokes the reader's fallback. Dropping the cache releases the projection.
-Construct a new one if the reader, fallback or captured parameters change.
-For a calculation that reads several slots, compose individual projections
-or use `derived` so that every dependency participates in invalidation.
+Keep the projection with the mounted component and pass the effective
+record to `refresh`. A single-pail decoder can reuse its result on unrelated
+edits. A custom `set_extract` reader can inspect any slot, so the projection
+runs it on each refresh, including through a codec. Use `derived` for
+selective multi-slot invalidation. Construct a new projection if the reader,
+fallback or captured parameters change.
 
 [Data Table](styled_stocks.foil) retains measurements, option flags and
 column order independently. Even when a selection changes and the cell
@@ -1191,12 +1222,51 @@ ask the host for a local date. The prepared surface contains a single
 kind, the same binding and the answer as a string. Clear the request on
 receipt or advance to the next one.
 
-Both hosts support `platform` (native or web), `notification-capability`
-(true or false), `clock-date` (YYYY-MM-DD) and `clock-time` (HH:MM:SS).
-They sample the clock once per chain and answer at most four requests.
-Unknown kinds and empty bindings stop the chain without dispatch. Reading
-notification support has no side effects. Sending a notification or
-exporting a file still goes through the platform driver.
+The host samples once on demand. [Foil](devices.foil) resolves the chain
+against one Grove record, so the date and time agree even at midnight.
+An empty binding, unknown kind or repeated read ends the chain. Reading
+notification availability grants no permission to send.
+
+| Window-local address | Input | Value |
+| --- | --- | --- |
+| `/io/window/platform` | `platform` | native or web |
+| `/io/notifications/available` | `notification-capability` | true or false |
+| `/io/clock/date` | `clock-date` | local YYYY-MM-DD |
+| `/io/clock/time` | `clock-time` | local HH:MM:SS |
+| `/io/display/reducedMotion` | `watchMotionPreference` | last observed preference, initially false |
+
+From [Eden](../petafab-live/README.md#inspect-a-component), open a story
+such as Questionnaire and use the gallery handle from `(surface/list 0)`
+in place of `"goo_stage/program"` when more than one window is attached.
+
+```foil
+(surface/devices (surface/open "goo_stage/program"))
+(surface/device (surface/open "goo_stage/program") '/io/display/reducedMotion)
+(surface/invoke (surface/action (surface/open "goo_stage/program") "catalog/inspect" "activate") "")
+(surface/invoke (surface/action (surface/open "goo_stage/program") "catalog/paint/motion" "activate") "")
+```
+
+Read again to compare `source` (host), `value` (effective) and `owner`
+(`/host` or `/local`). **Inspect → Motion** uses Shrine’s `/o` lens to
+request reduced motion in just this window. Repeat both actions with fresh
+tickets to restore the system setting. A local choice can never force
+animation against the system preference. The other slots are read-only.
+
+### Deliver a one-shot effect
+
+Declare the effect in the Foil response. [The device module](devices.foil)
+marks transient keys for both hosts to consume once. Repainting retained
+items cannot replay a notification or export.
+
+Attach a [chunk producer](styled_stocks.foil) with `goo_catalog/exporter`.
+The producer binds the effective Grove model to a function from chunk
+index to text. The portable `file-chunk` projection uses that same function.
+The native export foot captures the token on activation and binds it once
+after destination selection. Its private heap shares the window's compiled
+package. Navigation leaves the export unchanged. A second request while
+busy is declined. Closing cancels pending work. Only a completed temporary
+file replaces the destination.
+See [Eden job counters](../actors/README.md#shared-native-runtime).
 
 ### Window interaction
 

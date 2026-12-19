@@ -74,6 +74,9 @@ typedef struct PinSession {
     pl_heap *heap;
     pl_thread *thread;
     pl_val root_pin, entry;
+#ifndef ENKI_WASM
+    pl_val document;
+#endif
     size_t base;
     unsigned current;
     char error[256];
@@ -101,6 +104,9 @@ static void goo_close(PinSession *s) {
     s->heap = NULL;
     s->store = NULL;
     s->entry = s->root_pin = 0;
+#ifndef ENKI_WASM
+    s->document = 0;
+#endif
     free(s->out);
     s->out = NULL;
     s->out_size = 0;

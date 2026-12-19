@@ -22,10 +22,14 @@ struct ShrinePort {
     size_t slot;
     void *context;
     ShrineReceive done, wake;
+    void (*dispatch)(ShrinePort *);
     void (*pump)(void *);
     pl_val reply, current;
     Publication *first, *last, *before_reply;
-    bool receiving, waiting;
+    unsigned receiving; // Includes a returning worker until its acknowledgement is enqueued.
+    bool waiting;
+    const char *address; // Optional, borrowed until detach on the owner thread.
+    uint64_t replies;
 };
 
 struct ShrineRuntime {
@@ -75,7 +79,17 @@ static void *shrine_reader(void *ctx) {
             pl_val value = fields[2];
             pthread_mutex_lock(&r->lock);
             ShrinePort *p = slot < r->count ? r->ports[slot] : NULL;
-            if (p) {
+            if (p && p->dispatch) {
+                // The owner acknowledges return over the same immutable
+                // port. Keep the inbox free even when the device blocks.
+                if (p->waiting && !fields[1] && value == p->replies + 1) {
+                    p->waiting = false;
+                    ++p->receiving;
+                    pthread_mutex_unlock(&r->lock);
+                    p->dispatch(p);
+                    pthread_mutex_lock(&r->lock);
+                }
+            } else if (p) {
                 ShrineReceive callback;
                 if (fields[1]) {
                     Publication *v = malloc(sizeof(*v));
@@ -92,6 +106,7 @@ static void *shrine_reader(void *ctx) {
                     // The passive inbox roots the envelope through the callback.
                     // Only a synchronous borrower needs it after the next take.
                     p->reply = p->done ? 0 : value;
+                    ++p->replies;
                     p->waiting = false;
                     callback = p->done;
                     p->done = NULL;
@@ -136,6 +151,7 @@ static void shrine_detach(ShrinePort *p) {
     if (!p) return;
     ShrineRuntime *r = p->runtime;
     pthread_mutex_lock(&r->lock);
+    if (p->dispatch) p->waiting = false;
     while (p->receiving) pthread_cond_wait(&r->changed, &r->lock);
     r->ports[p->slot] = NULL;
     pthread_mutex_unlock(&r->lock);
@@ -150,6 +166,10 @@ static void shrine_detach(ShrinePort *p) {
 static void shrine_free(ShrineRuntime *r) {
     if (!r) return;
     if (r->executor) {
+        // Stop granting new borrows before shutdown. A reader may still
+        // have deliveries queued after the executor joins its workers.
+        for (size_t i = 1; i < r->count; ++i)
+            if (r->ports[i] && r->ports[i]->dispatch) shrine_detach(r->ports[i]);
         er_mt_executor_free(r->executor);
         er_scheduler_inject(r->scheduler, r->inbox, 0);
         pthread_join(r->reader, NULL);

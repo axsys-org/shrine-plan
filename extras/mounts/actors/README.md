@@ -90,7 +90,7 @@ one scheduler, one resident executor and one watched mailbox. A binding
 owns an actor with a private working heap. Each viewport owns its camera
 and selection. A mounted model can have zero or more views.
 
-Mount in slot order starting at 1. The first message includes the name.
+Ports receive monotonically increasing slots starting at 1. The first message includes the name.
 Subsequent native inputs use the slot. Slot 0 serves an optional trusted
 local [Eden evaluator](../../../src/reaver/compiler-services.rvr). The
 Foil session routes calls to `/0x11/io/live` and has no Shrine namespace
@@ -120,6 +120,28 @@ The other supported edits are `radius` and `material`. A stale snapshot
 or a conflicting gesture gives 409, an unsupported command gives 400 and
 an invalid model value gives 422. Unknown names fail the expression.
 Refresh the snapshot before retrying a conflict.
+
+Use `(shared/jobs eden)` in the native gallery prompt to sample work
+without sending a message to a busy actor. Each row gives the address,
+running count, queued count and completed count. For a subscribed actor
+these count an outstanding request, unread publications and replies.
+[Foil](../../../src/foil/stdlib/runtime/shared.foil) mounts a serial actor at
+`/io/foot/<service>/<slot>` on first use. Read a discovered address with
+`(shared/read eden address)`. The projection reports `idle`, `running` or
+`pending` (one follow-up requested). The revision counts returned calls,
+including failures. Only the owning port can request work or acknowledge it.
+Foil sends one serial through the mailbox and waits for its acknowledgement
+before granting the next. The native reader hands off blocking calls to
+Enki's reusable spare workers. Closing discards pending demand and waits for
+any borrowed callback to return. Counters disappear with the port.
+
+A workspace opens a private `/io/workspace/<id>` port on its first
+network request. Discovery exposes the name. A read returns the last
+status after the pending transfer completes. The URL, credentials and
+response body stay private. Remote edits return 403. Closing the pane
+revokes its fetches through the parent’s `RevokeFetch` operation. See the
+[Goo surface inspector](../goo/README.md#request-a-platform-capability)
+for a window's physical inputs and effective Grove overlay.
 
 [The native host](runtime.h) transfers immutable messages from the watched
 mailbox to GC roots before taking the next reply. A port keeps its last

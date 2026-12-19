@@ -2,6 +2,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <functional>
+#include <stop_token>
+#include <string>
+#include <utility>
 
 using Value = uint64_t;
 
@@ -17,9 +22,14 @@ void goo_meter_begin(PinSession *, GooSpan *, unsigned);
 unsigned goo_meter_end(PinSession *);
 const char *goo_meter_site(unsigned);
 PinSession *goo_create();
+bool goo_document(PinSession *, const PinSession *, const char *, const char *);
+bool goo_chunk(PinSession *, unsigned, Value *);
 void goo_destroy(PinSession *);
 GooRuntime *goo_runtime_open(const unsigned char *, size_t, const unsigned char *);
 void goo_runtime_close(GooRuntime *);
+GooActor *goo_foot_open(GooRuntime *, const char *, void *, void (*)(void *));
+bool goo_foot_signal(GooActor *, bool check_only);
+unsigned goo_runtime_jobs(GooRuntime *, PinSession *);
 Value goo_runtime_eval(GooRuntime *, const char *);
 void goo_runtime_observe(GooRuntime *, void *, unsigned (*)(void *, PinSession *, Value), void (*)(void *));
 void goo_runtime_poll(GooRuntime *);
@@ -30,6 +40,7 @@ GooActor *goo_actor_open(GooRuntime *, const char *, void *, void (*)(void *, Va
 PinSession *goo_actor_begin(GooActor *);
 Value goo_actor_next(GooActor *, bool prior);
 void goo_actor_close(GooActor *);
+void goo_actor_detach(GooActor *);
 Value goo_actor_send(GooActor *, unsigned fields, void (*done)(void *, Value));
 Value goo_entry(PinSession *);
 Value goo_unpin(Value);
@@ -68,3 +79,25 @@ struct PlanDeleter {
     void operator()(PinSession *p) const { goo_destroy(p); }
 };
 using Plan = std::unique_ptr<PinSession, PlanDeleter>;
+
+// Only the platform callback and stop token live here. Bind and detach on
+// the owner thread. Keep captured resources alive until detach returns.
+class NativeFoot {
+    std::stop_source stop;
+    std::function<void(std::stop_token)> call;
+    GooActor *port;
+public:
+    NativeFoot(GooRuntime *r, const char *name, std::function<void(std::stop_token)> fn)
+        : call(std::move(fn)), port(goo_foot_open(r, name, this, [](void *ctx) {
+            auto &f = *static_cast<NativeFoot *>(ctx);
+            if (!f.stop.stop_requested()) f.call(f.stop.get_token());
+        })) {}
+    NativeFoot(const NativeFoot &) = delete;
+    ~NativeFoot() { close(); }
+    bool signal() { return goo_foot_signal(port, false); }
+    bool busy() const { return goo_foot_signal(port, true); }
+    void close() {
+        stop.request_stop();
+        goo_actor_detach(std::exchange(port, nullptr));
+    }
+};

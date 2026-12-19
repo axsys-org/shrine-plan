@@ -26,6 +26,12 @@ function separatePanes(result) {
 export function createPreparedScene(runtime,{platform='native',notifications=false}={}) {
     let viewport = {width:800,height:600};
     let source,scene,bindings,body,offset=0;
+    let reducedMotion=false;
+    function deviceSample() {
+        const now=new Date();
+        const local=new Date(+now-now.getTimezoneOffset()*60000).toISOString().slice(0,19);
+        return [platform,!!notifications,local,reducedMotion].join('|');
+    }
     const tickStart=performance.now();
     const scrollScene=createScrollProjection(runtime.project);
     const input=geometry(runtime.project);
@@ -89,21 +95,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         }
         dirty.clear();
         let result=runtime.prepare(next,op,id,value);
-        if (result.capability) {
-            const now=new Date();
-            const pair=n=>String(n).padStart(2,'0');
-            for (let count=0;count<4 && result.capability;count++) {
-                const {kind,binding}=result.capability;
-                if (typeof binding!=='string'||!binding) break;
-                let answer;
-                if (kind==='platform') answer=platform;
-                else if (kind==='notification-capability') answer=String(!!notifications);
-                else if (kind==='clock-date') answer=[now.getFullYear(),now.getMonth()+1,now.getDate()].map(pair).join('-');
-                else if (kind==='clock-time') answer=[now.getHours(),now.getMinutes(),now.getSeconds()].map(pair).join(':');
-                else break;
-                result=runtime.prepare(next,kind,binding,answer);
-            }
-        }
+        if (result.capability) result=runtime.prepare(next,'device','',deviceSample());
         result=separatePanes(result);
         if (result.page!==source?.page) offset=0;
         viewport=next;
@@ -111,9 +103,10 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         project();
     }
     function dispatch(event) {
-        if (source && ['announcement','focusTarget','openUrl','copyText','consoleMessage','saveFile','desktopNotification','windowCommand','startAudioLevel','editorCommand'].some(key=>key in source)) {
-            const {announcement,focusTarget,openUrl,copyText,consoleMessage,saveFile,desktopNotification,windowCommand,startAudioLevel,editorCommand,...rest}=source;
-            source=rest;
+        if (source?.once) {
+            const {once,...retained}=source;
+            for(const key of once) delete retained[key];
+            source=retained;
             project();
         }
         if (event.type==='viewport') {
@@ -130,6 +123,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
             } else if (((event.type==='windowState' || event.type==='windowCloseRequested') && source.windowChrome)
                     || (event.type==='motionPreference' && source.watchMotionPreference)
                     || (event.type==='audioLevel' && source.captureAudioLevel)) {
+                if(event.type==='motionPreference') reducedMotion=!!event.reduced;
                 prepare(viewport,event.type,'',JSON.stringify(event));
             } else if (event.type==='window-key' && source.windowKeys?.includes(event.key)) {
                 prepare(viewport,event.type,'',event.key);
@@ -152,8 +146,13 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
             throw Error('Invalid prepared export request');
         return runtime.fileChunks(request.binding,request.chunks);
     }
-    return {dispatch,fileChunks,geometry:input,
-        describe:reflection.describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
+    function describe() {
+        const doc=reflection.describe(),token=runtime.stage?.state?.token;
+        // The host clock can advance without changing a control's ticket.
+        if (token?.startsWith('catalog:')) doc.devices=runtime.project(token,'devices','',deviceSample(),'','');
+        return doc;
+    }
+    return {dispatch,fileChunks,geometry:input,describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
 }
 
 // Both browser execution modes open the exact same resident pin and page.

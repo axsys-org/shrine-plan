@@ -56,13 +56,19 @@ static int gallery_install(PinSession *s, uint8_t *program, uintptr_t first) {
         pl_cell *resident = pl_as(PL_TAG_PIN, pl_app_args(programs)[1]);
         if (pin && resident && rows && !pl_app_head(rows)) {
             s->entry = pl_pin_body(pin);
-            if (attach_code_from(s, rows, pl_pin_body(resident), 10, "gallery", first)) {
+            pl_val package = pl_pin_body(resident);
+            pl_val step = goo_at(package, 0);
+            if (goo_count(package) == 2 && !goo_tag(package) &&
+                attach_code_from(s, rows, step, 10, "gallery", first)) {
+#ifndef ENKI_WASM
+                s->document = goo_at(package, 1);
+#endif
                 memcpy(program, pl_pin_hash_bytes(pin), 32);
                 // The portable entry remains the identity exposed to reflection.
                 // Root both the previous projection and the private Foil state.
                 pl_vpush(s->thread, 0);
                 pl_vpush(s->thread, 0);
-                pl_vpush(s->thread, pl_pin_body(resident));
+                pl_vpush(s->thread, step);
                 return 0;
             }
         }
@@ -71,6 +77,30 @@ invalid:
     snprintf(s->error, sizeof(s->error), "Invalid gallery or missing stage bytecode");
     return 1;
 }
+
+#ifndef ENKI_WASM
+// A private heap borrows the immutable package until the window joins the
+// export foot. Never read a value from the window's moving heap here.
+bool goo_document(PinSession *s, const PinSession *gallery, const char *token, const char *binding) {
+    if (!gallery->document) return false;
+    s->heap = pl_heap_new(1u << 17, gallery->store);
+    s->thread = pl_thread_new(s->heap);
+    pl_vpush(s->thread, pl_nat_from_bytes(s->thread, (const uint8_t *)token, strlen(token)));
+    pl_vpush(s->thread, pl_nat_from_bytes(s->thread, (const uint8_t *)binding, strlen(binding)));
+    if (pin_apply(s, gallery->document, 0)) return false;
+    pl_val result = pl_thread_result(s->thread);
+    if (goo_tag(result) != 1 || goo_count(result) != 1) return false;
+    pl_vpush(s->thread, goo_at(result, 0));
+    return true;
+}
+
+bool goo_chunk(PinSession *s, unsigned index, pl_val *data) {
+    pl_vpush(s->thread, index);
+    if (pin_apply(s, s->thread->vstack[0], 1)) return false;
+    *data = pl_thread_result(s->thread);
+    return pl_is_nat(*data);
+}
+#endif
 
 int goo_gallery_open(PinSession *s, const uint8_t *payload, size_t len, const uint8_t *hash, uint8_t *program) {
 #ifdef __linux__

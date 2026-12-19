@@ -123,6 +123,8 @@ struct Live : Peer {
     Json answer(const Surface &s, Command &cmd, const Json &request, const Json &args) {
         if (request.at("method") == "describe") {
             auto doc = describe(s);
+            if (gallery && gallery->story == "catalog")
+                doc["devices"] = project(stage(vm, gallery->token, "project", "devices", "", gallery->deviceSample()));
             if (gallery && !gallery->fullProjection) {
                 doc["dependencies"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "inspect"));
                 doc["projection"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "projection"));
@@ -198,11 +200,11 @@ struct Window {
         bool catalog = !env("GOO_STORY").empty();
         string entry = catalog ? "goo_stage/program" : "goo_stage/workspace";
         string pin = open_pin(vm.get(), env("GOO_WORKSPACE_PIN"), entry);
+        if (!shared) local = std::make_unique<Models>(true);
         if (catalog) {
-            if (!shared) local = std::make_unique<Models>(true);
             gallery = std::make_unique<Gallery>(vm.get(), route, shared ? *shared : *local);
         } else
-            workspace = std::make_unique<Host>(vm.get());
+            workspace = std::make_unique<Host>(vm.get(), shared ? *shared : *local);
         if (wake) live = std::make_unique<Live>(vm.get(), gallery.get(), env("PETAFAB_LIVE"), entry, pin, wake);
     }
 };

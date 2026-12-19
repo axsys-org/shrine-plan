@@ -1,12 +1,12 @@
-// Optional compiler for a trusted local Eden session. Only the passive inbox
-// sees PLAN values. The compiler owns strings, never roots or actor heaps.
+// The passive inbox copies PLAN values. Native work on the same Shrine
+// executor owns strings and GPU packages, never roots or actor heaps.
 #include "plan.hpp"
 #include "live-data.hpp"
 #include "petafab/live.h"
 #include "slang-layout.hpp"
 #include <array>
 #include <atomic>
-#include <condition_variable>
+#include "slang-compile.hpp"
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -14,7 +14,6 @@
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -310,28 +309,6 @@ struct Candidate {
     Images images{};
 };
 
-// Only compiler threads borrow the SDK. Each edit still creates fresh
-// modules. The final worker releases the standard library and its caches.
-struct SlangSDK {
-    std::mutex use;
-#ifdef LIVE_METAL
-    ComPtr<slang::IGlobalSession> sessions[1];
-#else
-    ComPtr<slang::IGlobalSession> sessions[2];
-#endif
-    static std::shared_ptr<SlangSDK> acquire() {
-        static std::mutex init;
-        static std::weak_ptr<SlangSDK> cached;
-        std::lock_guard lock(init);
-        if (auto active=cached.lock()) return active;
-        auto next=std::make_shared<SlangSDK>();
-        for (auto& session:next->sessions)
-            if (SLANG_FAILED(slang::createGlobalSession(session.writeRef()))) return {};
-        cached=next;
-        return next;
-    }
-};
-
 struct Compiler {
     LiveShader& link;
     LiveShader::Build build;
@@ -346,11 +323,12 @@ struct Compiler {
     Reflection active;
     std::atomic<bool> verified=false;
     gpu::uint32x3 threads{1,1,1};
-    std::shared_ptr<SlangSDK> sdk;
+    std::shared_ptr<goo_shader::SDK> sdk;
     std::array<std::string,2> abi[2];
     std::mutex mutex;
-    std::condition_variable cv;
-    bool stopping=false;
+    GooRuntime* runtime;
+    NativeFoot compilerFoot{runtime,"shader",[this](std::stop_token stop){ process(stop); }};
+    bool checked=false;
     Job latest;
     Value generation=0,requested=0;
     Candidate ready;
@@ -362,18 +340,15 @@ struct Compiler {
     std::string webABI, publication;
     std::atomic<bool> reporting=false;
     std::atomic<bool> available=false;
-    std::thread worker;
     std::atomic<unsigned> built=0,compilations=0,builds=0;
     std::vector<Leaf> leaves;
     goo_live::Usage usage;
     unsigned discarded=0, accepted=0;
 
-    Compiler(LiveShader& host,LiveShader::Build make):link(host),build(make) {}
+    Compiler(LiveShader& host,LiveShader::Build make,GooRuntime* app):link(host),build(make),runtime(app) {}
     ~Compiler() {
         goo_actor_close(actor);
-        { std::lock_guard lock(mutex); stopping=true; }
-        cv.notify_one();
-        if (worker.joinable()) worker.join();
+        compilerFoot.close();
         drop(ready);
         fprintf(stderr,"Shader %s built=%u handed_off=%u discarded=%u\n",name.c_str(),built.load(),accepted,discarded);
     }
@@ -413,7 +388,7 @@ struct Compiler {
             } else c.latest=std::move(job);
         }
         if (d.present) c.wake();
-        else c.cv.notify_one();
+        else c.compilerFoot.signal();
     }
 
     bool compile_stage(const std::string& source, Bytes& bytes, bool initial, unsigned part,
@@ -423,20 +398,8 @@ struct Compiler {
         const char* flags[]={"-I", LIVE_ATLAS, "-I", LIVE_API, "-I", LIVE_UTILITY};
         Request req{"live.slang",source.c_str(),part?fragment.c_str():entry.c_str(),part?SLANG_STAGE_FRAGMENT:stage,6,flags};
         if (prior) { req.entry="migrateMain"; req.stage=SLANG_STAGE_COMPUTE; }
-#ifdef LIVE_METAL
-        Variant v[1];
-        if (!v[0].compile(sdk->sessions[0],req,false,SLANG_METAL)) { v[0].diagnostics(); return false; }
-#else
-        Variant v[2];
-        bool success[2]{};
-        auto run=[&](int i) {
-            success[i]=v[i].compile(sdk->sessions[i],req,i!=0) && validate(v[i]);
-        };
-        std::jthread other(run,1);
-        run(0);
-        other.join();
-        for (int i=0;i<2;++i) if (!success[i]) { v[i].diagnostics(); return false; }
-#endif
+        Variant v[goo_shader::SDK::count];
+        if (!sdk->compile(req,v)) return false;
         for (unsigned i=0;i<std::size(v);++i) {
             if (prior) {
                 auto* args=structure(v[i],"Transfer");
@@ -514,7 +477,7 @@ struct Compiler {
         const char* flags[]={"-I", LIVE_ATLAS, "-I", LIVE_API, "-I", LIVE_UTILITY};
         Request req{"live.slang",source.c_str(),entry.c_str(),stage,6,flags};
         Variant v;
-        if (!v.compile(sdk->sessions[0],req,false,SLANG_WGSL)) { v.diagnostics(); return false; }
+        if (!v.compile(sdk->session,req,false,SLANG_WGSL)) { v.diagnostics(); return false; }
         auto layout=contract(v,nullptr,stage);
         if (layout.empty() || (!initial && layout!=webABI)) {
             fprintf(stderr,"Incompatible WebGPU interface for %s\n",name.c_str());
@@ -555,7 +518,7 @@ struct Compiler {
     Compiler* reader() const {
         return link.reader ? static_cast<Compiler*>(link.reader->host) : nullptr;
     }
-    bool prepare(Job& job,Candidate& next) {
+    bool prepare(Job& job,Candidate& next,std::stop_token stop) {
         const bool migrate=!job.migration.empty();
         const bool dataOnly=migrate && job.source.empty();
         const auto id=job.layer;
@@ -579,6 +542,11 @@ struct Compiler {
         Bytes kernel;
         {
             std::lock_guard lock(sdk->use);
+            // Another binding may have occupied Slang while demand changed.
+            {
+                std::lock_guard state(mutex);
+                if (stop.stop_requested() || requested!=job.revision) return false;
+            }
             if (dataOnly) next.reflected.bank=previous;
             else {
                 if (!compile(job.source,next.code,false,job.fields,next.reflected) ||
@@ -592,7 +560,7 @@ struct Compiler {
         next.layer=id;
         {
             std::lock_guard lock(mutex);
-            if (stopping || requested!=job.revision || layer!=before) return false;
+            if (stop.stop_requested() || requested!=job.revision || layer!=before) return false;
             if (!migrate && next.code==installed) { next.status="unchanged"; return true; }
         }
         if (migrate) {
@@ -609,10 +577,10 @@ struct Compiler {
         next.status="installed";
         return true;
     }
-    void run() {
+    void verify() {
         Package baseline;
         std::string web;
-        sdk=SlangSDK::acquire();
+        sdk=goo_shader::SDK::acquire();
         bool ok=false;
         Reflection originalLayout;
         if (sdk) {
@@ -635,40 +603,35 @@ struct Compiler {
             }
         }
         wake();
-        baseline={};
-        for (;;) {
-            Job job;
-            {
-                std::unique_lock lock(mutex);
-                cv.wait(lock,[&]{ return stopping || latest.revision || !publication.empty(); });
-                if (!publication.empty()) {
-                    auto source=std::exchange(publication,{});
-                    lock.unlock();
-                    publish(source);
-                    continue;
-                }
-                if (stopping) { sdk.reset(); return; }
-                job=std::exchange(latest,{});
-            }
-            if (SDL_getenv("PETAFAB_SHADER_TRACE"))
-                fprintf(stderr,"Shader compiling %llu\n",(unsigned long long)job.revision);
-            auto start=SDL_GetTicksNS();
-            Candidate next;
-            next.revision=job.revision;
-            if (ok) prepare(job,next);
-            fprintf(stderr,"Shader candidate %llu %.2f ms\n",(unsigned long long)job.revision,(SDL_GetTicksNS()-start)*1e-6);
-            Candidate old;
-            {
-                std::lock_guard lock(mutex);
-                if (stopping || requested!=job.revision) old=std::move(next);
-                else {
-                    old=std::exchange(ready,std::move(next));
-                    available=true;
-                }
-            }
-            drop(old);
-            wake();
+    }
+
+    void process(std::stop_token stop) {
+        if (!checked) { verify(); checked=true; }
+        Job job;
+        std::string preview;
+        {
+            std::lock_guard lock(mutex);
+            preview=std::exchange(publication,{});
+            job=std::exchange(latest,{});
         }
+        if (!preview.empty()) publish(preview);
+        if (!job.revision || stop.stop_requested()) return;
+        if (SDL_getenv("PETAFAB_SHADER_TRACE"))
+            fprintf(stderr,"Shader compiling %llu\n",(unsigned long long)job.revision);
+        auto start=SDL_GetTicksNS();
+        Candidate next;
+        next.revision=job.revision;
+        if (verified) prepare(job,next,stop);
+        fprintf(stderr,"Shader candidate %llu %.2f ms\n",(unsigned long long)job.revision,(SDL_GetTicksNS()-start)*1e-6);
+        {
+            std::lock_guard lock(mutex);
+            if (!stop.stop_requested() && requested==job.revision) {
+                std::swap(ready,next);
+                available=true;
+            }
+        }
+        drop(next);
+        wake();
     }
 
     // Migrations are serialized by the owning actor. The reply is consumed
@@ -793,7 +756,7 @@ struct Compiler {
             }
             if (!item.web.empty() && (item.pso || !strcmp(item.status,"unchanged"))) {
                 c.publication=std::move(item.web);
-                c.cv.notify_one();
+                c.compilerFoot.signal();
             }
         }
         if (coupled) coupled->report("coupled");
@@ -823,10 +786,10 @@ extern "C" void* shrine_pipeline_open(LiveShader* link,void* runtime,const char*
     }
     if (!spec) return nullptr;
     const char* name=spec->name;
-    auto c=std::make_unique<Compiler>(*link,build);
+    auto c=std::make_unique<Compiler>(*link,build,static_cast<GooRuntime*>(runtime));
     if (!read_package(asset,c->installed[0])) return nullptr;
     c->name=name;
-    c->actor=goo_actor_open(static_cast<GooRuntime*>(runtime),name,c.get(),Compiler::receive);
+    c->actor=goo_actor_open(c->runtime,name,c.get(),Compiler::receive);
     if (!c->actor) return nullptr;
     goo_actor_begin(c->actor);
     auto def=goo_actor_send(c->actor,0,nullptr);
@@ -856,8 +819,8 @@ extern "C" void* shrine_pipeline_open(LiveShader* link,void* runtime,const char*
     c->metalFiles[1]=std::filesystem::path(asset).replace_extension(".fragment").string()+".metal";
 #endif
     if (!c->fragment.empty() && !read_package(asset.replace_extension(".fragment"),c->installed[1])) return nullptr;
+    if (!c->compilerFoot.signal()) return nullptr;
     link->take=Compiler::take;
     link->close=[](void* ptr){ delete static_cast<Compiler*>(ptr); };
-    c->worker=std::thread(&Compiler::run,c.get());
     return c.release();
 }

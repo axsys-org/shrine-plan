@@ -329,6 +329,8 @@ string Models::evaluate(const string& source) {
 
 unsigned Models::sample(void* context, PinSession* vm, Value request) {
     auto& app = *static_cast<Models*>(context);
+    if (goo_count(request) == 5 && text(goo_at(request, 1)) == "jobs")
+        return goo_runtime_jobs(app.runtime.get(), vm);
     // The snapshot may already be stale. Recheck the binding and all live
     // views here, then let the device check revision and timeline atomically
     // with respect to new submissions on this same owner thread.

@@ -91,6 +91,10 @@ struct Gallery {
     std::array<std::unique_ptr<SceneOutline>, emitted::goo_outlines::count> paths;
     PinSession *vm;
     Models& models;
+    // Start the application executor once at mount, outside input dispatch.
+    Export save{};
+    NativeFoot files{models.session(driver_directory()), "export",
+                     [this](std::stop_token stop) { save_file(stop, vm, std::exchange(save, {})); }};
     unordered_map<string, std::unique_ptr<Mesh>> meshes;
     Mesh* mounted = nullptr;
     string meshPage, meshKey;
@@ -412,6 +416,16 @@ struct Gallery {
             for (auto p : Borrow{scrollPanes})
                 nodes.emplace_back(p, true);
     }
+    // Sample only on demand. The Foil stage owns all address resolution.
+    bool reducedMotion = false;
+    string deviceSample() const {
+        time_t now = time(nullptr);
+        tm local{};
+        char stamp[24];
+        if (!localtime_r(&now, &local) || !strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &local)) return {};
+        return string("native|") + (access("/usr/bin/notify-send", X_OK) ? "false|" : "true|")
+               + stamp + (reducedMotion ? "|true" : "|false");
+    }
     void dispatch(string op, string id = "", string value = "") {
         if (!shift.pane.empty()) {
             if (op != "scroll" || id != shift.binding)
@@ -419,39 +433,33 @@ struct Gallery {
             shift = {};
         }
         prepare(op, id, value);
-        if (!meta.contains("capability")) return;
-        // Sample once so a date and time requested in sequence agree at midnight.
-        const time_t now = time(nullptr);
-        tm local{};
-        localtime_r(&now, &local);
-        for (unsigned count = 0; count < 4 && meta.contains("capability"); ++count) {
+        // An unavailable mesh can request a fallback attachment. All
+        // ordinary device queries resolve together in one Foil transition.
+        for (unsigned attempt = 0; attempt < 2 && meta.contains("capability"); ++attempt) {
             const auto &query = meta.at("capability");
             const string kind = query.value("kind", ""), binding = query.value("binding", "");
-            if (binding.empty()) break;
+            if (binding.empty()) return;
             if (kind == "memory") {
                 observerPage = meta.at("page");
                 const auto command = query.value("command", "");
-                if (!models.request(fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(), command,
+                if (!models.request(driver_directory(), command,
                                     integer(query.at("actor")), integer(query.at("generation")),
                                     integer(query.at("revision"))) && command != "sample")
                     prepare(kind, binding, "busy");
-                break;
+                return;
             } else if (kind == "mesh") {
                 auto& slot = meshes[binding];
-                if (!slot) slot = models.attach(binding, fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(),
+                if (!slot) slot = models.attach(binding, driver_directory(),
                                                 query.value("asset", ""));
                 meshPage = meta.at("page");
                 meshKey = binding;
                 mounted = slot.get();
                 prepare("geometry", binding, mounted->send(query.value("command", ""), integer(query.at("a")),
                                                             integer(query.at("b")), query.value("query", false)));
-            } else if (kind == "platform") prepare(kind, binding, "native");
-            else if (kind == "notification-capability") prepare(kind, binding, access("/usr/bin/notify-send", X_OK) ? "false" : "true");
-            else if (kind == "clock-date" || kind == "clock-time") {
-                char value[32];
-                if (!strftime(value, sizeof(value), kind == "clock-date" ? "%Y-%m-%d" : "%H:%M:%S", &local)) break;
-                prepare(kind, binding, value);
-            } else break;
+            } else {
+                prepare("device", "", deviceSample());
+                return;
+            }
         }
     }
     struct Panel {
@@ -719,6 +727,7 @@ struct Gallery {
         if (((op == "windowState" || op == "windowCloseRequested") && meta.contains("windowChrome")) ||
             (op == "motionPreference" && meta.value("watchMotionPreference", false)) ||
             (op == "audioLevel" && meta.value("captureAudioLevel", false))) {
+            if (op == "motionPreference") reducedMotion = e.value("reduced", false);
             dispatch(op, "", e.dump());
             return;
         }
@@ -839,16 +848,18 @@ struct Gallery {
         }
         out["draftBatchVersion"] = 1;
         out["draftsApplied"] = true;
-        for (auto k : {"announcement", "focusTarget", "openUrl", "copyText", "consoleMessage", "saveFile",
-                       "desktopNotification", "windowCommand", "startAudioLevel", "editorCommand"})
-            meta.erase(k);
+        if (out.contains("once")) {
+            for (auto &name : out.at("once")) meta.erase(str(name));
+            meta.erase("once");
+            out.erase("once");
+        }
         if (trace.is_open() && (!viewportOnly || e.at("type") == "viewport")) {
             auto row = frame.trace(out);
             row["event"] = e;
             row["retained"] = {{"calls", calls}, {"decoded", decoded}, {"reused", reused}, {"kept", kept}};
             trace << row.dump() << std::endl;
         }
-        effects(vm, e, out, token);
+        effects(files, save, e, out, token);
         return out;
     }
 };

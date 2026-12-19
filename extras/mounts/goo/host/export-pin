@@ -29,6 +29,10 @@ if [[ -z ${WISP:-} ]]; then
     WISP=$("${build[@]}" "$ref#enki")/bin/wisp
 fi
 wisp=$(realpath "$(command -v "$WISP")")
+if [[ -z ${GOO_EXPORT_CACHE:-} && $tests == 0 && $2 == petafab_goo/catalog ]]; then
+    GOO_EXPORT_CACHE="$root/.check/goo-publications"
+fi
+if [[ ${GOO_EXPORT_CACHE:-0} != 0 ]]; then GOO_EXPORT_CACHE=$(realpath -m "$GOO_EXPORT_CACHE"); fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/goo-export.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -64,7 +68,9 @@ if [[ ${FOIL_GROVE:-0} == 1 ]]; then
         groves+="[[$parts] \"grove/export/$leaf\"] "
     done < grove.units
 fi
-sh -ec '. "$1"; stage_repl "$2" "$3"' stage "$root/x/stage-lib" "$wisp" "$work" >bootstrap.log 2>&1 || { tail -c 3000 bootstrap.log; exit 1; }
+bootstrap() {
+    sh -ec '. "$1"; stage_repl "$2" "$3"' stage "$root/x/stage-lib" "$wisp" "$work" >bootstrap.log 2>&1 || { tail -c 3000 bootstrap.log; exit 1; }
+}
 # The last error often names a downstream consumer. Preserve the first
 # failed declaration and its source coordinates even for long cascades.
 diagnose() {
@@ -78,6 +84,7 @@ diagnose() {
     exit 1
 }
 if (( tests )); then
+    bootstrap
     # A batch shares one publication cache and one deadline across all suites.
     # Give it the same allowance as the complete gallery export.
     limit=900
@@ -114,7 +121,6 @@ fi
 if [[ -n ${FOIL_STAGE:-} ]]; then stage=1; fi
 if [[ -n ${FOIL_SLANG:-} ]]; then shader=1; fi
 if [[ ${FOIL_LAYOUT:-0} == 1 ]]; then layout=1; fi
-install -m644 "$runtime/share/p6.rvr" src/reaver/viewport-p6.rvr
 modules=
 if (( gallery )) || [[ -n ${GOO_EMBED:-} && $mode == --*kernel ]]; then
     # A staged module can live in another mount and have a different file name.
@@ -132,22 +138,13 @@ if [[ $mode == --text && -n ${FOIL_TEXT_ARGS:-} ]]; then
         then .[0] | "[" + (map(tostring)|join(" ")) + "]"
         else error("Expected a single array of unsigned integers") end' <<<"$FOIL_TEXT_ARGS")
 fi
+source "$here/stage-publication"
 cat >src/export.rvr <<EOF
-(#bind export-text-arg $text_arg)
-(#bind export-modules [$modules])
-(#bind export-groves [$groves])
-(#bind export-assets [$assets])
-(#bind export-name "$2")
-(#bind export-entry "$3")
-(#bind export-mode "$mode")
-(#bind export-stage $stage)
-(#bind export-gallery $gallery)
-(#bind export-bridge $bridge)
-(#bind export-shader $shader)
-(#bind export-layout $layout)
-(#bind export-eden $([[ ${GOO_EDEN:-0} == 1 ]] && echo 1 || echo 0))
+(Install opt:compileP6)
+(#run (emitter:run mondo_base mondo_images mondo_models
+  ["$2" "$3" "$mode" $stage $gallery $bridge $shader $layout
+   $([[ ${GOO_EDEN:-0} == 1 ]] && echo 1 || echo 0) $text_arg [$modules] [$groves] [$assets]]))
 EOF
-cat "$here/export.rvr" >>src/export.rvr
 # The one-shot actor saves its deep result before parking on an empty mailbox.
 status=0 export_timeout=600
 # Both standalone and packed galleries publish the entire Grove model.
@@ -163,10 +160,34 @@ if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
 if [[ -f src/live-bindings.h ]]; then cp src/live-bindings.h "$(dirname "$out")/"; fi
 if (( layout )); then cp src/layout.h "$(dirname "$out")/indexed-args.h"; fi
 if (( bridge )); then cp src/display-plan.h src/text-api.{h,mjs} "$GOO_BRIDGE_OUTPUT/"; fi
-if [[ $mode == --native-kernel ]]; then
-    "$runtime/bin/pack" snap portable --native-kernel > roots
+pack=("$runtime/bin/pack" snap portable)
+if [[ $mode == --*kernel || $mode == --actor || $mode == --workspace ]]; then
+    pack+=(--bytecode)
+elif (( gallery )); then
+    pack+=("$GOO_PACK_OUTPUT")
+fi
+if [[ $cache != 0 && ${#pack[@]} == 4 ]]; then
+    # The same law hash is reusable only under the same P6 compiler.
+    engine=$(sha256sum "$runtime/bin/pack" "$runtime/lib/session.so" | sha256sum)
+    exec 9>"$cache/lock"
+    flock 9
+    prior=()
+    if [[ -s $cache/code && -s $cache/compiler && $(head -1 "$cache/compiler") == "$engine" ]]; then
+        prior=("$cache/code" "$(tail -1 "$cache/compiler")")
+    fi
+    "${pack[@]}" "${prior[@]}" >roots || {
+        status=$?
+        if (( status != 3 )); then exit "$status"; fi
+        echo "Ignoring invalid P6 cache" >&2
+        "${pack[@]}" >roots
+    }
+    cp --reflink=auto "${GOO_PACK_OUTPUT:-portable}" "$cache/new.code"
+    { echo "$engine"; tail -1 roots; } >"$cache/new.compiler"
+    mv -f "$cache/new.code" "$cache/code"
+    mv -f "$cache/new.compiler" "$cache/compiler"
+    exec 9>&-
 else
-    "$runtime/bin/pack" snap portable ${GOO_PACK_OUTPUT:+"$GOO_PACK_OUTPUT"} > roots
+    "${pack[@]}" >roots
 fi
 read -r hash < roots
 [[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1

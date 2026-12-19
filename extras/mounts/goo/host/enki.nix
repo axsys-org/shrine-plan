@@ -47,6 +47,15 @@ let
   runtime = pkg: pkg.overrideAttrs (_: { inherit src; });
 in {
   inherit src;
-  native = runtime packages.enki-release;
+  native = packages.enki-release.overrideAttrs (_: {
+    src = if lib.hasInfix "er_mt_executor_blocking" (builtins.readFile (checkout + "/pkg/enki/include/enki/actor.h"))
+      && lib.hasInfix "er_http_revoke" (builtins.readFile (checkout + "/pkg/enki/src/actor_internal.h"))
+      then src else pkgs.applyPatches {
+        inherit src;
+        name = "enki-native-feet";
+        patches = [ ./enki-feet.patch ];
+        patchFlags = [ "-p1" "--fuzz=0" ];
+      };
+  });
   wasm = runtime packages.enki-wasm;
 }

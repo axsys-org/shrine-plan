@@ -16,11 +16,8 @@
 #include <iostream>
 #include <memory>
 #include <set>
+#include <stop_token>
 #include <unordered_map>
-#include <fcntl.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 using Json = nlohmann::json;
@@ -38,6 +35,7 @@ string env(const char *key) {
     const char *p = getenv(key);
     return p ? p : "";
 }
+string driver_directory() { return fs::path(env("GOO_WINDOW_DRIVER")).parent_path().string(); }
 uint64_t ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -149,62 +147,65 @@ string open_pin(PinSession *vm, const fs::path &path, const string &entry = "goo
 
 #include "frame.hpp"
 
+// One outstanding transfer per consumer. The port owns its immutable
+// response through delivery. Only copied bytes cross to the event thread.
 struct Http {
-    CURL *curl = curl_easy_init();
-    string base;
-    curl_slist *headers = curl_slist_append(nullptr, "Accept: application/json");
-    ~Http() {
-        curl_easy_cleanup(curl);
-        curl_slist_free_all(headers);
+    GooRuntime *runtime;
+    Uint32 wake;
+    bool pending = false;
+    std::atomic<bool> ready{false};
+    unsigned status = 0;
+    string body;
+    std::unique_ptr<GooActor, decltype(&goo_actor_detach)> actor{nullptr, goo_actor_detach};
+    Http(GooRuntime *runtime, Uint32 wake) : runtime(runtime), wake(wake) {}
+    void notify() {
+        ready.store(true, std::memory_order_release);
+        SDL_Event event{};
+        event.type = wake;
+        SDL_PushEvent(&event);
     }
-    static size_t receive(char *buf, size_t n, size_t size, void *arg) {
-        string &out = *(string *)arg;
-        if (out.size() + n * size > 32 * 1024 * 1024) return 0;
-        out.append(buf, n * size);
-        return n * size;
-    }
-    string escape(const string &s) {
-        char *p = curl_easy_escape(curl, s.data(), s.size());
+    static string escape(const string &s) {
+        char *p = curl_easy_escape(nullptr, s.data(), s.size());
         require(p, "Invalid query");
         string out = p;
         curl_free(p);
         return out;
     }
-    long request(string url, const Json &args, bool post, string &out) {
+    void request(string url, const Json &args, bool post) {
         string data;
         for (auto it = args.begin(); it != args.end(); ++it) {
             if (!data.empty()) data += '&';
             data += escape(it.key()) + "=" + escape(it->is_string() ? str(*it) : std::to_string(integer(*it)));
         }
         if (!post && !data.empty()) url += "?" + data;
-        curl_easy_reset(curl);
-        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        if (!base.empty()) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-        if (post) curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data.c_str());
-        CURLcode result = curl_easy_perform(curl);
-        require(result == CURLE_OK, curl_easy_strerror(result));
-        long status = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        return status;
+        require(!pending && url.find('\0') == string::npos, "Invalid workspace request");
+        if (!actor)
+            actor.reset(goo_actor_open(runtime, ("/io/workspace/" + new_id()).c_str(), this, nullptr));
+        require(bool(actor), "Cannot attach HTTP service");
+        pending = true;
+        PinSession *input = goo_actor_begin(actor.get());
+        push(input, post ? "POST" : "GET");
+        push(input, url);
+        push(input, post ? data : "");
+        goo_actor_send(actor.get(), 3, [](void *ctx, Value reply) {
+            auto &http = *static_cast<Http *>(ctx);
+            http.status = goo_at(reply, 0);
+            http.body = text(goo_at(reply, 1));
+            http.notify();
+        });
     }
-    Json fetch(const string &route, const Json &args) {
+    bool take() {
+        if (!ready.exchange(false, std::memory_order_acquire)) return false;
+        pending = false;
+        return true;
+    }
+    void fetch(const string &base, const string &route, const Json &args) {
         require(route.starts_with("/") && !route.starts_with("//") && route.find_first_of("?#\\\r\n") == string::npos,
                 "Invalid Goo route");
-        string body;
-        long status = request(base + route, args, route == "/goo/render", body);
-        require(status == 200, "Goo " + route + " returned " + std::to_string(status));
-        return Json::parse(body);
+        request(base + route, args, route == "/goo/render");
     }
-    Json entry(const string &url) {
-        require(curl && (url.starts_with("https://") || url.starts_with("http://")), "Expected HTTP workspace URL");
-        string body;
-        require(request(url, nullptr, false, body) == 200, "Could not open published workspace");
-        base = url.substr(0, url.find_first_of("/?#", url.find("://") + 3));
+    Json entry() const {
+        require(status == 200, "Could not open published workspace");
         if (body.find_first_not_of(" \t\r\n") != body.find('<')) {
             Json j = Json::parse(body);
             require(j.at("version") == 1, "Unsupported workspace entry");
@@ -472,69 +473,51 @@ struct Provider {
     }
 };
 
+// Own child processes until a result, cancellation or error. The job that
+// borrows a pipe always finishes before its process is released.
+struct StopProcess {
+    void operator()(SDL_Process *p) const {
+        if (!SDL_WaitProcess(p, false, nullptr)) SDL_KillProcess(p, true);
+        SDL_DestroyProcess(p);
+    }
+};
+using Process = std::unique_ptr<SDL_Process, StopProcess>;
+
 // Installed recipes use the existing GPR1 binary pipe. Indexed templates need
 // one discovery call at mount time. Their worker is closed before first paint.
 struct Recipe {
     fs::path path;
     string pin;
-    pid_t pid = -1;
-    int tx = -1, rx = -1;
+    Process child;
     Json shape, ops;
     vector<vector<Json *>> slots;
     bool indexed = false;
-    ~Recipe() { stop(); }
-    void stop() {
-        if (pid <= 0) return;
-        close(tx);
-        close(rx);
-        kill(pid, SIGTERM);
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-        }
-        pid = -1;
-    }
+    std::stop_token cancel;
     void receive(void *dest, size_t n) {
-        auto *p = (char *)dest;
+        auto *pipe = SDL_GetProcessOutput(child.get());
+        auto until = ns() + 30000000000ULL;
         while (n) {
-            pollfd fd{rx, POLLIN, 0};
-            require(poll(&fd, 1, 30000) > 0, "Recipe timed out");
-            auto k = read(rx, p, n);
-            require(k > 0, "Recipe stopped");
-            p += k;
+            require(!cancel.stop_requested() && ns() < until, "Recipe timed out");
+            size_t k = SDL_ReadIO(pipe, dest, n);
+            if (!k) {
+                require(SDL_GetIOStatus(pipe) == SDL_IO_STATUS_NOT_READY, "Recipe stopped");
+                SDL_Delay(1);
+            }
+            dest = static_cast<char *>(dest) + k;
             n -= k;
         }
     }
     void open() {
-        int a[2], b[2];
-        require(pipe2(a, O_CLOEXEC) == 0, "Cannot open recipe input");
-        if (pipe2(b, O_CLOEXEC)) {
-            close(a[0]);
-            close(a[1]);
-            throw std::runtime_error("Cannot open recipe output");
-        }
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_adddup2(&actions, a[0], 0);
-        posix_spawn_file_actions_adddup2(&actions, b[1], 1);
-        char *args[] = {const_cast<char *>(path.c_str()), nullptr};
-        int e = posix_spawn(&pid, path.c_str(), &actions, nullptr, args, environ);
-        posix_spawn_file_actions_destroy(&actions);
-        close(a[0]);
-        close(b[1]);
-        if (e) {
-            close(a[1]);
-            close(b[0]);
-            pid = -1;
-            throw std::runtime_error("Cannot run installed recipe");
-        }
-        tx = a[1];
-        rx = b[0];
+        const char *args[] = {path.c_str(), nullptr};
+        child.reset(SDL_CreateProcess(args, true));
+        require(bool(child), "Cannot run installed recipe");
         unsigned char header[37];
         receive(header, 37);
         require(!memcmp(header, "GPR1", 4) && hex(header + 4, 32) == pin && header[36] == 1, "Recipe pin mismatch");
     }
     Json call(unsigned count, unsigned width, unsigned height, unsigned offset) {
         uint32_t request[] = {count, width, height, offset}, length;
-        require(write(tx, request, sizeof(request)) == sizeof(request), "Recipe write failed");
+        require(SDL_WriteIO(SDL_GetProcessInput(child.get()), request, sizeof(request)) == sizeof(request), "Recipe write failed");
         receive(&length, 4);
         require(length && length <= 8 * 1024 * 1024, "Invalid recipe response");
         string body(length, '\0');
@@ -548,7 +531,7 @@ struct Recipe {
             for (auto &part : value)
                 locate(part);
     }
-    void init(const Provider &desc) {
+    void locate(const Provider &desc) {
         const string &abi = desc.abi;
         if (desc.version != 1 || env("PETAFAB_RECIPE_DIR").empty() ||
             (abi != "goo-fixed-pitch-page-v1" && abi != "goo-fixed-pitch-template-v1"))
@@ -558,8 +541,10 @@ struct Recipe {
         path = fs::path(env("PETAFAB_RECIPE_DIR")) / id;
         if (!fs::is_regular_file(path)) return;
         pin = id;
+    }
+    void start(const Provider &desc) {
         open();
-        if (abi != "goo-fixed-pitch-template-v1") return;
+        if (desc.abi != "goo-fixed-pitch-template-v1") return;
         Json spec = call(0, 0, 0, 0);
         string body;
         unsigned count = integer(spec.at("slots"));
@@ -583,7 +568,7 @@ struct Recipe {
             return;
         }
         indexed = true;
-        stop();
+        child.reset();
     }
     const Json &bind(unsigned i, unsigned top, unsigned width, const Json *args) {
         require(!args || (args->is_array() && args->size() == slots.size()), "Wrong number of row bindings");
@@ -632,57 +617,72 @@ struct Page {
 #include "indexed.hpp"
 struct Pane {
     PinSession *vm;
-    unsigned slot, count, pitch, maximum, overscan, offset;
-    string id, revision;
-    string page_route;
-    Json params;
+    unsigned slot, offset;
+    const Provider spec;
+    const Assets &assets; // Host destroys its panes first.
+    Http http;
     Recipe recipe;
     std::optional<IndexedRows> program;
     Page pages[4], *visible = nullptr;
     bool retired = false;
-    Pane(PinSession *vm, unsigned slot, const Provider &spec, const Assets &assets)
-        : vm(vm), slot(slot), count(spec.count), pitch(spec.pitch), maximum(spec.height), overscan(spec.overscan),
-          offset(spec.offset), id(spec.identity), revision(spec.revision), page_route(spec.page), params(spec.params) {
-        recipe.init(spec);
-        if (recipe.indexed) {
-            if (program.emplace().compile(recipe, assets, id)) {
-                recipe.slots.clear();
-                recipe.shape = nullptr;
-                recipe.ops = nullptr;
-            } else
-                program.reset();
+    // The Foil book owns pending page addresses and reply admission.
+    enum ProviderKind : unsigned { Indexed, Remote, Local, Discovering } kind = Remote;
+    enum Command : unsigned { Reuse, Build, Wait, Fetch, Decode, Install };
+    unsigned shownFirst = 0, shownEnd = 0, shownWidth = 0, shownHeight = 0;
+    Page staged;
+    std::exception_ptr failure;
+    bool waiting = false;
+    uint64_t requestedAt = 0;
+    // Foil sends one region at a time, unchanged until the worker signals ready.
+    struct { unsigned width, height, source, first, end; } region;
+    NativeFoot pagesFoot{http.runtime, "recipe", [this](std::stop_token stop) {
+        recipe.cancel = stop;
+        try {
+            if (kind == Discovering) discover();
+            else staged = load();
+        } catch (...) { failure = std::current_exception(); }
+        http.notify();
+    }};
+    void discover() {
+        recipe.start(spec);
+        if (!recipe.indexed) return;
+        if (program.emplace().compile(recipe, assets, spec.identity)) {
+            recipe.slots.clear();
+            recipe.shape = nullptr;
+            recipe.ops = nullptr;
+        } else program.reset();
+    }
+    void launch() {
+        require(pagesFoot.signal(), "Cannot launch page preparation");
+    }
+    Pane(PinSession *vm, unsigned slot, const Provider &spec, const Assets &assets, const Http &owner)
+        : vm(vm), slot(slot), offset(spec.offset), spec(spec), assets(assets), http(owner.runtime, owner.wake) {
+        recipe.locate(spec);
+        if (!recipe.pin.empty()) {
+            kind = Discovering;
+            launch();
         }
     }
     ~Pane() { goo_release(vm, slot); }
-    bool place(unsigned width, unsigned available, unsigned scroll, unsigned *out) const {
-        goo_begin(vm, slot);
-        for (auto n : {count, pitch, overscan, maximum, width, available, scroll}) goo_nat(vm, n);
-        return goo_placement(vm, out);
-    }
     const Page::Row *field(const string &name) const {
         if (!visible || retired) return nullptr;
         auto it = visible->fields.find(name);
-        return it == visible->fields.end() ? nullptr : &visible->items.at(it->second);
+        if (it == visible->fields.end()) return nullptr;
+        auto &item = visible->items.at(it->second);
+        return item.index >= shownFirst && item.index < shownEnd ? &item : nullptr;
     }
     void retire() {
         step(vm, 0, "retire", "", nullptr, slot);
         retired = true;
     }
-    Page load(Http &http, const Assets &assets, unsigned width, unsigned height, unsigned scroll, unsigned first,
-              unsigned end) {
-        if (program) return program->build(first, end, width);
+    Page load() {
+        auto [width, height, scroll, first, end] = region;
+        const auto &id = spec.identity;
+        const auto count = spec.count, pitch = spec.pitch;
         Json data;
         if (!recipe.indexed) {
-            if (recipe.pin.empty()) {
-                Json args = params;
-                args.update({{"width", width}, {"height", height}, {"offset", scroll}});
-                data = http.fetch(page_route, args);
-            } else
-                data = recipe.call(count, width, height, scroll);
-            if (data.at("revision") != revision) {
-                retire();
-                throw std::runtime_error("Virtual source replaced. Reopen the workspace.");
-            }
+            data = recipe.pin.empty() ? Json::parse(std::exchange(http.body, {})) : recipe.call(count, width, height, scroll);
+            require(data.at("revision") == spec.revision, "Virtual source replaced. Reopen the workspace.");
             require(data.at("version") == 1 && data.at("width") == width && data.at("height") == height &&
                         data.at("count") == count && data.at("offset") == scroll && data.at("pitch") == pitch &&
                         data.at("first") == first && data.at("end") == end && data.at("rows").size() == end - first,
@@ -694,6 +694,7 @@ struct Pane {
         page.keys.reserve(end - first);
         std::set<string> seen;
         for (unsigned i = first; i < end; ++i) {
+            require(!recipe.cancel.stop_requested(), "Page preparation stopped");
             auto *args = recipe.indexed ? nullptr : &data.at("rows").at(i - first);
             auto &row = recipe.shape.is_null() ? *args : recipe.bind(i, i * pitch, width, args);
             string key = row.at("key");
@@ -723,19 +724,54 @@ struct Pane {
         }
         return page;
     }
-    unsigned draw(Http &http, const Assets &assets, Frame &frame, Json *rows, std::ofstream &report,
+    unsigned draw(const string &base, Frame &frame, Json *rows, std::ofstream &report,
                   const string &event, unsigned x, double y, unsigned width, unsigned available, unsigned scroll) {
         require(!retired, "Virtual source replaced. Reopen the workspace.");
+        const auto &id = spec.identity;
+        const auto count = spec.count, pitch = spec.pitch;
         uint64_t start = report.is_open() ? ns() : 0;
-        std::array<unsigned, 7> placement;
-        require(place(width, available, scroll, placement.data()), "Expected a Foil viewport placement");
-        auto [h, pos, first, end, limit, key, hit] = placement;
+        const bool ready = kind != Indexed && http.take();
+        if (ready && kind == Discovering) kind = program ? Indexed : Local;
+        goo_begin(vm, slot);
+        for (auto n : {count, pitch, spec.overscan, spec.height, width, available, scroll, unsigned(kind), unsigned(ready)})
+            goo_nat(vm, n);
+        std::array<unsigned, 8> placement;
+        require(goo_placement(vm, placement.data()), "Expected a Foil viewport command");
+        auto [h, pos, first, end, limit, key, op, source] = placement;
         require(key < 4 && first <= end && end <= count && end - first <= 8192, "Invalid window");
         uint64_t provider = start ? ns() : 0;
-        if (!hit) pages[key] = load(http, assets, width, h, pos, first, end);
-        uint64_t cost = start && !hit ? ns() - provider : 0;
+        const bool hit = op == Reuse;
+        // A superseded HTTP page can fail decoding without invalidating the
+        // current one. A broken local recipe stream cannot be reused.
+        if (ready && failure) {
+            auto error = std::exchange(failure, nullptr);
+            if (kind != Remote || op == Install) {
+                retire();
+                std::rethrow_exception(error);
+            }
+        }
+        if (ready && op != Install) staged = {};
+        if (ready && op != Decode) http.body.clear();
+        switch (op) {
+        case Build: pages[key] = program->build(first, end, width); break;
+        case Install: pages[key] = std::move(staged); break;
+        case Fetch: {
+            Json args = spec.params;
+            args.update({{"width", width}, {"height", h}, {"offset", source}});
+            http.fetch(base, spec.page, args);
+            break;
+        }
+        case Decode:
+            if (kind == Remote && (http.status != 200 || http.body.empty())) {
+                retire();
+                throw std::runtime_error("Invalid page reply " + std::to_string(http.status));
+            }
+            region = {width, h, source, first, end};
+            launch();
+            break;
+        }
         goo_commit(vm, slot);
-        visible = &pages[key];
+        waiting = op == Wait || op == Fetch || op == Decode;
         offset = pos;
         frame.panes.push_back({id,
                                {float(x), float(y), float(width), float(h)},
@@ -746,7 +782,26 @@ struct Pane {
                                -1,
                                false,
                                true});
-        if (rows)
+        if (!waiting) {
+            visible = &pages[key];
+            shownWidth = width;
+            shownHeight = h;
+        } else {
+            // Preserve any overlapping rows, including live drafts, while a replacement page is in flight.
+            if (!requestedAt) requestedAt = start;
+            if (!visible || width != shownWidth || h != shownHeight || end <= shownFirst || first >= shownEnd) {
+                visible = nullptr;
+                return h;
+            }
+        }
+        shownFirst = first;
+        shownEnd = end;
+        uint64_t cost = start && !hit ? ns() - (requestedAt ? requestedAt : provider) : 0;
+        if (!waiting && requestedAt) {
+            provider = requestedAt;
+            requestedAt = 0;
+        }
+        if (rows && !waiting)
             for (unsigned i = first; i < end; i++)
                 rows->push_back({{"index", i}, {"pane", id}, {"key", visible->keys.at(i - first)}, {"top", i * pitch}});
         frame.items.reserve(frame.items.size() + visible->items.size());
@@ -756,6 +811,7 @@ struct Pane {
         auto drafts = pane && goo_at(pane, 1) == slot ? goo_at(pane, 2) : 0;
         auto row = lower_bound_node(drafts, first);
         for (const auto &record : visible->items) {
+            if (waiting && (record.index < first || record.index >= end)) continue;
             float top = y + record.index * pitch - pos;
             Item &item = frame.items.emplace_back(record.body);
             item.clip = Rect{0, 0, float(width), float(pitch)};
@@ -767,7 +823,7 @@ struct Pane {
                     item.value = text(goo_at(draft, 0));
             }
         }
-        if (start && (event == "viewport" || event == "scroll")) {
+        if (start && !waiting && (event == "viewport" || event == "scroll" || (event == "ready" && !hit))) {
             bool local = !recipe.pin.empty();
             Json stats = {{"transport", "in-process"},
                           {"replyBytes", 0},
@@ -847,79 +903,102 @@ struct Host {
     vector<Layout> plan;
     Json action, rows, surfaces;
     bool locked = false;
-    explicit Host(PinSession *vm) : vm(vm) {
-        step(vm, 0, "open", "", http.entry(env("GOO_WORKSPACE_URL")));
+    string base, route, key, error;
+    Json form;
+    unsigned requests = 0;
+    bool opening = true, saving = false;
+    Host(PinSession *vm, Models &models)
+        : vm(vm), http(models.session(driver_directory()), models.wake) {
+        string url = env("GOO_WORKSPACE_URL");
+        require(url.starts_with("https://") || url.starts_with("http://"), "Expected HTTP workspace URL");
+        base = url.substr(0, url.find_first_of("/?#", url.find("://") + 3));
+        http.request(url, nullptr, false);
         if (!env("GOO_WORKSPACE_TRACE").empty()) trace.open(env("GOO_WORKSPACE_TRACE"));
         if (!env("PETAFAB_PAGE_REPORT").empty()) report.open(env("PETAFAB_PAGE_REPORT"));
         require(!trace.fail() && !report.fail(), "Cannot open workspace report");
     }
+    void resize() { drive(step(vm, 0, "resize", "", nullptr, width)); }
     void drive(Borrow effect) {
-        for (unsigned n = 0; n < 4096; n++) {
-            auto op = effect.at(0);
-            if (op == "error") {
-                locked = effect.at(2).get<bool>();
-                throw std::runtime_error(effect.at(1).get<string>());
-            }
-            if (op == "paint") {
-                vector<Layout> next;
-                next.reserve(effect.at(1).size());
-                for (auto instruction : effect.at(1))
-                    next.emplace_back(instruction);
-                locked = effect.at(2).get<bool>();
-                plan.swap(next);
-                return;
-            }
-            if (op == "edited") return;
-            if (op == "fetch") {
-                auto route = effect.at(2).get<string>();
-                auto form = project(effect.at(3).raw);
-                auto data = http.fetch(route, form);
-                Json projection;
-                if (route == "/goo/source")
-                    projection = source_doc(data, form);
-                else {
-                    projection = assets.prepare(data, form, records.size());
-                    Record record;
-                    // Published panes carry a description and a null display.
-                    if (data.at("kind") != "pane") {
-                        record.height = data.at("display").at("height");
-                        std::set<string> live;
-                        for (auto &c : data.at("controls")) {
-                            auto &b = c.at("binding");
-                            if (b.at("presented") && enabled(b)) live.insert(str(b.at("nodeId")));
-                        }
-                        for (auto &node : data.at("display").at("nodes")) {
-                            auto &name = str(node.at("id"));
-                            record.nodes.push_back(assets.item(node, name, live.contains(name)));
-                        }
-                    }
-                    if (trace.is_open()) record.trace_bundle = std::move(data);
-                    records.push_back(std::move(record));
-                }
-                effect = step(vm, 0, "supply", effect.at(1).get<string>(), projection);
-                continue;
-            }
+        auto op = effect.at(0);
+        if (op == "error") {
+            locked = effect.at(2).get<bool>();
+            throw std::runtime_error(effect.at(1).get<string>());
+        }
+        if (op == "paint") {
+            vector<Layout> next;
+            next.reserve(effect.at(1).size());
+            for (auto instruction : effect.at(1)) next.emplace_back(instruction);
+            locked = effect.at(2).get<bool>();
+            plan.swap(next);
+            requests = 0;
+            return;
+        }
+        if (op == "edited") return;
+        require(++requests <= 4096, "Too many workspace requests");
+        if (op == "fetch") {
+            key = effect.at(1).get<string>();
+            route = effect.at(2).get<string>();
+            form = project(effect.at(3).raw);
+            http.fetch(base, route, form);
+        } else {
             require(op == "save", "Unknown Foil effect");
-            locked = true;
-            auto form = project(effect.at(1).raw);
-            long status = 0;
-            string response;
-            try {
-                status = http.request(http.base + "/goo/act", form, true, response);
-            } catch (const std::exception &) {
-                status = 0;
-            }
-            Json receipt = Json::parse(response, nullptr, false);
+            form = project(effect.at(1).raw);
+            http.request(base + "/goo/act", form, true);
+            locked = saving = true;
+        }
+    }
+    // Resume against the latest local state. Never keep a borrowed value
+    // across the transfer or issue another save while its receipt is pending.
+    void resume() {
+        if (!http.take()) return;
+        error.clear();
+        if (opening) {
+            step(vm, 0, "open", "", http.entry());
+            http.body = string{};
+            opening = false;
+            resize();
+            return;
+        }
+        string body = std::move(http.body);
+        if (saving) {
+            saving = false;
+            auto receipt = Json::parse(body, nullptr, false);
             if (receipt.is_discarded()) receipt = nullptr;
-            action = {{"form", form}, {"status", status}, {"receipt", receipt}};
-            effect = step(vm, 0, "receipt", "", status == 200 ? receipt : Json(nullptr), status);
-            if (status == 200 && effect.at(0) != "error") {
+            action = {{"form", form}, {"status", http.status}, {"receipt", receipt}};
+            auto next = step(vm, 0, "receipt", "", http.status == 200 ? receipt : Json(nullptr), http.status);
+            if (http.status == 200 && next.at(0) != "error") {
                 records.clear();
                 plan.clear();
                 locked = false;
             }
+            drive(next);
+            return;
         }
-        throw std::runtime_error("Too many workspace requests");
+        require(http.status == 200, "Goo " + route + " returned " + std::to_string(http.status));
+        auto data = Json::parse(body);
+        Json projection;
+        if (route == "/goo/source")
+            projection = source_doc(data, form);
+        else {
+            projection = assets.prepare(data, form, records.size());
+            Record record;
+            // Published panes carry a description and a null display.
+            if (data.at("kind") != "pane") {
+                record.height = data.at("display").at("height");
+                std::set<string> live;
+                for (auto &c : data.at("controls")) {
+                    auto &b = c.at("binding");
+                    if (b.at("presented") && enabled(b)) live.insert(str(b.at("nodeId")));
+                }
+                for (auto &node : data.at("display").at("nodes")) {
+                    auto &name = str(node.at("id"));
+                    record.nodes.push_back(assets.item(node, name, live.contains(name)));
+                }
+            }
+            if (trace.is_open()) record.trace_bundle = std::move(data);
+            records.push_back(std::move(record));
+        }
+        drive(step(vm, 0, "supply", key, projection));
     }
     Pane *owner(const string &key) const {
         if (!key.starts_with("vp/")) return nullptr;
@@ -1013,11 +1092,11 @@ struct Host {
                         if (p && p->slot == slot) used = true;
                     if (!used) break;
                 }
-                ptr = std::make_unique<Pane>(vm, slot, *op.provider, assets);
+                ptr = std::make_unique<Pane>(vm, slot, *op.provider, assets, http);
             }
             unsigned scroll =
                 event.value("type", "") == "scroll" && event.at("id") == id ? integer(event.at("offset")) : ptr->offset;
-            return ptr->draw(http, assets, frame, trace.is_open() ? &rows : nullptr, report, str(event.at("type")), x,
+            return ptr->draw(base, frame, trace.is_open() ? &rows : nullptr, report, str(event.at("type")), x,
                              y, w, unsigned(std::max(0., height - y)), scroll);
         }
         auto &record = records.at(op.record);
@@ -1053,9 +1132,12 @@ struct Host {
     }
 
     Json event(const Json &e, Frame frame) {
-        string kind = e.at("type"), error;
+        string kind = e.at("type");
         bool applied = false;
-        action = nullptr;
+        if (kind != "ready") {
+            action = nullptr;
+            error.clear();
+        }
         if (trace.is_open()) rows = surfaces = Json::array();
         Json meta = {{"draftBatchVersion", 1}, {"background", "#ffffff"}};
         try {
@@ -1069,20 +1151,31 @@ struct Host {
                 require(w && h && w <= 100000 && h <= 100000, "Invalid viewport");
                 width = std::max(25u, w) - 24;
                 height = std::max(24u, h) - 24;
-                drive(step(vm, 0, "resize", "", nullptr, width));
-            } else if (kind == "activate")
+                if (opening) resume();
+                else if (http.pending) step(vm, 0, "resize", "", nullptr, width);
+                else resize();
+            } else if (kind == "ready") {
+                if (width) resume();
+            } else if (kind == "activate") {
+                require(!http.pending, "Workspace request in progress");
                 drive(step(vm, 0, "activate", str(e.at("id")), new_id()));
-            else if (kind == "input")
+            } else if (kind == "input")
                 edit(Json{{str(e.at("id")), e.at("value")}});
             else
                 require(kind == "scroll" && panes.contains(str(e.at("id"))), "Unknown workspace event or pane");
         } catch (const std::exception &exc) {
             error = exc.what();
         }
-        if (plan.empty()) throw std::runtime_error(error.empty() ? "No prepared layout" : error);
+        if (plan.empty()) {
+            require(http.pending, error.empty() ? "No prepared layout" : error);
+            meta["pending"] = true;
+            return meta;
+        }
         // Refresh form projections after a draft or a refused activation.
-        if (plan.size() > 1 && (kind == "input" || !error.empty() || (kind == "scroll" && applied)))
-            drive(step(vm, 0, "resize", "", nullptr, width));
+        // Retrying a failed supply on every wake would schedule the same failed request forever.
+        if (plan.size() > 1 && !http.pending && kind != "ready" &&
+            (kind == "input" || !error.empty() || (kind == "scroll" && applied)))
+            resize();
         mounted.clear();
         unsigned cursor = 0;
         double bottom = 12 + draw(frame, e, cursor, 12, 12, width);
@@ -1098,7 +1191,9 @@ struct Host {
             status(frame, "Saved.", 12, bottom + 8, width);
         meta["draftsApplied"] = applied;
         meta["inputsLocked"] = locked;
-        if (trace.is_open()) {
+        if (http.pending || std::any_of(panes.begin(), panes.end(), [](auto &entry) { return entry.second->waiting; }))
+            meta["pending"] = true;
+        else if (trace.is_open()) {
             Json snapshot = frame.trace(meta);
             snapshot["event"] = e;
             snapshot["surfaces"] = surfaces;
@@ -1120,7 +1215,7 @@ extern "C" void *goo_application_open() {
 }
 extern "C" void goo_application_close(void *app) { delete static_cast<Models*>(app); }
 extern "C" void* goo_application_runtime(void* app) {
-    try { return static_cast<Models*>(app)->session(fs::path(SDL_getenv("GOO_WINDOW_DRIVER")).parent_path().string()); }
+    try { return static_cast<Models*>(app)->session(driver_directory()); }
     catch (const std::exception& e) { SDL_Log("%s", e.what()); return nullptr; }
 }
 extern "C" Uint32 goo_application_memory_v2(void *app, void *context, petafab::MeshProbe read) {
@@ -1173,7 +1268,7 @@ extern "C" void goo_window_close(Window *w) {
     delete w;
 }
 extern "C" Uint32 goo_window_wake(Window *w) {
-    return w->gallery ? w->gallery->models.wake : 0;
+    return w->gallery ? w->gallery->models.wake : w->workspace->http.wake;
 }
 extern "C" const goo_scene::MeshView *goo_window_mesh(Window *w, const char *id) {
     if (w->gallery && w->gallery->mounted && w->gallery->meta.at("page") == w->gallery->meshPage)

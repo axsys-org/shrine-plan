@@ -49,25 +49,41 @@ for (const invalid of [[{id:'blank',action:true}], [example.items[0],example.ite
   assert.throws(() => pane.dispatch({type:'viewport'}), /input binding/);
 }
 
-// The host may only answer declared queries, even when a request resembles an event.
-const answers=[];
-const probes=['platform','notification-capability','clock-date','clock-time','activate'];
-const device=createPreparedScene({project:program.project,prepare:(_,op,id,value)=>{
-  if (answers.length || id) answers.push([op,id,value]);
-  return {items:[],capability:{kind:probes[answers.length],binding:'probe/value'}};
-}}, {platform:'browser',notifications:true});
-device.dispatch({type:'viewport',width:320,height:240});
-assert.deepEqual(answers.map(([op,id])=>[op,id]),probes.slice(0,4).map(op=>[op,'probe/value']));
-assert.deepEqual(answers.slice(0,2).map(a=>a[2]),['browser','true']);
-assert.match(answers[2][2],/^\d{4}-\d\d-\d\d$/);
-assert.match(answers[3][2],/^\d\d:\d\d:\d\d$/);
-let requests=0;
-createPreparedScene({project:program.project,prepare(){requests++;return {items:[],capability:{kind:'activate',binding:'forbidden'}};}})
-  .dispatch({type:'viewport'});
-assert.equal(requests,1);
-
-
+// Device samples resolve only declared Foil requests. Switching windows
+// must preserve the physical source and keep the override local.
 try {
+  const mounted=(route)=>createPreparedScene(createGalleryInstance(program,'catalog',undefined,route),
+      {platform:'web',notifications:true});
+  const windowA=mounted('component/questionnaire'), windowB=mounted('component/date-picker');
+  const deviceViewport={type:'viewport',width:1100,height:800};
+  assert.equal(windowB.dispatch(deviceViewport).capability,undefined);
+  const read=(window,key)=>window.describe().devices.find(slot=>slot.slot===key);
+  assert.match(read(windowB,'/io/clock/date').value,/^\d{4}-\d\d-\d\d$/);
+  assert.match(read(windowB,'/io/clock/time').value,/^\d\d:\d\d:\d\d$/);
+  assert.equal(read(windowB,'/io/notifications/available').value,'true');
+  assert.equal(read(windowB,'/io/window/platform').value,'web');
+  assert.ok(windowA.dispatch(deviceViewport).watchMotionPreference);
+  const address='/io/display/reducedMotion';
+  const toggle=()=>{
+    windowA.dispatch({type:'activate',id:'catalog/inspect'});
+    const id=read(windowA,address).control;
+    const {ticket}=windowA.describe().controls.find(c=>c.id===id).actions.find(a=>a.op==='activate');
+    assert.equal(windowA.invoke(ticket).ok,true);
+    assert.equal(windowA.invoke(ticket).status,409);
+  };
+  toggle();
+  windowA.dispatch({type:'motionPreference',reduced:false});
+  assert.equal(read(windowA,address).value,'true');
+  assert.equal(read(windowA,address).source,'false');
+  assert.equal(read(windowB,address).value,'false');
+  toggle();
+  assert.equal(read(windowA,address).owner,'/host');
+  assert.equal(read(windowA,address).value,'false');
+  const exporting=mounted('component/data-table');
+  exporting.dispatch({...deviceViewport,width:1620});
+  assert.ok(exporting.dispatch({type:'activate',id:'component/data-table/export'}).saveFile);
+  assert.equal(exporting.dispatch({type:'viewport',width:1620,height:800}).saveFile,undefined);
+
   const portable = JSON.parse(await readFile(join(dir,'checkbox.pin.json'),'utf8'));
   assert.equal(program.pin,portable.root);
   assert.equal(program.inspectPin().hash,portable.root);
@@ -605,6 +621,23 @@ try {
         for (const key of Object.keys(node))
           assert.deepEqual(node[key],expected.items[i][key],page+' '+width+' '+i+' '+key);
       }
+    }
+    // Compare one device batch against answering each declared read in order.
+    const values={'clock-date':'2024-02-29','clock-time':'23:59:59',platform:'web','notification-capability':'true'};
+    let request=full.stage.state.capability;
+    if(Object.hasOwn(values,request?.kind)) {
+      const viewport={width:320,height:900};
+      const answered=new Set();
+      while(request) {
+        const {kind,binding}=request;
+        assert.ok(Object.hasOwn(values,kind)&&!answered.has(kind),page+' '+kind);
+        answered.add(kind);
+        request=full.prepare(viewport,kind,binding,values[kind]).capability;
+      }
+      const batch=retained.prepare(viewport,'device','','web|true|2024-02-29T23:59:59|false');
+      assert.equal(batch.capability,undefined,page+' settled');
+      assert.equal(retained.stage.state.token,full.stage.state.token,page+' device state');
+      assert.equal(retained.prepare(viewport).capability,undefined,page+' no replay');
     }
     if (process.argv.includes('--all')) checkInheritedEdit(retained,page);
   }

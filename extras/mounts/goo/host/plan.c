@@ -147,7 +147,7 @@ static bool install_operations(PinSession *s, unsigned slot, unsigned arity) {
 
 int goo_workspace_open(PinSession *s, const uint8_t *payload, size_t len, const uint8_t *hash) {
     if (pin_open_sized(s, payload, len, hash, 1u << 15)) return 1;
-    if (install_operations(s, 1, 8)) return 0;
+    if (install_operations(s, 1, 10)) return 0;
     snprintf(s->error, sizeof(s->error), "Invalid Goo workspace or missing viewport bytecode");
     goo_close(s);
     return 1;
@@ -229,21 +229,21 @@ uint64_t goo_run_snapshot(PinSession *s) {
     return stage(s, pl_thread_result(s->thread));
 }
 
-// goo_workspace/place returns some [pages, placement] on valid geometry.
-// The proposed state stays in the staging slot until the page is available.
+// goo_workspace/advance stages the page book and one provider command.
+// The caller commits only after it has accepted that command.
 bool goo_placement(PinSession *s, unsigned *out) {
     pl_val place = pl_app_args(pl_ptr(s->entry))[1];
     if (pin_apply(s, pl_pin_body(pl_ptr(place)), s->base)) return false;
     pl_cell *some = pl_as(PL_TAG_APP, pl_resolve(pl_thread_result(s->thread)));
     if (!some || pl_app_head(some) != 1 || pl_app_n(some) != 1) return false;
     pl_cell *bounds = pl_as(PL_TAG_APP, stage(s, pl_app_args(some)[0]));
-    if (!bounds || pl_app_head(bounds) || pl_app_n(bounds) != 7) return false;
-    for (unsigned i = 0; i < 7; ++i) {
+    if (!bounds || pl_app_head(bounds) || pl_app_n(bounds) != 8) return false;
+    for (unsigned i = 0; i < 8; ++i) {
         pl_val value = pl_resolve(pl_app_args(bounds)[i]);
         if (value > INT32_MAX) return false;
         out[i] = value;
     }
-    return out[6] <= 1;
+    return out[6] <= 5;
 }
 
 // Borrow immutable data from a loaded Silo until goo_close().

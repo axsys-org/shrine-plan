@@ -621,16 +621,22 @@ the device harness.
 
 For an arbitrary edit, pass the snapshot you started from and the complete
 source to `live/replace`. A stale slot or revision returns 409. Empty or
-oversized input (over 128 KiB) returns 422. A 202 reply reserves a revision.
+oversized input (over 128 KiB) returns 422. A 202 reply reserves a revision
+or joins the pending one for identical source on the same binding. Once
+settled, even identical source can be submitted again after an include edit.
 Read the projection for the installed revision and the latest request's
 status. Superseded requests can be skipped. Edits last for this session.
 
 The optional [bridge](../goo/host/live-shader.cpp) uses the offline Slang
 compiler and validator in memory. It checks both Vulkan variants against
 the original package and compares reflected root, parameter, result and
-workgroup layouts before creating a pipeline on a worker. Only the newest
-pending source and one ready result are retained per binding. Invalid code
-keeps the last working pipeline. Diagnostics go to stderr. This is a trusted
+workgroup layouts before creating a pipeline. The Foil actor publishes
+edits to [a serial foot](../actors/README.md#shared-native-runtime) at
+`/io/foot/shader/<slot>`. A binding keeps the newest source and one ready
+result. Closing discards queued work and waits for active SDK calls before
+releasing GPU resources. The [offscreen check](check.cpp) covers cancellation,
+concurrent collection and live replacement.
+Invalid code keeps the last working pipeline. Diagnostics go to stderr. This is a trusted
 developer console. Reflection cannot guarantee safe GPU pointer accesses
 or correct shader behavior.
 

@@ -69,6 +69,9 @@ static void exercise(const std::string& mode) {
             return value;
         };
         check(eval("(shared/discover eden)") == "\"terrain, independent\"", "discovery");
+        check(eval("(shared/jobs eden).len") == "2", "two model ports, independent of camera count");
+        check(eval("(shared/jobs eden).at(0).address") == "\"terrain\"" &&
+              std::stoull(eval("(shared/jobs eden).at(0).completed")) > 0, "missing model replies");
         const auto id = eval("(shared/inspect eden \"terrain\").id");
         check(!id.empty() && id != eval("(shared/inspect eden \"independent\").id"), "different actors");
         check(eval("(shared/inspect eden \"terrain\").workers") == "4" &&
