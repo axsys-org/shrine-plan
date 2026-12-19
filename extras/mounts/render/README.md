@@ -59,8 +59,11 @@ the shader. The example separates application choices from reusable steps.
 1. Publish a descending, serial collection and a stencil with a required
    `expected` revision. Each remaining required argument names a public
    result slot. Supply matching [property names and defaults](glass.foil).
-   `parameters/discover` reads the mounted descriptor and receiver.
-   Select the intended binding before accepting input.
+   Pass the registered resource path, a versioned consumer template,
+   a local principal and the namespace to `parameters/attach`. It reads
+   the template's single `@mount` and the export's read and invoke roles.
+   Keep the returned view inside the actor. Use `parameters/read` with
+   `parameters/discover` to select a binding from the mounted interface.
 2. For each natural number supply a receiver field named `<member>Max`.
    The default editor is an integer slider. A Foil function like
    [bunny/style](bunny.foil) can set a power-of-ten scale, a label and
@@ -82,7 +85,8 @@ the shader. The example separates application choices from reusable steps.
    or extra members, misalignment, overlapping words and pointer edits.
 5. Feed the binding to [instrument/design](instrument.foil) and
    `parameters/controls` for native Goo and Shrine UI. A sparse
-   `parameters/patch` becomes one revision-checked Grove invocation.
+   `parameters/patch` goes through `parameters/invoke` with the same
+   view and revision used to read `parameters/page`.
    `parameters/pack` maps the committed values to physical words. An edit
    never accepts a byte address from a client.
 
@@ -95,9 +99,15 @@ floating-point gain, text choices, reversed order and a padding hole.
 
 ### Revision and upload behavior
 
-The scene actor holds four editor grants. Each operation uses its caller's
-grant and the revision seen by that caller. Camera, focus and pointer
-capture belong to each window. A drag advances its own expected revision
+The two native windows, Shrine UI and Eden each have a read mount and
+an editor grant. The scene actor reconstructs a patch through its caller's
+mount. Revoking read access also blocks patches. Revoking only the editor
+grant leaves inspection available and stops even retries of past edits.
+The demo tests these rules at publication. Its shared GPU allocation
+requires both native readers to stay authorized while running.
+
+Camera, focus and pointer capture belong to each window.
+A drag advances its own expected revision
 only on successful edits. If another editor commits, the remainder of that
 native drag is ignored until release. A browser sends one edit at a time
 and coalesces pending samples per field. The native host opens a loopback socket with a fresh
@@ -114,14 +124,15 @@ binds its stencil to a provider that checks all four values. Each revision
 stores a complete finish. Retries use the original base to reconstruct the
 same invocation even if another field has since changed.
 The immutable mesh and texture names resolve against the supplied local
-assets. Each [viewport](viewport.grove) has its own viewer grant and reads
-the newest revision through its own mount. The local Eden prompt can request an edit
-through that actor. The provider checks the previous revision against the
+assets. Each [viewport](viewport.grove) follows the newest revision.
+The provider checks the previous revision against the
 next Grove serial. Exact retries reuse the operation receipt. The scene
 and history live for the process lifetime. Closing one window leaves the
 other camera and the scene intact.
 
-`--scene` runs the two-window check and exits. It compares GPU readbacks
+Both `--scene` and `--test-ui` [exercise revocation and receipt isolation](tests.foil)
+against the installed Grove export during publication. They launch the
+original scene with an empty history. `--scene` compares GPU readbacks
 from the same camera roots and pipeline, exercises retry, stale and invalid
 edits, forces collection, and verifies pixel-exact restoration. The initial
 finish is 16 bytes. The driver compares physical words against the last
@@ -891,6 +902,21 @@ feedback, forward references and unknown inputs. It resolves all paths
 to dense offsets once. Each attachment retains a separate derived scope.
 An edit publishes source values. Only invalidated passes emit commands.
 Multiple changed inputs wake a pass once.
+
+For static geometry, bind an empty input row and omit parameters on its
+capture pass. It draws on mount and again on shader invalidation. To reuse a
+rendered attachment in another computation, ask for its scene identity.
+
+```foil
+(passes/version graph frame.scope generation '/scene/world/color)
+```
+
+The mount supplies the generation. The result is the same
+[`scene/version`](../geometry/scene.foil) used by geometry draws, with the
+attachment's production revision. Moving the glass leaves the color version
+alone. Moving the main camera changes it. Unknown paths, parameter slots
+and surfaces awaiting their first draw return none. This identifies prepared
+work. The driver still owns the texture and GPU completion timeline.
 
 | Producer | Reads | Writes |
 | --- | --- | --- |

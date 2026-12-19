@@ -31,6 +31,40 @@ For the native gallery, `"$dev" --native --page journal` opens Field Journal.
 `"$dev" --native --paint-repl` opens the [Aurora shader editor](../goo/README.md#edit-aurora-live).
 Use `"$dev" --native --help` for all gallery options.
 
+### Create an application
+
+```sh
+dev=extras/mounts/petafab-engine/dev
+"$dev" --new sketch-book
+"$dev" sketch-book
+```
+
+Edit `extras/mounts/sketch-book/main.foil` and restart the preview.
+The only other file is `mount.json`. The mount name becomes the Foil namespace
+with dashes replaced by underscores. Use an unused name.
+
+```sh
+"$dev" --build sketch-book .check/sketch-book
+"$dev" --inspect .check/sketch-book
+"$dev" --repl sketch-book
+```
+
+Inspection reads the exported pin. Pass a second site to find the first
+changed subgraph. The REPL mounts the current sources in its own Eden world.
+Try one activation at the prompt. This returns the new token `"1|"`.
+
+```foil
+(grove_dev/text (grove_dev/field "token" (sketch_book/program "" "activate" "0" "0" "add" "1" "360" "640" "")))
+```
+
+To inspect a running window, start `"$dev" --live sketch-book` and follow
+the printed [pairing instructions](../petafab-live/README.md#select-and-replace).
+
+With the [SDL dependencies](README.md#sdl-desktop-shell), `"$dev" --native sketch-book`
+opens a desktop window running the same WASM pin under Node. Pass an existing
+site directory to skip packaging. The native Goobase gallery uses NoGraphicsAPI
+and its own native Enki host via `"$dev" --native --page journal`.
+
 ### Choose a mount
 
 Keep an application in its own mount. Import the smallest layer that supplies its inputs.
@@ -143,20 +177,23 @@ that helpers are reachable and that production modules stay independent of tests
 
 ## Package a stage
 
-The [starter descriptor](../petafab-starter/mount.json) declares the module and its dependency on `petafab-engine`. Keep module source files flat. Each public module has one matching `["lib", module]` root. Register Foil tests separately under `tests`. A test module must never be imported by production code.
+The [starter descriptor](../petafab-starter/mount.json) declares a public module and its dependency on `petafab-engine`. Give each module a flat source file and a matching `["lib", module]` root. Register tests separately under `tests`.
 
-```sh
-engine=extras/mounts/petafab-engine
-"$engine/build" petafab-starter petafab_starter/counter counter/program .check/counter
-"$engine/build" petafab-engine petafab_engine/guide handbook/program .check/guide --factory
-"$engine/build" pelagic pelagic/dive pelagic/program .check/ocean extras/mounts/pelagic/assets/*.webp
+`dev` discovers the optional `surface` hook in each manifest. It names a Foil export.
+
+```json
+{"surface": {"module": "petafab_starter/counter", "entry": ["counter", "program"]}}
 ```
 
-The arguments are mount, module path, Foil entry and output directory. A direct entry takes the [nine stage arguments](API.md#input). With `--factory` the exporter applies the entry to zero first. The returned closure captures values such as prepared glyph runs. Additional files go into `assets/` by basename. Use unique names and an empty, application-specific directory. Keep the font and runtime notices with the application.
+The entry takes [nine stage arguments](API.md#input). Set `surface.factory` to
+`true` for a [closure built by applying the entry to zero](mount.json).
+List extra filenames from the mount's `assets/` directory in
+[`surface.assets`](../pelagic/mount.json). A direct `petafab-type` dependency
+includes Unicode support. Use an empty output directory and keep the notices.
 
-Serve a site with `node extras/mounts/goo/wasm/serve.mjs .check/counter 8776`. A deployable site contains `index.html`, `engine/`, `assets/`, `enki.mjs`, `site.pin.json` and `wisp.wasm`. Deploy a complete directory together, especially after changing the ABI. The preview's two frames and sampler belong only in development.
+Serve a site with `node extras/mounts/goo/wasm/serve.mjs .check/sketch-book 8776`. A deployable site contains `index.html`, `engine/`, `assets/`, `enki.mjs`, `site.pin.json` and `wisp.wasm`. Deploy a complete directory together, especially after changing the ABI. The preview's two frames and sampler belong only in development.
 
-If only the web driver changed, `"$engine/install-web" .check/counter` refreshes the shell, vector layer and PLAN adapter. Rebuild the site for changes to Foil, Wisp or application assets. Restart Eden to refresh its snapshot.
+If only the web driver changed, `extras/mounts/petafab-engine/install-web .check/sketch-book` refreshes the shell, vector layer and PLAN adapter. Rebuild the site for changes to Foil, Wisp or application assets. Restart Eden to refresh its snapshot.
 
 ## Follow a frame
 

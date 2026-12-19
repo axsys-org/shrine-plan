@@ -47,8 +47,7 @@ struct Studio : Renderer {
         runs.destroy(); descriptors.destroy(); display.destroy();
     }
     void sync(const char* action="read",unsigned value=0){
-        inputs=service.read(action,value)[0];
-        inputs.insert(inputs.end(),service.effects.begin(),service.effects.end());
+        service.project(action,value,true,{&inputs,1});
     }
     void init(char** args,bool window){
         sync();

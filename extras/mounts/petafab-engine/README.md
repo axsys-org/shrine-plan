@@ -91,15 +91,13 @@ Use `--perf` with the SDL launcher for a periodic [submission summary](../petafa
 ```sh
 engine=extras/mounts/petafab-engine
 npm install --prefix "$engine" --include=optional
-"$engine/sdl/build" .check/goo-sdl
-node "$engine/sdl/run.mjs" .check/pelagic --driver .check/goo-sdl/goo-sdl.node
+"$engine/dev" --native pelagic
 ```
 
-Substitute `.check/petafab-docs` to open the handbook. For a deterministic single-frame capture without a visible desktop, run
+The launcher builds the SDL driver under `.check/goo-sdl` as needed. Set `GOO_SDL_DRIVER` to use an existing driver. Pass a mount name or a built site directory. For a single frame without a visible desktop, run
 
 ```sh
-SDL_VIDEODRIVER=offscreen node extras/mounts/petafab-engine/sdl/run.mjs \
-  .check/pelagic --driver .check/goo-sdl/goo-sdl.node --capture .check/frame.png
+SDL_VIDEODRIVER=offscreen "$engine/dev" --native starter --capture .check/frame.png
 ```
 
 ## Architecture

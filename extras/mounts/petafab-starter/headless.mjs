@@ -13,8 +13,12 @@ const stage=createStage(await openPlanProgram({
 }));
 try {
     stage.resize(360,640,1);
+    const {bounds,actions}=stage.describe().controls[0];
+    assert.deepEqual(bounds,{x:88,y:320,w:184,h:52});
     const point={device:'touch',pointer:7,x:180,y:340};
+    assert.ok(!stage.dispatch({...point,op:'down',x:bounds.x+bounds.w},1).capture);
     assert.ok(stage.dispatch({...point,op:'down'},2).capture);
+    stage.dispatch({...point,op:'cancel',pointer:8},2);
     stage.dispatch({...point,op:'up',pointer:8,secondary:true},3);
     assert.equal(stage.state.count,0);
     stage.dispatch({...point,op:'up'},4);
@@ -24,7 +28,10 @@ try {
     stage.dispatch({...point,op:'up'},7);
     assert.equal(stage.state.count,1);
     stage.resize(640,360,8);
-    stage.dispatch({op:'activate',key:'add'},9);
+    assert.equal(stage.invoke(actions[0].ticket).status,409);
+    const resized=stage.describe().controls[0];
+    assert.deepEqual(resized.bounds,{x:228,y:180,w:184,h:52});
+    assert.ok(stage.invoke(resized.actions[0].ticket,undefined,9).ok);
     stage.present({
         submit(state,plates,dirty) {
             assert.equal(state.count,2);

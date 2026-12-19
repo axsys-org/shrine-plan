@@ -5,6 +5,7 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <span>
 namespace material {
 #include "material.h"
 }
@@ -22,7 +23,6 @@ using Block=std::vector<uint32>;
 using Packets=std::array<Block,4>;
 
 struct Service {
-    Block effects;
     std::unique_ptr<GooRuntime,decltype(&goo_runtime_close)> app{nullptr,goo_runtime_close};
     std::unique_ptr<GooActor,decltype(&goo_actor_close)> actor{nullptr,goo_actor_close};
     Service() {
@@ -37,26 +37,28 @@ struct Service {
         while(goo_actor_next(actor.get(),false)) {}
         return true;
     }
-    Packets read(const char* action="read",unsigned value=0,int visited=-1) {
+    void project(const char* action,unsigned value,bool compose,std::span<Block> result,int visited=-1) {
         auto vm=goo_actor_begin(actor.get());
         goo_str(vm,action,strlen(action));
         goo_nat(vm,value);
-        auto reply=goo_actor_send(actor.get(),2,nullptr);
+        goo_nat(vm,compose);
+        auto reply=goo_actor_send(actor.get(),3,nullptr);
         check(goo_at(reply,1)==200,"material command");
-        effects.clear();
-        auto fx=goo_at(reply,4);
-        for (unsigned j=0;j<goo_count(fx);++j) effects.push_back(goo_at(fx,j));
         if (visited>=0) check(goo_at(reply,2)==unsigned(visited),"invalid wake set");
-        Packets result;
         auto rows=goo_at(reply,3);
         check(goo_count(rows)==result.size(),"material consumers");
         for (unsigned i=0;i<result.size();++i) {
             auto r=goo_at(rows,i);
-            for (unsigned j=0;j<goo_count(r);++j) {
+            result[i].resize(goo_count(r));
+            for (unsigned j=0;j<result[i].size();++j) {
                 check(goo_at(r,j)<=UINT32_MAX,"material range");
-                result[i].push_back(goo_at(r,j));
+                result[i][j]=goo_at(r,j);
             }
         }
+    }
+    Packets read(const char* action="read",unsigned value=0,int visited=-1) {
+        Packets result;
+        project(action,value,false,result,visited);
         return result;
     }
 };

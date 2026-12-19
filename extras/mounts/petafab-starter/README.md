@@ -39,12 +39,12 @@ node extras/mounts/goo/wasm/serve.mjs .check/counter 8776
 Open [the standalone build](http://127.0.0.1:8776/). The site contains the counter only. For an SDL window, follow the [SDL setup](../petafab-engine/README.md#sdl-desktop-shell) and run the following in a second terminal.
 
 ```sh
-node extras/mounts/petafab-engine/sdl/run.mjs .check/counter \
-  --driver .check/goo-sdl/goo-sdl.node --perf
+"$engine/dev" --native .check/counter --perf
 ```
 
 ## Start another mount
 
-Copy this directory under `extras/mounts` with an unused name. Change `name`, the module key and its matching `roots` entry in `mount.json`. Keep the `petafab-engine` dependency. Update the mount, module and default output directory in `build`. Rename the Foil namespace and its `counter/program` entry together. Run the new build and pass the output directory to `extras/mounts/petafab-engine/dev`.
+Run `extras/mounts/petafab-engine/dev --new sketch-book`, then
+`extras/mounts/petafab-engine/dev sketch-book`. The [generated mount](../petafab-engine/DEVELOPING.md#create-an-application) contains a Foil source and its manifest. The same declaration drives preview and packaging.
 
 For the next step, compare [reflowing a retained article](../petafab-engine/guide.foil) with [animating a shader over retained plates](../pelagic/dive.foil). See the [developer guide](../petafab-engine/DEVELOPING.md) for headless tests and packaging.

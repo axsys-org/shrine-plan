@@ -1,66 +1,103 @@
 #!/usr/bin/env bash
-# Build an instrumented preview in a private directory. No changes to published assets.
+# Preview and package the same surface, without executing a mount's scripts.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 root=$(cd -- "$here/../../.." && pwd)
-perf="$here/../petafab-perf"
+mounts=$root/extras/mounts
+perf=$mounts/petafab-perf
 usage() {
-    echo 'usage: dev [--live] [EXAMPLE|SITE_DIRECTORY] [PORT]
-       dev --build EXAMPLE OUTPUT
-       dev --native [gallery options]
-       dev --list'
+    echo 'usage: dev --new NAME | --list
+       dev [--live] [MOUNT|SITE_DIRECTORY] [PORT]
+       dev --build MOUNT OUTPUT
+       dev --inspect SITE_OR_PIN [OTHER_SITE_OR_PIN]
+       dev --repl MOUNT
+       dev --native MOUNT|SITE_DIRECTORY [--capture PNG] [--perf]
+       dev --native [gallery options]'
 }
-# Use the same builders for a preview, a distributable site and check --build.
-examples=(
-    starter:../petafab-starter/build
-    editor:../petafab-editor/build
-    type:../petafab-type/build
-    handbook:build-docs
-    pelagic:../pelagic/build
-    gallery:../goo/wasm/build-gallery
-)
-builder() {
-    local pair
-    for pair in "${examples[@]}"; do
-        if [[ ${pair%%:*} == "$1" ]]; then echo "${pair#*:}"; return; fi
-    done
-    return 1
+# Preserve the original short names. All other mounts use their own name.
+resolve() {
+    case $1 in
+        starter|editor|type) echo "petafab-$1" ;;
+        handbook) echo petafab-engine ;;
+        gallery) echo petafab-goo ;;
+        *) echo "$1" ;;
+    esac
 }
+package() {
+    local mount
+    mount=$(resolve "$1")
+    if [[ $mount == petafab-goo ]]; then "$mounts/goo/wasm/build-gallery" "$2"
+    else "$here/build" "$mount" "$2"; fi
+}
+mode=preview
 case ${1-} in
     --help|-h) usage; exit 0 ;;
     --list)
-        for pair in "${examples[@]}"; do
-            file=${pair#*:}
-            [[ -x $here/$file ]] || { echo "Missing builder $file" >&2; exit 1; }
-            printf '%-10s %s\n' "${pair%%:*}" "$file"
-        done
-        exit 0 ;;
+        jq -r 'select(.surface) | [.name, .surface.module, (.surface.entry|join("/"))] | @tsv' "$mounts"/*/mount.json
+        printf 'petafab-goo\t(native and WASM gallery)\n'
+        exit ;;
+    --new)
+        [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_-]*$ && $(resolve "$2") == "$2" ]] ||
+            { echo 'Choose an unused lowercase mount name.' >&2; exit 2; }
+        src=$mounts/petafab-starter
+        name=${2//-/_}
+        module=apps/$name/main
+        owner=$(jq -r --arg m "$module" --arg ns "$name" '
+            select(.modules[$m] or .tests[$m] or .surface.entry[0]==$ns) | .name' "$mounts"/*/mount.json)
+        [[ -z $owner ]] || { echo "Namespace $name already used by $owner" >&2; exit 1; }
+        dst=$mounts/$2
+        mkdir -- "$dst"
+        sed -E "s/^([[:blank:]]*[+] )counter$/\1$name/" "$src/counter.foil" > "$dst/main.foil"
+        jq --arg name "$2" --arg module "$module" --arg ns "$name" '
+            .name=$name | .modules={($module):"main.foil"} | .roots=[["lib",$module]] |
+            .surface.module=$module | .surface.entry[0]=$ns' "$src/mount.json" > "$dst/mount.json"
+        echo "Edit extras/mounts/$2/main.foil, then run $0 $2"
+        exit ;;
     --build)
-        if (( $# != 3 )) || [[ -z $3 ]] || ! file=$(builder "$2"); then usage >&2; exit 2; fi
-        exec "$here/$file" "$3" ;;
-    --native) shift; exec "$here/../goo/bin/petafab-gallery" "$@" ;;
+        [[ $# == 3 && -n $3 ]] || { usage >&2; exit 2; }
+        package "$2" "$3"
+        exit ;;
+    --inspect) shift; exec node "$here/inspect.mjs" "$@" ;;
+    --repl)
+        [[ $# == 2 ]] || { usage >&2; exit 2; }
+        exec "$root/x/eden-foil" --mount "$(resolve "$2")" --repl ;;
+    --native)
+        shift
+        case ${1-} in
+            ''|-*) exec "$mounts/goo/bin/petafab-gallery" "$@" ;;
+            gallery|petafab-goo) shift; exec "$mounts/goo/bin/petafab-gallery" "$@" ;;
+        esac
+        mode=sdl ;;
+    --live) shift; mode=live ;;
 esac
-live=no
-if [[ ${1-} == --live ]]; then live=yes; shift; fi
-if (( $# > 2 )); then usage; exit 2; fi
+if [[ $mode != sdl && $# -gt 2 ]]; then usage; exit 2; fi
 mkdir -p "$root/.check"
 work=$(mktemp -d "$root/.check/petafab-preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 app="$work/site"
-if file=$(builder "${1:-starter}"); then
-    "$here/$file" "$app"
+if [[ $# -gt 0 && ( -f $1/site.pin.json || -f $1/wasm/checkbox.pin.json ) ]]; then
+    app=$(cd -- "$1" && pwd)
 else
-    app=$(cd -- "$1" && pwd) || { usage >&2; exit 2; }
+    package "${1:-starter}" "$app"
+fi
+if [[ $mode == sdl ]]; then
+    shift
+    driver=${GOO_SDL_DRIVER:-$root/.check/goo-sdl/goo-sdl.node}
+    if [[ -z ${GOO_SDL_DRIVER:-} && ( ! -s $driver || $here/sdl/device.cpp -nt $driver || $here/sdl/build -nt $driver ) ]]; then
+        "$here/sdl/build" "${driver%/*}"
+    fi
+    node "$here/sdl/run.mjs" "$app" --driver "$driver" "$@"
+    exit
 fi
 if [[ -z ${PERF_SITE:-} ]]; then
     PERF_SITE="$work/perf"
-    "$perf/build" "$PERF_SITE"
+    "$here/build" petafab-perf "$PERF_SITE"
 fi
 "$perf/pair" "$app" "$PERF_SITE" "$work/preview"
 options=()
-if [[ $live == yes ]]; then
-    install -m644 "$here/../petafab-live/window.mjs" "$work/preview/"
+if [[ $mode == live ]]; then
+    install -m644 "$mounts/petafab-live/window.mjs" "$work/preview/"
     echo '<script type="module" src="./window.mjs"></script>' >>"$work/preview/index.html"
     options=(--live "$work/peer")
 fi
-node "$here/../goo/wasm/serve.mjs" "$work/preview" "${2:-8775}" "${options[@]}"
+node "$mounts/goo/wasm/serve.mjs" "$work/preview" "${2:-8775}" "${options[@]}"

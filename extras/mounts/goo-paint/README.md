@@ -9,6 +9,29 @@ in place and passes the gesture to the parent. [The loupe](loupe.foil)
 demonstrates independent controls over one live texture. See the
 [device check](../geometry/README.md#composite-a-camera-texture).
 
+## Mesh viewports
+
+Import `goo_app/viewport` to place a [packed mesh](../geometry/README.md#embed-an-stl-in-a-goo-scene)
+in a Goo prepared scene. This requires a mesh-capable renderer such as
+Goobase's native or browser driver. Use a stable mesh key for all views.
+Each view chooses its own bounds, camera, finish and optional drag target.
+
+```foil
+= view (goo_paint/bounds 8 4 480 300)
+  pose (goo_viewport/camera 852 10 1710 0)
+  clay (goo_viewport/material "#87422b" 0)
+[(goo_viewport/model "figure" "bunny" view pose clay)
+ (goo_viewport/drag "turn" "Turn the rabbit" view ./true)]
+```
+
+Yaw uses thousandths of a turn, pitch uses degrees, and 1000 gives unit
+scale. Set the last camera argument to milliseconds per revolution for
+continuous spin. Film ranges from 0 to 1000. [Field Journal](../goo/journal.foil)
+and [Market](../goo/market.foil) use the same keyboard and drag handling.
+For an actor-owned mesh, [Terrain Studio](../goo/studio.foil) sends
+`goo_viewport/request` from its effects and draws `goo_viewport/live`
+with the same binding.
+
 ## Paint effects
 
 Choose the input before choosing a shader.

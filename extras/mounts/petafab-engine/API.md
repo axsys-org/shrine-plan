@@ -11,6 +11,19 @@ extras/mounts/petafab-starter/build
 node extras/mounts/petafab-starter/headless.mjs
 ```
 
+For an inline vector application, pass a title and an update function to
+[`goo_engine/inline`](stage.foil). The update receives the current token,
+a typed `goo_engine/event`, width and height. It returns the usual stage
+reply. The wrapper publishes the manifest and decodes the device sample.
+Use `inline_with` for the [editor's keyboard and typography options](../petafab-editor/surface.foil).
+
+The [counter](../petafab-starter/counter.foil) uses one `goo_paint/bounds` for
+`surface/inside`, paint and the reflected control. Pass the hit ID or an
+empty string, previous press ID, owner pointer and shortcut to
+`goo_engine/button`. Retain the returned `held` and `owner` across events.
+A single button can supply its constant ID. For multiple buttons see the
+[performance monitor](../petafab-perf/monitor.foil).
+
 ## Lifecycle
 
 One stage owns one resident PLAN program. Initialization closes the program on an unsupported manifest. Call `resize` before the first input. The session token is opaque to the host. All nine arguments are UTF-8 strings. The return value is a JSON value from the pin. The exporter wraps the application once with [`petafab_reflect/stage`](reflection.foil). It reserves `@surface` for read-only control projection and permission checks. A successful check permits the driver to dispatch the ordinary action. Rebuild earlier pins before inspecting them.
