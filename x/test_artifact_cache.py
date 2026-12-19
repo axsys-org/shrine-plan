@@ -57,7 +57,62 @@ def _modules_digest(hashes):
     return h.hexdigest()
 
 
-def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False, fresh=False):
+def _static_foil_graph(foil_root):
+    import foil_layers
+    graph = {}
+    for p in sorted(foil_root.rglob('*.foil')):
+        mod = p.relative_to(foil_root).with_suffix('').as_posix()
+        graph[mod] = [d for d, _ in foil_layers.imports(p.read_text())
+                      if (foil_root / (d + '.foil')).is_file()]
+    return graph
+
+
+def needs_parallel_build(wisp, template, source, targets, fresh=False, threshold=16):
+    """Return True when >= threshold Foil targets are uncached or dirty.
+
+    Fast host-only check against current.json (no Wisp process spawned).
+    """
+    if len(targets) < threshold:
+        return False
+    source = Path(source)
+    key, hashes = inputs(source, template, wisp)
+    namespace = runner.ROOT / '.check/test-artifacts' / key
+    pointer = namespace / 'current.json'
+    if fresh or not pointer.exists():
+        return True
+    try:
+        previous = json.loads(pointer.read_text())
+    except (OSError, ValueError):
+        return True
+    source_digest = _modules_digest(hashes)
+    synced = set(previous.get('targets', []))
+    if previous.get('source_digest') == source_digest and set(targets) <= synced:
+        return False
+    prev_hashes = previous.get('module_hashes')
+    if not isinstance(prev_hashes, dict):
+        # Legacy manifest without per-module hashes: estimate via missing targets.
+        return len(set(targets) - synced) >= threshold or previous.get('source_digest') != source_digest
+    changed = {m for m, h in hashes.items() if prev_hashes.get(m) != h}
+    changed |= {m for m in prev_hashes if m not in hashes}
+    if not changed:
+        return len(set(targets) - synced) >= threshold
+    graph = _static_foil_graph(source / 'foil')
+    memo = {}
+
+    def affected(mod):
+        if mod in memo:
+            return memo[mod]
+        memo[mod] = False  # cycle guard
+        dirty = mod in changed or any(affected(dep) for dep in graph.get(mod, ()))
+        memo[mod] = dirty
+        return dirty
+
+    uncached_or_dirty = sum(1 for t in targets if t not in synced or affected(t))
+    return uncached_or_dirty >= threshold
+
+
+def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False,
+            fresh=False, cancel_event=None):
     """Sync the persisted incremental Foil arena and optionally clone to destination.
 
     When destination is None, keep the validated arena path in info['snapshot']
@@ -93,7 +148,6 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                           timing.mark('begin', 'runtime.group', 'preparation')]
             if not previous:
                 loads = ['(#bind fixture_tier (#module plangrm))',
-                         '(Install fixture_tier:compileP6)',
                          '(#bind fixture_std (#module std))', '(#import fixture_std)',
                          '(#bind fixture_builder (#module foil-test-cache))',
                          '(#bind runner (#module foil-test-runner))',
@@ -103,6 +157,9 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 lines.extend(loads)
                 if phase_timings:
                     lines.append(timing.mark('end', 'module.load', 'fixture-adapter'))
+            # Wisp resets the active PLAN compiler to the boot tier on snapshot open;
+            # reinstall the already-loaded P6 optimizer on every session (~1ms).
+            lines.append('(Install fixture_tier:compileP6)')
             row = lambda names: '[' + ' '.join(runner.rvr_string(n) for n in names) + ']'
             lines.append('(define fixture_cache (Pin (fixture_builder:sync (Unpin fixture_cache) '
                          + row(targets) + ')))')
@@ -112,7 +169,13 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             prep_env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
             code, complete, seconds = runner.run_process(
                 [wisp, '--file-root', str(source), 'snap', 'root', '_'], generation,
-                '\n'.join(lines) + '\n', timeout, env=prep_env)
+                '\n'.join(lines) + '\n', timeout, env=prep_env, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set() and not complete:
+                shutil.rmtree(generation, ignore_errors=True)
+                return dict(key=key, hit=False, cancelled=True, dirty=[], compiled=0,
+                            artifacts=previous['artifacts'] if previous else 0,
+                            runtime=[], process_seconds=seconds,
+                            prepare_seconds=time.perf_counter() - started)
             log = (generation / 'out.log').read_text(errors='replace')
             counts = re.findall(r'^\("TEST-CACHE"\s+' + runner.ATOM + r'\s+' + runner.ATOM + r'\)', log, re.M)
             if not runner.verdict(log, code, complete)[0] or len(counts) != 1:
@@ -131,7 +194,8 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                                                     if previous and previous.get('source_digest') == source_digest
                                                     else set()))
             manifest = dict(generation=generation.name, source_digest=source_digest,
-                            artifacts=info['artifacts'], targets=synced_targets, dirty=dirty)
+                            module_hashes=hashes, artifacts=info['artifacts'],
+                            targets=synced_targets, dirty=dirty)
             pending = generation / 'manifest.json'
             pending.write_text(json.dumps(manifest, indent=2) + '\n')
             pending.replace(pointer)
