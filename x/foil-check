@@ -1,73 +1,37 @@
-#!/bin/sh
-# x/foil-check --node 0xPUBKEY MODULE...      (foil/stdlib/base.foil, src/foil/stdlib/base.foil, stdlib/base, vanes)
-#
-# Compiles each module through foil-source and the sole foil-new-env driver,
-# forces every lowered entry the compile produced, and prints the
-# diagnostics as located lines.  Exit 1 when any module fails.
-#
-# This is the "does it compile" check for a migrated .foil file; use
-# x/sast-diff for "did the parse change".  Imports compile along the
-# way, so a module whose imports are still unmigrated reports THEIR
-# diagnostics (under "in module <name>:").
-#
-# Warms from the matching x/check template (run x/check once first).
-# FOIL_SRC=<dir> compiles from another source root (default src): a
-# scratch copy of src with a patched import, say, so one module can be
-# checked while an import it needs is mid-edit.
-set -e
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SRC="${FOIL_SRC:-$ROOT/src}"
-WISP="${WISP:-$(command -v wisp || echo "$ROOT/wisp")}"
-if [ ! -x "$WISP" ]; then
-  echo "x/foil-check: no wisp on PATH and no $ROOT/wisp" >&2; exit 2
-fi
-TPL="$(python3 - "$ROOT" "$WISP" <<'PYCODE'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-sys.path.insert(0, str(root / 'x'))
-from test_runner import compiler_key
-print(root / '.check' / ('template-' + compiler_key(sys.argv[2])))
-PYCODE
-)"
-if [ -z "$TPL" ] || [ ! -e "$TPL/arena.dat" ]; then
-  echo "x/foil-check: no matching compiler/runtime template - run x/check first" >&2; exit 2
-fi
-if [ $# -eq 0 ]; then
-  echo "usage: x/foil-check MODULE..." >&2; exit 2
-fi
-if [ "$1" != "--node" ] || [ $# -lt 3 ]; then
-  echo "usage: x/foil-check --node 0xPUBKEY MODULE..." >&2; exit 2
-fi
-NODE_NUMBER="$(python3 - "$ROOT/x" "$2" <<'PYCODE'
-import sys
-sys.path.insert(0, sys.argv[1])
-from namespace_identity import parse_node_identity
-try:
-    value, spelling = parse_node_identity(sys.argv[2])
-except ValueError as error:
-    raise SystemExit(str(error))
-print(value)
-PYCODE
-)"
-shift 2
-MODS=""
-for a in "$@"; do
-  m="$a"
-  m="${m#$ROOT/}"; m="${m#src/}"; m="${m#foil/}"; m="${m%.foil}"
-  MODS="$MODS $m"
-done
+#!/usr/bin/env python3
+"""x/foil-check --node 0xPUBKEY MODULE...
 
-DIR="$ROOT/.check/foil-check"
-rm -rf "$DIR"; mkdir -p "$DIR/snap"
-cp "$TPL/arena.dat" "$DIR/snap/"
-{
-  printf '(#bind quip (#module quip))\n(define publisher-authority (quip:IOTA-X %s))\n' "$NODE_NUMBER"
-  cat <<'EOF'
+Compiles each module through foil-source and the sole foil-new-env driver,
+forces every lowered entry the compile produced, and prints diagnostics as
+located lines. Exit 1 when any module fails.
+
+Uses a locked, node-keyed incremental P6 arena under .check/foil-check-cache/
+with Blake3 raw-source verification so repeated checks skip unchanged modules.
+"""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'x'))
+import test_runner as runner
+from namespace_identity import parse_node_identity
+
+SETUP_REAVER = r'''(#bind fc_tier (#module plangrm))
+(Install fc_tier:compileP6)
+(#bind quip (#module quip))
+(define publisher-authority (quip:IOTA-X {node_number}))
 (#bind std (#module std))
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind crypto (#module crypto))
 (#bind foil-subject (#module foil-subject))
 (#import foil-subject)
 (#bind driver (#module foil-new-env))
@@ -75,121 +39,273 @@ cp "$TPL/arena.dat" "$DIR/snap/"
 (#bind bootstrap (#module foil-bootstrap))
 (#bind publication (#module foil-publication))
 (#bind contexts (#module foil-context))
+(#bind incremental (#module foil-incremental))
+(#bind modules (#module foil-modules))
+(#bind lower (#module foil-lower))
+(#bind foil-render (#module foil-render))
 (Seq (define system-plan (publication:prepare-system
   (Pin driver:compile) source:read-module bootstrap:system-roots))
   (DeepSeq system-plan 0))
 (Seq (define system-code (publication:compile system-plan driver:empty-foil-cache))
   (DeepSeq system-code 0))
-(define (module-root name)
+(define fc-system-key (contexts:publication-key (publication:compilation-context system-plan)))
+(define fc-compiler-key (Pin driver:compile))
+(define (fc-module-root name)
   (define found (find (lambda (pair) (Equal name (_0 pair))) bootstrap:system-roots))
   (If found (_1 (_0 found))
     (Weld [["x" (_0 publisher-authority)] ["ts" "lib"]] (source:module-segments name))))
-(#bind lower (#module foil-lower))
-(#bind foil-render (#module foil-render))
-;; Delta entries are canonical storage keys, including imported generic
-;; instantiations.  Do not resolve them again as root-relative source names.
+(define (fc-merge-pairs base updates)
+  (define kept (filter (lambda (pair)
+    (Nil (find (lambda (u) (Equal (_0 pair) (_0 u))) updates))) base))
+  (Weld kept updates))
 ;; Force one lowered entry; 0 = fine, else the error
-(define (force-entry sut p)
+(define (fc-force-entry sut p)
   (let ((r (Try (lambda (z) (Seq (DeepSeq (lower:ir-entry-val (got-entry p sut)) 1) 0)) 0)))
     (If (Eq 1 (Hd r)) (_0 r) 0)))
-;; Render a diagnostic tree defensively: the nested shapes are walked
-;; here (foil-in-module, foil-new-elab-errors, in-decl) and every leaf
-;; goes through foil-render:diag-lines under Try, falling back to the
-;; plain printer, so one odd shape cannot swallow the rest.
-(define (leaf-lines e)
+(define (fc-leaf-lines e)
   (let ((r (Try (lambda (z) (let ((ls (foil-render:diag-lines e))) (Seq (DeepSeq ls 1) ls))) 0)))
     (If (Eq 1 (Hd r)) [(foil-render:render-plain e)] (_0 r))))
-(define (say prefix l) (print ("FCL" (strWeld prefix l))))
-(define (emit prefix e)
+(define (fc-say prefix l) (print ("FCL" (strWeld prefix l))))
+(define (fc-emit prefix e)
   (define tag (If (IsApp e) (_0 e) 0))
-  ;; nested: top-level mutual recursion does not resolve in rvr
-  ;; ("in-decl" path inner (0 "line" n "col" m)); nats go through
-  ;; showNat because the plain printer shows a printable nat as text
   (define (blurb-text b)
     (If (And (IsApp b) (Eq 4 (Sz b)))
       (strcat ["line " (showNat (_1 b)) " col " (showNat (_3 b))])
       (foil-render:render-plain b)))
   (define (emit-decl d)
-    (Seq (say prefix (strcat [(foil-render:path-text (_1 d)) "  (" (blurb-text (_3 d)) ")"]))
-      (emit (strWeld prefix "  ") (_2 d))))
+    (Seq (fc-say prefix (strcat [(foil-render:path-text (_1 d)) "  (" (blurb-text (_3 d)) ")"]))
+      (fc-emit (strWeld prefix "  ") (_2 d))))
   (cond
-    ;; a reader error: ("rex" (0 "unbalanced close paren" "line" n "col" m))
     ((And (IsApp e) (Eq "rex" (Hd e)))
       (let ((m (_0 e)))
-        (say prefix
+        (fc-say prefix
           (If (And (IsApp m) (Eq 5 (Sz m)))
             (strcat ["rex: " (_0 m) " at line " (showNat (_2 m)) ", col " (showNat (_4 m))])
             (strcat ["rex: " (foil-render:render-plain m)])))))
     ((Eq tag "foil-in-module")
-      (Seq (say prefix (strcat ["in module " (foil-render:atom-str (_1 e)) ":"]))
-        (emit (strWeld prefix "  ") (_2 e))))
+      (Seq (fc-say prefix (strcat ["in module " (foil-render:atom-str (_1 e)) ":"]))
+        (fc-emit (strWeld prefix "  ") (_2 e))))
     ((Eq tag "foil-new-elab-errors")
       (DeepSeq (map emit-decl (_1 e)) 1))
-    (else (DeepSeq (map (lambda (l) (say prefix l)) (leaf-lines e)) 1))))
-(define (check mod)
-  (define result (Try (lambda (z)
-    (define plan (source:prepare-publication
-      (contexts:publication-key (publication:compilation-context system-plan))
-      (Pin driver:compile) module-root (_2 system-code) (lambda (path) 0) [mod]))
-    (force (_1 (source:compile (publication:compilation-context plan)
-      (_1 system-code) mod)))) 0))
-  (If (Eq 1 (Hd result))
-    (Seq (print ("FC" mod "FAIL")) (emit "" (_0 result)))
-    (let* ((perc (_0 result))
-           (sut (driver:perc-subject perc))
+    (else (DeepSeq (map (lambda (l) (fc-say prefix l)) (fc-leaf-lines e)) 1))))
+(define (fc-check-one state mod)
+  (define installed (_0 state))
+  (define prev-hashes (_1 state))
+  (define sys-hit (find (lambda (pair) (Equal mod (_0 pair))) (_2 system-code)))
+  (define (verify-perc perc next-state)
+    (let* ((sut (driver:perc-subject perc))
            (own (driver:perc-own-keys perc))
            (bad (filter (lambda (pe) (Truth (_1 pe)))
-             (map (lambda (p) [p (force-entry sut p)]) own))))
+             (map (lambda (p) [p (fc-force-entry sut p)]) own))))
       (If (Sz bad)
         (Seq (print ("FC" mod "FAIL"))
-          (DeepSeq (map (lambda (pe) (emit "  " (_1 pe))) bad) 1))
-        (print ("FC" mod "OK" (Sz own) (Sz own)))))))
+          (Seq (DeepSeq (map (lambda (pe) (fc-emit "  " (_1 pe))) bad) 1) state))
+        (Seq (print ("FC" mod "OK" (Sz own) (Sz own))) next-state))))
+  (If sys-hit
+    (verify-perc (Unpin (_1 (_0 sys-hit))) state)
+    (let ((result
+            (Try (lambda (z)
+              (define (read-cached name old)
+                (define bar (ReadFile (strcat ["foil/" name ".foil"])))
+                (define digest (crypto:Blake3 bar))
+                (define prior (find (lambda (pair) (Equal name (_0 pair))) prev-hashes))
+                (If (And old (And prior (Eq digest (_1 (_0 prior)))))
+                  (let* ((perc (Unpin (_1 (_0 old))))
+                         (origin (contexts:module-context (sut-context (driver:perc-subject perc)))))
+                    (If (Equal fc-compiler-key (contexts:compiler-key origin))
+                      [(driver:perc-rex perc) 1]
+                      [(force (source:new-imports (source:parse-source (bignat-to-text bar)))) 0]))
+                  (let* ((tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+                         (same (Ifz old 0
+                                 (let* ((perc (Unpin (_1 (_0 old))))
+                                        (origin (contexts:module-context (sut-context (driver:perc-subject perc)))))
+                                   (And (Equal tree (driver:perc-rex perc))
+                                     (Equal fc-compiler-key (contexts:compiler-key origin)))))))
+                    [tree same])))
+              (define inventory (force (modules:read 0)))
+              (define plan
+                (incremental:prepare-fresh-reader read-cached inventory
+                  fc-system-key fc-compiler-key publisher-authority fc-module-root
+                  (_2 system-code) installed [mod]))
+              (define dirty (map _0 (publication:definition-names plan)))
+              (define newly-built
+                (Ifz (Sz dirty) []
+                  (let ((built (publication:compile plan driver:empty-foil-cache)))
+                    (map (lambda (pair) [(_0 pair) (iced (_1 pair))]) (_2 built)))))
+              (define newly-hashed
+                (map (lambda (pair)
+                  [(_0 pair) (crypto:Blake3 (ReadFile (strcat ["foil/" (_0 pair) ".foil"])))])
+                  newly-built))
+              (define next-installed (force (fc-merge-pairs installed newly-built)))
+              (define next-hashes (force (fc-merge-pairs prev-hashes newly-hashed)))
+              (define target-pair (find (lambda (pair) (Equal mod (_0 pair))) next-installed))
+              (define perc (driver:require-perc (Unpin (_1 (_0 target-pair)))))
+              (force [perc [next-installed next-hashes]])) 0)))
+      (If (Eq 1 (Hd result))
+        (Seq (print ("FC" mod "FAIL")) (Seq (fc-emit "" (_0 result)) state))
+        (verify-perc (_0 (_0 result)) (_1 (_0 result)))))))
+(define (fc-check-all state mods)
+  (foldl fc-check-one state mods))
+(define fc_cache (Pin [[] []]))
+'''
 
-EOF
-  for m in $MODS; do echo "(check \"$m\")"; done
-  echo '(print ("FC-DONE" 0))'
-} > "$DIR/input"
-( cd "$DIR" && "$WISP" --file-root "$SRC" snap root _ < input > out.log 2>&1 ) || true
 
-RC=0
-if ! grep -aq '^("FC-DONE"' "$DIR/out.log"; then
-  echo "x/foil-check: the session did not finish (see $DIR/out.log)" >&2
-  grep -a -m3 -A6 '^("ERROR"\|^("Error"' "$DIR/out.log" | cut -c1-200 >&2
-  exit 2
-fi
-# a print can appear twice in a row (stdout+stderr are merged) and the
-# printer wraps long rows across lines: parse the FC/FCL forms with
-# python, dropping only ADJACENT repeats (the same text recurs
-# legitimately across diagnostics: "unbound reference" twice)
-python3 - "$DIR/out.log" <<'PY'
-import re, sys
-log = open(sys.argv[1], 'rb').read().decode('utf8', 'replace')
-prev = None
-def unq(s):  # a printed cord: "..." with "" for an embedded quote, \\ for a backslash
+def cache_key(tpl_ready, node_number, src_root):
+    h = hashlib.sha256(b'foil-check-cache/v1\0')
+    h.update(tpl_ready.encode() + b'\0')
+    h.update(str(node_number).encode() + b'\0')
+    h.update(str(src_root).encode() + b'\0')
+    h.update(Path(__file__).read_bytes() + b'\0')
+    closure = runner.reaver_closure(
+        ['plangrm', 'foil-incremental', 'foil-publication', 'foil-context',
+         'foil-modules', 'foil-lower', 'foil-render', 'crypto'],
+        src_root,
+    )
+    for mod in sorted(closure):
+        p = src_root / 'reaver' / (mod + '.rvr')
+        if p.is_file():
+            h.update(mod.encode() + b'\0' + p.read_bytes() + b'\0')
+    sys_dir = src_root / 'foil/sys'
+    if sys_dir.is_dir():
+        for p in sorted(sys_dir.rglob('*.foil')):
+            h.update(p.relative_to(src_root).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+    return h.hexdigest()[:20]
+
+
+def unq(s):
     s = s.strip()
     if s.startswith('"') and s.endswith('"'):
         s = s[1:-1]
     return s.replace('""', '"').replace('\\\\', '\\')
-# verdict rows are one line; text rows may wrap: the value sits on the
-# next line(s) and the print ends at a line ending in ")
-pat = re.compile(r'^\("FC" ([^\n]*)\)$|^\("FCL"[ \t]*((?:[^\n]*\n)*?[^\n]*")\)$', re.M)
-for m in pat.finditer(log):
-    if m.group(1) is not None:
-        key = ('FC', m.group(1))
-        if key == prev: continue
-        prev = key
-        parts = re.findall(r'"(?:[^"]|"")*"|\S+', m.group(1))
-        mod = unq(parts[0]); verdict = unq(parts[1])
-        if verdict == 'OK':
-            print(f"{mod}: OK  ({parts[2]} entries, {parts[3]} lowered)")
+
+
+def render_log(log_path):
+    log = log_path.read_bytes().decode('utf8', 'replace')
+    prev = None
+    pat = re.compile(r'^\("FC" ([^\n]*)\)$|^\("FCL"[ \t]*((?:[^\n]*\n)*?[^\n]*")\)$', re.M)
+    failed = False
+    for m in pat.finditer(log):
+        if m.group(1) is not None:
+            key = ('FC', m.group(1))
+            if key == prev:
+                continue
+            prev = key
+            parts = re.findall(r'"(?:[^"]|"")*"|\S+', m.group(1))
+            mod = unq(parts[0])
+            verdict = unq(parts[1])
+            if verdict == 'OK':
+                print(f'{mod}: OK  ({parts[2]} entries, {parts[3]} lowered)')
+            else:
+                failed = True
+                print(f'{mod}: FAIL')
         else:
-            print(f"{mod}: FAIL")
-    else:
-        key = ('FCL', m.group(2))
-        if key == prev: continue
-        prev = key
-        for line in unq(m.group(2)).split('\n'):
-            print('    ' + line)
-PY
-grep -aq '^("FC" "[^"]*" "FAIL")' "$DIR/out.log" && RC=1
-exit $RC
+            key = ('FCL', m.group(2))
+            if key == prev:
+                continue
+            prev = key
+            for line in unq(m.group(2)).split('\n'):
+                print('    ' + line)
+    return failed
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print('usage: x/foil-check --node 0xPUBKEY MODULE...', file=sys.stderr)
+        return 2
+    if args[0] != '--node' or len(args) < 3:
+        print('usage: x/foil-check --node 0xPUBKEY MODULE...', file=sys.stderr)
+        return 2
+    try:
+        node_number, _ = parse_node_identity(args[1])
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+
+    src = Path(os.environ.get('FOIL_SRC') or (ROOT / 'src')).resolve()
+    wisp = os.environ.get('WISP') or shutil.which('wisp') or str(ROOT / 'wisp')
+    if not wisp or not os.access(wisp, os.X_OK):
+        print(f'x/foil-check: no wisp on PATH and no {ROOT}/wisp', file=sys.stderr)
+        return 2
+    wisp = str(Path(wisp).resolve())
+
+    tpl = ROOT / '.check' / ('template-' + runner.compiler_key(wisp))
+    if not (tpl / 'arena.dat').is_file() or not (tpl / 'ready').is_file():
+        print('x/foil-check: no matching compiler/runtime template - run x/check first', file=sys.stderr)
+        return 2
+
+    mods = []
+    root_prefix = str(ROOT) + '/'
+    for a in args[2:]:
+        m = a
+        if m.startswith(root_prefix):
+            m = m[len(root_prefix):]
+        if m.startswith('src/'):
+            m = m[4:]
+        if m.startswith('foil/'):
+            m = m[5:]
+        if m.endswith('.foil'):
+            m = m[:-5]
+        mods.append(m)
+
+    key = cache_key((tpl / 'ready').read_text(), node_number, src)
+    cache_dir = ROOT / '.check/foil-check-cache' / key
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / 'lock'
+
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = cache_dir / 'current'
+        warm = (current / 'arena.dat').is_file()
+        work = Path(tempfile.mkdtemp(prefix='run-', dir=cache_dir))
+        runner.copy_template(current if warm else tpl, work / 'snap')
+
+        lines = []
+        if not warm:
+            lines.append(SETUP_REAVER.format(node_number=node_number))
+        else:
+            lines.append('(Install fc_tier:compileP6)')
+        mods_row = '[' + ' '.join(runner.rvr_string(m) for m in mods) + ']'
+        lines.append(f'(define fc_cache (Pin (fc-check-all (Unpin fc_cache) {mods_row})))')
+        lines.append('(print ("FC-DONE" 0))')
+        source_script = '\n'.join(lines) + '\n'
+        (work / 'input').write_text(source_script)
+
+        env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
+        with (work / 'out.log').open('w') as out:
+            subprocess.run(
+                [wisp, '--file-root', str(src), 'snap', 'root', '_'],
+                cwd=work, stdout=out, stderr=out,
+                input=source_script, text=True, env=env,
+            )
+
+        log_text = (work / 'out.log').read_bytes().decode('utf8', 'replace')
+        if not re.search(r'^\("FC-DONE"', log_text, re.M):
+            print(f'x/foil-check: the session did not finish (see {work}/out.log)', file=sys.stderr)
+            for m in re.finditer(r'^\("ERROR"|\("Error"', log_text, re.M):
+                print(log_text[m.start():m.start() + 200], file=sys.stderr)
+                break
+            shutil.rmtree(work / 'snap', ignore_errors=True)
+            return 2
+
+        failed = render_log(work / 'out.log')
+        if not failed:
+            pending = cache_dir / ('pending-' + work.name)
+            (work / 'snap').rename(pending)
+            old = cache_dir / ('old-' + work.name)
+            if current.exists():
+                current.rename(old)
+            pending.rename(current)
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            # Keep only the latest log for diagnostics; clean old run dirs.
+            for sibling in cache_dir.glob('run-*'):
+                if sibling != work:
+                    shutil.rmtree(sibling, ignore_errors=True)
+        else:
+            shutil.rmtree(work / 'snap', ignore_errors=True)
+        return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

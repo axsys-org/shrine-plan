@@ -13,6 +13,7 @@
 (#bind incremental (#module foil-incremental))
 (#bind fixture (#module foil-test-context))
 (#bind modules (#module foil-modules))
+(#bind crypto (#module crypto))
 
 (define images-tag "foil/test-images/v1")
 (define empty-images (images-tag []))
@@ -75,15 +76,35 @@
   (Weld kept updates))
 
 ;; Incrementally sync the persisted image-pin graph using foil-incremental.
-;; The system itself checks Rex source trees, modules.tsv ownership, system/compiler
-;; keys, and iced dependency subject pins — no host-side diffing required.
+;; Reads every module file from disk and hashes its raw bytes with Blake3 so
+;; unchanged modules skip Rex parsing while remaining 100% self-verifying.
 (define (sync store mods)
   (define installed
     (If (And (IsApp store) (Eq images-tag (Hd store))) (_0 store) []))
+  (define prev-hashes
+    (If (And (IsApp store) (And (Eq images-tag (Hd store)) (Gt (Sz store) 1)))
+      (_1 store) []))
+  (define (read-cached name old)
+    (define bar (ReadFile (strcat ["foil/" name ".foil"])))
+    (define digest (crypto:Blake3 bar))
+    (define prior (find (lambda (pair) (Equal name (_0 pair))) prev-hashes))
+    (If (And old (And prior (Eq digest (_1 (_0 prior)))))
+      (let* ((perc (Unpin (_1 (_0 old))))
+             (origin (context:module-context (subject:sut-context (foil:perc-subject perc)))))
+        (If (Equal fixture:compiler (context:compiler-key origin))
+          [(foil:perc-rex perc) 1]
+          [(force (source:new-imports (source:parse-source (bignat-to-text bar)))) 0]))
+      (let* ((tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+             (same (Ifz old 0
+                     (let* ((perc (Unpin (_1 (_0 old))))
+                            (origin (context:module-context (subject:sut-context (foil:perc-subject perc)))))
+                       (And (Equal tree (foil:perc-rex perc))
+                         (Equal fixture:compiler (context:compiler-key origin)))))))
+        [tree same])))
   (define targets (unique mods))
   (define inventory (force (modules:read 0)))
   (define plan
-    (incremental:prepare-fresh source:read-module inventory
+    (incremental:prepare-fresh-reader read-cached inventory
       fixture:system fixture:compiler (quip:IOTA-X 17) fixture:root
       fixture:system-images installed targets))
   (define dirty (map _0 (publication:definition-names plan)))
@@ -91,11 +112,17 @@
     (Ifz (Sz dirty) []
       (let ((built (publication:compile plan foil:empty-foil-cache)))
         (map (lambda (pair) [(_0 pair) (iced (_1 pair))]) (_2 built)))))
+  (define newly-hashed
+    (map (lambda (pair)
+      (define name (_0 pair))
+      [name (crypto:Blake3 (ReadFile (strcat ["foil/" name ".foil"])))])
+      newly-built))
   (define next (force (merge-images (merge-images installed fixture:system-images) newly-built)))
+  (define next-hashes (force (merge-images prev-hashes newly-hashed)))
   (Seq
     (DeepSeq (map (lambda (name) (print ("TEST-DIRTY" name))) dirty) 0)
     (Seq (print ("TEST-CACHE" (showNat (Sz dirty)) (showNat (Sz next))))
-      (images-tag next))))
+      (images-tag next next-hashes))))
 
 (define (build cache changed mods)
   (sync cache mods))

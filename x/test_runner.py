@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,7 +161,7 @@ def inventory():
 
 
 def run_process(command, directory, source, timeout, env=None, cwd=None,
-                max_attempts=5, clean_snap_on_retry=False):
+                max_attempts=5, clean_snap_on_retry=False, cancel_event=None):
     """Own the whole process group so timeouts also stop actor/child processes.
 
     Retries cleanly when Linux ASLR collides with Wisp's fixed native arena
@@ -170,13 +171,33 @@ def run_process(command, directory, source, timeout, env=None, cwd=None,
     (directory / 'input').write_text(source)
     started = time.monotonic()
     for attempt in range(max_attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            return -1, False, time.monotonic() - started
         with (directory / 'out.log').open('w') as out:
             with subprocess.Popen(command, cwd=cwd or directory, stdin=subprocess.PIPE,
                                   stdout=out, stderr=out, text=True, start_new_session=True,
                                   env=env) as proc:
                 completed = True
                 try:
-                    proc.communicate(source, timeout=timeout)
+                    if cancel_event is None:
+                        proc.communicate(source, timeout=timeout)
+                    else:
+                        if proc.stdin is not None:
+                            proc.stdin.write(source)
+                            proc.stdin.close()
+                        deadline = time.monotonic() + timeout
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if cancel_event.is_set() or remaining <= 0:
+                                completed = False
+                                os.killpg(proc.pid, signal.SIGKILL)
+                                proc.wait()
+                                break
+                            try:
+                                proc.wait(timeout=min(0.1, remaining))
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
                 except (subprocess.TimeoutExpired, KeyboardInterrupt):
                     completed = False
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -211,6 +232,12 @@ if sys.platform == 'darwin':
         _CLONEFILE = _clone
     except (OSError, AttributeError):
         _CLONEFILE = None
+
+
+def copy_tree(source, dest):
+    if _CLONEFILE is not None and _CLONEFILE(os.fsencode(source), os.fsencode(dest), 0) == 0:
+        return
+    shutil.copytree(source, dest)
 
 
 def copy_snapshot(source, dest):
@@ -814,6 +841,7 @@ DEFAULT_WEIGHTS = {
     'foil-rex-tests': 2.5,
     'foil-sept-layout-tests': 3.0,
     'foil-semidoc-layout-tests': 2.0,
+    'foil:tests/gw_mesa': 45.0,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,
@@ -858,12 +886,17 @@ def default_jobs():
 
 
 def _suite_weight(suite, timings):
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in timings:
             return float(timings[key])
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in DEFAULT_WEIGHTS:
-            return DEFAULT_WEIGHTS[key]
+            return float(DEFAULT_WEIGHTS[key])
+    grp = suite['group']
+    if grp != 'native' and grp in timings:
+        return float(timings[grp])
+    if grp != 'native' and grp in DEFAULT_WEIGHTS:
+        return float(DEFAULT_WEIGHTS[grp])
     if suite['kind'] == 'command':
         return 60.0
     if suite['kind'] == 'native':
@@ -908,9 +941,103 @@ def plan_work_items(selected, jobs, timings=None):
     return items
 
 
+def plan_parallel_foil_items(selected, jobs, source, timings=None):
+    """Cluster native Foil suites by import family above `vanes` for two-stage parallel builds.
+
+    Dedicated shards run the heaviest suites immediately after the shared `vanes`
+    spine compiles, while remaining suites are grouped by runtime subtree to
+    minimize duplicate compilation across parallel shards.
+    """
+    timings = timings or {}
+    native = [s for s in selected if s['group'] == 'native']
+    other = [s for s in selected if s['group'] != 'native']
+    items = plan_work_items(other, jobs, timings) if other else []
+    if len(native) <= 1 or jobs <= 1:
+        if native:
+            items.extend(plan_work_items(native, jobs, timings))
+        return items
+
+    import foil_layers
+    foil_root = Path(source) / 'foil'
+    graph = {}
+    for p in sorted(foil_root.rglob('*.foil')):
+        mod = p.relative_to(foil_root).with_suffix('').as_posix()
+        graph[mod] = [d for d, _ in foil_layers.imports(p.read_text())
+                      if (foil_root / (d + '.foil')).is_file()]
+
+    def dep_closure(mod):
+        seen, stack = set(), [mod]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(graph.get(cur, ()))
+        return seen
+
+    vanes_closure = dep_closure('vanes')
+    # Heavy suites get dedicated shards (up to jobs - 2 so lighter suites still fan out).
+    ordered_heavy = sorted(native, key=lambda s: (-_suite_weight(s, timings), s['name']))
+    max_solo = max(1, jobs - 2)
+    solo = []
+    rest = []
+    for s in ordered_heavy:
+        if len(solo) < max_solo and _suite_weight(s, timings) >= 15.0:
+            solo.append(s)
+        else:
+            rest.append(s)
+
+    clusters = {
+        'btc_gw': [],
+        'grove_goo': [],
+        'reads_pres': [],
+        'runtime_other': [],
+        'core_only': [],
+    }
+    for s in rest:
+        extra = dep_closure(s['target']) - vanes_closure - {s['target']}
+        if any(m.startswith(('btc_', 'gw_')) for m in extra):
+            clusters['btc_gw'].append(s)
+        elif any(m.startswith(('stdlib/runtime/grove/', 'stdlib/runtime/goo/')) for m in extra):
+            clusters['grove_goo'].append(s)
+        elif any(m.startswith(('stdlib/runtime/reads/', 'stdlib/runtime/presentation/')) for m in extra):
+            clusters['reads_pres'].append(s)
+        elif any(m.startswith('stdlib/runtime') for m in extra):
+            clusters['runtime_other'].append(s)
+        else:
+            clusters['core_only'].append(s)
+
+    # Only split core_only (independent leaves above vanes, zero duplicate runtime
+    # compilation). Keep runtime-family clusters cohesive so two shards never
+    # redundantly compile the same runtime subtree.
+    core_only = clusters.pop('core_only')
+    non_empty = [ss for ss in clusters.values() if ss]
+    core_slots = max(1, min(3, jobs - len(solo) - len(non_empty)))
+    if core_only:
+        ordered_core = sorted(core_only, key=lambda s: (-_suite_weight(s, timings), s['name']))
+        buckets = [[] for _ in range(core_slots)]
+        loads = [0.0] * core_slots
+        for s in ordered_core:
+            idx = min(range(core_slots), key=lambda i: (loads[i], len(buckets[i]), i))
+            buckets[idx].append(s)
+            loads[idx] += _suite_weight(s, timings)
+        non_empty.extend(b for b in buckets if b)
+
+    native_shards = [[s] for s in solo] + non_empty
+    for idx, ss in enumerate(native_shards, 1):
+        items.append([dict(s, group=f'native-{idx}') for s in ss])
+
+    def item_weight(ss):
+        return sum(_suite_weight(s, timings) for s in ss)
+
+    items.sort(key=lambda ss: (-item_weight(ss), ss[0]['group']))
+    return items
+
+
 def run_group(suites, wisp, template, root, timeout, phase_timings=False,
               incremental=False, fresh_artifacts=False,
-              prepared_artifact=None, staged_fixture=None):
+              prepared_artifact=None, staged_fixture=None,
+              sync_from_spine=False, precloned_snap=False):
     started = time.perf_counter()
     if phase_timings:
         import test_phase_profile as timing
@@ -933,7 +1060,11 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
     else:
         copying = time.perf_counter()
         uses_shared_foil = any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in suites)
-        if prepared_artifact is not None and (all(s['kind'] in ('native', 'docs') for s in suites) or uses_shared_foil):
+        if precloned_snap and (directory / 'snap/arena.dat').is_file():
+            pre_prepared = True
+            cache_info = dict(prepared_artifact or {}, snapshot_copy_seconds=0.0)
+            prepared = True
+        elif prepared_artifact is not None and (all(s['kind'] in ('native', 'docs') for s in suites) or uses_shared_foil):
             pre_prepared = True
             if 'error' in prepared_artifact:
                 cache_info = dict(prepared_artifact)
@@ -967,14 +1098,29 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
             if not re.fullmatch(r'P[1-6]', tier):
                 raise ValueError('X_CHECK_TIER must be P1..P6')
             lines.extend(['(#bind test_tier (#module plangrm))', f'(Install test_tier:compile{tier})'])
+        elif prepared and sync_from_spine:
+            # Reinstall the already-loaded P6 optimizer on snapshot open (~1ms) so
+            # parallel shard compilation and execution run under P6.
+            lines.append('(Install fixture_tier:compileP6)')
         if any(s.get('entrypoint') for s in suites):
             lines.extend(['(#bind test_std (#module std))', '(#import test_std)'])
         if any(s['kind'] != 'reaver' for s in suites):
             if not prepared:
                 lines.append('(#bind runner (#module foil-test-runner))')
             mods = '[' + ' '.join(rvr_string(s['target']) for s in suites) + ']'
-            call = 'run-prepared (Unpin fixture_cache)' if prepared else 'run 0'
-            lines.append(f'(runner:{call} {rvr_string(suites[0]["kind"])} {mods})')
+            if prepared and sync_from_spine:
+                lines.append(
+                    f'(define shard_sync (Try (lambda (ignored) '
+                    f'(Pin (fixture_builder:sync (Unpin fixture_cache) {mods}))) 0))'
+                )
+                lines.append(
+                    f'(If (Eq 1 (Hd shard_sync)) '
+                    f'(runner:run 0 {rvr_string(suites[0]["kind"])} {mods}) '
+                    f'(runner:run-prepared (Unpin (_0 shard_sync)) {rvr_string(suites[0]["kind"])} {mods}))'
+                )
+            else:
+                call = 'run-prepared (Unpin fixture_cache)' if prepared else 'run 0'
+                lines.append(f'(runner:{call} {rvr_string(suites[0]["kind"])} {mods})')
         fixtures = {}
         fixture_calls = []
         for suite in suites:
@@ -1029,14 +1175,19 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                 if module:
                     measured.extend([timing.mark('begin', 'module.load', module[1]), line,
                                      timing.mark('end', 'module.load', module[1])])
-                elif line.startswith('(runner:run'):
+                elif line.startswith(('(runner:run', '(If (Eq 1 (Hd shard_sync))')):
                     measured.append(timing.timed(line, 'suite.run', rvr_string(suites[0]['kind'])))
                 else:
                     measured.append(line)
             lines = measured + [timing.mark('end', 'runtime.group', suites[0]['group'])]
         lines.append('(print "TEST-RUN-DONE")')
-        code, complete, seconds = run_process([wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
-                                               directory, '\n'.join(lines) + '\n', timeout)
+        run_args = ([wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+                    directory, '\n'.join(lines) + '\n', timeout)
+        if prepared and sync_from_spine:
+            run_env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
+            code, complete, seconds = run_process(*run_args, env=run_env)
+        else:
+            code, complete, seconds = run_process(*run_args)
         log = report_log(directory / 'out.log')
         good, records = verdict(log, code, complete)
         # A legacy module may return control after a failed top-level form.
@@ -1180,7 +1331,7 @@ def main():
     # Modules load lazily, sometimes minutes into a group. Preserve one source
     # revision for all runtime groups while work continues in the checkout.
     copying = time.monotonic()
-    shutil.copytree(ROOT / 'src', root / 'src')
+    copy_tree(ROOT / 'src', root / 'src')
     source_copy_seconds = time.monotonic() - copying
     instrumenting = time.monotonic()
     if args.phase_timings:
@@ -1197,16 +1348,27 @@ def main():
                      sorted({tuple(s['fixture']) for ss in work_items for s in ss
                              if s.get('fixture') and tuple(s['fixture']) != SHARED_FOIL_FIXTURE}))
     staged_fixtures = {}
+    parallel_foil = False
+    if (not args.no_incremental and not args.affected and not uses_shared_foil
+            and args.jobs >= 2 and len(foil_targets) >= 16
+            and sum(1 for ss in work_items if all(s['kind'] in ('native', 'docs') for s in ss)) >= 2):
+        import test_artifact_cache
+        parallel_foil = test_artifact_cache.needs_parallel_build(
+            wisp, compiler, root / 'src', foil_targets, args.fresh)
+    if parallel_foil:
+        work_items = plan_parallel_foil_items(selected, args.jobs, root / 'src', timings)
     if (not args.no_incremental and foil_targets) or fixture_names:
         def prep_foil():
             import test_artifact_cache
             prep_start = time.perf_counter()
+            targets_to_prep = ['vanes'] if parallel_foil else foil_targets
             try:
                 info = test_artifact_cache.prepare(
-                    wisp, compiler, root / 'src', foil_targets, None,
+                    wisp, compiler, root / 'src', targets_to_prep, None,
                     args.timeout or 1800, args.phase_timings, args.fresh)
                 hit_label = 'cache hit' if info['hit'] else f'{info["compiled"]} compiled'
-                print(f'Artifacts: {info["prepare_seconds"]:.1f}s '
+                prefix = 'Spine' if parallel_foil else 'Artifacts'
+                print(f'{prefix}: {info["prepare_seconds"]:.1f}s '
                       f'({hit_label}, {info["artifacts"]} cached)', flush=True)
                 return info
             except RuntimeError as error:
@@ -1228,6 +1390,8 @@ def main():
             for f in fixture_futures:
                 fx, tmpl = f.result()
                 staged_fixtures[fx] = tmpl
+    if parallel_foil and (prepared_artifact is None or 'error' in prepared_artifact):
+        parallel_foil = False
     if args.affected and prepared_artifact is not None and 'error' not in prepared_artifact:
         dirty = set(prepared_artifact.get('dirty', []))
         filtered = [s for s in selected if s['kind'] not in ('native', 'docs') or s['target'] in dirty]
@@ -1238,35 +1402,75 @@ def main():
     phases = {'compiler_seconds': round(time.monotonic() - started, 3), 'jobs': args.jobs}
     if prepared_artifact is not None:
         phases['artifact_prepare_seconds'] = round(prepared_artifact.get('prepare_seconds', 0), 3)
+    if parallel_foil:
+        phases['parallel_foil_build'] = True
     if args.phase_timings:
         phases = dict(compiler_seconds=staged_seconds, source_copy_seconds=source_copy_seconds,
                       instrumentation_seconds=instrumentation_seconds, jobs=args.jobs)
         if prepared_artifact is not None:
             phases['artifact_prepare_seconds'] = prepared_artifact.get('prepare_seconds', 0)
             phases['artifact_runtime'] = prepared_artifact.get('runtime', [])
+        if parallel_foil:
+            phases['parallel_foil_build'] = True
     (root / 'phases.json').write_text(json.dumps(phases, indent=2) + '\n')
     print('Setup: ' + json.dumps({k: v for k, v in phases.items() if k != 'artifact_runtime'}), flush=True)
     print('Results: ' + str(root), flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        def submit_item(ss):
-            fixture_arg = None
-            if len({tuple(s['fixture']) for s in ss if s.get('fixture')}) == 1:
-                fx = next(tuple(s['fixture']) for s in ss if s.get('fixture'))
-                if fx in staged_fixtures:
-                    fixture_arg = (fx, staged_fixtures[fx])
-            needs_foil_arena = (all(s['kind'] in ('native', 'docs') for s in ss)
-                                or any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in ss))
-            return pool.submit(
-                run_group, ss, wisp, compiler, root,
-                args.timeout or max(s['timeout'] for s in ss),
-                phase_timings=args.phase_timings,
-                incremental=not args.no_incremental,
-                fresh_artifacts=args.fresh,
-                prepared_artifact=prepared_artifact if needs_foil_arena else None,
-                staged_fixture=fixture_arg)
-        futures = [submit_item(ss) for ss in work_items]
-        results = [f.result() for f in futures]
-    save_timings(results)
+    precloned_groups = set()
+    warm_cancel = None
+    warm_thread = None
+    if parallel_foil:
+        import test_artifact_cache
+        # Pre-clone the committed spine snapshot into every Foil shard (~1ms each)
+        # before starting opportunistic full-arena warm-up so shards never block on LOCK_EX.
+        for ss in work_items:
+            if all(s['kind'] in ('native', 'docs') for s in ss):
+                dest = root / ss[0]['group'] / 'snap'
+                test_artifact_cache.clone_prepared(prepared_artifact, dest)
+                precloned_groups.add(ss[0]['group'])
+        if args.jobs >= 4:
+            warm_cancel = threading.Event()
+            def warm_full_arena():
+                try:
+                    info = test_artifact_cache.prepare(
+                        wisp, compiler, root / 'src', foil_targets, None,
+                        args.timeout or 1800, args.phase_timings, False, cancel_event=warm_cancel)
+                    if not info.get('cancelled'):
+                        print(f'Artifacts (background): {info["prepare_seconds"]:.1f}s '
+                              f'({info["compiled"]} compiled, {info["artifacts"]} cached)', flush=True)
+                except RuntimeError:
+                    pass
+            warm_thread = threading.Thread(target=warm_full_arena, daemon=True)
+            warm_thread.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            def submit_item(ss):
+                fixture_arg = None
+                if len({tuple(s['fixture']) for s in ss if s.get('fixture')}) == 1:
+                    fx = next(tuple(s['fixture']) for s in ss if s.get('fixture'))
+                    if fx in staged_fixtures:
+                        fixture_arg = (fx, staged_fixtures[fx])
+                is_foil_shard = all(s['kind'] in ('native', 'docs') for s in ss)
+                needs_foil_arena = (is_foil_shard
+                                    or any(tuple(s.get('fixture') or ()) == SHARED_FOIL_FIXTURE for s in ss))
+                return pool.submit(
+                    run_group, ss, wisp, compiler, root,
+                    args.timeout or max(s['timeout'] for s in ss),
+                    phase_timings=args.phase_timings,
+                    incremental=not args.no_incremental,
+                    fresh_artifacts=args.fresh,
+                    prepared_artifact=prepared_artifact if needs_foil_arena else None,
+                    staged_fixture=fixture_arg,
+                    sync_from_spine=parallel_foil and is_foil_shard,
+                    precloned_snap=ss[0]['group'] in precloned_groups)
+            futures = [submit_item(ss) for ss in work_items]
+            results = [f.result() for f in futures]
+    finally:
+        if warm_cancel is not None:
+            warm_cancel.set()
+        if warm_thread is not None:
+            warm_thread.join(timeout=10)
+    if not parallel_foil:
+        save_timings(results)
     (root / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     return int(not all(r['passed'] for r in results))
 
