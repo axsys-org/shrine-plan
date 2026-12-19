@@ -1,1 +1,1 @@
-(import ./enki.nix).native
+(import ../../../../nix/enki.nix).native

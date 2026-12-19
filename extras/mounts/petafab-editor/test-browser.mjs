@@ -92,6 +92,9 @@ try {
         await page.keyboard.press('Control+a');
         const cdp=await page.context().newCDPSession(page);
         await cdp.send('Input.imeSetComposition',{text:'日本',selectionStart:2,selectionEnd:2});
+        await page.setViewportSize({width,height:height-240});
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+        await focus('lower');
         if(!mobile) assert.ok(await page.evaluate(()=>window.petafab.describe().controls
             .every(c=>!c.actions.some(a=>a.op==='replace'))));
         await cdp.send('Input.insertText',{text:'日本'});

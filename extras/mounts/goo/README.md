@@ -336,10 +336,11 @@ The mount's stylesheet applies to its browser shell only.
 
 ### Build the native workspace
 
-On Linux, build the adjacent renderer with the in-process workspace entry
-point. Build the driver with the same C++ ABI and nlohmann JSON headers.
-Building the package requires Nix, the locked Enki inputs, Bash, jq, a
-C++20 compiler, pkg-config, SDL3, libxml2, libcurl, OpenSSL and libuuid.
+Build the adjacent renderer and workspace driver with the same C++ ABI and
+nlohmann JSON headers. Install Nix, Bash, jq, GNU coreutils and findutils,
+CMake, a C++20 compiler, pkg-config, SDL3, FreeType, libxml2, libcurl and
+OpenSSL. Linux also needs Vulkan and libuuid. Install HarfBuzz, FriBidi and
+utf8proc before configuring the renderer for complex text.
 The launcher builds missing or stale local artifacts in `.check/goo-host`.
 To package them in advance, run the following from the repository root.
 
@@ -359,6 +360,17 @@ For a separate checkout, export `PETAFAB_ROOT` before running these
 commands. This also allows development against a different revision.
 Run `"$goo/host/renderer" --check` to compare it with the pin.
 Pass `-DNOGRAPHICSAPI_SLANGC=/absolute/path/to/slangc` to CMake if needed.
+
+The pinned gallery target currently builds on Linux. To try the experimental
+macOS port, point `PETAFAB_ROOT` at a renderer checkout with
+`examples/goo_atlas/sdl3_surface.hpp`. Use macOS 26+, Xcode's Metal 4
+toolchain and Slang 2026.18.2 or newer. The single SDL window passes its
+Metal layer to the device. Smoke-test with
+`"$gpu/build-goo/examples/goo_atlas/example_goo_atlas" --self-test`
+before launching the gallery. Shared-device `--second`, the Wayland timing
+probe and the Linux desktop notification and export helpers are Linux-only.
+The browser gallery is the mobile target. Native phone packaging and device
+validation are still outstanding.
 
 The [development launchers](host/native) use the [same mount traversal](host/mount-files)
 as the exporter. The [input fingerprint](host/inputs) covers declared modules,
@@ -400,21 +412,15 @@ Reflection still sees the original public pin. Set `PL_CODE_STATS=1` on native
 to check the entry and attached law count. An explicit native `--site DIRECTORY`
 uses that site's portable `wasm/checkbox.pin.json` with interpreted execution.
 
-[Both gallery runtimes](host/enki.nix) build from the Enki revision in
-`flake.lock`. The [resident backport](host/enki-resident.patch) adds the
-native mailbox, snapshot and collector changes. The [WASM patch](host/enki-coord.patch)
-supplies the matching coordination operations. A compatible newer lock
-can supply both APIs directly. Retire the backports when upgrading.
-Wisp publishes with the locked compiler. Set `ENKI_ROOT` to an absolute
-path to test a compatible replacement for both runtimes. Its native
-reader must accept the publisher's arena layout (currently v3), even
-when packaging a WASM site. Leave it unset to use the pinned build.
-The mount also applies a [Silo decoder patch](host/enki-silo.patch).
-Silo encodes a long
-application in groups of up to 15 arguments. Reserving its final extent once
-avoids allocating and copying each intermediate prefix. Wire validation,
-content hashes and the store limit stay unchanged. Recheck this patch when
-updating Enki.
+[One Enki revision](../../../nix/enki.nix) from [flake.lock](../../../flake.lock)
+supplies Wisp, native sessions, WASM and the actor benchmarks. To test local
+Enki changes, set `ENKI_ROOT` to the absolute path of a compatible checkout
+and rebuild the packages.
+
+Use `nix build --impure -f extras/mounts/goo/host/session.nix evaluator`
+for native PLAN evaluation without the actor host. The default session
+also links the resident services for live workspaces. Both read the same
+P6 packages. Enki owns the Silo decoder and asynchronous resources.
 
 Set `GOO_HOST_BUILD` to a trusted prebuilt directory containing
 `workspace.so`, `plan.so`, `host.pin.json` (workspace), `gallery.p6` (native
@@ -955,6 +961,12 @@ Import `goo_app/typography` to [measure and wrap labels](typography.foil).
 Pass the painted face and pixel size to `goo_type/measure` and
 `goo_type/wrap_face`. The shortcuts `width` and `wrap` use Sans400.
 Advances accumulate in font units until the line break or final placement.
+[The font set](font_set.foil) orders the primary faces and Unicode fallbacks
+for native and WASM. `goo_type/lookup 1488` returns fallback slot 2 and a raw
+advance of 588 for Hebrew alef. A zero slot means missing. A zero advance
+can instead mean a covered combining mark. [Regenerate the nominal
+metrics](fonts/README.md) when changing the font pack. Use the editor's
+shaping services for grapheme clusters and context-sensitive advances.
 For a control with a fixed height, `goo_type/baseline` returns the baseline
 offset from its top using the Inter cap height.
 
@@ -1476,7 +1488,7 @@ Both builds need the matching NoGraphicsAPI checkout with
 `PETAFAB_ROOT` for the native driver or `NOGRAPHICSAPI_ROOT` for the site.
 Rebuild both targets when any of these headers changes.
 
-[text_api.foil](text_api.foil) declares the font order, paint flags and
+[text_api.foil](text_api.foil) imports the font order and declares paint flags and
 text functions. During pin export Foil emits the C++ declarations and
 the loader in `wasm/text-api.mjs`. The compiler checks the definitions.
 The loader checks the signatures before the first frame. Rebuild and
@@ -1890,7 +1902,8 @@ services for grapheme-aware editing.
 
 The short-label path skips measuring a line only when it has no hard
 break and even the widest possible advance for each byte fits. The
-[font check](base_tests.foil) verifies this bound against every face.
+[font check](base_tests.foil) verifies this bound against primary faces and
+exercises the wide Arabic ligature that bypasses it.
 If the bound fails, Goo measures the text at its requested size.
 
 For a captioned control use [caption](styled_surfaces.foil) once. Its
@@ -2619,6 +2632,22 @@ reported device loss. Append `?renderer=webgpu` or `?renderer=webgl2` to
 select a backend. If Chromium’s Vulkan backend starts with a blank frame,
 try [WebGL 2](http://127.0.0.1:8767/?renderer=webgl2). The
 [Enki worker choice](../petafab-goo/README.md#browser-execution) is independent.
+When the browser restores a suspended WebGL context, the gallery rebuilds
+the GPU objects from its shader sources and existing WASM session. Already
+loaded fonts and the current draft stay local. Lazy meshes and materials
+still require network access. Touch layout uses the available viewport
+inside the device's safe area.
+
+Run `GOO_BROWSER=webkit node wasm/test-browser.mjs` from this mount against
+the local server. The same check supports `firefox` and `chromium` (default).
+Install the corresponding Playwright browser first. If headless Firefox
+lacks WebGL, use `GOO_HEADED=1` on an isolated Wayland display. The WebGL
+check forces context loss offline and verifies the restored pixels. It also
+tests the main-thread fallback and a touch viewport with simulated insets.
+Use the same browser setting with `wasm/test-browser-navigation.mjs` and
+`wasm/test-browser-glyph-selection.mjs` for focus, selection and scaling.
+Only Chromium drives multi-event swipes and IME composition through CDP.
+Linux WebKit and touch emulation leave Safari and physical device testing open.
 
 Both backends use the same scene items, 80-byte quad instances, glyph masks,
 clipping and hit testing. Slang builds the shared

@@ -2,34 +2,35 @@
 // providing Playwright if it isn't installed in the current workspace.
 import assert from 'node:assert/strict';
 import {mkdir} from 'node:fs/promises';
-import {createRequire} from 'node:module';
+import {engine,insetPhone,launch} from './browser-test.mjs';
 import {resolve} from 'node:path';
 
-const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
 const base=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
 const output=process.env.GOO_SCREENSHOTS;
 const backend=process.env.GOO_TEST_RENDERER || 'webgl2';
 if (output) await mkdir(output,{recursive:true});
-const browser=await chromium.launch({
-    executablePath:process.env.CHROMIUM || undefined,
-    args:process.env.GOO_BROWSER_FLAGS?.split(' ').filter(Boolean) || ['--use-angle=gl']
-});
+const browser=await launch();
 try {
     for (const [name,width,height,touch,story] of [
         ['desktop',800,600,false,'files'], ['touch',390,844,true,'files'],
         ['layers',800,600,false,'layers'],
     ]) {
         const context=await browser.newContext({viewport:{width,height},hasTouch:touch,
-            deviceScaleFactor:touch?2:1});
+            isMobile:touch && engine!=='firefox',deviceScaleFactor:touch?2:1});
         const page=await context.newPage();
         const requests=[],errors=[];
         page.on('request',r=>requests.push([r.method(),r.url()]));
         page.on('pageerror',e=>errors.push(e.message));
         const url=new URL(base);
-        url.search=new URLSearchParams({renderer:backend,story});
+        const fallback=name==='layers' && backend==='webgl2';
+        if (fallback) await page.addInitScript(()=>{
+            Object.defineProperty(navigator,'gpu',{value:{requestAdapter:async()=>null}});
+            Object.defineProperty(window,'Worker',{value:undefined});
+        });
+        url.search=new URLSearchParams({renderer:fallback?'auto':backend,story});
         await page.goto(url.href);
         await page.locator('canvas[data-runtime="enki-wasm"][data-page="component/checkbox"]').waitFor();
+        if (fallback) assert.equal(await page.locator('canvas[data-execution="main"]').getAttribute('data-renderer'),'webgl2');
         const choices=page.getByRole('checkbox');
         async function verify(...values) {
             await page.waitForFunction(expected=>JSON.stringify(Array.from(
@@ -52,6 +53,9 @@ try {
         const initialEdges=await page.screenshot({clip:rowEnds});
         const initialRim=await page.screenshot({clip:rim});
         async function checkFocus(keyboard) {
+            // WebKit may capture the previous front buffer before the RAF
+            // scheduled by focusin has reached the compositor.
+            await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
             const edges=await page.screenshot({clip:rowEnds});
             assert.ok(edges.equals(initialEdges),'A focus border appeared outside the checkbox indicator');
             const edge=await page.screenshot({clip:rim});
@@ -60,6 +64,24 @@ try {
         if (output) await page.screenshot({path:resolve(output,name+'-mixed.png')});
         await context.setOffline(true);
         const count=requests.length;
+        async function restoreSurface() {
+            // A mobile browser may evict the context on suspend. No network
+            // is available to reload the shaders, worker, fonts or session.
+            const checked=await page.screenshot();
+            await page.evaluate(()=>new Promise((done,reject)=>{
+                const canvas=document.querySelector('#gallery');
+                const loss=canvas.getContext('webgl2').getExtension('WEBGL_lose_context');
+                if(!loss) return reject(Error('Missing WEBGL_lose_context'));
+                const timer=setTimeout(()=>reject(Error('WebGL restore timed out')),10000);
+                canvas.addEventListener('webglcontextlost',()=>setTimeout(()=>loss.restoreContext(),0),{once:true});
+                canvas.addEventListener('webglcontextrestored',()=>{
+                    clearTimeout(timer);
+                    requestAnimationFrame(()=>requestAnimationFrame(done));
+                },{once:true});
+                loss.loseContext();
+            }));
+            assert.ok(checked.equals(await page.screenshot()),'Restored controls or glyphs differ');
+        }
         if (!touch) {
             await page.keyboard.press('Tab');
             assert.equal(await choices.first().evaluate(el=>el===document.activeElement),true);
@@ -97,6 +119,7 @@ try {
         await verify('true','true','true','true');
         await checkFocus(false);
         assert.notDeepEqual(before,await page.screenshot({clip:indicator}));
+        if(name==='desktop' && backend==='webgl2') await restoreSurface();
         await click(x,y+44);
         await verify('mixed','false','true','true');
         await page.keyboard.press('Shift+Tab');
@@ -108,6 +131,14 @@ try {
         await page.keyboard.press('Space');
         await verify('mixed','true','false','false');
         if (output) await page.screenshot({path:resolve(output,name+'-keyboard.png')});
+        if (touch) {
+            const box=await insetPhone(page);
+            assert.equal(box.x,28);
+            assert.equal(box.y,44);
+            assert.ok(Math.abs(box.width-358)<1 && Math.abs(box.height-780)<1);
+            await click(box.x+box.width/2,box.y+Math.floor(box.height*.07)+110);
+            await verify('true','true','true','true');
+        }
         if (!touch) {
             async function resize(width,height) {
                 const frame=await page.locator('canvas').getAttribute('data-frames');

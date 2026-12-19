@@ -51,7 +51,11 @@ export async function openText(device) {
             return fields.get(id);
         },
         clear() {for(const field of fields.values()) api.drop(field);fields.clear();},
-        reset() {api.reset();device.destroyTexture(texture);layers=1;texture=device.createGlyphTexture(1,null,0);},
+        reset(next=device) {
+            if (device===next) device.destroyTexture(texture);
+            else {device=next;published=0;}
+            api.reset();layers=1;texture=device.createGlyphTexture(1,null,0);
+        },
         scrollField(id,rows) {return fields.has(id) && api.scroll(fields.get(id),rows);},
         formatEdit(text,caret,pattern,fraction,cells) {
             if(text.length>65536 || pattern.length>128) return;

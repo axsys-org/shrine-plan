@@ -45,7 +45,14 @@ export async function webglDevice(canvas) {
         alpha:true, premultipliedAlpha:true, antialias:false, depth:true, stencil:false,
     });
     if (!gl) throw Error('This browser could not create a WebGL 2 context.');
-    const [vertex, fragment] = await Promise.all([source('vertex'), source('fragment')]);
+    return install(gl, ...await Promise.all([source('vertex'), source('fragment')]));
+}
+
+// A restored context has no valid GPU objects. Keep the shader pair so
+// rebuilding it doesn't depend on connectivity after a background suspend.
+function install(gl, vertex, fragment) {
+    // A fetch started before suspend may finish after this generation ends.
+    let retired=false;
     const program = link(gl, vertex, fragment);
     gl.useProgram(program);
     const blockCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORM_BLOCKS);
@@ -84,13 +91,6 @@ export async function webglDevice(canvas) {
     let capacity = 0;
     let backdrop, snapshotWidth, snapshotHeight;
     const viewport = new Float32Array(4);
-
-    function lost() {
-        canvas.dispatchEvent(new CustomEvent('goobase-device-lost', {
-            detail:Error('WebGL 2 context lost. Reload Goobase to reconnect the renderer.'),
-        }));
-    }
-    canvas.addEventListener('webglcontextlost', lost);
 
     function texture(target) {
         const handle = gl.createTexture();
@@ -139,6 +139,7 @@ export async function webglDevice(canvas) {
     }
 
     function createImage(width, height, rgba) {
+        if (retired) return null;
         gl.activeTexture(gl.TEXTURE1);
         const handle = texture(gl.TEXTURE_2D);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba ?? null);
@@ -148,8 +149,10 @@ export async function webglDevice(canvas) {
     let modelProgram, pose;
     const meshes=[];
     async function createMesh(vertices,indices) {
+        if (retired) return null;
         if (!modelProgram) {
             const shaders=await Promise.all([source('model-vertex'),source('model-fragment')]);
+            if (retired) return null;
             if (!modelProgram) {
                 modelProgram=link(gl,...shaders);
                 gl.uniformBlockBinding(modelProgram,0,1);
@@ -175,7 +178,6 @@ export async function webglDevice(canvas) {
     }
 
     function submit(frame, width, height, pw, ph, clearRGBA, atlasTexture, blankImage) {
-        if (gl.isContextLost()) throw Error('WebGL 2 context lost. Reload Goobase to reconnect the renderer.');
         gl.viewport(0, 0, pw, ph);
         gl.disable(gl.SCISSOR_TEST);
         gl.clearColor(...clearRGBA);
@@ -242,6 +244,7 @@ export async function webglDevice(canvas) {
     }
 
     function destroy() {
+        retired=true;
         for (const mesh of meshes) {
             gl.deleteVertexArray(mesh.vao);
             gl.deleteBuffer(mesh.v);
@@ -251,7 +254,6 @@ export async function webglDevice(canvas) {
             gl.deleteBuffer(pose);
             gl.deleteProgram(modelProgram);
         }
-        canvas.removeEventListener('webglcontextlost', lost);
         for (const tex of textures) gl.deleteTexture(tex);
         textures.clear();
         gl.deleteFramebuffer(copyFramebuffer);
@@ -268,6 +270,8 @@ export async function webglDevice(canvas) {
     gl.activeTexture(gl.TEXTURE0);
     const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     return {
+        suspended:()=>gl.isContextLost(),
+        restore() {retired=true;return install(gl,vertex,fragment);},
         maxDimension:Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), dims[0], dims[1]),
         writePaths(x,y,w,h,data) {
             gl.activeTexture(gl.TEXTURE2);

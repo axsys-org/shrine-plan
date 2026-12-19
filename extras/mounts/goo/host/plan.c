@@ -204,7 +204,9 @@ static void begin_edits(pl_thread *t) {
     pl_gc_reserve(t, edit_cells);
 }
 
+#ifdef GOO_RESIDENT
 #include "goo-actor.h"
+#endif
 
 static pl_val stage(PinSession *s, pl_val result) {
     pl_cell *pair = pl_as(PL_TAG_APP, pl_resolve(result));

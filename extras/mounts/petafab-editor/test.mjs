@@ -97,10 +97,23 @@ try {
     assert.equal(field(1).value,'anXr');
     key('a',{ctrl:true});
     send('compositionstart');
+    assert.ok(!field(1).actions.includes('replace'));
+    key('Backspace');
+    assert.equal(field(1).value,'anXr');
     const pre=send('compositionupdate','日本');
     assert.equal(field(1).value,'anXr');
     assert.deepEqual(Object.keys(pre.plates),['1']);
     assert.ok(pre.plates[1].some(item=>item.kind==='glyphs'));
+    // A software keyboard changes the viewport while it owns the selection.
+    stage.resize(208,214,++t,{safeBottom:24,reduced:true});
+    assert.ok(!field(1).actions.includes('replace'));
+    send('selection','lower',{x:0,y:0});
+    key('Backspace');
+    assert.equal(field(1).value,'anXr');
+    assert.deepEqual([field(1).anchor,field(1).caret],[0,4]);
+    assert.ok(!field(1).actions.includes('replace'));
+    send('compositionupdate','');
+    assert.ok(!field(1).actions.includes('replace'));
     send('compositionend','日本');
     send('beforeinput','日本');
     assert.equal(field(1).value,'日本');
@@ -126,6 +139,7 @@ try {
     send('compositionupdate','insert');
     send('cancel');
     assert.equal(field(1).value,'日本');
+    assert.ok(field(1).actions.includes('replace'));
     // Overrun the undo stack with variable-width snapshots and two UTF-8 fields.
     key('a',{ctrl:true});
     send('beforeinput','a');

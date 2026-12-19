@@ -2,7 +2,7 @@
 
 Run `extras/mounts/actors/repl` from the Shrine checkout. It starts a local Eden console and one service at `/0x11/io/actors`. It opens no listening port or graphical window. EOF ends the session and releases its store.
 
-The launcher uses Nix to build Wisp from [the same Enki source as Goo](../goo/host/enki.nix). Set `ENKI_ROOT` to an absolute path to test a compatible checkout or `WISP` to supply a prebuilt executable. The first boot also compiles Eden and caches its compiler image.
+The launcher builds Wisp from [Shrine's pinned Enki revision](../../../nix/enki.nix). For development, set `ENKI_ROOT` to an absolute checkout path or `WISP` to a matching executable. The first boot also compiles Eden and caches its compiler image.
 
 With a matching Wisp, the equivalent command is
 
@@ -139,7 +139,10 @@ A workspace opens a private `/io/workspace/<id>` port on its first
 network request. Discovery exposes the name. A read returns the last
 status after the pending transfer completes. The URL, credentials and
 response body stay private. Remote edits return 403. Closing the pane
-revokes its fetches through the parent’s `RevokeFetch` operation. See the
+revokes its fetches through the parent’s `RevokeFetch` operation. The
+Enki runtime moves the transfer directly
+to the completion queue and wakes the HTTP pump. Only the pump removes the
+curl handle, even when a response arrives during cancellation. See the
 [Goo surface inspector](../goo/README.md#request-a-platform-capability)
 for a window's physical inputs and effective Grove overlay.
 
@@ -386,10 +389,10 @@ extras/mounts/actors/bench-gc2 /path/to/gallery.p6 8192 poll --actors
 extras/mounts/actors/bench-gc2 /path/to/gallery.p6 8192 force --actors
 ```
 
-The Linux benchmark needs the adjacent `gallery.p6.root` and native Enki
-build dependencies. Nix selects the same source as Goo, including any
-`ENKI_ROOT` override. Without Nix, this native benchmark can also read a
-compatible checkout directly from `ENKI_ROOT`. It drives
+The Linux benchmark needs the adjacent `gallery.p6.root`. Nix links the
+workspace's Enki release libraries, including any `ENKI_ROOT` override.
+Without Nix, supply a compatible checkout in `ENKI_ROOT` and install its
+native build dependencies, including libwebsockets. The benchmark drives
 the Foil slider at 240 Hz, checks every prepared value and commits synthetic
 100,000-vertex PLAN snapshots on a second heap. Both modes request a
 collection 3 ms after the preceding one finishes. `poll` permits young

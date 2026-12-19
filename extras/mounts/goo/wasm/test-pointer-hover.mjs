@@ -1,11 +1,9 @@
 // Use a headless browser and the real gallery. Timings end at canvas submission.
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
-const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
+import {launch} from './browser-test.mjs';
 const base=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
 const samples=Number(process.env.GOO_HOVER_SAMPLES || 40);
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:['--use-angle=gl']});
+const browser=await launch();
 const page=await browser.newPage({viewport:{width:1280,height:900},reducedMotion:'reduce'});
 try {
     await page.goto(new URL('?renderer=webgl2&page=component/button&inspect=1',base).href);

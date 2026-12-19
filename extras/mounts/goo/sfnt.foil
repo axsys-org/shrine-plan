@@ -1,0 +1,152 @@
+~~ next
+-* '/goo_app/text_api
+
+ ' Read nominal advances once at publication. Glyph outlines, substitutions
+ ' and cluster shaping stay with the platform's existing HarfBuzz pipeline.
+ + goo_sfnt
+   + u16
+     \ blob=nat at=nat
+     ^ nat
+     | add (lsh (load8 at blob) 8) (load8 at.inc blob)
+   + u32
+     \ blob=nat at=nat
+     ^ nat
+     | add (lsh (goo_sfnt/u16 blob at) 16) (goo_sfnt/u16 blob (add at 2))
+   + table
+     \ data=nat tag=str minimum=nat
+     ^ maybe[nat]
+     = n (goo_sfnt/u16 data 4)
+       size (bar/len data)
+     ? (gt (add 12 (mul n 16)) size) ./none
+     % i=nat 0
+     ^ maybe[nat]
+     ? (eq i n) ./none
+     = p (add 12 (mul i 16))
+     ? (ne (loadvar p 4 data) (str/to_atom tag)) (_ i.inc)
+     = start (goo_sfnt/u32 data (add p 8))
+       length (goo_sfnt/u32 data (add p 12))
+     ? (or (lt length minimum) (gt (add start length) size)) ./none
+     | ./some (bar/slice start length data)
+   + unicode
+     \ cmap=nat
+     ^ maybe[nat]
+     = n (goo_sfnt/u16 cmap 2)
+       size (bar/len cmap)
+     ? (gt (add 4 (mul n 8)) size) ./none
+     % i=nat 0 bmp=maybe[nat] ./none
+     ^ maybe[nat]
+     ? (eq i n) bmp
+     = pos (add 4 (mul 8 i))
+       id (goo_sfnt/u32 cmap pos)
+       at (goo_sfnt/u32 cmap (add pos 4))
+     ? (not (or (lt id 65536) (or (eq id 196609) (eq id 196618)))) (_ i.inc bmp)
+     ? (gt (add at 8) size) ./none
+     = format (goo_sfnt/u16 cmap at)
+       wide (eq format 12)
+     ? (not (or wide (eq format 4))) (_ i.inc bmp)
+     = length (? wide (goo_sfnt/u32 cmap (add at 4)) (goo_sfnt/u16 cmap (add at 2)))
+     ? (or (lt length 16) (gt (add at length) size)) ./none
+     = subtable=maybe[nat] (./some (bar/slice at length cmap))
+     ? wide subtable
+     | _ i.inc subtable
+   + face
+     @ units=nat glyphs=nat metrics=nat widths=nat mapping=nat
+   + open
+     \ bytes=nat
+     ^ maybe[goo_sfnt/face]
+     ? (not (bar/is_bar bytes)) ./none
+     ? (or (lt (bar/len bytes) 12) (ne (goo_sfnt/u32 bytes 0) 65536)) ./none
+     < head=_ (goo_sfnt/table bytes "head" 54)
+     ? (ne (goo_sfnt/u32 head 12) 1594834165) ./none
+     < maxp=_ (goo_sfnt/table bytes "maxp" 6)
+     < hhea=_ (goo_sfnt/table bytes "hhea" 36)
+     < cmap=_ (goo_sfnt/table bytes "cmap" 4)
+     < mapping=_ (goo_sfnt/unicode cmap)
+     = units (goo_sfnt/u16 head 18)
+       count (goo_sfnt/u16 maxp 4)
+       metrics (goo_sfnt/u16 hhea 34)
+     ? (or (or (lt units 16) (gt units 16384)) (or (eq metrics 0) (gt metrics count))) ./none
+     < widths=_ (goo_sfnt/table bytes "hmtx" (mul 2 (add count metrics)))
+     | ./some (goo_sfnt/face units count metrics widths mapping)
+   ' A page contains 64 scalar positions. Each cell packs the winning
+   ' 1-based font slot and its unscaled advance. Zero means uncovered.
+   + cover
+     \ prior=mop[nat nat lt] face=goo_sfnt/face slot=nat
+     ^ maybe[mop[nat nat lt]]
+     = m face.mapping
+       u (goo_sfnt/u16 m)
+       w (goo_sfnt/u32 m)
+       wide (eq (u 0) 12)
+       n (? wide (w 12) (div (u 6) 2))
+       size (bar/len m)
+     ? (or (eq n 0) (gt (add 16 (mul n (? wide 12 8))) size)) ./none
+     ? (and (not wide) (ne (mod (u 6) 2) 0)) ./none
+     % i=nat 0 previous=nat 0 pages=mop[nat nat lt] prior
+     ^ maybe[mop[nat nat lt]]
+     ? (eq i n) (./some pages)
+     = p (? wide (add 16 (mul 12 i)) (add 14 (mul 2 i)))
+       first (? wide (w p) (u (add p (add 2 (mul 2 n)))))
+       end (? wide (w (add p 4)) (u p))
+       field (add p (add 2 (mul 6 n)))
+       offset (? wide 0 (u field))
+       delta (? wide (w (add p 8)) (u (add p (add 2 (mul 4 n)))))
+     ? (or (lt first previous) (or (gt first end) (gt end 1114111))) ./none
+     ? (ne (mod offset 2) 0) ./none
+     ? (and (ne offset 0) (gt (add (add field offset) (mul 2 (sub end.inc first))) size)) ./none
+     = next
+         % cp=nat first data=mop[nat nat lt] pages
+         ^ maybe[mop[nat nat lt]]
+         ? (gt cp end) (./some data)
+         = d (sub cp first)
+           glyph=nat
+             ? wide (add d delta)
+             ? (eq offset 0) (mod (add cp delta) 65536)
+             = g (u (add (add field offset) (mul 2 d)))
+             ? g (mod (add g delta) 65536) 0
+         ? (ge glyph face.glyphs) ./none
+         ? (eq glyph 0) (_ cp.inc data)
+         = key (div cp 64)
+           block data.gut(key key)
+           pos (add 2 (mul 3 (mod cp 64)))
+         ? (load8 pos block) (_ cp.inc data)
+         = index (? (lt glyph face.metrics) glyph face.metrics.dec)
+           advance (goo_sfnt/u16 face.widths (mul index 4))
+           word (add slot (lsh advance 8))
+         | _ cp.inc data.put(key (add block (lsh word (mul 8 pos))))
+     < more=_ next
+     | _ i.inc end.inc more
+   ' Primary advances are part of the published Mash contract. Verify the
+   ' actual files shipped to the drivers without emitting those widths twice.
+   + matches
+     \ info=goo_fonts/info face=goo_sfnt/face
+     ^ bool
+     ? (or (ne face.units info.units) (ne info.advances.len 95)) ./false
+     > {./some data=_} (goo_sfnt/cover (mop/empty) face 1) ./false
+     % cp=nat 32
+     ^ bool
+     ? (eq cp 127) ./true
+     = pos (add 2 (mul 3 (mod cp 64)))
+       word (loadvar pos 3 data.gut((div cp 64) 0))
+     ? (ne word (add 1 (lsh info.advances.at((sub cp 32)) 8))) ./false
+     | _ cp.inc
+   + profile
+     \ ignored=nat
+     ^ str
+     = names goo_text_api/faces
+       primary goo_font_set/primary
+     % i=nat 0 pages=mop[nat nat lt] (mop/empty) units=row[str] row[str]/empty
+     ^ str
+     ? (eq i names.len)
+       = rows pages.tap.map((\ {* key=_ block=_} (nat/show block)))
+       | str/cat_all ["' Generated by fonts/profile from the packaged fallback faces." str/nl
+           "+ goo_font_data" str/nl "  + units" str/nl "    ^ row[nat]" str/nl "    [" (str/join " " units) "]" str/nl
+           "  + pages" str/nl "    ^ row[nat]" str/nl "    [" (str/join (str/cat_all [str/nl "     "]) rows) "]" str/nl]
+     = name names.at(i)
+     = ;bytes (ReadFile (str/cat_all ["export-assets/" name ".ttf"]))
+       err (str/cat_all ["Invalid font " name])
+     > {./some face=_} (goo_sfnt/open bytes) err
+     ? (lt i primary.len)
+       ? (goo_sfnt/matches primary.at(i).info face) (_ i.inc pages units)
+       | str/cat_all ["Primary metrics disagree with " name]
+     > {./some data=_} (goo_sfnt/cover pages face (sub i.inc primary.len)) err
+     | _ i.inc data units.snoc((nat/show face.units))

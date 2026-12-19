@@ -307,7 +307,7 @@ device=extras/mounts/geometry/device
   hardware support or execute a shader. Point `PETAFAB_ROOT` at the matching
   NoGraphicsAPI tree with `examples/goo_atlas/petafab/{live,pipeline}.h`
   and linked Slang reflection. Set `SLANGC` and `Vulkan_INCLUDE_DIR` for
-  toolchains outside the search path. Use [Goo's pinned runtime](../goo/host/enki.nix)
+  toolchains outside the search path. Use [Shrine's Enki runtime](../../../nix/enki.nix)
   by default, or supply a matching `GOO_RUNTIME` and `WISP`.
 * `--material` builds a million particles and checks the shared four-byte
   edit via Eden on both vertex and mesh paths. Use Linux with Vulkan,

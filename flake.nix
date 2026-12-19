@@ -4,11 +4,9 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
-  # capabilities, libmesa is in the runtime as opset-83 operations), the warm-up and huge
-  # pages of a fast start (enki PR #70), and the enki-wasm browser runtime (enki PR #79).
+  # Resident mailboxes, asynchronous waits and scope operations for Shrine hosts.
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/ct/mondo-runtime";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let

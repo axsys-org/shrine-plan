@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {engine,insetPhone,launch} from './browser-test.mjs';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
-const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
 const base=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
 const out=process.env.GOO_SCREENSHOTS;
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.GOO_BROWSER_FLAGS?.split(' ') || ['--use-angle=gl']});
+const browser=await launch();
 try {
     if (out) await mkdir(out,{recursive:true});
     for (const [name,width,height,touch] of [['desktop',1280,900,false],['phone',390,844,true]]) {
@@ -41,19 +39,21 @@ try {
             return light>img.width*img.height/2 && dark>400;
         },shot.toString('base64'));
         assert.ok(visible,name+' catalog pixels missing on first frame');
-        if (touch) {
+        // Playwright exposes multi-event touches through Chromium's CDP only.
+        const swipe=touch && engine==='chromium';
+        if (swipe) {
             const cdp=await context.newCDPSession(page);
             const dispatch=(type,y)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:y==null?[]:[{x:180,y}]});
             await dispatch('touchStart',688);
             for(const y of [662,626,590,550,520]) await dispatch('touchMove',y);
             await dispatch('touchEnd');
         } else {
-            await page.mouse.move(560,360);
+            await page.mouse.move(touch?180:560,360);
             await page.mouse.wheel(0,252);
         }
         // Each row is 56px high. Wait for the last submitted scroll offset so
         // the Back test samples the position after every touch move was applied.
-        const finalRow=touch?3:4, columns=touch?1:2;
+        const finalRow=swipe?3:4, columns=touch?1:2;
         const expectedFirst=start[finalRow*columns];
         assert.ok(expectedFirst);
         await page.waitForFunction(first=>document.querySelector('button[id^="catalog/go/"]')?.id===first,expectedFirst);
@@ -123,6 +123,14 @@ try {
         await page.waitForFunction(()=>document.activeElement?.value==='#5856d6');
         await activate('catalog/paint/reset');
         await files.waitFor();
+        if (touch) {
+            await activate('catalog/back');
+            const box=await insetPhone(page);
+            await page.touchscreen.tap(box.x+160,box.y+70);
+            await page.waitForFunction(()=>document.activeElement?.tagName==='TEXTAREA');
+            const input=await page.locator('textarea').boundingBox();
+            assert.ok(input.x>=box.x+16 && input.y>=box.y+54 && input.y<box.y+88,'IME anchor outside search field');
+        }
         assert.deepEqual(errors,[]);
         await context.close();
         console.log(name+' real scroll, Back, category, modal Tab/Escape, search shortcut, and Return passed offline');

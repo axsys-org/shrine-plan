@@ -23,7 +23,7 @@ async function shader(device,name) {
 // transient marks, hit bands, glyph spans and the packed shader buffer.
 const rgb=(v,missing=-1)=>v==='none'||v==='transparent'?-1:typeof v==='number'?v:v?parseInt(v.slice(1),16):missing;
 const motion=matchMedia('(prefers-reduced-motion: reduce)');
-function displayList(atlas,images) {
+function displayList(atlas) {
     const {api}=atlas, epochs=new Map(), inputs=[], assets=[], resources=[null];
     let refs, page, width, height, stream;
     const id=key=>refs.get(key)??-1;
@@ -57,7 +57,7 @@ function displayList(atlas,images) {
             if(flags&(F.Image|F.Asset)) assets.push({i,slot});
         }
     }
-    function frame(state,patches,density,pw,ph) {
+    function frame(state,patches,density,pw,ph,images) {
         api.viewport(pw/width,ph/height);
         api.highlight(-1,0,0,0,0,0);
         for(const [before,r] of patches||[]) api.highlight(before,r?.x,r?.y,r?.w,r?.h,rgb(r?.fill));
@@ -324,7 +324,23 @@ export async function createPainter(canvas, preference='auto') {
     function schedule() {
         if(!redraw && !destroyed) redraw=requestAnimationFrame(()=>{redraw=0; if(scene) render();});
     }
-    const images=new Images(device,schedule), display=displayList(glyphs,images);
+    const display=displayList(glyphs);
+    let images=new Images(device,schedule);
+    const suspend=event=>event.preventDefault();
+    function restore() {
+        try {
+            device=device.restore();
+            glyphs.reset(device);
+            images=new Images(device,schedule);
+            schedule();
+        } catch(detail) {
+            canvas.dispatchEvent(new CustomEvent('goobase-device-lost',{detail}));
+        }
+    }
+    if(device.restore) {
+        canvas.addEventListener('webglcontextlost',suspend);
+        canvas.addEventListener('webglcontextrestored',restore);
+    }
     function index(next,ids,hits) {
         scene=next; indices=ids; targets=hits; patches=null;
         bounds=[canvas.clientWidth,canvas.clientHeight];
@@ -334,14 +350,14 @@ export async function createPainter(canvas, preference='auto') {
     window.addEventListener('online',schedule);
 
     function render() {
-        if(destroyed) return;
+        if(destroyed || device.suspended?.()) return;
         const width=canvas.clientWidth,height=canvas.clientHeight;
         if (!width||!height) return;
         const density=Math.min(devicePixelRatio||1,device.maxDimension/Math.max(width,height));
         const pw=Math.max(1,Math.round(width*density)), ph=Math.max(1,Math.round(height*density));
         if(canvas.width!==pw||canvas.height!==ph) {canvas.width=pw;canvas.height=ph;}
         if(width!==bounds[0]||height!==bounds[1]) index(scene,indices,targets);
-        const frame=display.frame(model,patches,density,pw,ph);
+        const frame=display.frame(model,patches,density,pw,ph,images);
         glyphs.publish();
         const bg=rgb(scene.background,0xffffff);
         device.submit(frame,width,height,pw,ph,bg<0?[0,0,0,0]:[(bg>>16)/255,(bg>>8&255)/255,(bg&255)/255,1],glyphs.texture,images.blank);
@@ -354,6 +370,8 @@ export async function createPainter(canvas, preference='auto') {
         formatEdit:glyphs.formatEdit,scrollField:glyphs.scrollField,moveCaret:glyphs.moveCaret,caretHit:glyphs.caretHit,
         destroy() {
             destroyed=true;glyphs.clear();
+            canvas.removeEventListener('webglcontextlost',suspend);
+            canvas.removeEventListener('webglcontextrestored',restore);
             window.removeEventListener('online',schedule);
             cancelAnimationFrame(redraw);
             device.destroy();

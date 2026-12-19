@@ -1,6 +1,6 @@
 { display ? null }:
 let
-  runtime = (import ../host/enki.nix).wasm;
+  runtime = (import ../../../../nix/enki.nix).wasm;
 in runtime.overrideAttrs (_: {
   pname = "goobase-plan-session";
   src = ./enki-session.c;
@@ -14,7 +14,6 @@ in runtime.overrideAttrs (_: {
       cp ${./paint-stream.h} paint-stream.h
       cp ${./scene.h} scene.h
       cp ${../host/gallery.h} gallery.h
-      patch -o silo.c ${runtime.src}/pkg/plan/src/silo.c < ${../host/enki-silo.patch}
       # Only attach executable P6 from this build. The public pin remains
       # the identity used by reflection and by the portable evaluator.
       hash=$(cat ${builtins.path { path = (builtins.dirOf display) + "/gallery.p6.root"; name = "gallery.root"; }})
@@ -26,7 +25,7 @@ in runtime.overrideAttrs (_: {
       -Wl,--export=malloc,--export=free,--export=pin_open,--export=pin_close \
       -Wl,--export=pin_inspect,--export=pin_call,--export=pin_error,--export=pin_output,--export=pin_output_size \
       -include ${./store-capacity.h} '-DPL_STORE_REGION_BYTES=goobase_store_capacity()' -I${runtime}/include -I${runtime.src}/pkg/plan/src "$src" ${./foil-json.c} \
-      ${runtime.src}/pkg/plan/src/store.c ${if display == null then "" else "silo.c"} ${runtime}/lib/libplan.a ${runtime}/lib/libaxsys.a -o wisp.wasm
+      ${runtime.src}/pkg/plan/src/store.c ${runtime}/lib/libplan.a ${runtime}/lib/libaxsys.a -o wisp.wasm
   '';
   installPhase = "install -Dm644 wisp.wasm $out/wisp.wasm";
 })

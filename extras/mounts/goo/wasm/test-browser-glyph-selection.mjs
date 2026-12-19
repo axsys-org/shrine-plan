@@ -1,21 +1,20 @@
 // Exercise the live WASM textarea, its painted selection and caret, and real pointer hit tests.
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {engine,launch} from './browser-test.mjs';
 
-const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
 const after=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
 const before=process.env.GOO_WASM_BASELINE_URL;
 const backend=process.env.GOO_TEST_RENDERER || 'webgl2';
 const text='minimum  Wi fi 🙂  level 23   '.repeat(8);
 const id='textarea/main';
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM,
-    args:process.env.GOO_BROWSER_FLAGS?.split(' ') || ['--use-angle=gl']});
+const browser=await launch();
 
 async function check(base,dpr,verifyEdits) {
     const context=await browser.newContext({viewport:{width:840,height:720},deviceScaleFactor:dpr,reducedMotion:'reduce'});
     try {
         const page=await context.newPage();
-        if (verifyEdits && dpr===1) await page.addInitScript(id=>{
+        const imeTest=verifyEdits && dpr===1 && engine==='chromium';
+        if (imeTest) await page.addInitScript(id=>{
             window.addEventListener('petafab:boot',e=>{
                 window.edits=[];
                 e.detail.observer={
@@ -108,19 +107,25 @@ async function check(base,dpr,verifyEdits) {
         }
         await page.locator('[id="'+id+'"]').focus();
         const input=page.locator('textarea');
-        if (verifyEdits && dpr===1) {
+        if (imeTest) {
             const ime=await context.newCDPSession(page);
             await input.fill('a😀b');
             await page.waitForFunction(()=>window.edits.at(-1)?.value==='a😀b');
             await input.evaluate(el=>{window.edits=[];el.setSelectionRange(1,3);});
             await ime.send('Input.imeSetComposition',{text:'中🙂文',selectionStart:1,selectionEnd:3});
             await page.waitForFunction(()=>window.preview==='a中🙂文b');
+            // A virtual keyboard shrinks the surface before the IME commits.
+            await page.setViewportSize({width:840,height:480});
+            await page.waitForFunction(()=>document.querySelector('#gallery').height===480);
+            assert.equal(await page.evaluate(()=>window.preview),'a中🙂文b');
             assert.equal(await page.evaluate(()=>window.edits.length),0,'Preedit published a draft');
             await ime.send('Input.insertText',{text:'😁'});
             await page.waitForFunction(()=>window.preview===undefined && window.edits.length);
             const edits=await page.evaluate(()=>window.edits.map(e=>[e.value,e.editBegin,e.editEnd]));
             assert.deepEqual(edits,[['a😁b',1,5]],'One committed edit at UTF-8 boundaries');
             await ime.detach();
+            await page.setViewportSize({width:840,height:720});
+            await page.waitForFunction(()=>document.querySelector('#gallery').height===720);
         }
         await input.fill(text);
         const {lines,bounds}=await page.evaluate(async ({id,text})=>{

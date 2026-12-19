@@ -1,21 +1,26 @@
-# Pinned fonts
+# Font resources
 
-Source font files were retrieved from the Google Fonts repository on 2026-09-24:
+[The font set](../font_set.foil) defines primary face order and fallback
+priority. Primary metrics come from the pinned Mash profile for printable
+ASCII. The originals are [Inter](https://github.com/google/fonts/tree/main/ofl/inter)
+and [Roboto Mono](https://github.com/google/fonts/tree/main/ofl/robotomono).
+See [metrics.json](metrics.json) for the fixed weights, hashes and per-face
+advances. The source fonts and OFL licenses live here.
 
-- https://github.com/google/fonts/tree/main/ofl/inter
-- https://github.com/google/fonts/tree/main/ofl/robotomono
+For non-ASCII gallery labels, [the Foil reader](../sfnt.foil) extracts nominal
+horizontal advances from [the packaged fallbacks](fallback.nix). It reads
+Unicode cmap formats 4 and 12 and uses the first covering face. The generated
+[profile](../font_data.foil) indexes 64 scalars per page. Each occupied
+cell holds a one-based face slot and an advance in that face's em units.
+This keeps font parsing off both rendering paths.
 
-The exact source SHA-256 hashes and generated font hashes are recorded in
-`metrics.json`. Both families are licensed under SIL OFL 1.1; the original
-copyright notices and full licenses are included alongside the source files.
+Run `extras/mounts/goo/fonts/profile` after changing the pinned files or
+fallback order. Add `--check` to compare without writing. Foil checks the
+95 printable advances in each of the 14 primary files against the published
+metrics, then reads the same six fallback files as native and WASM.
+A native override of `PETAFAB_FONT_DIR`
+does not change compiled measurements.
 
-`scripts/generate-fonts.py` (fonttools 4.66.0) instantiates fixed weights and
-Inter optical size 14, removes layout features, and subsets to U+0020–U+007E.
-It generates the bundled TTFs, @font-face declarations, and Haskell advances.
-No installed system font or network service participates at runtime.
-
-The web-facing families are `Goo Sans` and `Goo Mono`; quotes use Goo Sans italic.
-The inspector can fall back for its own Unicode UI symbols; measured Goo content
-accepts printable ASCII plus CR/LF/tab only. These controls normalize to explicit
-lines and four-space tabs before painting. Browser kerning, ligatures, optical
-size and synthetic faces are disabled for measured content.
+These are nominal metrics. HarfBuzz chooses shaped advances for the actual
+run, including ligatures and contextual forms. Keep the strict Mash profile
+for documents that require reproducible ASCII layout.

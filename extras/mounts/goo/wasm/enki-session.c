@@ -147,6 +147,10 @@ static int pin_open_sized(PinSession *s, const uint8_t *payload, size_t len, con
     while ((pin = pl_as(PL_TAG_PIN, s->entry)) && !pl_as(PL_TAG_LAW, pl_pin_body(pin)))
         s->entry = pl_pin_body(pin);
     s->heap = pl_heap_new(cells, s->store);
+#if defined(__linux__) && !defined(ENKI_WASM)
+    // Retain faulted pages on interactive heaps, not every actor in the store.
+    pl_heap_set_reuse_limit(s->heap, (4u << 20) / sizeof(pl_cell));
+#endif
     s->thread = pl_thread_new(s->heap);
     return 0;
 }

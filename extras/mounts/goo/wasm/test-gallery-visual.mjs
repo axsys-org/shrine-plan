@@ -2,7 +2,7 @@
 // Run against a local wasm/serve.mjs serving SITE. Never substitute a fixture
 // list of pages. A missing or duplicated story must not silently pass.
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {launch} from './browser-test.mjs';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {openGalleryRuntime} from './enki.mjs';
@@ -35,9 +35,7 @@ try {
     }
 } finally { app.close(); }
 
-const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM || undefined,
-    args:process.env.GOO_BROWSER_FLAGS?.split(' ').filter(Boolean) || ['--use-angle=gl']});
+const browser=await launch();
 try {
     const page=await browser.newPage({viewport:{width:1280,height:960},reducedMotion:'reduce'});
     const errors=[];

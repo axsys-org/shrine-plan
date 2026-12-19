@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {launch} from './browser-test.mjs';
 
-const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
 const base=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM,args:process.env.GOO_BROWSER_FLAGS?.split(' ') || ['--use-angle=gl']});
+const browser=await launch();
 try {
     for(const slug of ['base/text-view','component/text-view']){
         const context=await browser.newContext({viewport:{width:1000,height:720},deviceScaleFactor:1});

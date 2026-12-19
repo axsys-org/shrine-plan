@@ -407,8 +407,9 @@ function focus(n, keyboardAction, requestInput = keyboardAction) {
             state.arrowColumn=undefined;
         }
         const text = value(n);
-        input.style.left = clamp(n.x + 8, 0, innerWidth-2)+'px';
-        input.style.top = clamp(n.y + 8, 0, innerHeight-2)+'px';
+        const r=canvas.getBoundingClientRect();
+        input.style.left = clamp(r.left+n.x+8, r.left, r.right-2)+'px';
+        input.style.top = clamp(r.top+n.y+8, r.top, r.bottom-2)+'px';
         input.readOnly = !!(n.readOnly || n.readonly || scene.inputsLocked);
         input.setAttribute('aria-label', n.label || n.placeholder || n.id);
         if (input.value !== text && !composing) {

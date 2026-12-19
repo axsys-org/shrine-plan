@@ -1,10 +1,7 @@
 // Time trusted key events through the frame that contains the changed field.
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
-const require=createRequire(import.meta.url);
-const {chromium}=require(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM,
-    args:process.env.GOO_BROWSER_FLAGS?.split(' ') || ['--use-angle=gl']});
+import {launch} from './browser-test.mjs';
+const browser=await launch();
 try {
     const base=process.env.GOO_WASM_URL || 'http://127.0.0.1:8767/';
     const context=await browser.newContext({viewport:{width:1000,height:720},reducedMotion:'reduce'});
