@@ -57,62 +57,8 @@ def _modules_digest(hashes):
     return h.hexdigest()
 
 
-def _static_foil_graph(foil_root):
-    import foil_layers
-    graph = {}
-    for p in sorted(foil_root.rglob('*.foil')):
-        mod = p.relative_to(foil_root).with_suffix('').as_posix()
-        graph[mod] = [d for d, _ in foil_layers.imports(p.read_text())
-                      if (foil_root / (d + '.foil')).is_file()]
-    return graph
-
-
-def needs_parallel_build(wisp, template, source, targets, fresh=False, threshold=16):
-    """Return True when >= threshold Foil targets are uncached or dirty.
-
-    Fast host-only check against current.json (no Wisp process spawned).
-    """
-    if len(targets) < threshold:
-        return False
-    source = Path(source)
-    key, hashes = inputs(source, template, wisp)
-    namespace = runner.ROOT / '.check/test-artifacts' / key
-    pointer = namespace / 'current.json'
-    if fresh or not pointer.exists():
-        return True
-    try:
-        previous = json.loads(pointer.read_text())
-    except (OSError, ValueError):
-        return True
-    source_digest = _modules_digest(hashes)
-    synced = set(previous.get('targets', []))
-    if previous.get('source_digest') == source_digest and set(targets) <= synced:
-        return False
-    prev_hashes = previous.get('module_hashes')
-    if not isinstance(prev_hashes, dict):
-        # Legacy manifest without per-module hashes: estimate via missing targets.
-        return len(set(targets) - synced) >= threshold or previous.get('source_digest') != source_digest
-    changed = {m for m, h in hashes.items() if prev_hashes.get(m) != h}
-    changed |= {m for m in prev_hashes if m not in hashes}
-    if not changed:
-        return len(set(targets) - synced) >= threshold
-    graph = _static_foil_graph(source / 'foil')
-    memo = {}
-
-    def affected(mod):
-        if mod in memo:
-            return memo[mod]
-        memo[mod] = False  # cycle guard
-        dirty = mod in changed or any(affected(dep) for dep in graph.get(mod, ()))
-        memo[mod] = dirty
-        return dirty
-
-    uncached_or_dirty = sum(1 for t in targets if t not in synced or affected(t))
-    return uncached_or_dirty >= threshold
-
-
 def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False,
-            fresh=False, cancel_event=None):
+            fresh=False):
     """Sync the persisted incremental Foil arena and optionally clone to destination.
 
     When destination is None, keep the validated arena path in info['snapshot']
@@ -166,16 +112,15 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             if phase_timings:
                 lines.append(timing.mark('end', 'runtime.group', 'preparation'))
             lines.append('(print "TEST-RUN-DONE")')
-            prep_env = dict(os.environ, PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'))
+            prep_env = dict(
+                os.environ,
+                PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'),
+                ENKI_ACTOR_HEAP_CELLS=os.environ.get('ENKI_ACTOR_HEAP_CELLS', '4000000'),
+                ENKI_QUANTUM=os.environ.get('ENKI_QUANTUM', '200000'),
+            )
             code, complete, seconds = runner.run_process(
                 [wisp, '--file-root', str(source), 'snap', 'root', '_'], generation,
-                '\n'.join(lines) + '\n', timeout, env=prep_env, cancel_event=cancel_event)
-            if cancel_event is not None and cancel_event.is_set() and not complete:
-                shutil.rmtree(generation, ignore_errors=True)
-                return dict(key=key, hit=False, cancelled=True, dirty=[], compiled=0,
-                            artifacts=previous['artifacts'] if previous else 0,
-                            runtime=[], process_seconds=seconds,
-                            prepare_seconds=time.perf_counter() - started)
+                '\n'.join(lines) + '\n', timeout, env=prep_env)
             log = (generation / 'out.log').read_text(errors='replace')
             counts = re.findall(r'^\("TEST-CACHE"\s+' + runner.ATOM + r'\s+' + runner.ATOM + r'\)', log, re.M)
             if not runner.verdict(log, code, complete)[0] or len(counts) != 1:

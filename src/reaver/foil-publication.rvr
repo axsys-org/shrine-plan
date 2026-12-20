@@ -5,6 +5,7 @@
 (#bind quip (#module quip))
 (#bind reef (#module reef))
 (#import reef)
+(#bind bst (#module bst))
 (#bind ca (#module cairn))
 (#bind context (#module foil-context))
 (#bind driver (#module foil-new-env))
@@ -146,6 +147,152 @@
       [cache []] (_2 plan)))
   (force (compiled-tag (Pin plan) (_0 result) (_1 result))))
 
+;; Persistent worker actor for parallel DAG compilation. Loops receiving
+;; [wid ctx-pin name src-pin dep-entries] (or 0 to exit), compiles `name`
+;; with its direct dependencies pre-populated in local-cache, and replies
+;; with [wid name (Try -> iced-pin-of-perc)].
+(define (compile-dag-worker self)
+  (define (loop _)
+    (define mc (Recv 0))
+    (define payload (Ix 0 mc))
+    (Ifz payload 0
+      (let* ((wid (Ix 0 payload))
+             (ctx (Unpin (Ix 1 payload)))
+             (name (Ix 2 payload))
+             (rexn (Unpin (Ix 3 payload)))
+             (dep-entries (Ix 4 payload))
+             (reply (Ix 0 (Ix 1 mc)))
+             (local-cache
+               (foldl (lambda (c pair) (driver:put-foil-cache (_0 pair) (Unpin (_1 pair)) c))
+                 driver:empty-foil-cache dep-entries))
+             (read-one (lambda (m) (If (Equal m name) rexn (error ["unprepared-publication-source" m]))))
+             (res (Try (lambda (_)
+                    (define out (driver:compile-context ctx read-one local-cache name))
+                    (iced (Pin (_1 out)))) 0)))
+        (Seq res (Seq (Send reply [wid name res]) (loop 0))))))
+  (loop 0))
+
+;; Multithreaded DAG compiler for top-level callers (empty actor mailbox).
+;; Uses a persistent bounded pool of worker actors and iced pins so messages
+;; never snapshot un-iced ASTs into gc2; falls back to sequential `compile`
+;; for <= 1 dirty module or if an import cycle leaves modules unscheduled.
+(define (compile-parallel-with max-workers plan cache)
+  (define names-list (_2 plan))
+  (define total (Sz names-list))
+  (If (Or (Le total 1) (Le max-workers 1))
+    (compile plan cache)
+    (let* ((ctx (compilation-context plan))
+           (ctx-pin (iced (Pin ctx)))
+           (sources-list (_1 plan))
+           (dirty-set
+             (foldl (lambda (t pair) (bst:bst-insert (_0 pair) 1 t)) bst:E names-list))
+           (source-map
+             (foldl (lambda (t pair) (bst:bst-insert (_0 pair) (iced (Pin (_1 pair))) t))
+               bst:E sources-list))
+           (all-deps-of
+             (lambda (name)
+               (define rexn (Unpin (_0 (bst:bst-search name source-map))))
+               (define decls (sast:parse-module-sast 0 rexn))
+               (uniq (map driver:import-module (filter driver:mod-import? decls)))))
+           (dep-info
+             (force (map (lambda (pair)
+               (define m (_0 pair))
+               (define all-d (all-deps-of m))
+               (define dirty-d (filter (lambda (d) (Truth (bst:bst-search d dirty-set))) all-d))
+               [m dirty-d all-d]) names-list)))
+           (direct-all-map
+             (foldl (lambda (t row) (bst:bst-insert (_0 row) (_2 row) t)) bst:E dep-info))
+           (rem-init
+             (foldl (lambda (t row) (bst:bst-insert (_0 row) (Sz (_1 row)) t)) bst:E dep-info))
+           (rev-init
+             (foldl (lambda (t row)
+               (define m (_0 row))
+               (foldl (lambda (t2 d)
+                 (define cur (bst:bst-search d t2))
+                 (bst:bst-insert d (snoc m (If cur (_0 cur) [])) t2))
+                 t (_1 row)))
+               bst:E dep-info))
+           (out-deg (lambda (m)
+             (define h (bst:bst-search m rev-init))
+             (If h (Sz (_0 h)) 0)))
+           (ready-init
+             (sort (lambda (a b) (Cmp (out-deg b) (out-deg a)))
+               (map _0 (filter (lambda (row) (Eq 0 (Sz (_1 row)))) dep-info))))
+           (n-workers (If (Lt total max-workers) total max-workers))
+           (dep-pins-for
+             (lambda (m compiled-map)
+               (force (foldl (lambda (acc d)
+                 (define key (context:cache-key ctx d))
+                 (define hit (bst:bst-search d compiled-map))
+                 (If hit (snoc [key (_0 hit)] acc)
+                   (let ((cached (driver:get-foil-cache key cache)))
+                     (If cached (snoc [key (iced (Pin (_0 cached)))] acc) acc))))
+                 [] (_0 (bst:bst-search m direct-all-map))))))
+           (spawn-n
+             (let ((go (lambda (self n acc)
+                     (Ifz n acc
+                       (let ((h (Spawn compile-dag-worker)))
+                         (self self (Dec n) [h acc]))))))
+               (go go n-workers 0)))
+           (list-ix
+             (let ((go (lambda (self i xs) (Ifz i (Ix 0 xs) (self self (Dec i) (Ix 1 xs))))))
+               (lambda (i xs) (go go i xs))))
+           (free-init
+             (let ((go (lambda (self i acc) (If (Ge i n-workers) acc (self self (Inc i) (snoc i acc))))))
+               (go go 0 [])))
+           (shutdown-all
+             (let ((go (lambda (self i)
+                     (If (Ge i n-workers) 0
+                       (Seq (Send (list-ix i spawn-n) 0) (self self (Inc i)))))))
+               (lambda (_) (go go 0))))
+           (run-loop
+             (let ((go (lambda (self ready free-ws in-flight done-n rem-map compiled-map first-err)
+                     (cond
+                       ((And (Nil first-err) (And (Gt (Sz ready) 0) (Gt (Sz free-ws) 0)))
+                         (let ((m (_0 ready)) (rest-r (drop 1 ready))
+                               (wid (_0 free-ws)) (rest-w (drop 1 free-ws)))
+                           (let ((src-pin (_0 (bst:bst-search m source-map)))
+                                 (dpins (dep-pins-for m compiled-map)))
+                             (Seq (SendCaps (list-ix wid spawn-n) [wid ctx-pin m src-pin dpins] [0])
+                               (self self rest-r rest-w (Inc in-flight) done-n rem-map compiled-map first-err)))))
+                       ((Gt in-flight 0)
+                         (let* ((msg (Ix 0 (Recv 0)))
+                                (wid (_0 msg))
+                                (m (_1 msg))
+                                (res (_2 msg)))
+                           (If (Eq 1 (Hd res))
+                             (self self ready (snoc wid free-ws) (Dec in-flight) done-n rem-map compiled-map
+                               (If first-err first-err [1 (_0 res)]))
+                             (let* ((perc-pin (_0 res))
+                                    (cm2 (bst:bst-insert m perc-pin compiled-map))
+                                    (importers-hit (bst:bst-search m rev-init))
+                                    (importers (If importers-hit (_0 importers-hit) []))
+                                    (upd (foldl (lambda (st imp)
+                                           (define r2 (Dec (_0 (bst:bst-search imp (_0 st)))))
+                                           [(bst:bst-insert imp r2 (_0 st))
+                                            (Ifz r2 (snoc imp (_1 st)) (_1 st))])
+                                           [rem-map ready] importers)))
+                               (self self (_1 upd) (snoc wid free-ws) (Dec in-flight) (Inc done-n)
+                                 (_0 upd) cm2 first-err)))))
+                       (else
+                         (Seq (shutdown-all 0)
+                           (If first-err (error (_1 first-err)) [done-n compiled-map])))))))
+               (go go ready-init free-init 0 0 rem-init bst:E 0))))
+      (If (Lt (_0 run-loop) total)
+        ;; Cycle left modules unscheduled; defer to sequential compile for canonical cycle error.
+        (compile plan cache)
+        (let* ((compiled-map (_1 run-loop))
+               (pairs (force (map (lambda (pair)
+                        [(_0 pair) (_0 (bst:bst-search (_0 pair) compiled-map))]) names-list)))
+               (next-cache
+                 (foldl (lambda (c pair)
+                   (driver:put-foil-cache (context:cache-key ctx (_0 pair)) (Unpin (_1 pair)) c))
+                   cache pairs)))
+          (force (compiled-tag (Pin plan) next-cache pairs)))))))
+
+(define (compile-parallel plan cache)
+  (compile-parallel-with 8 plan cache))
+
 ;; A module may already be a pinned import of the prepared publication. Keep
 ;; those imports out of the new definition batch while making them available
 ;; to consumers of the complete compiled context.
@@ -237,5 +384,6 @@
     ((driver:get-perc ["soul" "unsigned"] policy) now block)))
 
 (#export prepare compilation-context expected-cases definition-names
-         compile compiled-module compiled-images verify-predecessors definition-records publish publish-local
+         compile compile-parallel compile-parallel-with
+         compiled-module compiled-images verify-predecessors definition-records publish publish-local
          prepare-system assign-system publish-system)
