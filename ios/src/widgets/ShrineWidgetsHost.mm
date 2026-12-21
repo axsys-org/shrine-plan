@@ -1856,6 +1856,7 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   CGFloat _simKbOverlap;
 
   void (^_directEventInterceptor)(const Event& ev);
+  NSTimer* _liveSyncTimer;
 }
 @property (nonatomic, strong) UIView* contentHostView;
 @property (nonatomic, strong, nullable) ShrineWidgetBaseView* rootWidget;
@@ -1945,6 +1946,7 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   vmCfg.expected_bundle_root = clim_aot_bundle_root;
   vmCfg.register_aot = clim_aot_register_all;
   vmCfg.launch_generation = _launchGen;
+  vmCfg.persistent_workers = (_config.liveSyncIntervalMs > 0);
 
   uint64_t sess = 0;
   std::string err;
@@ -1963,6 +1965,31 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   openIntent.fixture = _config.fixture;
   openIntent.nonce = random_hex_nonce();
   [self enqueueUserIntent:std::move(openIntent)];
+
+  if (_config.liveSyncIntervalMs > 0) {
+    NSTimeInterval sec = static_cast<double>(_config.liveSyncIntervalMs) / 1000.0;
+    __weak ShrineWidgetsViewController* weakSelf = self;
+    _liveSyncTimer = [NSTimer scheduledTimerWithTimeInterval:sec
+                                                     repeats:YES
+                                                       block:^(NSTimer* t) {
+                                                         (void)t;
+                                                         ShrineWidgetsViewController* s = weakSelf;
+                                                         if (!s || s->_shuttingDown ||
+                                                             s->_eventInFlight ||
+                                                             !s->_userQueue.empty() ||
+                                                             !s->_demandQueue.empty() ||
+                                                             !s->_currentOwner) {
+                                                           return;
+                                                         }
+                                                         Intent sync{};
+                                                         sync.kind = Intent::Kind::Demand;
+                                                         sync.list_id = 1;
+                                                         sync.generation = 1;
+                                                         sync.edge = 2;
+                                                         sync.cursor = 1;
+                                                         [s enqueueDemandIntent:std::move(sync)];
+                                                       }];
+  }
 }
 
 - (void)handleKeyboardWillChangeFrame:(NSNotification*)note {
@@ -2648,9 +2675,23 @@ extern "C" void shrine_clim_metal_record_submission(void) {
   if (_shuttingDown)
     return;
   _shuttingDown = YES;
+  if (_liveSyncTimer) {
+    [_liveSyncTimer invalidate];
+    _liveSyncTimer = nil;
+  }
   [[NSNotificationCenter defaultCenter] removeObserver:self];
   _userQueue.clear();
   _demandQueue.clear();
+  if (_vm && _config && _config.liveSyncIntervalMs > 0 && _sessionId > 0) {
+    // Gracefully stop any live background actors (e.g. Mesa UDP socket) via Close.
+    Event closeEv{};
+    closeEv.session = _sessionId;
+    closeEv.seq = _nextEventSeq++;
+    closeEv.intent.kind = Intent::Kind::Close;
+    StepOutcome cr = _vm->submit_sync(std::move(closeEv));
+    if (cr.owner)
+      cr.owner->release();
+  }
   if (self.rootWidget) {
     [self.rootWidget detachRecursively];
     self.rootWidget = nil;

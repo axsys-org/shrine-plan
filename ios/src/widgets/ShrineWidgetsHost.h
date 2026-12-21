@@ -20,6 +20,10 @@ extern "C" void shrine_clim_metal_record_submission(void);
 @property (nonatomic, copy) NSString* bundlePath;
 @property (nonatomic, copy) NSString* resourceDir;
 @property (nonatomic, assign) uint64_t fixture;  // 0 = chat, 1 = notes
+// Optional periodic live-sync poll interval in ms (0 = disabled, default).
+// Used by networked mounts (e.g. Grove Chat over live Mesa UDP) to poll for
+// incoming replicated peer updates via Demand(edge=2) without any UIKit coupling.
+@property (nonatomic, assign) uint64_t liveSyncIntervalMs;
 @end
 
 struct ShrineWidgetsMetrics {

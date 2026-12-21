@@ -865,7 +865,7 @@ bool build_event_plan(en_wisp* w, const Event& ev, pl_val& out_event,
     }
     case Intent::Kind::Demand: {
       if (in.list_id == 0 || in.list_id > PL_NAT63_MAX ||
-          in.generation > PL_NAT63_MAX || in.edge > 1 ||
+          in.generation > PL_NAT63_MAX || in.edge > 2 ||
           in.cursor > PL_NAT63_MAX) {
         err = "demand parameters out of range";
         return false;

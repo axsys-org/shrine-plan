@@ -101,7 +101,7 @@ build_target() {
     case "$base" in
       host_wasm_io|nat_wasm|host_wasm|store_silo_wasm|rplan_coord) continue ;;
     esac
-    "$cc" $cflags_base -DPL_AOT -DPL_NOGFX -DPL_STORE_REGION_BYTES='((size_t)1<<31)' -DCN_ARENA_CAP='((size_t)64<<20)' $plan_inc $common_inc -c "$src" -o "$obj_dir/plan/${base}.o" &
+    "$cc" $cflags_base -DPL_AOT -DPL_NOGFX -DPL_MESA -DPL_STORE_REGION_BYTES='((size_t)1<<31)' -DCN_ARENA_CAP='((size_t)64<<20)' $plan_inc $common_inc -c "$src" -o "$obj_dir/plan/${base}.o" &
     pids+=($!)
   done
   # bridge.cpp: uses explicit ng_set_render_thread() and Apple libicucore unversioned symbols
@@ -119,7 +119,7 @@ build_target() {
   rm -f "$obj_dir"/enki/*.o
   pids=()
   for name in actor bundle bundle_macos wisp; do
-    "$cc" $cflags_base -DPL_AOT -DPL_NOGFX $enki_inc $common_inc \
+    "$cc" $cflags_base -DPL_AOT -DPL_NOGFX -DPL_MESA $enki_inc $common_inc \
       -c "$ENKI_DIR/pkg/enki/src/${name}.c" -o "$obj_dir/enki/${name}.o" &
     pids+=($!)
   done
@@ -130,6 +130,20 @@ build_target() {
   for p in "${pids[@]}"; do wait "$p"; done
   rm -f "$lib_dir/libenki.a"
   "$ar" rcs "$lib_dir/libenki.a" "$obj_dir"/enki/*.o
+
+  # 3b. libenki_mesa.a (Rust Mesa UDP crypto/transport cross-compiled for iOS)
+  local rust_target mesa_tdir
+  if [[ "$target" == "sim" ]]; then
+    rust_target="aarch64-apple-ios-sim"
+    mesa_tdir="$ENKI_DIR/build/mesa-ios-sim"
+  else
+    rust_target="aarch64-apple-ios"
+    mesa_tdir="$ENKI_DIR/build/mesa-ios-device"
+  fi
+  echo "--> [$target] libenki_mesa.a ($rust_target)"
+  cargo build --manifest-path "$ENKI_DIR/pkg/mesa/Cargo.toml" --locked --release \
+    --target "$rust_target" --target-dir "$mesa_tdir"
+  cp -f "$mesa_tdir/$rust_target/release/libenki_mesa.a" "$lib_dir/libenki_mesa.a"
 
   # 4. libnogfx.a (Metal 3.2 on Simulator, Upstream Metal 4 on Device)
   echo "--> [$target] libnogfx.a"

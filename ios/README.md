@@ -97,3 +97,35 @@ Recorded against `ios/build/clim-ios.bundle` (265.5 MiB, 75,973 pins, 14,360 AOT
   - Real Notes `@pane` mount & immediate disconnect-while-busy teardown: `0` live external roots, `0` CLIM Metal frame submissions.
   - 100 consecutive UIKit draft edits: `list_resets = 0`, `cell_rebinds = 0`, `subtrees_skipped >= 200`.
 - **Notes on remaining hardware measurements**: Direct side-by-side Metal Chat vs UIKit Chat scrolling hitch traces and on-device physical iPhone latency traces should be captured with Instruments on target hardware when a physical device is attached.
+
+## Live 2-Node Grove Chat (`ShrineGroveChat` ↔ `x/grove-chat-server`)
+
+`ShrineGroveChat` is a minimal standalone UIKit app built from the 3-way Grove resource split:
+
+- `extras/mounts/grove-chat-contract`: shared interface, roles, norms, and abstract `send` stencil only (`@interface` / `@stencil #abstract`).
+- `extras/mounts/grove-chat-server`: macOS host room (`room.grove`) and `post_message` stencil implementation only (`./x/grove-chat-server`).
+- `extras/mounts/grove-chat-client`: mobile desk (`desk.grove`) importing **only** `grove-chat-contract` — zero server code (`grove-chat-server` / `room.grove`) is bundled in `ios/build/grove-chat-ios.bundle` (~114 MiB).
+
+Both nodes communicate live over real encrypted Mesa UDP (cross-compiled `enki-mesa` on iOS + `persistent_workers` in Enki's actor executor + writable Silo bundle overlay on mobile).
+
+```sh
+# 1. Build minimal mobile bundle & paired AOT archives (sim + device)
+WISP=/path/to/wisp python3 ios/build-grove-chat-bundle.py
+AOT_BUNDLE=ios/build/grove-chat-ios.bundle \
+  AOT_DIR=ios/build/aot-grove-chat \
+  AOT_LIB_NAME=libgrove_chat_aot.a \
+  AOT_OBJ_SUBDIR=aot_grove_chat \
+  bash ios/build-ios-aot.sh sim device
+
+# 2. Terminal 1 — Start the live macOS Grove Chat server (UDP 39701 -> client 39702)
+WISP=/path/to/wisp ./x/grove-chat-server --port 39701 --client-host 127.0.0.1 --client-port 39702
+
+# 3. Terminal 2 — Run the live 2-node iOS Simulator E2E test over real Mesa UDP
+env -u CC -u CXX -u LD -u CFLAGS -u CXXFLAGS -u LDFLAGS \
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  xcodebuild -project ios/ShrineGroveChat/ShrineGroveChat.xcodeproj \
+  -scheme ShrineGroveChat -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  -only-testing:ShrineGroveChatTests test
+```
+
+For a physical iPhone on LAN, start `x/grove-chat-server --client-host <IPHONE_LAN_IP>` and launch `ShrineGroveChat` with `-ShrineServerHost <MAC_LAN_IP>` (optional `-ShrineServerPort 39701 -ShrineClientPort 39702`).

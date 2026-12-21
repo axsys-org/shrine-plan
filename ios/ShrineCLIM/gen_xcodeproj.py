@@ -279,6 +279,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				OTHER_LDFLAGS = (
 					"-lenki",
+					"-lenki_mesa",
 					"-lclim_aot",
 					"-lplan",
 					"-laxsys",
@@ -345,6 +346,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				OTHER_LDFLAGS = (
 					"-lenki",
+					"-lenki_mesa",
 					"-lclim_aot",
 					"-lplan",
 					"-laxsys",
@@ -411,6 +413,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				OTHER_LDFLAGS = (
 					"-lenki",
+					"-lenki_mesa",
 					"-lclim_aot",
 					"-lplan",
 					"-laxsys",
@@ -479,6 +482,7 @@ PBXPROJ = r"""// !$*UTF8*$!
 				);
 				OTHER_LDFLAGS = (
 					"-lenki",
+					"-lenki_mesa",
 					"-lclim_aot",
 					"-lplan",
 					"-laxsys",

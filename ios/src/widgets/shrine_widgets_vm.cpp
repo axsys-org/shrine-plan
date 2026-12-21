@@ -271,7 +271,8 @@ bool WidgetsVM::boot_on_worker(uint64_t& out_session, std::string& out_error) {
 
   pl_val entry = pl_store_load(w_->t, root_hash);
   pl_store_gc_freeze_loaded(store_);
-  store_->format = PL_STORE_FORMAT_LEGACY_V1;
+  // Keep PL_STORE_FORMAT_BUNDLE_V1 so runtime PinHash/PinBytes/PinFrom speak
+  // canonical Silo binary format compatible with live Mesa UDP peers.
 
   w_->t->rplan_f = true;
   w_->t->rplan_file_root_c =
@@ -284,7 +285,8 @@ bool WidgetsVM::boot_on_worker(uint64_t& out_session, std::string& out_error) {
   w_->self = er_scheduler_adopt(sched_, w_->t);
 
   er_mt_config mcfg{};
-  mcfg.workers = 2;
+  mcfg.workers = 4;
+  mcfg.persistent_workers = cfg_.persistent_workers;
   exec_ = er_mt_executor_new(sched_, mcfg);
 
   // Register ONE static GC2 root source for all promoted presentation owners.
@@ -313,23 +315,30 @@ bool WidgetsVM::boot_on_worker(uint64_t& out_session, std::string& out_error) {
     return false;
   }
 
-  pl_val pair = pl_resolve(pl_thread_result(w_->t));
-  if (pl_is_nat63(pair)) {
-    out_error =
-        "bundle root(0) returned nat instead of [next hello] (old bundle?)";
-    return false;
-  }
-  pl_cell* pp = pl_as(PL_TAG_APP, pair);
-  if (!pp || !pl_is_nat63(pl_app_head(pp)) || pl_nat63(pl_app_head(pp)) != 0 ||
-      pl_app_n(pp) != 2) {
-    out_error = "bundle root(0) did not return head-zero pair [next hello]";
-    return false;
+  pl_val next_val = 0;
+  pl_val hello_val = 0;
+  {
+    StoreScope scope(store_);
+    pl_val pair = pl_resolve(pl_thread_result(w_->t));
+    if (pl_is_nat63(pair)) {
+      out_error =
+          "bundle root(0) returned nat instead of [next hello] (old bundle?)";
+      return false;
+    }
+    pl_cell* pp = pl_as(PL_TAG_APP, pair);
+    if (!pp || !pl_is_nat63(pl_app_head(pp)) || pl_nat63(pl_app_head(pp)) != 0 ||
+        pl_app_n(pp) != 2) {
+      out_error = "bundle root(0) did not return head-zero pair [next hello]";
+      return false;
+    }
+    next_val = pl_app_args(pp)[0];
+    hello_val = pl_app_args(pp)[1];
   }
 
   // Root both next (WHNF) and hello before forcing hello to NF.
   size_t boot_mark = en_root_mark(w_);
-  en_root_push(w_, pl_app_args(pp)[0]);  // slot boot_mark: next continuation
-  en_root_push(w_, pl_app_args(pp)[1]);  // slot boot_mark + 1: hello
+  en_root_push(w_, next_val);   // slot boot_mark: next continuation
+  en_root_push(w_, hello_val);  // slot boot_mark + 1: hello
 
   pl_thread_start_nf(w_->t, w_->tmp_v[boot_mark + 1]);
   ds = er_mt_executor_drive(exec_, w_->self);
@@ -339,15 +348,18 @@ bool WidgetsVM::boot_on_worker(uint64_t& out_session, std::string& out_error) {
     return false;
   }
 
-  pl_val hello_nf = pl_resolve(pl_thread_result(w_->t));
   uint64_t sess = 0;
-  if (!validate_hello(hello_nf, sess, out_error)) {
-    en_root_pop(w_, boot_mark);
-    return false;
+  {
+    StoreScope scope(store_);
+    pl_val hello_nf = pl_resolve(pl_thread_result(w_->t));
+    if (!validate_hello(hello_nf, sess, out_error)) {
+      en_root_pop(w_, boot_mark);
+      return false;
+    }
+    w_->tmp_v[boot_mark] = pl_resolve(w_->tmp_v[boot_mark]);
   }
 
   // Keep ONLY the next continuation rooted at next_root_slot_.
-  w_->tmp_v[boot_mark] = pl_resolve(w_->tmp_v[boot_mark]);
   en_root_pop(w_, boot_mark + 1);
   next_root_slot_ = boot_mark;
   session_id_ = sess;
@@ -412,17 +424,24 @@ StepOutcome WidgetsVM::run_event_on_worker(const Event& ev) {
     return out;
   }
 
-  pl_val pair = pl_resolve(pl_thread_result(w_->t));
-  pl_cell* pp = pl_is_nat63(pair) ? nullptr : pl_as(PL_TAG_APP, pair);
-  if (!pp || !pl_is_nat63(pl_app_head(pp)) || pl_nat63(pl_app_head(pp)) != 0 ||
-      pl_app_n(pp) != 2) {
-    out.error = "step did not return [next' presentation]";
-    return out;
+  pl_val next_val = 0;
+  pl_val pres_val = 0;
+  {
+    StoreScope scope(store_);
+    pl_val pair = pl_resolve(pl_thread_result(w_->t));
+    pl_cell* pp = pl_is_nat63(pair) ? nullptr : pl_as(PL_TAG_APP, pair);
+    if (!pp || !pl_is_nat63(pl_app_head(pp)) || pl_nat63(pl_app_head(pp)) != 0 ||
+        pl_app_n(pp) != 2) {
+      out.error = "step did not return [next' presentation]";
+      return out;
+    }
+    next_val = pl_app_args(pp)[0];
+    pres_val = pl_app_args(pp)[1];
   }
 
   // Root next' (WHNF!) and presentation before rearming for NF on presentation.
-  en_root_push(w_, pl_app_args(pp)[0]);  // mark + 2: next'
-  en_root_push(w_, pl_app_args(pp)[1]);  // mark + 3: presentation
+  en_root_push(w_, next_val);  // mark + 2: next'
+  en_root_push(w_, pres_val);  // mark + 3: presentation
 
   // Mandatory: normalize ONLY presentation (never next'!), because
   // pl_store_snapshot_normal asserts PL_F_NORMAL.
@@ -437,12 +456,16 @@ StepOutcome WidgetsVM::run_event_on_worker(const Event& ev) {
     return out;
   }
 
-  pl_val pres_nf = pl_resolve(pl_thread_result(w_->t));
-  w_->tmp_v[mark + 3] = pres_nf;
-
-  // Validate completely BEFORE promoting into GC2 store.
-  ValidationResult vr = validate_presentation(
-      store_, w_->tmp_v[mark + 3], &prev_validation_cache_, nullptr);
+  // Validate completely BEFORE promoting into GC2 store (inside StoreScope so
+  // concurrent persistent workers' GC2 cycles cannot race with store reads).
+  ValidationResult vr{};
+  {
+    StoreScope scope(store_);
+    pl_val pres_nf = pl_resolve(pl_thread_result(w_->t));
+    w_->tmp_v[mark + 3] = pres_nf;
+    vr = validate_presentation(store_, w_->tmp_v[mark + 3],
+                               &prev_validation_cache_, nullptr);
+  }
   if (!vr.ok) {
     out.error = "invalid presentation: " + vr.error;
     return out;
@@ -473,13 +496,12 @@ StepOutcome WidgetsVM::run_event_on_worker(const Event& ev) {
   pl_gc2_stats st_after = pl_store_gc_stats(store_);
   out.store_bytes_after = st_after.live_bytes;
 
-  // Advance continuation and worker's current base owner.
-  w_->tmp_v[next_root_slot_] = pl_resolve(w_->tmp_v[mark + 2]);
-
-  // Rebuild bounded validation cache strictly against the newly promoted root
-  // (so bare store addresses are never memoised beyond their root's lifetime).
+  // Advance continuation and rebuild bounded validation cache strictly against
+  // the newly promoted root (so bare store addresses are never memoised beyond
+  // their root's lifetime).
   {
     StoreScope scope(store_);
+    w_->tmp_v[next_root_slot_] = pl_resolve(w_->tmp_v[mark + 2]);
     index_promoted_tree(store_, owner->root, prev_validation_cache_);
   }
 
@@ -489,6 +511,7 @@ StepOutcome WidgetsVM::run_event_on_worker(const Event& ev) {
   if (old_worker_owner) {
     old_worker_owner->release();
   }
+  (void)pl_store_gc_poll(store_);
 
   out.ok = true;
   out.owner = owner;
@@ -565,13 +588,14 @@ void WidgetsVM::teardown_runtime_on_worker() {
   }
   process_retirements_on_worker();
 
-  if (roots_) {
-    roots_->shutdown();
-    roots_.reset();
-  }
+  // Stop any persistent background workers before unregistering GC2 roots.
   if (exec_) {
     er_mt_executor_free(exec_);
     exec_ = nullptr;
+  }
+  if (roots_) {
+    roots_->shutdown();
+    roots_.reset();
   }
   if (sched_) {
     er_scheduler_free(sched_);

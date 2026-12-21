@@ -1,0 +1,268 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/stdlib/runtime/mesa_wire
+
+ ' Minimal Grove Chat server mount.
+ ' Owns the room at /<self>/app/rooms/general, registers the exported
+ ' participant interface, auto-grants configured Mesa peers, processes
+ ' remote invocations and B-tree page requests, and replicates admitted
+ ' messages + receipts back over live Mesa UDP.
+ + grove_chat_server
+   + dev_seed
+     \ n=nat
+     ^ nat
+     = w32  4294967296
+       w64  | mul w32 w32
+       w128 | mul w64 w64
+     | add (mul w128 w128) n
+
+   + dev_node_num
+     \ label=nat
+     ^ nat
+     | mesa_foot/named (Ed25519PublicKey (:/dev_seed label))
+
+   + room_path
+     \ self=iota
+     ^ path
+     [self 'app 'rooms 'general]
+
+   + export_path
+     \ self=iota
+     ^ path
+     [self 'gov 'chat 'room 'participant]
+
+   + send_path
+     \ self=iota
+     ^ path
+     [self 'gov 'chat 'contract 'send]
+
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ either[iota namespace]
+     | writes.fold_ok state
+     \ cur=namespace {* p=_ w=_}
+     ^ either[iota namespace]
+     | grove_install/change p w cur
+
+   + configured_peers
+     ' Return every peer iota configured under /<self>/io/mesa/<peer>.
+     \ state=namespace
+     ^ row[iota]
+     = home=path [state.self 'io 'mesa]
+       page      | namespace/page ./y ./none home state
+     > {./known tree=_} page row[iota]/empty
+     | tree.kid.tap.fold row[iota]/empty
+     \ acc=_ {* k=_ _}
+     acc.snoc(k)
+
+   + ensure_peer_grants
+     ' Grant member access to every configured Mesa peer that lacks an
+     ' active grant on room_p, triggering initial /our/<peer>/res projection.
+     \ room_p=path peers=row[iota] state=namespace
+     ^ namespace
+     | peers.fold state
+     \ st=_ peer=_
+     ? (eq_iota peer st.self) st
+     = gp=path [st.self 'grants 'chat peer]
+     ? (grove/resource/peek_card gp st).is_some st
+     ? (grove/resource/grant_access room_p [st.self] [peer] 'member gp ./none st)
+       > {./ok pair=_}
+         = {* next=_ ignored_ref=_} pair
+         next
+       > {./err _} st
+
+   + activate
+     ' Install /<self>/app/rooms/general, register participant export, grant
+     ' self + any preconfigured Mesa peers, and seed the welcome message (#1).
+     \ state=namespace
+     ^ either[pail namespace]
+     = self   state.self
+       room_p | :/room_path self
+       tl_p   room_p.snoc('messages)
+       exp_p  | :/export_path self
+       send_p | :/send_path self
+       rm_c   | myth/sing system_vocabulary/lede (pails/t "General")
+       tl_c   | myth/sing system_vocabulary/lede (pails/t "Timeline")
+       w0=row[{* p=path w=writ}]
+         (? (grove/resource/peek_card room_p state).is_some
+            row[{* p=path w=writ}]/empty
+            [(* room_p (writ/make rm_c)) (* tl_p (writ/make tl_c))])
+     > {./ok st1=_} (:/apply_writes w0 state) (./err (pails/t "Failed to seed chat room."))
+     = st2=namespace
+         ? (grove/resource/load_state self room_p st1).is_some st1
+         ? (grove/resource/register room_p exp_p [self] 50 st1)
+           > {./ok reg=_} reg
+           > {./err _} st1
+       g_self=path [self 'grants 'chat 'self]
+       st3=namespace
+         ? (grove/resource/peek_card g_self st2).is_some st2
+         ? (grove/resource/grant_access room_p [self] [self] 'member g_self ./none st2)
+           > {./ok pair=_}
+             = {* stg=_ ref_s=_} pair
+               inv | grove/resource/invocation "welcome-1" ref_s send_p ['messages] 0
+                       (myth/sing system_vocabulary/content (pails/t "Welcome to Grove Chat! (live Mesa UDP)")) 1
+               {* st_m=_ ignored_o=_} | grove/resource/admit [self] inv 1700000001 stg
+             st_m
+           > {./err _} st2
+       peers | :/configured_peers st3
+       st4   | :/ensure_peer_grants room_p peers st3
+     | ./ok st4
+
+   + collect_our_diffs
+     ' Collect any paths under /<self>/our/<peer> present in `authoritative`
+     ' that are absent or changed in `committed`, returning foot commands to
+     ' publish to the live helm server for Mesa UDP replication.
+     \ peer=iota authoritative=namespace committed=namespace
+     ^ row[foot_command]
+     = base=path [authoritative.self 'our peer]
+       page      | namespace/page ./z ./none base authoritative
+     > {./known tree=_} page row[foot_command]/empty
+     = ready_cmd=row[foot_command]
+         ? (grove/resource/peek_card base committed).is_some row[foot_command]/empty
+         [(task/vine base (writ/make (myth/sing '/ready (pails/n 1))))]
+     | tree.tap.fold ready_cmd
+     \ acc=_ {* rel=_ sag=_}
+     ? (eq rel.len 0) acc
+     = full | base.weld rel
+       card | unpin sag.myth
+       prev | grove/resource/peek_card full committed
+       same=bool
+         ? prev
+           > {./some pc=_} (equal pc card)
+           > ./none ./false
+     ? same acc
+     acc.snoc((task/vine full (writ/make card)))
+
+   + sync_step
+     ' Pure server sync step: merge replicated peer state, grant newly
+     ' configured peers, admit remote invocations, answer remote B-tree page
+     ' requests, and produce exact foot_commands to replicate over Mesa UDP.
+     \ room_p=path now=nat room_ns=namespace live_st=namespace
+     ^ {* ns=namespace cmds=row[foot_command]}
+     = peers | :/configured_peers live_st
+       st0   room_ns.set_peers(live_st.peers)
+       st1   | :/ensure_peer_grants room_p peers st0
+       st2   | grove/resource/process_remote_invocations room_p now st1
+       st3   | grove/resource/process_remote_page_requests room_p st2
+       cmds  | peers.fold row[foot_command]/empty
+                 \ acc=_ peer=_
+                 ? (eq_iota peer st3.self) acc
+                 acc.weld((:/collect_our_diffs peer st3 live_st))
+     | (* st3 cmds)
+
+   + srv_msg
+     & feet/reply
+       feet/fact
+       feet/init
+       runtime_reload/foot
+
+   + recv_reply
+     \ ignored=unit
+     ^ feet/reply
+     % n=nat 0
+     ^ feet/reply
+     = ;{* msg=_ caps=_} | Recv[:/srv_msg] 0
+     ; (helm/close_caps caps)
+     > r=feet/reply msg (_ n.inc)
+     r
+
+   + snapshot_helm_opt
+     \ server=nat
+     ^ maybe[namespace]
+     = req   | feet/request '/grove_chat_srv/snap ./snapshot
+       caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;ans  | :/recv_reply (*)
+     > snap=feet/result/snapshot ans.body ./none
+     | ./some snap.state
+
+   + snapshot_helm
+     \ server=nat fallback=namespace
+     ^ namespace
+     = ;opt | :/snapshot_helm_opt server
+     opt.fall(fallback)
+
+   + commit_helm
+     \ server=nat cmds=row[foot_command]
+     ^ bool
+     ? (eq cmds.len 0) ./true
+     = req   | feet/request '/grove_chat_srv/write (feet/query/commit ./none cmds)
+       caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;reply | :/recv_reply (*)
+     > done=feet/result/committed reply.body ./false
+     | not done.err.is_some
+
+   + loop
+     \ server=nat room_p=path room_ns=namespace
+     ^ nat
+     = ;live_st | :/snapshot_helm server room_ns
+       ;now_ns  | Now 0
+       now_s    | div now_ns 1000000000
+       {* next_ns=_ cmds=_} | :/sync_step room_p now_s room_ns live_st
+       ;ok      | :/commit_helm server cmds
+       ;done_s  | Sleep 1
+     | _ server room_p next_ns
+
+   + run_foot
+     \ initial=feet/init actor=nat
+     ^ nat
+     = ;st_opt | :/snapshot_helm_opt initial.parent
+     > {./some st0=_} st_opt 0
+     = room_p | :/room_path initial.home.at(0)
+       st1=namespace
+         ? (:/activate st0)
+           > {./ok a=_} a
+           > {./err _} st0
+     | :/loop initial.parent room_p st1
+
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home=path [self 'io 'grove_chat_server]
+       caps0=row[nat] [0]
+     ; (SendCaps server (helm/startup/register home :/run_foot) caps0)
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     server
+
+   + serve_dev
+     ' Standalone live dev server entrypoint: writes server ring (dev_seed 101),
+     ' configures Mesa UDP + mobile client peer (dev_seed 102), activates room
+     ' with welcome message #1 + peer grant, spawns helm + mesa_wire, and loops
+     ' admitting remote invocations & pushing updates over encrypted Mesa UDP.
+     \ base_ns=namespace srv_port=nat cli_host=str cli_port=nat
+     ^ nat
+     = self        base_ns.self
+       cli_num     | :/dev_node_num 102
+       cli_id      ($x cli_num)
+       cli_pk      | Ed25519PublicKey (:/dev_seed 102)
+       ring_file=str "grove_chat_server_ring"
+       mark_file=str "grove_chat_server_mark"
+       ;written    | WriteFile ring_file (:/dev_seed 101)
+       mesa_home=path [self 'io 'mesa]
+       peer_card=path [self 'io 'mesa cli_id]
+       own0        | myth/sing '/port (pails/n srv_port)
+       own1        own0.put('/ring (pails/t ring_file))
+       own         own1.put('/mark (pails/t mark_file))
+       p0          | myth/sing '/key (pails/n cli_pk)
+       p1          p0.put('/host (pails/t cli_host))
+       peer        p1.put('/port (pails/n cli_port))
+       st1=namespace
+         ? (:/apply_writes [(* mesa_home (writ/make own)) (* peer_card (writ/make peer))] base_ns)
+           > {./ok nx=_} nx
+           > {./err _} base_ns
+       st2=namespace
+         ? (:/activate st1)
+           > {./ok nx=_} nx
+           > {./err _} st1
+       ;server     | Spawn (helm/run st1)
+       ;seated     | mesa_wire/seat server self
+       reg         | helm/startup/register mesa_home mesa_wire/run
+       caps0=row[nat] [0]
+     ; (SendCaps server reg caps0)
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     = room_p | :/room_path self
+     | :/loop server room_p st2

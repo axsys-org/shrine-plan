@@ -13,8 +13,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENKI_DIR="${ENKI_DIR:-$REPO_DIR/../enki-three}"
-BUNDLE="$SCRIPT_DIR/build/clim-ios.bundle"
-AOT_DIR="$SCRIPT_DIR/build/aot"
+BUNDLE="${AOT_BUNDLE:-$SCRIPT_DIR/build/clim-ios.bundle}"
+AOT_DIR="${AOT_DIR:-$SCRIPT_DIR/build/aot}"
+LIB_NAME="${AOT_LIB_NAME:-libclim_aot.a}"
+OBJ_SUBDIR="${AOT_OBJ_SUBDIR:-aot}"
 HOST_DIR="$SCRIPT_DIR/build/host"
 IOS_MIN_VER="26.0"
 SHARDS=8
@@ -43,6 +45,7 @@ fi
 
 if [[ "$FORCE_REGEN" -eq 1 || ! -f "$AOT_DIR/clim_aot_table.c" || "$BUNDLE" -nt "$AOT_DIR/clim_aot_table.c" || "$HOST_DIR/plan_aot_gen" -nt "$AOT_DIR/clim_aot_table.c" ]]; then
   echo "==> Generating AOT C sources from $BUNDLE..."
+  mkdir -p "$AOT_DIR"
   rm -f "$AOT_DIR"/clim_aot_*.c "$AOT_DIR/clim_aot.h"
   "$HOST_DIR/plan_aot_gen" "$BUNDLE" "$AOT_DIR" "$SHARDS"
 else
@@ -59,7 +62,7 @@ compile_target() {
     ar="$(xcrun --sdk "$sdk" --find ar)"
     common_arch="-arch arm64 -isysroot $(xcrun --sdk "$sdk" --show-sdk-path) $minflag"
     out_dir="$SCRIPT_DIR/build/sim"
-    obj_dir="$out_dir/obj/aot"
+    obj_dir="$out_dir/obj/$OBJ_SUBDIR"
     lib_dir="$out_dir/lib"
   elif [[ "$target" == "device" ]]; then
     sdk="iphoneos"
@@ -68,14 +71,14 @@ compile_target() {
     ar="$(xcrun --sdk "$sdk" --find ar)"
     common_arch="-arch arm64 -isysroot $(xcrun --sdk "$sdk" --show-sdk-path) $minflag"
     out_dir="$SCRIPT_DIR/build/device"
-    obj_dir="$out_dir/obj/aot"
+    obj_dir="$out_dir/obj/$OBJ_SUBDIR"
     lib_dir="$out_dir/lib"
   elif [[ "$target" == "host" ]]; then
     cc="$(xcrun --sdk macosx --find clang)"
     ar="$(xcrun --sdk macosx --find ar)"
     common_arch="-arch arm64 -isysroot $(xcrun --sdk macosx --show-sdk-path)"
     out_dir="$HOST_DIR"
-    obj_dir="$out_dir/obj/aot"
+    obj_dir="$out_dir/obj/$OBJ_SUBDIR"
     lib_dir="$out_dir"
   else
     echo "Unknown target: $target" >&2
@@ -87,7 +90,7 @@ compile_target() {
   local incs="-I$ENKI_DIR/pkg/axsys/include -I$ENKI_DIR/pkg/plan/include -I$AOT_DIR"
   local flags="$common_arch -std=c23 -O2 -DNDEBUG -DPL_AOT -pthread -Wno-unused-function -Wno-unused-label"
 
-  echo "--> [$target] Compiling libclim_aot.a ($(ls "$AOT_DIR"/clim_aot_*.c | wc -l | tr -d ' ') files in parallel)..."
+  echo "--> [$target] Compiling $LIB_NAME ($(ls "$AOT_DIR"/clim_aot_*.c | wc -l | tr -d ' ') files in parallel)..."
   local pids=()
   for src in "$AOT_DIR"/clim_aot_*.c; do
     local base
@@ -97,9 +100,9 @@ compile_target() {
   done
   for p in "${pids[@]}"; do wait "$p"; done
 
-  rm -f "$lib_dir/libclim_aot.a"
-  "$ar" rcs "$lib_dir/libclim_aot.a" "$obj_dir"/clim_aot_*.o
-  ls -lh "$lib_dir/libclim_aot.a"
+  rm -f "$lib_dir/$LIB_NAME"
+  "$ar" rcs "$lib_dir/$LIB_NAME" "$obj_dir"/clim_aot_*.o
+  ls -lh "$lib_dir/$LIB_NAME"
 }
 
 for t in "${TARGETS[@]}"; do

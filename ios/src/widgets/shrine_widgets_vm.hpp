@@ -35,6 +35,9 @@ struct WidgetsVMConfig {
   std::function<void()> register_aot;
   uint64_t launch_generation = 1;
   size_t heap_cells = (size_t)1 << 22;  // 32 MiB per semispace
+  // Keep spawned actors (e.g. helm + mesa_wire UDP pump) running in the
+  // background between WidgetsVM step events.
+  bool persistent_workers = false;
 };
 
 struct StepOutcome {
