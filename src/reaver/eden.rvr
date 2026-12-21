@@ -460,6 +460,8 @@
   (define (folder-text name)
     (define text (read-text-file (strcat ["mounts/" name "/mount.json"])))
     (If text text (error ["unknown-mount" name])))
+  (define (tape-tree ref state)
+    (need ((tool ["tape" "read"]) ref state)))
   ;; What a mount compiled in this world comes before the library's copy of
   ;; the same module: it was compiled here because it reads differently here.
   (define (images names state)
@@ -467,9 +469,20 @@
       (foldl (lambda (out name)
         (merge-images out (images-at (home name) state))) [] names)
       core-images))
-  (define (hook names state binding)
+  ;; Resolve images for one mount from its accepted tape and pinned dependencies.
+  (define (mount-images name state)
+    (define cur ((tool ["source_mount" "current"]) (home name) state))
+    (If (Eq 1 (Sz cur))
+      (let* ((ref (_0 cur))
+             (own (images-at (home name) state))
+             (meta (need ((tool ["tape" "description"]) (tape-tree ref state))))
+             (pinned (foldl (lambda (out dep)
+               (merge-images out (need ((tool ["tape" "images"]) dep state)))) [] (_1 meta))))
+        (merge-images own (merge-images pinned core-images)))
+      core-images))
+  (define (hook-for name state binding)
     (driver:get-perc (MountHook.entry binding)
-      (module (images names state) (MountHook.module binding))))
+      (module (mount-images name state) (MountHook.module binding))))
   ;; Resolved once: `previous` runs per definition path, and the constructor
   ;; lookup derives the core module's whole TypeWorld (driver:perc-world).
   (define case (tool ["namespace" "case"]))
@@ -483,8 +496,6 @@
   ;; Compile one pinned tape. The same input works for a seeded tape, a
   ;; locally installed copy of a foreign tape or a filesystem sync. The
   ;; compiler cannot walk folders or substitute a newer dependency head.
-  (define (tape-tree ref state)
-    (need ((tool ["tape" "read"]) ref state)))
   (define (from-library pair)
     (includes (Equal pair) library-images))
   (define (compile-tape ref previous-images state)
@@ -493,6 +504,7 @@
     (define declaration (_0 meta))
     (define doc (json:schema-value codec (parse-json declaration)))
     (define name (json:jget-str "name" doc))
+    (unless (Equal (mount-key name) (Ix 2 (_2 ref))) (error ["mismatched-tape-name" name ref]))
     (unless (Nil (json:jget "dependencies" doc)) (error ["unresolved-tape-dependency" name]))
     (define spec (described (lambda (ignored) declaration) name))
     (define files ((tool ["tape" "files"]) tree))
@@ -551,20 +563,57 @@
     (define products (filter (lambda (pair) (includes (Equal (_0 pair)) (map _0 own))) all-images))
     [(need-ok ((tool ["tape" "publish"]) ref products published)) all-images])
 
-  ;; Seeded tapes have no associated directory or host registration.
+  ;; Seeded tapes have no associated directory or host registration. Isolate
+  ;; failures so an invalid standalone tape cannot fault the compiler hand.
   (define (publish-tapes state)
     (define (needs ref)
       (If (Sz ((tool ["tape" "images"]) ref state)) []
-        (_1 (need ((tool ["tape" "description"]) (tape-tree ref state))))))
-    (define pending (order needs ((tool ["tape" "pending"]) state)))
-    (foldl (lambda (out ref)
+        (let ((tree ((tool ["tape" "read"]) ref state)))
+          (If (Eq 1 (Sz tree))
+            (let ((meta ((tool ["tape" "description"]) (_0 tree))))
+              (If (Eq 1 (Sz meta)) (_1 (_0 meta)) []))
+            []))))
+    (define (check-standalone ref out)
+      (define tree (tape-tree ref out))
+      (define meta (need ((tool ["tape" "description"]) tree)))
+      (define declaration (_0 meta))
+      (define doc (json:schema-value codec (parse-json declaration)))
+      (define name (json:jget-str "name" doc))
+      (define dep-entries (map (lambda (dep)
+        (define dtree (tape-tree dep out))
+        (define dmeta (need ((tool ["tape" "description"]) dtree)))
+        (define ddecl (_0 dmeta))
+        (define dname (json:jget-str "name" (json:schema-value codec (parse-json ddecl))))
+        [dname (described (lambda (ignored) ddecl) dname)]) (_1 meta)))
+      (define spec (MountSpec.=dependencies (map _0 dep-entries)
+        (described (lambda (ignored) declaration) name)))
+      (define others (filter (lambda (k)
+        (And (Nil (Equal k name)) (Nil (find (lambda (e) (Equal k (_0 e))) dep-entries))))
+        ((tool ["eden" "held"]) out)))
+      (define (lookup-spec n)
+        (define dep (find (lambda (e) (Equal n (_0 e))) dep-entries))
+        (cond
+          ((Equal n name) spec)
+          (dep (_1 (_0 dep)))
+          (else (spec-at out n))))
+      (fit lookup-spec (map _0 owners) (Weld others (snoc name (map _0 dep-entries)))))
+    (define (attempt-tape out ref)
       (If (Sz ((tool ["tape" "images"]) ref out)) out
-        (_0 (compile-tape ref [] out)))) state pending))
+        (let ((result (Try (lambda (ignored)
+                (Seq (check-standalone ref out)
+                  (force (_0 (compile-tape ref [] out))))) 0)))
+          (If (Eq 1 (Hd result))
+            (Seq (print ["Tape publication failed" ref (_0 result)]) out)
+            (_0 result)))))
+    (define ordered
+      (Try (lambda (ignored) (force (order needs ((tool ["tape" "pending"]) state)))) 0))
+    (If (Eq 1 (Hd ordered))
+      (Seq (print ["Tape ordering failed" (_0 ordered)]) state)
+      (foldl attempt-tape state (_0 ordered))))
 
   ;; A directory resolves its local aliases at sync time. From there on the
   ;; only import identity is the fully qualified path and its exact y case.
   (define (compiler names)
-    (define homes (map home names))
     (define (name-at path)
       (need (find (lambda (name) (Equal path (home name))) names)))
     (define (locks path state)
@@ -623,34 +672,12 @@
         (_0 result)))
     (define draft-ports
       ((abi:constructor (Unpin draft-pin) ["change_workbench" "ports"]) build-candidate))
-    (define (settle-drafts state) ((draft-tool "reconcile") draft-ports state))
-    ;; The same compiler hand settles initial scans and ongoing source updates.
-    (define (publish-inputs state)
-      (define synced ((tool ["source_mount" "reconcile"]) ports homes state))
-      (settle-drafts (publish-tapes synced)))
-    (define (watch-inputs state)
-      (Weld ((tool ["tape" "watch"]) state)
-        (Weld ((tool ["source_mount" "watch"]) homes)
-          ((draft-tool "dependencies") [] state))))
-    [ports watch-inputs publish-inputs settle-drafts])
-  (define (bind made state)
-    (need-ok ((tool ["publication_hand" "install"])
-      (quip:IOTA-TS "compiler") (_1 made) (_2 made) state)))
+    [ports draft-ports])
   (define read-files (tool ["fs_read" "read"]))
-  (define http (module core-images "stdlib/runtime"))
-  (define empty (driver:get-perc ["http_foot" "empty"] http))
-  (define (held-hand state)
-    ((tool ["publication_hand" "registered"])
-      [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "hands") (quip:IOTA-TS "compiler")] state))
   ;; Open mounts in a state, and answer what this start serves: the state, the
-  ;; HTTP routes and the services. The world reads each descriptor from the
-  ;; mount's folder, takes the mounts that the named ones depend on, puts a
-  ;; dependency before its consumer, and refuses mounts that do not fit together.
-  ;; - A mount the state does not hold is registered, published and activated.
-  ;; - A mount whose descriptor changed is published again under the new one.
-  ;; - A mount the state holds unchanged is left as it is.
-  ;; renew says that the core was replaced. Then every mount is published
-  ;; again, and none is activated.
+  ;; HTTP routes and the services. Typed Foil bootstrap/converge_mounts owns
+  ;; registration, restating, scanning, activation, install, drafts, and
+  ;; compiler-hand binding; bootstrap/build_http_with validates routes.
   (define (open renew named state)
     (define (held name) (manifest-at (home name) state))
     (define known ((tool ["eden" "held"]) state))
@@ -662,73 +689,42 @@
         (texts (json:jget "dependencies"
           (json:schema-value codec (parse-json (text-of name)))))) (Weld known named)))
     (fit (described text-of) (map _0 owners) names)
-    (define given (map (lambda (name) [name (text-of name)]) names))
+    (define mount-units
+      (map (lambda (name)
+        ((abi:constructor core ["bootstrap" "mount_unit"])
+          name (strWeld "mounts/" name) (text-of name))) names))
     (define made (compiler names))
-    (define touched
-      (filter (lambda (mount)
-        (Or renew (Nil (Equal (held (_0 mount)) (_1 mount))))) given))
-    (define stated
-      (foldl (lambda (out mount)
-        (cond
-          ((Nil (held (_0 mount)))
-            ((tool ["source_mount" "register"])
-              (_0 mount) (strWeld "mounts/" (_0 mount)) (_1 mount) out))
-          ((Equal (held (_0 mount)) (_1 mount)) out)
-          (else ((tool ["source_mount" "restate"]) (_0 mount) (_1 mount) out))))
-        state given))
-    ;; A replaced core leaves the compiler hand absent and reconciles each
-    ;; mount itself. Otherwise the hand, bound to these mounts, settles the scans.
-    (define bound (If (And (Nil renew) (Sz touched)) (bind made stated) stated))
-    (define loaded
-      (foldl (lambda (out mount)
-        (define target (home (_0 mount)))
-        (define scanned ((tool ["source_mount" "scan"]) read-files target out))
-        (define published
-          (If renew ((tool ["source_mount" "reconcile_one_with"]) (_0 made) 1 target scanned)
-            scanned))
-        ((tool ["source_mount" "require_ready"]) [target] published))
-        bound touched))
-    (define activated
-      (foldl (lambda (out mount)
-        (define binding (MountSpec.activate (spec-at out (_0 mount))))
-        (If (And (Nil renew) (And (Nil (held (_0 mount))) (Sz binding)))
-          (Seq (print ["Activating mount" (_0 mount)])
-            ((tool ["source_mount" "mark_activated"]) (home (_0 mount))
-              (need-ok ((hook names out binding) out)))) out))
-        loaded touched))
-    ;; Refresh runtime bindings after activation without reapplying seed data.
-    (define installed
-      (foldl (lambda (out mount)
-        (define binding (MountSpec.install (spec-at out (_0 mount))))
-        (If (Sz binding)
-          (need-ok ((hook names out binding) (home (_0 mount)) out)) out))
-        activated touched))
-    ;; Activation hooks may register draft inputs after the initial scan hand.
-    ;; Bind the completed world before feet can submit edits.
+    (define (call-activate name st)
+      (define binding (MountSpec.activate (spec-at st name)))
+      (If (Sz binding)
+        (Seq (print ["Activating mount" name])
+          ((hook-for name st binding) st))
+        ((abi:result (Unpin core-pin) "ok") st)))
+    (define (call-install name target st)
+      (define binding (MountSpec.install (spec-at st name)))
+      (If (Sz binding)
+        ((hook-for name st binding) target st)
+        ((abi:result (Unpin core-pin) "ok") st)))
+    (define (call-http name files st)
+      (define binding (MountSpec.http (spec-at st name)))
+      (define c (Unpin core-pin))
+      (If (Sz binding)
+        ((abi:option c "some") ((hook-for name st binding) files st))
+        ((abi:option c "none"))))
+    (define compiler-port
+      ((abi:constructor core ["bootstrap" "compiler_port"])
+        (_0 made) (_1 made) publish-tapes [slot bootstrap:library-slot]
+        (compiler-services:inspector core) (compiler-services:evaluator core)
+        call-activate call-install call-http))
     (define current
-      (If (Or (Sz touched) (Nil (held-hand installed)))
-        (bind made ((_3 made) (publish-tapes installed))) installed))
-    (define specs (map (spec-at current) names))
-    ;; Mounts compose their own routes. Declared assets read the live bundle.
+      (need-ok ((tool ["bootstrap" "converge_mounts"])
+        compiler-port mount-units read-files renew state)))
     (define config
-      (foldl (lambda (config spec)
-        (Ifz (Sz (MountSpec.http spec)) config
-          (let* ((target (home (MountSpec.name spec)))
-                 (routes ((hook names current (MountSpec.http spec))
-                           ((tool ["tape" "files"])
-                             (tape-tree (need ((tool ["source_mount" "current"]) target current)) current))
-                           current))
-                 (extra ((driver:get-perc ["http_foot" "live_assets"] http)
-                           target (MountSpec.manifest spec) routes))
-                 (joined ((driver:get-perc ["http_foot" "add_routes"] http) (_0 extra) config)))
-            (Seq (If (And (Eq (Sz (_0 extra)) (Sz (MountSpec.routes spec)))
-                          (all (lambda (route) (includes (Equal (_0 route)) (MountSpec.routes spec))) (_0 extra)))
-                     0 (error ["undeclared-mount-routes" (MountSpec.name spec)]))
-              joined))))
-        empty specs))
+      ((tool ["bootstrap" "build_http_with"]) call-http mount-units current))
+    (define specs (map (spec-at current) names))
     (define services (map (lambda (spec)
       ((abi:constructor core ["eden" "service"])
-        (MountSpec.name spec) (hook names current (MountSpec.start spec))))
+        (MountSpec.name spec) (hook-for (MountSpec.name spec) current (MountSpec.start spec))))
       (filter (lambda (spec) (Sz (MountSpec.start spec))) specs)))
     (define attached (filter (lambda (name) (includes (Equal name) named)) names))
     (define startup ((abi:constructor core ["eden" "startup"]) services (map home attached)))
@@ -746,18 +742,10 @@
         (seed:load eden core-images [self]
           ["namespace/eden.seed.rex" "namespace/stdlib.seed.rex"
            "namespace/graph.seed.rex"])))))
-  (define current-hand [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "hands") (quip:IOTA-TS "compiler")])
-  (define initial (need-ok ((tool ["grove_install" "change"]) current-hand
-    (abi:constructor core ["writ" "cull"]) initial)))
-  ;; Generic compiler capabilities are available before activation and install.
-  (define capable
-    (need-ok ((tool ["compiler_services" "install"])
-      [slot bootstrap:library-slot] (compiler-services:inspector core)
-      (compiler-services:evaluator core) initial)))
-  (define opened (open (If prior 1 0) named capable))
+  (define opened (open (If prior 1 0) named initial))
   (define terminal-hook
     (If terminal
-      (hook (_3 opened) (_0 opened)
+      (hook-for terminal (_0 opened)
         (MountSpec.terminal (spec-at (_0 opened) terminal)))
       0))
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"]) (_1 opened)
