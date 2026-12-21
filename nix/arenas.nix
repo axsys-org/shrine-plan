@@ -56,7 +56,7 @@ let
 
   bootMods = reaverClosure [ "std" "quip" "rex" ];
   compilerMods = reaverClosure [ "foil-new-env" "std" "quip" ];
-  edenMods = reaverClosure [ "std" "plangrm" "eden" "foil-bootstrap" ];
+  edenMods = reaverClosure [ "std" "plangrm" "eden" "foil-bootstrap" "eden-launch" ];
   coreLibraryMods = foilClosure [ "sys/slots" "sys/types" "sys/shrine" "stdlib/runtime" ];
 
   existingPaths = paths: builtins.filter builtins.pathExists paths;
@@ -198,6 +198,7 @@ EOF
       (#bind staged_1 (#module plangrm))
       (#bind staged_2 (#module eden))
       (#bind staged_3 (#module foil-bootstrap))
+      (#bind staged_4 (#module eden-launch))
       (print "TEST-RUN-DONE")
     '';
   };

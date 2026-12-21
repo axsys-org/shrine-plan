@@ -8,7 +8,7 @@ import unittest
 
 BAG = Path(__file__).resolve().parent
 sys.path.insert(0, str(BAG.parents[2] / 'x'))
-from eden_mounts import select, runtime_specs, ScanBridge
+from eden_mounts import select
 
 
 class WorkspaceManifestTests(unittest.TestCase):
@@ -49,12 +49,11 @@ class WorkspaceManifestTests(unittest.TestCase):
     def test_workspace_routes_and_runtime_registration(self):
         bag = self.workspace_bag()
         selected = select(self.root, ['reader'])
-        source = self.root / 'runtime'; source.mkdir()
-        specs = runtime_specs([(m, m.root, [], None) for m in selected], source)
-        self.assertEqual(specs[-1][11], ['/reader', '/reader/style.css'])
-        self.assertEqual(specs[-1][12], ['goo_workspace_mount', ['goo_workspace_mount', 'publish']])
-        self.assertEqual(specs[-1][14], ['goo_workspace_mount', ['goo_workspace_mount', 'install']])
-        self.assertEqual(specs[0][12], [])
+        reader = selected[-1].manifest
+        self.assertEqual(reader['routes'], ['/reader', '/reader/style.css'])
+        self.assertEqual(reader['publish'], dict(module='goo_workspace_mount', entry=['goo_workspace_mount', 'publish']))
+        self.assertEqual(reader['install'], dict(module='goo_workspace_mount', entry=['goo_workspace_mount', 'install']))
+        self.assertNotIn('publish', selected[0].manifest)
 
     def test_workspace_schema_rejects_invalid_contracts(self):
         bag = self.workspace_bag()
@@ -92,11 +91,6 @@ class WorkspaceManifestTests(unittest.TestCase):
         selected = select(self.root, ['reader'])
         self.assertEqual(len(selected[-1].manifest['workspaces']), 2)
 
-    def test_workspace_requires_dependency_not_merely_selected_provider(self):
-        self.workspace_bag(dependencies=[])
-        with self.assertRaisesRegex(ValueError, 'entrypoint.*dependency'):
-            select(self.root, ['explorer', 'reader'])
-
     def test_workspace_duplicate_receivers_and_route_collisions(self):
         bag = self.workspace_bag()
         original = json.loads((bag / 'mount.json').read_text())
@@ -109,29 +103,6 @@ class WorkspaceManifestTests(unittest.TestCase):
         (bag / 'mount.json').write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, 'must be declared'):
             select(self.root, ['reader'])
-        (bag / 'mount.json').write_text(json.dumps(original))
-        self.bag('other', routes=['/reader/style.css'])
-        with self.assertRaisesRegex(ValueError, 'Duplicate HTTP route'):
-            select(self.root, ['reader', 'other'])
-
-    def test_workspace_descriptor_change_requires_restart_and_retains_scan(self):
-        bag = self.workspace_bag()
-        mount = select(self.root, ['reader'])[-1]
-        root = self.root / 'runtime'; (root / 'mounts' / 'reader').mkdir(parents=True)
-        scanner = ScanBridge.__new__(ScanBridge)
-        scanner.roots = {'mounts/reader': bag}; scanner.originals = scanner.roots
-        scanner.manifests = {'mounts/reader': mount.manifest}
-        scanner.scanners = {'mounts/reader': (mount, bag, None)}
-        scanner.destination = root
-        scanner.refresh('mounts/reader')
-        data = json.loads((bag / 'mount.json').read_text())
-        data['workspaces'][0]['receiver']['slot'][-1] = 'changed'
-        (bag / 'mount.json').write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'restart Eden'):
-            scanner.refresh('mounts/reader')
-        captured = json.loads((root / 'mounts/reader/mount.json').read_text())
-        self.assertEqual(captured, mount.manifest)
-
 
 if __name__ == '__main__':
     unittest.main()

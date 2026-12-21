@@ -344,12 +344,14 @@ class PackagingAndRecoveryTests(unittest.TestCase):
             inst_dir = state_dir / 'instances' / node
             (inst_dir / 'snap').mkdir(parents=True)
             (inst_dir / 'mesa').mkdir(parents=True)
+            (inst_dir / 'io' / 'eden').mkdir(parents=True)
             (inst_dir / 'snap' / 'arena.dat').write_bytes(b'ARENA-V1-COMMITTED-STATE')
+            (inst_dir / 'io' / 'eden' / 'status').write_text('ready')
             (inst_dir / 'mesa' / 'ring').write_bytes(b'R' * 32)
             (inst_dir / 'mesa' / 'mark').write_bytes(b'M' * 24)
             manifest = json.loads((current / 'manifest.json').read_text())
-            (inst_dir / 'world.json').write_text(json.dumps({
-                'node': node, 'port': 8130, 'mounts': ['mesa'], 'state': 'ready',
+            (inst_dir / 'deploy.json').write_text(json.dumps({
+                'node': node, 'port': 8130, 'mounts': ['mesa'],
                 'release_id': manifest['release_id'], 'compatibility': manifest['compatibility'],
             }))
             host_cfg = root / 'host.json'
@@ -404,9 +406,21 @@ class PackagingAndRecoveryTests(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertEqual(rs.returncode, 0, rs.stderr)
             self.assertEqual((inst_dir / 'snap' / 'arena.dat').read_bytes(), b'ARENA-V1-COMMITTED-STATE')
+            self.assertEqual((inst_dir / 'io' / 'eden' / 'status').read_text(), 'ready')
             # CRITICAL INVARIANT: mesa/mark MUST stay at newer 'N'*24 (never rolled back!)
             self.assertEqual((inst_dir / 'mesa' / 'mark').read_bytes(), b'N' * 24)
             self.assertEqual((inst_dir / 'mesa' / 'ring').read_bytes(), b'R' * 32)
+
+            # 4b. Verify shrine-launch shares the io/eden/status + --file-mount protocol
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader('shrine_launch_mod', str(current / 'bin' / 'shrine-launch'))
+            sl = importlib.util.module_from_spec(importlib.util.spec_from_loader('shrine_launch_mod', loader))
+            loader.exec_module(sl)
+            self.assertTrue(sl.held_world(inst_dir))
+            fm = sl.file_mounts(current / 'genesis' / 'src', current / 'genesis' / 'extras', inst_dir / 'io')
+            self.assertIn(f'/io={inst_dir / "io"}', fm)
+            self.assertIn(f'/mounts={current / "genesis" / "extras" / "mounts"}', fm)
 
             # 5. Verify do-bootstrap --dry-run produces clean secret-free cloud-init
             dry = subprocess.check_output([
@@ -441,8 +455,8 @@ class LiveOpsOrchestrationTests(unittest.TestCase):
 
         def start_ops(node_id):
             nonlocal proc, log_fh
-            # Pre-stage host-local 0600 DO token outside arena.dat; x/eden preserves work/src/io/do across src refreshes.
-            tok_dir = world_dir / 'src' / 'io' / 'do'
+            # Pre-stage host-local 0600 DO token outside arena.dat under world_dir/io/do.
+            tok_dir = world_dir / 'io' / 'do'
             tok_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             tok_file = tok_dir / 'token'
             fd = os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -463,7 +477,7 @@ class LiveOpsOrchestrationTests(unittest.TestCase):
                 '--compiler', 'none',
                 '--startup-timeout', '300',
             ]
-            if not (world_dir / 'world.json').exists():
+            if not (world_dir / 'io' / 'eden' / 'status').exists():
                 cmd.extend(['--ring', str(ring_path)])
             proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
             base_url = f'http://127.0.0.1:{http_port}'

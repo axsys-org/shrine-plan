@@ -130,6 +130,11 @@ class ProtocolTests(unittest.TestCase):
         shards = [set(s['target'] for s in ss) for ss in planned if ss[0]['kind'] == 'native']
         self.assertFalse(any({'tests/mesa_foot', 'tests/mesa_run'} <= s for s in shards))
 
+    def test_suite_weight_ignores_generic_native_group_timing(self):
+        gw = dict(name='foil:tests/gw_mesa', kind='native', target='tests/gw_mesa', group='native')
+        self.assertEqual(runner._suite_weight(gw, {'native': 0.2}), 45.0)
+        self.assertEqual(runner._suite_weight(gw, {'native': 0.2, 'foil:tests/gw_mesa': 52.0}), 52.0)
+
     def test_doctests_count_and_locate_the_frozen_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -446,6 +451,8 @@ class RuntimeTests(unittest.TestCase):
 (#bind cc (#module foil-test-cache))
 (#bind fixture (#module foil-test-context))
 (#bind brand (#module shrine-brand))
+(#bind context (#module foil-context))
+(#bind subject (#module foil-subject))
 (#bind driver (#module foil-new-env))
 (#bind source (#module foil-source))
 (#bind rex (#module rex))
@@ -496,8 +503,9 @@ class RuntimeTests(unittest.TestCase):
       (rex:ParseRexNormFile "+ token\n  : value=nat\n+ value | token 7")))
   (define app-result (driver:compile-with (fixture:graph app-read 0 ["app_alias"]) app-read 0 "app_alias"))
   assert(Equal ["apps/probe/main"] (driver:perc-dependencies (_1 app-result)))
+  assert(Equal [7] (driver:get-perc ["value"] (_1 app-result)))
   assert(Equal (brand:encode (Weld (fixture:root "apps/probe/main") [["ts" "token"]]) 1)
-    (Hd (driver:get-perc ["value"] (_1 app-result))))
+    (context:runtime-brand (subject:sut-context (driver:perc-subject (entry (_0 app-result) "apps/probe/main"))) ["token"]))
   assert(Equal (driver:get-perc ["value"] (entry (_0 app-result) "apps/probe/main"))
     (driver:get-perc ["value"] (_1 app-result)))
   1)

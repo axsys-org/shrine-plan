@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from eden_mounts import catalog, select
+from eden_mounts import select
+from mount_tools import catalog
 from mount_tools import create, add_file
 from mount_wire import MountWire
 
@@ -28,10 +29,9 @@ class Tests(unittest.TestCase):
         def live(name, rescan):
             events.append((name, rescan))
             return {'ok': True}
-        service = MountWire(CompilerStub(), mounts, live,
-                            refresh_core=lambda: events.append('capture'))
+        service = MountWire(CompilerStub(), mounts, live, scans={'clockwork': lambda: events.append('built')})
         self.assertTrue(service.request({'op': 'core/reload'})['ok'])
-        self.assertEqual(events, ['capture', ('@core', True)])
+        self.assertEqual(events, ['built', ('@core', True)])
         add_file(self.root, 'clockwork', 'extra.foil')
         events.clear()
         self.assertTrue(service.request({'op': 'core/reload'})['restart_required'])

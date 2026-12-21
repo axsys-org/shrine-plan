@@ -105,17 +105,23 @@ def instrument(source):
     edit('foil-publication.rvr', [(old_publish, new_publish)])
 
     interface = '''(compatibility:require-interface old
-        (eden:module (_3 built) "stdlib/runtime")
-        [["helm" "supervisor" "continue"]
-         ["helm" "supervisor" "endpoint_continue"]
-         ["fs_foot" "continue"] ["fs_read" "remote"]
-         ["http_foot" "continue"] ["http_foot" "inspect_renderer"]
-         ["http_foot" "fanout_continue"]])'''
+        (eden:module (PreparedWorld.images built) "stdlib/runtime")
+        [["helm" "continue"]
+         ["helm" "out_snapshot"]
+         ["eden" "keeper"]
+         ["eden" "enroll_missing_core_feet"]
+         ["eden" "http_out_creds"]
+         ["fs_foot" "continue"] ["fs_read" "read"]
+         ["http_foot" "continue"]
+         ["http_foot" "run_with_port"]
+         ["http_foot" "fanout_continue"]
+         ["http_out_foot" "continue"]
+         ["timer_foot" "continue"]])'''
     dispatch = '''(Seq (DeepSeq (map (lambda (req)
             (Seq (Send (_2 req) (_3 req)) (Send (_0 req) (_1 req)))) requests) 0)
             (DeepSeq (map (lambda (req) (Send (_0 req) (_1 req))) facts) 0))'''
     edit('eden-reload.rvr', [
-        wrap('(eden:prepare self system resolve slot port specs scan-port scan-token "" [[state images]])',
+        wrap('(eden:prepare self system resolve slot port (map _0 given)\n          "" [($ReloadBase state images)])',
              'candidate.prepare'),
         wrap(interface, 'compatibility.interfaces', 'built'),
         wrap('((tool ["namespace" "create"]) self (_1 current) (_2 current))',

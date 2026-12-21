@@ -9,37 +9,28 @@
  + grove_actions
    + shape
      @ receiver=rex fields=grove_roles/shape code=row[rex]
-
    + finish
      \ span=rex/source_span receiver=maybe[rex]
        fields=grove_roles/shape code=maybe[row[rex]]
-     ^ either[grove/error grove_actions/shape]
-     > {./some target=_} receiver
-       | grove/fail_span[grove_actions/shape] span
-         "Action requires one #on role."
+     ^ either[grove/error :/shape]
+     = err (grove/fail_span[:/shape] span)
+     > {./some target=_} receiver (err "Action requires one #on role.")
      > {./some trees=_} code
-       | grove/fail_span[grove_actions/shape] span
-         "Action requires an explicit Foil implementation."
-     ? (not trees.len)
-       | grove/fail_span[grove_actions/shape] span
-         "Empty action implementation."
-     | ./ok (grove_actions/shape target fields trees)
-
+       | err "Action requires an explicit Foil implementation."
+     ? (not trees.len) (err "Empty action implementation.")
+     | ./ok (:/shape target fields trees)
    + analyze_prop
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
-       at=rex/source_span stmt=grove/statement
-       fields=grove_roles/shape
+       at=rex/source_span stmt=grove/statement fields=grove_roles/shape
      ^ either[grove/error grove_roles/shape]
      < next=_
        | grove_roles/properties root doc lookup ./false at
          (list/one stmt) fields
-     = field             next.fields.at(next.fields.len.dec)
-       reserved=row[str] ["card" "current" "receiver"]
-     ? reserved.has(field.name)
-       = m0=str "Action argument name conflicts with a generated "
-       | grove/fail_span[grove_roles/shape] at m0.cat("binding.")
+     = field next.fields.at(next.fields.len.dec)
+     ? (grove/in_strs ["card" "current" "receiver"] field.name)
+       | grove/fail_span[grove_roles/shape] at
+         "Action argument name conflicts with a generated binding."
      | ./ok next.set_need(next.need.snoc(list/one(field.slot)))
-
    + analyze_dir
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
        at=rex/source_span kind=grove/directive_kind target=rex
@@ -49,145 +40,132 @@
        | grove/fail_span[rex] at "Only #on is supported on actions."
      ? receiver.is_some
        | grove/fail_span[rex] at "Duplicate action receiver."
-     < checked=_
-       | grove_roles/parent root doc lookup row[str]/empty target
+     < _ (grove_roles/parent root doc lookup row[str]/empty target)
      | ./ok (rex/normalize target)
-
    + analyze_impl
      \ at=rex/source_span trees=row[rex] code=maybe[row[rex]]
      ^ either[grove/error row[rex]]
      ? code.is_some
        | grove/fail_span[row[rex]] at "Duplicate action implementation."
      | ./ok trees
-
    + analyze
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
        span=rex/source_span body=list[grove/statement]
-     ^ either[grove/error grove_actions/shape]
+     ^ either[grove/error :/shape]
      = init={* maybe[rex] grove_roles/shape maybe[row[rex]]}
        (* ./none (grove_roles/shape ./nil ./nil) ./none)
      < res=_
        | body.fold_ok init
-       \ acc={* maybe[rex] grove_roles/shape maybe[row[rex]]}
-         stmt=grove/statement
-       ^ either[grove/error
-           {* maybe[rex] grove_roles/shape maybe[row[rex]]}]
+       \ acc=_ stmt=_
        = {* receiver=_ fields=_ code=_} acc
        ? stmt
          > {grove/tag at=_ kind=_}
            ? (or kind.is_action kind.is_slot) (./ok acc)
            | ./err (grove/error/syntax at "Incompatible action tag.")
-         > {grove/comment at=_ text=_} (./ok acc)
-         > {grove/block at=_ kind=_ kids=_}
+         > {grove/comment _ _} (./ok acc)
+         > {grove/block at=_ kind=_ _}
            ? kind.is_meta (./ok acc)
            | ./err (grove/error/syntax at "Unsupported action block.")
-         > {grove/property at=_ slot=_ type=_}
-           < next=_
-             | grove_actions/analyze_prop root doc lookup at stmt fields
+         > {grove/property at=_ _ _}
+           < next=_ (:/analyze_prop root doc lookup at stmt fields)
            | ./ok (* receiver next code)
          > {grove/directive at=_ kind=_ target=_}
-           < recv=_
-             | grove_actions/analyze_dir root doc lookup at kind target
-               receiver
+           < recv=_ (:/analyze_dir root doc lookup at kind target receiver)
            | ./ok (* (./some recv) fields code)
-         > {grove/presentation at=_ ignored=_}
+         > {grove/presentation at=_ _}
            | ./err (grove/error/syntax at "Goo bodies require @view.")
          > {grove/implementation at=_ trees=_}
-           < next=_ (grove_actions/analyze_impl at trees code)
+           < next=_ (:/analyze_impl at trees code)
            | ./ok (* receiver fields (./some next))
      = {* receiver=_ fields=_ code=_} res
-     | grove_actions/finish span receiver fields code
-
+     | :/finish span receiver fields code
+   + code_run_with
+     \ span=rex/source_span self=rex role=rex ret=rex
+       fields=grove_roles/shape extra_p=row[rex] extra_a=row[rex]
+     ^ rex
+     = types  fields.fields.map(\ f=_ f.type)
+       idx    | row/range 0 types.len
+       names  idx.map(\ i=_ str/cat_all(["arg" i.show]))
+       p0     idx.map(\ i=_ grove_emit/bind(names.at(i) types.at(i)))
+       params p0.snoc(grove_emit/bind("receiver" role)).weld(extra_p)
+       impl   | grove_roles/member ["implementation"] self
+       call   names.map(rex/word).cons(impl).snoc(rex/word("receiver"))
+       fn     | grove_emit/fun params ret [(rex/paren call.weld(extra_a))]
+     | grove_emit/located span fn
+   + code_apply_with
+     \ span=rex/source_span self=rex role=rex ret_role=rex
+       fields=grove_roles/shape head_p=row[rex] extra_a=row[rex]
+     ^ rex
+     = names  fields.fields.map(\ f=_ rex/word(f.name)).row
+       invoke | grove_roles/member ["run"] self
+       call   names.cons(invoke).snoc(rex/word("receiver")).weld(extra_a)
+       to_m   | grove_roles/member ["to_myth"] ret_role
+       finish | rex/paren [to_m (rex/paren call)]
+       chain  fields.fields.reverse.fold(finish (grove_roles/read_step self))
+       myth_w | rex/word "myth"
+     = params
+         | head_p.weld
+           [(grove_emit/bind "card" myth_w)
+            (grove_emit/bind "current" myth_w)]
+     = from_m | grove_roles/member ["from_myth"] role
+     = guard
+       | grove_emit/prop "receiver" (rex/paren [from_m (rex/word "current")])
+     = ret    | grove_emit/tapp "maybe" myth_w
+     | grove_emit/located span (grove_emit/fun params ret [guard chain])
    + code_run
      \ span=rex/source_span self=rex role=rex result=maybe[rex]
-       shape=grove_actions/shape
+       shape=:/shape
      ^ rex
-     = types   shape.fields.fields.map(\ field=_ field.type)
-       idx     | row/range 0 types.len
-       names   idx.map(\ i=_ str/cat_all(["arg" i.show]))
-       params0 idx.map(\ i=_ grove_emit/bind(names.at(i) types.at(i)))
-       p_base  params0.snoc(grove_emit/bind("receiver" role))
-       p_cr    | grove_emit/bind "created_at" (rex/word "nat")
-       params  (? result.is_some p_base.snoc(p_cr) p_base)
-       args    names.map(rex/word)
-       impl    | grove_roles/member ["implementation"] self
-       call_a  args.cons(impl).snoc(rex/word("receiver"))
-       w_cr    | rex/word "created_at"
-       call_b  (? result.is_some call_a.snoc(w_cr) call_a)
-     = body | rex/paren call_b
-       fn   | grove_emit/fun params result.fall(role) [body]
-     | grove_emit/located span fn
-
+     = ca (grove_emit/bind "created_at" (rex/word "nat"))
+       ep (? result.is_some [ca] row[rex]/empty)
+       ea (? result.is_some [rex/word("created_at")] row[rex]/empty)
+     | :/code_run_with span self role result.fall(role) shape.fields ep ea
    + code_apply
      \ span=rex/source_span self=rex role=rex result=maybe[rex]
-       shape=grove_actions/shape
+       shape=:/shape
      ^ rex
-     = names  shape.fields.fields.map(\ field=_ rex/word(field.name))
-       invoke | grove_roles/member ["run"] self
-       call_a names.cons(invoke).snoc(rex/word("receiver"))
-       w_cr   | rex/word "created_at"
-       call_b (? result.is_some call_a.snoc(w_cr) call_a)
-       to_m   | grove_roles/member ["to_myth"] result.fall(role)
-       finish | rex/paren [to_m (rex/paren call_b.row)]
-       step   | grove_roles/read_step self
-       chain  shape.fields.fields.reverse.fold(finish step)
-       myth_w | rex/word "myth"
-       p_card | grove_emit/bind "card" myth_w
-       p_cur  | grove_emit/bind "current" myth_w
-       p_cr   | grove_emit/bind "created_at" (rex/word "nat")
-       p_base [p_card p_cur]
-       params (? result.is_some p_base.cons(p_cr) p_base)
-       from_m | grove_roles/member ["from_myth"] role
-       f_cur  | rex/paren [from_m (rex/word "current")]
-       guard  | grove_emit/prop "receiver" f_cur
-       ret    | grove_emit/tapp "maybe" myth_w
-     | grove_emit/located span (grove_emit/fun params ret [guard chain])
-
+     = ca (grove_emit/bind "created_at" (rex/word "nat"))
+       hp (? result.is_some [ca] row[rex]/empty)
+       ea (? result.is_some [rex/word("created_at")] row[rex]/empty)
+     | :/code_apply_with span self role result.fall(role) shape.fields hp ea
    + code_decls
      \ span=rex/source_span name=str result=maybe[rex]
-       shape=grove_actions/shape schema=rex
+       shape=:/shape schema=rex
      ^ row[rex]
      = self  | rex/path [name]
-       role  shape.receiver
-       run   | grove_actions/code_run span self role result shape
-       apply | grove_actions/code_apply span self role result shape
        f_rex shape.fields.fields.map(grove_roles/field_code).row
+     = run   | :/code_run span self shape.receiver result shape
+       apply | :/code_apply span self shape.receiver result shape
      *
        (grove_roles/decl "implementation" (rex/group shape.code))
        (grove_roles/decl "run" run)
        (grove_roles/decl "fields" (rex/group f_rex))
        (grove_roles/decl "apply" apply)
        (grove_roles/decl "schema" schema)
-
    + code
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
-       span=rex/source_span name=str shape=grove_actions/shape
+       span=rex/source_span name=str shape=:/shape
      ^ either[grove/error row[rex]]
-     < receiver=_
-       | grove_roles/resolve_ref root doc lookup shape.receiver
-     = args   | grove_roles/schema_code shape.fields
-       rec_v  | grove_roles/path_value receiver
-       word   | rex/word "grove_action_schema"
-       schema | rex/rune "|" [word rec_v args]
-     | ./ok (grove_actions/code_decls span name ./none shape schema)
-
+     < receiver=_ (grove_roles/resolve_ref root doc lookup shape.receiver)
+     = schema
+       | rex/rune "|"
+         [(rex/word "grove_action_schema") (grove_roles/path_value receiver)
+          (grove_roles/schema_code shape.fields)]
+     | ./ok (:/code_decls span name ./none shape schema)
    + wrap_handler
      \ span=rex/source_span name=grove/name text=str
        body=list[grove/statement] slot=path h_slot=str h_ctor=str
        trees=row[rex]
      ^ grove/item
-     = self    | rex/path [text]
-       schema  | grove_roles/member ["schema"] self
-       s_key   | rex/cord (path_show slot)
-       h_key   | rex/cord h_slot
-       h_app   | grove_roles/member ["apply"] self
-       h_val   | rex/rune "|" [(rex/word h_ctor) h_app]
-       prop    | grove/property span s_key schema
-       handler | grove/property span h_key h_val
-       m_list  (list/one handler).cons(prop)
-       loc     trees.map(grove_roles/located(span))
-     | grove/wrap_decl span name body m_list loc
-
+     = self  | rex/path [text]
+     = prop
+       | grove/property span (rex/cord (path_show slot))
+         (grove_roles/member ["schema"] self)
+     = h_val
+       | rex/rune "|" [(rex/word h_ctor) (grove_roles/member ["apply"] self)]
+     = hand | grove/property span (rex/cord h_slot) h_val
+     | grove/wrap_decl span name body (list/one hand).cons(prop)
+       trees.map(grove_roles/located(span))
    + prepare
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
      ^ either[grove/error grove/document]
@@ -195,17 +173,14 @@
        \ span=rex/source_span name=grove/name text=str
          body=list[grove/statement]
        ^ either[grove/error grove/item]
-       < shape=_ (grove_actions/analyze root doc lookup span body)
-       < trees=_ (grove_actions/code root doc lookup span text shape)
-       = wrapped
-         | grove_actions/wrap_handler span name text body
-           system_vocabulary/grove/action "/sys/grove/action_handler"
-           "grove_action_handler" trees
-       | ./ok wrapped
+       < shape=_ (:/analyze root doc lookup span body)
+       < trees=_ (:/code root doc lookup span text shape)
+       | ./ok
+         (:/wrap_handler span name text body system_vocabulary/grove/action
+           "/sys/grove/action_handler" "grove_action_handler" trees)
      | grove/prepare_tagged ./action "Actions need a name." pass doc
-
    + prepare_all
      \ root=path doc=grove/document lookup={\ path ^ maybe[myth]}
      ^ either[grove/error grove/document]
-     < doc=_ (grove_actions/prepare root doc lookup)
+     < doc=_ (:/prepare root doc lookup)
      | grove_roles/prepare root doc lookup

@@ -32,6 +32,21 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def load_deploy_meta(inst: Path) -> dict:
+    for name in ('deploy.json', 'world.json'):
+        path = inst / name
+        if path.is_file():
+            return load_json(path)
+    return {}
+
+
+def world_phase(inst: Path, meta: dict) -> str:
+    status = inst / 'io' / 'eden' / 'status'
+    if status.is_file():
+        return status.read_text().strip() or 'unknown'
+    return meta.get('state', 'uninitialized')
+
+
 def check_release_compat(world_desc: dict, manifest: dict) -> tuple[bool, str]:
     compat = manifest.get('compatibility', {})
     wcompat = world_desc.get('compatibility', {})
@@ -93,18 +108,17 @@ def cmd_status(args):
     node = host_cfg['node']
     state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
     inst = state_root / 'instances' / node
-    world_path = inst / 'world.json'
-    world = load_json(world_path) if world_path.is_file() else {}
+    meta = load_deploy_meta(inst)
     arena = inst / 'snap' / 'arena.dat'
     mesa = inst / 'mesa'
-    compat_ok, compat_msg = check_release_compat(world, manifest)
+    compat_ok, compat_msg = check_release_compat(meta, manifest)
     info = {
         'host_id': host_cfg.get('host_id', ''),
         'role': host_cfg.get('role', ''),
         'node': node,
         'release_id': manifest.get('release_id', ''),
         'release_label': manifest.get('label', ''),
-        'world_state': world.get('state', 'uninitialized'),
+        'world_state': world_phase(inst, meta),
         'arena_exists': arena.is_file(),
         'arena_bytes': arena.stat().st_size if arena.is_file() else 0,
         'mesa_files': sorted(p.name for p in mesa.iterdir()) if mesa.is_dir() else [],
@@ -119,9 +133,9 @@ def cmd_verify_compat(args):
     host_cfg = load_json(args.config)
     node = host_cfg['node']
     state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
-    world = load_json(state_root / 'instances' / node / 'world.json')
+    meta = load_deploy_meta(state_root / 'instances' / node)
     manifest = load_json(args.target_release / 'manifest.json')
-    ok, msg = check_release_compat(world, manifest)
+    ok, msg = check_release_compat(meta, manifest)
     print(json.dumps({'compatible': ok, 'detail': msg, 'target_release': manifest.get('release_id')}))
     return 0 if ok else 2
 
@@ -143,7 +157,8 @@ def cmd_checkpoint(args):
     try:
         if not arena.is_file():
             raise RuntimeError(f'Missing arena: {arena}')
-        world = load_json(inst / 'world.json')
+        deploy = load_deploy_meta(inst)
+        status_path = inst / 'io' / 'eden' / 'status'
         arena_digest = sha256_file(arena)
         root_hash = scry_root_hash(release_dir, snap_dir)
         ckpt_id = args.id or f'ckpt-{int(time.time())}-{arena_digest[7:15]}'
@@ -154,11 +169,11 @@ def cmd_checkpoint(args):
             'node': node,
             'host_id': host_cfg.get('host_id', ''),
             'release_id': manifest['release_id'],
-            'compatibility': world.get('compatibility') or manifest.get('compatibility', {}),
+            'compatibility': deploy.get('compatibility') or manifest.get('compatibility', {}),
             'arena_sha256': arena_digest,
             'arena_bytes': arena.stat().st_size,
             'scry_root_hash': root_hash,
-            'world': world,
+            'deploy': deploy,
             'note': 'Excludes mesa private keys (ring*) and mark; restore preserves live mesa/mark to bump rift.',
         }
         out_path = Path(args.output) if args.output else (inst / 'checkpoints' / f'{ckpt_id}.tar.gz')
@@ -169,7 +184,12 @@ def cmd_checkpoint(args):
             with tarfile.open(out_path, 'w:gz') as tar:
                 tar.add(meta_file, arcname='checkpoint.json')
                 tar.add(arena, arcname='snap/arena.dat')
-                tar.add(inst / 'world.json', arcname='world.json')
+                if status_path.is_file():
+                    tar.add(status_path, arcname='io/eden/status')
+                for name in ('deploy.json', 'world.json'):
+                    if (inst / name).is_file():
+                        tar.add(inst / name, arcname=name)
+                        break
         print(json.dumps({'ok': True, 'checkpoint_id': ckpt_id, 'path': str(out_path), 'meta': meta}, indent=2))
     finally:
         if not args.no_quiesce and not args.stay_stopped:
@@ -212,7 +232,7 @@ def cmd_restore(args):
 
         systemd_ctl('stop', unit, args.skip_systemd)
         try:
-            # CRITICAL: Replace ONLY snap/arena.dat and world.json (ready).
+            # CRITICAL: Replace ONLY snap/arena.dat, io/eden/status, and deploy.json.
             # NEVER delete or roll back inst/mesa/{ring*,mark}!
             snap_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
             match_owner(inst, snap_dir)
@@ -220,12 +240,25 @@ def cmd_restore(args):
             shutil.copy2(staged_arena, tmp_arena)
             match_owner(inst, tmp_arena)
             tmp_arena.replace(snap_dir / 'arena.dat')
-            world = load_json(stage / 'world.json')
-            world['state'] = 'ready'
-            world.pop('attempt', None)
-            world_path = inst / 'world.json'
-            world_path.write_text(json.dumps(world, indent=2, sort_keys=True) + '\n')
-            match_owner(inst, world_path)
+            eden_dir = inst / 'io' / 'eden'
+            eden_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+            match_owner(inst, inst / 'io')
+            match_owner(inst, eden_dir)
+            staged_status = stage / 'io' / 'eden' / 'status'
+            status_val = staged_status.read_text().strip() if staged_status.is_file() else 'saved'
+            status_path = eden_dir / 'status'
+            status_path.write_text(status_val if status_val in ('saved', 'ready', 'failed') else 'saved')
+            match_owner(inst, status_path)
+            deploy = meta.get('deploy') or meta.get('world') or {}
+            if (stage / 'deploy.json').is_file():
+                deploy = load_json(stage / 'deploy.json')
+            elif (stage / 'world.json').is_file():
+                deploy = load_json(stage / 'world.json')
+            deploy.pop('state', None)
+            deploy.pop('attempt', None)
+            deploy_path = inst / 'deploy.json'
+            deploy_path.write_text(json.dumps(deploy, indent=2, sort_keys=True) + '\n')
+            match_owner(inst, deploy_path)
             for item in snap_dir.iterdir():
                 match_owner(inst, item)
         finally:
@@ -250,9 +283,9 @@ def cmd_upgrade(args):
     inst = state_root / 'instances' / node
     target = args.target_release.resolve()
     manifest = load_json(target / 'manifest.json')
-    world = load_json(inst / 'world.json')
+    meta = load_deploy_meta(inst)
 
-    ok, detail = check_release_compat(world, manifest)
+    ok, detail = check_release_compat(meta, manifest)
     if not ok:
         raise SystemExit(f'shrine-ctl upgrade: REJECTED incompatible release {target}: {detail}')
 

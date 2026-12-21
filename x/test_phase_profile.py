@@ -70,10 +70,8 @@ def instrument(source):
     path = source / 'foil-test-cache.rvr'
     text = path.read_text()
     for expression, name, scope, deps in [
-        ('''(incremental:prepare-fresh source:read-module inventory
-      fixture:system fixture:compiler (quip:IOTA-X 17) fixture:root
-      fixture:system-images installed targets)''', 'prepare', '"incremental"', '[installed targets]'),
-        ('(publication:compile plan foil:empty-foil-cache)', 'compile', '"incremental"', '[plan]'),
+        ('(prepare-plan 0)', 'prepare', '"incremental"', '[installed targets]'),
+        ('(publication:compile-parallel plan foil:empty-foil-cache)', 'compile', '"incremental"', '[plan]'),
     ]:
         before, after = expression, timed(expression, name, scope, deps)
         if text.count(before) != 1:

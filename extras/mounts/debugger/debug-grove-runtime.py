@@ -9,7 +9,7 @@ All artifacts are retained. No HTTP requests are made by this controller.
 from tool_context import CORE, EXTRAS, BAG
 import argparse
 from contextlib import ExitStack
-from eden_mounts import select, prepare, runtime_specs, ScanBridge, runtime_literal
+from eden_mounts import select, prepare, host_arguments, runtime_literal
 import hashlib
 import json
 import os
@@ -41,7 +41,7 @@ def literal(value):
 
 
 
-def startup_source(entry, port, node_number, specs=(), scan_port=0, scan_token=""):
+def startup_source(entry, port, node_number, specs=()):
     """Select one trusted system and publisher before invoking the real entry."""
     if entry not in ('start-srs', 'start-debug', 'start-debug-srs'):
         raise ValueError('Unknown Grove runtime entry')
@@ -50,15 +50,16 @@ def startup_source(entry, port, node_number, specs=(), scan_port=0, scan_token="
     if not isinstance(node_number, int) or node_number <= 0:
         raise ValueError('A nonzero node identity is required')
     return f'''(#bind eden (#module eden))
+(#bind quip (#module quip))
 (#bind bootstrap (#module foil-bootstrap))
 (#bind source (#module foil-source))
 (#bind std (#module std))
 (#import std)
 (define (launch ignored)
   (define (resolve name) (Weld [["x" {node_number}] ["ts" "lib"]] (source:module-segments name)))
-  (define slot [("x" {node_number}) ("ts" "compiler") ("ts" "artifact")])
+  (define slot [(quip:IOTA-X {node_number}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
   (define system (bootstrap:build-system (Pin eden:start) resolve slot))
-  (eden:start ("x" {node_number}) system resolve slot {port} {literal(specs)} {scan_port} {literal(scan_token)} (lambda (ignored) 0)))
+  (eden:start (quip:IOTA-X {node_number}) system resolve slot {port} {literal(specs)} (lambda (ignored) 0)))
 (print ("GROVE-LAUNCH-RETURNED" (Try launch 0)))
 '''
 
@@ -137,8 +138,10 @@ def launch_with(args, cleanup):
     selected = select(EXTRAS, names)
     prepared = prepare(selected, work, False, cleanup,
                        {'node': node, 'timeout': args.startup_timeout})
-    specs = runtime_specs(prepared, source)
-    scanner = cleanup.enter_context(ScanBridge(prepared, source))
+    specs = host_arguments(prepared)
+    # The runtime here has one file root: each mount's folder is copied under it.
+    for mount, folder, _, _ in prepared:
+        shutil.copytree(folder, source / 'mounts' / mount.name)
     snapshot = work / 'snap'
     snapshot.mkdir()
     shutil.copyfile(template / 'arena.dat', snapshot / 'arena.dat')
@@ -176,7 +179,7 @@ def launch_with(args, cleanup):
             save(manifest_path, manifest)
             print(json.dumps(dict(event='compiling', manifest=str(manifest_path),
                                   pid=process.pid, controllerPid=os.getpid(), port=port)), flush=True)
-            process.stdin.write(startup_source(args.entry, port, node_number, specs, scanner.port, scanner.token))
+            process.stdin.write(startup_source(args.entry, port, node_number, specs))
             process.stdin.flush()
             deadline = started + args.startup_timeout
             while True:

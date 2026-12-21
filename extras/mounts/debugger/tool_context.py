@@ -12,7 +12,7 @@ EXTRAS = BAG.parents[1]
 CORE = Path(os.environ.get('SHRINE_CORE_ROOT', EXTRAS.parent)).resolve()
 sys.path.insert(0, str(CORE / 'x'))
 sys.path.insert(0, str(EXTRAS / 'x'))
-from eden_mounts import Mount, prepare, select, runtime_specs, runtime_literal
+from eden_mounts import Mount, prepare, select, host_arguments, runtime_literal
 
 
 def fixture_repository(declarations=False):
@@ -68,7 +68,7 @@ def fixture_repository(declarations=False):
                                  prelude='tests/grove_debugger')]
     (folder / 'mount.json').write_text(json.dumps(manifest))
     captured.append((Mount('debugger-tests', folder, manifest), folder, [], None))
-    specs = runtime_specs(captured, source)
+    specs = host_arguments(captured)
     for mount, folder, _, _ in captured:
         shutil.copytree(folder, source / 'mounts' / mount.name, dirs_exist_ok=True)
     (source / 'reaver/debugger-fixture-specs.rvr').write_text(

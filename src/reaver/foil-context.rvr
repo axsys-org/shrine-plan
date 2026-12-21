@@ -42,6 +42,48 @@
         (force (tag publication compiler sources root-map
           (unique (map assign moments)) (unique (named artifacts)) []))))))
 
+(define (valid-unit? unit)
+  (And (IsApp unit)
+    (And (Eq module-tag (Hd unit))
+      (Eq 4 (Sz unit)))))
+
+;; Fast path for publication:prepare: reused pinned artifacts already carry a
+;; validated module-context AX trie (_1 unit), avoiding tapax/brand:encode/AX
+;; rebuild across every unchanged module on incremental syncs.
+(define (create-prepared publication compiler sources roots assigned imported-units artifacts)
+  (define (unique rows)
+    (foldl (lambda (seen pair)
+      (If (ca:getax (_0 pair) seen)
+        (error ["duplicate-context-binding" (_0 pair)])
+        (ca:putax (_0 pair) (_1 pair) seen))) ca:empty-ax rows))
+  (define (named rows) (map (lambda (pair) [[(_0 pair)] (_1 pair)]) rows))
+  (define root-map (unique (named roots)))
+  (define (assign pair)
+    (define bindings (_1 pair))
+    (define found (ca:getax [(_0 pair)] root-map))
+    (define (checked entry)
+      (If (Equal (_0 found) (take (Sz (_0 found)) (_0 entry)))
+        (brand:encode (_0 entry) (_1 entry))
+        (error ["definition-outside-module-root" (_0 pair) (_0 entry)])))
+    (Ifz found (error ["unresolved-module-context" (_0 pair)])
+      (DeepSeq (map checked bindings)
+        [[(_0 pair)] (unique bindings)])))
+  (define (reuse pair)
+    (define unit (_1 pair))
+    (define found (ca:getax [(_0 pair)] root-map))
+    (Ifz found (error ["unresolved-module-context" (_0 pair)])
+      (If (And (valid-unit? unit) (Equal (_0 found) (_0 unit)))
+        [[(_0 pair)] (_1 unit)]
+        (error ["invalid-reused-module-context" (_0 pair)]))))
+  (If (Nil (And (IsPin publication) (And (IsPin compiler) (IsPin sources))))
+    (error "compiler-context-requires-pinned-inputs")
+    (If (Nil (Eq (Sz roots) (Add (Sz assigned) (Sz imported-units))))
+      (error "incomplete-module-assignments")
+      (DeepSeq (map (lambda (pair) (brand:encode (_1 pair) 1)) roots)
+        (force (tag publication compiler sources root-map
+          (unique (Weld (map assign assigned) (map reuse imported-units)))
+          (unique (named artifacts)) []))))))
+
 (define (require-context context)
   (If (And (IsApp context)
     (And (Eq tag (Hd context)) (Eq 7 (Sz context))))
@@ -136,6 +178,6 @@
                (rowify (ca:tapax-sorted (_1 unit)))]))])
 (define (cache-key context name) ["foil-cache/v2" (Pin context) name])
 
-(#export create with-who who require-context module public-path moment runtime-brand
+(#export create create-prepared with-who who require-context module public-path moment runtime-brand
          storage-root cache-key artifact publication-key compiler-key module-context
          local-definition native-unit find-moment)
