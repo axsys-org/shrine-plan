@@ -2,6 +2,7 @@
 // its dependency graph and owns navigation, including pause and resume.
 export function attach(program,{entry,pin}) {
     let status='LIVE', index='', body='', cursor=0, held=false;
+    const utf8=new TextEncoder(),byteLength=text=>utf8.encode(text).length;
     const invoke=program.query??((...args)=>JSON.parse(program.call(...args)));
     const idle=()=>status!=='LIVE'||held;
     function query(...args) {
@@ -23,9 +24,9 @@ export function attach(program,{entry,pin}) {
         const settled=!frames.some(frame=>frame.pending);
         // Offsets address UTF-8 bytes, including non-ASCII slot names.
         const parts=[JSON.stringify(prior)];
-        let offset=Buffer.byteLength(parts[0]);
+        let offset=byteLength(parts[0]);
         index=JSON.stringify(frames.map(frame=>{
-            const text=JSON.stringify(frame), length=Buffer.byteLength(text);
+            const text=JSON.stringify(frame), length=byteLength(text);
             const row=[frame.sequence,frame.event,frame.spans[0][3],offset,length];
             parts.push(text);
             offset+=length;

@@ -1,4 +1,4 @@
-// Exercise real Wisp + HarfBuzz. Same assertions at the source, browser and SDL boundaries.
+// Exercise real Wisp + HarfBuzz. Same assertions at the source and browser boundaries.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -12,11 +12,39 @@ const site=resolve(process.env.TYPE_SITE||fileURLToPath(new URL('../../../.check
 const assets=join(site,'assets');
 const {openTypography}=await import(pathToFileURL(join(site,'engine/typography.mjs')));
 const config={pin:await readFile(join(site,'site.pin.json')),wasm:await readFile(join(site,'wisp.wasm'))};
-const type=await openTypography(assets);
 const stage=createStage(await openPlanProgram(config));
+const fonts=stage.manifest.fontSet;
+assert.throws(()=>stage.provision(),/\/io\/text\/shape/);
+const type=await openTypography(assets,fonts);
 stage.setTypography(type);
 const samples=[];
 try {
+    assert.equal(stage.provision().bindings.find(b=>b.slot==='/io/text/shape').selected,type.address);
+    assert.deepEqual(fonts.fallback,['sans','arabic','hebrew','devanagari','jp','emoji']);
+    await assert.rejects(openTypography(assets,{...fonts,faces:[...fonts.faces,fonts.faces[0]]}),/font declaration/);
+    await assert.rejects(openTypography(assets,{...fonts,faces:[{id:'bad',asset:'../Inter'}]}),/font declaration/);
+    await assert.rejects(openTypography(assets,{...fonts,fallback:['unknown']}),/font cascade/);
+    for(const axes of [{wght:901},{fake:500}]) {
+        const bad={faces:[{id:'code',asset:'RobotoMono',axes}],replacement:'code',fallback:['code']};
+        await assert.rejects(openTypography(assets,bad),/Invalid variation code/);
+    }
+    const title={text:'Headline',px:1000,face:'sans'};
+    const plain=type.shape(title),bold=type.shape({...title,face:'display'});
+    const h=plain.glyphs[0].id;
+    assert.equal(h,bold.glyphs[0].id);
+    assert.notEqual(type.outline('sans',h),type.outline('display',h));
+    assert.notEqual(plain.lines[0].width,bold.lines[0].width);
+    assert.equal(type.shape(title),plain,'Alias must not mutate the retained default instance');
+    const alternate=await openTypography(assets,{
+        faces:[{id:'book',asset:'Inter'},{id:'heading',asset:'Inter'},{id:'code',asset:'RobotoMono'}],
+        preferred:{Latin:'heading'},fallback:['book'],replacement:'code'
+    });
+    try {
+        const sample=alternate.shape({text:'a\u0301 4👩‍💻',px:16});
+        assert.deepEqual(sample.glyphs.map(g=>g.face),['heading','book','book','code']);
+        assert.deepEqual(sample.missing,[{start:5,end:16}]);
+        assert.deepEqual(sample.gaps.map(g=>g.byte),[0,3,4,5,16]);
+    } finally {alternate.close();}
     const spec=(text,width=0)=>({text,face:'mono',px:20,width});
     const gaps=text=>type.shape(spec(text)).gaps.map(g=>g.byte);
     assert.deepEqual(gaps(''),[0]);
@@ -114,18 +142,4 @@ if(process.env.TYPE_URL){
         assert.deepEqual(errors,[]);
         console.log('Offline Chromium type, pointer and retained resize match the headless pin');
     } finally {await browser.close();}
-}
-if(process.env.GOO_SDL_DRIVER) {
-    process.env.SDL_VIDEODRIVER='offscreen';
-    const {openWindow}=await import('../petafab-engine/sdl/host.mjs');
-    const win=await openWindow({program:await openPlanProgram(config),driver:process.env.GOO_SDL_DRIVER,
-        width:600,height:640,assets,hidden:true});
-    try {
-        win.send({op:'down',x:102,y:88},2);
-        assert.equal(win.stage.state.token,samples[0]);
-        const ctx=win.frame(3,true).getContext('2d');
-        for(const y of [64,121,178,235,292])
-            assert.ok(ctx.getImageData(20,y,360,38).data.some((n,i)=>!(i%4)&&n<50));
-        console.log('SDL type pixels and caret matched');
-    } finally {win.close();}
 }

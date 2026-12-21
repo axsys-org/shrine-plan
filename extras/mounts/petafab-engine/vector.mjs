@@ -1,4 +1,4 @@
-// Works with Canvas2D, OffscreenCanvas and Skia. Foil places items and
+// Works with Canvas2D and OffscreenCanvas. Foil places items and
 // selects the type profile. Cache outlines and paths across submissions.
 export function vectorLayer({Path2D,shapes=[],images=[],textures=[],type}) {
     const paths=shapes.map(d=>new Path2D(d)), strokes=new Map();

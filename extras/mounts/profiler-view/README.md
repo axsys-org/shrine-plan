@@ -13,20 +13,20 @@ From the checkout root, run `extras/mounts/profiler-view/watch --sculpt`. This o
 
 ## Attach to another process
 
-The optional remote viewer uses a grant from an existing [live preview](../petafab-live/README.md#profile-a-native-window). It requires the [SDL host prerequisites](../petafab-engine/README.md#sdl-desktop-shell) including Node and `@napi-rs/canvas`.
+The optional browser viewer reads a profiled [live session](../petafab-live/README.md#profile-a-native-window). It uses the Foil build toolchain and Node's built-in HTTP server.
 
 ```sh
 EDEN_PEER_FILE=/path/to/peer extras/mounts/profiler-view/watch sculpt/program
 EDEN_PEER_FILE=/path/to/peer extras/mounts/profiler-view/watch goo_stage/program
 ```
 
-Use an exact session ID or a quoted `'#handle'` if several windows publish the same entry.
+Open the private loopback link printed by the command. If several windows publish the same entry, pass an exact session ID or a quoted `'#handle'`. Keep the link private. It grants read access to that recording until you stop the command with Ctrl+C. Reopen the original link to reload.
 
 - Drag a vertex vertically. **Live** follows the newest completed event. Select a computation to see its causes or open **Source**. The graph and p95 cover the last 32 recorded Foil transitions. Orange bars exceed 4,166,666 ns for the whole call.
 - Press **Space**, click **Pause**, select a bar or use **Peak** to hold a local copy while the editor continues. Step with Left and Right, then click **Resume** or press **Space** again. Only the current window of history is available on resume. Remote trigger captures remain frozen.
-- The [SDL adapter](watch.mjs) requests one update at a time and never invokes editor actions. It skips unchanged recordings and stops polling while paused. The [transport](feed.mjs) indexes each reply by UTF-8 byte offset. [Foil](live.foil) computes the timeline and decodes the selected entry and its predecessor using the same comparison as Eden. Only timings and observations cross the live viewer connection. Replay commands stay out of this feed.
+- The [viewer](viewer.mjs) runs the pin in the standard Petafab browser host. It requests one update at a time, skips unchanged recordings and stops polling while paused or hidden. The [transport](feed.mjs) indexes each reply by UTF-8 byte offset. [Foil](live.foil) computes the timeline and decodes the selected event and predecessor with Eden's comparison.
 
-Only the remote viewer uses Enki WASM in the SDL host. The display samples the recorder at a lower rate than the editor. Time spent on the profiler display and GPU presentation is excluded from the event timings.
+The [local server](watch.mjs) keeps the Eden grant and accepts only profile reads on the selected session. It never switches sessions after a disconnect. The recording excludes replay commands, viewer rendering and GPU presentation.
 
 ## Try a Foil capture
 

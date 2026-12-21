@@ -32,7 +32,7 @@ their own stroke paths.
 The [geometry mount](../geometry/README.md) represents closed contours and
 indexed meshes in Foil. A shape references separate pins for points and
 connectivity. The [stage adapter](geometry.foil) prepares contours for the
-existing browser and SDL stroke command.
+existing canvas stroke command.
 
 ## Pinned icon and glyph
 

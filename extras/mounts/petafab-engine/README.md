@@ -1,6 +1,6 @@
 # Petafab engine
 
-Build a Foil application once and run the same pin in a browser or an SDL window. The [handbook](guide.foil) runs on this engine. [Pelagic](../pelagic/README.md) adds touch gestures, a shader, photos and a field guide.
+Run the [counter](../petafab-starter/counter.foil) from one Foil pin in a browser or a [native Linux window](#native-linux). The [handbook](guide.foil) runs on this engine. [Pelagic](../pelagic/README.md) adds touch gestures, a shader, photos and a field guide.
 
 [Quickstart](#quickstart) · [Developer guide](DEVELOPING.md) · [API](API.md) · [Runtime reflection](REFLECTION.md) · [Device events](DEVICES.md) · [Performance](../petafab-perf/README.md) · [Testing](#testing) · [Platform status](#platform-status)
 
@@ -84,21 +84,29 @@ cmp "$runtime/wisp.wasm" extras/mounts/petafab-engine/wisp.wasm
 install -m644 "$runtime/wisp.wasm" extras/mounts/petafab-engine/
 ```
 
-### SDL desktop shell
+### Native Linux
 
-Use `--perf` with the SDL launcher for a periodic [submission summary](../petafab-perf/README.md#other-hosts). The optional SDL driver needs a C++17 compiler, Node development headers, pkg-config, SDL3 and nlohmann_json. GLES 3 enables custom GLSL passes when available. See [backend selection](DEVICES.md) for the WebGPU, Vulkan, Metal and software paths. Set `NODE_HEADERS` to the directory containing node_api.h when using a separate development package. This target uses the optional Skia package.
-
-```sh
-engine=extras/mounts/petafab-engine
-npm install --prefix "$engine" --include=optional
-"$engine/dev" --native pelagic
-```
-
-The launcher builds the SDL driver under `.check/goo-sdl` as needed. Set `GOO_SDL_DRIVER` to use an existing driver. Pass a mount name or a built site directory. For a single frame without a visible desktop, run
+From the Shrine root, run `dev --native` for the starter or `dev --native MOUNT` for another vector mount. Both export the Foil pin directly. To reuse an existing browser build, pass its directory.
 
 ```sh
-SDL_VIDEODRIVER=offscreen "$engine/dev" --native starter --capture .check/frame.png
+dev=extras/mounts/petafab-engine/dev
+"$dev" --native
+"$dev" --build starter .check/counter
+"$dev" --native .check/counter
 ```
+
+To keep the build, give the packager a mount name or site directory and a new output path. Keep the two shader files beside the executable. The package still depends on shared libraries from the build environment, including the Enki evaluator.
+
+```sh
+"$dev" --package linux starter .check/linux
+.check/linux/petafab .check/linux/site
+```
+
+The [native stage](native/stage.hpp) loads `site.pin.json` into Enki's `plan.so`. [Wayland](native/window.hpp) delivers events. NoGraphicsAPI submits Vulkan draws, including Slug outlines. This path runs without a browser, JavaScript or SDL. See [build requirements](DEVELOPING.md#toolchain).
+
+The [native renderer](native/paint.hpp) accepts boxes, circles, straight strokes (`M L H V`), layers, plates, outline instances and [shaped Unicode text](../petafab-type/README.md#native-stages) with selection. Try `"$dev" --native type`. Use the browser preview for web shaders, media, accessibility inspection and `--live`. For Goobase use [the gallery launcher](../goo/bin/petafab-gallery) directly.
+
+Run `extras/mounts/petafab-engine/native/check` to build the starter and test click, Enter and reflow in a private Sway session. Pass an existing counter site directory to compare the packaged pin byte for byte. This check requires Sway with GPU rendering, wlr-protocols, Grim, wtype and ImageMagick. The executable uses the build machine’s Nix store for Enki and OpenSSL.
 
 ## Architecture
 
@@ -110,14 +118,14 @@ SDL_VIDEODRIVER=offscreen "$engine/dev" --native starter --capture .check/frame.
 | [Reflection](reflection.foil) | Foil projects permitted fields and actions and validates each invocation. [The host](core.mjs) binds the resulting templates to the current controls and revision. |
 | [Unicode profile](../petafab-type/README.md) | Opt-in shaping, bidirectional runs, fallback fonts, grapheme-aware selections and Foil break policy. |
 | [Outline profile](letters.foil) | Pen positions, line breaking and vector instances for four bundled outline banks. |
-| [Session](core.mjs) | Calls the pin, retains plates and paint, passes the same uniforms to both drivers. |
+| [Session](core.mjs) | Calls the pin, retains plates and paint, and prepares shader uniforms. |
 | [Browser](browser/host.mjs) | Pointer and keyboard transport, accessibility mirror, audio, Canvas 2D, WebGPU and WebGL 2. |
-| [SDL](sdl/host.mjs) | Node hosts the same WASM evaluator. A [Node-API adapter](sdl/device.cpp) owns the window, event queue and SDL or GLES presenter. Skia fills the shared vector commands. |
+| [Linux](native/stage.hpp) | Drives the vector subset with native Enki and NoGraphicsAPI. |
 | [Application](../pelagic/dive.foil) | State, hit tests, input policy, navigation, typography, layout and effects. |
 
 `petafab-engine` is a version-1 Shrine source mount. It depends on [goo-paint](../goo-paint/README.md) and [geometry](../geometry/README.md). The separate `pelagic` mount depends on `petafab-engine`. These are source registrations. The web build exports a PLAN closure and copies the platform runtime separately. The handbook is a separate entry and the build includes only the selected entry's closure.
 
-The [retained two-field editor](../petafab-editor/README.md) and [Goobase](../petafab-goo/README.md) use the same stage entry and inspection API. The editor shares the Goo data model with the separate [Eden editor](../petafab/mount.json). The gallery uses its richer prepared scene profile with NoGraphicsAPI or the browser GPU renderer. SDL draws the vector profile with an optional full-screen shader pass.
+The [retained two-field editor](../petafab-editor/README.md) and [Goobase](../petafab-goo/README.md) use the same stage entry and inspection API. The editor shares the Goo data model with the separate [Eden editor](../petafab/mount.json). The gallery uses its richer prepared scene profile with NoGraphicsAPI or the browser GPU renderer.
 
 ## Mobile
 
@@ -146,14 +154,13 @@ The browser observes the CSS viewport and paints late layout changes before the 
 
 ## Platform status
 
-| Target | Exercised | Outstanding |
+| Target | Current path | Outstanding |
 | --- | --- | --- |
-| Chromium desktop | Real browser input, offline interaction after load, vector output, WebGPU device loss, WebGL 2 fallback | Firefox, Safari, screen reader review |
-| Mobile browser | Chromium emulation, touch, cancellation, portrait and landscape, narrow navigation, simulated insets and keyboard, Chromium IME events | Physical phones, platform keyboards and assistive technology |
-| Linux SDL | Offscreen Vulkan, GLES and software rendering, framebuffer readback, same pin at two sizes, device binding build | Physical SDL input and touch, accessibility, audio and link integration |
-| Native Android, iOS, macOS and Windows | No platform release tested here | Platform packages, window lifecycle, graphics drivers and device validation |
+| Chromium and Firefox | Counter input, resize, tickets, pixels and emulated touch | Safari and assistive technology |
+| Linux Wayland | Native vector stage | Expanded paint coverage, touch and IME |
+| Android, iOS, macOS and Windows | Browser target | Native vector host and physical device validation |
 
-The stock SDL launcher has no audio or browser link handler. The browser provides both. The opt-in [Unicode profile](../petafab-type/README.md) includes a finite set of fonts and monochrome emoji. See [the device matrix](../goo/PLATFORMS.md) for separate evidence from the editor and Explorer.
+The opt-in [Unicode profile](../petafab-type/README.md) includes a finite set of fonts and monochrome emoji. See [the device matrix](../goo/PLATFORMS.md) for separate evidence from the editor and Explorer.
 
 ## Testing
 
@@ -165,7 +172,7 @@ engine=extras/mounts/petafab-engine
 "$engine/check" unit
 "$engine/check" foil
 "$engine/check" --build studio guide browser
-"$engine/check" --build sdl type editor
+"$engine/check" --build portable type editor
 "$engine/check" --build gallery interaction
 "$engine/check" all
 ```
@@ -178,14 +185,193 @@ engine=extras/mounts/petafab-engine
 | studio | Starter and monitor builds, Playwright | Headless dispatch, real pointer capture, keyboard, cursor-only reuse, pause, resume and budget changes |
 | guide | Handbook build, Playwright | Sidebar, touch menu, article width, rotation and scroll |
 | browser | Pelagic build, Playwright | WebGL pixels, gestures, activation, keyboard, rotation and 3,001 positions |
-| sdl | Pelagic build, driver and Skia | Offscreen pixels, navigation and vector upload reuse |
-| type | Typography build, Playwright, optional SDL driver | Multilingual shaping, fallback, byte offsets, selection and rendering |
-| editor | Editor build, Playwright | Full Goo comparisons, moving targets, undo, IME, guarded selection edits and optional SDL readback |
+| portable | Starter and Playwright | Set `PETAFAB_BROWSERS=chromium,firefox` for cross-engine input, resize and render checks. |
+| type | Typography build, Playwright | Multilingual shaping, fallback, byte offsets, selection and rendering |
+| editor | Editor build, Playwright | Full Goo comparisons, moving targets, undo, IME, guarded selection edits |
 | gallery | Goobase build | Enki pin graph, catalog coverage, inspector pickers, Foil component regressions, retained filters, editors, overlays and tables |
 | interaction | Goobase build, Playwright | Reflected actions, worker startup fallback, renderer handoff, pointer, selection and navigation |
 
-Override build and driver paths with `STARTER_SITE`, `PERF_SITE`, `DOCS_SITE`, `PELAGIC_SITE`, `TYPE_SITE`, `EDITOR_SITE`, `GOO_WASM_SITE` and `GOO_SDL_DRIVER`. Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. The runner starts isolated servers on ephemeral loopback ports and stops them after each group. It reports individual failures and exits nonzero if any fail.
+Override build and driver paths with `STARTER_SITE`, `PERF_SITE`, `DOCS_SITE`, `PELAGIC_SITE`, `TYPE_SITE`, `EDITOR_SITE`, `GOO_WASM_SITE`. Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. The runner starts isolated servers on ephemeral loopback ports and stops them after each group. It reports individual failures and exits nonzero if any fail.
 
 The registry check verifies module ownership, root order, local documentation links, Eden browser assets and test registration. Run `x/eden-foil-test` separately for the [native publication path](#shrine-publication). The [Foil group](DEVELOPING.md#choose-the-smallest-useful-test) runs named cases before export. The gallery and interaction groups use the deployed pin.
 
 Set `GOO_SCREENSHOTS=.check/goobase-shots` when running `check interaction` to [capture each route](../goo/wasm/test-gallery-visual.mjs) at desktop and phone widths. Set `PETAFAB_TEST_WEBGPU=1` to require WebGPU loss recovery and compare WebGPU and WebGL 2 pixels. See [Goo](../goo/README.md) for the compiler and differential suites.
+
+### Native iOS Simulator
+
+Package the same exported vector site as a UIKit application with the
+[Apple toolchain](#apple-offscreen-probe) below. Use the directory containing
+`site.pin.json` and `assets/paths.json`. For an existing, booted Tomacco phone
+named `mondoprobe`, run from the Shrine root
+
+```sh
+extras/mounts/petafab-engine/native/build-metal app .check/ios-app "$site"
+tomaccoctl call ios.sim.install_app "$(jq -nc --arg path "$PWD/.check/ios-app/Mondo.app" \
+    '{device:"sim:mondoprobe",path:$path,bundle_id:"org.axsys.mondo"}')" --wait
+```
+
+[UIKit](native/uikit.mm) delivers contacts in safe-area points. Stages can
+request [multiple pointers](DEVICES.md#multiple-pointers) at mount time.
+Foil owns hit testing, scrolling and navigation. MetalKit requests a drawable
+when the stage changes, using the [shared atlas encoder](native/atlas-metal.hpp)
+at display resolution. Only the offscreen probe waits for readback.
+This target builds a simulator app. Signing and physical iPhone deployment
+are separate.
+
+#### Goobase on the same phone
+
+Use the [native gallery package](../goo/README.md#build-the-native-workspace)
+containing `gallery.p6`, its root, matching generated headers, `paints.slang`,
+fonts and images.
+Set `PETAFAB_ROOT` to the renderer checkout with the SDL-independent
+`shrine/scene_items.hpp`. The two apps have separate bundle IDs.
+
+```sh
+extras/mounts/petafab-engine/native/build-metal gallery .check/ios-app .check/goo-host
+tomaccoctl call ios.sim.install_app "$(jq -nc --arg path "$PWD/.check/ios-app/Goobase.app" \
+    '{device:"sim:mondoprobe",path:$path,bundle_id:"org.axsys.goobase"}')" --wait
+```
+
+[Goobase](native/goobase.hpp) opens the compiled Foil gallery in Enki and
+uses the same retained frames, bindings and hit targets as the desktop driver.
+[UIKit](native/gallery-view.hpp) supplies device samples, scroll momentum
+and text entry. The [Foil gesture kernel](gesture_input.foil) owns capture,
+tap recognition, scroll direction and cancellation for each contact.
+
+The [gallery text stage](../petafab-goo/fonts.foil) publishes Goo's faces
+through [`typeset/mount`](../petafab-type/text.foil). Prepared lines keep
+their baselines. Raw multiline fields use the same Foil break function as
+the Type and Editor mounts. The [shared shaper](native/typography.hpp)
+retains the font sources, glyphs and UTF-8 stops together. The Apple
+provider uses Core Text. Code font requests fall back to the bundled
+monospace face. UIKit still handles the active field's native input.
+
+The native drivers use the [Foil placement rule](../goo/placement.foil)
+to choose cached coverage below 24 logical points and Slug for larger type
+or magnification beyond 96 physical pixels. Add `goo_paint/bitmap` or
+`goo_paint/slug` to an item's property row to override it. Both paths
+consume the same positions. Only missing masks upload to the R8 array.
+In Goobase on Metal, Core Text shapes the run and supplies each glyph's
+outline once. The [Slang coverage pass](native/coverage.slang) uses the
+same Slug bands as direct drawing. A tile describes a destination rectangle,
+path transform, band mapping, first band and page. One workgroup fills
+each new tile including its gutter. Changing ink or position reuses the
+mask. A new pixel size reuses the outline and allocates a new tile.
+Pinned paths use this same policy and coverage pass. The published outline
+index identifies the shape across pages, independently of font glyph IDs.
+Paths too large for a page go straight to Slug without evicting other tiles.
+
+Mesh bindings use [viewport/local](../geometry/viewport.foil) on a host
+without the actor service. The opening job publishes a private Enki session
+to the main queue. A detached view ignores its completion. Slang prepares
+picking and camera transforms on the CPU and renders the indexed color and
+depth pass on Metal. Pass any number of packed `NAME.mesh` files after the gallery
+package to include them in the bundle. For example, after running
+[`petafab-sculpt --pack`](../goo/README.md) with key `bunny`, use
+`native/build-metal gallery OUT PACKAGE .check/goo-sculpt/bunny.mesh`.
+A fresh output includes only the named packs. Procedural terrain needs
+none. See [provider resolution](../goo/README.md#resolve-service-dependencies). This fallback
+does not provide remote actor sharing, the memory observer, live shader
+compilation or file export.
+
+For a physical iPhone use `native/build-metal gallery-device OUT PACKAGE
+[ASSET.mesh|MAP.rgba ...]` with the same inputs. It produces an unsigned
+ARM64 `OUT/Goobase.app` for iOS 27.0 or newer. Sign with a development
+profile covering the phone before installing. The simulator binary targets
+a different platform.
+
+Each window retains its indexed pipelines and the last successfully
+loaded immutable mesh up to 4 MiB. Each mount must still admit the asset.
+Views share geometry within a binding and keep separate camera poses,
+color and depth targets. Mesh patches, indexed draws and the enclosing
+Goo frame run in order on one command buffer. Editable sessions stay
+local to their binding.
+
+The same `bunny.mesh` supplies Bunny Market and Field Journal. Those views
+use the normals in the file and the [Foil model shader](../geometry/stl.foil).
+Orbit and finish changes update draw parameters. For Materials, pass the
+packed `NAME.rgba` files from [petafab-materials](../goo/bin/petafab-materials)
+alongside the mesh. The build copies only explicitly named material packs.
+Effects uses the published paint library on the button and both glyph paths.
+Glass samples a snapshot taken just before the glass draw.
+
+Run `native/build-metal bench-sim OUT PACKAGE` or `bench-mac` with the same
+package used for the app. Both produce `gallery-bench`. On the target, run
+`gallery-bench Goobase.app routes.txt 48` with one route per line, such as
+`component/button` or `studio`. Each mode starts with a fresh cache.
+Frames −2 and −1 are warmup. Rows marked `redraw` have no scroll range.
+After the initial five-point capture, each measured scroll sends a contact
+move through Foil and verifies the resulting offset. Timings include
+the wait for Metal completion and exclude page initialization and display
+presentation. Set `GOO_GEOMETRY` to the directory containing matching
+`local.h` and `indexed-args.h` to reuse a previous kernel export.
+
+Set `GOO_TRACE_METAL=1` to append commit time, GPU duration, quad count,
+draw run count, new path bytes, allocated path bank bytes, uploaded and
+resident image bytes, geometry upload bytes, scene draws, indexed pipeline
+builds, page initialization time and indexed pipeline preparation time to
+the CSV. Frame −2 records the
+first draw. Its separate `mount` column includes synchronous resource
+opening in the benchmark. The `pipeline` column is part of paint.
+UIKit prepares the mesh and its pipeline together on the loading queue.
+`tiles` counts newly rasterized masks. Times are microseconds. Commit is part of
+`encode`. The GPU interval can overlap commit and the completion wait, so
+do not add it to the frame total. A GPU duration of −1 means the driver
+didn't report valid timestamps.
+
+The Apple atlas uses a 4.25 MiB private path bank and a 2 MiB R8 array
+when masks are needed. One Metal queue orders path copies, coverage writes
+and draws across resets. Only appended bands and curves are copied.
+Three staging slots hold quads, tile descriptors and new path data. A slot
+is reused after its command buffer finishes. If all three are busy, Metal
+retains a temporary set for that submission.
+
+The [Metal image bank](native/image-metal.hpp) reads immutable bundle images
+directly into staging buffers and copies them before drawing in the same
+command buffer. Revisiting a page repeats Foil admission but reuses resident
+pixels by bundle path. Each atlas caches up to 128 textures or 16 MiB of
+RGBA pixels, evicting the least recently used first. Active pages and
+in-flight draws can keep evicted textures alive until their last use.
+
+For a focused check, put `market`, `journal`, `effects` and `materials` in the
+routes file. Run with `GOO_VERIFY_RENDER=1` to print mounted provider reports
+and fail on unserved rendering requirements. This checks the initial view
+under each glyph policy. Actor observation is independent of rendering.
+
+Set `GOO_RESIDENT=1` to measure navigation with one automatic renderer.
+For example, use `market`, `journal`, `market` in that order. Trace the
+first draw on each visit. Only the first should build a pipeline and
+upload mesh bytes. Moving the camera can cause another scene render
+without changing the geometry. Leave this option unset for cold tests.
+
+### Apple offscreen probe
+
+[build-metal](native/build-metal) cross-compiles an ARM64 command-line probe on Linux
+with Tomacco's Darwin SDK, Clang, Slang, nlohmann/json and FreeType headers.
+Set `SLANGC` if `slangc` is outside PATH. As on Linux, use `PETAFAB_ROOT`
+for an existing NoGraphicsAPI checkout and `ENKI_ROOT` to override the lock.
+Enki's Makefile generates its P6 headers with Python. Set `ENKI_GENERATED`
+to an existing matching generated directory to reuse them.
+
+```sh
+native=extras/mounts/petafab-engine/native
+"$native/build-metal" sim .check/ios
+"$native/build-metal" mac .check/mac
+```
+
+Keep the two Metal files together with a site directory containing
+`site.pin.json` and `assets/paths.json`. On macOS, from that folder, run
+`./mount site 1280x800 key=ArrowRight 390x760` for the handbook.
+For an x86Sim launch job place the files and site under `$HOME/mondo`
+inside a dedicated guest. Enable Metal for the executable name with
+`X86SIM_METAL=mount`. Pass the same arguments to the ARM64 simulator binary.
+Each event writes a numbered, tightly packed RGBA8 file starting at `frame-0.rgba`.
+Use `site=DIR` followed by a size to switch pins. Only run trusted mounts.
+
+The [adapter](native/metal.mm) uses the same FoilStage, Paint, Slug and atlas
+shader as Linux. It selects the indexed shader layout because the simulator
+rejects nested Metal argument buffers. Enki's portable C sources compile to
+Mach-O with the native session ABI. The simulator build masks PLAN pointer
+tags before calls into host memory routines. It requires no browser runtime.
+The probe waits for each IOSurface readback. It tests vector paint and stage
+events, without UIKit, physical presentation or real-time pacing.

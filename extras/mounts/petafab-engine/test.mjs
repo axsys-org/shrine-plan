@@ -45,6 +45,37 @@ assert.deepEqual(submission(state,[{x:10,y:70}],800,900,750).uniforms,
 assert.throws(()=>submission(state,[],1,1,0),/Unknown texture/);
 a.close();a.close();b.close();assert.equal(closed,2);
 assert.throws(()=>a.dispatch({op:'key'},8),/closed/);
+// Resolve before init, retry a missing service, and keep inventory out of each frame.
+const ops=[];
+const portable=createStage({
+    entry:'test/program',
+    query(token,op,x,y,key) {
+        if(op==='@surface') return [];
+        ops.push(op);
+        if(op==='manifest') return {engine:1,inlinePlates:true,provision:true};
+        if(op==='providers') {
+            const ready=key==='/io/render/canvas|/io/text/shape/hb';
+            return {ready,missing:ready?[]:['/io/text/shape'],bindings:[]};
+        }
+        return {token:'ok'};
+    },
+    close(){}
+});
+assert.throws(()=>portable.resize(10,10,1),/\/io\/text\/shape/);
+assert.equal(portable.state,undefined);
+assert.throws(()=>portable.provision(['/a|/b']),/address/);
+portable.setTypography({address:'/io/text/shape/hb'});
+portable.provision(['/io/render/canvas']).bindings.push('outside');
+portable.resize(10,10,2);
+portable.dispatch({op:'move'},3);
+portable.resize(20,10,4);
+assert.deepEqual(ops,['manifest','providers','providers','init','move','resize']);
+assert.deepEqual(portable.describe().providers,['/io/render/canvas','/io/text/shape/hb']);
+assert.deepEqual(portable.describe().capabilities,[{binding:'test/program',contract:'mount',status:'active',
+    ready:true,missing:[],bindings:[]}]);
+assert.throws(()=>portable.setTypography({}),/mounted/);
+assert.throws(()=>portable.provision([]),/mounted/);
+portable.close();
 // A resize can update just one plate. The second slot and display list survive.
 const inline=createStage({
     call(token,op) {

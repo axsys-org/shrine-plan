@@ -1,11 +1,18 @@
 ~~ next
 -* '/geometry/scene
+-* '/goo_app/shader
 
  ' One pass can publish several attachments. Only publication uses names.
  ' Parameter ports and sampled-image ports share derived's invalidation.
  + passes
    + pass
      @ shader=nat outputs=row[path] images=row[path] parameters=row[path]
+   + effect
+     @ stage=passes/pass expression=str
+   + arms
+     \ effects=row[passes/effect]
+     ^ row[goo_shader/arm]
+     | effects.map(\ e=passes/effect (goo_shader/arm e.stage.shader e.expression))
    + describe
      \ p=passes/pass
      ^ str
@@ -13,7 +20,7 @@
    + draw
      @ shader=nat outputs=row[nat] images=row[nat] parameters=row[nat]
    + binding
-     @ draw=passes/draw reads=list[derived/port]
+     @ draw=passes/draw reads=list[derived/port] pipeline=nat
    + graph
      @ definition=derived/definition stages=row[passes/binding]
    ' Derived already assigns inputs first, then each producer's attachments.
@@ -37,6 +44,23 @@
    + bind
      \ inputs=row[path] stages=row[passes/pass]
      ^ maybe[passes/graph]
+     | passes/link inputs stages (\ p=passes/pass (./some p.shader))
+   ' Several operations can share a live shader. Resolve each call against
+   ' exactly one pipeline at publication, independently of its wiring.
+   + resolve
+     \ pipelines=row[row[passes/pass]] p=passes/pass
+     ^ maybe[nat]
+     =   matches
+       \ spec=passes/pass
+       | and (eq p.shader spec.shader)
+         (and (eq p.outputs.len spec.outputs.len)
+           (and (eq p.images.len spec.images.len) (eq p.parameters.len spec.parameters.len)))
+     = hits (row/range 0 pipelines.len).filter(\ i=nat pipelines.at(i).any(matches))
+     ? (ne hits.len 1) ./none
+     | ./some hits.at(0)
+   + link
+     \ inputs=row[path] stages=row[passes/pass] resolve={\ passes/pass ^ maybe[nat]}
+     ^ maybe[passes/graph]
      ? (not stages.len) ./none
      = names stages.map(\ p=passes/pass p.outputs)
      < d=_ (derived/definition/bind ([inputs].weld(names)))
@@ -46,6 +70,7 @@
      = p=passes/pass stages.at(i)
        end (add base p.outputs.len)
      ? (not p.outputs.len) ./none
+     < pipeline=_ (resolve p)
      < images=_ p.images.stream.traverse_maybe((passes/surface d))
      < args=_ p.parameters.stream.traverse_maybe(\ k=path d.keys.offsets.get(k))
      = src=row[nat] images.row
@@ -54,7 +79,7 @@
      = draw (passes/draw p.shader (row/range base end) src params)
        images_in=row[derived/port] src.map(\ j=nat d.ports.at((add inputs.len j)))
        reads images_in.weld(params.map(\ j=nat d.ports.at(j)))
-     | _ i.inc end out.snoc((passes/binding draw reads.stream))
+     | _ i.inc end out.snoc((passes/binding draw reads.stream pipeline))
    + prepare
      \ g=passes/graph scope=derived/scope values=row[nat]
      ^ maybe[derived/frame[row[passes/draw]]]
@@ -77,7 +102,7 @@
          ? (and scope.clock (not changed)) jobs
          | (row/range 1 g.stages.len.inc).fold jobs
          \ todo=_ id=nat
-         = dirty (get_bit g.stages.at(id.dec).draw.shader changed)
+         = dirty (get_bit g.stages.at(id.dec).pipeline changed)
          ? (and scope.clock (not dirty)) todo
          | todo.put(id ./invalidate)
      | derived/run[row[a]] scope row[a]/empty initial

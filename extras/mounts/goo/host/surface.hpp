@@ -125,6 +125,10 @@ struct Live : Peer {
             auto doc = describe(s);
             if (gallery && gallery->story == "catalog")
                 doc["devices"] = project(stage(vm, gallery->token, "project", "devices", "", gallery->deviceSample()));
+            if (gallery) {
+                doc["providers"] = gallery->providers;
+                doc["capabilities"] = gallery->capabilities;
+            }
             if (gallery && !gallery->fullProjection) {
                 doc["dependencies"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "inspect"));
                 doc["projection"] = project(stage(vm, gallery->token, "@dependencies", "", "", "", "", "", "", "projection"));

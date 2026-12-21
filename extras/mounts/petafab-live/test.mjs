@@ -66,6 +66,9 @@ try {
     assert.match(await evaluate(record),/entry = "editor\/program"/);
     assert.equal(await evaluate('(surface/discover eden)'),list);
     const editor='(surface/open "editor/program")';
+    assert.match(await evaluate('(surface/providers '+editor+')'),/\/io\/text\/shape\/harfbuzz/);
+    assert.equal(await evaluate('(surface/capabilities '+editor+').at(0).providers.at(0).selected'),
+        '"/io/text/shape/harfbuzz"');
     const inspect=path=>'(surface/inspect '+editor+' '+path+' 0)';
     const pin=await evaluate('(surface/text "pin" '+editor+')');
     assert.equal(await evaluate(record+".pin"),pin);
@@ -127,23 +130,7 @@ try {
     assert.equal(await second.frame('app').locator('#lower').inputValue(),'answer');
     assert.equal(await evaluate('(surface/invoke (surface/action '+editor+' "lower" "activate") "")'),'200');
     assert.equal(await second.frame('app').locator('#lower').inputValue(),'answer');
-    if(process.env.GOO_SDL_DRIVER) {
-        await disconnect(second,"editor/program");
-        const native=run(process.execPath,[join(engine,'sdl/run.mjs'),site,'--driver',process.env.GOO_SDL_DRIVER],
-            {SDL_VIDEODRIVER:'offscreen',PETAFAB_LIVE:url});
-        const [backend]=await native.until(/Paired SDL window editor\/program/);
-        console.log('SDL offscreen',backend.trim());
-        const inventory=await evaluate('(surface/discover eden)');
-        assert.equal(inventory.match(/editor\/program/g)?.length,1);
-        assert.equal(await evaluate('(surface/invoke (surface/action '+editor+' "lower" "activate") "")'),'200');
-        assert.match(await evaluate(capture),/id = "lower"/);
-        assert.equal(await evaluate('(surface/replace eden "Ω")'),'200');
-        assert.match(await evaluate(read),/Ω/);
-        assert.equal(await evaluate('(surface/replace eden "REPLAY")'),'409');
-        await studio.stop();
-        await native.until(/Detached SDL window editor\/program/);
-        assert.equal(native.child.exitCode,null);
-    }
+    await disconnect(second,'editor/program');
     assert.deepEqual(errors,[]);
     repl.child.stdin.end();
     assert.deepEqual(await Promise.race([repl.ended,new Promise((_,reject)=>setTimeout(()=>reject(Error('EOF did not shut down')),5000).unref())]),[0,null]);

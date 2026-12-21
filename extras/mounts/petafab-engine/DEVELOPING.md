@@ -27,9 +27,15 @@ in a disposable preview. The original site stays unchanged.
 | `pelagic` | [Combine gestures, animation and shaders](../pelagic/README.md) |
 | `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/README.md#reduce-a-grove-record) |
 
-For the native gallery, `"$dev" --native --page journal` opens Field Journal.
-`"$dev" --native --paint-repl` opens the [Aurora shader editor](../goo/README.md#edit-aurora-live).
-Use `"$dev" --native --help` for all gallery options.
+For the native gallery, use the [Goobase launcher](../goo/bin/petafab-gallery).
+
+```sh
+gallery=extras/mounts/goo/bin/petafab-gallery
+"$gallery" --page journal
+"$gallery" --paint-repl
+```
+
+The first command opens Field Journal. The second opens the [Aurora shader editor](../goo/README.md#edit-aurora-live). Use `"$gallery" --help` for all gallery options.
 
 ### Create an application
 
@@ -57,13 +63,10 @@ Try one activation at the prompt. This returns the new token `"1|"`.
 (grove_dev/text (grove_dev/field "token" (sketch_book/program "" "activate" "0" "0" "add" "1" "360" "640" "")))
 ```
 
-To inspect a running window, start `"$dev" --live sketch-book` and follow
+For a browser preview with Eden inspection, run `"$dev" --live sketch-book` and follow
 the printed [pairing instructions](../petafab-live/README.md#select-and-replace).
 
-With the [SDL dependencies](README.md#sdl-desktop-shell), `"$dev" --native sketch-book`
-opens a desktop window running the same WASM pin under Node. Pass an existing
-site directory to skip packaging. The native Goobase gallery uses NoGraphicsAPI
-and its own native Enki host via `"$dev" --native --page journal`.
+For [native Linux](README.md#native-linux), run `"$dev" --native sketch-book` or reuse the same pin with `"$dev" --native .check/sketch-book`.
 
 ### Choose a mount
 
@@ -121,8 +124,8 @@ Compare a retained update with full preparation before measuring it.
 - **Static sites** use Bash, jq, GNU coreutils and Nix with access to the locked Enki sources. The first build may need the network. [compile-pin](../goo/wasm/compile-pin) uses native Wisp and the WASM interpreter from the same lock. [export-pin](../goo/host/export-pin) stages the declared dependencies, [Wisp](../goo/host/export.rvr) compiles the selected entry and [pack](../goo/host/pack.c) encodes it directly from the Enki store. Work directories live under `.check`. A finished site needs an HTTP server with correct module and WASM MIME types.
 - **Eden** can use a matching native Wisp supplied via `WISP` and the checked-in browser interpreter. It needs neither Node nor Python for the handbook server. The integration client uses Node.
 - **Browser tests** need Playwright and Chromium. For a private install, use the commands below. With an existing browser set `CHROMIUM` to its executable. `PLAYWRIGHT_PACKAGE` can point at an absolute package directory.
-- **SDL** needs [the desktop dependencies](README.md#sdl-desktop-shell). If headers are separate, set `NODE_HEADERS` to the directory that contains `node_api.h`. The Skia package must resolve from [sdl/host.mjs](sdl/host.mjs). The engine runs the same exported WASM pin under Node.
-- **Editor and type** use npm to install the [locked shaping and font packages](../petafab-type/package-lock.json) with install scripts disabled. The default outline profile skips this step.
+- **[Native Linux](README.md#native-linux)** needs a Wayland session and a GPU meeting NoGraphicsAPI's Vulkan requirements. Run `extras/mounts/goo/host/renderer --fetch` to obtain the pinned renderer, or set `PETAFAB_ROOT` to your checkout. The [build](native/build) uses Nix, CMake, a C++20 compiler, Slang and SPIR-V tools. Install the [development dependencies](native/CMakeLists.txt) for Vulkan, FreeType, nlohmann_json, pkg-config, Wayland client, cursor, scanner, protocols and xkbcommon.
+- **Native text** requires HarfBuzz 7+ and ICU (`icu-uc`) on Linux or Core Text on Apple. Nix fetches the [locked fonts](../petafab-type/fonts.nix) for Type and Editor. Set `PETAFAB_FONTS` to an existing site containing `assets/type` for offline packaging. Browser builds use npm with install scripts disabled. The default outline profile skips the extra fonts.
 - **Goobase comparison suites** use the prepared Goo profile of the stage. Rebuilding the gallery additionally requires the shader toolchain described in [Goo](../goo/README.md#run-goobase-from-foil). Set `SLANGC` if the compiler is outside PATH and the adjacent NoGraphicsAPI build.
 
 ```sh
@@ -135,7 +138,7 @@ export PLAYWRIGHT_PACKAGE="$PWD/.check/petafab-tools/node_modules/playwright"
 
 ## Choose the smallest useful test
 
-Run `extras/mounts/petafab-engine/check foil` for a fresh native Wisp evaluation of the registered Foil cases. The command uses `WISP` when set, otherwise the Enki lock. It shares mount staging with static export and calls Shrine's `foil-test-runner`. It does not need a browser, SDL, Python, installed fonts or a deployed site. For a single suite use `FOIL_MOUNT=petafab-editor extras/mounts/goo/wasm/compile-pin --test petafab_editor/tests`.
+Run `extras/mounts/petafab-engine/check foil` for a fresh native Wisp evaluation of the registered Foil cases. The command uses `WISP` when set, otherwise the Enki lock. It shares mount staging with static export and calls Shrine's `foil-test-runner`. It does not need a browser, Python, installed fonts or a deployed site. For a single suite use `FOIL_MOUNT=petafab-editor extras/mounts/goo/wasm/compile-pin --test petafab_editor/tests`.
 
 | What could break | Where to check it |
 | --- | --- |
@@ -197,21 +200,25 @@ If only the web driver changed, `extras/mounts/petafab-engine/install-web .check
 
 ## Follow a frame
 
+On [Linux](native/main.cpp), [Wayland](native/window.hpp) sends input to the [Enki stage](native/stage.hpp). The [paint traversal](native/paint.hpp) turns the retained list into quads, reusing the Slug outlines uploaded at startup. NoGraphicsAPI submits a draw for a nonempty frame and waits for the previous use of a frame slot before writing it again.
+
+The browser follows the same Foil event contract.
+
 1. [Boot](browser/boot.mjs) loads the pin and WASM interpreter in parallel. Each stage owns its program. Open another instance for another independent session.
 2. [The host](browser/host.mjs) loads the manifest's paths and textures and calls `resize`. The first resize produces `init`. Applications can return plate replacements inline or supply a complete `layout` before each resize.
 3. [The device bridge](browser/devices.mjs) sends logical coordinates, modifiers and device details. The application handles the sample synchronously. Apply capture, input consumption and single-use effects to that event. Only the last token, retained items, controls, runs and plates cross the next dispatch.
 4. A request for `tick` schedules a Foil clock sample. A shader can keep drawing with `animate` while reusing the vector surface. A clean vector-only hover needs no new browser draw. After invalidation the host repaints the retained list.
 5. [The vector layer](vector.mjs) traverses paint in order. The shader runs behind the vectors. Browser size changes and the next paint share one callback so a cleared canvas is never deliberately exposed between them.
-6. Call `close()` when disposing a host. Browser listeners, outstanding animation work, audio, GPU objects and the PLAN program share this lifetime. SDL owns one active window per Node environment.
+6. Call `close()` when disposing a host. Browser listeners, outstanding animation work, audio, GPU objects and the PLAN program share this lifetime.
 
 ## Extend a driver
 
 | Change | Update together | Regression to keep |
 | --- | --- | --- |
-| Device sample | [Foil event](stage.foil), [string encoding](core.mjs), [browser](browser/devices.mjs), [SDL](sdl/device.cpp) | Exact encoding, pointer identity, cancellation, touch and keyboard |
-| Vector primitive | [Foil paint helpers](stage.foil), [shared traversal](vector.mjs), [contract](API.md) | A browser pixel and an offscreen SDL capture at two sizes |
+| Device sample | [Foil event](stage.foil), [browser encoding](core.mjs), [browser events](browser/devices.mjs), [Wayland](native/window.hpp) | Exact encoding, pointer identity, cancellation, touch and keyboard |
+| Vector primitive | [Foil paint helpers](stage.foil), [browser](vector.mjs), [Linux](native/paint.hpp), [contract](API.md) | Check pixels at two sizes in each supported driver |
 | Typeface | [Metrics](letters.foil), [outlines](assets/paths.json), licenses | Advance and outline indices, line breaks and translated offsets |
-| Shader uniform | [Packet](core.mjs), [WebGL](browser/gpu.mjs), [GLES](sdl/device.cpp) | Physical size, sampler indices, fallback and reduced motion |
+| Shader uniform | [Packet](core.mjs), [WebGL](browser/gpu.mjs) | Physical size, sampler indices, fallback and reduced motion |
 | Browser module | [Static installer](install-web), flat asset alias and [Eden manifest](mount.json) | `check unit` followed by `x/eden-foil-test` |
 | Observer or benchmark | [Stage](core.mjs), [sampler](../petafab-perf/meter.mjs), [timing probe](bench-resize.mjs) | Deterministic clock, idle, coalesced inputs and no self-sampling |
 

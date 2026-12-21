@@ -25,9 +25,9 @@ Open [Pelagic](http://127.0.0.1:8770/). Scroll, swipe or drag the depth scale. P
 
 Every call passes nine strings in order, `token, op, x, y, key, timeMs, width, height, flags`. Start with an empty token. Request `manifest` once, `layout` on viewport changes and `init` for the first frame. Feed the returned token into each subsequent event. Send `clock` while the reply requests ticks. Coordinates are CSS pixels. For wheel events the two axes carry the positive and negative parts of the vertical delta, and key carries the delta mode. See the [device flags and stage contract](../petafab-engine/API.md).
 
-## SDL and mobile
+## Desktop and mobile
 
-See the [engine quickstart](../petafab-engine/README.md#sdl-desktop-shell) to run the same build with SDL or capture it headlessly. The SDL shell currently handles rendering and input. Sound and external links are browser features. The phone browser view has touch and orientation tests. A physical iOS or Android installation has not been verified.
+Open the served site in a browser. Pelagic uses WebGL 2 when available and displays a still image otherwise. The [native Linux stage](../petafab-engine/README.md#native-linux) currently handles vector applications only.
 
 ## Verify
 

@@ -74,7 +74,7 @@ typedef struct PinSession {
     pl_heap *heap;
     pl_thread *thread;
     pl_val root_pin, entry;
-#ifndef ENKI_WASM
+#if !defined(ENKI_WASM) || defined(GOO_NATIVE_SESSION)
     pl_val document;
 #endif
     size_t base;
@@ -104,7 +104,7 @@ static void goo_close(PinSession *s) {
     s->heap = NULL;
     s->store = NULL;
     s->entry = s->root_pin = 0;
-#ifndef ENKI_WASM
+#if !defined(ENKI_WASM) || defined(GOO_NATIVE_SESSION)
     s->document = 0;
 #endif
     free(s->out);
@@ -231,7 +231,7 @@ static int pin_run(PinSession *s, size_t base) {
     return pin_apply(s, s->entry, base);
 }
 
-#ifndef ENKI_WASM
+#if !defined(ENKI_WASM) || defined(GOO_NATIVE_SESSION)
 PinSession *goo_create(void) { return calloc(1, sizeof(PinSession)); }
 
 void goo_destroy(PinSession *s) {

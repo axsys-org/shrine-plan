@@ -9,10 +9,10 @@ usage() {
     echo 'usage: dev --new NAME | --list
        dev [--live] [MOUNT|SITE_DIRECTORY] [PORT]
        dev --build MOUNT OUTPUT
+       dev --package linux MOUNT_OR_SITE OUTPUT
        dev --inspect SITE_OR_PIN [OTHER_SITE_OR_PIN]
        dev --repl MOUNT
-       dev --native MOUNT|SITE_DIRECTORY [--capture PNG] [--perf]
-       dev --native [gallery options]'
+       dev --native [MOUNT|SITE_DIRECTORY]'
 }
 # Preserve the original short names. All other mounts use their own name.
 resolve() {
@@ -61,33 +61,55 @@ case ${1-} in
     --repl)
         [[ $# == 2 ]] || { usage >&2; exit 2; }
         exec "$root/x/eden-foil" --mount "$(resolve "$2")" --repl ;;
+    --package)
+        [[ $# == 4 && $2 == linux && -n $4 ]] || { usage >&2; exit 2; }
+        out=$4
+        set -- "$3"
+        mode=bundle ;;
     --native)
         shift
-        case ${1-} in
-            ''|-*) exec "$mounts/goo/bin/petafab-gallery" "$@" ;;
-            gallery|petafab-goo) shift; exec "$mounts/goo/bin/petafab-gallery" "$@" ;;
-        esac
-        mode=sdl ;;
+        [[ $# -le 1 && ${1-} != -* ]] || { usage >&2; exit 2; }
+        mode=window ;;
     --live) shift; mode=live ;;
 esac
-if [[ $mode != sdl && $# -gt 2 ]]; then usage; exit 2; fi
+if [[ $# -gt 2 ]]; then usage; exit 2; fi
 mkdir -p "$root/.check"
 work=$(mktemp -d "$root/.check/petafab-preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 app="$work/site"
+if [[ $mode == window || $mode == bundle ]]; then
+    [[ $(uname -s) == Linux ]] || { echo "The native surface driver requires Linux Wayland." >&2; exit 2; }
+    if [[ $# -gt 0 && -f $1/site.pin.json ]]; then
+        app=$(cd -- "$1" && pwd)
+    else
+        mount=$(resolve "${1:-starter}")
+        [[ $mount != petafab-goo ]] || { echo 'The gallery has a separate goo/bin/petafab-gallery launcher.' >&2; exit 2; }
+        "$here/build" --native "$mount" "$app"
+    fi
+    driver=$root/.check/petafab-linux
+    "$here/native/build" "$driver"
+    if [[ $mode == window ]]; then
+        PL_HEAP_HUGE=${PL_HEAP_HUGE:-0} "$driver/petafab" "$app"
+    else
+        # Whitelist the native payload even when packaging an existing web export.
+        mkdir -p -- "$work/package/site/assets"
+        install -m755 "$driver/petafab" "$work/package/"
+        install -m644 "$driver/"{vertex.shader,fragment.shader,LICENSE-SLUG} "$work/package/"
+        install -m644 "$app/site.pin.json" "$work/package/site/"
+        install -m644 "$app/assets/paths.json" "$here/assets/"{Enki-LICENSE.txt,InstrumentSerif-OFL.txt} \
+            "$mounts/goo/fonts/"{Inter-OFL.txt,RobotoMono-OFL.txt} "$work/package/site/assets/"
+        "$mounts/petafab-type/copy-fonts" "$app" "$work/package/site"
+        mkdir -p -- "$(dirname -- "$out")"
+        [[ ! -e $out ]] || { echo 'Choose a fresh output directory' >&2; exit 1; }
+        mv -T -- "$work/package" "$out"
+        echo "Run: $out/petafab $out/site"
+    fi
+    exit
+fi
 if [[ $# -gt 0 && ( -f $1/site.pin.json || -f $1/wasm/checkbox.pin.json ) ]]; then
     app=$(cd -- "$1" && pwd)
 else
     package "${1:-starter}" "$app"
-fi
-if [[ $mode == sdl ]]; then
-    shift
-    driver=${GOO_SDL_DRIVER:-$root/.check/goo-sdl/goo-sdl.node}
-    if [[ -z ${GOO_SDL_DRIVER:-} && ( ! -s $driver || $here/sdl/device.cpp -nt $driver || $here/sdl/build -nt $driver ) ]]; then
-        "$here/sdl/build" "${driver%/*}"
-    fi
-    node "$here/sdl/run.mjs" "$app" --driver "$driver" "$@"
-    exit
 fi
 if [[ -z ${PERF_SITE:-} ]]; then
     PERF_SITE="$work/perf"

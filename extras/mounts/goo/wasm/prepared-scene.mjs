@@ -27,6 +27,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
     let viewport = {width:800,height:600};
     let source,scene,bindings,body,offset=0;
     let reducedMotion=false;
+    const capabilities=new Map();
     function deviceSample() {
         const now=new Date();
         const local=new Date(+now-now.getTimezoneOffset()*60000).toISOString().slice(0,19);
@@ -95,7 +96,18 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         }
         dirty.clear();
         let result=runtime.prepare(next,op,id,value);
-        if (result.capability) result=runtime.prepare(next,'device','',deviceSample());
+        if (result.page!==source?.page) capabilities.clear();
+        // This host has no live indexed viewport or actor observer. Image
+        // previews and ordinary device samples cannot fulfill those contracts.
+        for (let n=0; n<2 && result.capability; ++n) {
+            const {contract,binding,kind}=result.capability;
+            if (!contract) { result=runtime.prepare(next,'device','',deviceSample()); break; }
+            if (capabilities.get(binding)?.contract!==contract) {
+                const plan=runtime.project(runtime.stage.state.token,'providers',contract,'','','');
+                capabilities.set(binding,{...plan,binding,status:'missing'});
+            }
+            result=runtime.prepare(next,kind==='mesh'?'geometry':kind,binding,'unavailable');
+        }
         result=separatePanes(result);
         if (result.page!==source?.page) offset=0;
         viewport=next;
@@ -150,6 +162,8 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         const doc=reflection.describe(),token=runtime.stage?.state?.token;
         // The host clock can advance without changing a control's ticket.
         if (token?.startsWith('catalog:')) doc.devices=runtime.project(token,'devices','',deviceSample(),'','');
+        doc.providers=[];
+        doc.capabilities=Array.from(capabilities.values());
         return doc;
     }
     return {dispatch,fileChunks,geometry:input,describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};

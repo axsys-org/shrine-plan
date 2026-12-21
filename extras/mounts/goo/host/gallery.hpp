@@ -85,11 +85,17 @@ struct Node {
     Rect box() const { return {item.x, item.y, item.w, item.h}; }
 };
 
+#ifndef GOO_BUNDLE_ONLY
 #include "effects.hpp"
+#endif
 
 struct Gallery {
-    std::array<std::unique_ptr<SceneOutline>, emitted::goo_outlines::count> paths;
+    // Gallery items borrow this bank. Keep the generated pin identity
+    // separate from SceneOutline::first, which belongs to the GPU driver.
+    struct PinnedOutline : SceneOutline { unsigned index; };
+    std::array<std::unique_ptr<PinnedOutline>, emitted::goo_outlines::count> paths;
     PinSession *vm;
+#ifndef GOO_BUNDLE_ONLY
     Models& models;
     // Start the application executor once at mount, outside input dispatch.
     Export save{};
@@ -101,6 +107,7 @@ struct Gallery {
     string observerPage;
     unsigned seenReport = 0;
     std::unique_ptr<Profile> profile;
+#endif
     bool fullProjection = std::getenv("GOO_FULL_PROJECTION");
     string hovered;
     // One absolute translation over a Foil-declared interval. The next
@@ -146,8 +153,14 @@ struct Gallery {
     unordered_map<string, Binding> bindings;
     std::ofstream trace;
     bool viewportOnly = false;
+#ifdef GOO_BUNDLE_ONLY
+    std::function<string(const Json&)> mesh;
+    Gallery(PinSession *vm, const char *route) : vm(vm) {
+        story = "catalog";
+#else
     Gallery(PinSession *vm, const char *route, Models& models) : vm(vm), models(models) {
         if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm, nullptr, placement::profile_symbols);
+#endif
         if (route) {
             page = route;
             compare = false; // The optional reference process follows the first window.
@@ -202,6 +215,9 @@ struct Gallery {
         const string flags = string("00000000|") + (bare ? "projection" : "binding") + "||0|0|0|0|0|0|1000|0|" + id;
         auto call = [&] { return stage(vm, token, op, "0", "0", value, std::to_string(1 + (ns() - start) / 1000000),
                                         std::to_string(width), std::to_string(height), flags); };
+#ifdef GOO_BUNDLE_ONLY
+        consume(call(), op, bare);
+#else
         Value result = profile ? profile->measure(call) : call();
         consume(result, op, bare);
         if (profile) {
@@ -210,6 +226,7 @@ struct Gallery {
             };
             profile->save(op, snapshot, 0, meta.value("page", string{}));
         }
+#endif
     }
     void consume(Value result, const string &op, bool bare) {
         require(goo_tag(result) == Object, "Expected a Foil scene");
@@ -237,12 +254,17 @@ struct Gallery {
         require(gotToken, "Missing Foil stage token");
         if (bare) return;
         if (changes) return applyChanges(Borrow{changes});
-        if (meta.empty() || next.at("page") != meta.at("page")) offset = 0;
+        if (meta.empty() || next.at("page") != meta.at("page")) {
+            offset = 0;
+            capabilities.clear();
+        }
         meta = std::move(next);
+#ifndef GOO_BUNDLE_ONLY
         if (mounted && meta.at("page") != meshPage) {
             mounted = nullptr;
             meshes.clear();
         }
+#endif
         const unsigned n = goo_count(items);
         require(n <= 8192, "Too many paint nodes");
         Value old = goo_previous(vm);
@@ -275,7 +297,8 @@ struct Gallery {
                     require(index <= paths.size(), "Unknown geometry pin");
                     auto &slot = paths[index - 1];
                     if (!slot) {
-                        slot = std::make_unique<SceneOutline>();
+                        slot = std::make_unique<PinnedOutline>();
+                        slot->index = index;
                         slot->ink = ~0u;
                         require(emitted::goo_outlines::load(index, slot->path), "Invalid geometry pin");
                     }
@@ -426,19 +449,71 @@ struct Gallery {
         return string("native|") + (access("/usr/bin/notify-send", X_OK) ? "false|" : "true|")
                + stamp + (reducedMotion ? "|true" : "|false");
     }
+    // Resolve a binding once per mount. The projection is a read-only Enki
+    // query. Only a host handler can actually perform the requested operation.
+    Json capabilities = Json::array();
+    vector<string> providers{
+#ifndef GOO_BUNDLE_ONLY
+#ifdef __APPLE__
+        "/io/geometry/indexed/metal",
+#else
+        "/io/geometry/indexed/vulkan",
+#endif
+        "/io/execution/shared", "/io/shaders/precompiled", "/io/assets/local", "/io/actors/observe/enki"
+#endif
+    };
+    bool resolve(const string &binding, const Json &request) {
+        auto it = request.find("contract");
+        if (it == request.end()) return true; // Ordinary device reads use the batched sample.
+        return provision(binding, str(*it)).at("ready").get<bool>();
+    }
+    Json &provision(const string &binding, const string &contract) {
+        for (auto &entry : capabilities)
+            if (entry["binding"] == binding && entry["contract"] == contract) return entry;
+        string inventory;
+        for (const auto &address : providers) {
+            if (!inventory.empty()) inventory += '|';
+            inventory += address;
+        }
+        auto report = project(stage(vm, token, "project", "providers", contract, inventory));
+        bool ready = report.at("ready").get<bool>();
+        report["binding"] = binding;
+        report["status"] = ready ? "resolved" : "missing";
+        if (!ready) fprintf(stderr,"Missing providers for %s (%s): %s\n",binding.c_str(),contract.c_str(),report.at("missing").dump().c_str());
+        capabilities.push_back(std::move(report));
+        return capabilities.back();
+    }
+    void geometry(const string &key, const string &value) {
+        for (auto &entry : capabilities)
+            if (entry["binding"] == key && entry.at("ready").get<bool>())
+                entry["status"] = value == "unavailable" ? "failed" : value == "loading" ? "loading" : "active";
+        prepare("geometry", key, value);
+    }
     void dispatch(string op, string id = "", string value = "") {
         if (!shift.pane.empty()) {
             if (op != "scroll" || id != shift.binding)
                 prepare("scroll", shift.binding, std::to_string(shift.position), true);
             shift = {};
         }
-        prepare(op, id, value);
+        if (op == "geometry") geometry(id, value);
+        else prepare(op, id, value);
         // An unavailable mesh can request a fallback attachment. All
         // ordinary device queries resolve together in one Foil transition.
         for (unsigned attempt = 0; attempt < 2 && meta.contains("capability"); ++attempt) {
             const auto &query = meta.at("capability");
             const string kind = query.value("kind", ""), binding = query.value("binding", "");
             if (binding.empty()) return;
+            if (!resolve(binding, query)) {
+                prepare(kind == "mesh" ? "geometry" : kind, binding, "unavailable");
+                continue;
+            }
+#ifdef GOO_BUNDLE_ONLY
+            if (kind == "memory") { prepare(kind, binding, "unavailable"); return; }
+            if (kind == "mesh") {
+                geometry(binding, mesh ? mesh(query) : "unavailable");
+                continue;
+            }
+#else
             if (kind == "memory") {
                 observerPage = meta.at("page");
                 const auto command = query.value("command", "");
@@ -454,9 +529,11 @@ struct Gallery {
                 meshPage = meta.at("page");
                 meshKey = binding;
                 mounted = slot.get();
-                prepare("geometry", binding, mounted->send(query.value("command", ""), integer(query.at("a")),
+                geometry(binding, mounted->send(query.value("command", ""), integer(query.at("a")),
                                                             integer(query.at("b")), query.value("query", false)));
-            } else {
+            } else
+#endif
+            {
                 prepare("device", "", deviceSample());
                 return;
             }
@@ -681,6 +758,9 @@ struct Gallery {
     void handle(const Json &e) {
         string op = e.at("type"), id = e.value("id", ""), value;
         if (op == "ready") {
+#ifdef GOO_BUNDLE_ONLY
+            if (e.contains("value")) dispatch("geometry",id,e.at("value").get<string>());
+#else
             models.poll();
             if (!observerPage.empty() && meta.at("page") == observerPage && seenReport != models.sequence) {
                 seenReport = models.sequence;
@@ -688,6 +768,7 @@ struct Gallery {
             }
             if (mounted && meta.at("page") == meshPage)
                 dispatch("geometry", meshKey, mounted->send());
+#endif
             return;
         }
         if (!hovered.empty() && (op == "scroll" || op == "key" || op == "activate"))
@@ -859,7 +940,9 @@ struct Gallery {
             row["retained"] = {{"calls", calls}, {"decoded", decoded}, {"reused", reused}, {"kept", kept}};
             trace << row.dump() << std::endl;
         }
+#ifndef GOO_BUNDLE_ONLY
         effects(files, save, e, out, token);
+#endif
         return out;
     }
 };

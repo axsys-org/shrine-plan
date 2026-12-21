@@ -11,6 +11,7 @@ const {openTypography}=await import(pathToFileURL(join(site,'engine/typography.m
 const config={pin:await readFile(join(site,'site.pin.json')),wasm:await readFile(join(site,'wisp.wasm'))};
 const program=await openPlanProgram(config);
 const stage=createStage(program);
+let typography;
 let t=10;
 try {
     // Check the host maps flags, redacts text and reuses a grant across revisions.
@@ -50,7 +51,8 @@ try {
     twins.advance();
     assert.equal(twins.invoke({...right,revision:twins.revision}).status,403);
     assert.equal(twins.describe().controls[1].actions.length,0);
-    stage.setTypography(await openTypography(join(site,'assets')));
+    typography=await openTypography(join(site,'assets'),stage.manifest.fontSet);
+    stage.setTypography(typography);
     const send=(op,key='',attrs={})=>stage.dispatch({op,key,...attrs},++t);
     const key=(k,flags)=>send('key',k,flags);
     const field=i=>stage.state.controls[i];
@@ -186,31 +188,4 @@ try {
     assert.equal(wrapped.y,newline.y);
     assert.ok(wrapped.y>left.y && last.y>wrapped.y);
     console.log('Full Goo wraps, plate invalidation, animated hit tests, undo/redo, guarded edits, IME, Unicode and insets passed');
-} finally {stage.close();}
-
-if(process.env.GOO_SDL_DRIVER){
-    process.env.SDL_VIDEODRIVER='offscreen';
-    const {openWindow}=await import('../petafab-engine/sdl/host.mjs');
-    const win=await openWindow({program:await openPlanProgram(config),assets:join(site,'assets'),
-        driver:process.env.GOO_SDL_DRIVER,width:700,height:640,hidden:true});
-    try {
-        const lower=()=>win.describe().controls.find(c=>c.id==='lower');
-        const action=op=>lower().actions.find(a=>a.op===op).ticket;
-        assert.equal(win.inspectPin().hash,win.describe().pin);
-        assert.ok(win.invoke(action('activate')).ok);
-        const old=action('replace');
-        win.send({op:'key',key:'Shift'});
-        win.send({op:'keyup',key:'ArrowLeft'});
-        assert.equal(win.revision,old.revision);
-        win.send({op:'selection',key:'lower',x:0,y:6});
-        assert.equal(win.invoke(old,'ignored').status,409);
-        assert.ok(win.invoke(action('replace'),'日本').ok);
-        const preview=win.frame(performance.now(),true);
-        assert.equal(lower().value,'日本');
-        assert.equal(lower().caret,6);
-        const active=lower().bounds;
-        const pixels=preview.getContext('2d').getImageData(active.x+10,active.y+10,active.w-20,active.h-20).data;
-        assert.ok(pixels.some((channel,i)=>i%4===0 && channel<80),'Missing glyphs');
-        console.log('SDL guarded edit, UTF-8 caret and offscreen framebuffer passed');
-    } finally {win.close();}
-}
+} finally {typography?.close();stage.close();}

@@ -1,12 +1,9 @@
 // Read one existing Eden profile through its local grant. Never invoke
 // an application control or switch windows after a disconnect.
+import {randomBytes} from 'node:crypto';
+import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
-import {setTimeout as sleep} from 'node:timers/promises';
 import {resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
-import {openWindow} from '../petafab-engine/sdl/host.mjs';
-import {openPlanProgram} from '../petafab-engine/enki.mjs';
-import {attach} from './feed.mjs';
 
 const [dir,name]=process.argv.slice(2);
 if(!dir || !name || !process.env.EDEN_PEER_FILE)
@@ -23,38 +20,41 @@ async function request(route,data) {
 }
 const matches=(await request('ports',{})).filter(p=>[p.entry,p.session,'#'+p.session.slice(0,8)].includes(name));
 if(matches.length!==1 || !matches[0].profiling) throw Error('Expected one window with PETAFAB_PROFILE=1');
-const owner=matches[0],root=new URL('../petafab-engine/',import.meta.url);
-const feed=attach(await openPlanProgram({
-    pin:await readFile(resolve(dir,'site.pin.json')), wasm:await readFile(new URL('wisp.wasm',root))
-}),owner);
-const win=await openWindow({program:feed.program,width:1040,height:680,
-    assets:fileURLToPath(new URL('assets/',root)),driver:resolve(dir,'goo-sdl.node')});
-let packet,reading=false,next=0,delay=40;
-async function poll() {
-    reading=true;
-    try {
-        packet=await request('send',{session:owner.session,method:'profile',args:[true,feed.cursor]});
-    } catch(error) {
-        console.warn('Profiler disconnected',error.message);
-        packet={status:410};
-    } finally { reading=false; }
-}
-try {
-    win.frame();
-    while(win.pump(false)) {
-        if(packet) {
-            const reply=packet;
-            packet=undefined;
-            if(reply.status!==504 && reply.status!==429 && feed.receive(reply)) {
-                win.send({op:'profile'});
-                win.frame();
-                delay=40;
-            } else delay=Math.min(180,delay+20);
-        }
-        if(!reading && !feed.idle && !win.suspended && performance.now()>=next) {
-            next=performance.now()+delay;
-            void poll();
-        }
-        await sleep(7);
+const {session,entry,pin}=matches[0];
+const token=randomBytes(32).toString('hex');
+
+// Expose exactly one viewer, even if the build directory contains other
+// captures, native libraries or a peer file. No grant is added to the pin.
+const engine=new URL('../petafab-engine/',import.meta.url);
+const {assets}=JSON.parse(await readFile(new URL('mount.json',engine)));
+const files=new Map(Object.entries(assets).map(([route,file])=>
+    [route.slice('/petafab-engine'.length),new URL(file,engine)]));
+files.set('/site.pin.json',resolve(dir,'site.pin.json'));
+files.set('/engine/browser/boot.mjs',new URL('viewer.mjs',import.meta.url));
+files.set('/feed.mjs',new URL('feed.mjs',import.meta.url));
+const types={mjs:'text/javascript',json:'application/json',wasm:'application/wasm',txt:'text/plain'};
+const server=createServer(async(req,res)=>{
+    const end=status=>res.writeHead(status).end();
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('X-Frame-Options','DENY');
+    if(req.headers.host!==host) return end(403);
+    if(req.url==='/profile') {
+        if(req.method!=='POST'||req.headers.origin!=='http://'+host||
+            req.headers.authorization!=='Bearer '+token) return end(403);
+        const cursor=req.headers['x-cursor'];
+        res.setHeader('Content-Type','application/json');
+        if(cursor===undefined) return res.end(JSON.stringify({entry,pin}));
+        if(!/^\d+$/.test(cursor)||!Number.isSafeInteger(+cursor)) return end(400);
+        const packet=await request('send',{session,method:'profile',args:[true,+cursor]}).catch(()=>({status:410}));
+        return res.end(JSON.stringify(packet));
     }
-} finally { win.close(); }
+    if(req.method!=='GET'||!files.has(req.url)) return end(404);
+    const file=await readFile(files.get(req.url)).catch(()=>null);
+    if(!file) return end(404);
+    res.writeHead(200,{'Content-Type':types[req.url.split('.').at(-1)]??'text/html'});
+    res.end(file);
+});
+server.listen(0,'127.0.0.1');
+await new Promise(resolve=>server.once('listening',resolve));
+const host='127.0.0.1:'+server.address().port;
+console.log('Open http://'+host+'/#'+token);

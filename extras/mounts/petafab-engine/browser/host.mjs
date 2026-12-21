@@ -43,12 +43,16 @@ export async function mount({program,canvas,back,mirror,assets,observer}) {
         const shapes=manifest.paths?await (await fetch(new URL(manifest.paths,assets))).json():[];
         if(manifest.typography) {
             const {openTypography}=await import('../typography.mjs');
-            type=await openTypography(assets);
+            type=await openTypography(assets,manifest.fontSet);
             stage.setTypography(type);
         }
         const draw=vectorLayer({Path2D,shapes,images,textures,type});
         const ctx=canvas.getContext('2d');
         if(!ctx) throw Error('Petafab requires a Canvas 2D vector surface');
+        const available=['/io/render/canvas','/io/cursor/system'];
+        if(window.PointerEvent) available.push('/io/input/pointer/single','/io/input/pointer/multi');
+        if(manifest.paths) available.push('/io/text/outlines/bundle');
+        stage.provision(available);
         // Ordinary vector stages skip even the GPU module fetch.
         let passes;
         if(manifest.wgsl || manifest.fragment) {

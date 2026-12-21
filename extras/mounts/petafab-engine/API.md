@@ -1,6 +1,6 @@
 # Stage API v1
 
-[Quickstart](README.md) · [Foil definitions](stage.foil) · [Platform-independent host](core.mjs) · [Retained example](guide.foil) · [Reflection](REFLECTION.md) · [Devices](DEVICES.md)
+[Quickstart](README.md) · [Foil definitions](stage.foil) · [Browser stage](core.mjs) · [Linux subset](README.md#native-linux) · [Retained example](guide.foil) · [Reflection](REFLECTION.md) · [Devices](DEVICES.md)
 
 ## Minimal application
 
@@ -15,7 +15,9 @@ For an inline vector application, pass a title and an update function to
 [`goo_engine/inline`](stage.foil). The update receives the current token,
 a typed `goo_engine/event`, width and height. It returns the usual stage
 reply. The wrapper publishes the manifest and decodes the device sample.
-Use `inline_with` for the [editor's keyboard and typography options](../petafab-editor/surface.foil).
+Use `inline_with` to add manifest options. Use [`portable`](DEVICES.md#declare-services-at-mount-time)
+to combine options with provider requirements. The [editor](../petafab-editor/surface.foil)
+uses `typeset/mount` to publish its font family and require a shaper.
 
 The [counter](../petafab-starter/counter.foil) uses one `goo_paint/bounds` for
 `surface/inside`, paint and the reflected control. Pass the hit ID or an
@@ -31,6 +33,7 @@ One stage owns one resident PLAN program. Initialization closes the program on a
 | Operation | Result | When |
 | --- | --- | --- |
 | `manifest` | Object with `engine: 1`, title, reflected `protocol` and optional resources | Once at startup |
+| `providers` | Resolution report for the pipe-separated inventory in `key` | Before `init` if the manifest declares `provision` |
 | `layout` | Array of arrays of paint items | Before initialization and on resize unless `inlinePlates` is true |
 | `breaks`, `shaped` | Break positions or a resumed stage reply | Optional [Unicode profile](../petafab-type/README.md) |
 | `init`, `resize` | Token plus initial paint or a partial resize update | After layout |
@@ -53,7 +56,7 @@ Pass the arguments after the token in this order.
 
 Drivers can use the [manifest key lists](DEVICES.md#key-subscriptions) to skip unneeded key events before entering the pin.
 
-The eight Boolean digits represent reduced motion, fullscreen, Shift, Control, Alt, Meta, secondary pointer and non-left button. Use `goo_engine/input` for decoding. Browser wheel units are 0 for pixels, 1 for lines and 2 for pages. SDL converts a wheel step to 48 logical pixels. The optional suffix appends `safeTop|safeRight|safeBottom|safeLeft|scale|keyboardHeight|target`. Insets and keyboard height use logical pixels. Scale uses thousandths and defaults to 1000. The decoder rejoins remaining fields for target IDs containing a pipe. A resize carries these preferences into later dispatches. See [device events](DEVICES.md) for focused native text input and composition.
+The eight Boolean digits represent reduced motion, fullscreen, Shift, Control, Alt, Meta, secondary pointer and non-left button. Use `goo_engine/input` for decoding. Browser wheel units are 0 for pixels, 1 for lines and 2 for pages. The optional suffix appends `safeTop|safeRight|safeBottom|safeLeft|scale|keyboardHeight|target`. Insets and keyboard height use logical pixels. Scale uses thousandths and defaults to 1000. The decoder rejoins remaining fields for target IDs containing a pipe. A resize carries these preferences into later dispatches. See [device events](DEVICES.md) for focused native text input and composition.
 
 ## Reflected commands and text
 
@@ -81,7 +84,7 @@ Use `typecase/line` for one-off labels. When text survives multiple layouts, use
 
 Pass the prepared run into the pinned dispatcher. Return `(jkv "runs" runs)` with the first display list and when the text or font changes. Each new `runs` object replaces the whole table, so give every run a unique ID. Omit it while resizing. Return `lines` in the updated plate. The last four placement arguments are x, first baseline, line spacing and available width in logical pixels. For a single unwrapped line use `typecase/place run px ink x baseline`.
 
-Foil chooses line breaks from the prefix advances, including the rule that the first word always fits on a new line. Each `instances` command references a run and specifies the first glyph, count, scale and fixed-point shift. For these outline runs the browser and SDL drivers draw the range using that transform without measuring text. Keep labels and accessible controls in the pin.
+Foil chooses line breaks from the prefix advances, including the rule that the first word always fits on a new line. Each `instances` command references a run and specifies the first glyph, count, scale and fixed-point shift. The browser and Linux drivers apply that transform directly to the outline range. Keep labels and accessible controls in the pin.
 
 The [handbook](guide.foil) builds its static runs in a factory. For this form pass `--factory` after the output directory in the [build command](build). It applies the entry to zero and pins the resulting nine-argument function. Eden does the same in [publish](mount.foil). This trades a larger publication for less work on each input. Dynamic applications can prepare new runs as their content changes.
 
@@ -93,7 +96,7 @@ For text, import `petafab_engine/letters` and include `paths: "paths.json"` in t
 
 For a GPU pass, supply `fragment` as GLSL ES 3 source without the version line, a [`wgsl` variant](DEVICES.md#webgpu-variant), or both. The shared triangle provides `in vec2 uv` with the origin at the top left. A texture descriptor has an asset filename in `file` and optional focal coordinates `x` and `y` in percent. Bind it by index with `goo_engine/sampler`. The optional focal uniform is a vec2. Supply scalar or 2–4 component numeric uniforms in thousandths. The driver sets `size` to the physical render size and `time` in seconds. Use `still` for a fallback texture if no supplied shader can run. Read `host.backend` and `host.fallback` on a running vector stage to see which path opened and why.
 
-The vector layer is separate. SDL blends a premultiplied RGBA texture and skips its upload while unchanged. The browser composites a transparent canvas over the shader. Both drivers use the same [vector traversal](vector.mjs) and [uniform conversion](core.mjs).
+The vector layer is separate. A transparent canvas overlays the shader. The browser uses [vector traversal](vector.mjs) and [uniform conversion](core.mjs).
 
 ## Driver observations
 

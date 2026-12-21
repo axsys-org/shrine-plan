@@ -4,6 +4,7 @@
 #include "curve_path.hpp"
 #include "sculpt/mesh.hpp"
 #include "peer.hpp"
+#include "bundle.hpp"
 #include <array>
 #include <algorithm>
 #include <ctime>
@@ -124,24 +125,12 @@ string open_pin(PinSession *vm, const fs::path &path, const string &entry = "goo
         return hex(program, 32);
     }
     Json pin = Json::parse(read_file(path));
-    string root = pin.at("root"), bundle = pin.at("bundle");
-    require(pin.at("entry") == entry && pin.at("format") == "enki-silo-bundle-v1" && root.size() == 64 &&
-                !bundle.empty() && bundle.size() % 4 == 0,
-            "Expected a compiled Goo host pin");
-    unsigned char hash[32];
-    for (unsigned i = 0; i < 32; i++)
-        hash[i] = std::stoul(root.substr(i * 2, 2), nullptr, 16);
-    vector<unsigned char> bytes(bundle.size());
-    int n = EVP_DecodeBlock(bytes.data(), (const unsigned char *)bundle.data(), bundle.size());
-    require(n > 0, "Invalid host bundle");
-    for (auto i = bundle.rbegin(); i != bundle.rend() && *i == '='; ++i)
-        n--;
+    string root = pin.at("root");
+    require(pin.at("entry") == entry, "Unexpected Goo host entry");
     bool workspace = entry == "goo_stage/workspace";
     if (workspace)
         require(root == GOO_WORKSPACE_ROOT, "Workspace pin and driver must come from the same build");
-    auto open = workspace ? goo_workspace_open : goo_open;
-    if (n <= 0 || open(vm, bytes.data(), n, hash))
-        throw std::runtime_error(string("Cannot load Goo host pin: ") + goo_error(vm));
+    open_bundle(vm, pin, workspace);
     return root;
 }
 

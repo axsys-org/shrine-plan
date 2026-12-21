@@ -46,9 +46,7 @@
        mid (\ b=goo_paint/bounds (vec (studio/center b.x b.w) (studio/center b.y b.h)))
        half_size (\ b=goo_paint/bounds (vec (div b.w 2) (div b.h 2)))
      | str/cat_all ["static const float canvas=" d.panel.clip.w.show ",radius=" d.panel.radius.show
-       ";static const uint materialLabel=" d.count.inc.show
-       ",displayOp=" glass/op.display.show ",lensOp=" glass/op.lens.show
-       ",bloomOp=" glass/op.bloom.show ",frostOp=" glass/op.frost.show ";"
+       ";static const uint materialLabel=" d.count.inc.show ";"
        "static const float top=" d.top.show ",pitch=" d.pitch.show ",lastRow=" d.count.dec.show ";"
        "static const float2 panelHalf=" (half_size box) ",titleAt=" (mid d.title)
        ",toggleAt=" (mid d.toggle) ",toggleHalf=" (half_size d.toggle)
@@ -82,13 +80,18 @@
      | studio/stride (max size.images p.images.len) (max size.words p.parameters.len)
    + abi
      ^ studio/stride
-     | studio/capacity glass/stages
+     ' FX starts with two pointers and two uints. Metal requires a
+     ' 16-byte root stride. Pad storage only, never the submitted words.
+     = slots (studio/capacity glass/stages)
+       total (add 6 (add slots.images slots.words))
+       pad (mod (sub 4 (mod total 4)) 4)
+     | slots.set_words((add slots.words pad))
    ' Resolve the actual Slang root once at mount. The native driver only
    ' sees byte offsets and copies the two addresses and the scalar blocks.
    + offsets
      \ size=studio/stride root=live/field
      ^ maybe[row[nat]]
-     ? (or (ne root.children.len 6) (or (mod root.stride 4) (gt root.stride 65536))) ./none
+     ? (or (ne root.children.len 6) (or (mod root.stride 16) (gt root.stride 65536))) ./none
      = get (live/member root.children)
        valid
          \ f=live/field n=nat alignment=nat
@@ -155,22 +158,10 @@
      | 1
    + context
      @ design=studio/layout resources=studio/resources graph=passes/graph
-   + supported
-     ' A reused operation must match the declaration from which its Slang
-     ' program was published. Surface names and parameter paths may vary.
-     \ p=passes/pass
-     ^ bool
-     =   matches
-       \ spec=passes/pass
-       | and (eq p.shader spec.shader)
-         (and (eq p.outputs.len spec.outputs.len)
-           (and (eq p.images.len spec.images.len) (eq p.parameters.len spec.parameters.len)))
-     | glass/stages.any(matches)
    + bind
      \ stages=row[passes/pass] output=path
      ^ maybe[studio/context]
-     ? stages.any(\ p=passes/pass (not (studio/supported p))) ./none
-     < g=_ (passes/bind studio/fields stages)
+     < g=_ (passes/link studio/fields stages (passes/resolve [glass/captures glass/effects]))
      < target=_ (passes/surface g.definition output)
      = surfaces g.definition.keys.names.drop(g.definition.names.at(0).len)
        design studio/design
@@ -178,16 +169,6 @@
        bank (studio/resources surfaces.map(path_show) studio/labels design.panel.clip.w target
          glass/op.display glass/op.capture studio/abi table row[nat]/empty)
      | ./some (studio/context design bank g)
-   + invalidated
-     \ g=passes/graph changed=nat
-     ^ nat
-     ? (not changed) 0
-     | g.stages.fold 0
-     \ mask=nat p=passes/binding
-     = op p.draw.shader
-       pipeline (? (eq op glass/op.capture) 0 1)
-     ? (or (ne (get_bit op mask) 0) (eq (get_bit pipeline changed) 0)) mask
-     | add mask (bex op)
    + step
      \ ctx=studio/context old=maybe[studio/state] cmd=str x=nat y=nat caret=nat params=row[nat]
      ^ studio/result
@@ -198,7 +179,7 @@
        mount=row[studio/resources] (? old.is_some row[studio/resources]/empty [ctx.resources])
      ? (eq cmd "frame")
        = values studio/local.map(\ f=derived/field[studio/state] f..read(s)).weld(params)
-       > {./some f=_} (passes/emit[studio/job] g s.scope values (studio/invalidated g x) (\ i=nat words=row[nat] (studio/job i words))) (studio/result old (studio/reply empty "error" 0 0 mount))
+       > {./some f=_} (passes/emit[studio/job] g s.scope values x (\ i=nat words=row[nat] (studio/job i words))) (studio/result old (studio/reply empty "error" 0 0 mount))
        | studio/result (./some s.set_scope(f.scope)) (studio/reply f.state "" 0 s.moving mount)
      | studio/interact d s cmd x y caret mount
    + interact
@@ -252,6 +233,8 @@
    + shader
      ^ str
      = size studio/abi
+       blit (goo_shader/arm glass/op.display "readImage(0,p.uv)")
+       effects (passes/arms glass/composition)
      | str/join str/nl
        ["#include <NoGraphicsAPI/shader.slang>"
         "#include ""atlas_shared.h"""
@@ -390,9 +373,6 @@
         "    return c;"
         "}"
         "float4 fragmentMain(ScreenVertex p):SV_Target {"
-        "    if(root.op==lensOp) return float4(lens(p.uv),1);"
-        "    if(root.op==displayOp) return readImage(0,p.uv);"
-        "    if(root.op==bloomOp) return float4(bloom(p.uv),1);"
-        "    if(root.op==frostOp) return float4(glass(p.uv),1);"
-        "    return float4(composite(p.uv),1);"
+        (goo_shader/dispatch "root.op" effects.snoc(blit))
+        "    return float4(1,0,1,1);"
         "}"]

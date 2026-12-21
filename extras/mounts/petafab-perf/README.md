@@ -57,15 +57,13 @@ The panel refreshes twice per second while submissions arrive. The bars show the
 | Wait to submit p95 | From the start of the first contributing stage call to renderer entry, minus stage work. This includes scheduling and host effects. Shader-only draws without an event record zero. |
 | Reused vectors | Submissions with clean vectors divided by the sample count. A shader may still draw. |
 
-The timer starts at the stage boundary. Earlier input dispatch, asynchronous GPU completion, SDL swap, OS composition and scanout fall outside it. A high submission rate alone cannot establish visible FPS. Use the [Wayland trace](../petafab-engine/RESIZE.md) for compositor presentation. Browser timer precision, the preview's narrower viewport and its own work on the main thread can all affect results. Run standalone benchmarks for performance comparisons.
+The timer starts at the stage boundary. Earlier input dispatch, asynchronous GPU completion, OS composition and scanout fall outside it. A high submission rate alone cannot establish visible FPS. Use the [Wayland trace](../petafab-engine/RESIZE.md) for compositor presentation. Browser timer precision, the preview's narrower viewport and its own work on the main thread can all affect results. Run standalone benchmarks for performance comparisons.
 
 In Goobase the Stage measurement sums Foil updates inside the worker. Renderer measures the synchronous gallery draw. Waiting includes messaging and scheduling after a worker request starts. Browser-only previews and retained filtering can draw without a worker call. They have no corresponding worker wait. Goobase does not report clean vector reuse. Compare observations within the same driver.
 
-## Other hosts
+## Custom browser hosts
 
-Use [`--perf`](../petafab-engine/sdl/run.mjs) to print a JSON summary about once per second during SDL rendering and on exit. Time values are in microseconds. The SDL event loop can sleep during inactivity. A single capture gives one startup sample.
-
-To sample your own host, import `createMeter` from [meter.mjs](meter.mjs) and pass `meter.observer` to `createStage(program, observer)` or as `observer` to the browser or SDL host. Read `meter.sample()` periodically. It resets the rate interval and retains the rolling window. Use `meter.pause(true)` and `meter.reset()` to control collection. The optional clock argument returns monotonic milliseconds.
+To sample your own host, import `createMeter` from [meter.mjs](meter.mjs) and pass `meter.observer` to `createStage(program, observer)` or as `observer` to the browser host. Read `meter.sample()` periodically. It resets the rate interval and retains the rolling window. Use `meter.pause(true)` and `meter.reset()` to control collection. The optional clock argument returns monotonic milliseconds.
 
 The preview sends `sample` events to the monitor pin. The key contains decimal integers separated by `|` in the order `rate, size, work, stage, render, reused, wait, ...history`. The panel returns `paused` and a one-shot `reset` flag. The separate `surface` event contains the display projection. The monitor never receives the application token.
 

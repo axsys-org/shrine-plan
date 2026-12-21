@@ -68,14 +68,14 @@ export function createReflection(query,resolve,perform) {
 export function createStage(program,observer) {
     const query=program.query??((...args)=>JSON.parse(program.call(...args)));
     const frame=program.frame??query;
-    let width=1,height=1,state,plates=[],dirty=true,closed=false,typography,manifest;
+    let width=1,height=1,state,plates=[],dirty=true,closed=false,typography,manifest,services;
     let preferences={};
     function invoke(op,time,{x=0,y=0,key='',device='',pointer='',pressure=0,buttons=0,...f}={},
                     token=state?.token??'',w=width,h=height) {
         if(closed) throw Error('Stage is closed');
         const flags=[f.reduced,f.full,f.shift,f.ctrl,f.alt,f.meta,f.secondary,f.other]
             .map(b=>b?'1':'0').join('');
-        const attrs=[flags,device,pointer,Math.round(pressure*1000),buttons];
+        const attrs=[flags,device,pointer,Math.round(1000*Math.min(1,Math.max(0,pressure||0))),buttons];
         const px=n=>Math.max(0,Math.round(n||0));
         if(f.target!=null || f.scale!=null || f.keyboardHeight || f.safeTop || f.safeBottom || f.safeLeft || f.safeRight)
             attrs.push(px(f.safeTop),px(f.safeRight),px(f.safeBottom),px(f.safeLeft),
@@ -90,6 +90,19 @@ export function createStage(program,observer) {
         program.close();
         throw error;
     }
+    // The host advertises installed services. The published Foil stage chooses them.
+    function provision(available=[]) {
+        if(!manifest.provision) return;
+        if(state || services || closed) throw Error('Cannot change providers on a mounted stage');
+        const providers=[...new Set(available)];
+        if(typography?.address && !providers.includes(typography.address)) providers.push(typography.address);
+        if(providers.some(s=>typeof s!=='string'||!s.startsWith('/')||/[|\0]/.test(s)))
+            throw Error('Invalid provider address');
+        const plan=invoke('providers',0,{key:providers.join('|')});
+        if(!plan.ready) throw Error('Missing required providers: '+plan.missing.join(', '));
+        services={providers,capabilities:[{...plan,binding:program.entry,contract:'mount',status:'active'}]};
+        return structuredClone(plan);
+    }
     // A missing list preserves the raw stream. Check at the driver boundary
     // after native text and clipboard handling, before applying any effects.
     const down=manifest.keyDown && new Set(manifest.keyDown);
@@ -101,7 +114,7 @@ export function createStage(program,observer) {
     const reflection=createReflection(query,
         ()=>closed||!state?null:{
             pin:program.pin,entry:program.entry,title:manifest.title,protocol:manifest.protocol,
-            width,height,focus:state.focus,controls:state.controls
+            width,height,focus:state.focus,controls:state.controls,...services
         },
         (id,op,value,time,prefs)=>dispatch({...prefs,op,target:id,
             key:op==='activate'||op==='focus'?id:value,device:'action'},time)
@@ -146,16 +159,18 @@ export function createStage(program,observer) {
         return update({...preferences,...event},time);
     }
     return {
-        manifest,dispatch,accepts,entry:program.entry,query,describe:reflection.describe,
+        manifest,provision,dispatch,accepts,entry:program.entry,query,describe:reflection.describe,
         invoke:(...args)=>closed?{ok:false,status:409}:reflection.invoke(...args),
         inspectPin:program.inspectPin,
         get revision(){return reflection.revision;},
         get state(){return state;},
         setTypography(provider){
+            if(services) throw Error('Cannot change providers on a mounted stage');
             typography=provider;
             provider.setBreaker?.(key=>invoke('breaks',0,{key}));
         },
         resize(w,h,time,prefs={}) {
+            if(manifest.provision && !services) provision();
             const next=update({...prefs,op:state?'resize':'init'},time,true,Math.max(1,Math.round(w)),Math.max(1,Math.round(h)));
             const {safeTop,safeRight,safeBottom,safeLeft,keyboardHeight,scale,reduced,full}=prefs;
             preferences={safeTop,safeRight,safeBottom,safeLeft,keyboardHeight,scale,reduced,full};

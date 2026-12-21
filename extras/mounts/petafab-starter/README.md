@@ -31,15 +31,14 @@ The [headless example](headless.mjs) opens the pin and submits the retained list
 ## Use the same pin elsewhere
 
 ```sh
-engine=extras/mounts/petafab-engine
 extras/mounts/petafab-starter/build .check/counter
 node extras/mounts/goo/wasm/serve.mjs .check/counter 8776
 ```
 
-Open [the standalone build](http://127.0.0.1:8776/). The site contains the counter only. For an SDL window, follow the [SDL setup](../petafab-engine/README.md#sdl-desktop-shell) and run the following in a second terminal.
+Open [the standalone build](http://127.0.0.1:8776/). The site contains the counter only. For a [native Wayland window](../petafab-engine/README.md#native-linux), run this from the Shrine root. The Linux driver reads the built pin directly, so you can stop the HTTP server.
 
 ```sh
-"$engine/dev" --native .check/counter --perf
+extras/mounts/petafab-engine/dev --native .check/counter
 ```
 
 ## Start another mount

@@ -1215,6 +1215,28 @@ Before a semantic action the host sends the latest absolute offset to Foil.
 For simple hover effects, Foil can supply colors or a `hoverText` map keyed
 by hit ID. Controls with semantic hover still go through their reducer.
 
+Use [`goo_pane/around`](base_pane.foil) to bound the extra content and
+`covers` to include every row that can enter the clip. Publish that interval
+with `prepared` only while translation preserves the whole interaction.
+Keep fixed paint, such as [Theme's checkerboard](styled_theme.foil), outside
+the moving pane. For a scroll thumb, `stationary` narrows the interval to
+offsets that produce the same pixel position. For variable heights,
+[Message History](message_history.foil) gets the bounds from the first
+and last loaded rows.
+
+When the visible range label or selection changes, keep processing scroll
+events in Foil. Use `goo_pane/project` to place retained children from a
+local origin. The [virtual grid](styled_jz_virtual.foil) reuses overlapping
+rows and subtracts the offset before sending coordinates to the GPU.
+
+[List](styled_jz_list.foil) keeps its section layout until the query, row
+count or drag order changes. It binary-searches the line bounds and reuses
+overlapping rows with `goo_retain/window`. Two extra row heights on either
+side let the host move the viewport between preparations. Lazy loading
+uses the exact offset so its prefetch trigger still runs. Use
+`goo_pane/absolute` for the full projection of a translated group so
+fractional label baselines move with the controls.
+
 At publication, [Foil](catalog_scene.foil) prepares each card once, folds its
 search terms and indexes their bytes by card number. A query checks only the
 candidates for its first byte. The [resident frame](../petafab-goo/catalog.foil)
@@ -1225,6 +1247,62 @@ The [browser adapter](../petafab-goo/README.md#browser-execution) forwards
 events to the chosen Enki host in order. Compare the retained output to
 independent pin calls with
 `node extras/mounts/goo/wasm/test-retained-filter.mjs SITE`.
+
+### Resolve service dependencies
+
+A mount can use [provision/resolve](../../../src/foil/stdlib/runtime/provision.foil)
+without a renderer. Pass typed requirements and the host's advertised
+addresses. Each slot picks the first available choice in declaration order.
+
+```foil
+(provision/resolve
+  [(provision/need '/io/execution ["shared" "local"] .true)
+   (provision/need '/io/assets ["bundle" "local" "grove"] .false)]
+  ["/io/execution/local"])
+```
+
+This selects local execution. Assets remain unbound and optional. Check
+`plan.missing` before starting work. Resolution grants no permissions.
+
+Combine independently declared requirements with
+`(provision/compose [viewport controls])`. Resolution also combines repeated
+slots in a flat declaration. Required consumers must agree on one provider.
+Optional preferences are pooled in order when there is no requirement.
+`(provision/report plan)` exposes the selected addresses and unmet needs.
+
+For a Goo service, add a `provision/contract` to the [declarations](devices.foil)
+and name it in the capability request. Declarations with the same name
+compose. An explicit empty declaration succeeds. An unknown name fails
+with `unknown contract`. The native driver resolves the contract on first
+attachment and drops the report when the page closes.
+[Mesh](../goo-paint/viewport.foil) requires indexed drawing, execution
+and shaders. A packed mesh also requires an asset source. [Memory](memory.foil)
+requires the actor observer.
+
+The Apple gallery resolves visible drawing requirements through this
+projection too. A read-only `model` needs a model pipeline and an asset source.
+It opens the same file as an editable mesh without a private working heap.
+`paint` requires the published Slang library, `backdrop` needs a snapshot
+of earlier draws, and `surface` requires sampling and an asset source.
+A missing or malformed model fails its binding. A bitmap with the same
+name cannot satisfy it. See the [Metal checks](../petafab-engine/README.md#goobase-on-the-same-phone).
+
+A host advertises only implementations wired
+to that service. The WASM gallery has neither live service.
+
+On a paired gallery in Eden, compare the host inventory and the mounted
+bindings. Reopen the document after navigating or loading an asset.
+
+```foil
+(surface/providers (surface/open "goo_stage/program"))
+(surface/capabilities (surface/open "goo_stage/program"))
+```
+
+A missing requirement gives `missing` and the unsatisfied addresses.
+A selected mesh moves from `resolved` through `loading` to `active` or
+`failed`. For example, the local file provider can exist while a requested
+mesh file is absent. Terrain Studio keeps that failure visible in the
+report when it falls back to procedural terrain.
 
 ### Request a platform capability
 

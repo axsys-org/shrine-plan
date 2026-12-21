@@ -10,6 +10,7 @@ const site=resolve(process.argv[2]||'.check/petafab-editor');
 const {openTypography}=await import(pathToFileURL(join(site,'engine/typography.mjs')));
 const program=await openPlanProgram({pin:await readFile(join(site,'site.pin.json')),wasm:await readFile(join(site,'wisp.wasm'))});
 const stage=createStage(program);
+let typography;
 let frame=0,measurements=0;
 const now=()=>Math.round(++frame*1000/240);
 const dispatch=(op,key='',extra={})=>stage.dispatch({op,key,...extra},now());
@@ -27,7 +28,7 @@ const run=(label,count,test,setup)=>{
     console.log(JSON.stringify({label,count,shapes:measurements-shapes,p50ms:p(.50),p95ms:p(.95),p99ms:p(.99),overBudget:samples.filter(s=>s>1000/240).length}));
 };
 try {
-    const typography=await openTypography(join(site,'assets'));
+    typography=await openTypography(join(site,'assets'),stage.manifest.fontSet);
     stage.setTypography({...typography,measure(request){measurements++;return typography.measure(request);}});
     stage.resize(700,640,now());
     dispatch('activate','upper');
@@ -68,4 +69,4 @@ try {
     const pastes=['x'.repeat(4096),'a'.repeat(4096)];
     run('paste-4096',16,i=>dispatch('beforeinput',pastes[i%2]),()=>dispatch('key','a',{ctrl:true}));
     assert.equal(stage.state.controls[0].value,pastes[1]);
-} finally {stage.close();}
+} finally {typography?.close();stage.close();}

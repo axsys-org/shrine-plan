@@ -58,27 +58,6 @@ The selection is a Foil record with `id`, `anchor`, `caret` and the field's full
 
 To test a conflict, capture again, move the selection in the editor, then try `(surface/replace eden "STALE")`. Expect `409` and no change. Read and consider the new selection before making a new capture. A failed capture leaves the previous ticket alone. Keep the window open for the next example.
 
-## Attach a native SDL window
-
-The same live preview accepts an SDL stage. Follow the [SDL build instructions](../petafab-engine/README.md#sdl-desktop-shell) and rebuild the driver for wake event support. Build the editor once and serve that site.
-
-```sh
-extras/mounts/petafab-editor/build
-extras/mounts/petafab-engine/dev --live .check/petafab-editor
-```
-
-In a second terminal, substitute the exact private link the preview printed. No browser needs to be open.
-
-```sh
-PETAFAB_LIVE='http://127.0.0.1:8775/#live=…' \
-  node extras/mounts/petafab-engine/sdl/run.mjs .check/petafab-editor \
-  --driver .check/goo-sdl/goo-sdl.node
-```
-
-Use the preview's Eden command in another terminal. Select some text in the SDL window and use the same `surface/capture` and `surface/replace` commands as above. With both windows connected, select one by its handle. Keep `PETAFAB_LIVE` scoped to the one process.
-
-The [native adapter](native.mjs) runs the shared connection in a worker. It queues a message and pushes an SDL wake event. The window thread runs the operation and draws its result. Idle input still sleeps in SDL, with no refresh timer or extra listener. An unpaired launcher skips the worker.
-
 ## Attach Goobase or a published workspace
 
 Build the [native package](../goo/README.md) once. Start a private peer with
@@ -396,8 +375,8 @@ The local terminal compiles Foil expressions against the published mounts. The l
 
 [`surface/remember`](surface.foil) is a Shrine command hand. It records only session ID, revision, control ID and operation under `/0x11/io/repl/selection`. `(surface/saved eden)` reads the ticket. The hand commits against the prompt's namespace revision and leaves a receipt. The actual edit goes to the live stage, which independently checks the current revision and advertised actions. The text stays in the app and the prompt's read result. Avoid sharing transcripts containing private field values.
 
-[Foil](surface.foil) selects the target and specifies the operation and arguments. The [local peer](peer.mjs) uses the preview's existing loopback HTTP port to enumerate connections and deliver bounded messages. It knows no editor or stage commands. Both hosts use the [shared adapter](window.mjs) to call only functions explicitly exposed by the preview capability. The page grant permits registration and replies. A separate private file outside the served tree grants the terminal enumeration and delivery. A timeout leaves the result uncertain.
+[Foil](surface.foil) selects the target and specifies the operation and arguments. The [local peer](peer.mjs) uses the preview's existing loopback HTTP port to enumerate connections and deliver bounded messages. It knows no editor or stage commands. The [browser adapter](window.mjs) calls only functions explicitly exposed by the preview capability. Native Goobase connects through its [own adapter](../goo/host/surface.hpp). The page grant permits registration and replies. A separate private file outside the served tree grants the terminal enumeration and delivery. A timeout leaves the result uncertain.
 
 No Foil source travels to the browser. The preview uses Node and the existing browser driver. It needs neither Python nor a browser debugging connection. Regular builds and ordinary launches do not register. Keyboard and pointer updates run locally even when the REPL is closed.
 
-Run `extras/mounts/petafab-engine/check --build live` to replay this flow headlessly with Chromium, Playwright and Wisp. Set `GOO_SDL_DRIVER` to the rebuilt addon to include an offscreen native window. The test reads Chromium's input mirror independently of the REPL and verifies session publication, removal, routing, stale edits and isolation between windows.
+Run `extras/mounts/petafab-engine/check --build live` to replay this flow headlessly with Chromium, Playwright and Wisp. The test reads Chromium's input mirror independently of the REPL and verifies session publication, removal, routing, stale edits and isolation between windows.

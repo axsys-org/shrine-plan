@@ -57,6 +57,16 @@ try {
   const windowA=mounted('component/questionnaire'), windowB=mounted('component/date-picker');
   const deviceViewport={type:'viewport',width:1100,height:800};
   assert.equal(windowB.dispatch(deviceViewport).capability,undefined);
+  for (const [route,slot] of [['studio','/io/geometry/indexed'],['memory','/io/actors/observe']]) {
+    const view=mounted(route);
+    const result=view.dispatch(deviceViewport);
+    assert.equal(result.capability,undefined);
+    assert.equal(result.wakeAfterMs,undefined);
+    const [plan]=view.describe().capabilities;
+    assert.equal(plan.status,'missing');
+    assert.ok(plan.missing.includes(slot));
+    assert.deepEqual(windowB.describe().capabilities,[]);
+  }
   const read=(window,key)=>window.describe().devices.find(slot=>slot.slot===key);
   assert.match(read(windowB,'/io/clock/date').value,/^\d{4}-\d\d-\d\d$/);
   assert.match(read(windowB,'/io/clock/time').value,/^\d\d:\d\d:\d\d$/);

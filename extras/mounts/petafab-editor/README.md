@@ -35,11 +35,11 @@ With the standalone site running, use a second terminal to exercise Chromium inp
 EDITOR_URL=http://127.0.0.1:8776/ node extras/mounts/petafab-editor/test-browser.mjs
 ```
 
-Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. When `GOO_SDL_DRIVER` is set, the headless test also opens the real pin offscreen, checks a stale replacement, writes Japanese text with a current ticket and reads back the field pixels. To open the same site in a desktop window, use the [SDL launch instructions](../petafab-engine/README.md#sdl-desktop-shell) with `.check/petafab-editor` as the site.
+Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations.
 
 ## Measure keyboard events
 
-The editor exposes its [Foil key lists](session.foil) through [the manifest](surface.foil). The browser and SDL drop standalone modifier presses and unused key releases. The input method still produces committed text. To include an actual browser keyboard sequence in the test, run the following after building.
+The editor exposes its [Foil key lists](session.foil) through [the manifest](surface.foil). The browser drops standalone modifier presses and unused key releases. The input method still produces committed text. To include an actual browser keyboard sequence in the test, run the following after building.
 
 ```sh
 EDITOR_BENCH=1 extras/mounts/petafab-engine/check editor

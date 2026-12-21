@@ -26,7 +26,7 @@ The first line refreshes the registered windows under `/0x11/io/repl/surfaces`. 
 2. Foil resolves operations, allowed input types and public fields. The host copies those fields, adds public labels and bounds and binds the tickets to the window, revision and control ID. A caret change can reuse the same policy. Callers receive detached copies.
 3. At invocation the host counts matching targets again. Foil checks the caller session and revision, target availability, operation and payload kind against that current input. Only success reaches dispatch. Normal typing has no dependency on an inspector or Eden connection.
 
-Use `(^ surface/selection)` to inspect the REPL record and `(^ surface/replace)` to inspect the operation signature. For a native window, [attach SDL](../petafab-live/README.md#attach-a-native-sdl-window) to the same preview.
+Use `(^ surface/selection)` to inspect the REPL record and `(^ surface/replace)` to inspect the operation signature. The standalone Linux vector runner is offline. The [native Goobase connection](../petafab-live/README.md#attach-goobase-or-a-published-workspace) uses a separate adapter.
 
 ## Use the browser inspector directly
 

@@ -3,16 +3,16 @@
 import {createRequire} from 'node:module';
 const pw=createRequire(import.meta.url)(process.env.PLAYWRIGHT_PACKAGE || 'playwright');
 export const engine=process.env.GOO_BROWSER || 'chromium';
-if (!['chromium','firefox','webkit'].includes(engine)) throw Error('Unknown test browser '+engine);
-export function launch() {
+export function launch(browser=engine) {
+    if (!['chromium','firefox','webkit'].includes(browser)) throw Error('Unknown test browser '+browser);
     const options={headless:process.env.GOO_HEADED!=='1'};
-    if(engine==='chromium') {
+    if(browser==='chromium') {
         options.executablePath=process.env.CHROMIUM || undefined;
         options.args=process.env.GOO_BROWSER_FLAGS?.split(' ').filter(Boolean) || ['--use-angle=gl'];
     }
     // Keep desktop text zoom from compounding the test's deviceScaleFactor.
-    if(engine==='firefox') options.firefoxUserPrefs={'browser.display.os-zoom-behavior':0};
-    return pw[engine].launch(options);
+    if(browser==='firefox') options.firefoxUserPrefs={'browser.display.os-zoom-behavior':0};
+    return pw[browser].launch(options);
 }
 
 // A simulated cutout moves content by a full control row on a 390x844 phone.

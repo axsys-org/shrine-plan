@@ -29,6 +29,12 @@ static void exercise(const std::string& mode) {
         app.mount("terrain", "", "");
         check(app.evaluate("(shared/read eden \"terrain\").status") == "200", "Eden before first view");
     }
+    if (mode.empty()) {
+        auto absent = app.attach("missing", "", "missing-asset-for-mesh-check");
+        app.poll();
+        check(absent->send() == "unavailable" && !absent->draw(320, 240) && !absent->inspect(),
+              "an unavailable asset has no actor or published frame");
+    }
     auto attach = [&] { return app.attach("terrain", "", ""); };
     auto first = attach();
     auto second = attach();

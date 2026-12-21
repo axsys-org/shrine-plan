@@ -829,6 +829,11 @@ material actor and the pass graph. At publication `glass/slots` gives the
 Slang source names such as `lens_focus`. Moving a field in its declaration
 updates the argument index and the corresponding input path together.
 
+Each entry in `glass/composition` pairs a pass with its Slang return
+expression. The same list produces the effect stages and the branches
+in the fullscreen shader. [Goo brushes](../goo-paint/shader.foil) share
+the branch generator and still draw directly in the atlas shader.
+
 In [studio.foil](studio.foil), `studio/design` lays out the inset and
 toggle along the vertical axis and distributes the slider rail across
 the panel. `studio/hit` reads those bounds. `studio/constants` emits the
@@ -899,7 +904,7 @@ Declare the two new position slots, insert the pass after the first
 glass pass and point the composite at the new output. The placement
 must have two words in x, y order. The binder rejects duplicate producers,
 feedback, forward references and unknown inputs. It resolves all paths
-to dense offsets once. Each attachment retains a separate derived scope.
+to dense offsets once. Each attachment has a revision in the view's derived scope.
 An edit publishes source values. Only invalidated passes emit commands.
 Multiple changed inputs wake a pass once.
 
@@ -927,14 +932,27 @@ work. The driver still owns the texture and GPU completion timeline.
 | Glass | Background, world normals, panel position, frost, refraction | Refracted panel and background |
 | Composite | Glass, detail color, control values and selection | Display image |
 
-The ten texture names are scoped to a mounted graph. `studio/bind` checks
-each use against the published operation signature and resolves the output
-path to an index. The first reply carries `studio/resources` with the stage
+For shaders with several operations, group the published declarations
+by live pipeline slot. Pass the desired wiring separately.
+
+```foil
+(passes/link studio/fields stages (passes/resolve [glass/captures glass/effects]))
+```
+
+The resolver matches the operation and its output, image and parameter
+counts to exactly one pipeline at publication. Rewiring an existing effect
+can use different paths. A replacement mask of 2 invalidates the effects
+in slot 1 and keeps both captures. With `passes/bind` each operation uses
+its own shader number as the pipeline slot.
+
+The ten texture names are scoped to a mounted graph. `studio/bind` resolves
+the output path to an index. The first reply carries `studio/resources` with the stage
 table, surface names, canvas size, captions and display operation. The
 driver builds a texture table and one parameter block per effect.
 `studio/capacity` sizes the Slang source and argument arrays from the
 pass declarations. This graph needs three image slots and thirteen
-argument words.
+argument words. `studio/abi` reserves two more words in the Slang array
+to align the 96-byte root for Metal. Draws carry only the declared words.
 
 The [Slang build helper](../geometry/device/record.cpp) emits a
 `live/field` tree for the whole `FX` root with `@root`. The Grove scene

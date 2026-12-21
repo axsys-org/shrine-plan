@@ -1,13 +1,11 @@
-// A synchronous shape service after one async preload. Browser and SDL load
-// exactly these fonts and binary. HarfBuzz glyph metrics use thousandths of an em.
+// Preload the browser fonts and HarfBuzz once, then shape synchronously.
+// Glyph metrics use thousandths of an em.
 import * as hb from './type/index.mjs';
 import bidiFactory from './type/bidi.mjs';
 
 const bidi=bidiFactory();
 const segmenter=new Intl.Segmenter('und',{granularity:'grapheme'});
 const utf8=new TextEncoder();
-const fonts={sans:'Inter',mono:'RobotoMono',arabic:'noto-sans-arabic',hebrew:'noto-sans-hebrew',
-    devanagari:'noto-sans-devanagari',emoji:'noto-emoji',jp:'noto-sans-jp'};
 
 async function load(assets,file) {
     if(assets instanceof URL) {
@@ -20,12 +18,24 @@ async function load(assets,file) {
     return data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength);
 }
 
-function preferred(segment) {
-    if(/\p{Emoji_Presentation}|\uFE0F|\u200D/u.test(segment)) return 'emoji';
-    if(/\p{Script=Arabic}/u.test(segment)) return 'arabic';
-    if(/\p{Script=Hebrew}/u.test(segment)) return 'hebrew';
-    if(/\p{Script=Devanagari}/u.test(segment)) return 'devanagari';
-    if(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(segment)) return 'jp';
+// Compile Unicode tests once. The pin supplies the asset names, order and
+// script preferences. Asset keys are leaf names even in a filesystem host.
+function cascade({faces=[],fallback=[],preferred={},replacement}={}) {
+    const key=s=>typeof s==='string' && /^[a-zA-Z0-9_-]+$/.test(s);
+    const names=new Set();
+    for(const {id,asset} of faces) {
+        if(!key(id)||!key(asset)||names.has(id)) throw Error('Invalid font declaration: '+id);
+        names.add(id);
+    }
+    if(!Array.isArray(fallback)||!fallback.length ||
+       ![replacement,...fallback,...Object.values(preferred)].every(id=>names.has(id)))
+        throw Error('Invalid font cascade');
+    const scripts=Object.entries(preferred).map(([script,name])=>{
+        if(!/^[A-Za-z_]+$/.test(script)) throw Error('Invalid font script: '+script);
+        const pattern=script==='Emoji'?/\p{Emoji_Presentation}|\uFE0F/u:new RegExp('\\p{Script='+script+'}','u');
+        return {pattern,name};
+    });
+    return {files:faces,order:[...fallback],scripts,replacement};
 }
 
 // Split a logical line into shaping runs. The embedding levels come from the
@@ -61,14 +71,30 @@ function visualOrder(runs) {
     return runs;
 }
 
-export async function openTypography(assets) {
-    const faces=new Map();
-    await Promise.all(Object.entries(fonts).map(async ([id,file])=>{
-        const blob=new hb.Blob(await load(assets,file));
-        const font=new hb.Font(new hb.Face(blob));
+export async function openTypography(assets,fontSet) {
+    const {files,order,scripts,replacement}=cascade(fontSet);
+    const faces=new Map(),loaded=new Map();
+    await Promise.all([...new Set(files.map(f=>f.asset))].map(async file=>{
+        const face=new hb.Face(new hb.Blob(await load(assets,file)));
+        if(!face.collectUnicodes().length) throw Error('No Unicode coverage in '+file);
+        loaded.set(file,face);
+    }));
+    // Keep variations immutable per name. Outlines and shape results can
+    // share the existing face-id keys, even when the font bytes are shared.
+    for(const {id,asset,axes={}} of files) {
+        const face=loaded.get(asset),font=new hb.Font(face);
+        const limits=face.getAxisInfos();
+        const settings=Object.entries(axes).map(([tag,value])=>{
+            const range=limits[tag];
+            if(!Object.hasOwn(limits,tag)||!Number.isFinite(value)||value<range.min||value>range.max)
+                throw Error('Invalid variation '+id+'.'+tag+'='+value);
+            return new hb.Variation(tag,value);
+        });
+        if(settings.length) font.setVariations(settings);
         font.setScale(1000,1000);
         faces.set(id,font);
-    }));
+    }
+    if(!faces.get(replacement).nominalGlyph(0xfffd)) throw Error('Missing replacement glyph in '+replacement);
     const choices=new Map(),cache=new Map();
     const buffer=new hb.Buffer();
     let breakPolicy,breaking=false;
@@ -91,8 +117,9 @@ export async function openTypography(assets) {
         const id=base+'|'+segment;
         if(choices.has(id)) return choices.get(id);
         const letters=[...segment].filter(c=>!(/\p{Default_Ignorable_Code_Point}/u.test(c)));
-        const order=[preferred(segment),base,'sans','arabic','hebrew','devanagari','jp','emoji'];
-        const chosen=order.find(name=>name && letters.every(c=>faces.get(name).nominalGlyph(c.codePointAt(0))));
+        const preferred=scripts.find(s=>s.pattern.test(segment))?.name;
+        const covers=name=>letters.every(c=>faces.get(name).nominalGlyph(c.codePointAt(0)));
+        const chosen=preferred && covers(preferred)?preferred:covers(base)?base:order.find(covers);
         if(choices.size>=2048) choices.clear();
         choices.set(id,chosen);
         return chosen;
@@ -130,7 +157,7 @@ export async function openTypography(assets) {
     }
     function shape(spec) {
         if(!faces.size) throw Error('Typography closed');
-        const {text,px,face='sans',width=0}=spec;
+        const {text,px,face=order[0],width=0}=spec;
         if(typeof text!=='string'||!Number.isFinite(px)||px<=0||!Number.isFinite(width)||width<0||!faces.has(face))
             throw Error('Invalid shape request');
         const id=[face,px,width,text].join('|');
@@ -178,7 +205,7 @@ export async function openTypography(assets) {
                 const start=display.length;
                 if(!chosen) missing.push({start:byte,end:next});
                 display+=chosen?segment:'\uFFFD';
-                clusters.push({byte,next,index:start,end:display.length,face:chosen??'mono',level:levels[index]});
+                clusters.push({byte,next,index:start,end:display.length,face:chosen??replacement,level:levels[index]});
                 byte=next;
             }
             // Foil owns the soft-break policy. Reshape each cut in isolation
@@ -214,6 +241,7 @@ export async function openTypography(assets) {
         return result;
     }
     return {
+        address:'/io/text/shape/harfbuzz',
         shape,
         setBreaker(fn){breakPolicy=fn;cache.clear();},
         measure(spec){return shape(spec).gaps.map(({byte,x,line})=>[byte,x,line].join(',')).join('|');},
