@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Local Shrine host control helper: status, compatibility check, cold checkpoint, upgrade, and restore.
+
+Enforces the critical Shrine/Mesa persistence invariants:
+  - Rejects incompatible release/arena combinations BEFORE opening arena.dat
+  - Quiesces the service before taking a cold checkpoint and records scry root hash + SHA-256
+  - Restores ONLY snap/arena.dat while preserving mesa/{ring*,mark} so mesa_wire/resumed
+    increments `rift` and peers accept the restored world cleanly
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return 'sha256:' + h.hexdigest()
+
+
+def load_json(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def check_release_compat(world_desc: dict, manifest: dict) -> tuple[bool, str]:
+    compat = manifest.get('compatibility', {})
+    wcompat = world_desc.get('compatibility', {})
+    if not wcompat:
+        return True, 'world has no recorded compatibility constraint'
+    fmt = wcompat.get('persistence_format')
+    allowed = compat.get('compatible_from_persistence', [compat.get('persistence_format')])
+    if fmt and fmt not in allowed:
+        return False, f'persistence_format {fmt!r} not in {allowed!r}'
+    if wcompat.get('runtime_abi') and compat.get('runtime_abi') and wcompat['runtime_abi'] != compat['runtime_abi']:
+        return False, f'runtime_abi {wcompat["runtime_abi"]!r} != {compat["runtime_abi"]!r}'
+    if wcompat.get('sovereign_shape') and compat.get('sovereign_shape') and wcompat['sovereign_shape'] != compat['sovereign_shape']:
+        return False, f'sovereign_shape {wcompat["sovereign_shape"]!r} != {compat["sovereign_shape"]!r}'
+    return True, 'compatible'
+
+
+def scry_root_hash(release_dir: Path, snap_dir: Path) -> str:
+    scry = release_dir / 'bin' / 'scry'
+    if not scry.is_file():
+        return ''
+    arena = snap_dir / 'arena.dat'
+    if not arena.is_file():
+        return ''
+    env = dict(os.environ)
+    env.pop('LD_LIBRARY_PATH', None)
+    # Run scry against an isolated temp dir (with symlinked arena.dat and its own
+    # empty arena.commit.lock) so we never mutate live snap/ lock ownership as root
+    # and extracted checkpoint bundles without lock files always verify cleanly.
+    with tempfile.TemporaryDirectory(prefix='shrine-scry-') as tmp:
+        sdir = Path(tmp) / 'snap'
+        sdir.mkdir(mode=0o700)
+        (sdir / 'arena.dat').symlink_to(arena.resolve())
+        (sdir / 'arena.commit.lock').touch()
+        out = subprocess.check_output([str(scry), str(sdir), 'root'], text=True, env=env)
+    return out.strip()
+
+
+def match_owner(ref_path: Path, target_path: Path):
+    """Ensure files written by root-invoked shrine-ctl keep the instance user's uid/gid."""
+    if os.geteuid() != 0:
+        return
+    try:
+        st = ref_path.stat()
+        os.chown(target_path, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+
+
+def systemd_ctl(action: str, unit: str, skip_systemd: bool):
+    if skip_systemd:
+        return
+    subprocess.run(['systemctl', action, unit], check=True)
+
+
+def cmd_status(args):
+    host_cfg = load_json(args.config)
+    release_dir = args.release_dir.resolve()
+    manifest = load_json(release_dir / 'manifest.json')
+    node = host_cfg['node']
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
+    inst = state_root / 'instances' / node
+    world_path = inst / 'world.json'
+    world = load_json(world_path) if world_path.is_file() else {}
+    arena = inst / 'snap' / 'arena.dat'
+    mesa = inst / 'mesa'
+    compat_ok, compat_msg = check_release_compat(world, manifest)
+    info = {
+        'host_id': host_cfg.get('host_id', ''),
+        'role': host_cfg.get('role', ''),
+        'node': node,
+        'release_id': manifest.get('release_id', ''),
+        'release_label': manifest.get('label', ''),
+        'world_state': world.get('state', 'uninitialized'),
+        'arena_exists': arena.is_file(),
+        'arena_bytes': arena.stat().st_size if arena.is_file() else 0,
+        'mesa_files': sorted(p.name for p in mesa.iterdir()) if mesa.is_dir() else [],
+        'compatible': compat_ok,
+        'compatibility_detail': compat_msg,
+    }
+    print(json.dumps(info, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_verify_compat(args):
+    host_cfg = load_json(args.config)
+    node = host_cfg['node']
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
+    world = load_json(state_root / 'instances' / node / 'world.json')
+    manifest = load_json(args.target_release / 'manifest.json')
+    ok, msg = check_release_compat(world, manifest)
+    print(json.dumps({'compatible': ok, 'detail': msg, 'target_release': manifest.get('release_id')}))
+    return 0 if ok else 2
+
+
+def cmd_checkpoint(args):
+    host_cfg = load_json(args.config)
+    release_dir = args.release_dir.resolve()
+    manifest = load_json(release_dir / 'manifest.json')
+    node = host_cfg['node']
+    role = host_cfg.get('role', 'ops')
+    unit = f'shrine@{role}.service'
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
+    inst = state_root / 'instances' / node
+    snap_dir = inst / 'snap'
+    arena = snap_dir / 'arena.dat'
+
+    if not args.no_quiesce:
+        systemd_ctl('stop', unit, args.skip_systemd)
+    try:
+        if not arena.is_file():
+            raise RuntimeError(f'Missing arena: {arena}')
+        world = load_json(inst / 'world.json')
+        arena_digest = sha256_file(arena)
+        root_hash = scry_root_hash(release_dir, snap_dir)
+        ckpt_id = args.id or f'ckpt-{int(time.time())}-{arena_digest[7:15]}'
+        meta = {
+            'schema_version': 1,
+            'checkpoint_id': ckpt_id,
+            'created_at': int(time.time()),
+            'node': node,
+            'host_id': host_cfg.get('host_id', ''),
+            'release_id': manifest['release_id'],
+            'compatibility': world.get('compatibility') or manifest.get('compatibility', {}),
+            'arena_sha256': arena_digest,
+            'arena_bytes': arena.stat().st_size,
+            'scry_root_hash': root_hash,
+            'world': world,
+            'note': 'Excludes mesa private keys (ring*) and mark; restore preserves live mesa/mark to bump rift.',
+        }
+        out_path = Path(args.output) if args.output else (inst / 'checkpoints' / f'{ckpt_id}.tar.gz')
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='shrine-ckpt-') as tmp:
+            meta_file = Path(tmp) / 'checkpoint.json'
+            meta_file.write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n')
+            with tarfile.open(out_path, 'w:gz') as tar:
+                tar.add(meta_file, arcname='checkpoint.json')
+                tar.add(arena, arcname='snap/arena.dat')
+                tar.add(inst / 'world.json', arcname='world.json')
+        print(json.dumps({'ok': True, 'checkpoint_id': ckpt_id, 'path': str(out_path), 'meta': meta}, indent=2))
+    finally:
+        if not args.no_quiesce and not args.stay_stopped:
+            systemd_ctl('start', unit, args.skip_systemd)
+    return 0
+
+
+def cmd_restore(args):
+    host_cfg = load_json(args.config)
+    release_dir = args.release_dir.resolve()
+    manifest = load_json(release_dir / 'manifest.json')
+    node = host_cfg['node']
+    role = host_cfg.get('role', 'ops')
+    unit = f'shrine@{role}.service'
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
+    inst = state_root / 'instances' / node
+    snap_dir = inst / 'snap'
+
+    with tempfile.TemporaryDirectory(prefix='shrine-restore-') as tmp:
+        stage = Path(tmp)
+        with tarfile.open(args.bundle, 'r:*') as tar:
+            tar.extractall(stage, filter='data')
+        meta = load_json(stage / 'checkpoint.json')
+        staged_arena = stage / 'snap' / 'arena.dat'
+        if not staged_arena.is_file():
+            raise RuntimeError('Checkpoint bundle missing snap/arena.dat')
+        if meta.get('node') != node:
+            raise RuntimeError(f'Checkpoint node {meta.get("node")!r} does not match host config node {node!r}')
+        actual_digest = sha256_file(staged_arena)
+        if actual_digest != meta.get('arena_sha256'):
+            raise RuntimeError(f'Checkpoint arena digest mismatch: {actual_digest} != {meta.get("arena_sha256")}')
+        ok, detail = check_release_compat({'compatibility': meta.get('compatibility', {})}, manifest)
+        if not ok:
+            raise RuntimeError(f'Checkpoint incompatible with installed release: {detail}')
+        expected_root = meta.get('scry_root_hash', '')
+        if expected_root:
+            actual_root = scry_root_hash(release_dir, stage / 'snap')
+            if actual_root != expected_root:
+                raise RuntimeError(f'Checkpoint scry root hash mismatch: {actual_root!r} != {expected_root!r}')
+
+        systemd_ctl('stop', unit, args.skip_systemd)
+        try:
+            # CRITICAL: Replace ONLY snap/arena.dat and world.json (ready).
+            # NEVER delete or roll back inst/mesa/{ring*,mark}!
+            snap_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+            match_owner(inst, snap_dir)
+            tmp_arena = snap_dir / 'arena.dat.restore'
+            shutil.copy2(staged_arena, tmp_arena)
+            match_owner(inst, tmp_arena)
+            tmp_arena.replace(snap_dir / 'arena.dat')
+            world = load_json(stage / 'world.json')
+            world['state'] = 'ready'
+            world.pop('attempt', None)
+            world_path = inst / 'world.json'
+            world_path.write_text(json.dumps(world, indent=2, sort_keys=True) + '\n')
+            match_owner(inst, world_path)
+            for item in snap_dir.iterdir():
+                match_owner(inst, item)
+        finally:
+            if not args.stay_stopped:
+                systemd_ctl('start', unit, args.skip_systemd)
+
+    print(json.dumps({
+        'ok': True,
+        'restored_checkpoint': meta.get('checkpoint_id'),
+        'node': node,
+        'mesa_preserved': True,
+    }, indent=2))
+    return 0
+
+
+def cmd_upgrade(args):
+    host_cfg = load_json(args.config)
+    node = host_cfg['node']
+    role = host_cfg.get('role', 'ops')
+    unit = f'shrine@{role}.service'
+    state_root = Path(host_cfg.get('state_dir', '/var/lib/shrine'))
+    inst = state_root / 'instances' / node
+    target = args.target_release.resolve()
+    manifest = load_json(target / 'manifest.json')
+    world = load_json(inst / 'world.json')
+
+    ok, detail = check_release_compat(world, manifest)
+    if not ok:
+        raise SystemExit(f'shrine-ctl upgrade: REJECTED incompatible release {target}: {detail}')
+
+    # Pre-upgrade cold checkpoint
+    ckpt_args = argparse.Namespace(
+        config=args.config, release_dir=args.release_dir, id=f'pre-upgrade-{int(time.time())}',
+        output=None, no_quiesce=False, stay_stopped=True, skip_systemd=args.skip_systemd,
+    )
+    cmd_checkpoint(ckpt_args)
+
+    # Atomic symlink flip of /opt/shrine/current (or --current-link)
+    link_path = Path(args.current_link)
+    tmp_link = link_path.parent / (link_path.name + '.new')
+    tmp_link.unlink(missing_ok=True)
+    tmp_link.symlink_to(target)
+    tmp_link.replace(link_path)
+
+    systemd_ctl('start', unit, args.skip_systemd)
+    print(json.dumps({'ok': True, 'active_release': manifest['release_id'], 'link': str(link_path)}, indent=2))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=Path('/etc/shrine/host.json'))
+    parser.add_argument('--release-dir', type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument('--skip-systemd', action='store_true', help='Skip systemctl stop/start (for offline/test runs)')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    sub.add_parser('status')
+
+    p_vc = sub.add_parser('verify-compat')
+    p_vc.add_argument('target_release', type=Path)
+
+    p_ck = sub.add_parser('checkpoint')
+    p_ck.add_argument('--id', default='')
+    p_ck.add_argument('--output', default='')
+    p_ck.add_argument('--no-quiesce', action='store_true')
+    p_ck.add_argument('--stay-stopped', action='store_true')
+
+    p_rs = sub.add_parser('restore')
+    p_rs.add_argument('bundle', type=Path)
+    p_rs.add_argument('--stay-stopped', action='store_true')
+
+    p_up = sub.add_parser('upgrade')
+    p_up.add_argument('target_release', type=Path)
+    p_up.add_argument('--current-link', default='/opt/shrine/current')
+
+    args = parser.parse_args()
+    dispatch = {
+        'status': cmd_status,
+        'verify-compat': cmd_verify_compat,
+        'checkpoint': cmd_checkpoint,
+        'restore': cmd_restore,
+        'upgrade': cmd_upgrade,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

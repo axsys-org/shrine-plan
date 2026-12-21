@@ -67,7 +67,8 @@
 
 (declare-cstr LocalBinding FOIL_NEW_ELAB_ROOT
   [name (tnat 0)]
-  [type tany])
+  [type tany]
+  [origin tany])
 
 (declare-cstr ElabEnv FOIL_NEW_ELAB_ROOT
   [locals (tarr tany)]
@@ -90,6 +91,7 @@
 
 (define local-name LocalBinding.name)
 (define local-type LocalBinding.type)
+(define local-origin LocalBinding.origin)
 
 (define env-locals ElabEnv.locals)
 (define env-type-vars ElabEnv.type-vars)
@@ -109,7 +111,7 @@
 (define (push-locals bindings env)
   (env-with-locals (Weld bindings (env-locals env)) env))
 (define (push-local name typ env)
-  (push-locals [($LocalBinding name typ)] env))
+  (push-locals [($LocalBinding name typ 0)] env))
 
 (define (span-blurb span)
   (Ifz span "unknown-location"
@@ -781,17 +783,17 @@
         ((Eq tag "s_face")
           (let ((r (elab-type (_0 state) env (surf-face-kid arg) 0)))
             [(_0 r)
-             (snoc [($LocalBinding (surf-face-name arg) (_1 r)) (_1 r)]
+             (snoc [($LocalBinding (surf-face-name arg) (_1 r) 0) (_1 r)]
                (_1 state))]))
         ((And (Eq tag "s_ref") (Eq 1 (Sz (surf-ref-path arg))))
           (need env inferred "lambda parameter needs a type annotation" arg)
           [(_0 state)
-           (snoc [($LocalBinding (_0 (surf-ref-path arg)) inferred) inferred]
+           (snoc [($LocalBinding (_0 (surf-ref-path arg)) inferred 0) inferred]
              (_1 state))])
         ((Eq tag "s_hole")
           (need env inferred
             "lambda wildcard needs an expected function type" arg)
-          [(_0 state) (snoc [($LocalBinding 0 inferred) inferred] (_1 state))])
+          [(_0 state) (snoc [($LocalBinding 0 inferred 0) inferred] (_1 state))])
         (else (new-elab-error env "unsupported lambda parameter" arg))))
     [compiler []]
     args))
@@ -926,14 +928,24 @@
     [(tc-local scrut-ty distance 0)]
     field-ty))
 
-;; Re-type the innermost local (the match scrutinee elab-case pushed)
-;; without moving it, so arm bodies see the narrowed member's faces while
-;; slot accounting stays aligned with lower-match's one-let framing.
-(define (narrow-scrutinee env narrowed)
-  (env-with-locals
-    (Weld [($LocalBinding match-scrutinee-name narrowed)]
-      (drop 1 (env-locals env)))
-    env))
+;; Re-type the innermost local (the match scrutinee elab-case pushed at slot 0)
+;; and, when the scrutinee expression was itself a local variable at
+;; `scrut-slot` (>= 1 in env), re-type that local binding in place too,
+;; without moving any slots so arm and fallthrough bodies see both bare faces
+;; and the narrowed variable while slot accounting stays aligned with
+;; lower-match's one-let framing.
+(define (narrow-scrutinee env scrut-slot narrowed)
+  (define locals (env-locals env))
+  (define slot0 (Ix 0 locals))
+  (define orig0 (If (local-origin slot0) (local-origin slot0) (local-type slot0)))
+  (define locals1 (Up 0 ($LocalBinding match-scrutinee-name narrowed orig0) locals))
+  (define locals2
+    (Ifz scrut-slot
+      locals1
+      (let* ((orig (Ix scrut-slot locals1))
+             (orig-ty (If (local-origin orig) (local-origin orig) (local-type orig))))
+        (Up scrut-slot ($LocalBinding (local-name orig) narrowed orig-ty) locals1))))
+  (env-with-locals locals2 env))
 
 ;; Bare-name field resolution: a local whose type views to a row exposes
 ;; its faces as bare names, resolving to a projection of that local.  The
@@ -2396,7 +2408,7 @@
   ;; binder pattern adds TC_LET projections over that slot.
   ;; open-mode: 0 = closed union, 1 = any (unboxed typed-key when th!=0,
   ;;            boxed pail when th==0), 2 = pail (always boxed (B inner)).
-  (define (elab-case-arm compiler env scrut-ty opt-keys open-mode arm)
+  (define (elab-case-arm compiler env scrut-ty scrut-slot scrut-local-name opt-keys open-mode arm)
     (define pat (surf-strip-spans (surf-arm-pat arm)))
     (define body-surf (surf-arm-val arm))
     (define goal (env-goal env))
@@ -2462,7 +2474,7 @@
       ;; Arm bodies see the scrutinee narrowed to the member, so its
       ;; faces spread as bare names alongside any explicit binders.
       (finish-arm
-        (bind-positional (_0 mr) (narrow-scrutinee env narrowed) items binders)
+        (bind-positional (_0 mr) (narrow-scrutinee env scrut-slot narrowed) items binders)
         narrowed key))
     ;; Helper to unwrap a uniform pail `(B inner_val)` in open-match arms:
     ;; `(Ix 0 scrut)` (restoring typed heads via `codec` if non-canonical).
@@ -2515,8 +2527,12 @@
                          (cr (compiler-canon-codec (_0 br) typ))
                          (c1 (_0 cr))
                          (codec (_1 cr))
-                         ;; Shadow match-scrutinee-name at slot 0 with unwrapped inner value!
-                         (e-inner (push-local match-scrutinee-name typ env))
+                         ;; Shadow match-scrutinee-name (and scrutinized local if any)
+                         ;; at slot 0 with unwrapped inner value!
+                         (e-inner
+                           (push-local
+                             (Ifz scrut-local-name match-scrutinee-name scrut-local-name)
+                             typ env))
                          (bound (bind-positional c1 e-inner items binders))
                          (br-body (arm-body (_0 bound) (_1 bound)))
                          (inner-tc
@@ -2530,7 +2546,7 @@
                     [(_0 br-body) [(tc-arm (tc-ty body-tc) typ body-tc key) key]])
                   (let ((key (flat-arm-key [(_2 bm) (_3 bm)])))
                     (finish-arm
-                      (bind-positional c0 (narrow-scrutinee env typ) items binders)
+                      (bind-positional c0 (narrow-scrutinee env scrut-slot typ) items binders)
                       typ key))))
               (let* ((kr (nt:typed-key (compiler-world (_0 vr)) typ))
                      (key (flat-arm-key (_1 kr)))
@@ -2538,7 +2554,7 @@
                 (need env (includes (Equal key) opt-keys)
                   "match arm is not a member of the scrutinee union" typ)
                 (finish-arm
-                  (bind-positional c1 (narrow-scrutinee env typ) items binders)
+                  (bind-positional c1 (narrow-scrutinee env scrut-slot typ) items binders)
                   typ key)))))))
     ;; A named-type arm: narrow the scrutinee to the pattern type.  With a
     ;; binder name (the classic (name : Type) arm) the whole member binds
@@ -2563,9 +2579,13 @@
                        (c1 (_0 cr))
                        (codec (_1 cr))
                        (unwrap-tc (open-unwrap-tc typ codec))
-                       ;; Push unwrapped inner as slot 0 (named binder-name if given,
-                       ;; or match-scrutinee-name so bare spread faces read from inner).
-                       (e0 (push-local match-scrutinee-name typ env))
+                       ;; Push unwrapped inner as slot 0 (named after the scrutinized
+                       ;; local if any, or match-scrutinee-name so bare spread faces
+                       ;; read from inner).
+                       (e0
+                         (push-local
+                           (Ifz scrut-local-name match-scrutinee-name scrut-local-name)
+                           typ env))
                        (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
                        (br-body (arm-body c1 e1))
                        (inner-tc
@@ -2577,7 +2597,7 @@
                        (body-tc (tc-letrec (tc-ty inner-tc) [unwrap-tc] inner-tc)))
                   [(_0 br-body) [(tc-arm (tc-ty body-tc) typ body-tc key) key]])
                 (let* ((key (flat-arm-key [(_2 bm) (_3 bm)]))
-                       (e0 (narrow-scrutinee env typ))
+                       (e0 (narrow-scrutinee env scrut-slot typ))
                        (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
                        (br-body (arm-body c0 e1))
                        (body-tc
@@ -2593,7 +2613,7 @@
                    (c1 (compiler-with-world (_0 kr) (_0 vr))))
               (need env (includes (Equal key) opt-keys)
                 "match arm is not a member of the scrutinee union" typ)
-              (let* ((e0 (narrow-scrutinee env typ))
+              (let* ((e0 (narrow-scrutinee env scrut-slot typ))
                      (e1 (Ifz binder-name e0 (push-local binder-name typ e0)))
                      (br-body (arm-body c1 e1))
                      (body-tc
@@ -2664,11 +2684,18 @@
       (If open?
         0
         (map (lambda (k) (Ifz k 0 (flat-arm-key k))) (_1 okr))))
+    (define scrut-is-local? (Eq "TC_LOCAL" (Hd scrut)))
+    ;; Slot index of the scrutinized variable inside `env1` (where slot 0 is
+    ;; match-scrutinee-name), or 0 when scrut is not a local variable.
+    (define scrut-slot
+      (If scrut-is-local? (Inc (tc-local-slot scrut)) 0))
+    (define scrut-local-name
+      (If scrut-is-local? (local-name (Ix (tc-local-slot scrut) (env-locals env))) 0))
     (define env1 (push-local match-scrutinee-name scrut-ty env))
     (define ar
       (foldl
         (lambda (state arm)
-          (let ((r (elab-case-arm (_0 state) env1 scrut-ty opt-keys open-mode arm)))
+          (let ((r (elab-case-arm (_0 state) env1 scrut-ty scrut-slot scrut-local-name opt-keys open-mode arm)))
             [(_0 r) (snoc (_1 r) (_1 state))]))
         [(_0 okr) []] arms))
     (define infos (_1 ar))
@@ -2696,14 +2723,37 @@
           opt-keys)))
     (need env (Nil (And no-heir? (Sz uncovered)))
       "non-exhaustive match" ["missing" uncovered])
+    ;; Narrow the scrutinee (and local variable if any) in the fallthrough
+    ;; branch to the residual uncovered options of a closed union match.
+    (define uncovered-opts
+      (If open?
+        []
+        (ifoldl
+          (lambda (acc i opt)
+            (let ((k (Ix i opt-keys)))
+              (If (Or (Nil k) (Nil (cairn:getax k arm-key-set)))
+                (snoc opt acc)
+                acc)))
+          [] (_1 or0))))
+    (define fall-env
+      (If (Or open?
+            (Or no-heir?
+              (Or (Eq 0 (Sz uncovered-opts))
+                (Eq (Sz uncovered-opts) (Sz (_1 or0))))))
+        env1
+        (let ((fall-ty
+                (If (Eq 1 (Sz uncovered-opts))
+                  (Ix 0 uncovered-opts)
+                  (nt:tsum uncovered-opts))))
+          (narrow-scrutinee env1 scrut-slot fall-ty))))
     ;; The fallthrough elaborates with the scrutinee local in scope: it is
     ;; lowered inside the match's let, so its slots must account for it.
     (define fallr
       (If no-heir?
         [(_0 ar) (tc-mean ["unreachable" arm-keys])]
         (If goal
-          (check-value (_0 ar) env1 fall goal)
-          (elab-value-go (_0 ar) (clear-goal env1) fall))))
+          (check-value (_0 ar) fall-env fall goal)
+          (elab-value-go (_0 ar) (clear-goal fall-env) fall))))
     (define out-r
       (If goal
         [(_0 fallr) goal]
@@ -2816,8 +2866,8 @@
     (define self-ret (If declared declared nt:tbot))
     (define self-type (nt:tfun argtys self-ret))
     (define frame
-      (Weld [($LocalBinding 0 self-type)]
-        (map (lambda (pair) ($LocalBinding (_0 pair) (_1 pair)))
+      (Weld [($LocalBinding 0 self-type 0)]
+        (map (lambda (pair) ($LocalBinding (_0 pair) (_1 pair) 0))
           (zip names argtys))))
     (define inner (push-locals frame (clear-goal env)))
     (define br
@@ -2831,7 +2881,7 @@
   ;; wins (box[nat].get -> /boot/box/get); a bare source-visible global is
   ;; the UFCS fallback.  The receiver rides last, so written argument i
   ;; pairs with the method's parameter i.
-  (define (meth-function compiler env rcvr-ty name)
+  (define (meth-function compiler env rcvr-ty orig-ty name)
     (define subject (compiler-subject compiler))
     (define (nominal-of t)
       (cond
@@ -2951,8 +3001,40 @@
     ;; member hit projects nothing ([1 []]); a brand forwards to its
     ;; payload with one projection per unwrapped layer; the bare-global
     ;; fallback ([0 []]) takes the receiver as written.
-    (define (resolve c t depth)
+    ;; When `path` is a variant path `P/v` whose parent `P` is a bound nominal
+    ;; sum type in `world`, return `P` (else 0).
+    (define (parent-sum-path c path)
+      (If (Or (Nil path) (Le (Sz path) 1))
+        0
+        (let ((parent (take (Dec (Sz path)) path)))
+          (If (Nil (nt:type-bound? (compiler-world c) parent))
+            0
+            (let* ((r (nt:lookup-type-entry (compiler-world c) parent))
+                   (mono (nt:scheme-body (nt:type-entry-scheme (_1 r)))))
+              (If (nt:sum-type? mono) parent 0))))))
+    ;; Enclosing nominal sum namespace for a narrowed sub-sum `tsum([P/v1 ...])`
+    ;; or a narrowed single sum variant `P/v`, or 0 if none.
+    (define (sum-parent-of c t)
+      (cond
+        ((nt:sum-type? t)
+          (let ((opts (nt:sum-options t)))
+            (Ifz (Sz opts)
+              0
+              (let ((p0 (parent-sum-path c (nominal-of (Ix 0 opts)))))
+                (If (And p0
+                      (all (lambda (o)
+                             (Equal p0 (parent-sum-path c (nominal-of o))))
+                        opts))
+                  p0
+                  0)))))
+        (else (parent-sum-path c (nominal-of t)))))
+    (define (resolve-member c t depth)
       (define mres (member-for (nominal-of t)))
+      (define pmres
+        (If mres
+          0
+          (let ((sp (sum-parent-of c t)))
+            (And sp (member-for sp)))))
       (cond
         (mres
           (let* ((member (_0 mres))
@@ -2964,27 +3046,47 @@
         ;; projected to it.  T's own namespace was probed first, above.
         ((And (Lt depth 8) (brand-row? t))
           (let* ((payload (nt:row-item-value (_0 (nt:row-items t))))
-                 (r (resolve c payload (Inc depth)))
-                 (pj (_3 r)))
-            [(_0 r) (_1 r) (_2 r)
-             (If (_0 pj) [1 (Weld [[t payload]] (_1 pj))] pj)]))
+                 (r (resolve-member c payload (Inc depth))))
+            (Ifz r
+              0
+              (let ((pj (_3 r)))
+                [(_0 r) (_1 r) (_2 r)
+                 (If (_0 pj) [1 (Weld [[t payload]] (_1 pj))] pj)]))))
+        ;; A narrowed sum variant (`rex/leaf`, `maybe/some[nat]`) or residual
+        ;; sub-sum (`tsum([rex/nest, rex/shut, rex/leaf])`) inherits UFCS
+        ;; methods from its enclosing nominal sum when its own namespace
+        ;; does not declare that member.  Tag pj with 2 so meth-specialize
+        ;; infers generic arguments against the sum parameter instead of
+        ;; assuming the variant's own type-arg list matches the method's.
+        (pmres
+          (let* ((member (_0 pmres))
+                 (mhit (_1 pmres))
+                 (gr (global-reference-canonical-hit c env member mhit)))
+            [(_0 gr) (_1 gr) t [2 []]]))
         ((And (Lt depth 8)
            (Or (nt:type-ref? t) (nt:type-app? t)))
           (let* ((vr (nt:view (compiler-world c) t))
                  (c1 (compiler-with-world (_0 vr) c)))
             (If (Equal (_1 vr) t)
-              (let ((r (global-reference c1 env [name])))
-                [(_0 r) (_1 r) rcvr-ty [0 []]])
-              (resolve c1 (_1 vr) (Inc depth)))))
-        (else
-          (let ((r (global-reference c env [name])))
-            [(_0 r) (_1 r) rcvr-ty [0 []]]))))
-    (resolve compiler rcvr-ty 0))
+              0
+              (resolve-member c1 (_1 vr) (Inc depth)))))
+        (else 0)))
+    (define direct (resolve-member compiler rcvr-ty 0))
+    (If direct
+      direct
+      (let ((from-orig
+              (If (And orig-ty (Nil (Equal orig-ty rcvr-ty)))
+                (resolve-member compiler orig-ty 0)
+                0)))
+        (If from-orig
+          [(_0 from-orig) (_1 from-orig) rcvr-ty [2 (_1 (_3 from-orig))]]
+          (let ((r (global-reference compiler env [name])))
+            [(_0 r) (_1 r) rcvr-ty [0 []]])))))
   ;; A generic method instantiates from its receiver: a template-typed
   ;; receiver (bst[@v]) supplies its symbolic arguments, a ground /ty-ap
   ;; reference decodes its own, and otherwise the receiver joins the
   ;; two-phase argument matching as the trailing parameter.
-  (define (meth-specialize compiler env f rcvr-ty name margs)
+  (define (meth-specialize compiler env f rcvr-ty fast? name margs)
     (define scm (tc-ty f))
     (define world (compiler-world compiler))
     (define param-count (Sz (nt:scheme-parameters scm)))
@@ -3006,17 +3108,19 @@
       ;; The receiver-driven fast paths apply only when the method is
       ;; generic over exactly the receiver's arguments (accessors); a
       ;; method with extra parameters (map's @b) goes through matching.
-      ((And (nt:type-app? rcvr-ty)
-         (Eq param-count (Sz (nt:ty-app-arguments rcvr-ty))))
+      ((And fast?
+         (And (nt:type-app? rcvr-ty)
+           (Eq param-count (Sz (nt:ty-app-arguments rcvr-ty)))))
         (let* ((sr (nt:specialize-scheme world scm
                      (nt:ty-app-arguments rcvr-ty)))
                (res (specialized-reference compiler sr
                       (nt:ty-app-arguments rcvr-ty))))
           [(_0 res) [(_1 res) 0]]))
-      ((And (nt:type-ref? rcvr-ty)
-         (And (ty-ap-path? (nt:type-ref-path rcvr-ty))
-           (Eq param-count
-             (Sz (drop 1 (ty-ap-decode (nt:type-ref-path rcvr-ty)))))))
+      ((And fast?
+         (And (nt:type-ref? rcvr-ty)
+           (And (ty-ap-path? (nt:type-ref-path rcvr-ty))
+             (Eq param-count
+               (Sz (drop 1 (ty-ap-decode (nt:type-ref-path rcvr-ty))))))))
         (let* ((dr (nt:decode-application-arguments nt:lookup-type-entry
                      world (nt:scheme-parameters scm)
                      (drop 1 (ty-ap-decode (nt:type-ref-path rcvr-ty)))))
@@ -3036,7 +3140,11 @@
     (define rcvr (_1 state))
     (define name (surf-mseg-name seg))
     (define margs (surf-mseg-args seg))
-    (define fr0 (meth-function (_0 state) env (tc-ty rcvr) name))
+    (define orig-ty
+      (If (Eq "TC_LOCAL" (Hd rcvr))
+        (local-origin (Ix (tc-local-slot rcvr) (env-locals env)))
+        0))
+    (define fr0 (meth-function (_0 state) env (tc-ty rcvr) orig-ty name))
     ;; A brand receiver is projected to the payload the method resolved
     ;; against (one Ix 0 per forwarded layer) before the call.
     (define pj (_3 fr0))
@@ -3051,7 +3159,8 @@
     (flow compiler
       ((f-pre
          (If (nt:scheme? (tc-ty (_1 fr0)))
-           (meth-specialize (_0 fr0) env (_1 fr0) (_2 fr0) name margs)
+           (meth-specialize (_0 fr0) env (_1 fr0) (_2 fr0)
+             (Nil (Eq 2 (_0 pj))) name margs)
            [(_0 fr0) [(_1 fr0) 0]]))
        (fun (view-type compiler env (tc-ty (_0 f-pre)) "method is not a function"))
        (margs-tc
@@ -3259,7 +3368,7 @@
              (self-ret (If declared-ret declared-ret nt:tbot))
              (self-type (nt:tfun arg-types self-ret))
              (frame-bindings
-               (Weld [($LocalBinding 0 self-type)] bindings))
+               (Weld [($LocalBinding 0 self-type 0)] bindings))
              (inner
                (push-locals frame-bindings
                  (clear-goal env)))

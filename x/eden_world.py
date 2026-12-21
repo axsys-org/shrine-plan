@@ -4,8 +4,18 @@ import os
 from pathlib import Path
 import secrets
 
+from eden_runtime import read_status
+
 
 CHECKPOINT = '.eden-checkpoint'
+STATUS = '.eden-status.json'
+
+
+def _status_checkpointed(world, attempt):
+    data = read_status(Path(world) / 'src' / STATUS)
+    return bool(data
+                and data.get('event') in ('checkpointed', 'ready', 'resumed')
+                and data.get('attempt') == attempt)
 
 
 def write_world(world, descriptor):
@@ -49,7 +59,8 @@ def read_world(world):
             if not isinstance(attempt, str) or not attempt:
                 raise ValueError('invalid initialization attempt')
             receipt = world / 'src' / CHECKPOINT
-            if receipt.is_file() and receipt.read_text() == attempt:
+            if ((receipt.is_file() and receipt.read_text() == attempt)
+                    or _status_checkpointed(world, attempt)):
                 saved['state'] = state = 'ready'
                 saved.pop('attempt')
                 write_world(world, saved)

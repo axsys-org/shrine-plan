@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Headless Shrine key minter for installed release bundles (no Nix, no checkout)."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+PROGRAM = '''(#bind std (#module std))
+(#import std)
+(#bind bplan (#module bplan))
+(#import bplan)
+(#bind mesa (#module mesa))
+(define (bar bytes n) (Add bytes (Lsh 1 (Mul 8 n))))
+(define domain (bar "{domain}" {domain_len}))
+(define (mint ignored)
+  (Seq (Folder "io/mesa")
+    (#let ((keys (mesa:keys 1 domain 1 1 0 0)))
+      (#let ((got (mesa:key-import keys (bar "io/mesa/ring" 12) 1 1 0 1)))
+        (mesa:name-of (Ix 0 got) domain)))))
+(print ("MINTED" (mint 0)))
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('ring', type=Path, help='Destination 32-byte key file (must not already exist)')
+    parser.add_argument('--domain', default='urbtc')
+    parser.add_argument('--release-dir', type=Path, default=None)
+    parser.add_argument('--timeout', type=int, default=300)
+    args = parser.parse_args()
+
+    if args.ring.exists():
+        raise SystemExit(f'shrine-mint: {args.ring} already exists; refusing to overwrite existing key')
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,62}', args.domain):
+        raise SystemExit(f'shrine-mint: invalid domain: {args.domain!r}')
+
+    release_dir = (args.release_dir or Path(__file__).resolve().parent.parent).resolve()
+    wisp = release_dir / 'bin' / 'wisp'
+    template_arena = release_dir / 'genesis' / 'template' / 'arena.dat'
+    reaver_src = release_dir / 'genesis' / 'src' / 'reaver'
+    if not wisp.is_file() or not template_arena.is_file() or not reaver_src.is_dir():
+        raise SystemExit(f'shrine-mint: incomplete release directory {release_dir}')
+
+    env = dict(os.environ)
+    env.pop('LD_LIBRARY_PATH', None)
+
+    with tempfile.TemporaryDirectory(prefix='shrine-mint-') as tmp:
+        work = Path(tmp)
+        (work / 'src').mkdir()
+        shutil.copytree(reaver_src, work / 'src' / 'reaver')
+        (work / 'snap').mkdir()
+        shutil.copy2(template_arena, work / 'snap' / 'arena.dat')
+        program = PROGRAM.format(domain=args.domain, domain_len=len(args.domain))
+        for attempt in range(5):
+            done = subprocess.run(
+                [str(wisp), '--file-root', str(work / 'src'), 'snap', 'root', '_'],
+                cwd=work, input=program, capture_output=True, text=True, timeout=args.timeout, env=env,
+            )
+            combined = done.stdout + done.stderr
+            if 'native address window' in combined and attempt < 4:
+                continue
+            break
+        found = re.search(r'"MINTED"\s+(\d+)', combined)
+        made = work / 'src' / 'io' / 'mesa' / 'ring'
+        if not found or int(found.group(1)) == 0 or not made.is_file() or made.stat().st_size != 32:
+            raise SystemExit('shrine-mint: runtime failed to mint key:\n' + combined[-2000:])
+        name = int(found.group(1))
+        args.ring.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(args.ring, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(made.read_bytes())
+
+    print('0x' + name.to_bytes((name.bit_length() + 7) // 8, 'little').hex())
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

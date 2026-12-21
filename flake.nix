@@ -5,8 +5,8 @@
     flake = false;
   };
   # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
-  # capabilities, libmesa is in the runtime as opset-83 operations) and the warm-up and huge
-  # pages of a fast start (enki PR #70).
+  # capabilities, libmesa is in the runtime as opset-83 operations), the warm-up and huge
+  # pages of a fast start (enki PR #70), and the enki-wasm browser runtime (enki PR #79).
   inputs.enki = {
     url = "github:axsys-org/enki";
   };
@@ -22,8 +22,28 @@
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
+      wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
+      arenasFor = system:
+        import ./nix/arenas.nix {
+          srcRoot = ./.;
+          pkgs = nixpkgs.legacyPackages.${system};
+          enkiPkg = runtimeFor system;
+        };
     in {
-      packages = forAllSystems (system: { runtime = runtimeFor system; });
+      arenaClosures = (arenasFor "x86_64-linux").closures;
+      packages = forAllSystems (system:
+        let
+          arenas = arenasFor system;
+        in {
+          runtime = runtimeFor system;
+          runtime-wasm = wasmRuntimeFor system;
+          inherit (arenas)
+            boot-arena
+            compiler-arena
+            eden-modules-arena
+            core-library-arena
+            ;
+        });
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};

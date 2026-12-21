@@ -1,0 +1,598 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/mesa_peers
+-* '/ops_core
+-* '/ui
+
+ ' Live Ops State HTML Visualiser built with Foil 1.0 + ~| pug_html + ui.foil.
+ '
+ ' Pure SSR view over the authoritative /<self>/ops/* and /<self>/io/mesa
+ ' namespace snapshot. Never reads or renders any credentials or token hashes.
+
+ + ops_ui
+   ' --- Small pure formatting & badge helpers ---
+
+   + dash
+     \ s=str
+     ^ str
+     ? (eq s.len 0) "-"
+     s
+
+   + trunc
+     \ s=str max_n=nat
+     ^ str
+     ? (le s.len max_n) s
+     | str/cat_all [(s.slice 0 max_n) "..."]
+
+   + fmt_uptime
+     \ secs=nat
+     ^ str
+     ? (eq secs 0) "-"
+     ? (lt secs 60) (str/cat_all [(nat/show secs) "s"])
+     ? (lt secs 3600)
+       = m | div secs 60
+         r | sub secs (mul m 60)
+       | str/cat_all [(nat/show m) "m " (nat/show r) "s"]
+     = h   | div secs 3600
+       rem | sub secs (mul h 3600)
+       m   | div rem 60
+     | str/cat_all [(nat/show h) "h " (nat/show m) "m"]
+
+   + fmt_addr
+     \ host=str port=nat
+     ^ str
+     ? (eq host.len 0) "-"
+     ? (eq port 0) host
+     | str/cat_all [host ":" (nat/show port)]
+
+   + badge_cls
+     \ s=str
+     ^ str
+     ? (or (equal[str] s "enrolled")
+         (or (equal[str] s "healthy")
+           (or (equal[str] s "succeeded")
+             (or (equal[str] s "ready")
+               (or (equal[str] s "provider_ready")
+                 (or (equal[str] s "active")
+                   (or (equal[str] s "ok")
+                     (or (equal[str] s "verified")
+                       (or (equal[str] s "enabled")
+                         (or (equal[str] s "live") (equal[str] s "online")))))))))))
+       "span.badge.bOk"
+     ? (or (equal[str] s "pending")
+         (or (equal[str] s "requested")
+           (or (equal[str] s "in_flight")
+             (or (equal[str] s "submitting")
+               (or (equal[str] s "polling")
+                 (or (equal[str] s "creating")
+                   (or (equal[str] s "new") (equal[str] s "connecting"))))))))
+       "span.badge.bInfo"
+     ? (or (equal[str] s "decommissioning")
+         (or (equal[str] s "needs_attention")
+           (or (equal[str] s "degraded")
+             (or (equal[str] s "drift") (equal[str] s "unverified")))))
+       "span.badge.bWarn"
+     ? (or (equal[str] s "failed")
+         (or (equal[str] s "rejected")
+           (or (equal[str] s "unhealthy")
+             (or (equal[str] s "error")
+               (or (equal[str] s "barred") (equal[str] s "disabled"))))))
+       "span.badge.bErr"
+     "span.badge.bMuted"
+
+   + badge
+     \ s=str
+     ^ ui/node
+     | ui/t (:/badge_cls s) (:/dash s)
+
+   + recent_audit
+     \ xs=row[ops_core/audit_rec]
+     ^ row[ops_core/audit_rec]
+     = rev xs.rev
+     ? (le rev.len 25) rev
+     | (row/range 0 25).map (\ i=nat (rev.at i))
+
+   ' --- Section components rendered via ~| pug_html ---
+
+   + render_policy
+     \ cfg=ops_core/ops_config
+     ^ ui/node
+     = sizes   | str/split_byte 44 cfg.allowed_sizes
+       regions | str/split_byte 44 cfg.allowed_regions
+       has_pk  | gt cfg.release_pubkey.len 0
+     ~| pug_html
+       div.policy_grid:
+         div.policy_item:
+           span.k "Env Tag"
+           span.v.mono (:/dash cfg.env_tag)
+         div.policy_item:
+           span.k "Host Cap"
+           span.v.mono (nat/show cfg.max_hosts) " max"
+         div.policy_item:
+           span.k "Default TTL"
+           span.v.mono (nat/show cfg.default_ttl_s) "s"
+         div.policy_item:
+           span.k "Release Pubkey"
+           if has_pk:
+             span.v.mono (:/trunc cfg.release_pubkey 16)
+           else:
+             span.v.muted "unset"
+         div.policy_item.span_full:
+           span.k "Allowed Regions"
+           div.chip_row:
+             for rg in regions:
+               if (gt rg.trim_ascii.len 0):
+                 span.chip.mono rg.trim_ascii
+         div.policy_item.span_full:
+           span.k "Allowed Sizes"
+           div.chip_row:
+             for sz in sizes:
+               if (gt sz.trim_ascii.len 0):
+                 span.chip.mono sz.trim_ascii
+
+   + render_provider_row
+     \ p=ops_core/provider_rec
+     ^ ui/node
+     = st_lbl=str (? p.enabled "enabled" "disabled")
+       rl_lbl=str (? (gt p.rate_limit_rem 0) (nat/show p.rate_limit_rem) "-")
+     ~| pug_html
+       tr:
+         td.mono.strong p.id
+         td p.kind
+         td.mono (:/dash p.region)
+         td.mono.small (:/dash p.api_base)
+         td:
+           use (:/badge st_lbl)
+         td.mono rl_lbl
+         td.small:
+           if (gt p.last_error.len 0):
+             span.err_text p.last_error
+           else:
+             span.muted "-"
+
+   + render_host_row
+     \ h=ops_core/host_view
+     ^ ui/node
+     = d     h.desired
+       p     h.provider
+       e     h.enrolment
+       o     h.observed
+       has_o | gt o.last_heartbeat_at 0
+       drift | and (gt o.observed_release_id.len 0) (not (equal[str] o.observed_release_id d.release_id))
+       ips
+         ? (and (gt p.ipv4_public.len 0) (gt p.ipv4_private.len 0))
+           | str/cat_all [p.ipv4_public " / " p.ipv4_private]
+         ? (gt p.ipv4_public.len 0) p.ipv4_public
+         | :/dash p.ipv4_private
+       m_ep  | :/fmt_addr e.mesa_host e.mesa_port
+     ~| pug_html
+       tr:
+         td:
+           div.mono.strong h.host_id
+           div.sub_line:
+             span.chip.mono (:/dash d.role)
+             if (gt d.run_id.len 0):
+               span.muted.mono " run:" d.run_id
+         td:
+           div:
+             use (:/badge d.lifecycle)
+           div.sub_line.mono.small (:/dash d.region) " · " (:/dash d.size)
+           div.sub_line.muted.small "via " (:/dash d.provider_id) " · " (:/dash d.mounts)
+         td:
+           div:
+             use (:/badge p.status)
+             if (gt p.external_id.len 0):
+               span.mono.small.pad_l "#" p.external_id
+           div.sub_line.mono.small ips
+           if (gt p.last_error.len 0):
+             div.sub_line.err_text.small p.last_error
+         td:
+           div:
+             use (:/badge e.state)
+           if (gt e.instance_id.len 0):
+             div.sub_line.mono.small (:/trunc e.instance_id 18)
+           if (gt e.mesa_host.len 0):
+             div.sub_line.muted.mono.small "mesa " m_ep
+           if (gt e.reject_reason.len 0):
+             div.sub_line.err_text.small e.reject_reason
+         td:
+           if has_o:
+             div:
+               use (:/badge o.health)
+               if drift:
+                 span.pad_l:
+                   use (:/badge "drift")
+             div.sub_line.mono.small "rel: " (:/dash o.observed_release_id)
+             div.sub_line.muted.mono.small "up " (:/fmt_uptime o.uptime_s) " · ep " (nat/show o.epoch) " · rift " (nat/show o.mesa_rift)
+           else:
+             div.muted "awaiting heartbeat"
+             div.sub_line.muted.mono.small "want: " (:/dash d.release_id)
+
+   + render_op_row
+     \ o=ops_core/op_rec
+     ^ ui/node
+     = has_err | or (gt o.error_code.len 0) (gt o.error_detail.len 0)
+     ~| pug_html
+       tr:
+         td.mono.strong o.op_id
+         td:
+           span.chip.mono o.kind
+         td.mono (:/dash o.target_host_id)
+         td:
+           use (:/badge o.state)
+         td.mono.small:
+           div (:/dash o.provider_ref)
+           if (gt o.action_ref.len 0):
+             div.muted "act:" o.action_ref
+         td.mono (nat/show o.attempt_count)
+         td.small:
+           div (:/dash o.actor)
+           div.muted.mono (:/dash o.intent_tag)
+         td.small:
+           if has_err:
+             div.err_text (:/dash o.error_code)
+             if (gt o.error_detail.len 0):
+               div.err_text o.error_detail
+           else:
+             span.muted "-"
+
+   + render_peer_row
+     \ p=mesa_peers/peer_status
+     ^ ui/node
+     = st_lbl=str (? p.barred "barred" (? p.withdrawn "withdrawn" (:/dash p.status)))
+     ~| pug_html
+       tr:
+         td.mono.small (:/trunc (ns_util/show_seg p.peer) 18)
+         td.mono.small (:/fmt_addr p.host p.port)
+         td:
+           use (:/badge st_lbl)
+         td.mono.small "r" (nat/show p.rift) " / h" (nat/show p.head)
+         td.small.muted (:/dash p.cause)
+
+   + render_release_row
+     \ r=ops_core/release_rec
+     ^ ui/node
+     = v_lbl=str (? r.verified "verified" "unverified")
+     ~| pug_html
+       tr:
+         td:
+           div.mono.strong r.id
+           if (gt r.label.len 0):
+             div.sub_line.muted.small r.label
+         td:
+           use (:/badge v_lbl)
+         td.mono.small:
+           div (:/dash r.runtime_abi)
+           div.muted (:/dash r.persistence_format)
+         td.mono.small (nat/show r.min_ram_mb) " MB"
+         td.mono.small (:/trunc r.digest 18)
+
+   + render_audit_row
+     \ a=ops_core/audit_rec
+     ^ ui/node
+     ~| pug_html
+       tr:
+         td.mono.muted "#" (nat/show a.seq)
+         td.mono.small (nat/show a.ts)
+         td.mono.small (:/dash a.actor)
+         td:
+           span.chip.mono (:/dash a.action)
+         td.mono.small (:/dash a.target)
+         td.mono.small (:/dash a.op_id)
+         td:
+           use (:/badge a.outcome)
+         td.mono.small.muted (:/trunc a.detail 48)
+
+   ' --- Main live view fragment (rendered via ~| pug_html + ui/bars) ---
+
+   + view_fragment
+     \ state=namespace
+     ^ ui/node
+     = snap      | ops_core/read_snapshot state
+       wp        | mesa_peers/read_world_peers state
+       audits    | :/recent_audit (ops_core/read_audit state.self state)
+       cfg       snap.config
+       self_str  | ns_util/show_seg snap.self
+       mkey_hex  | mesa_peers/bar_hex wp.self.key
+       m_addr    | :/fmt_addr wp.self.host wp.self.port
+       tot_hosts snap.hosts.len
+       act_hosts | (snap.hosts.keep (\ h=ops_core/host_view (not (equal[str] h.desired.lifecycle "decommissioned")))).len
+       dec_hosts | sub tot_hosts act_hosts
+       enr_hosts | (snap.hosts.keep (\ h=ops_core/host_view (equal[str] h.enrolment.state "enrolled"))).len
+       pen_hosts | (snap.hosts.keep (\ h=ops_core/host_view (equal[str] h.enrolment.state "pending"))).len
+       hlt_hosts | (snap.hosts.keep (\ h=ops_core/host_view (equal[str] h.observed.health "healthy"))).len
+       op_req    | (snap.operations.keep (\ o=ops_core/op_rec (or (equal[str] o.state "requested") (or (equal[str] o.state "in_flight") (or (equal[str] o.state "submitting") (equal[str] o.state "polling")))))).len
+       op_ok     | (snap.operations.keep (\ o=ops_core/op_rec (or (equal[str] o.state "succeeded") (or (equal[str] o.state "ready") (equal[str] o.state "provider_ready"))))).len
+       op_err    | (snap.operations.keep (\ o=ops_core/op_rec (or (equal[str] o.state "failed") (equal[str] o.state "needs_attention")))).len
+       ver_rels  | (snap.releases.keep (\ r=ops_core/release_rec r.verified)).len
+       chart_items
+         [(ui/bar_item "Active hosts" act_hosts)
+          (ui/bar_item "Enrolled" enr_hosts)
+          (ui/bar_item "Healthy" hlt_hosts)
+          (ui/bar_item "Ops active" op_req)
+          (ui/bar_item "Ops ok" op_ok)
+          (ui/bar_item "Ops failed" op_err)
+          (ui/bar_item "Mesa peers" wp.peers.len)]
+     ~| pug_html
+       div.ops_shell:
+         div.hero_bar:
+           div.hero_id:
+             div.hero_title_row:
+               h1 "Shrine Ops Control"
+               span.badge.bInfo (:/dash cfg.env_tag)
+               span.chip.mono "tag:" cfg.ops_short_id
+             div.meta_strip.mono:
+               span "self " (:/trunc self_str 18)
+               span.sep "|"
+               span "epoch " (nat/show snap.epoch)
+               span.sep "|"
+               span "mesa " m_addr
+               if (gt mkey_hex.len 0):
+                 span.sep "|"
+                 span "key " (:/trunc mkey_hex 14)
+         div.kpi_grid:
+           div.kpi_card:
+             div.kpi_lbl "Active Hosts"
+             div.kpi_val (nat/show act_hosts) " / " (nat/show cfg.max_hosts)
+             div.kpi_sub (nat/show tot_hosts) " tracked · " (nat/show dec_hosts) " decommissioned"
+           div.kpi_card:
+             div.kpi_lbl "Enrolment & Health"
+             div.kpi_val (nat/show enr_hosts) " enrolled"
+             div.kpi_sub (nat/show pen_hosts) " pending · " (nat/show hlt_hosts) " healthy"
+           div.kpi_card:
+             div.kpi_lbl "Operations"
+             div.kpi_val (nat/show snap.operations.len) " total"
+             div.kpi_sub (nat/show op_req) " active · " (nat/show op_ok) " ok · " (nat/show op_err) " failed"
+           div.kpi_card:
+             div.kpi_lbl "Mesh & Releases"
+             div.kpi_val (nat/show wp.peers.len) " peers"
+             div.kpi_sub (nat/show wp.knocks.len) " knocks · " (nat/show ver_rels) "/" (nat/show snap.releases.len) " verified rels"
+         div.two_col:
+           section.panel:
+             div.panel_head:
+               h2 "Fleet & Operations Overview"
+               span.muted.small "live SVG via ui/bars"
+             div.chart_box:
+               use (ui/bars chart_items)
+           section.panel:
+             div.panel_head:
+               h2 "Policy Guardrails"
+               span.muted.small "/ops/config"
+             use (:/render_policy cfg)
+         section.panel:
+           div.panel_head:
+             h2 "Hosts Fleet"
+             span.badge.bMuted (nat/show snap.hosts.len) " hosts"
+           if (eq snap.hosts.len 0):
+             p.empty_msg "No hosts provisioned yet. Use x/shrine-ops provision to launch a worker Droplet."
+           else:
+             div.table_wrap:
+               table.ops_table:
+                 thead:
+                   tr:
+                     th "Host"
+                     th "Desired Spec"
+                     th "Provider"
+                     th "Enrolment"
+                     th "Observed Runtime"
+                 tbody:
+                   for h in snap.hosts:
+                     use (:/render_host_row h)
+         section.panel:
+           div.panel_head:
+             h2 "Operations"
+             span.badge.bMuted (nat/show snap.operations.len) " ops"
+           if (eq snap.operations.len 0):
+             p.empty_msg "No operations recorded yet."
+           else:
+             div.table_wrap:
+               table.ops_table:
+                 thead:
+                   tr:
+                     th "Op ID"
+                     th "Kind"
+                     th "Target"
+                     th "State"
+                     th "Provider Ref"
+                     th "Tries"
+                     th "Actor / Intent"
+                     th "Error"
+                 tbody:
+                   for o in snap.operations:
+                     use (:/render_op_row o)
+         section.panel:
+           div.panel_head:
+             h2 "Providers"
+             span.badge.bMuted (nat/show snap.providers.len)
+           if (eq snap.providers.len 0):
+             p.empty_msg "No providers registered yet."
+           else:
+             div.table_wrap:
+               table.ops_table:
+                 thead:
+                   tr:
+                     th "ID"
+                     th "Kind"
+                     th "Region"
+                     th "API Base"
+                     th "State"
+                     th "Rate Rem"
+                     th "Last Error"
+                 tbody:
+                   for p in snap.providers:
+                     use (:/render_provider_row p)
+         div.two_col:
+           section.panel:
+             div.panel_head:
+               h2 "Pinned Releases"
+               span.badge.bMuted (nat/show snap.releases.len)
+             if (eq snap.releases.len 0):
+               p.empty_msg "No pinned releases registered yet."
+             else:
+               div.table_wrap:
+                 table.ops_table:
+                   thead:
+                     tr:
+                       th "Release"
+                       th "Status"
+                       th "ABI / Format"
+                       th "Min RAM"
+                       th "Digest"
+                   tbody:
+                     for r in snap.releases:
+                       use (:/render_release_row r)
+           section.panel:
+             div.panel_head:
+               h2 "Live Mesa Peer Mesh"
+               span.badge.bMuted (nat/show wp.peers.len) " peers · " (nat/show wp.knocks.len) " knocks"
+             if (eq wp.peers.len 0):
+               p.empty_msg "No Mesa peers admitted yet."
+             else:
+               div.table_wrap:
+                 table.ops_table:
+                   thead:
+                     tr:
+                       th "Peer"
+                       th "Endpoint"
+                       th "Status"
+                       th "Rift / Head"
+                       th "Cause"
+                   tbody:
+                     for pr in wp.peers:
+                       use (:/render_peer_row pr)
+             if (gt wp.knocks.len 0):
+               div.knock_box:
+                 div.sub_title "Stranger Knocks"
+                 for k in wp.knocks:
+                   div.knock_row.mono.small (:/trunc (ns_util/show_seg k.peer) 18) " @ " (:/fmt_addr k.host k.port)
+         section.panel:
+           div.panel_head:
+             h2 "Recent Audit Log"
+             span.badge.bMuted (nat/show audits.len)
+           if (eq audits.len 0):
+             p.empty_msg "No audit entries recorded yet."
+           else:
+             div.table_wrap:
+               table.ops_table:
+                 thead:
+                   tr:
+                     th "Seq"
+                     th "TS"
+                     th "Actor"
+                     th "Action"
+                     th "Target"
+                     th "Op"
+                     th "Outcome"
+                     th "Detail"
+                 tbody:
+                   for a in audits:
+                     use (:/render_audit_row a)
+
+   + render_fragment
+     \ state=namespace
+     ^ str
+     | ui/to_html (:/view_fragment state)
+
+   ' --- Full HTML shell with dark operator CSS + lightweight live polling ---
+
+   + page_css
+     ^ str
+     | str/cat_all
+       [":root{--bg:#0b0f17;--panel:#111827;--panel2:#0f172a;--border:#1f2937;--text:#e5e7eb;--muted:#94a3b8;--accent:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}"
+        "*{box-sizing:border-box;}body{margin:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;font-size:14px;}"
+        ".topBar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;background:rgba(11,15,23,0.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);}"
+        ".topBrand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:0.01em;}"
+        ".liveDot{width:9px;height:9px;border-radius:999px;background:var(--ok);box-shadow:0 0 8px var(--ok);display:inline-block;}"
+        ".liveDot.paused{background:var(--warn);box-shadow:none;}.liveDot.err{background:var(--err);box-shadow:none;}"
+        ".topActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
+        ".btn{appearance:none;border:1px solid var(--border);background:var(--panel);color:var(--text);padding:5px 10px;border-radius:6px;font-size:12px;cursor:pointer;text-decoration:none;}"
+        ".btn:hover{border-color:#334155;background:#1e293b;}"
+        ".opsShell{max-width:1440px;margin:0 auto;padding:18px 20px 40px;display:flex;flex-direction:column;gap:16px;}"
+        ".heroBar{background:linear-gradient(135deg,#111827 0%,#0f172a 100%);border:1px solid var(--border);border-radius:12px;padding:16px 20px;}"
+        ".heroTitleRow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}h1{margin:0;font-size:20px;font-weight:700;}h2{margin:0;font-size:15px;font-weight:600;}"
+        ".metaStrip{margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);}.sep{color:#334155;}"
+        ".kpiGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;}"
+        ".kpiCard{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;}"
+        ".kpiLbl{font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);}"
+        ".kpiVal{margin-top:4px;font-size:24px;font-weight:700;color:#f8fafc;}.kpiSub{margin-top:4px;font-size:12px;color:var(--muted);}"
+        ".twoCol{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;}"
+        ".panel{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;overflow:hidden;}"
+        ".panelHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border);}"
+        ".policyGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}"
+        ".policyItem{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;}"
+        ".policyItem.spanFull{grid-column:1 / -1;}.k{font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);}.v{font-size:13px;font-weight:600;}"
+        ".chipRow{display:flex;flex-wrap:wrap;gap:6px;}.chip{display:inline-block;padding:2px 7px;border-radius:999px;background:#1e293b;border:1px solid #334155;font-size:11px;color:#cbd5e1;}"
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:0.02em;}"
+        ".bOk{background:rgba(34,197,94,0.16);color:#4ade80;border:1px solid rgba(34,197,94,0.35);}"
+        ".bInfo{background:rgba(56,189,248,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.35);}"
+        ".bWarn{background:rgba(245,158,11,0.16);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);}"
+        ".bErr{background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.35);}"
+        ".bMuted{background:rgba(148,163,184,0.14);color:#cbd5e1;border:1px solid rgba(148,163,184,0.28);}"
+        ".tableWrap{overflow-x:auto;}.opsTable{width:100%;border-collapse:collapse;font-size:13px;}"
+        ".opsTable th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);padding:7px 8px;border-bottom:1px solid var(--border);white-space:nowrap;}"
+        ".opsTable td{padding:8px;border-bottom:1px solid rgba(31,41,55,0.65);vertical-align:top;}"
+        ".opsTable tbody tr:hover{background:rgba(30,41,59,0.45);}"
+        ".subLine{margin-top:3px;}.padL{margin-left:6px;}.strong{font-weight:600;color:#f8fafc;}.small{font-size:12px;}.muted{color:var(--muted);}.errText{color:#fca5a5;}"
+        ".mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}"
+        ".emptyMsg{margin:8px 0 4px;color:var(--muted);font-style:italic;}"
+        ".chartBox{padding:4px 0;}.uiBars{width:100%;max-width:540px;height:auto;display:block;}"
+        ".barLbl{fill:#cbd5e1;font-size:12px;font-family:ui-sans-serif,system-ui,sans-serif;}"
+        ".barBg{fill:#1e293b;}.barFill{fill:var(--accent);}.barVal{fill:#94a3b8;font-size:11px;font-family:ui-monospace,monospace;}"
+        ".knockBox{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);}.subTitle{font-size:12px;font-weight:600;color:var(--warn);margin-bottom:6px;}"
+        ".knockRow{padding:4px 8px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);border-radius:6px;margin-bottom:4px;}"]
+
+   + page_js
+     ^ str
+     | str/cat_all
+       ["(function(){"
+        "var paused=false,busy=false,last='',live=document.getElementById('opsLive'),sync=document.getElementById('opsSync'),dot=document.getElementById('opsDot'),tog=document.getElementById('opsToggle'),ref=document.getElementById('opsRefresh');"
+        "async function poll(){"
+        "if(busy)return;busy=true;"
+        "try{"
+        "var r=await fetch('/ops/ui/fragment',{cache:'no-store'});"
+        "if(!r.ok)throw new Error('HTTP '+r.status);"
+        "var h=await r.text();"
+        "if(h!==last){live.innerHTML=h;last=h;}"
+        "var d=new Date();sync.textContent=(paused?'Paused · ':'Live · ')+d.toLocaleTimeString();"
+        "dot.className=paused?'liveDot paused':'liveDot';"
+        "}catch(e){sync.textContent='Disconnected ('+e.message+')';dot.className='liveDot err';}"
+        "finally{busy=false;}"
+        "}"
+        "tog.addEventListener('click',function(){paused=!paused;tog.textContent=paused?'Resume':'Pause';dot.className=paused?'liveDot paused':'liveDot';if(!paused)poll();});"
+        "ref.addEventListener('click',poll);"
+        "last=live.innerHTML;"
+        "setInterval(function(){if(!paused)poll();},3000);"
+        "})();"]
+
+   + render_topbar
+     ^ ui/node
+     ~| pug_html
+       header.top_bar:
+         div.top_brand:
+           span.live_dot#ops_dot
+           span "Shrine Ops Visualiser"
+           span.muted.small#ops_sync "Live · 3s poll"
+         div.top_actions:
+           button.btn#ops_refresh(type="button") "Refresh"
+           button.btn#ops_toggle(type="button") "Pause"
+           a.btn(href="/ops/api/state", target="_blank") "JSON API"
+
+   + render_page
+     \ state=namespace
+     ^ str
+     = q=str  | str/from_atom 34
+       topbar | ui/to_html :/render_topbar
+       frag   | :/render_fragment state
+     | str/cat_all
+       ["<!doctype html><html lang=" q "en" q "><head><meta charset=" q "utf-8" q " />"
+        "<meta name=" q "viewport" q " content=" q "width=device-width,initial-scale=1" q " />"
+        "<title>Shrine Ops Control</title><style>"
+        :/page_css
+        "</style></head><body>"
+        topbar
+        "<main id=" q "opsLive" q ">"
+        frag
+        "</main><script>"
+        :/page_js
+        "</script></body></html>"]
