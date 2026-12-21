@@ -6,6 +6,7 @@
 -* '/clim/ui/text
 -* '/clim/stream
 -* '/clim/goo/topos
+-* '/clim/figma/layout
 
  ' General Goo @view tree model, structural version diffing, draft/focus/override/selection
  ' state, and recursive HarfBuzz editorial layout for interactive controls (inputs,
@@ -16,6 +17,7 @@
    + node
      @ id=str route=row[nat] kind=str text=str role=str slot=path
        label=str has_invoke=bool become=maybe[path] meta=str
+       layout=maybe[figma_layout/policy]
        children=row[clim_goo_view/node]
 
    + view_snapshot
@@ -679,116 +681,248 @@
        shown | val.slice(off (sub val.len off))
      | clim_ui_text/shape_sans fs shown size 0 col
 
-   + layout_sticky_composer
-     ' Refined archival pinned bottom chat composer bar (60pt): rounded pill
-     ' editable input field with clear-on-focus placeholder, live caret,
-     ' tail-scrolling typed text, and state-aware Send pill button.
+   + composer_find_authored_root
+     ' Unwrap a top-level invocation group to reach the authored layout root
+     ' when layout_v >= 1 is present.
+     \ nodes=row[clim_goo_view/node]
+     ^ maybe[clim_goo_view/node]
+     % i=nat 0
+     ^ maybe[clim_goo_view/node]
+     ? (ge i nodes.len) ./none
+     = nd nodes.at(i)
+     ? nd.layout
+       > {./some p=_} (? (gt p.layout_v 0) (./some nd) (clim_goo_view/composer_find_authored_root nd.children))
+       > ./none
+         ? (clim_goo_view/composer_find_authored_root nd.children)
+           > {./some hit=_} (./some hit)
+           > ./none         (_ i.inc)
+
+   + goo_node_to_figma
+     \ nd=clim_goo_view/node
+     ^ figma_layout/node
+     = kind=figma_layout/node_kind
+         ? (equal nd.kind "row") (figma_layout/node_kind/row)
+         ? (or (equal nd.kind "col") (or (equal nd.kind "group") (equal nd.kind "stack")))
+           (figma_layout/node_kind/col)
+         ? (equal nd.kind "input") (figma_layout/node_kind/input)
+         ? (or (equal nd.kind "action") (equal nd.kind "button")) (figma_layout/node_kind/action)
+         (figma_layout/node_kind/text)
+       def_pol=figma_layout/policy
+         ? (equal nd.kind "input") figma_layout/legacy_composer_input_policy
+         ? (or (equal nd.kind "action") (equal nd.kind "button")) figma_layout/legacy_composer_action_policy
+         ? (equal nd.kind "row") figma_layout/legacy_composer_row_policy
+         figma_layout/default_policy
+       pol  | nd.layout.fall(def_pol)
+       kids | nd.children.map(clim_goo_view/goo_node_to_figma)
+     | figma_layout/node nd.id kind nd.label nd.text nd.slot nd.route pol 0 kids
+
+   + find_goo_by_id
+     \ nodes=row[clim_goo_view/node] want_id=str
+     ^ maybe[clim_goo_view/node]
+     % i=nat 0
+     ^ maybe[clim_goo_view/node]
+     ? (ge i nodes.len) ./none
+     = nd nodes.at(i)
+     ? (equal nd.id want_id) (./some nd)
+     ? (clim_goo_view/find_goo_by_id nd.children want_id)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ i.inc)
+
+   + composer_to_figma_tree
+     ' Build the single authoritative figma_layout/node tree for a composer view:
+     ' - If layout_v >= 1 is present, lower the authored subtree verbatim (order, gap, pad, sizing).
+     ' - Otherwise, materialize the legacy defaults (bar_h=60, pad=10 14 10 14, gap=8, [input, action])
+     '   through the exact same placement engine.
+     \ v=clim_goo_view/view_snapshot
+     ^ figma_layout/node
+     ? (clim_goo_view/composer_find_authored_root v.nodes)
+       > {./some aroot=_} (clim_goo_view/goo_node_to_figma aroot)
+       > ./none
+         = in_opt | clim_goo_view/find_node_by_kind v.nodes "input" "input"
+           ac_opt | clim_goo_view/find_node_by_kind v.nodes "action" "button"
+           in_fn=figma_layout/node
+             ? in_opt
+               > {./some nd=_}
+                 = sp | ? (gt nd.slot.len 0) nd.slot '/sys/content
+                 | figma_layout/node nd.id (figma_layout/node_kind/input) nd.label nd.text sp nd.route
+                     (nd.layout.fall figma_layout/legacy_composer_input_policy) 0 row[figma_layout/node]/empty
+               > ./none
+                 | figma_layout/node "__legacy_in" (figma_layout/node_kind/input) "Message" "" '/sys/content
+                     row[nat]/empty figma_layout/legacy_composer_input_policy 0 row[figma_layout/node]/empty
+           ac_fn=figma_layout/node
+             ? ac_opt
+               > {./some nd=_}
+                 | figma_layout/node nd.id (figma_layout/node_kind/action) nd.label nd.text nd.slot nd.route
+                     (nd.layout.fall figma_layout/legacy_composer_action_policy) 0 row[figma_layout/node]/empty
+               > ./none
+                 | figma_layout/node "__legacy_act" (figma_layout/node_kind/action) "Send" "Send" row[iota]/empty
+                     row[nat]/empty figma_layout/legacy_composer_action_policy 0 row[figma_layout/node]/empty
+         | figma_layout/node "__legacy_composer_row" (figma_layout/node_kind/row) "" "" row[iota]/empty
+             row[nat]/empty figma_layout/legacy_composer_row_policy 0 [in_fn ac_fn]
+
+   + render_placed_composer_node
+     \ v=clim_goo_view/view_snapshot pl=figma_layout/placed_node ox=nat oy=nat
+       bot_y=nat placeholder=str vst=clim_goo_view/state
+       fonts=maybe[clim_ui_text/font_set] has_txt=bool
+     ^ {* drw=medium/drawing hits=row[clim_topos/hit_region]}
+     = gx | add ox pl.x
+       gy | add oy pl.y
+       gw pl.w
+       gh pl.h
+       src_opt | clim_goo_view/find_goo_by_id v.nodes pl.id
+     ? pl.kind
+       > figma_layout/node_kind/input
+         = slot_p=path
+             ? src_opt
+               > {./some nd=_} (? (gt nd.slot.len 0) nd.slot '/sys/content)
+               > ./none        '/sys/content
+           init_t=str
+             ? src_opt
+               > {./some nd=_} nd.text
+               > ./none        ""
+           val | clim_goo_view/draft_for vst v.recipe slot_p init_t
+           is_foc=bool
+             ? vst.focused_slot
+               > ./none ./false
+               > {./some fs_p=_} (equal fs_p slot_p)
+           txt_pad 14
+           txt_w | if (gt gw (mul txt_pad 2)) (sub gw (mul txt_pad 2)) 80
+           caret_y | add gy (if (gt gh 20) (div (sub gh 20) 2) 0)
+           in_txt=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 ? (gt val.len 0)
+                   = sh      | clim_goo_view/shape_input_tail fs val 14 txt_w clim_topos/col_ink
+                     cx_raw  | add gx (add txt_pad (add sh.advance_w 1))
+                     cx_max  | figma_layout/sub_sat (add gx gw) 10
+                     caret_x | if (lt cx_raw cx_max) cx_raw cx_max
+                     caret=medium/drawing
+                       ? is_foc (clim_topos/fill_rect caret_x caret_y 2 20 clim_topos/col_accent)
+                       medium/empty
+                   | medium/group
+                     [(clim_ui_text/left_in (clim_wm/rect_i gx gy gw gh) txt_pad sh) caret]
+                 ? is_foc
+                   | clim_topos/fill_rect (add gx txt_pad) caret_y 2 20 clim_topos/col_accent
+                 = ph_s=str
+                     ? (gt placeholder.len 0) placeholder
+                     "Message..."
+                   sh | clim_ui_text/shape_sans fs ph_s 14 txt_w clim_topos/col_ink_soft
+                 | clim_ui_text/left_in (clim_wm/rect_i gx gy gw gh) txt_pad sh
+           in_bd_pct | if is_foc 18 82
+           drw | medium/group [(clim_topos/pill_sdf gx gy gw gh 8 clim_topos/col_paper in_bd_pct) in_txt]
+           ih  | clim_goo_view/input_hit v.recipe v.target slot_p val
+           hr  | clim_topos/hit_region gx (add bot_y gy) gw gh "goo-input" ih
+         | (* drw [hr])
+       > figma_layout/node_kind/action
+         = btn_lbl=str
+             ? src_opt
+               > {./some nd=_}
+                 ? (gt nd.label.len 0) nd.label
+                 ? (gt nd.text.len 0) nd.text
+                 "Send"
+               > ./none "Send"
+           btn_route=row[nat]
+             ? src_opt
+               > {./some nd=_} nd.route
+               > ./none        row[nat]/empty
+           btn_inv=bool
+             ? src_opt
+               > {./some nd=_} nd.has_invoke
+               > ./none        ./true
+           btn_bec=maybe[path]
+             ? src_opt
+               > {./some nd=_} nd.become
+               > ./none        ./none
+           btn_bg=medium/color
+             ? has_txt clim_topos/col_accent
+             | clim_topos/rgba8 32 32 36 255
+           btn_fg clim_topos/col_paper
+           btn_txt=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 = sh | clim_ui_text/shape_sans fs btn_lbl 12 (figma_layout/sub_sat gw 12) btn_fg
+                 | clim_ui_text/center_in (clim_wm/rect_i gx gy gw gh) sh
+           drw | medium/group [(clim_topos/pill_solid_sdf gx gy gw gh 8 btn_bg) btn_txt]
+           ah  | clim_goo_view/action_hit v.recipe v.target btn_route v.expected_ver btn_lbl btn_inv btn_bec
+           hr  | clim_topos/hit_region gx (add bot_y gy) gw gh "goo-action" ah
+         | (* drw [hr])
+       > figma_layout/node_kind/text
+         = txt_s=str
+             ? src_opt
+               > {./some nd=_} (? (gt nd.text.len 0) nd.text nd.label)
+               > ./none        ""
+           drw=medium/drawing
+             ? fonts
+               > ./none medium/empty
+               > {./some fs=_}
+                 = sh | clim_ui_text/shape_sans fs txt_s 13 gw clim_topos/col_ink
+                 | clim_ui_text/left_in (clim_wm/rect_i gx gy gw gh) 0 sh
+         | (* drw row[clim_topos/hit_region]/empty)
+       > figma_layout/node_kind/row
+         = {* drws=_ hits=_}
+             % i=nat 0 ds=list[medium/drawing] ./nil hs=list[clim_topos/hit_region] ./nil
+             ^ {* row[medium/drawing] row[clim_topos/hit_region]}
+             ? (ge i pl.children.len) (* ds.row.rev hs.row.rev)
+             = {* cd=_ chs=_} | clim_goo_view/render_placed_composer_node v pl.children.at(i) gx gy bot_y placeholder vst fonts has_txt
+             | _ i.inc (list/cons[medium/drawing] cd ds) (chs.fold hs (\ a=_ h=_ list/cons[clim_topos/hit_region](h a)))
+         | (* (medium/group drws) hits)
+       > figma_layout/node_kind/col
+         = {* drws=_ hits=_}
+             % i=nat 0 ds=list[medium/drawing] ./nil hs=list[clim_topos/hit_region] ./nil
+             ^ {* row[medium/drawing] row[clim_topos/hit_region]}
+             ? (ge i pl.children.len) (* ds.row.rev hs.row.rev)
+             = {* cd=_ chs=_} | clim_goo_view/render_placed_composer_node v pl.children.at(i) gx gy bot_y placeholder vst fonts has_txt
+             | _ i.inc (list/cons[medium/drawing] cd ds) (chs.fold hs (\ a=_ h=_ list/cons[clim_topos/hit_region](h a)))
+         | (* (medium/group drws) hits)
+
+   + composer_placed_res
+     @ drw=medium/drawing h=nat hits=row[clim_topos/hit_region] placed=figma_layout/placed_node
+
+   + layout_sticky_composer_placed
+     ' Shared Metal placement path for BOTH editor preview AND deployed desktop composer:
+     ' evaluates the authored subtree through figma_layout/place_tree, renders every control
+     ' at its exact placed rect, and returns the resulting placed height for feed reservation.
      \ v=clim_goo_view/view_snapshot avail_w=nat bot_y=nat placeholder=str
        vst=clim_goo_view/state fonts=maybe[clim_ui_text/font_set]
-     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
-     = bar_h  60
-       pad_x  14
-       pad_y  10
-       ctl_h  40
-       btn_w  64
-       btn_h  36
-       btn_y  | add pad_y 2
-       gap    8
-       in_w   | if (gt avail_w (add (mul pad_x 2) (add btn_w gap)))
-                  (sub avail_w (add (mul pad_x 2) (add btn_w gap))) 160
-       btn_x  | add pad_x (add in_w gap)
+     ^ clim_goo_view/composer_placed_res
+     = ftree | clim_goo_view/composer_to_figma_tree v
+       pres  | figma_layout/place_tree ftree 1 (./some avail_w) ./none
+                 figma_layout/default_measurer figma_layout/empty_cache
+       pl    pres.placed
+       bar_h | figma_layout/max_n 1 pl.h
        in_opt | clim_goo_view/find_node_by_kind v.nodes "input" "input"
-       ac_opt | clim_goo_view/find_node_by_kind v.nodes "action" "button"
        slot_p=path
          ? in_opt
-           > {./some nd=_}
-             ? (gt nd.slot.len 0) nd.slot
-             '/sys/content
-           > ./none '/sys/content
+           > {./some nd=_} (? (gt nd.slot.len 0) nd.slot '/sys/content)
+           > ./none        '/sys/content
        init_t=str
          ? in_opt
            > {./some nd=_} nd.text
-           > ./none ""
-       val    | clim_goo_view/draft_for vst v.recipe slot_p init_t
+           > ./none        ""
+       val | clim_goo_view/draft_for vst v.recipe slot_p init_t
        has_txt=bool
          % i=nat 0
          ^ bool
          ? (ge i val.len) ./false
          ? (gt val.at(i) 32) ./true
          | _ i.inc
-       is_foc=bool
-         ? vst.focused_slot
-           > ./none ./false
-           > {./some fs_p=_} (equal fs_p slot_p)
-       txt_pad 14
-       txt_w   | if (gt in_w (mul txt_pad 2)) (sub in_w (mul txt_pad 2)) 80
-       in_txt=medium/drawing
-         ? fonts
-           > ./none medium/empty
-           > {./some fs=_}
-             ? (gt val.len 0)
-               = sh      | clim_goo_view/shape_input_tail fs val 14 txt_w clim_topos/col_ink
-                 cx_raw  | add pad_x (add txt_pad (add sh.advance_w 1))
-                 cx_max  | sub (add pad_x in_w) 10
-                 caret_x | if (lt cx_raw cx_max) cx_raw cx_max
-                 caret=medium/drawing
-                   ? is_foc (clim_topos/fill_rect caret_x (add pad_y 10) 2 20 clim_topos/col_accent)
-                   medium/empty
-               | medium/group
-                 [(clim_ui_text/left_in (clim_wm/rect_i pad_x pad_y in_w ctl_h) txt_pad sh)
-                  caret]
-             ? is_foc
-               | clim_topos/fill_rect (add pad_x txt_pad) (add pad_y 10) 2 20 clim_topos/col_accent
-             = ph_s=str
-                 ? (gt placeholder.len 0) placeholder
-                 "Message..."
-               sh | clim_ui_text/shape_sans fs ph_s 14 txt_w clim_topos/col_ink_soft
-             | clim_ui_text/left_in (clim_wm/rect_i pad_x pad_y in_w ctl_h) txt_pad sh
-       btn_lbl=str
-         ? ac_opt
-           > {./some nd=_}
-             ? (gt nd.label.len 0) nd.label
-             ? (gt nd.text.len 0) nd.text
-             "Send"
-           > ./none "Send"
-       btn_route=row[nat]
-         ? ac_opt
-           > {./some nd=_} nd.route
-           > ./none row[nat]/empty
-       btn_inv=bool
-         ? ac_opt
-           > {./some nd=_} nd.has_invoke
-           > ./none ./true
-       btn_bec=maybe[path]
-         ? ac_opt
-           > {./some nd=_} nd.become
-           > ./none ./none
-       btn_bg=medium/color
-         ? has_txt clim_topos/col_accent
-         | clim_topos/rgba8 32 32 36 255
-       btn_fg=medium/color
-         clim_topos/col_paper
-       btn_txt=medium/drawing
-         ? fonts
-           > ./none medium/empty
-           > {./some fs=_}
-             = sh | clim_ui_text/shape_sans fs btn_lbl 12 (sub btn_w 12) btn_fg
-             | clim_ui_text/center_in (clim_wm/rect_i btn_x btn_y btn_w btn_h) sh
-       in_bd_pct | if is_foc 18 82
+       {* body_drw=_ body_hits=_} | clim_goo_view/render_placed_composer_node v pl 0 0 bot_y placeholder vst fonts has_txt
        bar_drw
          | medium/pinned
              (medium/group
                [(clim_topos/fill_rect 0 0 avail_w bar_h clim_topos/col_paper)
                 (clim_topos/fill_rect 0 0 avail_w 1 clim_topos/col_rule)
-                (clim_topos/pill_sdf pad_x pad_y in_w ctl_h 8 clim_topos/col_paper in_bd_pct)
-                in_txt
-                (clim_topos/pill_solid_sdf btn_x btn_y btn_w btn_h 8 btn_bg)
-                btn_txt])
-       ih  | clim_goo_view/input_hit v.recipe v.target slot_p val
-       ah  | clim_goo_view/action_hit v.recipe v.target btn_route v.expected_ver btn_lbl btn_inv btn_bec
-       h_in | clim_topos/hit_region pad_x (add bot_y pad_y) in_w ctl_h "goo-input" ih
-       h_ac | clim_topos/hit_region btn_x (add bot_y btn_y) btn_w btn_h "goo-action" ah
-     | (* bar_drw bar_h [h_in h_ac])
+                body_drw])
+     | clim_goo_view/composer_placed_res bar_drw bar_h body_hits pl
+
+   + layout_sticky_composer
+     \ v=clim_goo_view/view_snapshot avail_w=nat bot_y=nat placeholder=str
+       vst=clim_goo_view/state fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing h=nat hits=row[clim_topos/hit_region]}
+     = res | clim_goo_view/layout_sticky_composer_placed v avail_w bot_y placeholder vst fonts
+     | (* res.drw res.h res.hits)
 
    + layout_view_tabs
      ' Clean monochrome slot switcher pills when a record matches multiple @views.

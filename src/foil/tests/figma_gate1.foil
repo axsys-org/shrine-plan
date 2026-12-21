@@ -1,0 +1,432 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/grove/views
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/goo/vocabulary
+-* '/tests/testing
+-* '/clim/goo/topos
+-* '/clim/goo/view
+-* '/clim/figma/layout
+-* '/clim/figma/source
+
+ ' Gate 1 Acceptance Tests for Metacircular Figma (Rev 3):
+ ' 1. Cold-runtime composer parity: unannotated composer -> materialize inherited
+ '    defaults -> gap 8->20, move Send left, height 60->84 -> emit standalone .grove
+ '    -> discard all editor state/caches -> re-parse/compile in cold runtime ->
+ '    assert changed rects, feed reservation height, hit regions, and action sink.
+ ' 2. Duplicate + reorder ID survival & cross-group action move guard.
+ ' 3. Scheduler instrumentation: Row(300, Hug) with A(Hug x Fill, 72pt) and
+ '    B(Fill x Hug, multiline) in both [A, B] and [B, A] orders -> exactly 1
+ '    place_call per child + E_UNSCHEDULABLE_DEPENDENCY when no exact basis exists.
+ ' 4. Content-keyed cache invalidation across dual template occurrences &
+ '    asymmetric Fill minima (300, [1:1], [100, 0] -> 150/150) + shortage overflow.
+
+ + figma_gate1_tests
+   + lines
+     \ ls=row[str]
+     ^ str
+     | str/join (str/from_atom 10) ls
+
+   + missing
+     \ p=path
+     ^ maybe[myth]
+     ./none
+
+   + base_header
+     ^ row[str]
+     * "#import text=lib/grove/types/text"
+       "#import path_type=lib/grove/types/path"
+       "#import content=sys/content"
+       ""
+       "history ="
+       "  @slot"
+       ""
+       "desk ="
+       "  @role"
+       "  ;/history: path_type"
+       "  content: text"
+       ""
+
+   + unannotated_composer_decl
+     ^ row[str]
+     * "composer ="
+       "  @view"
+       "  #on ; ;/desk"
+       "  #for ; /sys/slot/composer"
+       "  desk => group(remote = desk.history, stencil = /gov/chat/contract/send, myth = {"
+       "    '/sys/content = .input(desk.content)"
+       "  }) {"
+       "    input('/sys/content, label = ""Message"", multiline = 1, kind = .text, submit = ""enter"")"
+       "    action(""Send"", significance = .significant)"
+       "  }"
+
+   + compile_composer
+     \ decl_src=str
+     ^ either[grove/error goo/view]
+     = full | str/cat_all [(figma_gate1_tests/lines figma_gate1_tests/base_header)
+                           (str/from_atom 10) decl_src (str/from_atom 10)]
+     < doc=_ (grove/parse full)
+     | grove_views/compile '/demo doc figma_gate1_tests/missing ./nil
+         (goo/html_types '/lib/grove/types) "composer"
+
+   + lower_goo_to_view_node
+     ' Cold-runtime lowering mirroring clim_world/eval_goo_node (zero editor state).
+     \ nd=goo/node route=row[nat] in_inv=bool
+     ^ clim_goo_view/node
+     = kind nd.constructor
+       id_a  | goo_vocabulary/attr "id" nd
+       id_s  | ? (gt id_a.len 0) id_a (str/cat_all [kind ":" route.len.show])
+       lbl_a | goo_vocabulary/attr "label" nd
+       own_g | and (equal kind "group")
+                 (or (goo_vocabulary/named "remote" nd).is_some
+                     (goo_vocabulary/named "stencil" nd).is_some)
+       ninv  | or in_inv own_g
+       txt_s=str
+         ? (and (or (equal kind "action") (equal kind "button")) (not nd.arguments.is_nil))
+           | goo_vocabulary/word nd.arguments.head
+         lbl_a
+       slot_p=path
+         ? (equal kind "input") '/sys/content
+         row[iota]/empty
+       lay_opt=maybe[figma_layout/policy]
+         ? (figma_source/has_any_layout_attr nd) (./some (figma_source/lower_policy nd))
+         ./none
+       kids=row[clim_goo_view/node]
+         % rest=list[goo/node] nd.children idx=nat 0 acc=list[clim_goo_view/node] ./nil
+         ^ row[clim_goo_view/node]
+         ? rest.is_nil acc.row.rev
+         = cn | figma_gate1_tests/lower_goo_to_view_node rest.head (route.snoc idx) ninv
+         | _ rest.tail idx.inc (list/cons[clim_goo_view/node] cn acc)
+     | clim_goo_view/node id_s route kind txt_s "" slot_p lbl_a ninv ./none "" lay_opt kids
+
+   + lower_view_snapshot
+     \ v=goo/view
+     ^ clim_goo_view/view_snapshot
+     = nodes=row[clim_goo_view/node]
+         % rest=list[goo/node] v.children idx=nat 0 acc=list[clim_goo_view/node] ./nil
+         ^ row[clim_goo_view/node]
+         ? rest.is_nil acc.row.rev
+         = cn | figma_gate1_tests/lower_goo_to_view_node rest.head [idx] ./false
+         | _ rest.tail idx.inc (list/cons[clim_goo_view/node] cn acc)
+     | clim_goo_view/view_snapshot '/demo/composer "Composer" '/demo/desk 1 '/sys/slot/composer nodes
+
+   + find_node_by_kind_goo
+     \ nodes=list[goo/node] want=str
+     ^ maybe[goo/node]
+     % rest=list[goo/node] nodes
+     ^ maybe[goo/node]
+     ? rest.is_nil ./none
+     = h rest.head
+     ? (equal h.constructor want) (./some h)
+     ? (figma_gate1_tests/find_node_by_kind_goo h.children want)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ rest.tail)
+
+   + find_hit_by_kind
+     \ hs=row[clim_topos/hit_region] want=str
+     ^ maybe[clim_topos/hit_region]
+     % i=nat 0
+     ^ maybe[clim_topos/hit_region]
+     ? (ge i hs.len) ./none
+     ? (equal hs.at(i).kind want) (./some hs.at(i))
+     | _ i.inc
+
+   + resolve_route_goo
+     \ nodes=list[goo/node] route=row[nat]
+     ^ maybe[goo/node]
+     ? (eq route.len 0) ./none
+     % i=nat 0 cur=list[goo/node] nodes
+     ^ maybe[goo/node]
+     = idx route.at(i)
+       arr cur.row
+     ? (ge idx arr.len) ./none
+     = nd arr.at(idx)
+     ? (eq i.inc route.len) (./some nd)
+     | _ i.inc nd.children
+
+   + find_node_by_id_goo
+     \ nodes=list[goo/node] want=str
+     ^ maybe[goo/node]
+     % rest=list[goo/node] nodes
+     ^ maybe[goo/node]
+     ? rest.is_nil ./none
+     = h rest.head
+     ? (equal (figma_source/node_id h) want) (./some h)
+     ? (figma_gate1_tests/find_node_by_id_goo h.children want)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ rest.tail)
+
+   + group_has_remote_stencil
+     \ g=goo/node
+     ^ bool
+     | and (goo_vocabulary/named "remote" g).is_some
+           (goo_vocabulary/named "stencil" g).is_some
+
+   + grove_err_msg
+     \ e=grove/error
+     ^ str
+     ? e
+       > {grove/error/syntax _ msg=_} msg
+       > {grove/error/parser _}       "parser error"
+
+   ' --- Test 1: Cold-Runtime Composer Parity ---
+
+   + test_composer_cold_roundtrip
+     \ ignored=unit
+     ^ row[testing/check]
+     = orig_src | figma_gate1_tests/lines figma_gate1_tests/unannotated_composer_decl
+       c0_res   | figma_gate1_tests/compile_composer orig_src
+     ? c0_res
+       > {./err _} [(testing/true "Unannotated composer compiled" ./false)]
+       > {./ok v0=_}
+         = ' Baseline before migration: legacy path yields 60pt, input left, Send right
+           snap0   | figma_gate1_tests/lower_view_snapshot v0
+           base_r  | clim_goo_view/layout_sticky_composer_placed snap0 393 540 "Message..." clim_goo_view/initial_state ./none
+           base_in | figma_gate1_tests/find_hit_by_kind base_r.hits "goo-input"
+           base_ac | figma_gate1_tests/find_hit_by_kind base_r.hits "goo-action"
+           ' Materialize legacy defaults once (tagged Inherited)
+           v_mat   | figma_source/materialize_legacy_composer v0
+           row_opt | figma_gate1_tests/find_node_by_kind_goo v_mat.children "row"
+           act_opt | figma_gate1_tests/find_node_by_kind_goo v_mat.children "action"
+           row_id  | row_opt.run(figma_source/node_id).fall("")
+           act_id  | act_opt.run(figma_source/node_id).fall("")
+           mat_pol | row_opt.run(figma_source/lower_policy).fall(figma_layout/default_policy)
+           mat_gap_inh | equal mat_pol.gap_origin (figma_layout/origin/inherited)
+           ' Apply edits: gap 8 -> 20, move Send left (idx 0), height 60 -> 84
+           v_e1    | (figma_source/set_gap v_mat row_id 20).fall(v_mat)
+           v_e2    | (figma_source/reorder_child v_e1 row_id act_id 0).fall(v_e1)
+           v_e3    | (figma_source/set_h v_e2 row_id (figma_layout/size_kind/fixed 84)).fall(v_e2)
+           ' Emit standalone .grove source, discard ALL editor state & caches, compile cold!
+           emitted | figma_source/emit_view_decl "composer" ";/desk" "/sys/slot/composer" v_e3
+           cold_r  | figma_gate1_tests/compile_composer emitted
+         ? cold_r
+           > {./err ge=_} [(testing/text "Cold re-compile failed" "" (str/cat_all [(figma_gate1_tests/grove_err_msg ge) " | " emitted]))]
+           > {./ok v_cold=_}
+             = cold_row | figma_gate1_tests/find_node_by_kind_goo v_cold.children "row"
+               cold_grp | figma_gate1_tests/find_node_by_kind_goo v_cold.children "group"
+               cold_pol | cold_row.run(figma_source/lower_policy).fall(figma_layout/default_policy)
+               gap_is_explicit | equal cold_pol.gap_origin (figma_layout/origin/explicit)
+               pad_stays_inherited | equal cold_pol.pad.origin (figma_layout/origin/inherited)
+               ' Execute through deployed desktop composer placement path (body_h = 600, avail_w = 393)
+               snap_c | figma_gate1_tests/lower_view_snapshot v_cold
+               comp0  | clim_goo_view/layout_sticky_composer_placed snap_c 393 0 "Message..." clim_goo_view/initial_state ./none
+               bot_y  | figma_layout/sub_sat 600 comp0.h
+               hits_c | comp0.hits.map(\ hr=clim_topos/hit_region hr.set_y((add hr.y bot_y)))
+               hit_ac | figma_gate1_tests/find_hit_by_kind hits_c "goo-action"
+               hit_in | figma_gate1_tests/find_hit_by_kind hits_c "goo-input"
+               ac_x   | hit_ac.run(\ h=clim_topos/hit_region h.x).fall(999)
+               ac_w   | hit_ac.run(\ h=clim_topos/hit_region h.w).fall(0)
+               ac_y   | hit_ac.run(\ h=clim_topos/hit_region h.y).fall(0)
+               in_x   | hit_in.run(\ h=clim_topos/hit_region h.x).fall(0)
+               in_w   | hit_in.run(\ h=clim_topos/hit_region h.w).fall(0)
+               ' Verify action hit activates against test sink & resolves exact Send action + remote/stencil!
+               sink_ok=bool
+                 ? hit_ac
+                   > ./none ./false
+                   > {./some hr=_}
+                     ? (fit[clim_goo_view/action_hit] hr.payload)
+                       > ./none ./false
+                       > {./some ah=_}
+                         = resolved | figma_gate1_tests/resolve_route_goo v_cold.children ah.route
+                           is_send  | resolved.run(\ nd=goo/node (equal nd.constructor "action")).fall(./false)
+                           grp_ok   | cold_grp.run(figma_gate1_tests/group_has_remote_stencil).fall(./false)
+                         | and ah.has_invoke (and is_send (and grp_ok (equal ah.label "Send")))
+               base_in_x | base_in.run(\ h=clim_topos/hit_region h.x).fall(999)
+               base_ac_x | base_ac.run(\ h=clim_topos/hit_region h.x).fall(0)
+             [(testing/nat   "Legacy composer baseline height == 60pt" 60 base_r.h)
+              (testing/true  "Legacy baseline places input left of Send" (lt base_in_x base_ac_x))
+              (testing/true  "Materialized legacy gap is tagged Inherited" mat_gap_inh)
+              (testing/true  "Edited gap survives cold reload as Explicit" gap_is_explicit)
+              (testing/true  "Untouched pad remains Inherited after cold reload" pad_stays_inherited)
+              (testing/nat   "Cold exported composer height == 84pt" 84 comp0.h)
+              (testing/nat   "Desktop feed reservation bot_y shifts 540 -> 516" 516 bot_y)
+              (testing/nat   "Send moved to left edge (pad.leading == 14)" 14 ac_x)
+              (testing/nat   "Send keeps width 64" 64 ac_w)
+              (testing/nat   "Input starts at 14 + 64 + 20 (gap=20) == 98" 98 in_x)
+              (testing/nat   "Input fills remaining width 393 - 28 - 64 - 20 == 281" 281 in_w)
+              (testing/true  "Action hit y is offset into pinned bottom band (>= 516)" (ge ac_y 516))
+              (testing/true  "Exported action hit resolves Send with intact remote/stencil group" sink_ok)]
+
+   ' --- Test 2: Duplicate + Reorder ID Survival & Group Guard ---
+
+   + test_duplicate_reorder_and_group_guard
+     \ ignored=unit
+     ^ row[testing/check]
+     = orig_src | figma_gate1_tests/lines figma_gate1_tests/unannotated_composer_decl
+       c0_res   | figma_gate1_tests/compile_composer orig_src
+     ? c0_res
+       > {./err _} [(testing/true "Base composer compiled for duplicate test" ./false)]
+       > {./ok v0=_}
+         = v_mat   | figma_source/materialize_legacy_composer v0
+           row_id  | (figma_gate1_tests/find_node_by_kind_goo v_mat.children "row").run(figma_source/node_id).fall("")
+           act_id  | (figma_gate1_tests/find_node_by_kind_goo v_mat.children "action").run(figma_source/node_id).fall("")
+           dup_res | figma_source/duplicate_child v_mat row_id act_id
+         ? dup_res
+           > {./err _} [(testing/true "Duplicate child succeeded" ./false)]
+           > {./ok dr=_}
+             = dup_id  dr.new_id
+               v1      | (figma_source/set_w dr.view act_id (figma_layout/size_kind/fixed 90)).fall(dr.view)
+               v2      | (figma_source/set_w v1 dup_id (figma_layout/size_kind/fixed 124)).fall(v1)
+               v3      | (figma_source/reorder_child v2 row_id dup_id 0).fall(v2)
+               emitted | figma_source/emit_view_decl "composer" ";/desk" "/sys/slot/composer" v3
+               cold_r  | figma_gate1_tests/compile_composer emitted
+             ? cold_r
+               > {./err ge=_} [(testing/text "Cold reload after duplicate+reorder failed" "" (str/cat_all [(figma_gate1_tests/grove_err_msg ge) " | " emitted]))]
+               > {./ok v_cold=_}
+                 = orig_nd | figma_gate1_tests/find_node_by_id_goo v_cold.children act_id
+                   dup_nd  | figma_gate1_tests/find_node_by_id_goo v_cold.children dup_id
+                   orig_w  | orig_nd.run(\ nd=goo/node (figma_layout/fixed_px_or (figma_source/lower_policy nd).x 0)).fall(0)
+                   dup_w   | dup_nd.run(\ nd=goo/node (figma_layout/fixed_px_or (figma_source/lower_policy nd).x 0)).fall(0)
+                   ' Cross-group action move guard: different remote/stencil must be rejected
+                   g_a | goo/node rex/zero_span "group"
+                           [(figma_source/mk_named_str "remote" "a") (figma_source/mk_named_str "stencil" "/s/a")].stream ./nil
+                   g_b | goo/node rex/zero_span "group"
+                           [(figma_source/mk_named_str "remote" "b") (figma_source/mk_named_str "stencil" "/s/b")].stream ./nil
+                   g_a2 | goo/node rex/zero_span "group"
+                           [(figma_source/mk_named_str "remote" "a") (figma_source/mk_named_str "stencil" "/s/a")].stream ./nil
+                 [(testing/true "Duplicate minted a fresh unique ID" (and (gt dup_id.len 0) (not (equal dup_id act_id))))
+                  (testing/nat  "Original control kept w=90 after duplicate+reorder+cold reload" 90 orig_w)
+                  (testing/nat  "Duplicate control kept w=124 after duplicate+reorder+cold reload" 124 dup_w)
+                  (testing/false "Cross-group action move rejected when remote/stencil differ"
+                    (figma_source/can_move_action_between_groups g_a g_b))
+                  (testing/true  "Same-binding group action move allowed"
+                    (figma_source/can_move_action_between_groups g_a g_a2))]
+
+   ' --- Test 3: Scheduler Instrumentation & Stalled Dependency Diagnostic ---
+
+   + test_scheduler_exact_basis_and_stall
+     \ ignored=unit
+     ^ row[testing/check]
+     = exp (figma_layout/origin/explicit)
+       ' A: Hug width (72pt natural), Fill height
+       pol_a | figma_layout/policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_fill 1 exp)
+                 figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       nd_a  | figma_layout/node "A" (figma_layout/node_kind/text) "" "Label72" row[iota]/empty
+                 row[nat]/empty pol_a 1 row[figma_layout/node]/empty
+       ' B: Fill width, Hug height (multiline input: height depends on assigned width!)
+       pol_b | figma_layout/policy 1 (figma_layout/axis_fill 1 exp) (figma_layout/axis_hug exp)
+                 figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       nd_b  | figma_layout/node "B" (figma_layout/node_kind/input) "Input" "multiline text" '/sys/content
+                 row[nat]/empty pol_b 1 row[figma_layout/node]/empty
+       pol_row | figma_layout/policy 1 (figma_layout/axis_fixed 300 exp) (figma_layout/axis_hug exp)
+                   figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       row_ab | figma_layout/node "R_AB" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty pol_row 1 [nd_a nd_b]
+       row_ba | figma_layout/node "R_BA" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty pol_row 1 [nd_b nd_a]
+       ' Measurer where A reports exact natural_w = 72 and B wraps at avail_w=228 -> h=64
+       m_solvable
+         | figma_layout/measurer 1
+             (\ nd=figma_layout/node (? (equal nd.id "A") (./some 72) ./none))
+             (\ nd=figma_layout/node ./none)
+             (\ nd=figma_layout/node aw=maybe[nat] ah=maybe[nat]
+              ? (equal nd.id "A") (figma_layout/size2d 72 (ah.fall 20))
+              = w | aw.fall(300)
+                h | ? (le w 228) 64 24
+              | figma_layout/size2d w h)
+       r_ab | figma_layout/place_tree row_ab 1 (./some 300) ./none m_solvable figma_layout/empty_cache
+       r_ba | figma_layout/place_tree row_ba 1 (./some 300) ./none m_solvable figma_layout/empty_cache
+       ab_a | (figma_layout/find_placed r_ab.placed "A").fall(r_ab.placed)
+       ab_b | (figma_layout/find_placed r_ab.placed "B").fall(r_ab.placed)
+       ba_a | (figma_layout/find_placed r_ba.placed "A").fall(r_ba.placed)
+       ba_b | (figma_layout/find_placed r_ba.placed "B").fall(r_ba.placed)
+       ' Unschedulable case: A returns natural_w = none (no independent width basis!)
+       m_stall
+         | figma_layout/measurer 1
+             (\ nd=figma_layout/node ./none)
+             (\ nd=figma_layout/node ./none)
+             (\ nd=figma_layout/node aw=maybe[nat] ah=maybe[nat] (figma_layout/size2d (aw.fall 72) (ah.fall 40)))
+       r_st | figma_layout/place_tree row_ab 1 (./some 300) ./none m_stall figma_layout/empty_cache
+       has_stall_diag=bool
+         | r_st.diags.any
+             \ d=figma_layout/diag
+             ? d.code
+               > figma_layout/diag_code/e_unschedulable_dependency (d.blocked_ids.has "A")
+               > figma_layout/diag_code/e_fill_in_hug ./false
+               > figma_layout/diag_code/e_overflow_fixed ./false
+               > figma_layout/diag_code/e_inverted_bounds ./false
+               > figma_layout/diag_code/e_unsupported_feature ./false
+     [(testing/nat  "[A,B] A width == 72" 72 ab_a.w)
+      (testing/nat  "[A,B] B width == 228" 228 ab_b.w)
+      (testing/nat  "[A,B] B establishes row height == 64" 64 ab_b.h)
+      (testing/nat  "[A,B] A stretches to row height == 64" 64 ab_a.h)
+      (testing/nat  "[A,B] A.x == 0, B.x == 72" 72 ab_b.x)
+      (testing/nat  "[A,B] Strictly 1 placement per child (total 3 incl. root)" 3 r_ab.met.place_calls)
+      (testing/true "[A,B] Summary queries counted separately (> 0)" (gt r_ab.met.summary_queries 0))
+      (testing/true "[A,B] Leaf measurements counted separately (> 0)" (gt r_ab.met.leaf_measurements 0))
+      (testing/nat  "[B,A] B width == 228, A width == 72" 72 ba_a.w)
+      (testing/nat  "[B,A] A stretches to row height == 64" 64 ba_a.h)
+      (testing/nat  "[B,A] B.x == 0, A.x == 228" 228 ba_a.x)
+      (testing/nat  "[B,A] Strictly 1 placement per child (total 3 incl. root)" 3 r_ba.met.place_calls)
+      (testing/true "Stalled scheduler emits E_UNSCHEDULABLE_DEPENDENCY naming A" has_stall_diag)]
+
+   ' --- Test 4: Content-Keyed Cache Invalidation & Water-Filling Fill Minima ---
+
+   + test_cache_and_water_filling
+     \ ignored=unit
+     ^ row[testing/check]
+     = exp (figma_layout/origin/explicit)
+       pol_t | figma_layout/policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_fixed 20 exp)
+                 figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       pol_r | figma_layout/policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_hug exp)
+                 figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       ' Two occurrences of one template bound to different labels in one frame
+       occ1_v1 | figma_layout/node "tpl#1" (figma_layout/node_kind/text) "" "Hi" row[iota]/empty row[nat]/empty pol_t 1 row[figma_layout/node]/empty
+       occ2_v1 | figma_layout/node "tpl#2" (figma_layout/node_kind/text) "" "Bob" row[iota]/empty row[nat]/empty pol_t 1 row[figma_layout/node]/empty
+       root_v1 | figma_layout/node "parent" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty pol_r 1 [occ1_v1 occ2_v1]
+       r1      | figma_layout/place_tree root_v1 1 ./none ./none figma_layout/default_measurer figma_layout/empty_cache
+       ' Mutate ONLY occ2's label ("Bob" -> "Bartholomew") without changing def_rev (still 1)
+       occ2_v2 | figma_layout/node "tpl#2" (figma_layout/node_kind/text) "" "Bartholomew" row[iota]/empty row[nat]/empty pol_t 2 row[figma_layout/node]/empty
+       root_v2 | figma_layout/node "parent" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty pol_r 1 [occ1_v1 occ2_v2]
+       r_warm  | figma_layout/place_tree root_v2 1 ./none ./none figma_layout/default_measurer r1.cache
+       r_cold  | figma_layout/place_tree root_v2 1 ./none ./none figma_layout/default_measurer figma_layout/empty_cache
+       ' Asymmetric Fill minima fixture: 300pt, equal weights [1,1], mins [100, 0] -> 150 / 150
+       ax_f100 | figma_layout/axis_spec (figma_layout/size_kind/fill 1) (./some 100) ./none exp
+       ax_f0   | figma_layout/axis_spec (figma_layout/size_kind/fill 1) ./none ./none exp
+       ax_f80m | figma_layout/axis_spec (figma_layout/size_kind/fill 1) (./some 80) ./none exp
+       mk_fill
+         \ id=str ax=figma_layout/axis_spec
+         ^ figma_layout/node
+         | figma_layout/node id (figma_layout/node_kind/input) "" "" '/sys/content row[nat]/empty
+             (figma_layout/policy 1 ax (figma_layout/axis_fixed 40 exp) figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+             1 row[figma_layout/node]/empty
+       prow_300 | figma_layout/policy 1 (figma_layout/axis_fixed 300 exp) (figma_layout/axis_fixed 40 exp)
+                    figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       asym_row | figma_layout/node "asym" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty prow_300 1
+                    [(mk_fill "f1" ax_f100) (mk_fill "f2" ax_f0)]
+       r_asym   | figma_layout/place_tree asym_row 1 (./some 300) (./some 40) figma_layout/default_measurer figma_layout/empty_cache
+       f1_w     | (figma_layout/find_placed r_asym.placed "f1").run(\ p=figma_layout/placed_node p.w).fall(0)
+       f2_w     | (figma_layout/find_placed r_asym.placed "f2").run(\ p=figma_layout/placed_node p.w).fall(0)
+       ' Shortage fixture: 150pt budget < sum of minima (100 + 80 = 180) -> deficit 30, viewport_overflow
+       prow_150 | figma_layout/policy 1 (figma_layout/axis_fixed 150 exp) (figma_layout/axis_fixed 40 exp)
+                    figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+       short_row | figma_layout/node "short" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty prow_150 1
+                     [(mk_fill "s1" ax_f100) (mk_fill "s2" ax_f80m)]
+       r_short   | figma_layout/place_tree short_row 1 (./some 150) (./some 40) figma_layout/default_measurer figma_layout/empty_cache
+       s1_w      | (figma_layout/find_placed r_short.placed "s1").run(\ p=figma_layout/placed_node p.w).fall(0)
+       s2_w      | (figma_layout/find_placed r_short.placed "s2").run(\ p=figma_layout/placed_node p.w).fall(0)
+       ov_def=nat
+         ? r_short.placed.overflow
+           > figma_layout/overflow_outcome/ok 0
+           > ov=figma_layout/overflow_outcome/overflow ov.deficit
+       has_vp_diag=bool
+         | r_short.diags.any
+             \ d=figma_layout/diag
+             ? d.dclass
+               > figma_layout/diag_class/viewport_overflow ./true
+               > figma_layout/diag_class/structural ./false
+               > figma_layout/diag_class/unsupported_projection ./false
+     [(testing/true "Unchanged template occurrence hit summary cache" (gt r_warm.met.cache_hits 0))
+      (testing/nat  "Mutated parent width matches cold layout exactly" r_cold.placed.w r_warm.placed.w)
+      (testing/true "Parent width actually grew when label changed (Bob -> Bartholomew)" (gt r_warm.placed.w r1.placed.w))
+      (testing/nat  "Asymmetric Fill minima (300, [1:1], [100,0]) -> f1 == 150" 150 f1_w)
+      (testing/nat  "Asymmetric Fill minima (300, [1:1], [100,0]) -> f2 == 150" 150 f2_w)
+      (testing/nat  "Shortage preserves s1 minimum == 100" 100 s1_w)
+      (testing/nat  "Shortage preserves s2 minimum == 80" 80 s2_w)
+      (testing/nat  "Shortage records exact overflow deficit == 30" 30 ov_def)
+      (testing/true "Shortage emits viewport_overflow diagnostic (not structural)" has_vp_diag)]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "figma Gate 1: cold-runtime composer parity" figma_gate1_tests/test_composer_cold_roundtrip)
+    (testing/case "figma Gate 1: duplicate/reorder IDs & group guard" figma_gate1_tests/test_duplicate_reorder_and_group_guard)
+    (testing/case "figma Gate 1: parent-scheduled exact basis & stall" figma_gate1_tests/test_scheduler_exact_basis_and_stall)
+    (testing/case "figma Gate 1: content-keyed cache & water-filling Fill" figma_gate1_tests/test_cache_and_water_filling)]
