@@ -1,0 +1,790 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/goo/vocabulary
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+
+ ' Gate 2 Self-Hosting Editor Runtime:
+ ' - Multi-definition document store (editor_shell + mutable editor_inspector)
+ '   strictly separated from unrelated user namespace data (user_records).
+ ' - Dual-mounted placement (live vs reflect) with separate mount IDs,
+ '   generations, transient state, and explicit authority (Live | DesignMode | TestSink).
+ ' - Single generation- & authority-gated MountDispatchTable across all 5 event channels.
+ ' - Subject-bound EditSession lifecycle (selection switches resolve old target,
+ '   late blur/Return callbacks rejected cleanly, Escape reverts with 0 commits).
+ ' - Transactional DragCapture in captured coordinate space (zero oscillation on
+ '   reflected artboard re-centering, Escape cancels with 0 commits).
+ ' - Dependency-closed KnownGoodShellBundle host recovery (survives broken
+ '   referenced inspector while preserving unrelated user data).
+
+ + figma_runtime
+   ' --- Three Distinct Identities ---
+
+   + authoring_id
+     @ def_id=str node_id=str
+
+   + auth_eq
+     \ a=figma_runtime/authoring_id b=figma_runtime/authoring_id
+     ^ bool
+     | and (equal a.def_id b.def_id) (equal a.node_id b.node_id)
+
+   + occurrence_id
+     @ mount_id=str instance_chain=str member_key=str node_id=str
+
+   + occ_eq
+     \ a=figma_runtime/occurrence_id b=figma_runtime/occurrence_id
+     ^ bool
+     | and (equal a.mount_id b.mount_id)
+         (and (equal a.instance_chain b.instance_chain)
+           (and (equal a.member_key b.member_key) (equal a.node_id b.node_id)))
+
+   + dispatch_token
+     @ mount_id=str generation=nat token_id=nat
+
+   ' --- Explicit Mount Authority & Event Channels ---
+
+   + mount_authority
+     & figma_runtime/mount_authority/live
+       figma_runtime/mount_authority/design_mode
+       figma_runtime/mount_authority/test_sink
+     + live
+       @
+     + design_mode
+       @
+     + test_sink
+       @
+
+   + event_channel
+     & figma_runtime/event_channel/pointer
+       figma_runtime/event_channel/keyboard
+       figma_runtime/event_channel/accessibility
+       figma_runtime/event_channel/submit
+       figma_runtime/event_channel/focus
+     + pointer
+       @
+     + keyboard
+       @
+     + accessibility
+       @
+     + submit
+       @
+     + focus
+       @
+
+   + dispatch_entry
+     @ token=figma_runtime/dispatch_token
+       auth_id=figma_runtime/authoring_id
+       occ_id=figma_runtime/occurrence_id
+       cmd=str
+       prop=str
+       label=str
+       pub_id=nat
+       route=row[nat]
+       expected_ver=nat
+
+   + occ_draft
+     @ occ_id=figma_runtime/occurrence_id text=str
+
+   + mount_state
+     @ mount_id=str
+       authority=figma_runtime/mount_authority
+       generation=nat
+       placed=figma_layout/placed_node
+       dispatch_table=row[figma_runtime/dispatch_entry]
+       drafts=row[figma_runtime/occ_draft]
+       focused_occ=maybe[figma_runtime/occurrence_id]
+       reflected_cut_hit=bool
+       artboard_x=nat
+       artboard_y=nat
+
+   ' --- Document Store, User Data, Undo, and Dependency-Closed Recovery ---
+
+   + def_record
+     @ def_id=str
+       decl_name=str
+       slot_ref=str
+       rev=nat
+       pub_id=nat
+       src_text=str
+       view=maybe[goo/view]
+
+   + user_record
+     @ key=str value=str
+
+   + undo_entry
+     @ def_id=str
+       prev_rev=nat
+       prev_src=str
+       prev_view=maybe[goo/view]
+       desc=str
+
+   + known_good_bundle
+     ' Immutable transitive closure of shell + all referenced presentation defs.
+     ' Never auto-advanced solely because typechecking passed.
+     @ pinned_defs=row[figma_runtime/def_record]
+
+   ' --- Subject-Bound EditSession & Transactional DragCapture ---
+
+   + edit_session
+     @ session_id=nat
+       control_occ=figma_runtime/occurrence_id
+       target_def=str
+       target_node=str
+       property_key=str
+       base_rev=nat
+       initial_val=str
+       draft_val=str
+       dirty=bool
+       consumed=bool
+
+   + drag_capture
+     @ session_id=nat
+       source_rev=nat
+       target_def=str
+       target_node=str
+       occ_id=figma_runtime/occurrence_id
+       pointer_x0=nat
+       pointer_y0=nat
+       canvas_x0=nat
+       canvas_y0=nat
+       initial_w=nat
+       draft_w=nat
+       active=bool
+
+   + sink_event
+     @ mount_id=str
+       cmd=str
+       target_def=str
+       target_node=str
+       value=str
+
+   + editor_state
+     @ defs=row[figma_runtime/def_record]
+       draft_defs=row[figma_runtime/def_record]
+       has_draft=bool
+       user_records=row[figma_runtime/user_record]
+       undo_stack=row[figma_runtime/undo_entry]
+       known_good=figma_runtime/known_good_bundle
+       selected=maybe[figma_runtime/authoring_id]
+       active_session=maybe[figma_runtime/edit_session]
+       active_drag=maybe[figma_runtime/drag_capture]
+       next_session_id=nat
+       next_pub_id=nat
+       win_w=nat
+       win_h=nat
+       live_mount=figma_runtime/mount_state
+       reflect_mount=figma_runtime/mount_state
+       sink_events=row[figma_runtime/sink_event]
+       recovered_from_fallback=bool
+       last_error=str
+
+   ' --- Lookup & Store Helpers ---
+
+   + empty_placed
+     ^ figma_layout/placed_node
+     | figma_layout/placed_node "" (figma_layout/node_kind/col) 0 0 0 0
+         (figma_layout/overflow_outcome/ok) row[figma_layout/placed_node]/empty
+
+   + empty_mount
+     \ mid=str auth=figma_runtime/mount_authority
+     ^ figma_runtime/mount_state
+     | figma_runtime/mount_state mid auth 0 figma_runtime/empty_placed
+         row[figma_runtime/dispatch_entry]/empty
+         row[figma_runtime/occ_draft]/empty ./none ./false 0 0
+
+   + find_def_in
+     \ ds=row[figma_runtime/def_record] def_id=str
+     ^ maybe[figma_runtime/def_record]
+     % i=nat 0
+     ^ maybe[figma_runtime/def_record]
+     ? (ge i ds.len) ./none
+     ? (equal ds.at(i).def_id def_id) (./some ds.at(i))
+     | _ i.inc
+
+   + get_def
+     \ st=figma_runtime/editor_state def_id=str
+     ^ maybe[figma_runtime/def_record]
+     | figma_runtime/find_def_in st.defs def_id
+
+   + get_render_def
+     ' Returns ephemeral draft definition if a transactional draft is active, else committed def.
+     \ st=figma_runtime/editor_state def_id=str
+     ^ maybe[figma_runtime/def_record]
+     ? st.has_draft (figma_runtime/find_def_in st.draft_defs def_id)
+     | figma_runtime/find_def_in st.defs def_id
+
+   + upsert_def_in
+     \ ds=row[figma_runtime/def_record] rec=figma_runtime/def_record
+     ^ row[figma_runtime/def_record]
+     = keep (\ d=figma_runtime/def_record (not (equal d.def_id rec.def_id)))
+     | (ds.filter keep).snoc(rec)
+
+   + set_user_record
+     \ st=figma_runtime/editor_state key=str val=str
+     ^ figma_runtime/editor_state
+     = keep (\ u=figma_runtime/user_record (not (equal u.key key)))
+       nxt  | (st.user_records.filter keep).snoc((figma_runtime/user_record key val))
+     | st.set_user_records(nxt)
+
+   + get_user_record
+     \ st=figma_runtime/editor_state key=str
+     ^ maybe[str]
+     % i=nat 0
+     ^ maybe[str]
+     ? (ge i st.user_records.len) ./none
+     ? (equal st.user_records.at(i).key key) (./some st.user_records.at(i).value)
+     | _ i.inc
+
+   + find_goo_node_by_id
+     \ nodes=list[goo/node] want=str
+     ^ maybe[goo/node]
+     % rest=list[goo/node] nodes
+     ^ maybe[goo/node]
+     ? rest.is_nil ./none
+     = h rest.head
+     ? (equal (figma_source/node_id h) want) (./some h)
+     ? (figma_runtime/find_goo_node_by_id h.children want)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ rest.tail)
+
+   + node_width_px
+     \ st=figma_runtime/editor_state def_id=str node_id=str
+     ^ nat
+     ? (figma_runtime/get_render_def st def_id)
+       > ./none 0
+       > {./some dr=_}
+         ? dr.view
+           > ./none 0
+           > {./some v=_}
+             ? (figma_runtime/find_goo_node_by_id v.children node_id)
+               > ./none 0
+               > {./some nd=_} (figma_layout/fixed_px_or (figma_source/lower_policy nd).x 0)
+
+   + node_label_str
+     \ st=figma_runtime/editor_state def_id=str node_id=str
+     ^ str
+     ? (figma_runtime/get_render_def st def_id)
+       > ./none ""
+       > {./some dr=_}
+         ? dr.view
+           > ./none ""
+           > {./some v=_}
+             ? (figma_runtime/find_goo_node_by_id v.children node_id)
+               > ./none ""
+               > {./some nd=_}
+                 = la | figma_source/attr_str "label" nd
+                 ? (gt la.len 0) la
+                 ? (not nd.arguments.is_nil) (goo_vocabulary/word nd.arguments.head)
+                 ""
+
+   + node_prop_value
+     \ st=figma_runtime/editor_state def_id=str node_id=str prop=str
+     ^ str
+     ? (equal prop "w") (figma_runtime/node_width_px st def_id node_id).show
+     ? (equal prop "label") (figma_runtime/node_label_str st def_id node_id)
+     ""
+
+   ' --- Dual-Mount Tree Expansion, Reflection Cut & Dispatch Table Building ---
+
+   + expand_res
+     @ node=figma_layout/node
+       entries=row[figma_runtime/dispatch_entry]
+       tok_seq=nat
+       cut_hit=bool
+
+   + expand_goo_node
+     \ st=figma_runtime/editor_state
+       cur_def=str pub_id=nat exp_ver=nat
+       mount_id=str gen=nat chain=str
+       nd=goo/node route=row[nat]
+       tok_seq=nat depth=nat
+     ^ figma_runtime/expand_res
+     = nid   | figma_source/node_id nd
+       id_s=str (? (gt nid.len 0) nid (str/cat_all [nd.constructor ":" route.len.show]))
+       pol   | figma_source/lower_policy nd
+       surf  | figma_source/attr_str "surface" nd
+       rdef  | figma_source/attr_str "ref_def" nd
+       cmd   | figma_source/attr_str "cmd" nd
+       prop  | figma_source/attr_str "prop" nd
+       lbl_a | figma_source/attr_str "label" nd
+       txt_s=str
+         ? (and (or (equal nd.constructor "action") (equal nd.constructor "text"))
+                (not nd.arguments.is_nil))
+           | goo_vocabulary/word nd.arguments.head
+         lbl_a
+       occ   | figma_runtime/occurrence_id mount_id chain cur_def id_s
+       aid   | figma_runtime/authoring_id cur_def id_s
+       ' Reflection cut: when expanding the reflected shell, stop at CanvasSurface!
+       is_cut | and (equal surf "canvas") (equal mount_id "reflect")
+     ? is_cut
+       = cut_nd | figma_layout/node id_s (figma_layout/node_kind/text) "Mirror" "Metacircular Mirror"
+                    row[iota]/empty route pol 0 row[figma_layout/node]/empty
+       | figma_runtime/expand_res cut_nd row[figma_runtime/dispatch_entry]/empty tok_seq ./true
+     ' Reference expansion: if node references a separate mutable definition (e.g. editor_inspector)
+     ? (and (gt rdef.len 0) (lt depth 6))
+       ? (figma_runtime/get_render_def st rdef)
+         > {./some target_dr=_}
+           ? target_dr.view
+             > {./some tv=_}
+               = sub_chain | str/cat_all [chain "/" id_s]
+                 {* sub_kids=_ sub_ents=_ seq1=_ cut1=_}
+                   % rest=list[goo/node] tv.children idx=nat 0
+                     ks=list[figma_layout/node] ./nil
+                     es=row[figma_runtime/dispatch_entry] row[figma_runtime/dispatch_entry]/empty
+                     ts=nat tok_seq ch=bool ./false
+                   ^ {* row[figma_layout/node] row[figma_runtime/dispatch_entry] nat bool}
+                   ? rest.is_nil (* ks.row.rev es ts ch)
+                   = er | figma_runtime/expand_goo_node st rdef target_dr.pub_id target_dr.rev
+                            mount_id gen sub_chain rest.head [idx] ts depth.inc
+                   | _ rest.tail idx.inc (list/cons[figma_layout/node] er.node ks)
+                       (es.weld er.entries) er.tok_seq (or ch er.cut_hit)
+                 host_nd | figma_layout/node id_s (figma_layout/node_kind/col) lbl_a txt_s
+                             row[iota]/empty route pol target_dr.rev sub_kids
+               | figma_runtime/expand_res host_nd sub_ents seq1 cut1
+             > ./none
+               ' Referenced definition is broken/uncompiled -> render visible diagnostic leaf
+               = err_nd | figma_layout/node id_s (figma_layout/node_kind/text) "Broken"
+                            (str/cat_all ["Broken definition: " rdef])
+                            row[iota]/empty route pol 0 row[figma_layout/node]/empty
+               | figma_runtime/expand_res err_nd row[figma_runtime/dispatch_entry]/empty tok_seq ./false
+         > ./none
+           = err_nd | figma_layout/node id_s (figma_layout/node_kind/text) "Missing"
+                        (str/cat_all ["Missing definition: " rdef])
+                        row[iota]/empty route pol 0 row[figma_layout/node]/empty
+           | figma_runtime/expand_res err_nd row[figma_runtime/dispatch_entry]/empty tok_seq ./false
+     ' Normal node expansion
+     = kind=figma_layout/node_kind
+         ? (equal nd.constructor "row") (figma_layout/node_kind/row)
+         ? (or (equal nd.constructor "col") (or (equal nd.constructor "group") (equal nd.constructor "stack")))
+           (figma_layout/node_kind/col)
+         ? (equal nd.constructor "input") (figma_layout/node_kind/input)
+         ? (or (equal nd.constructor "action") (equal nd.constructor "button")) (figma_layout/node_kind/action)
+         (figma_layout/node_kind/text)
+       is_interactive | or (equal nd.constructor "input")
+                          (or (equal nd.constructor "action") (equal nd.constructor "button"))
+       own_lbl=str (? (gt lbl_a.len 0) lbl_a txt_s)
+       own_entries=row[figma_runtime/dispatch_entry]
+         ? is_interactive
+           [(figma_runtime/dispatch_entry
+               (figma_runtime/dispatch_token mount_id gen tok_seq)
+               aid occ cmd prop own_lbl pub_id route exp_ver)]
+         row[figma_runtime/dispatch_entry]/empty
+       seq0 | ? is_interactive tok_seq.inc tok_seq
+       {* sub_kids=_ sub_ents=_ seq1=_ cut1=_}
+         % rest=list[goo/node] nd.children idx=nat 0
+           ks=list[figma_layout/node] ./nil
+           es=row[figma_runtime/dispatch_entry] own_entries
+           ts=nat seq0 ch=bool ./false
+         ^ {* row[figma_layout/node] row[figma_runtime/dispatch_entry] nat bool}
+         ? rest.is_nil (* ks.row.rev es ts ch)
+         = er | figma_runtime/expand_goo_node st cur_def pub_id exp_ver
+                  mount_id gen chain rest.head (route.snoc idx) ts depth.inc
+         | _ rest.tail idx.inc (list/cons[figma_layout/node] er.node ks)
+             (es.weld er.entries) er.tok_seq (or ch er.cut_hit)
+       fnd | figma_layout/node id_s kind own_lbl txt_s row[iota]/empty route pol exp_ver sub_kids
+     | figma_runtime/expand_res fnd sub_ents seq1 cut1
+
+   + mount_one
+     \ st=figma_runtime/editor_state prev=figma_runtime/mount_state
+       avail_w=nat avail_h=nat art_x=nat art_y=nat
+     ^ figma_runtime/mount_state
+     = next_gen prev.generation.inc
+       sh_opt   | figma_runtime/get_render_def st figma_self_doc/def_shell_id
+     ? sh_opt
+       > ./none (prev.set_generation(next_gen).set_placed(figma_runtime/empty_placed).set_dispatch_table(row[figma_runtime/dispatch_entry]/empty))
+       > {./some dr=_}
+         ? dr.view
+           > ./none (prev.set_generation(next_gen).set_placed(figma_runtime/empty_placed).set_dispatch_table(row[figma_runtime/dispatch_entry]/empty))
+           > {./some v=_}
+             ? v.children.is_nil
+               | prev.set_generation(next_gen).set_placed(figma_runtime/empty_placed).set_dispatch_table(row[figma_runtime/dispatch_entry]/empty)
+             = er | figma_runtime/expand_goo_node st dr.def_id dr.pub_id dr.rev
+                      prev.mount_id next_gen prev.mount_id v.children.head [0] 1 0
+               pr | figma_layout/place_tree er.node dr.rev (./some avail_w) (./some avail_h)
+                      figma_layout/default_measurer figma_layout/empty_cache
+             | figma_runtime/mount_state
+                 prev.mount_id prev.authority next_gen pr.placed er.entries
+                 prev.drafts prev.focused_occ er.cut_hit art_x art_y
+
+   + remount_all
+     ' Re-place BOTH live shell and reflected shell (centered inside live canvas_surface),
+     ' bumping mount generations so stale dispatch tokens are invalidated.
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     = lm | figma_runtime/mount_one st st.live_mount st.win_w st.win_h 0 0
+       ' Reflected artboard is centered inside the live canvas_surface!
+       cs_opt | figma_layout/find_placed lm.placed "canvas_surface"
+       ref_w  640
+       ref_h  400
+       art_x=nat
+         ? cs_opt
+           > ./none 0
+           > {./some cs=_} (add cs.x (div (figma_layout/sub_sat cs.w ref_w) 2))
+       art_y=nat
+         ? cs_opt
+           > ./none 0
+           > {./some cs=_} (add cs.y (div (figma_layout/sub_sat cs.h ref_h) 2))
+       rm | figma_runtime/mount_one st st.reflect_mount ref_w ref_h art_x art_y
+     | st.set_live_mount(lm).set_reflect_mount(rm)
+
+   ' --- Boot & Dependency-Closed Host Recovery ---
+
+   + boot_from_sources
+     \ shell_src=str insp_src=str win_w=nat win_h=nat
+     ^ figma_runtime/editor_state
+     = sh_v=maybe[goo/view]
+         ? (figma_self_doc/compile_decl "editor_shell" shell_src)
+           > {./ok v=_} (./some v)
+           > {./err _}  ./none
+       in_v=maybe[goo/view]
+         ? (figma_self_doc/compile_decl "editor_inspector" insp_src)
+           > {./ok v=_} (./some v)
+           > {./err _}  ./none
+       d_sh | figma_runtime/def_record figma_self_doc/def_shell_id "editor_shell" "/sys/slot/figma_shell" 1 1 shell_src sh_v
+       d_in | figma_runtime/def_record figma_self_doc/def_inspector_id "editor_inspector" "/sys/slot/figma_inspector" 1 2 insp_src in_v
+       defs [d_sh d_in]
+       kg   | figma_runtime/known_good_bundle defs
+       lm0  | figma_runtime/empty_mount "live" (figma_runtime/mount_authority/live)
+       rm0  | figma_runtime/empty_mount "reflect" (figma_runtime/mount_authority/design_mode)
+       st0  | figma_runtime/editor_state
+                defs row[figma_runtime/def_record]/empty ./false
+                row[figma_runtime/user_record]/empty
+                row[figma_runtime/undo_entry]/empty
+                kg ./none ./none ./none 1 3 win_w win_h lm0 rm0
+                row[figma_runtime/sink_event]/empty ./false ""
+     | figma_runtime/remount_all st0
+
+   + boot_default
+     \ win_w=nat win_h=nat
+     ^ figma_runtime/editor_state
+     | figma_runtime/boot_from_sources
+         figma_self_doc/default_shell_decl
+         figma_self_doc/default_inspector_decl
+         win_w win_h
+
+   + pin_known_good_shell
+     ' Explicitly advance host recovery bundle (NEVER called automatically on typecheck pass).
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     | st.set_known_good((figma_runtime/known_good_bundle st.defs))
+
+   + recover_shell_from_host
+     ' Host-owned recovery: restores ONLY the pinned transitive editor definition closure
+     ' (or minimal bundled fallback shell if recovery bundle is corrupt), leaving all
+     ' unrelated user_records (e.g. recent chat messages) 100% intact!
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     = bundle_ok=bool
+         | and (gt st.known_good.pinned_defs.len 0)
+               (st.known_good.pinned_defs.all(\ d=figma_runtime/def_record d.view.is_some))
+     ? bundle_ok
+       = {* defs1=_ pub1=_}
+           % i=nat 0 ds=row[figma_runtime/def_record] st.defs p=nat st.next_pub_id
+           ^ {* row[figma_runtime/def_record] nat}
+           ? (ge i st.known_good.pinned_defs.len) (* ds p)
+           = pin_d st.known_good.pinned_defs.at(i)
+             restored | pin_d.set_pub_id(p)
+           | _ i.inc (figma_runtime/upsert_def_in ds restored) p.inc
+         s0  | st.set_defs(defs1).set_draft_defs(row[figma_runtime/def_record]/empty)
+         s1  | s0.set_has_draft(./false).set_active_session(./none).set_active_drag(./none)
+         st1 | s1.set_next_pub_id(pub1).set_recovered_from_fallback(./false).set_last_error("")
+       | figma_runtime/remount_all st1
+     ' Final fallback: compiled-in minimal safe shell
+     = fb_v=maybe[goo/view]
+         ? figma_self_doc/compile_fallback_shell
+           > {./ok v=_} (./some v)
+           > {./err _}  ./none
+       fb_d | figma_runtime/def_record figma_self_doc/def_shell_id "editor_shell" "/sys/slot/figma_shell"
+                1 st.next_pub_id figma_self_doc/minimal_fallback_shell_decl fb_v
+       s0   | st.set_defs((figma_runtime/upsert_def_in st.defs fb_d))
+       s1   | s0.set_draft_defs(row[figma_runtime/def_record]/empty).set_has_draft(./false)
+       s2   | s1.set_active_session(./none).set_active_drag(./none).set_next_pub_id(st.next_pub_id.inc)
+       st1  | s2.set_recovered_from_fallback(./true).set_last_error("")
+     | figma_runtime/remount_all st1
+
+   ' --- Commit, Mutate, Undo, Break-Definition & Cold Reload ---
+
+   + commit_def_change
+     \ st=figma_runtime/editor_state def_id=str expected_rev=maybe[nat]
+       next_view=goo/view desc=str
+     ^ either[str figma_runtime/editor_state]
+     > {./some cur=_} (figma_runtime/get_def st def_id) (./err "Definition not found")
+     = conflict=bool
+         ? expected_rev
+           > ./none ./false
+           > {./some er=_} (not (eq er cur.rev))
+     ? conflict (./err "Revision conflict; draft preserved")
+     = emitted | figma_source/emit_view_decl cur.decl_name ";/editor_state" cur.slot_ref next_view
+       ' Validate before publication!
+       chk | figma_self_doc/compile_decl cur.decl_name emitted
+     ? chk
+       > {./err _} (./err "Validation failed before publication")
+       > {./ok valid_v=_}
+         = undo_e | figma_runtime/undo_entry cur.def_id cur.rev cur.src_text cur.view desc
+           next_d | figma_runtime/def_record cur.def_id cur.decl_name cur.slot_ref
+                      cur.rev.inc st.next_pub_id emitted (./some valid_v)
+           s0     | st.set_defs((figma_runtime/upsert_def_in st.defs next_d))
+           s1     | s0.set_draft_defs(row[figma_runtime/def_record]/empty).set_has_draft(./false)
+           st1    | s1.set_undo_stack((st.undo_stack.snoc undo_e)).set_next_pub_id(st.next_pub_id.inc).set_last_error("")
+         | ./ok (figma_runtime/remount_all st1)
+
+   + apply_property_edit
+     \ st=figma_runtime/editor_state def_id=str node_id=str prop=str val_str=str
+       expected_rev=maybe[nat]
+     ^ either[str figma_runtime/editor_state]
+     > {./some dr=_} (figma_runtime/get_def st def_id) (./err "Definition not found")
+     > {./some v0=_} dr.view (./err "Definition has no compiled view")
+     ? (equal prop "w")
+       > {./some px=_} (nat/parse val_str) (./err "Invalid width")
+       < v1=_ (figma_source/set_w v0 node_id (figma_layout/size_kind/fixed px))
+       | figma_runtime/commit_def_change st def_id expected_rev v1 (str/cat_all ["set w=" val_str " on " node_id])
+     ? (equal prop "label")
+       < v1=_ (figma_source/set_label v0 node_id val_str)
+       | figma_runtime/commit_def_change st def_id expected_rev v1 (str/cat_all ["set label=" val_str " on " node_id])
+     ? (equal prop "gap")
+       > {./some g=_} (nat/parse val_str) (./err "Invalid gap")
+       < v1=_ (figma_source/set_gap v0 node_id g)
+       | figma_runtime/commit_def_change st def_id expected_rev v1 (str/cat_all ["set gap=" val_str " on " node_id])
+     | ./err (str/cat_all ["Unsupported property: " prop])
+
+   + reorder_in_def
+     \ st=figma_runtime/editor_state def_id=str parent_id=str child_id=str new_idx=nat
+     ^ either[str figma_runtime/editor_state]
+     > {./some dr=_} (figma_runtime/get_def st def_id) (./err "Definition not found")
+     > {./some v0=_} dr.view (./err "Definition has no compiled view")
+     < v1=_ (figma_source/reorder_child v0 parent_id child_id new_idx)
+     | figma_runtime/commit_def_change st def_id (./some dr.rev) v1 (str/cat_all ["reorder " child_id])
+
+   + publish_raw_def
+     ' Publish arbitrary raw .grove source (including valid-but-empty shells or
+     ' intentionally broken inspector source for recovery tests).
+     \ st=figma_runtime/editor_state def_id=str raw_src=str
+     ^ figma_runtime/editor_state
+     > {./some cur=_} (figma_runtime/get_def st def_id) st
+     = parsed_v=maybe[goo/view]
+         ? (figma_self_doc/compile_decl cur.decl_name raw_src)
+           > {./ok v=_} (./some v)
+           > {./err _}  ./none
+       next_d | figma_runtime/def_record cur.def_id cur.decl_name cur.slot_ref
+                  cur.rev.inc st.next_pub_id raw_src parsed_v
+       s0  | st.set_defs((figma_runtime/upsert_def_in st.defs next_d))
+       st1 | s0.set_draft_defs(row[figma_runtime/def_record]/empty).set_has_draft(./false).set_next_pub_id(st.next_pub_id.inc)
+     | figma_runtime/remount_all st1
+
+   + undo
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     ? (eq st.undo_stack.len 0) st
+     = top  st.undo_stack.at(st.undo_stack.len.dec)
+       rest st.undo_stack.take(st.undo_stack.len.dec)
+     > {./some cur=_} (figma_runtime/get_def st top.def_id) st
+     = prev_d | figma_runtime/def_record cur.def_id cur.decl_name cur.slot_ref
+                  top.prev_rev st.next_pub_id top.prev_src top.prev_view
+       s0  | st.set_defs((figma_runtime/upsert_def_in st.defs prev_d))
+       s1  | s0.set_draft_defs(row[figma_runtime/def_record]/empty).set_has_draft(./false)
+       s2  | s1.set_undo_stack(rest).set_active_session(./none).set_active_drag(./none)
+       st1 | s2.set_next_pub_id(st.next_pub_id.inc).set_last_error("")
+     | figma_runtime/remount_all st1
+
+   + simulate_restart
+     ' Discard all ephemeral runtime state (mounts, sessions, drafts, undo stack)
+     ' while retaining persisted definitions, host recovery bundle, and user_records!
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     = recompiled_defs=row[figma_runtime/def_record]
+         | st.defs.map
+           \ d=figma_runtime/def_record
+           = rv=maybe[goo/view]
+               ? (figma_self_doc/compile_decl d.decl_name d.src_text)
+                 > {./ok v=_} (./some v)
+                 > {./err _}  ./none
+           | d.set_view(rv)
+       lm0 | figma_runtime/empty_mount "live" (figma_runtime/mount_authority/live)
+       rm0 | figma_runtime/empty_mount "reflect" (figma_runtime/mount_authority/design_mode)
+       st1 | figma_runtime/editor_state
+               recompiled_defs row[figma_runtime/def_record]/empty ./false
+               st.user_records row[figma_runtime/undo_entry]/empty
+               st.known_good ./none ./none ./none 1 st.next_pub_id.inc
+               st.win_w st.win_h lm0 rm0 row[figma_runtime/sink_event]/empty ./false ""
+     | figma_runtime/remount_all st1
+
+   ' --- Subject-Bound EditSession Lifecycle (Audit #4) ---
+
+   + begin_edit_session
+     \ st=figma_runtime/editor_state control_occ=figma_runtime/occurrence_id prop=str
+     ^ figma_runtime/editor_state
+     > {./some sel=_} st.selected st
+     > {./some dr=_} (figma_runtime/get_def st sel.def_id) st
+     = cur_val | figma_runtime/node_prop_value st sel.def_id sel.node_id prop
+       sid     st.next_session_id
+       sess    | figma_runtime/edit_session sid control_occ sel.def_id sel.node_id
+                   prop dr.rev cur_val cur_val ./false ./false
+     | st.set_active_session((./some sess)).set_next_session_id(sid.inc)
+
+   + type_in_session
+     \ st=figma_runtime/editor_state sid=nat next_text=str
+     ^ figma_runtime/editor_state
+     > {./some sess=_} st.active_session st
+     ? (or sess.consumed (not (eq sess.session_id sid))) st
+     = s1 | sess.set_draft_val(next_text).set_dirty(./true)
+     | st.set_active_session((./some s1))
+
+   + commit_session
+     \ st=figma_runtime/editor_state sid=nat
+     ^ figma_runtime/editor_state
+     > {./some sess=_} st.active_session st
+     ? (or sess.consumed (not (eq sess.session_id sid))) st
+     = closed | sess.set_consumed(./true)
+     ? (not sess.dirty) (st.set_active_session((./some closed)))
+     ? (figma_runtime/apply_property_edit st sess.target_def sess.target_node
+          sess.property_key sess.draft_val (./some sess.base_rev))
+       > {./ok st1=_} (st1.set_active_session((./some closed)))
+       > {./err msg=_} (st.set_active_session((./some closed)).set_last_error(msg))
+
+   + deliver_blur
+     \ st=figma_runtime/editor_state sid=nat
+     ^ figma_runtime/editor_state
+     | figma_runtime/commit_session st sid
+
+   + deliver_return
+     \ st=figma_runtime/editor_state sid=nat
+     ^ figma_runtime/editor_state
+     | figma_runtime/commit_session st sid
+
+   + escape_session
+     \ st=figma_runtime/editor_state sid=nat
+     ^ figma_runtime/editor_state
+     > {./some sess=_} st.active_session st
+     ? (or sess.consumed (not (eq sess.session_id sid))) st
+     = reverted | sess.set_draft_val(sess.initial_val).set_dirty(./false).set_consumed(./true)
+     | st.set_active_session((./some reverted))
+
+   + select_node
+     ' Switching selection resolves any open session strictly against its captured
+     ' target node and consumes it BEFORE updating st.selected (prevents A -> B bleed!).
+     \ st=figma_runtime/editor_state next_sel=figma_runtime/authoring_id
+     ^ figma_runtime/editor_state
+     = st0=figma_runtime/editor_state
+         ? st.active_session
+           > ./none st
+           > {./some sess=_}
+             ? sess.consumed st
+             | figma_runtime/commit_session st sess.session_id
+     | st0.set_selected((./some next_sel))
+
+   ' --- Transactional DragCapture in Captured Coordinate Space ---
+
+   + drag_begin
+     \ st=figma_runtime/editor_state def_id=str node_id=str
+       occ_id=figma_runtime/occurrence_id ptr_x=nat ptr_y=nat
+     ^ figma_runtime/editor_state
+     > {./some dr=_} (figma_runtime/get_def st def_id) st
+     = init_w | figma_runtime/node_width_px st def_id node_id
+       sid    st.next_session_id
+       cap    | figma_runtime/drag_capture sid dr.rev def_id node_id occ_id
+                  ptr_x ptr_y st.reflect_mount.artboard_x st.reflect_mount.artboard_y
+                  init_w init_w ./true
+     | st.set_active_drag((./some cap)).set_next_session_id(sid.inc)
+
+   + drag_move
+     ' Computes delta strictly in the CAPTURED coordinate space (ptr_x - cap.pointer_x0),
+     ' immune to reflected artboard re-centering! Updates ephemeral draft only (0 commits).
+     \ st=figma_runtime/editor_state ptr_x=nat ptr_y=nat
+     ^ figma_runtime/editor_state
+     > {./some cap=_} st.active_drag st
+     ? (not cap.active) st
+     = next_w=nat
+         ? (ge ptr_x cap.pointer_x0) (add cap.initial_w (sub ptr_x cap.pointer_x0))
+         | figma_layout/sub_sat cap.initial_w (sub cap.pointer_x0 ptr_x)
+       clamped_w | figma_layout/clamp_n next_w (./some 160) (./some 420)
+     > {./some dr=_} (figma_runtime/get_def st cap.target_def) st
+     > {./some v0=_} dr.view st
+     ? (figma_source/set_w v0 cap.target_node (figma_layout/size_kind/fixed clamped_w))
+       > {./err _} st
+       > {./ok dv=_}
+         = drec | dr.set_view((./some dv))
+           ddfs | figma_runtime/upsert_def_in st.defs drec
+           cap1 | cap.set_draft_w(clamped_w)
+           st1  | st.set_draft_defs(ddfs).set_has_draft(./true).set_active_drag((./some cap1))
+         | figma_runtime/remount_all st1
+
+   + drag_cancel
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     = s0  | st.set_draft_defs(row[figma_runtime/def_record]/empty)
+       st1 | s0.set_has_draft(./false).set_active_drag(./none)
+     | figma_runtime/remount_all st1
+
+   + drag_commit
+     \ st=figma_runtime/editor_state
+     ^ figma_runtime/editor_state
+     > {./some cap=_} st.active_drag st
+     ? (not cap.active) st
+     ? (figma_runtime/apply_property_edit st cap.target_def cap.target_node
+          "w" cap.draft_w.show (./some cap.source_rev))
+       > {./ok st1=_} (st1.set_active_drag(./none))
+       > {./err msg=_} (st.set_last_error(msg))
+
+   ' --- Single Authority- & Generation-Gated Dispatch Path (Audit #5) ---
+
+   + find_dispatch_entry
+     \ tbl=row[figma_runtime/dispatch_entry] tok_id=nat
+     ^ maybe[figma_runtime/dispatch_entry]
+     % i=nat 0
+     ^ maybe[figma_runtime/dispatch_entry]
+     ? (ge i tbl.len) ./none
+     ? (eq tbl.at(i).token.token_id tok_id) (./some tbl.at(i))
+     | _ i.inc
+
+   + find_token_by_node_id
+     \ ms=figma_runtime/mount_state node_id=str
+     ^ maybe[figma_runtime/dispatch_token]
+     % i=nat 0
+     ^ maybe[figma_runtime/dispatch_token]
+     ? (ge i ms.dispatch_table.len) ./none
+     ? (equal ms.dispatch_table.at(i).auth_id.node_id node_id)
+       | ./some ms.dispatch_table.at(i).token
+     | _ i.inc
+
+   + dispatch_event
+     ' ALL 5 event channels (pointer, keyboard, accessibility, submit, focus) pass here.
+     ' 1. Rejects stale mount generation or stale publication (0 invocations).
+     ' 2. Under DesignMode authority (reflect), selects authored node & invokes NOTHING.
+     ' 3. Under Live / TestSink authority, executes bound command & records sink_event.
+     \ st=figma_runtime/editor_state ch=figma_runtime/event_channel
+       tok=figma_runtime/dispatch_token arg_val=str
+     ^ figma_runtime/editor_state
+     = ms_opt=maybe[figma_runtime/mount_state]
+         ? (equal tok.mount_id st.live_mount.mount_id) (./some st.live_mount)
+         ? (equal tok.mount_id st.reflect_mount.mount_id) (./some st.reflect_mount)
+         ./none
+     > {./some ms=_} ms_opt st
+     ' Generation gate: rejects stale queued callbacks immediately!
+     ? (not (eq tok.generation ms.generation)) st
+     > {./some ent=_} (figma_runtime/find_dispatch_entry ms.dispatch_table tok.token_id) st
+     ' Publication gate: never re-resolve an old route against a replaced publication!
+     > {./some cur_d=_} (figma_runtime/get_def st ent.auth_id.def_id) st
+     ? (not (eq ent.pub_id cur_d.pub_id)) st
+     ' Authority gate: DesignMode intercepts ALL channels -> select only, 0 invocations!
+     ? ms.authority
+       > figma_runtime/mount_authority/design_mode
+         | figma_runtime/select_node st ent.auth_id
+       > figma_runtime/mount_authority/live
+         = ev  | figma_runtime/sink_event ms.mount_id ent.cmd ent.auth_id.def_id ent.auth_id.node_id arg_val
+           st0 | st.set_sink_events((st.sink_events.snoc ev))
+         ? (equal ent.cmd "set_width")
+           > {./some sel=_} st0.selected st0
+           | (figma_runtime/apply_property_edit st0 sel.def_id sel.node_id "w" arg_val ./none).fall(st0)
+         ? (equal ent.cmd "set_label")
+           > {./some sel=_} st0.selected st0
+           | (figma_runtime/apply_property_edit st0 sel.def_id sel.node_id "label" arg_val ./none).fall(st0)
+         ? (equal ent.cmd "undo")
+           | figma_runtime/undo st0
+         ? (equal ent.cmd "recover_shell")
+           | figma_runtime/recover_shell_from_host st0
+         st0
+       > figma_runtime/mount_authority/test_sink
+         = ev | figma_runtime/sink_event ms.mount_id ent.cmd ent.auth_id.def_id ent.auth_id.node_id arg_val
+         | st.set_sink_events((st.sink_events.snoc ev))
