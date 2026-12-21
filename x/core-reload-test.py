@@ -354,7 +354,7 @@ def main():
             core.write_text(original.replace('\n   32768\n', '\n   32769\n'))
             runtime = checkout / 'src/foil/stdlib/runtime/helm.foil'
             runtime_before = runtime.read_text()
-            marker = '     | not roots.any(\\ root=path pith_prefix(root target))'
+            marker = '     | not (:/protected state).any(\\ root=path pith_prefix(root target))'
             assert runtime_before.count(marker) == 1
             runtime.write_text(runtime_before.replace(marker,
                 "     ? (equal[path] target [state.self 'user 'kept]) ./false\n" + marker))

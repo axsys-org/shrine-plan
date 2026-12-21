@@ -4,16 +4,7 @@
 
  ' A fresh HTTP world, with no companion processes or host hooks.
  + eden_launcher
-   ' Positional ABI shared with MountSpec in reaver/eden.rvr.
-   + grove_unit
-     @ root=row[str] files=row[str] prelude=str
-
-   + spec
-     @ name=str folder=str manifest=str modules=row[{* str str}]
-       grove=row[eden_launcher/grove_unit] activate=any http=any start=any hosts=row[str]
-       dependencies=row[str] assets=row[str] routes=row[str]
-       publish=any terminal=any install=any pinned=row[str]
-
+   ' Only the selected names survive staging. Eden owns the descriptors.
    + fail
      ! a
      \ why=str
@@ -41,32 +32,11 @@
      > {json/arr items=_} value (:/fail[row[str]] "Expected an array")
      items.map(grove_dev/text)
 
-   + unit
-     \ doc=json
-     ^ eden_launcher/grove_unit
-     = field (\ key=str (grove_dev/field key doc))
-       root (:/strings (field "root"))
-       files (:/strings (field "files"))
-       prelude (grove_dev/text (field "prelude"))
-     ? (or (not root.len) (not files.len))
-       | :/fail[eden_launcher/grove_unit] "Expected a Grove root and source files"
-     | :/grove_unit root files (? prelude.len prelude "stdlib/runtime")
-
    + pairs
      \ value=json
      ^ row[{* str str}]
      > {json/obj fields=_} value (:/fail[row[{* str str}]] "Expected an object")
      | fields.map (\ f=jkv (* f.k (grove_dev/text f.v)))
-
-   + hook
-     \ doc=json key=str
-     ^ any
-     = h (grove_dev/field key doc)
-     > value=json/obj h 0
-     = name (grove_dev/text (grove_dev/field "module" h))
-       entry (:/strings (grove_dev/field "entry" h))
-     ? (or (eq name.len 0) (eq entry.len 0)) (:/fail[any] key)
-     (* name entry)
 
    + copy
      \ src=str dst=str name=str
@@ -79,36 +49,27 @@
      | :/fail[nat] "Cannot stage file: ".cat(name)
 
    + visit
-     \ stack=row[str] done=row[eden_launcher/spec] name=str
-     ^ row[eden_launcher/spec]
-     ? (not (:/name_ok name)) (:/fail[row[eden_launcher/spec]] "Invalid mount name")
-     ? (stack.any (\ n=str eq(n name)))
-       | :/fail[row[eden_launcher/spec]] "Dependency cycle at ".cat(name)
-     ? (done.any (\ s=eden_launcher/spec eq(s.name name))) done
+     \ stack=row[str] done=row[str] name=str
+     ^ row[str]
+     ? (not (:/name_ok name)) (:/fail[row[str]] "Invalid mount name")
+     ? (stack.any (\ n=str equal[str](n name)))
+       | :/fail[row[str]] "Dependency cycle at ".cat(name)
+     ? (done.any (\ s=str equal[str](s name))) done
      = src "source/".cat(name)
        dst "mounts/".cat(name)
      = ;raw (ReadFile src.cat("/mount.json"))
-     ? (eq raw 0) (:/fail[row[eden_launcher/spec]] "Unknown mount: ".cat(name))
+     ? (eq raw 0) (:/fail[row[str]] "Unknown mount: ".cat(name))
      = manifest (http_foot/unbar raw)
      > {jres/ok doc=_ rest=_} (json_source/parse manifest)
-       | :/fail[row[eden_launcher/spec]] "Invalid manifest: ".cat(name)
+       | :/fail[row[str]] "Invalid manifest: ".cat(name)
      = field (\ key=str (grove_dev/field key doc))
-     ? (not (and (eq name (grove_dev/text (field "name")))
+     ? (not (and (equal[str] name (grove_dev/text (field "name")))
                  (equal (field "version") (json/num ./false 1))))
-       | :/fail[row[eden_launcher/spec]] "Invalid name or version: ".cat(name)
+       | :/fail[row[str]] "Invalid name or version: ".cat(name)
      ? (gt (grove_dev/text (field "host")).len 0)
-       | :/fail[row[eden_launcher/spec]] "Requires the full host launcher: ".cat(name)
+       | :/fail[row[str]] "Requires the full host launcher: ".cat(name)
      = direct (:/strings (field "dependencies"))
-       ordered (row/fold[str row[eden_launcher/spec]] done (:/visit stack.snoc(name)) direct)
-       needed
-         \ dep=eden_launcher/spec
-         ^ bool
-         ? (direct.any (\ n=str eq(n dep.name))) ./true
-         | ordered.any
-         \ other=eden_launcher/spec
-         | and (direct.any (\ n=str eq(n other.name)))
-               (other.dependencies.any (\ n=str eq(n dep.name)))
-       deps ordered.keep(needed).map(\ s=eden_launcher/spec s.name)
+       ordered (row/fold[str row[str]] done (:/visit stack.snoc(name)) direct)
        modules (:/pairs (field "modules"))
        assets (:/pairs (field "assets"))
        leaf
@@ -116,23 +77,16 @@
          ^ str
          = {* key=_ value=_} pair
          value
-       units (grove_dev/items (field "grove")).map(:/unit)
-       sources (row/bind[eden_launcher/grove_unit str] (\ u=_ u.files) units)
+       sources
+         | row/bind[json str]
+           (\ u=_ :/strings(grove_dev/field("files" u)))
+           (grove_dev/items (field "grove"))
        names modules.map(leaf).weld(assets.map(leaf)).weld(sources)
-       list (\ key=str (grove_dev/items (field key)).map(grove_dev/text))
-       hook (:/hook doc)
-       spec
-         | :/spec name dst manifest modules units (hook "activate")
-           (hook "http") (hook "start") row[str]/empty deps assets.map(leaf)
-           (list "routes") (hook "publish") (hook "terminal")
-           (hook "install") (list "pinned_modules")
-     ? (ordered.any (\ s=eden_launcher/spec s.routes.any(\ r=str spec.routes.any(\ t=str eq(r t)))))
-       | :/fail[row[eden_launcher/spec]] "Duplicate HTTP route: ".cat(name)
-     ? (not (Folder dst)) (:/fail[row[eden_launcher/spec]] "Cannot stage ".cat(name))
+     ? (not (Folder dst)) (:/fail[row[str]] "Cannot stage ".cat(name))
      ? (not (WriteFile dst.cat("/mount.json") raw))
-       | :/fail[row[eden_launcher/spec]] "Cannot stage manifest: ".cat(name)
+       | :/fail[row[str]] "Cannot stage manifest: ".cat(name)
      ; (DeepSeq[nat] names.map((:/copy src dst)) 0)
-     ordered.snoc(spec)
+     ordered.snoc(name)
 
    + probe
      \ port=nat
@@ -144,18 +98,24 @@
        line=str "GET /__eden_unregistered__ HTTP/1.0"
        query (str/cat_all [line crlf "Host: localhost" crlf crlf])
      ; (Write fd (http_foot/bar query))
-     = ;reply (fs_read/response fd)
+     = ;reply
+       % text=str ""
+       ^ str
+       ? (ge text.len 12) text
+       = ;chunk (Read fd 12)
+       ? (eq chunk 0) text
+       | _ text.cat(http_foot/request_chunk(chunk))
      ; (CloseFd fd)
-     ? (not (eq reply.slice(0 12) "HTTP/1.0 404"))
+     ? (not (equal[str] reply.slice(0 12) "HTTP/1.0 404"))
        | :/fail[nat] "Eden did not return HTTP 404 for the probe"
      | Output (http_foot/bar "Eden checks passed.".cat(str/nl))
 
    + serve
-     \ start={\ nat row[eden_launcher/spec] bool bool ^ nat} port=nat specs=row[eden_launcher/spec]
+     \ start={\ nat row[str] bool bool ^ nat} port=nat names=row[str]
        check=bool prompt=bool services=bool args=row[str]
      ^ nat
      ' The helm is a capability. Never print, normalize or save it.
-     = ;helm (start port specs prompt services)
+     = ;helm (start port names prompt services)
      ? prompt
        ; (CloseHandle helm)
        | WriteFile ".console-finished" (http_foot/bar "done")
@@ -167,23 +127,24 @@
      | helm/close_caps caps
 
    + main
-     \ start={\ nat row[eden_launcher/spec] bool bool ^ nat} args=row[str]
+     \ start={\ nat row[str] bool bool ^ nat} args=row[str]
      ^ nat
      % i=nat 0 port=nat 8130 check=bool ./false prompt=bool ./false mounts=row[str] row[str]/empty
      ^ nat
      ? (lt i args.len)
-       = flag args.at(i)
-         arg (eden/arg_str args i.inc)
-       ? (eq flag "--mount") (_ (add i 2) port check prompt mounts.snoc(arg))
-       ? (eq flag "--port") (_ (add i 2) (eden/arg_nat args i.inc) check prompt mounts)
-       ? (eq flag "--check") (_ i.inc port ./true prompt mounts)
-       ? (eq flag "--services") (_ i.inc port check prompt mounts)
-       ? (eq flag "--repl") (_ i.inc port check ./true mounts)
+       = flag=str args.at(i)
+       ? (equal[str] flag "--mount")
+         ? (ge i.inc args.len) (:/fail[nat] "Expected --mount NAME")
+         | _ (add i 2) port check prompt mounts.snoc(args.at(i.inc))
+       ? (equal[str] flag "--port") (_ (add i 2) (eden/arg_nat args i.inc) check prompt mounts)
+       ? (equal[str] flag "--check") (_ i.inc port ./true prompt mounts)
+       ? (equal[str] flag "--services") (_ i.inc port check prompt mounts)
+       ? (equal[str] flag "--repl") (_ i.inc port check ./true mounts)
        | :/fail[nat] "Unknown argument: ".cat(flag)
      ? (or (eq port 0) (gt port 65535)) (:/fail[nat] "Invalid port")
      ? (eq mounts.len 0) (:/fail[nat] "Expected --mount NAME")
-     = specs (row/fold[str row[eden_launcher/spec]] row[eden_launcher/spec]/empty (:/visit row[str]/empty) mounts)
+     = names (row/fold[str row[str]] row[str]/empty (:/visit row[str]/empty) mounts)
      ? (and prompt check) (:/fail[nat] "Choose either --repl or --check")
-     = services (args.any (\ flag=str eq(flag "--services")))
+     = services (args.any (\ flag=str equal[str](flag "--services")))
      ? (and services (not prompt)) (:/fail[nat] "Use --services with --repl")
-     | Save (pin (:/serve start port specs check prompt services))
+     | Save (pin (:/serve start port names check prompt services))

@@ -20,6 +20,9 @@
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
+      edenToolsFor = system:
+        let pkgs = nixpkgs.legacyPackages.${system};
+        in [ (runtimeFor system) pkgs.python3 pkgs.lsof ];
       wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
       arenasFor = system:
         import ./nix/arenas.nix {
@@ -34,6 +37,11 @@
           arenas = arenasFor system;
         in {
           runtime = runtimeFor system;
+          eden-tools = nixpkgs.legacyPackages.${system}.buildEnv {
+            name = "eden-tools";
+            paths = edenToolsFor system;
+            pathsToLink = [ "/bin" ];
+          };
           runtime-wasm = wasmRuntimeFor system;
           inherit (arenas)
             boot-arena
@@ -45,8 +53,7 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          enkiPkg = runtimeFor system;
-          edenTools = [ enkiPkg pkgs.python3 pkgs.lsof ];
+          edenTools = edenToolsFor system;
 
           hsPkgs = pkgs.haskellPackages.override {
             overrides = hfinal: hprev: {

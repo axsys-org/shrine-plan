@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import foil_modules
+
 ROOT = Path(__file__).resolve().parent.parent
 # Print uses doubled quotes and doubled backslashes inside cords.
 ATOM = r'("(?:[^"\\]|\\.|"")*"|[0-9]+)'
@@ -213,6 +215,12 @@ if sys.platform == 'darwin':
         _CLONEFILE = None
 
 
+def copy_tree(source, dest):
+    if _CLONEFILE is not None and _CLONEFILE(os.fsencode(source), os.fsencode(dest), 0) == 0:
+        return
+    shutil.copytree(source, dest)
+
+
 def copy_snapshot(source, dest):
     # PR #53 stores the committed snapshot in one native arena. Lock files
     # belong to the runtime opening the copy; cache metadata stays at source.
@@ -223,13 +231,24 @@ def copy_snapshot(source, dest):
     if _CLONEFILE is not None and _CLONEFILE(os.fsencode(src), os.fsencode(dst), 0) == 0:
         os.chmod(dst, 0o644)
         return
+    if sys.platform.startswith('linux'):
+        # FICLONE on btrfs/XFS. A hard link would let writes corrupt the template.
+        with src.open('rb') as original, dst.open('wb') as clone:
+            try:
+                fcntl.ioctl(clone, getattr(fcntl, 'FICLONE', 0x40049409), original.fileno())
+                return
+            except OSError:
+                pass  # Cross-device or unsupported filesystem.
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o644)
 
 
-EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap']
+EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch']
 LIBRARY_SYSTEM_ROOTS = ['sys/slots', 'sys/types', 'sys/shrine']
-LIBRARY_KERNEL = ['stdlib/runtime']
+# Mounts can import optional runtime members outside the kernel's own import
+# graph. Publish them with their owner so a mount never has to define /sys code.
+LIBRARY_KERNEL = sorted(name for name, (_, owner) in foil_modules.inventory().items()
+                        if owner == 'stdlib/runtime')
 NIX_ARENA_ENV = {
     'boot-arena': 'SHRINE_BOOT_ARENA',
     'compiler-arena': 'SHRINE_COMPILER_ARENA',
@@ -573,6 +592,40 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
     return template
 
 
+def initial_key(source, layer, compiler, port, mounts):
+    """Cover the kernel, flat mount folders and ordered grants, never host arguments."""
+    digest = hashlib.sha256(json.dumps(
+        ['eden-keeper-v1', layer, compiler, port, [m.name for m in mounts]]).encode())
+    def include(root, paths):
+        for path in sorted(paths):
+            if path.is_file():
+                digest.update(os.fsencode(path.relative_to(root)) + b'\0')
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    include(source, source.rglob('*'))
+    for mount in mounts:
+        digest.update(b'\0')
+        include(mount.root, mount.root.iterdir())
+    return digest.hexdigest()
+
+
+def initial_snapshot(cache, key, work, build):
+    """Keep a single completed pre-service arena per mount set. Never open it writable."""
+    cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+    template = cache / key
+    with (cache / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        hit = (template / 'arena.dat').is_file()
+        if not hit:
+            build()
+            (work / 'snap').rename(template)
+            for old in cache.iterdir():
+                if (old != template and re.fullmatch('[0-9a-f]{64}', old.name)
+                        and not old.is_symlink() and old.is_dir()):
+                    shutil.rmtree(old)
+        copy_snapshot(template, work / 'snap')
+        return hit
+
+
 def stage_mount_layer(wisp, base, number, mounts, timeout, warmup='1000'):
     """Incrementally layer mount Foil modules on top of the core library arena.
 
@@ -814,6 +867,7 @@ DEFAULT_WEIGHTS = {
     'foil-rex-tests': 2.5,
     'foil-sept-layout-tests': 3.0,
     'foil-semidoc-layout-tests': 2.0,
+    'foil:tests/gw_mesa': 45.0,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,
@@ -858,12 +912,17 @@ def default_jobs():
 
 
 def _suite_weight(suite, timings):
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in timings:
             return float(timings[key])
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in DEFAULT_WEIGHTS:
-            return DEFAULT_WEIGHTS[key]
+            return float(DEFAULT_WEIGHTS[key])
+    grp = suite['group']
+    if grp != 'native' and grp in timings:
+        return float(timings[grp])
+    if grp != 'native' and grp in DEFAULT_WEIGHTS:
+        return float(DEFAULT_WEIGHTS[grp])
     if suite['kind'] == 'command':
         return 60.0
     if suite['kind'] == 'native':
@@ -1035,8 +1094,9 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                     measured.append(line)
             lines = measured + [timing.mark('end', 'runtime.group', suites[0]['group'])]
         lines.append('(print "TEST-RUN-DONE")')
-        code, complete, seconds = run_process([wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
-                                               directory, '\n'.join(lines) + '\n', timeout)
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+            directory, '\n'.join(lines) + '\n', timeout)
         log = report_log(directory / 'out.log')
         good, records = verdict(log, code, complete)
         # A legacy module may return control after a failed top-level form.
@@ -1180,7 +1240,7 @@ def main():
     # Modules load lazily, sometimes minutes into a group. Preserve one source
     # revision for all runtime groups while work continues in the checkout.
     copying = time.monotonic()
-    shutil.copytree(ROOT / 'src', root / 'src')
+    copy_tree(ROOT / 'src', root / 'src')
     source_copy_seconds = time.monotonic() - copying
     instrumenting = time.monotonic()
     if args.phase_timings:

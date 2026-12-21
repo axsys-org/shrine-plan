@@ -4,7 +4,9 @@
 (#bind quip (#module quip))
 (#bind reef (#module reef))
 (#import reef)
+(#bind bst (#module bst))
 (#bind foil (#module foil-new-env))
+(#bind sast (#module foil-sast))
 (#bind source (#module foil-source))
 (#bind deps (#module foil-test-deps))
 (#bind publication (#module foil-publication))
@@ -13,6 +15,7 @@
 (#bind incremental (#module foil-incremental))
 (#bind fixture (#module foil-test-context))
 (#bind modules (#module foil-modules))
+(#bind crypto (#module crypto))
 
 (define images-tag "foil/test-images/v1")
 (define empty-images (images-tag []))
@@ -74,28 +77,194 @@
     (Nil (find (lambda (u) (Equal (_0 pair) (_0 u))) updates))) base))
   (Weld kept updates))
 
+;; Persistent worker actor for parallel Rex + SAST pre-parsing of uncached files.
+;; Receives [wid name bar] (or 0 to exit), replies [wid name (Try -> [tree-pin deps])].
+(define (parse-pool-worker self)
+  (define (loop _)
+    (define mc (Recv 0))
+    (define payload (Ix 0 mc))
+    (Ifz payload 0
+      (let* ((wid (Ix 0 payload))
+             (name (Ix 1 payload))
+             (bar (Ix 2 payload))
+             (reply (Ix 0 (Ix 1 mc)))
+             (res (Try (lambda (_)
+                    (define tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+                    (define decls (force (sast:parse-module-sast 0 tree)))
+                    (define deps (force (map foil:import-module (filter foil:mod-import? decls))))
+                    (Seq deps [(Pin tree) deps])) 0)))
+        (Seq res (Seq (Send reply [wid name res]) (loop 0))))))
+  (loop 0))
+
+(define (parse-wave-parallel items max-w)
+  (define total (Sz items))
+  (define n-w (If (Lt total max-w) total max-w))
+  (define workers
+    (let ((go (lambda (self n acc)
+            (Ifz n acc
+              (let ((h (Spawn parse-pool-worker)))
+                (self self (Dec n) [h acc]))))))
+      (go go n-w 0)))
+  (define (list-ix i xs) (Ifz i (Ix 0 xs) (list-ix (Dec i) (Ix 1 xs))))
+  (define free-init
+    (let ((go (lambda (self i acc) (If (Ge i n-w) acc (self self (Inc i) (snoc i acc))))))
+      (go go 0 [])))
+  (define (shutdown-all i)
+    (If (Ge i n-w) 0 (Seq (Send (list-ix i workers) 0) (shutdown-all (Inc i)))))
+  (define (loop next-i free-ws in-flight acc)
+    (cond
+      ((And (Lt next-i total) (Gt (Sz free-ws) 0))
+        (let* ((wid (_0 free-ws)) (rest-w (drop 1 free-ws))
+               (item (Ix next-i items)))
+          (Seq (SendCaps (list-ix wid workers) [wid (_0 item) (_1 item)] [0])
+            (loop (Inc next-i) rest-w (Inc in-flight) acc))))
+      ((Gt in-flight 0)
+        (let* ((msg (Ix 0 (Recv 0)))
+               (wid (_0 msg))
+               (name (_1 msg))
+               (res (_2 msg)))
+          (If (Eq 1 (Hd res))
+            ;; Defer parse errors to inline read-cached for canonical diagnostics.
+            (loop next-i (snoc wid free-ws) (Dec in-flight) acc)
+            (loop next-i (snoc wid free-ws) (Dec in-flight)
+              (bst:bst-insert name (_0 res) acc)))))
+      (else (Seq (shutdown-all 0) acc))))
+  (loop 0 free-init 0 bst:E))
+
 ;; Incrementally sync the persisted image-pin graph using foil-incremental.
-;; The system itself checks Rex source trees, modules.tsv ownership, system/compiler
-;; keys, and iced dependency subject pins — no host-side diffing required.
+;; Reads every module file from disk and hashes its raw bytes with Blake3 so
+;; unchanged modules skip Rex parsing while remaining 100% self-verifying.
+;; When a BFS wave has >= 4 uncached/changed modules, parses them in parallel
+;; across an 8-worker MT actor pool before handing off to foil-incremental.
 (define (sync store mods)
   (define installed
     (If (And (IsApp store) (Eq images-tag (Hd store))) (_0 store) []))
+  (define prev-hashes
+    (If (And (IsApp store) (And (Eq images-tag (Hd store)) (Gt (Sz store) 1)))
+      (_1 store) []))
   (define targets (unique mods))
-  (define inventory (force (modules:read 0)))
-  (define plan
-    (incremental:prepare-fresh source:read-module inventory
-      fixture:system fixture:compiler (quip:IOTA-X 17) fixture:root
-      fixture:system-images installed targets))
+  (define installed-map
+    (foldl (lambda (t pair) (bst:bst-insert (_0 pair) (_1 pair) t)) bst:E installed))
+  (define hash-map
+    (foldl (lambda (t pair) (bst:bst-insert (_0 pair) (_1 pair) t)) bst:E prev-hashes))
+  (define trusted-map
+    (foldl (lambda (t pair) (bst:bst-insert (_0 pair) 1 t)) bst:E fixture:system-images))
+  (define (pre-discover seen-map digest-map tree-map pending)
+    (define todo
+      (unique (filter (lambda (m)
+        (And (Nil (bst:bst-search m trusted-map))
+             (Nil (bst:bst-search m seen-map)))) pending)))
+    (Ifz (Sz todo) [digest-map tree-map]
+      (let* ((inspected
+               (foldl (lambda (st name)
+                 (define sm (_0 st))
+                 (define dm (_1 st))
+                 (define uncached (_2 st))
+                 (define next-deps (_3 st))
+                 (define bar-res (Try (lambda (_) (ReadFile (strcat ["foil/" name ".foil"]))) 0))
+                 (If (Eq 1 (Hd bar-res))
+                   [(bst:bst-insert name 1 sm) dm uncached next-deps]
+                   (let* ((bar (_0 bar-res))
+                          (digest (crypto:Blake3 bar))
+                          (dm2 (bst:bst-insert name digest dm))
+                          (old-hit (bst:bst-search name installed-map))
+                          (prior-hit (bst:bst-search name hash-map))
+                          (unchanged-fast
+                            (If (And old-hit (And prior-hit (Eq digest (_0 prior-hit))))
+                              (let* ((perc (Unpin (_0 old-hit)))
+                                     (origin (context:module-context (subject:sut-context (foil:perc-subject perc)))))
+                                (If (Equal fixture:compiler (context:compiler-key origin))
+                                  [1 (foil:perc-dependencies perc)] 0))
+                              0)))
+                     (If unchanged-fast
+                       [(bst:bst-insert name 1 sm) dm2 uncached (Weld next-deps (_1 unchanged-fast))]
+                       [(bst:bst-insert name 1 sm) dm2 (snoc [name bar] uncached) next-deps]))))
+                 [seen-map digest-map [] []] todo))
+             (sm1 (_0 inspected))
+             (dm1 (_1 inspected))
+             (uncached (_2 inspected))
+             (cached-deps (_3 inspected)))
+        (If (Lt (Sz uncached) 4)
+          ;; Few uncached files: parse inline (zero actor-spawn overhead) while still
+          ;; recording the exact source digests and trees used for compilation.
+          (let ((merged
+                  (foldl (lambda (st item)
+                    (define name (_0 item))
+                    (define bar (_1 item))
+                    (define parsed (Try (lambda (_)
+                                     (define tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+                                     (define decls (force (sast:parse-module-sast 0 tree)))
+                                     (define deps (force (map foil:import-module (filter foil:mod-import? decls))))
+                                     (Seq deps [(Pin tree) deps])) 0))
+                    (If (Eq 1 (Hd parsed)) st
+                      [(bst:bst-insert name (_0 (_0 parsed)) (_0 st))
+                       (Weld (_1 st) (_1 (_0 parsed)))]))
+                    [tree-map cached-deps] uncached)))
+            (pre-discover sm1 dm1 (_0 merged) (_1 merged)))
+          (let* ((parsed (parse-wave-parallel uncached 8))
+                 (merged
+                   (foldl (lambda (st item)
+                     (define name (_0 item))
+                     (define hit (bst:bst-search name parsed))
+                     (If hit
+                       [(bst:bst-insert name (_0 (_0 hit)) (_0 st))
+                        (Weld (_1 st) (_1 (_0 hit)))]
+                       st))
+                     [tree-map cached-deps] uncached)))
+            (pre-discover sm1 dm1 (_0 merged) (_1 merged)))))))
+  (define (prepare-plan _)
+    (define discovered (pre-discover bst:E bst:E bst:E targets))
+    (define pre-digests (_0 discovered))
+    (define pre-trees (_1 discovered))
+    (define (read-cached name old)
+      (define pre-d (bst:bst-search name pre-digests))
+      (define pre-t (bst:bst-search name pre-trees))
+      (define digest
+        (If pre-d (_0 pre-d)
+          (crypto:Blake3 (ReadFile (strcat ["foil/" name ".foil"])))))
+      (define prior (bst:bst-search name hash-map))
+      (If (And old (And prior (Eq digest (_0 prior))))
+        (let* ((perc (Unpin (_1 (_0 old))))
+               (origin (context:module-context (subject:sut-context (foil:perc-subject perc)))))
+          (If (Equal fixture:compiler (context:compiler-key origin))
+            [(foil:perc-rex perc) 1]
+            [(If pre-t (Unpin (_0 pre-t))
+               (force (source:new-imports (source:parse-source
+                 (bignat-to-text (ReadFile (strcat ["foil/" name ".foil"]))))))) 0]))
+        (let* ((tree (If pre-t (Unpin (_0 pre-t))
+                       (force (source:new-imports (source:parse-source
+                         (bignat-to-text (ReadFile (strcat ["foil/" name ".foil"]))))))))
+               (same (Ifz old 0
+                       (let* ((perc (Unpin (_1 (_0 old))))
+                              (origin (context:module-context (subject:sut-context (foil:perc-subject perc)))))
+                         (And (Equal tree (foil:perc-rex perc))
+                           (Equal fixture:compiler (context:compiler-key origin)))))))
+          [tree same])))
+    (define inventory (force (modules:read 0)))
+    [(incremental:prepare-fresh-reader read-cached inventory
+       fixture:system fixture:compiler (quip:IOTA-X 17) fixture:root
+       fixture:system-images installed targets)
+     pre-digests])
+  (define prepared (prepare-plan 0))
+  (define plan (_0 prepared))
+  (define pre-digests (_1 prepared))
   (define dirty (map _0 (publication:definition-names plan)))
   (define newly-built
     (Ifz (Sz dirty) []
-      (let ((built (publication:compile plan foil:empty-foil-cache)))
+      (let ((built (publication:compile-parallel plan foil:empty-foil-cache)))
         (map (lambda (pair) [(_0 pair) (iced (_1 pair))]) (_2 built)))))
+  (define newly-hashed
+    (map (lambda (pair)
+      (define name (_0 pair))
+      (define pre-d (bst:bst-search name pre-digests))
+      [name (If pre-d (_0 pre-d) (crypto:Blake3 (ReadFile (strcat ["foil/" name ".foil"]))))])
+      newly-built))
   (define next (force (merge-images (merge-images installed fixture:system-images) newly-built)))
+  (define next-hashes (force (merge-images prev-hashes newly-hashed)))
   (Seq
     (DeepSeq (map (lambda (name) (print ("TEST-DIRTY" name))) dirty) 0)
     (Seq (print ("TEST-CACHE" (showNat (Sz dirty)) (showNat (Sz next))))
-      (images-tag next))))
+      (images-tag next next-hashes))))
 
 (define (build cache changed mods)
   (sync cache mods))

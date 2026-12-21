@@ -1,4 +1,6 @@
 """Mount selection and launcher contracts, without Nix or a runtime."""
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -8,50 +10,16 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
-from eden_mounts import catalog, select, runtime_specs, ScanBridge, prepare, runtime_literal
-from eden_world import begin_world, read_world, write_world, CHECKPOINT, STATUS
-from eden_runtime import (
-    startup_ready, startup_failed, terminal_exit_status,
-    read_status, status_ready, status_failed,
-)
+from eden_mounts import select, host_arguments, file_mounts, prepare, runtime_literal
+from eden_runtime import runtime_failed, terminal_exit_status
 
 
 class MountTests(unittest.TestCase):
-    def test_ready_waits_for_activation_and_reports_failure(self):
-        listening = '"HTTP foot listening"\n'
-        self.assertFalse(startup_ready(listening, 'DONE'))
-        success = '("DONE" (0 17))\n'
-        self.assertFalse(startup_ready(success, 'DONE'))
-        self.assertTrue(startup_ready(listening + success, 'DONE'))
-        self.assertTrue(startup_ready(listening + '("EDEN-WORLD-READY" "committed")\n', 'DONE'))
-        self.assertTrue(startup_ready(listening + '(0 "EDEN-WORLD-READY"\n "committed")\n', 'DONE'))
-        failure = listening + '("DONE" (1 "activation failed"))\n'
-        self.assertFalse(startup_ready(failure, 'DONE'))
-        self.assertTrue(startup_failed(failure, 'DONE'))
-
-    def test_status_file_readiness_requires_http_listening(self):
-        status_path = self.root / STATUS
-        self.assertIsNone(read_status(status_path))
-        status_path.write_text('not-json\n')
-        self.assertIsNone(read_status(status_path))
-        status_path.write_text('{"event":"ready","attempt":"tok-1","port":8130}\n')
-        st = read_status(status_path)
-        self.assertTrue(status_ready(st, ('ready',)))
-        self.assertFalse(status_failed(st))
-        # Status alone must not claim ready before HTTP foot logs listening.
-        self.assertFalse(startup_ready('', 'DONE', st))
-        self.assertTrue(startup_ready('"HTTP foot listening"\n', 'DONE', st))
-        status_path.write_text('{"event":"error","message":"boom"}\n')
-        err = read_status(status_path)
-        self.assertTrue(status_failed(err))
-        self.assertTrue(startup_failed('', 'DONE', err))
-        # Checkpoint recovery accepts structured status event with matching attempt.
-        world = self.root / 'world'
-        (world / 'src').mkdir(parents=True)
-        attempt = begin_world(world, ['demo'], 8130, '0x11', [])
-        (world / 'src' / STATUS).write_text(json.dumps({'event': 'ready', 'attempt': attempt}) + '\n')
-        desc = read_world(world)
-        self.assertEqual(desc['state'], 'ready')
+    def test_the_log_is_read_only_for_what_the_world_cannot_say(self):
+        self.assertFalse(runtime_failed('"HTTP foot listening"\n(0 "Activating mount" "probe")\n'))
+        self.assertTrue(runtime_failed('prefix\n("ERROR"\n "failed")'))
+        self.assertTrue(runtime_failed('pump: listen failed'))
+        self.assertFalse(runtime_failed('(0 "print" (0 "ERROR" 0))'))
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -66,48 +34,54 @@ class MountTests(unittest.TestCase):
         (folder / 'mount.json').write_text(json.dumps(data))
         return folder
 
-    def test_initializing_world_keeps_configuration_without_claiming_a_checkpoint(self):
-        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
-        saved = read_world(self.root)
-        self.assertEqual(saved['state'], 'initializing')
-        self.assertEqual(saved['mounts'], ['probe'])
-        self.assertEqual(saved['port'], 8450)
-        self.assertNotEqual(begin_world(self.root, ['probe'], 8450, '0x11', []), attempt)
+    def test_resume_requires_a_recognized_checkpoint_and_preserves_older_snapshots(self):
+        loader = importlib.machinery.SourceFileLoader('eden_launcher', str(Path(__file__).with_name('eden')))
+        launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader('eden_launcher', loader))
+        loader.exec_module(launcher)
+        self.assertFalse(launcher.held_world(None))
+        self.assertFalse(launcher.held_world(self.root))
+        snap = self.root / 'snap'
+        snap.mkdir()
+        arena = snap / 'arena.dat'
+        arena.write_bytes(b'keep me')
+        for marker in (None, 'world.json', 'io/eden/world'):
+            if marker:
+                old = self.root / marker
+                old.parent.mkdir(parents=True, exist_ok=True)
+                old.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'older world'):
+                launcher.held_world(self.root)
+            self.assertEqual(arena.read_bytes(), b'keep me')
+            if marker:
+                old.unlink()
+        status = self.root / 'io/eden/status'
+        for phase in ('saved', 'ready', 'failed'):
+            status.write_text(phase)
+            self.assertTrue(launcher.held_world(self.root))
+        status.write_text('')
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
+            launcher.held_world(self.root)
 
-    def test_checkpoint_receipt_recovers_after_launcher_interruption(self):
-        attempt = begin_world(self.root, ['probe'], 8450, '0x11', [])
-        (self.root / 'src').mkdir()
-        receipt = self.root / 'src' / CHECKPOINT
-        receipt.write_text(attempt[:-1])
-        self.assertEqual(read_world(self.root)['state'], 'initializing')
-        receipt.write_text(attempt)
-        self.assertEqual(read_world(self.root)['state'], 'ready')
-        self.assertNotIn('attempt', json.loads((self.root / 'world.json').read_text()))
-        receipt.unlink()
-        self.assertEqual(read_world(self.root)['state'], 'ready')
+    def test_the_launcher_hands_over_names_and_the_file_table(self):
+        bag = self.bag('app', modules={'apps/app/main': 'main.foil'})
+        mount = select(self.root, ['app'])[0]
+        self.assertEqual(host_arguments([(mount, bag, ['session token'], None)]), [['app', ['session token']]])
+        source = self.root / 'src'
+        (source / 'foil').mkdir(parents=True)
+        (source / 'reaver').mkdir()
+        (source / 'note.txt').write_text('not a folder')
+        table = file_mounts(source, self.root, self.root / 'io')
+        self.assertEqual(table[0::2], ['--file-mount'] * 4)
+        self.assertEqual(table[1::2], [f'/foil={source / "foil"}', f'/reaver={source / "reaver"}',
+                                      f'/mounts={self.root / "mounts"}', f'/io={self.root / "io"}'])
 
-    def test_receipt_from_an_old_attempt_cannot_complete_a_new_boot(self):
-        attempt = begin_world(self.root, [], 8450, '0x11', [])
-        (self.root / 'src').mkdir()
-        (self.root / 'src' / CHECKPOINT).write_text(attempt)
-        begin_world(self.root, [], 8450, '0x11', [])
-        self.assertEqual(read_world(self.root)['state'], 'initializing')
-
-    def test_legacy_descriptors_remain_resumable_and_invalid_state_is_rejected(self):
-        write_world(self.root, dict(mounts=[], port=8450, node='0x11'))
-        self.assertEqual(read_world(self.root)['state'], 'ready')
-        write_world(self.root, dict(mounts=[], port=8450, node='0x11', state='unknown'))
-        with self.assertRaisesRegex(ValueError, 'invalid lifecycle state'):
-            read_world(self.root)
-
-    def test_resume_prepares_hosts_without_requiring_source_files(self):
-        self.bag('saved', modules={'saved': 'missing.foil'})
-        mounts = select(self.root, ['saved'])
-        with ExitStack() as cleanup:
-            with self.assertRaisesRegex(ValueError, 'missing module source'):
-                prepare(mounts, self.root, False, cleanup, {})
-            prepared = prepare(mounts, self.root, False, cleanup, {}, require_sources=False)
-        self.assertEqual(prepared[0][0].name, 'saved')
+    def test_a_host_hook_leaves_the_mount_in_its_own_folder(self):
+        bag = self.bag('built', host='host.py')
+        (bag / 'host.py').write_text("def prepare(root, work, check, cleanup, context):\n"
+                                    "    return work, []\n")
+        with self.assertRaisesRegex(ValueError, 'its own folder'):
+            with ExitStack() as cleanup:
+                prepare(select(self.root, ['built']), self.root / 'work', True, cleanup, {})
 
     def test_dependency_order_and_deduplication(self):
         self.bag('shared')
@@ -117,45 +91,67 @@ class MountTests(unittest.TestCase):
                          ['shared', 'right', 'left'])
         self.assertEqual(select(self.root, []), [])
 
-    def test_declarative_hands_validation_and_conflict_detection(self):
-        self.bag('good', hands=[{
-            'path': ['io', 'worker'],
-            'form': ['lib', 'good', 'worker_hand'],
-            'crew': {'src': ['z', ['io', 'mesa']]},
-            'seed': {'domain': 'urbtc', 'limit': 16, 'active': True},
-        }])
-        mounts = select(self.root, ['good'])
-        self.assertEqual(len(mounts), 1)
-        self.bag('dup', hands=[{
-            'path': ['io', 'worker'],
-            'form': ['lib', 'dup', 'other_hand'],
-        }])
-        with self.assertRaisesRegex(ValueError, 'Duplicate hand path'):
-            select(self.root, ['good', 'dup'])
-        self.bag('badcare', hands=[{
-            'path': ['io', 'bad'],
-            'form': ['lib', 'badcare', 'h'],
-            'crew': {'src': ['w', ['io', 'mesa']]},
-        }])
-        with self.assertRaisesRegex(ValueError, 'invalid hand crew entry'):
-            catalog(self.root)
+    def test_a_detached_dependency_only_works_if_already_installed(self):
+        self.bag('consumer', dependencies=['shared'])
+        with self.assertRaisesRegex(ValueError, 'Unknown mount: shared'):
+            select(self.root, ['consumer'])
+        prepared = select(self.root, ['shared', 'consumer'], installed=['shared'])
+        self.assertEqual([m.name for m in prepared], ['consumer'])
+
+    def test_initial_world_is_private_and_bound_to_inputs(self):
+        from test_runner import initial_key, initial_snapshot
+        source = self.bag('example')
+        kernel = self.root / 'kernel'
+        kernel.mkdir()
+        self.bag('other')
+        asset = source / 'sample.txt'
+        asset.write_text('seed')
+        def key(layer='image1', compiler='P6', port=8130, names=('example', 'other')):
+            return initial_key(kernel, layer, compiler, port, select(self.root, names))
+        first = key()
+        for other in (key(layer='image2'), key(compiler='P5'), key(port=8131), key(names=('other', 'example'))):
+            self.assertNotEqual(first, other)
+        cache = self.root / 'cache'
+        def launch(name):
+            work = self.root / name
+            work.mkdir()
+            arena = work / 'snap/arena.dat'
+            def build():
+                arena.parent.mkdir()
+                arena.write_bytes(asset.read_bytes())
+            return initial_snapshot(cache, key(), work, build), arena
+        hit, live = launch('first')
+        self.assertFalse(hit)
+        live.write_text('private edit')
+        hit, other = launch('next')
+        self.assertTrue(hit)
+        self.assertEqual(other.read_text(), 'seed')
+        asset.write_text('changed')
+        def failed():
+            raise RuntimeError('publication failed')
+        with self.assertRaisesRegex(RuntimeError, 'publication failed'):
+            initial_snapshot(cache, key(), self.root / 'failed', failed)
+        self.assertFalse((cache / key()).exists())
+        self.assertTrue((cache / first / 'arena.dat').is_file())
+        hit, updated = launch('updated')
+        self.assertFalse(hit)
+        self.assertEqual(updated.read_text(), 'changed')
+        self.assertEqual(live.read_text(), 'private edit')
+        self.assertFalse((cache / first).exists())
 
     @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
-    def test_native_mount_descriptor_and_opaque_helm(self):
+    def test_native_launch_and_opaque_helm(self):
         import test_runner as runner
-        bag = self.bag('example', modules={'example': 'main.foil'}, pinned_modules=['example'],
-                       http={'module': 'example', 'entry': ['example', 'http']},
-                       description='quotes " and slash \\ and café' * 400)
-        source = self.root / 'src'
-        shutil.copytree(runner.ROOT / 'src', source)
-        specs = runtime_specs([(select(self.root, ['example'])[0], bag, ['session token'], None)], source)
-        self.assertEqual(specs[0][15], ['example'])
-        (source / 'expected.json').write_text(specs[0][2])
+        bag = self.bag('example')
+        mount = select(self.root, ['example'])[0]
+        hosts = host_arguments([(mount, bag, ['session token'], None)])
+        facts = [17, 8130, 'P6', hosts, '', 0, [], []]
+        source = runner.ROOT / 'src'
         work = self.root / 'worker'
         template = Path(os.environ['TEST_TEMPLATE']) if os.environ.get('TEST_TEMPLATE') else runner.stage(os.environ['WISP'], False, 60)
         runner.copy_template(template, work / 'snap')
         fixture = Path(__file__).with_suffix('.rvr').read_text()
-        script = fixture + f'\n(#run (check (_0 {runtime_literal(specs)})))\n'
+        script = fixture + f'\n(#run (check {runtime_literal(facts)}))\n'
         command = [os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_']
         code, complete, _ = runner.run_process(command, work, script, 60)
         log = (work / 'out.log').read_text()
@@ -187,15 +183,6 @@ class MountTests(unittest.TestCase):
         self.assertTrue(complete, log)
         self.assertIn('"SAVED-ROOT-RAN"', log)
 
-    def test_runtime_grove_default_prelude_resolves(self):
-        bag = self.bag('example', grove=[dict(root=['gov', 'example'], files=['main.grove'])])
-        source = self.root / 'src'
-        source.mkdir()
-        specs = runtime_specs([(select(self.root, ['example'])[0], bag, [], None)], source)
-        prelude = specs[0][4][0][2]
-        self.assertTrue((Path(__file__).resolve().parent.parent / 'src/foil' /
-                         (prelude + '.foil')).is_file(), prelude)
-
     def test_unknown_and_cycles(self):
         self.bag('a', dependencies=['b'])
         self.bag('b', dependencies=['a'])
@@ -203,71 +190,6 @@ class MountTests(unittest.TestCase):
             select(self.root, ['missing'])
         with self.assertRaisesRegex(ValueError, 'Cyclic'):
             select(self.root, ['a'])
-
-    def test_conflicting_ownership_and_routes(self):
-        self.bag('a', modules={'common': 'a.foil'})
-        self.bag('b', modules={'common': 'b.foil'})
-        with self.assertRaisesRegex(ValueError, 'owned by both'):
-            select(self.root, ['a', 'b'])
-        self.bag('c', grove=[dict(root=['gov','example'], files=['one.grove'])])
-        self.bag('d', grove=[dict(root=['gov','example','child'], files=['two.grove'])])
-        with self.assertRaisesRegex(ValueError, 'Conflicting publication'):
-            select(self.root, ['c','d'])
-        self.bag('e', routes=['/ns'])
-        self.bag('f', routes=['/ns'])
-        with self.assertRaisesRegex(ValueError, 'Duplicate HTTP'):
-            select(self.root, ['e','f'])
-
-    def test_flat_file_validation(self):
-        self.bag('bad', modules={'main': '../main.foil'})
-        with self.assertRaisesRegex(ValueError, 'must be flat'):
-            catalog(self.root)
-
-    def test_live_scan_and_logical_module_names(self):
-        bag = self.bag('app', modules={'apps/app/main': 'main.foil'})
-        source = bag / 'main.foil'
-        source.write_text('+ value 1\n')
-        mount = select(self.root, ['app'])[0]
-        root = self.root / 'runtime'
-        root.mkdir()
-        specs = runtime_specs([(mount, bag, [], None)], root)
-        self.assertEqual(specs[0][3], [('apps/app/main', 'main.foil')])
-        self.assertFalse((root/'foil').exists())
-        scanner = ScanBridge.__new__(ScanBridge)
-        scanner.roots = {'mounts/app': bag}
-        scanner.destination = root
-        scanner.refresh('mounts/app')
-        source.write_text('+ value 2\n')
-        scanner.refresh('mounts/app')
-        self.assertEqual((root/'mounts/app/main.foil').read_text(), '+ value 2\n')
-        source.unlink()
-        scanner.refresh('mounts/app')
-        self.assertFalse((root/'mounts/app/main.foil').exists())
-        (bag/'mount.json').unlink()
-        with self.assertRaisesRegex(ValueError, 'Missing mount descriptor'):
-            scanner.refresh('mounts/app')
-        self.assertTrue((root/'mounts/app/mount.json').exists())
-
-    def test_dependency_hooks_are_explicit_and_survive_runtime_encoding(self):
-        self.bag('provider', modules={'shared_hooks': 'hooks.foil'})
-        self.bag('middle', dependencies=['provider'])
-        hooks = {key: dict(module='shared_hooks', entry=['hooks', key])
-                 for key in ('publish', 'install', 'http')}
-        self.bag('consumer', dependencies=['middle'], routes=['/consumer'], **hooks)
-        selected = select(self.root, ['consumer'])
-        source = self.root / 'runtime'; source.mkdir()
-        specs = runtime_specs([(m, m.root, [], None) for m in selected], source)
-        self.assertEqual(specs[-1][12], ['shared_hooks', ['hooks', 'publish']])
-        self.assertEqual(specs[-1][14], ['shared_hooks', ['hooks', 'install']])
-        self.assertEqual(specs[-1][6], ['shared_hooks', ['hooks', 'http']])
-        self.assertEqual(specs[-1][11], ['/consumer'])
-        self.assertEqual(specs[0][12], [])
-
-    def test_hook_provider_must_be_a_dependency(self):
-        self.bag('provider', modules={'shared_hooks': 'hooks.foil'})
-        self.bag('consumer', publish=dict(module='shared_hooks', entry=['publish']))
-        with self.assertRaisesRegex(ValueError, 'entrypoint.*dependency'):
-            select(self.root, ['provider', 'consumer'])
 
     def test_selected_host_validates_its_descriptor(self):
         bag = self.bag('consumer', host='host.py', options={'allowed': False})
@@ -285,25 +207,20 @@ class MountTests(unittest.TestCase):
             "    marker.write_text('started')\n"
             "    cleanup.callback(marker.unlink)\n"
             "    return root, []\n")
-        self.bag('broken', dependencies=['first'], modules={'absent': 'missing.foil'})
-        with self.assertRaisesRegex(ValueError, 'missing module source'):
+        broken = self.bag('broken', dependencies=['first'], host='host.py')
+        (broken / 'host.py').write_text("def prepare(root, work, check, cleanup, context):\n"
+                                       "    return work, []\n")
+        with self.assertRaisesRegex(ValueError, 'its own folder'):
             with ExitStack() as cleanup:
                 prepare(select(self.root, ['broken']), self.root / 'work', True, cleanup, {})
         self.assertFalse((first / 'companion-alive').exists())
-
-    def test_core_modules_cannot_be_overridden(self):
-        self.bag('shadow', modules={'stdlib/runtime': 'eden.foil'})
-        with self.assertRaisesRegex(ValueError, 'belongs to core'):
-            select(self.root, ['shadow'])
 
     def test_terminal_registration_and_preflight(self):
         from mount_tools import create
         folder = create(self.root, 'terminal-demo', terminal=True)
         mount = select(self.root, ['terminal-demo'])[0]
         self.assertTrue((folder / 'cli.foil').exists())
-        source = self.root / 'src'; source.mkdir()
-        spec = runtime_specs([(mount, folder, [], None)], source)[0]
-        self.assertEqual(spec[13], ['apps/terminal_demo/cli', ['terminal', 'main']])
+        self.assertEqual(mount.manifest['terminal'], {'module': 'apps/terminal_demo/cli', 'entry': ['terminal', 'main']})
         launcher = Path(__file__).with_name('eden')
         for flags, error in ((['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
                              (['--repl', '--foil-repl'], 'not allowed with argument'),
@@ -324,10 +241,6 @@ class MountTests(unittest.TestCase):
                                  '--terminal', 'terminal-demo'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('no terminal entrypoint', result.stderr)
-        data['terminal'] = {'module': 'absent', 'entry': ['main']}
-        (folder / 'mount.json').write_text(json.dumps(data))
-        with self.assertRaisesRegex(ValueError, 'terminal entrypoint'):
-            catalog(self.root)
 
     def test_terminal_results(self):
         from contextlib import redirect_stderr
@@ -345,9 +258,9 @@ class MountTests(unittest.TestCase):
         launcher = Path(__file__).with_name('eden')
         result = subprocess.run([sys.executable, str(launcher), '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        for flag in ('--mount', '--extras-root', '--list-mounts', '--wire-port', '--terminal'):
+        for flag in ('--mount', '--extras-root', '--world', '--wire-port', '--terminal'):
             self.assertIn(flag, result.stdout)
-        for flag in ('--debug', '--srs', '--codex', '--mash-root'):
+        for flag in ('--debug', '--srs', '--codex', '--mash-root', '--hand', '--list-mounts'):
             self.assertNotIn(flag, result.stdout)
         result = subprocess.run([sys.executable, str(launcher), '--srs'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)

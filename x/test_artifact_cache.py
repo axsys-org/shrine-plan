@@ -9,6 +9,7 @@ for no-op cache hits and never computes dependency invalidation.
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -56,7 +57,8 @@ def _modules_digest(hashes):
     return h.hexdigest()
 
 
-def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False, fresh=False):
+def prepare(wisp, template, source, targets, destination, timeout, phase_timings=False,
+            fresh=False):
     """Sync the persisted incremental Foil arena and optionally clone to destination.
 
     When destination is None, keep the validated arena path in info['snapshot']
@@ -90,6 +92,9 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 import test_phase_profile as timing
                 lines += ['(#bind test_measure (#module test-measure))',
                           timing.mark('begin', 'runtime.group', 'preparation')]
+            tier = os.environ.get('X_CHECK_TIER', '')
+            if tier and not re.fullmatch(r'P[1-6]', tier):
+                raise ValueError('X_CHECK_TIER must be P1..P6')
             if not previous:
                 loads = ['(#bind fixture_std (#module std))', '(#import fixture_std)',
                          '(#bind fixture_builder (#module foil-test-cache))',
@@ -100,15 +105,24 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 lines.extend(loads)
                 if phase_timings:
                     lines.append(timing.mark('end', 'module.load', 'fixture-adapter'))
+            if tier:
+                # Wisp resets the active PLAN compiler to the boot tier on snapshot open;
+                # reinstall the requested optimizer tier on every session.
+                lines.extend(['(#bind fixture_tier (#module plangrm))',
+                              f'(Install fixture_tier:compile{tier})'])
             row = lambda names: '[' + ' '.join(runner.rvr_string(n) for n in names) + ']'
             lines.append('(define fixture_cache (Pin (fixture_builder:sync (Unpin fixture_cache) '
                          + row(targets) + ')))')
             if phase_timings:
                 lines.append(timing.mark('end', 'runtime.group', 'preparation'))
             lines.append('(print "TEST-RUN-DONE")')
+            prep_env = dict(
+                os.environ,
+                PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'),
+            )
             code, complete, seconds = runner.run_process(
                 [wisp, '--file-root', str(source), 'snap', 'root', '_'], generation,
-                '\n'.join(lines) + '\n', timeout)
+                '\n'.join(lines) + '\n', timeout, env=prep_env)
             log = (generation / 'out.log').read_text(errors='replace')
             counts = re.findall(r'^\("TEST-CACHE"\s+' + runner.ATOM + r'\s+' + runner.ATOM + r'\)', log, re.M)
             if not runner.verdict(log, code, complete)[0] or len(counts) != 1:
@@ -127,7 +141,8 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                                                     if previous and previous.get('source_digest') == source_digest
                                                     else set()))
             manifest = dict(generation=generation.name, source_digest=source_digest,
-                            artifacts=info['artifacts'], targets=synced_targets, dirty=dirty)
+                            module_hashes=hashes, artifacts=info['artifacts'],
+                            targets=synced_targets, dirty=dirty)
             pending = generation / 'manifest.json'
             pending.write_text(json.dumps(manifest, indent=2) + '\n')
             pending.replace(pointer)

@@ -13,20 +13,57 @@ Unregistered HTTP routes return 404.
 
 ```sh
 x/eden
-x/eden --list-mounts
+x/list-mounts
 x/eden --mount debugger --mount srs
 x/eden --extras-root ../shrine-extras --mount explorer --mount codex
 ```
 
-By default `x/eden` uses a temporary world. On exit it releases the workers
-and deletes the staged source tree and snapshot. The diagnostic log is
-separate. Use `--world PATH` to create or resume a persistent HTTP world.
-The mount selection and source workspace are remembered there.
-`--workspace PATH` selects the source workspace used by host captures.
-The namespace, history, cells and executable definitions are committed together
-through native `Save` before a write is acknowledged. Restarts reconnect I/O
-services before rescanning evidence; they do not reinstall application seeds or
-replay completed work. Both `--ephemeral` and `--check` exclude `--world`.
+## Starting a world
+
+By default `x/eden` starts a temporary world. Pass `--world DIR` to keep
+a world and resume it on later launches. `--mount NAME` adds a source
+folder to that world. A mount can also be added to an existing world.
+
+The first run builds the pinned Eden tools. Later launches run their Python
+interpreter and Wisp directly from the Nix store. The link in `.check/eden-tools`
+keeps that environment alive until the flake or lock file changes.
+
+To exercise a restart, stop the first command after editing a note, then run
+the second command. The saved world asks for its own mounts.
+
+```sh
+x/eden --world .check/notes --mount hello-grove --mount shrine-actions --mount virtual-ledger
+x/eden --world .check/notes
+```
+
+A saved continuation keeps the boot code that created it. Use a new directory
+to pick up kernel changes. For worlds using the older `world.json` protocol,
+use the original launcher. Eden leaves those directories untouched.
+
+Fresh boot and resume use the same startup protocol. Eden prepares the
+namespace and checkpoints the continuation with `Save`. The world's
+`/phase` at `/<node>/io/eden` starts at `saved`. Once the feet and services
+start, Eden commits `ready`. If a service throws during startup, Eden
+commits `failed` so the launcher can exit even if HTTP is listening.
+The launcher reads the phase from one file, `io/eden/status`. The next
+launch can resume the checkpoint in any of these phases.
+A ready world may still have scans in flight. Each folder reports its own
+publication status under `/<node>/io/fs`.
+
+On resume, an explicit `--port` updates the candidate listener in `/<node>/io/http`.
+If startup preflight fails, the previous checkpoint keeps its port.
+The saved continuation sends one `EDEN-HOST` line over stdout.
+Its space-separated fields report the node, the port from `/<node>/io/http`, and
+the filesystem records that need host preparation. The launcher checks
+explicit node and port options against those fields, then replies on stdin
+with one JSON array of `[name, arguments]` pairs for this process.
+No host arguments enter the checkpoint. Later writes are saved before
+acknowledgement.
+
+A directory from an older launcher (`world.json` or `io/eden/world`) must
+be opened with its matching runtime and launcher. Eden refuses to overwrite
+an existing snapshot without a recognized status. A failed fresh launch
+preserves its unconfirmed snapshot under `unfinished-*/snap`.
 
 For an interactive prompt, choose the evaluator and services you need.
 
@@ -51,34 +88,81 @@ or convert the arena, and an older upstream runtime cannot reopen it. Keep the
 compatible runtime for such a world; independent review of storage optimization
 does not remove this existing format dependency.
 
-A saved world resumes its captured service and compiler. Editing repository
-sources does not alter that saved program, and restarting does not load a new
-core runtime. Bootstrap closure patching and the `--upgrade` path are removed.
-Publication updates namespace definitions and explicit behavior registrations;
-it does not replace the captured service. There is no replacement-service API
-or launcher handoff. A running world's compiler, transport and persistence
-changes cannot be activated by pretending they are mount publications.
+## Tapes and filesystem mounts
 
-The existing publication path has narrower, useful boundaries:
+A tape is an `axal[myth]` under `/<node>/tap/<name>`. The root holds
+`tape/metadata`, with a declaration and an ordered row of `safe` references
+to dependency tapes. Files and assets are sibling records immediately
+below the root. A single `y` case identifies the root and all those files.
+For example, `/h/y/3/3/0x11/tap/srs` names version 3 of the SRS tape.
+The compiler reads exactly that case and the specified dependency cases.
+Its products live under `/<node>/compiler/tapes/<publisher>/<name>/<case>`
+so writing them cannot change the input version.
+
+A filesystem mount at `/<node>/io/fs/<name>` is one way to supply a tape.
+It stages a complete scan, resolves the names in `mount.json` to versioned
+tape paths and removes the host hook and unresolved dependency names from
+the tape declaration. A changed input produces a new tape version. The
+previous version and its dependency references remain readable. A failed
+publication retains the previous tape and reports diagnostics on the mount.
+A missing folder on resume leaves the saved publication available. Services
+that need fresh host resources still need their host hook.
+
+A trusted installer can also call `tape/install` with an in-memory tree.
+The compiler watches the tape directory and each tape at care `y`.
+Locally installed copies can refer to earlier dependency versions.
+A network distribution protocol and a lockfile format are outside this PR.
+
+The world reads each named mount's `mount.json` from the mount's folder. It
+takes the mounts that those depend on, puts a dependency before its consumer,
+and refuses a start whose mounts do not fit together:
+
+- a descriptor names the mount whose folder holds it, at version 1;
+- no mount depends on itself through others;
+- a module belongs to one mount, and never to the kernel;
+- no publication root is inside another;
+- a route belongs to one mount;
+- a hook is in a module of its mount or of a mount that it depends on.
+
+Then it opens each mount:
+
+| The world | What happens |
+| --- | --- |
+| does not hold the mount | It is registered, scanned, published and activated. Its routes and services start. |
+| holds it with another descriptor | The new descriptor replaces the old one. The mount is published again and its install hook runs. Activation does not run again. |
+| holds it unchanged | After services start, Eden compares names and bytes with the last successful scan. A match skips the scan event. Changed files, pending work and errors go through the filesystem foot. |
+
+Routes and services are assembled from the records at every start. So
+`x/eden --world W --mount new` adds a mount to a kept world, and an edited
+`mount.json` takes effect at the next start. A world keeps every mount it
+has: there is no removal.
+
+The runtime reads each folder where it is. `x/eden` gives it a file table:
+each directory of `src/` under its own name, the mounts folder at `/mounts`,
+and the world's own folder at `/io`. Nothing is copied into
+the world, and there is no scan server. A host hook that builds files writes
+them into the mount's folder. The runtime has no read-only table entry, so a
+world could write into a mounted folder; the kernel writes only under `/io`.
+
+The launch program lives in `src/reaver/eden-launch.rvr`.
+The runtime checks descriptors in `src/reaver/eden.rvr`. A failure
+appears in the world's `out.log`.
+
+The compiler belongs to the saved world. A saved world resumes its captured
+compiler, transport and persistence code. Editing repository sources does not
+alter that saved program, and restarting does not load a new core runtime.
 
 | Change | Existing update path | What stays captured |
 | --- | --- | --- |
 | Mounted Foil modules and Grove definitions | Explicit source scan compiles against selected pinned dependencies and publishes through the native store | Earlier artifacts, typed values and their x/y/z cases |
 | Installed hands, forms and operations | An application's native code-refresh operation rebinds its declared behavior records | Existing flow definitions and attempts keep their chosen laws |
-| HTTP route handlers and post-start hooks | Restart resolves them from the saved mount images under the captured mount contracts | Core HTTP transport, supervisor and compiler closures |
-| A source dependency with no local file change | Publish the dependency, then invalidate the consumer's source-snapshot cache and rescan it | Imports remain explicit; no automatic relinking of existing code |
+| A mount's descriptor, a new mount | The next start takes it | Activation of a mount the world already holds |
+| HTTP route handlers and post-start hooks | Each start resolves them from the published mount images | Core HTTP transport, supervisor and compiler closures |
+| A source dependency with no local file change | Synchronize the consumer with the updated dependency to create a new pinned tape | Imports remain explicit; no automatic relinking of existing code |
 | Core Reaver compiler, publication policy, supervisor or persistence code | Validate in disposable worlds built from the changed sources | Existing saved worlds continue running their captured implementations |
 
 Native publication appends new definitions; it does not rewrite historical laws
-or infer type identity from unchanged declarations. A mount can list owned
-`pinned_modules` in its descriptor. First publication compiles missing artifacts;
-subsequent scans import those exact artifacts from the mount's existing native
-image record, including their original dependency graphs. Their source files are
-bootstrap inputs, not refresh inputs once pinned. To change a contract, publish a
-new explicitly selected module/version and handle compatibility at activation.
-
-The mount descriptor and compiler belong to the saved service. These changes
-govern newly compiled services, not an automatic upgrade of a running saved world.
+or infer type identity from unchanged declarations.
 
 Startup first computes reconnect and draft reconciliation, constructs and
 validates routes, and resolves provider and foot entrypoints. These pure
@@ -108,7 +192,7 @@ Each flat bag has a version-1 `mount.json`. It maps logical Foil module names to
 filenames, declares ordered Grove units and their publication roots, and declares
 assets, dependencies and optional activation, HTTP and host entrypoints. See the
 [extras guide](extras/README.md) for the schema and application checks.
-Core rejects unknown names, cycles, core-module overrides,
+The world rejects unknown names, cycles, core-module overrides,
 overlapping publication ownership and duplicate route claims. HTTP dispatch uses
 the longest matching path prefix, with segment boundaries.
 
@@ -167,7 +251,9 @@ publication, and leaves the edited source on disk for repair. The response's
 `saved` field tells you whether the disk write succeeded. A timeout can leave a
 reload in progress; inspect live status before retrying. Reload republishes
 definitions and assets; it does not rerun activation or migrate existing
-application instances. Manifest registration changes require an Eden restart.
+application instances. A changed `mount.json` is taken at the next start; a
+reload under a changed descriptor fails and keeps the last publication. A host
+`scan` hook (a build step) runs before each reload.
 
 The standalone `x/repl --mount clockwork` server supports status and
 `save-mount --no-reload`; live reload requires `x/eden --wire-port`. The wire is a
@@ -339,8 +425,8 @@ rejects the candidate and retains the previous published definitions, registrati
 and assets. Installation reuses `goo_workspace/install` and hosted receivers;
 HTTP and hydration continue through the existing Goo boundaries.
 
-Mount descriptor changes (including shell and receiver settings) require a service
-built with those registrations; restarting a saved service retains its descriptor. Grove and asset rescans retain the existing atomic
+Mount descriptor changes (including shell and receiver settings) take effect at
+the next start. Grove and asset rescans retain the existing atomic
 publication behavior. Custom receiver constructors, guards beyond the two
 admission policies, host operation mappings, and custom page shells still use
 the manual Foil endpoint interface. Documentation's compiler-metadata reader is
@@ -351,18 +437,17 @@ an independent capability and is not part of this registration format.
 For node `0x11` and mount `srs`:
 
 - `/0x11/io/fs/srs` is the mount control record.
-- `/0x11/io/fs/srs/source/<filename>` contains imported bytes.
+- `/0x11/io/fs/srs/source/<filename>` stages the latest scan.
+- `/0x11/tap/srs/<filename>` holds a file in the accepted tape.
 - The `apps/srs/main` Foil module retains its compiler identity beneath the
   publisher's `/lib` root.
 - `/0x11/gov/srs` is the published Grove template.
 - `/0x11/app/srs` is one possible installed instance.
 
-A compiler custom reader reads only the captured source records, plus declared
-dependency artifacts and core sources. Extras are never overlaid into core's Foil
-source directory. The runtime prohibits symlinks outside its file root, so a
-private scanner captures each requested bag into a separate `mounts/` directory
-before importing it. Every request reads the current checkout. Missing files in
-old namespace history are excluded from the compiler snapshot.
+The compiler reads the tape, its pinned imports and core sources. Extras are never overlaid into core's Foil
+source directory. The runtime reads each mount's folder at `/mounts/<name>`, and
+every scan reads the current checkout. Missing files in old namespace history
+are excluded from the compiler snapshot.
 
 ## Explicit rescan
 
@@ -389,11 +474,10 @@ migrate instances. New installations can use the newer definitions. Route handle
 remain captured by the running HTTP foot. Declared asset URLs read bytes from
 the latest successful mount publication, so rescan followed by browser reload
 picks up HTML, CSS and JavaScript changes. Failed publication retains the previous
-assets. Restart can select explicitly published handlers from retained mount images
-under the saved service's existing registrations. New mounts, descriptor contracts
-(including asset URL mappings), or core driver code require a service built with
-those registrations and implementations; restarting the saved service does not
-change them.
+assets. A restart resolves route handlers and services from the published mount
+images, and it takes new mounts and changed descriptors (including asset URL
+mappings). Core driver code requires a world built with it; restarting a saved
+world does not change that.
 
 Watching, persistence and automatic instance migration are outside this interface.
 
@@ -431,6 +515,7 @@ slots immediately without retaining per-object cache entries.
 ```sh
 python3 x/eden-mounts-test.py
 python3 x/test_runner_tests.py
+x/check eden-mounts-tests eden-add-mount
 x/check foil:tests/source_mount foil:tests/fs_reconcile foil:tests/http_foot foil:tests/inspect_read
 x/eden --check
 x/eden --extras-root ../shrine-extras --mount debugger --mount srs --mount codex --check

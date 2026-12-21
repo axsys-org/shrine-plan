@@ -15,7 +15,7 @@ let
     in builtins.concatMap (x: if builtins.isList x then x else [ ]) parts;
 
   stripBracketed = s:
-    builtins.concatStringsSep "" (builtins.filter builtins.isString (builtins.split "\\[[^]]*\\]" s));
+    builtins.concatStringsSep "" (builtins.filter builtins.isString (builtins.split "[[][^]]*[]]" s));
   splitLines = s: builtins.filter builtins.isString (builtins.split "\n" s);
   splitWs = s: builtins.filter (x: builtins.isString x && x != "") (builtins.split "[[:space:]]+" s);
 
@@ -56,8 +56,14 @@ let
 
   bootMods = reaverClosure [ "std" "quip" "rex" ];
   compilerMods = reaverClosure [ "foil-new-env" "std" "quip" ];
-  edenMods = reaverClosure [ "std" "plangrm" "eden" "foil-bootstrap" ];
-  coreLibraryMods = foilClosure [ "sys/slots" "sys/types" "sys/shrine" "stdlib/runtime" ];
+  edenMods = reaverClosure [ "std" "plangrm" "eden" "foil-bootstrap" "eden-launch" ];
+  # Stage every member of the runtime publication, including optional modules.
+  coreRoots = builtins.sort builtins.lessThan (builtins.concatMap (line:
+    let fields = lib.splitString "\t" line;
+    in lib.optional (builtins.length fields == 3 && builtins.elemAt fields 2 == "stdlib/runtime")
+         (builtins.head fields)
+  ) (splitLines (builtins.readFile (foilDir + "/modules.tsv"))));
+  coreLibraryMods = foilClosure ([ "sys/slots" "sys/types" "sys/shrine" ] ++ coreRoots);
 
   existingPaths = paths: builtins.filter builtins.pathExists paths;
   unionPaths = paths: fs.unions (existingPaths paths);
@@ -198,6 +204,7 @@ EOF
       (#bind staged_1 (#module plangrm))
       (#bind staged_2 (#module eden))
       (#bind staged_3 (#module foil-bootstrap))
+      (#bind staged_4 (#module eden-launch))
       (print "TEST-RUN-DONE")
     '';
   };
@@ -213,7 +220,7 @@ EOF
       (Install library_tier:compileP6)
       (#bind library_eden (#module eden))
       (#bind library_bootstrap (#module foil-bootstrap))
-      (define staged_library (library_bootstrap:build-library (Pin library_eden:start) ["stdlib/runtime"]))
+      (define staged_library (library_bootstrap:build-library (Pin library_eden:start) [${lib.concatMapStringsSep " " builtins.toJSON coreRoots}]))
       (print ["LIBRARY-STAGED" (library_bootstrap:library-names staged_library)])
       (print "TEST-RUN-DONE")
 EOF
