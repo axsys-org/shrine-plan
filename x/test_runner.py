@@ -213,6 +213,12 @@ if sys.platform == 'darwin':
         _CLONEFILE = None
 
 
+def copy_tree(source, dest):
+    if _CLONEFILE is not None and _CLONEFILE(os.fsencode(source), os.fsencode(dest), 0) == 0:
+        return
+    shutil.copytree(source, dest)
+
+
 def copy_snapshot(source, dest):
     # PR #53 stores the committed snapshot in one native arena. Lock files
     # belong to the runtime opening the copy; cache metadata stays at source.
@@ -814,6 +820,7 @@ DEFAULT_WEIGHTS = {
     'foil-rex-tests': 2.5,
     'foil-sept-layout-tests': 3.0,
     'foil-semidoc-layout-tests': 2.0,
+    'foil:tests/gw_mesa': 45.0,
     'foil:tests/mesa_foot': 45.0,
     'foil:tests/mesa_run': 38.0,
     'foil:tests/http_foot': 8.0,
@@ -858,12 +865,17 @@ def default_jobs():
 
 
 def _suite_weight(suite, timings):
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in timings:
             return float(timings[key])
-    for key in (suite['name'], suite['target'], suite['group']):
+    for key in (suite['name'], suite['target']):
         if key in DEFAULT_WEIGHTS:
-            return DEFAULT_WEIGHTS[key]
+            return float(DEFAULT_WEIGHTS[key])
+    grp = suite['group']
+    if grp != 'native' and grp in timings:
+        return float(timings[grp])
+    if grp != 'native' and grp in DEFAULT_WEIGHTS:
+        return float(DEFAULT_WEIGHTS[grp])
     if suite['kind'] == 'command':
         return 60.0
     if suite['kind'] == 'native':
@@ -1035,8 +1047,9 @@ def run_group(suites, wisp, template, root, timeout, phase_timings=False,
                     measured.append(line)
             lines = measured + [timing.mark('end', 'runtime.group', suites[0]['group'])]
         lines.append('(print "TEST-RUN-DONE")')
-        code, complete, seconds = run_process([wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
-                                               directory, '\n'.join(lines) + '\n', timeout)
+        code, complete, seconds = run_process(
+            [wisp, '--file-root', str(root / 'src'), 'snap', 'root', '_'],
+            directory, '\n'.join(lines) + '\n', timeout)
         log = report_log(directory / 'out.log')
         good, records = verdict(log, code, complete)
         # A legacy module may return control after a failed top-level form.
@@ -1180,7 +1193,7 @@ def main():
     # Modules load lazily, sometimes minutes into a group. Preserve one source
     # revision for all runtime groups while work continues in the checkout.
     copying = time.monotonic()
-    shutil.copytree(ROOT / 'src', root / 'src')
+    copy_tree(ROOT / 'src', root / 'src')
     source_copy_seconds = time.monotonic() - copying
     instrumenting = time.monotonic()
     if args.phase_timings:

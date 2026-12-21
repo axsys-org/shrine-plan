@@ -6,7 +6,8 @@
   };
   # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
   # capabilities, libmesa is in the runtime as opset-83 operations), the warm-up and huge
-  # pages of a fast start (enki PR #70), and the enki-wasm browser runtime (enki PR #79).
+  # pages of a fast start (enki PR #70), the enki-wasm browser runtime (enki PR #79),
+  # native arena packing v3 (enki PR #84), and multithreaded actor perf fixes (enki PR #85).
   inputs.enki = {
     url = "github:axsys-org/enki";
   };
