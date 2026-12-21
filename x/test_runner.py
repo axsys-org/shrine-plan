@@ -168,15 +168,12 @@ def run_process(command, directory, source, timeout, env=None, cwd=None,
     """
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'input').write_text(source)
-    run_env = dict(os.environ if env is None else env)
-    run_env.setdefault('ENKI_ACTOR_HEAP_CELLS', '4000000')
-    run_env.setdefault('ENKI_QUANTUM', '200000')
     started = time.monotonic()
     for attempt in range(max_attempts):
         with (directory / 'out.log').open('w') as out:
             with subprocess.Popen(command, cwd=cwd or directory, stdin=subprocess.PIPE,
                                   stdout=out, stderr=out, text=True, start_new_session=True,
-                                  env=run_env) as proc:
+                                  env=env) as proc:
                 completed = True
                 try:
                     proc.communicate(source, timeout=timeout)

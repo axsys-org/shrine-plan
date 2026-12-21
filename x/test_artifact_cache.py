@@ -115,8 +115,6 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
             prep_env = dict(
                 os.environ,
                 PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'),
-                ENKI_ACTOR_HEAP_CELLS=os.environ.get('ENKI_ACTOR_HEAP_CELLS', '4000000'),
-                ENKI_QUANTUM=os.environ.get('ENKI_QUANTUM', '200000'),
             )
             code, complete, seconds = runner.run_process(
                 [wisp, '--file-root', str(source), 'snap', 'root', '_'], generation,

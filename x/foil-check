@@ -31,10 +31,12 @@ SETUP_REAVER = r'''(#bind fc_tier (#module plangrm))
 (#import std)
 (#bind reef (#module reef))
 (#import reef)
+(#bind bst (#module bst))
 (#bind crypto (#module crypto))
 (#bind foil-subject (#module foil-subject))
 (#import foil-subject)
 (#bind driver (#module foil-new-env))
+(#bind sast (#module foil-sast))
 (#bind source (#module foil-source))
 (#bind bootstrap (#module foil-bootstrap))
 (#bind publication (#module foil-publication))
@@ -105,17 +107,69 @@ SETUP_REAVER = r'''(#bind fc_tier (#module plangrm))
     (verify-perc (Unpin (_1 (_0 sys-hit))) state)
     (let ((result
             (Try (lambda (z)
+              (define installed-map
+                (foldl (lambda (t pair) (bst:bst-insert (_0 pair) (_1 pair) t)) bst:E installed))
+              (define hash-map
+                (foldl (lambda (t pair) (bst:bst-insert (_0 pair) (_1 pair) t)) bst:E prev-hashes))
+              (define trusted-map
+                (foldl (lambda (t pair) (bst:bst-insert (_0 pair) 1 t)) bst:E (_2 system-code)))
+              ;; Read and hash each reachable module once so compilation and
+              ;; cached digests always correspond to the exact same bytes.
+              (define (pre-read seen-map digest-map tree-map pending)
+                (Ifz (Sz pending) [digest-map tree-map]
+                  (let ((name (_0 pending)) (rest (drop 1 pending)))
+                    (If (Or (Truth (bst:bst-search name trusted-map))
+                            (Truth (bst:bst-search name seen-map)))
+                      (pre-read seen-map digest-map tree-map rest)
+                      (let ((bar-res (Try (lambda (_) (ReadFile (strcat ["foil/" name ".foil"]))) 0)))
+                        (If (Eq 1 (Hd bar-res))
+                          (pre-read (bst:bst-insert name 1 seen-map) digest-map tree-map rest)
+                          (let* ((bar (_0 bar-res))
+                                 (digest (crypto:Blake3 bar))
+                                 (dm2 (bst:bst-insert name digest digest-map))
+                                 (old-hit (bst:bst-search name installed-map))
+                                 (prior-hit (bst:bst-search name hash-map))
+                                 (unchanged-fast
+                                   (If (And old-hit (And prior-hit (Eq digest (_0 prior-hit))))
+                                     (let* ((perc (Unpin (_0 old-hit)))
+                                            (origin (contexts:module-context (sut-context (driver:perc-subject perc)))))
+                                       (If (Equal fc-compiler-key (contexts:compiler-key origin))
+                                         [1 (driver:perc-dependencies perc)] 0))
+                                     0)))
+                            (If unchanged-fast
+                              (pre-read (bst:bst-insert name 1 seen-map) dm2 tree-map
+                                (Weld rest (_1 unchanged-fast)))
+                              (let ((parsed (Try (lambda (_)
+                                              (define tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+                                              (define decls (force (sast:parse-module-sast 0 tree)))
+                                              (define deps (force (map driver:import-module (filter driver:mod-import? decls))))
+                                              (Seq deps [(Pin tree) deps])) 0)))
+                                (If (Eq 1 (Hd parsed))
+                                  (pre-read (bst:bst-insert name 1 seen-map) dm2 tree-map rest)
+                                  (pre-read (bst:bst-insert name 1 seen-map) dm2
+                                    (bst:bst-insert name (_0 (_0 parsed)) tree-map)
+                                    (Weld rest (_1 (_0 parsed))))))))))))))
+              (define discovered (pre-read bst:E bst:E bst:E [mod]))
+              (define pre-digests (_0 discovered))
+              (define pre-trees (_1 discovered))
               (define (read-cached name old)
-                (define bar (ReadFile (strcat ["foil/" name ".foil"])))
-                (define digest (crypto:Blake3 bar))
-                (define prior (find (lambda (pair) (Equal name (_0 pair))) prev-hashes))
-                (If (And old (And prior (Eq digest (_1 (_0 prior)))))
+                (define pre-d (bst:bst-search name pre-digests))
+                (define pre-t (bst:bst-search name pre-trees))
+                (define digest
+                  (If pre-d (_0 pre-d)
+                    (crypto:Blake3 (ReadFile (strcat ["foil/" name ".foil"])))))
+                (define prior (bst:bst-search name hash-map))
+                (If (And old (And prior (Eq digest (_0 prior))))
                   (let* ((perc (Unpin (_1 (_0 old))))
                          (origin (contexts:module-context (sut-context (driver:perc-subject perc)))))
                     (If (Equal fc-compiler-key (contexts:compiler-key origin))
                       [(driver:perc-rex perc) 1]
-                      [(force (source:new-imports (source:parse-source (bignat-to-text bar)))) 0]))
-                  (let* ((tree (force (source:new-imports (source:parse-source (bignat-to-text bar)))))
+                      [(If pre-t (Unpin (_0 pre-t))
+                         (force (source:new-imports (source:parse-source
+                           (bignat-to-text (ReadFile (strcat ["foil/" name ".foil"]))))))) 0]))
+                  (let* ((tree (If pre-t (Unpin (_0 pre-t))
+                                 (force (source:new-imports (source:parse-source
+                                   (bignat-to-text (ReadFile (strcat ["foil/" name ".foil"]))))))))
                          (same (Ifz old 0
                                  (let* ((perc (Unpin (_1 (_0 old))))
                                         (origin (contexts:module-context (sut-context (driver:perc-subject perc)))))
@@ -134,7 +188,10 @@ SETUP_REAVER = r'''(#bind fc_tier (#module plangrm))
                     (map (lambda (pair) [(_0 pair) (iced (_1 pair))]) (_2 built)))))
               (define newly-hashed
                 (map (lambda (pair)
-                  [(_0 pair) (crypto:Blake3 (ReadFile (strcat ["foil/" (_0 pair) ".foil"])))])
+                  (define name (_0 pair))
+                  (define pre-d (bst:bst-search name pre-digests))
+                  [name (If pre-d (_0 pre-d)
+                          (crypto:Blake3 (ReadFile (strcat ["foil/" name ".foil"]))))])
                   newly-built))
               (define next-installed (force (fc-merge-pairs installed newly-built)))
               (define next-hashes (force (fc-merge-pairs prev-hashes newly-hashed)))
@@ -157,8 +214,8 @@ def cache_key(tpl_ready, node_number, src_root):
     h.update(str(src_root).encode() + b'\0')
     h.update(Path(__file__).read_bytes() + b'\0')
     closure = runner.reaver_closure(
-        ['plangrm', 'foil-incremental', 'foil-publication', 'foil-context',
-         'foil-modules', 'foil-lower', 'foil-render', 'crypto'],
+        ['plangrm', 'foil-bootstrap', 'foil-incremental', 'foil-publication',
+         'foil-context', 'foil-modules', 'foil-lower', 'foil-render', 'crypto'],
         src_root,
     )
     for mod in sorted(closure):
@@ -274,8 +331,6 @@ def main():
         env = dict(
             os.environ,
             PL_CODE_WARMUP=os.environ.get('PL_CODE_WARMUP', '1000'),
-            ENKI_ACTOR_HEAP_CELLS=os.environ.get('ENKI_ACTOR_HEAP_CELLS', '4000000'),
-            ENKI_QUANTUM=os.environ.get('ENKI_QUANTUM', '200000'),
         )
         with (work / 'out.log').open('w') as out:
             subprocess.run(
