@@ -119,16 +119,13 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('out',type=Path)
     p.add_argument('--probe',type=Path,required=True)
-    p.add_argument('--kit',type=Path)
-    p.add_argument('--sides',nargs='+',choices=('petafab','kit'),default=['petafab','kit'])
     p.add_argument('--sweeps',type=int,default=34)
     p.add_argument('--rounds',type=int,default=2)
     p.add_argument('--wlroots',type=Path)
     p.add_argument('--output-hook',type=Path)
-    p.add_argument('--kit-first',action='store_true')
     p.add_argument('--fine-only',action='store_true',help='move one logical pixel per refresh throughout each sweep')
     args=p.parse_args()
-    if 'kit' in args.sides and not args.kit: p.error('--kit is required for the Kit side')
+    if args.rounds < 1 or args.sweeps < 3: p.error("use a positive round count and at least three sweeps (two warmups)")
     if args.fine_only and not args.output_hook: p.error('--fine-only needs --output-hook')
     out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=False)
@@ -139,58 +136,45 @@ def main():
         env['PETAFAB_FONT_DIR']=str(PACKAGE.parent/'explorer')
         seat=Seat(env,args.probe.resolve())
         for trial in range(args.rounds):
-            for host in (('petafab','kit') if (trial%2==0) != args.kit_first else ('kit','petafab')):
-                if host not in args.sides: continue
-                prefix=f'{trial}-{host}'
-                trace=out/(prefix+'.jsonl')
-                cmd=([PACKAGE/'bin/petafab-gallery','--fullscreen','--page','base/slider','--trace-viewport',trace]
-                     if host=='petafab' else [args.kit.resolve(),'slider'])
-                with running(cmd,env,out/(prefix+'.log')) as proc:
-                    def window_ready():
-                        tree=seat.command('swaymsg','-rt','get_tree')
-                        return (str(proc.pid).encode() in tree if host=='kit' else b'Goobase' in tree)
-                    wait_for(window_ready,proc,'native window')
-                    seat.sway('fullscreen enable')
-                    time.sleep(.4)
-                    x,y,width=12,31,240
-                    if host=='petafab':
-                        scene=prepared_viewport(trace,proc,640)
-                        item=next(i for i in scene['items'] if i['kind']=='slider')
-                        x,y,width=int(item['x']),round(item['y']+item['h']/2),int(item['w'])
-                    tree=json.loads(seat.command('swaymsg','-rt','get_tree'))
-                    pending=[tree]; devices=set()
-                    while pending:
-                        node=pending.pop()
-                        if ((host=='petafab' and 'Goobase' in (node.get('name') or '')) or (host=='kit' and node.get('pid')==proc.pid)) and node.get('pid'):
-                            for fd in Path(f"/proc/{node['pid']}/fd").iterdir():
-                                try: target=os.readlink(fd)
-                                except FileNotFoundError: continue
-                                if target.startswith('/dev/dri/'): devices.add(target)
-                            break
-                        pending.extend(node['nodes']+node['floating_nodes'])
-                    (out/(prefix+'-devices.json')).write_text(json.dumps(sorted(devices)))
-                    seat.shot(out/(prefix+'.png'))
-                    if host=='kit':
-                        screenshot=out/(prefix+'.png')
-                        pixels=subprocess.check_output(['magick',screenshot,'-alpha','off','-depth','8','gray:-'])
-                        width=224; x=(640-width)//2
-                        rows=[(sum(pixels[r*640+c]<235 for c in range(x,x+width)),r) for r in range(320,440)]
-                        candidates=[r for n,r in rows if n>195]
-                        if len(candidates)!=2: raise ValueError(f'Cannot locate 2px Base slider track: {candidates}')
-                        y=max(candidates)
-                    for hz in ((240,) if args.fine_only else (60,240)):
-                        name=f'{prefix}-{hz}'
-                        region.write_text(f'{x} {y-6} {width}')
-                        mode='--thumb-fine' if args.fine_only else '--thumb-present' if args.output_hook else '--thumb'
-                        raw=subprocess.check_output([args.probe.resolve(),mode,*map(str,(x,y,width,args.sweeps,hz))],env=env,text=True)
-                        (out/(name+'.csv')).write_text(raw)
-                        if args.output_hook:
-                            phases=(out/'compositor-phases.txt').read_text()
-                            results[name]=fine_positions(raw,phases) if args.fine_only else presented(raw,phases,width)
-                        else:
-                            results[name]=analyze(raw)
-                        (out/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
-                        print(name,{k:v for k,v in results[name].items() if k not in ('samples_ms','missing','onset_samples_ms')},flush=True)
+            prefix=f'{trial}-petafab'
+            trace=out/(prefix+'.jsonl')
+            cmd=[PACKAGE/'bin/petafab-gallery','--fullscreen','--page','base/slider','--trace-viewport',trace]
+            with running(cmd,env,out/(prefix+'.log')) as proc:
+                def window_ready():
+                    tree=seat.command('swaymsg','-rt','get_tree')
+                    return b'Goobase' in tree
+                wait_for(window_ready,proc,'native window')
+                seat.sway('fullscreen enable')
+                time.sleep(.4)
+                scene=prepared_viewport(trace,proc,640)
+                item=next(i for i in scene['items'] if i['kind']=='slider')
+                x,y,width=int(item['x']),round(item['y']+item['h']/2),int(item['w'])
+                tree=json.loads(seat.command('swaymsg','-rt','get_tree'))
+                pending=[tree]; devices=set()
+                while pending:
+                    node=pending.pop()
+                    if 'Goobase' in (node.get('name') or '') and node.get('pid'):
+                        for fd in Path(f"/proc/{node['pid']}/fd").iterdir():
+                            try: target=os.readlink(fd)
+                            except FileNotFoundError: continue
+                            if target.startswith('/dev/dri/'): devices.add(target)
+                        break
+                    pending.extend(node['nodes']+node['floating_nodes'])
+                (out/(prefix+'-devices.json')).write_text(json.dumps(sorted(devices)))
+                seat.shot(out/(prefix+'.png'))
+                for hz in ((240,) if args.fine_only else (60,240)):
+                    name=f'{prefix}-{hz}'
+                    region.write_text(f'{x} {y-6} {width}')
+                    mode='--thumb-fine' if args.fine_only else '--thumb-present' if args.output_hook else '--thumb'
+                    raw=subprocess.check_output([args.probe.resolve(),mode,*map(str,(x,y,width,args.sweeps,hz))],env=env,text=True)
+                    (out/(name+'.csv')).write_text(raw)
+                    if args.output_hook:
+                        phases=(out/'compositor-phases.txt').read_text()
+                        results[name]=fine_positions(raw,phases) if args.fine_only else presented(raw,phases,width)
+                    else:
+                        results[name]=analyze(raw)
+                    (out/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
+                    print(name,{k:v for k,v in results[name].items() if k not in ('samples_ms','missing','onset_samples_ms')},flush=True)
 
 if __name__=='__main__':
     main()

@@ -52,8 +52,7 @@ static void thumb_benchmark(char **args) {
     zwlr_virtual_pointer_v1_frame(drag_pointer);
     wl_display_flush(display);
     usleep(80000);
-    // GPUI crosses its drag threshold on the first motion. Do this before
-    // calibration, then approach every measured position with the button held.
+    // Start the drag before calibration and measure with the button held.
     motion_at(left+width/2); usleep(160000);
     motion_at(left+width/3); usleep(160000);
     uint8_t *samples[thumb_positions];

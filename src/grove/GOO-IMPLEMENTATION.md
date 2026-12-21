@@ -152,10 +152,10 @@ inspection can expose published role contracts, view IR, and declaration provena
 | Local identity, selection, encounters, captures | [goo-session.js](../../extras/mounts/explorer/goo-session.js) |
 | Browser gestures and actions | [goo-panes.js](../../extras/mounts/explorer/goo-panes.js), [goo-actions.js](../../extras/mounts/explorer/goo-actions.js) |
 | Workspace host integration | [goo_workspace.foil](../../extras/mounts/explorer/goo_workspace.foil) |
-| Standalone literal syntax | [read.foil](../../extras/mounts/goo/read.foil) |
-| Native config and JSON codecs | [codecs.foil](../../extras/mounts/goo/codecs.foil) |
-| Native adjacency and layout | [rules.foil](../../extras/mounts/goo/rules.foil), [layout.foil](../../extras/mounts/goo/layout.foil) |
-| Native HTML primitives | [html.foil](../../extras/mounts/goo/html.foil) |
+| Standalone literal syntax | [read.foil](../../extras/mounts/goo-core/read.foil) |
+| Native config and JSON codecs | [codecs.foil](../../extras/mounts/goo-core/codecs.foil) |
+| Native adjacency and layout | [rules.foil](../../extras/mounts/goo-core/rules.foil), [layout.foil](../../extras/mounts/goo-core/layout.foil) |
+| Native HTML primitives | [html.foil](../../extras/mounts/goo-core/html.foil) |
 
 For lifecycle design details see [Panes](../../extras/mounts/explorer/PANES.md).
 

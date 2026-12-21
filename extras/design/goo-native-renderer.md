@@ -7,7 +7,7 @@ The renderer lives in the companion NoGraphicsAPI checkout under
 
 | Boundary | Ownership |
 | --- | --- |
-| [Goo](../mounts/goo/README.md#retain-a-component-in-foil) | Grove records, component actions, measured layout, bindings and retained paint |
+| [Goo](../mounts/goo/RETENTION.md#retain-a-component-in-foil) | Grove records, component actions, measured layout, bindings and retained paint |
 | [Petafab stage](../mounts/petafab-goo/catalog.foil) | Project the mounted component and its current session into a prepared scene |
 | `shrine/scene.hpp` | Keep focus, input routing, clipped hit testing and the display index local to a window |
 | `shrine/scene_paint.hpp` | Record ordered runs, resolve fonts and textures, and decide whether a pane can replay |
@@ -43,7 +43,7 @@ unsubmitted command.
   The packed Slug material index still has 11 bits. Ordinary images use
   the full descriptor index.
 
-Use the [retained preparation tests](../mounts/goo/README.md#retained-native-and-wasm-preparation)
+Use the [retained preparation tests](../mounts/goo/RETENTION.md#retained-native-and-wasm-preparation)
 to compare frames with full projection. The [Field Journal trace](../mounts/goo/README.md#field-journal)
 checks replay, transforms and upload bytes. The [glyph stress check](../mounts/goo/README.md#native-shaped-text)
 exercises cold uploads, reuse and recycling. Preparation tests alone cannot

@@ -25,7 +25,7 @@ struct Node {
     int hoverFill = -2, hoverInk = -2;
     Json hoverText;
     int preparedFrom = -1, preparedTo = -1;
-    string hoverGroup, panel, anchor, boundary, placement, scope, parent;
+    string hoverGroup, panel, anchor, boundary, placement, parent;
     int gap = -1, step = -1, steps = 0;
     ScrollPane pane{};
     std::shared_ptr<const Reader> reader;
@@ -65,7 +65,6 @@ struct Node {
             steps = j.value("arrowSteps", 0);
         }
         if (item.kind == "scroll-pane") {
-            scope = j.value("filterScope", "");
             parent = j.value("parent", "");
             pane.id = item.id;
             pane.modal = item.modal;
@@ -132,7 +131,6 @@ struct Gallery {
     Json meta;
     vector<uint64_t> stamps;
     uint64_t kept = 0;
-    string comparison;
     Preview preview;
     unordered_map<string, std::array<int, 2>> modes;
     // Groups are ordinary prepared subtrees in local coordinates. The PLAN
@@ -161,10 +159,7 @@ struct Gallery {
     Gallery(PinSession *vm, const char *route, Models& models) : vm(vm), models(models) {
         if (goo_profiling() && !fullProjection) profile = std::make_unique<Profile>(vm, nullptr, placement::profile_symbols);
 #endif
-        if (route) {
-            page = route;
-            compare = false; // The optional reference process follows the first window.
-        }
+        if (route) page = route;
         Borrow spec{stage(vm, "", "project", "place", "", "", "1")};
         auto code = spec["code"].get<vector<unsigned char>>();
         require(digest(string(code.begin(), code.end())) == placement::hash,
@@ -579,8 +574,6 @@ struct Gallery {
         // cull or reordering displaces the first surviving child.
         unordered_map<uint64_t, size_t> displaced;
         if (nodes.size() > stamps.size()) stamps.resize(nodes.size());
-        float compareWidth = width;
-        string compareScope;
         if (content) {
             auto [pos, limit] = placement::limits(offset, bottom, view.y + view.h);
             offset = pos;
@@ -680,10 +673,6 @@ struct Gallery {
                 }
             }
             if (pane) {
-                if (!n.scope.empty()) {
-                    compareWidth = r.w;
-                    compareScope = n.scope;
-                }
                 auto &p = frame.panes.emplace_back(n.pane);
                 if (p.id == shift.pane) p.offset = shift.position;
                 p.rect = r;
@@ -737,7 +726,6 @@ struct Gallery {
                 item.clip = clip;
                 // The same retained child can acquire a scroll owner on resize.
                 if (item.pane != i.pane) item.pane = i.pane;
-                if (i.id == "catalog/divider") compareWidth = r.w;
             }
             if (foil_input::binds(i.enabled, i.action, i.observe_hover || i.interaction == "hover", pane, modal, i.modal, i.interaction == dismiss)) {
                 require(!i.id.empty() && !n.bind.id.empty() && bindings.emplace(i.id, n.bind).second,
@@ -745,16 +733,7 @@ struct Gallery {
             }
         }
         stamps.resize(frame.items.size());
-        if (compare) {
-            string line =
-                meta.value("page", "") + " " + compareScope + " " + std::to_string(std::lround(compareWidth)) + "\n";
-            if (line != comparison) {
-                comparison = line;
-                (void)write(3, line.data(), line.size());
-            }
-        }
     }
-    bool compare = !env("GOO_COMPARE").empty();
     void handle(const Json &e) {
         string op = e.at("type"), id = e.value("id", ""), value;
         if (op == "ready") {

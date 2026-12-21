@@ -17,7 +17,7 @@ if(output){
 }
 if(process.env.GPU==='1') args.push('--enable-gpu');
 if(process.env.GPU==='vulkan') args.push('--enable-gpu','--use-gl=angle','--use-angle=vulkan',
-    '--enable-features=Vulkan','--disable-vulkan-surface');
+    '--enable-features=Vulkan');
 const browser=await chromium.launch({headless:!output,executablePath:process.env.CHROMIUM,args});
 try {
     const page=await browser.newPage({viewport:output?null:{width:1366,height:920}});

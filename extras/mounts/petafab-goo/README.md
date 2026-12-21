@@ -21,7 +21,7 @@ console.table((await app.describe()).controls)
 
 ## Typed components
 
-A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, full paint function, effects and an optional retained program. [Mounting and keyed children](../goo/README.md#retain-a-component-in-foil) describes how to keep a separate cache for each instance. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The gallery holds an immutable Shrine record (`myth`) per story. New components use `goo_catalog/record_page` or `record_line` and receive that record in update, paint and effect functions. See the [Files example](../goo/catalog_runtime.foil).
+A [`goo_component/definition[t]`](../goo/component.foil) holds an initial value, update function, full paint function, effects and an optional retained program. [Mounting and keyed children](../goo/RETENTION.md#retain-a-component-in-foil) describes how to keep a separate cache for each instance. Use `goo_mixed/group` for the checkbox group, `str` for an editor draft and `goo_pane/position` for the virtual list. The gallery holds an immutable Shrine record (`myth`) per story. New components use `goo_catalog/record_page` or `record_line` and receive that record in update, paint and effect functions. See the [Files example](../goo/catalog_runtime.foil).
 
 Compare **All files** and **All layers** in the gallery. [All layers](../goo/mixed_checkbox_renderer.foil) tints the active indicators blue. The empty boxes stay white. The [component test](../goo/component_tests.foil) applies the same overlay to one of two copies of **All files**.
 
@@ -104,7 +104,7 @@ files =
 
 A role name follows the story ID with dashes and slashes replaced by underscores. Here the three slots come from `mixed`. The `@tree` provides initial values. The numbers in `#meta` are inclusive upper bounds. Use `text`, `bool`, `otp` or a closed set such as `48px|Large|Medium|Small|XSmall` for other editors. Metadata never specifies storage offsets.
 
-[Publication](../goo/host/export.rvr) compiles the role schemas, contracts and template with the Grove backend. [Goo](../goo/roles.foil) checks declaration order and validates each initial record before binding it to a story. The catalog publishes the owner of each inherited field and the editing rules with the pin. Ordinary frames use the resident record. Use the [typed readers and writers](../goo/README.md#reduce-a-grove-record) for the declared slot codec.
+[Publication](../goo/host/export.rvr) compiles the role schemas, contracts and template with the Grove backend. [Goo](../goo/roles.foil) checks declaration order and validates each initial record before binding it to a story. The catalog publishes the owner of each inherited field and the editing rules with the pin. Ordinary frames use the resident record. Use the [typed readers and writers](../goo/COMPONENTS.md#reduce-a-grove-record) for the declared slot codec.
 
 The [session checkpoint](../goo/catalog.foil) records each modified story by slug and saves only its differences from the published seed. Each difference names a slot by its canonical path. Removing the last edit drops that story from the checkpoint. Replaying a checkpoint uses the current seed for omitted fields. A checkpoint does not preserve a historical version of the gallery.
 

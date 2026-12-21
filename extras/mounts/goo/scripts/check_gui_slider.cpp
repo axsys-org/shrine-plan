@@ -1,9 +1,10 @@
 #ifdef GOO_SLIDER_FIXTURE
+#include <cstdint>
 #include "scene_items.hpp"
 #include <fstream>
 using namespace goo_scene;
 static std::vector<Item> controls;
-extern "C" void *goo_window_open(int,size_t json,size_t item,Uint32) {
+extern "C" void *goo_window_open(int,size_t json,size_t item,std::uint32_t) {
     if (json!=sizeof(Json) || item!=sizeof(Item)) return nullptr;
     Json data;
     std::ifstream(getenv("GOO_FIXTURE"))>>data;

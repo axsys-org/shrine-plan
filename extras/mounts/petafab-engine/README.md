@@ -106,6 +106,8 @@ The [native stage](native/stage.hpp) loads `site.pin.json` into Enki's `plan.so`
 
 The [native renderer](native/paint.hpp) accepts boxes, circles, straight strokes (`M L H V`), layers, plates, outline instances and [shaped Unicode text](../petafab-type/README.md#native-stages) with selection. Try `"$dev" --native type`. Use the browser preview for web shaders, media, accessibility inspection and `--live`. For Goobase use [the gallery launcher](../goo/bin/petafab-gallery) directly.
 
+On hybrid systems, select matching devices for Sway and Vulkan with `WLR_RENDER_DRM_DEVICE` and `VK_DRIVER_FILES` if swapchain creation fails. The [native check](native/check) reports startup failures. On Linux with the NVIDIA modeset module loaded, verify that `/dev/nvidia-modeset` exists.
+
 Run `extras/mounts/petafab-engine/native/check` to build the starter and test click, Enter and reflow in a private Sway session. Pass an existing counter site directory to compare the packaged pin byte for byte. This check requires Sway with GPU rendering, wlr-protocols, Grim, wtype and ImageMagick. The executable uses the build machine’s Nix store for Enki and OpenSSL.
 
 ## Architecture
@@ -158,13 +160,15 @@ The browser observes the CSS viewport and paints late layout changes before the 
 | --- | --- | --- |
 | Chromium and Firefox | Counter input, resize, tickets, pixels and emulated touch | Safari and assistive technology |
 | Linux Wayland | Native vector stage | Expanded paint coverage, touch and IME |
-| Android, iOS, macOS and Windows | Browser target | Native vector host and physical device validation |
+| iOS 27 | [UIKit and Metal](#goobase-on-the-same-phone) in Simulator and a signed Goobase build on iPhone | Device timing and accessibility |
+| macOS | [Offscreen Metal probe](#apple-offscreen-probe) and gallery benchmarks | Interactive desktop validation |
+| Android and Windows | Browser target | Native hosts and physical device validation |
 
 The opt-in [Unicode profile](../petafab-type/README.md) includes a finite set of fonts and monochrome emoji. See [the device matrix](../goo/PLATFORMS.md) for separate evidence from the editor and Explorer.
 
 ## Testing
 
-Start with `check unit` for a dependency-free Node check. With [Playwright installed](DEVELOPING.md#toolchain), use `--build` on the first run or after changing Foil. Subsequent runs can reuse the same sites.
+Start with `check unit` for a local Node and Bash check. With [Playwright installed](DEVELOPING.md#toolchain), use `--build` on the first run or after changing Foil. Subsequent runs can reuse the same sites.
 
 ```sh
 engine=extras/mounts/petafab-engine
@@ -179,8 +183,8 @@ engine=extras/mounts/petafab-engine
 
 | Group | Requires | Checks |
 | --- | --- | --- |
-| foil | Node and Wisp | Native Foil tests for Goo, geometry, the engine, both editor mounts, live surfaces and profiling |
-| unit | Node | Mount inventory, isolated stage state, device encoding, retained paint, uniforms and cleanup |
+| foil | Node and Wisp | Native Foil tests for actors, Goo, geometry, the engine, both editor mounts, live surfaces and profiling |
+| unit | Node and Bash | Asset selection, mount inventory, isolated stage state, device encoding, retained paint, uniforms and cleanup |
 | live | Editor and monitor builds, Wisp, Playwright | Foil discovery, real selection, Unicode replacement, two windows, stale tickets and disconnects |
 | studio | Starter and monitor builds, Playwright | Headless dispatch, real pointer capture, keyboard, cursor-only reuse, pause, resume and budget changes |
 | guide | Handbook build, Playwright | Sidebar, touch menu, article width, rotation and scroll |
@@ -270,7 +274,7 @@ package to include them in the bundle. For example, after running
 [`petafab-sculpt --pack`](../goo/README.md) with key `bunny`, use
 `native/build-metal gallery OUT PACKAGE .check/goo-sculpt/bunny.mesh`.
 A fresh output includes only the named packs. Procedural terrain needs
-none. See [provider resolution](../goo/README.md#resolve-service-dependencies). This fallback
+none. See [provider resolution](../goo/COMPONENTS.md#resolve-service-dependencies). This fallback
 does not provide remote actor sharing, the memory observer, live shader
 compilation or file export.
 
@@ -291,7 +295,7 @@ The same `bunny.mesh` supplies Bunny Market and Field Journal. Those views
 use the normals in the file and the [Foil model shader](../geometry/stl.foil).
 Orbit and finish changes update draw parameters. For Materials, pass the
 packed `NAME.rgba` files from [petafab-materials](../goo/bin/petafab-materials)
-alongside the mesh. The build copies only explicitly named material packs.
+alongside the mesh. The build copies only explicitly named material packs. Use a fresh output directory when removing assets. A reused bundle containing unrequested meshes or textures fails validation.
 Effects uses the published paint library on the button and both glyph paths.
 Glass samples a snapshot taken just before the glass draw.
 

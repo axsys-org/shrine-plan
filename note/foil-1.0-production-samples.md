@@ -359,7 +359,7 @@ Source: [extras/mounts/shuin-chat/agents.foil](../extras/mounts/shuin-chat/agent
 
 The prepared-node encoder puts thirteen JSON field constructors on one line, then conditionally extends the same row twice. The optional parent identifier introduces an explicitly specialized helper and a conversion lambda. Enclosing namespace: `goo_prepared`.
 
-Source: [extras/mounts/goo/prepared.foil](../extras/mounts/goo/prepared.foil), starting at line 325.
+Source: [extras/mounts/goo-core/prepared.foil](../extras/mounts/goo-core/prepared.foil), starting at line 325.
 
 ```foil
   + node_json
@@ -483,7 +483,7 @@ Source: [extras/mounts/openrouter/open_router_api_hand.foil](../extras/mounts/op
 
 The host decoder contains a local `maybe[row[...]]` computation, two nested propagation steps, and a later propagation whose binder and operand are both `operations`. Enclosing namespace: `goo_wire`.
 
-Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting at line 1091.
+Source: [extras/mounts/goo-core/wire.foil](../extras/mounts/goo-core/wire.foil), starting at line 1091.
 
 ```foil
   + host_from_json
@@ -509,7 +509,7 @@ Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting 
 
 A twenty-field record sits on one line; its binary encoder repeats specialized optional helpers and tiny lambdas, including recursive children and nested profile/context/display types. These are sibling declarations inside `goo_wire`.
 
-Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting at line 1104.
+Source: [extras/mounts/goo-core/wire.foil](../extras/mounts/goo-core/wire.foil), starting at line 1104.
 
 ```foil
   + pane
@@ -549,7 +549,7 @@ Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting 
 
 These `goo_fp` declarations combine scalar arithmetic with typed `Seq` error expressions that still supply a scalar fallback. The comparison includes `!(!(eq a 0) || !(eq b 0))`, a particularly useful pressure test when `!` moves to type variables.
 
-Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), starting at line 16.
+Source: [extras/mounts/goo-core/binary64.foil](../extras/mounts/goo-core/binary64.foil), starting at line 16.
 
 ```foil
   + rounded
@@ -560,7 +560,7 @@ Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), s
     | Seq[goo/scalar] (error (goo_fp/fault "finite binary64 overflow")) (goo/scalar 0)
 ```
 
-Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), starting at line 51.
+Source: [extras/mounts/goo-core/binary64.foil](../extras/mounts/goo-core/binary64.foil), starting at line 51.
 
 ```foil
   + quotient

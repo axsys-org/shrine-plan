@@ -32,7 +32,7 @@ def main():
     parser.add_argument('--check',action='store_true')
     parser.add_argument('files',nargs='*',type=pathlib.Path)
     args=parser.parse_args()
-    paths=args.files or sorted(PACKAGE.glob('*.foil'))
+    paths=args.files or sorted([*PACKAGE.glob('*.foil'), *PACKAGE.with_name('goo-core').glob('*.foil')])
     before=[p.read_bytes().decode('utf-8') for p in paths]
     try:after=format_sources(before)
     except ValueError as error:parser.exit(2,str(error)+'\n')

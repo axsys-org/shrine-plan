@@ -22,7 +22,7 @@ class ProfileIntegrityTests(unittest.TestCase):
 
     def test_committed_bundle_and_generated_native_profile_agree(self):
         profile = SYNC.verify_bundle(self.bundle)
-        self.assertEqual(SYNC.generate(profile), (SYNC.ROOT / "profile.foil").read_text())
+        self.assertEqual(SYNC.generate(profile), SYNC.GENERATED.read_text())
 
     def test_portable_paint_resolves_cascade_and_shapes(self):
         profile = SYNC.verify_bundle(self.bundle)

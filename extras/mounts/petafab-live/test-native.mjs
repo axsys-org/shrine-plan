@@ -67,12 +67,12 @@ try {
     // Force a new projection. The typed draft must survive the Foil round trip.
     device('swaymsg','output HEADLESS-1 mode --custom 950x860@240Hz');
     await waitFor(gallery,async()=>(await evaluate('(surface/number "width" '+stage+')'))==='950');
-    assert.match(await evaluate('(surface/focused '+stage+')'),/Ωllo GPUI/);
+    assert.match(await evaluate('(surface/focused '+stage+')'),/Ωllo Foil/);
     const invoke=(id,op,value='')=>evaluate('(surface/invoke (surface/action '+stage+' "'+id+'" "'+op+'") "'+value+'")');
     assert.equal(await invoke('catalog/back','activate'),'200');
     assert.equal(await invoke('catalog/search','input','input'),'200');
     assert.equal(await invoke('catalog/go/base/input','activate'),'200');
-    assert.equal(await evaluate('(surface/text "value" (surface/control '+stage+' "base-form/input"))'),'"Ωllo GPUI"');
+    assert.equal(await evaluate('(surface/text "value" (surface/control '+stage+' "base-form/input"))'),'"Ωllo Foil"');
     const visit=async slug=>{
         assert.equal(await invoke('catalog/back','activate'),'200');
         assert.equal(await invoke('catalog/search','input',slug),'200');

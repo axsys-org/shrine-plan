@@ -112,4 +112,3 @@ try {
     if(out) await writeFile(join(out,'verified.json'),JSON.stringify(report,null,2)+'\n');
     console.log(report);
 }finally{await browser.close();}
-

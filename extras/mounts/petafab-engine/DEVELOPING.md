@@ -25,7 +25,7 @@ in a disposable preview. The original site stays unchanged.
 | `type` | [Shape multilingual text](../petafab-type/README.md) |
 | `handbook` | [Reflow retained text](guide.foil) |
 | `pelagic` | [Combine gestures, animation and shaders](../pelagic/README.md) |
-| `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/README.md#reduce-a-grove-record) |
+| `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/COMPONENTS.md#reduce-a-grove-record) |
 
 For the native gallery, use the [Goobase launcher](../goo/bin/petafab-gallery).
 
@@ -125,6 +125,8 @@ Compare a retained update with full preparation before measuring it.
 - **Eden** can use a matching native Wisp supplied via `WISP` and the checked-in browser interpreter. It needs neither Node nor Python for the handbook server. The integration client uses Node.
 - **Browser tests** need Playwright and Chromium. For a private install, use the commands below. With an existing browser set `CHROMIUM` to its executable. `PLAYWRIGHT_PACKAGE` can point at an absolute package directory.
 - **[Native Linux](README.md#native-linux)** needs a Wayland session and a GPU meeting NoGraphicsAPI's Vulkan requirements. Run `extras/mounts/goo/host/renderer --fetch` to obtain the pinned renderer, or set `PETAFAB_ROOT` to your checkout. The [build](native/build) uses Nix, CMake, a C++20 compiler, Slang and SPIR-V tools. Install the [development dependencies](native/CMakeLists.txt) for Vulkan, FreeType, nlohmann_json, pkg-config, Wayland client, cursor, scanner, protocols and xkbcommon.
+- **Native builds** share [one CMake configuration](../goo/host/configure). It reads Slang and Vulkan header paths from the renderer’s `build-goo/CMakeCache.txt` when present. Set `SLANGC` or `Vulkan_INCLUDE_DIR` to override those paths. Run `extras/mounts/geometry/device/check --doctor` to compile the Slang reflection tool without opening a window.
+- **[iOS](README.md#goobase-on-the-same-phone)** uses the same published gallery package. Choose `gallery` for the simulator or `gallery-device` for a physical phone. Signing happens separately.
 - **Native text** requires HarfBuzz 7+ and ICU (`icu-uc`) on Linux or Core Text on Apple. Nix fetches the [locked fonts](../petafab-type/fonts.nix) for Type and Editor. Set `PETAFAB_FONTS` to an existing site containing `assets/type` for offline packaging. Browser builds use npm with install scripts disabled. The default outline profile skips the extra fonts.
 - **Goobase comparison suites** use the prepared Goo profile of the stage. Rebuilding the gallery additionally requires the shader toolchain described in [Goo](../goo/README.md#run-goobase-from-foil). Set `SLANGC` if the compiler is outside PATH and the adjacent NoGraphicsAPI build.
 
@@ -149,19 +151,19 @@ Run `extras/mounts/petafab-engine/check foil` for a fresh native Wisp evaluation
 
 Register a runnable Foil suite once under `tests` in its mount manifest.
 Export a `tests` row of named cases. Each case must produce at least one check.
-[The runner](check) reads declared suites from every Petafab mount, Geometry,
-Goo, Goo Paint, Pelagic, Profiler and Profiler View. It stages dependencies
+[The runner](check) reads declared suites from the Petafab mounts, Actors,
+Geometry, Goo, Goo Paint, Pelagic, Profiler and Profiler View. It stages dependencies
 together under the editor and profiler view mounts. The standalone Petafab
 world runs separately.
 Use `check --list` to see the selected modules. The gallery group also
 opens every published inspector and compares the mounted stories with
-the [reference catalog](../../design/goo-gpui-kit-parity.md).
+the [Goobase route inventory](../goo/wasm/gallery-fixture.mjs).
 
 For a platform probe that needs prepared input, export a pure Foil function
 returning `str` with `goo/host/export-pin OUTPUT MODULE ENTRY --text`. It takes
 `unit` by default. Set `FOIL_TEXT_ARGS` to a JSON array of nonnegative integers
 up to 2⁵³ − 1 to supply a `row[nat]`. The [virtual page benchmark](../goo/workspace_tests.foil)
-publishes expected cache hits alongside each event. The [gallery sweep](../goo/README.md#compare-native-and-wasm-preparation)
+publishes expected cache hits alongside each event. The [gallery sweep](../goo/RETENTION.md#compare-native-and-wasm-preparation)
 feeds identical events to two clocks. These test modules stay outside the
 application's published roots.
 

@@ -988,7 +988,6 @@ int main(int argc, char **argv) try {
     setenv("GOO_PAGE", "component/chart", 1);
     setenv("PL_HEAP_HUGE", "0", 0);
     unsetenv("PETAFAB_LIVE");
-    unsetenv("GOO_COMPARE");
     unsetenv("GOO_GALLERY_TRACE");
     if (argc > 2) unsetenv("GOO_PAGE");
     if (argc == 4 && string(argv[2]) == "--sweep") {

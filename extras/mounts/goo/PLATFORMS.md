@@ -1,6 +1,6 @@
 # Petafab and Goo platform coverage
 
-Goo supplies prepared geometry, paint order, text positions and control bindings. [Goobase](README.md#run-goobase-from-foil) runs the gallery on native Linux and in WebAssembly. The [workspace launcher](README.md#open-a-published-workspace-in-petafab) and Explorer consume published panes. The Hello Grove replay checks both hosts' prepared views, control bindings and guarded Save through a fresh read. See the [prepared display contract](PORTABLE.md) and [native renderer](../../design/goo-native-renderer.md).
+Goo supplies prepared geometry, paint order, text positions and control bindings. [Goobase](README.md#run-goobase-from-foil) runs the gallery on native Linux, [iOS](../petafab-engine/README.md#goobase-on-the-same-phone) and in WebAssembly. The [workspace launcher](README.md#open-a-published-workspace-in-petafab) and Explorer consume published panes. The Hello Grove replay checks both hosts' prepared views, control bindings and guarded Save through a fresh read. See the [prepared display contract](PORTABLE.md) and [native renderer](../../design/goo-native-renderer.md).
 
 ## Where the editor runs
 
@@ -18,8 +18,9 @@ Safari, mobile input and the WebGPU path need their own checks.
 | Linux X11 | Petafab's moving-field and double-click replay passed under XWayland on Intel Arc and NVIDIA RTX 5080 Laptop. The event loop consumes clicks already in SDL's queue before advancing the animation. | Repeat live focus, clipboard, scaling and present timing on a standalone X server. |
 | Desktop browsers | In Linux Chromium, Explorer kept the same focused input and Hebrew draft across a touch-viewport rotation during composition. After commit, Save redisplayed the word. Japanese also saved, but the prepared font profile could not render it. The pane links to the record's Values editor, where the exact text can be read and edited. Linux WebKitGTK withheld an action during composition. Its full replay is unverified. | Run the same interaction in released Safari, Firefox and Chromium, with keyboard-only navigation and a screen reader. |
 | Android phone and tablet | Explorer is the browser delivery path. The current Petafab Vulkan build targets x86-64 desktop hardware. A native Android release requires an ARM build, compatible graphics backend, surface lifecycle and input connection. | Physical Android device with Gboard and TalkBack. Rotate and background the app during composition, reopen the keyboard, then resume an edit. |
-| iPhone and iPad | Explorer is the browser delivery path. With `omarchy-apple-dev`'s Mach-O loader, an iOS 26 ARM64 test executed Petafab's CPU paint functions on two saved Foil layouts under QEMU. Both instance buffers matched Linux byte for byte. Slang generated Metal source for both atlas shader stages. | Build the Metal libraries with Apple's toolchain, package the editor and exercise touch, keyboards, VoiceOver, safe areas and split view on hardware. NoGraphicsAPI's Metal 4 backend requires OS 26+ and Apple GPU family 7 or newer. Include an older device on the browser path. |
-| macOS and Windows native | The graphics library contains Metal and Windows Vulkan paths. The Petafab example uses the Linux SDL surface adapter. Goo also has a separate Rust/egui client with historical macOS evidence. | Build and package the editor, load fonts and shaders from the bundle, then run the moving-field replay against each window and text-input host. |
+| iPhone and iPad | The UIKit host builds separate simulator and physical iOS 27 binaries. The signed Goobase gallery ran on an iPhone. | Measure sustained presentation, memory pressure, backgrounding, VoiceOver and typing on hardware. Verify iPad split view separately. |
+| macOS | The [offscreen Metal probe](../petafab-engine/README.md#apple-offscreen-probe) and gallery benchmark run on Apple silicon. | Validate the interactive window, input and packaging separately. |
+| Windows | NoGraphicsAPI includes a Vulkan path. The Linux gallery uses a different window adapter. | Build and package a Windows host and test text input, scaling and presentation. |
 | Older or unsupported GPUs | An application that publishes an Explorer surface can offer its HTML view over HTTP. Petafab currently requires the local NoGraphicsAPI device features. | Exercise the HTML route on a low-memory device. For standalone apps, establish a compatible secondary backend and verify feature admission before painting. |
 
 The Linux gallery publishes ordinary buttons, checkboxes, radio buttons and switches to AT-SPI when desktop accessibility is enabled. Controls expose their label or an explicit `accessibleName`, keyboard focus, enabled state and checked or indeterminate state. The native dispatcher rechecks the current control before accepting an accessibility action. Set `NO_AT_BRIDGE=1` to skip bridge startup. The independent client replay exercises these controls on a private Wayland bus. Rich-text navigation, caret ranges and a spoken Orca walkthrough remain open. [Private AT-SPI replay](scripts/check_accessible_controls.py)
@@ -64,82 +65,16 @@ PETAFAB_PERF_REPORT=/tmp/petafab-workspace.json extras/mounts/goo/bin/petafab-wo
 
 Each timing series holds its most recent 512 samples. The report includes the lifetime count, the number retained and exact nearest-rank p50, p95, p99 and maximum in nanoseconds for the retained window. Empty series report null percentiles. Each measurement run includes startup and cold glyphs unless the workload explicitly warms up and fills the window. The five sample rings occupy 20 KiB together.
 
-### GPUI Kit and Petafab on the same Wayland output
-
-On December 11, 2026, we exercised the published Hello Grove text field and a Foil-prepared checkbox against the actual GPUI Kit Input and Checkbox at revision `d43226f5`. Both native windows used the same Goo Inter font, Intel GPU (`renderD129`) and 640×760 fullscreen headless Sway output at 240 Hz and scale 1. The external probe timed a virtual keystroke through the first compositor capture showing the glyph or checkbox change. The interval includes scheduling and readback. Native timing instrumentation was disabled for both comparisons. [Text replay](README.md#measure-a-local-edit) · [Checkbox replay](PORTABLE.md#ordinary-paint-and-meaning) · [Kit fixture](scripts/bench-gpui-input/README.md)
-
-| Action | Petafab pooled p95 | GPUI Kit pooled p95 |
-| --- | ---: | ---: |
-| Insert a warmed W | 22.66 ms | 39.61 ms |
-| Backspace the W | 22.72 ms | 40.65 ms |
-| Check with Space | 31.31 ms | 39.12 ms |
-| Uncheck with Space | 32.07 ms | 39.36 ms |
-
-Each figure covers 400 observations across four trials with balanced host order. Each host discarded 12 warmup pairs per trial and used the same crop as its counterpart. Petafab recorded a lower p95 in every matched trial. Kit's per-trial insertion p95 ranged from 37.27 to 59.52 ms and Petafab's from 22.14 to 23.30 ms. We repeated the text sweep after a background shader compilation overlapped an earlier run. In the final sweep the Linux 10-second CPU pressure readings at the boundaries of each host's sample ranged from 1.64% to 2.25%.
-
-In a separate instrumented Hello Grove replay, 20 committed characters produced zero worker requests and zero IPC bytes during typing. Dispatch inside the native handler took 8.65 µs p95. The p95 from handler entry through return from submit-and-present was 0.85 ms. Save sent the changed Content field once. A fresh Petafab process recovered the same note as Explorer. This measures the published single-line workspace editor. Cold glyphs, physical display latency and sustained mobile frame pacing need their own workloads.
-
 ### Scrolling an editable virtual pane
 
-The published Foil ledger and Kit's `v_virtual_list` ran on the same Intel GPU, 640×760 fullscreen headless Wayland output at 240 Hz, and Goo Inter font. Each 616×240 pane shows five 48 px rows. Both hosts edit the first visible row before timing. The Kit fixture supplies a size for every source row at startup. The Foil fixture computes each requested row from its rank and stable key. Startup and physical display latency have separate measurement endpoints. [Foil source](../virtual-ledger/mount.foil) · [Reference fixture](scripts/bench-gpui-input/main.rs) · [Reproduction commands](README.md#open-an-editable-virtual-pane)
-
-#### Locally retained Foil recipe
-
-Petafab resolves the published recipe pin once and uses the installed Enki bundle to prepare unseen windows. The comparison recorded one entry GET for each of 32 Petafab sessions and zero requests during scrolling. Fresh pages pooled 64 samples per host and size. Revisits pooled 640. Four trials alternated host order and exercised both the front and the middle of each source. Petafab had the lower p95 in all four trials at every size for both workloads. Times below measure Page Down or Page Up submission through the first compositor capture showing the changed rows. [Scored harness](scripts/check_virtual_pane.py) · [Pooling method](scripts/pool_virtual_trials.py)
-
-| Rows | Fresh Petafab p95 | Fresh Kit p95 | Revisit Petafab p95 | Revisit Kit p95 |
-| ---: | ---: | ---: | ---: | ---: |
-| 100 | 22.23 ms | 34.76 ms | 20.58 ms | 36.50 ms |
-| 1,000 | 23.52 ms | 35.26 ms | 20.18 ms | 36.40 ms |
-| 10,000 | 22.31 ms | 39.78 ms | 20.34 ms | 35.98 ms |
-| 100,000 | 22.42 ms | 35.72 ms | 20.63 ms | 36.70 ms |
-
-The independent worker timing used 48 random fresh nine-row windows and 96 revisits per size. Fresh preparation p95 was 2.28, 2.36, 2.24 and 3.90 ms respectively. Revisit p95 ranged from 0.064 to 0.077 ms. At 100,000 rows fresh preparation p99 was 9.50 ms. Opening a new workspace through its first prepared scene took 647–692 ms across the four launches. Preparation includes local evaluation, JSON decoding, validation and scene projection. The 240 Hz output has a 4.17 ms refresh interval. [Preparation profiler](scripts/bench_virtual_prepare.py)
-
-All 56 complete local pages matched both the live full-preparation route and the recorded pre-optimization page digests. The native replay evicted the edited row, restored its selection and replaced the selected word without another click. It also checked pixels at both clip edges. These results cover a rank-derived, fixed-pitch single-line ledger. [Foil specialization and full preparation](../virtual-ledger/recipe.foil) · [Oracle replay](scripts/check_virtual_pin.py)
-
-#### Input to presentation at 100,000 rows
-
-The same 240 Hz headless Wayland fixture recorded the key, worker request, Foil call, scene reply, native frame and `wp_presentation` feedback on one monotonic clock. On the pre-fix key at capture p95 in a 64-page diagnostic walk, SDL dispatched at 0.24 ms, the native client received the scene at 18.22 ms, Vulkan submit-and-present returned at 19.25 ms, the compositor presented at 21.84 ms, and the first matching capture arrived at 31.73 ms. The local recipe accounted for 17.28 ms on that key. The previously reported 3.90 ms was the p95 of a separate worker-only sample. [Per-frame trace](scripts/trace_virtual_page.py) · [Sample alignment and phase durations](scripts/summarize_virtual_page_trace.py)
-
-The Linux local evaluator now defaults to skipping Enki's huge-page hint. The resident source and published Foil pin stay the same. In four counterbalanced pairs of 128 fresh pages per process, all 12 pre-fix evaluator header waits over 5 ms coincided with a minor fault and a 2 MiB gain in resident memory. The longest call took 50.35 ms. With the new default the longest was 3.45 ms, and every returned page matched byte for byte. Evaluator median went from 1.93 to 2.01 ms and p99 from 13.28 to 3.01 ms. Set `PL_HEAP_HUGE=1` explicitly to repeat the earlier policy. [Local evaluator](host/workspace.cpp) · [Heap-policy comparison](scripts/trace_recipe_heap.py)
-
-| 100,000-row p95 | Petafab before | Petafab after | GPUI Kit in after run |
-| --- | ---: | ---: | ---: |
-| Fresh Page Down to surface presentation, capture disabled | 9.42 ms | 5.84 ms | — |
-| Fresh Page Down to first matching capture | 27.23 ms | 24.04 ms | 37.38 ms |
-| Revisit to first matching capture | 22.32 ms | 22.28 ms | 35.96 ms |
-
-The presentation-only runs pooled 128 fresh keys per policy in counterbalanced order. Each key waited for feedback on the actual Petafab surface. Fresh preparation p95 went from 7.49 to 3.23 ms in these runs. The scored comparison used the original uninstrumented pixel probe in both applications, with 64 fresh and 640 revisited samples per host. One pre-fix trace illustrates what that probe includes. Page Down moved the first visible row to 50,321. The key reached SDL at 0.89 ms, Petafab received the prepared scene at 3.44 ms, submission returned at 4.35 ms, the compositor presented at 6.87 ms, and the probe received the matching pixels at 22.96 ms. The direct presentation timing applies to this headless compositor. Measuring physical display latency requires a different endpoint. [Probe and reproduction](scripts/bench-gpui-input/README.md#trace-a-fresh-page-down)
-
-#### Indexed Foil rows and matched surface presentation
-
-On the same 100,000-row editable ledger, both hosts timed the virtual Page Down through the compositor's presentation of the changed window buffer. Four trials counterbalanced host and depth order. Each host took 64 fresh steps from each of two starting rows, 0 and 50,000, after one warmup per window. Both used Goo Inter, fullscreen 640×760 headless Sway at 240 Hz and the same Intel render device. Both probes left screencopy unbound throughout the key sequence. A separate protocol and pixel replay verified that Kit's feedback request followed the paint of the expected row and covered the buffer commit that displayed it. [Paired benchmark and commands](scripts/bench-gpui-input/README.md#trace-a-fresh-page-down) · [Commit verifier](scripts/bench-gpui-input/check-present-commits.py)
-
-| Fresh Page Down to surface presentation | Median | p95 | p99 | Under 4.167 ms |
-| --- | ---: | ---: | ---: | ---: |
-| Petafab | 1.81 ms | 3.24 ms | 3.95 ms | 511/512 |
-| GPUI Kit | 7.28 ms | 9.57 ms | 10.35 ms | 32/512 |
-
-Petafab's four trial p95s ranged from 3.12 to 3.37 ms and Kit's from 8.86 to 9.91 ms. At the front and middle of the list, Petafab p95 was 3.14 and 3.34 ms, respectively. Kit measured 9.32 and 9.69 ms. These timestamps stop at headless compositor presentation. Physical panel scanout has a separate endpoint.
-
-The old 5.84 ms key spent 2.67 ms calling the local Foil evaluator and decoding a full prepared page. The ledger's pin now publishes one prepared Goo textbox and the terms that bind its index, position, key, label and width. The host expands only the requested window and shares the immutable parts of the prepared row. The scene reply also carries shorter stable identities. A nine-row deep reply shrank from 8,274 to 4,752 bytes. All 512 measured pages were fresh cache misses with zero evaluator calls and zero origin requests. Complete worker preparation across those pages took 0.42 ms p95. Publishers with dynamic row data can still serve Foil-evaluated pages. [Foil row plan](../virtual-ledger/recipe.foil) · [Host bindings](host/workspace.cpp)
-
-On Petafab's p95-ranked key, first visible row index 50,065, input reached SDL in 0.092 ms. The worker reached the provider 0.071 ms later, bound the page in 0.041 ms, and projected and returned it in 0.215 ms. Native scene application through submit took 0.254 ms. The remaining 2.567 ms elapsed between submit returning and compositor presentation. The only key over budget took 4.392 ms, including 3.461 ms after submit. On Kit's p95-ranked key, 1.101 ms elapsed before dispatch, 0.760 ms from dispatch to the target row's paint marker, and 7.705 ms from that marker to presentation. The last Kit interval includes the rest of rendering, submission and compositor scheduling. [Timing and validation](scripts/compare_virtual_presentation.py)
-
-All 56 full-page comparisons matched live Goo layout and the saved pre-optimization layout digests. The native replay evicted the edited row, restored its selected word, replaced it without another click, and verified clipping after a half-row scroll. [Full-page oracle](scripts/check_virtual_pin.py) · [Native replay](scripts/check_virtual_pane.py)
-
-#### Long runs and the 240 Hz input deadline
-
-With screencopy disabled, 4,054 of 4,096 fresh Page Downs in the 100,000-row ledger arrived within one refresh in the original jittered workload. Input-to-presentation p95 was 3.524 ms, p99 was 4.173 ms and the maximum was 14.159 ms. Each key waited for the previous presentation before the jittered delay. [Replay commands](scripts/bench-gpui-input/README.md#trace-compositor-timing-and-drive-sustained-input)
-
-The earlier 4.392 ms miss left 3.461 ms between submit return and presentation. A diagnostic replay of the same key and row (sequence 61 from the front, first visible index 305) took 3.753 ms total. In its 3.326 ms post-submit interval, the compositor received and applied the surface commit in 0.030 ms, then spent 3.022 ms awaiting its output frame signal. It reached scene build 0.012 ms later, reached output commit after a further 0.216 ms, and presented 0.045 ms later. In this 4,096-key diagnostic, 50 keys missed budget. On 47, waiting for the output frame was the largest post-submit stage and more than half of total latency elapsed after submit. The original trace only recorded the two ends of that interval. [Compositor instrumentation](scripts/bench-compositor-trace.c)
-
-A separate open-loop run offered 8,192 fresh keys at 240.00 Hz over 34.13 s. The default FIFO mode eventually presented all 8,192 pages at an average of 230.38 per second including drain. Input-to-present p95 reached 1,380.05 ms. The last key waited 1,419.94 ms before SDL dispatch. With a Mesa mailbox override, the same workload produced 7,892 distinct presentations at 231.19 per second, with 300 discarded and a 5.33 ms p95 among presented keys. A separate instrumented FIFO run measured 225.86 output frame signals per second inside the headless compositor. These figures describe this Intel/headless Sway setup. [Cadence analysis](scripts/report_page_cadence.py)
+The [virtual pane test](scripts/check_virtual_pane.py) edits a row, moves
+it outside the retained window and checks that its focus, draft and clipped
+pixels survive on return. [Run the checks](README.md#open-an-editable-virtual-pane)
+before interpreting timings from [the native probe](scripts/trace_virtual_page.py).
 
 #### Fixing the Linux headless output clock
 
-wlroots 0.20.2 computes its headless timer delay as `1000000 / refresh_mHz` in whole milliseconds and rearms it on output commit. At 240 Hz this gives a 4 ms wait *after* repaint work. Across 4,094 traced single-commit intervals, mean frame-signal-to-commit time was 0.400 ms and mean commit-to-next-signal time was 4.028 ms. Their sum gives 225.86 frame signals/s. The Linux benchmark patch drives both pending frames and new damage from one periodic monotonic timer. The timer stops when the output is idle and resumes on the same refresh grid. Commits leave an active timer alone. An independent continuously ready backend check with about 0.41 ms of modeled work per commit measured 225.13 Hz before and 240.00 Hz after. [Upstream headless scheduler](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/headless/output.c) · [Clock patch](scripts/wlroots-0.20.2-headless-pacing.patch) · [Reproduction](scripts/bench-gpui-input/README.md#test-headless-fifo-pacing-on-linux)
+wlroots 0.20.2 computes its headless timer delay as `1000000 / refresh_mHz` in whole milliseconds and rearms it on output commit. At 240 Hz this gives a 4 ms wait *after* repaint work. Across 4,094 traced single-commit intervals, mean frame-signal-to-commit time was 0.400 ms and mean commit-to-next-signal time was 4.028 ms. Their sum gives 225.86 frame signals/s. The Linux benchmark patch drives both pending frames and new damage from one periodic monotonic timer. The timer stops when the output is idle and resumes on the same refresh grid. Commits leave an active timer alone. An independent continuously ready backend check with about 0.41 ms of modeled work per commit measured 225.13 Hz before and 240.00 Hz after. [Upstream headless scheduler](https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/0.20.2/backend/headless/output.c) · [Clock patch](scripts/wlroots-0.20.2-headless-pacing.patch) · [Reproduction](scripts/wlroots-0.20.2-headless-pacing.patch)
 
 Private Sway runs used the original Petafab renderer with two frame slots, the same Intel GPU, the same 100,000-row ledger, FIFO presentation and screencopy disabled throughout the timed input. Each run offered 8,192 fresh Page Downs at 240 Hz over 34.13 seconds. The harness verified the loaded wlroots library, every scroll offset, every cache miss and distinct surface presentation timestamps. The stock and patched runs below measured 0.028 and 0.024 ms p95 respectively to reuse a GPU frame slot.
 
@@ -154,23 +89,6 @@ Across the first patched run there was at most one prior key waiting for SDL dis
 The full server-side audit matched 8,193 feedback requests including warmup to separate attached buffers and actual presentation events. During that repeat the output delivered 238.62 frame signals/s and 235.29 distinct pages/s. The median output-signal interval was 4.167 ms. The interval between the first and last scored presentations contained 8,307 frame signals and 8,191 output commits. GPU frame-slot waits reached 7.83 ms at p99. The last input arrived with 163 earlier keys still waiting for dispatch. At a fixed 240 inputs/s, a skipped refresh can leave a persistent queue even after ordinary 4.167 ms intervals resume.
 
 An earlier timer prototype retained wlroots' immediate redraw path for idle damage. It delivered 240.01 distinct pages/s and 2.29 ms input-to-present p95 in a scored run. An instrumented repeat showed roughly 480 output frame notifications/s because idle damage could wake the compositor between timer ticks. That observation led to scheduling damage on the same tick source in the final patch. During GPU contention, two additional runs of the earlier prototype delivered 212.60–213.59 pages/s. GPU frame-slot waits reached 12.11–12.92 ms p95. The original renderer uses two slots. The source count, fresh page checks, Intel GPU and fullscreen mode were the same throughout. [Cadence and queue checks](scripts/report_page_cadence.py)
-
-#### HTTP page baseline
-
-| Rows | Revisit, Petafab p95 | Revisit, Kit p95 | First visit, Petafab p95 | First visit, Kit p95 |
-| ---: | ---: | ---: | ---: | ---: |
-| 100 | 25.6 ms | 46.7 ms | 371.0 ms | 50.6 ms |
-| 1,000 | 24.0 ms | 43.1 ms | 449.6 ms | 47.2 ms |
-| 10,000 | 25.3 ms | 38.2 ms | 486.4 ms | 37.0 ms |
-| 100,000 | 27.0 ms | 40.7 ms | 561.1 ms | 32.4 ms |
-
-Each p95 measures virtual key submission through the first compositor capture that shows the page change. Four trials alternate host order and test at the front and halfway through the list. Revisited pages pool 640 Page Down/Up samples per host and size. First visits pool the same eight unseen forward pages per location and trial, for 64 samples. The comparison rechecks both hosts' crop geometry, GPU, output mode and raw samples. Window initialization, editing and warmups precede scoring. Timing varied across trials. At 100,000 rows Petafab won two of four matched trials on cached pages and Kit won all four on fresh ones. [Headless replay](scripts/check_virtual_pane.py) · [Aggregation](scripts/pool_virtual_trials.py)
-
-The correctness replay edits row 50,001, selects the word “draft” and pages away five times to evict its window. On return the host fetches a fresh Foil page, restores the draft and keeps the selection. Typing “note” replaces the selected word without a click. A half-row wheel movement mounts ten rows and clips the partial rows at the top and bottom. The replay checks pixels on both sides of the clip edges and row origins against the full fixed-pitch layout. Attributes that identify the source generation and row also isolate independent panes. Edits in this fixture last for the window session. [Editable virtual pane contract](PORTABLE.md#fixed-pitch-pane-publication)
-
-A separate worker-only run at the same 616 px width measured 96 cached preparations and 48 random, previously unvisited window preparations per size. Every sampled window mounted nine rows. Cached p95 ranged from 0.080 to 0.122 ms. First-visit p95 ranged from 293 to 348 ms across the four sizes, with similar times at 100 and 100,000 rows. The visible first-visit sweep slowed as modeled count increased. These measurements do not isolate a cost proportional to total rows.
-
-For another 48 deep windows in the 100,000-row source, a request to Eden on localhost took 343.44 ms p95 to return headers. Reading the roughly 16 KiB body took 0.21 ms p95 and decoding its JSON took 0.70 ms p95. Each stage's p95 uses the same 48 requests. The pane synchronously waits for Eden to produce the new page. A cached page avoids that request. Run `bench_virtual_prepare.py` with `--widths 616 --http-detail` after the compositor comparison to reproduce the breakdown. [Preparation and HTTP profiler](scripts/bench_virtual_prepare.py)
 
 ### Existing platform runs
 

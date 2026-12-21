@@ -158,7 +158,7 @@ Space, or to `goo_mixed/input state id value` when the host already supplies
 an absolute value. Dispatch exactly one action per activation. Absolute
 `"true"` and `"false"` requests can be retried. The parent aggregates enabled
 children and leaves disabled values intact. A group with no eligible children
-has a disabled parent. [Group implementation](mixed_checkbox.foil) ·
+has a disabled parent. [Group implementation](../goo-core/mixed_checkbox.foil) ·
 [All files and All layers examples](mixed_checkbox_demo.foil) ·
 [Foil preparation and state tests](mixed_checkbox_tests.foil)
 
@@ -190,18 +190,9 @@ python3 extras/mounts/goo/scripts/check_gui_slider.py --out .check/petafab-gui/s
 node extras/mounts/goo/scripts/check_slider_browser.mjs .check/petafab-gui/slider/fixture.json ../mash
 ```
 
-To compare keyboard activation with the [GPUI Kit fixture](scripts/bench-gpui-input/README.md),
-build both renderers and the Wayland input probe. The harness measures Space
-down to the first compositor capture showing the checked or restored indicator.
-It verifies the focused unchecked image before sampling, uses the same 12×12
-pixel crop for both hosts, and alternates host order across trials.
-
-```sh
-python3 extras/mounts/goo/scripts/check_gui_slider.py \
-  --prepared-fixture .check/petafab-gui/slider/fixture.json \
-  --toggle-probe /tmp/petafab-input-probe --kit-reference "$KIT_REFERENCE" \
-  --hz 240 --pairs 100 --warmups 12 --trials 4 --out .check/petafab-gui/kit-checkbox
-```
+Use `--toggle-probe /tmp/petafab-input-probe` with the native fixture to
+measure keyboard activation through the first changed compositor capture.
+[Build the probe](scripts/bench-input-probe-build.sh) before measuring.
 
 Names match the existing HTML intent: inputs and progress bars use the explicit
 nonempty config label or slot; image-like primitives use the explicit label,
@@ -272,7 +263,7 @@ For ordinary positive viewport widths the pin returns the usual page envelope.
 Each entry in `rows` is a fixed-length array of JSON bindings. Substituting
 these values produces the row's full display, stable key and input bindings.
 The ledger derives its template from one Goo-prepared textbox. The host
-retains the template for the installed pin's lifetime. [Template compiler](application_json.foil)
+retains the template for the installed pin's lifetime. [Template compiler](../goo-core/application_json.foil)
 
 A regular source may also include an `indexed` plan in the discovery reply.
 It declares the source `revision`, `pitch`, `overscan`, and one binding term
@@ -283,7 +274,7 @@ nonnegative integer `index + base` in decimal between two strings. A host
 that admits the plan can bind a freshly requested window immediately.
 The same Foil pin evaluates the terms and serves compact pages to hosts that
 use per-window calls. The ordinary HTTP route still runs full Goo layout.
-[Foil binding terms](virtual_list.foil) · [Published ledger plan](../virtual-ledger/recipe.foil)
+[Foil binding terms](../goo-core/virtual_list.foil) · [Published ledger plan](../virtual-ledger/recipe.foil)
 
 Petafab resolves installed recipes from a trusted directory by ABI and
 pin. An indexed template takes one discovery call over an anonymous pipe.

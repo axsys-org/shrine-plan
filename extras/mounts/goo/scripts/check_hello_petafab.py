@@ -16,6 +16,24 @@ def matching(items, **fields):
     return next((item for item in items if all(item.get(k) == v for k, v in fields.items())), None)
 
 
+def check_save(editor, action, lede):
+    # Asynchronous saves settle on a ready event. The admitted form contains
+    # both inputs, including the seed of the unchanged field.
+    form, receipt = action['form'], action['receipt']
+    inputs = {key: value for key, value in form.items() if key.startswith('input:')}
+    if inputs != {'input:/sys/content': REPLACEMENT, 'input:/sys/lede': lede}:
+        raise ValueError('Save must change only Content and preserve the original Lede')
+    snapshot = editor['snapshot']
+    if form['view'] != editor['view'] or form['target'] != snapshot['subject'] or receipt['subject'] != form['target']:
+        raise ValueError('Save did not address the selected editor and note')
+    for key in ('expected', 'displayed', 'publication'):
+        if form[key] != snapshot[key]:
+            raise ValueError(f'Save did not use the mounted {key}')
+    for key in ('expected', 'displayed'):
+        if int(receipt[key]) != int(form[key]) + 1:
+            raise ValueError(f'Save did not advance {key} once')
+
+
 def run(args, env):
     def command(*cmd):
         return subprocess.check_output(cmd, env=env)
@@ -30,22 +48,10 @@ def run(args, env):
         if not all(reply.get('success') for reply in replies):
             raise RuntimeError(replies)
 
-    def measure(label, crop):
+    def measure(crop):
         measure_capture(env, args.swaymsg, args.probe, crop, args.pairs, args.warmups,
-                        args.out / (label + '-capture.json'))
+                        args.out / 'petafab-capture.json')
 
-    def measure_reference():
-        with running([args.reference], env, args.out / 'gpui-kit.log') as app:
-            wait_for(lambda: 'Kit input benchmark' in command(args.swaymsg, '-rt', 'get_tree').decode(),
-                     app, 'mapped GPUI Kit reference')
-            sway('[title="^Kit input benchmark$"] fullscreen enable')
-            keyboard('-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '-k', 'BackSpace')
-            measure('gpui-kit', args.reference_crop)
-            command('grim', '-o', 'HEADLESS-1', str(args.out / 'gpui-kit.png'))
-            sway('[title="^Kit input benchmark$"] kill')
-
-    if args.reference_first:
-        measure_reference()
     for name in (('native',) if args.measure_only else ('native', 'reopened')):
         trace = args.out / (name + '.jsonl')
         trace.write_text('')
@@ -106,21 +112,22 @@ def run(args, env):
                 field = find(kind='input', label='Content')
                 if not args.measure_only and field.get('value') != expected:
                     raise ValueError('unexpected initial Content')
-                find(kind='input', label='Lede', value='First note')
+                lede = find(kind='input', label='Lede', value='First note')
                 capture('editing')
                 visit(field)
                 if args.probe:
                     keyboard('-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '-k', 'BackSpace')
                     crop = (round(field['x']) + 5, round(field['y']) + 5, 40, round(field['h']) - 10)
-                    measure('petafab', crop)
+                    measure(crop)
                 if not args.measure_only:
+                    editor = scene(lambda s: next((v['bundle'] for v in s['surfaces']
+                                   if field['id'].startswith(v['owner'] + ':')), None), 'mounted editor')
                     keyboard('-M', 'ctrl', '-k', 'a', '-m', 'ctrl', '-s', '100', '-d', '35', REPLACEMENT)
                     capture('typed')
                     visit(find(kind='button', label='Save and read'), activate=True)
                     saved = scene(lambda s: s if (s.get('action') or {}).get('status') == 200 else None,
                                   'admitted save receipt')
-                    if saved['event'].get('drafts') != {field['id']: REPLACEMENT}:
-                        raise ValueError('Save must carry just the changed Content draft')
+                    check_save(editor, saved['action'], lede['value'])
                     find(kind='text', label='Saved.')
                     find(kind='text', label=REPLACEMENT)
                     find(kind='button', label='Edit')
@@ -135,9 +142,6 @@ def run(args, env):
         if any(json.loads(line)['event']['type'] == 'input' for line in trace.read_text().splitlines()):
             raise RuntimeError('a local edit made a worker request')
 
-    if args.reference and not args.reference_first:
-        measure_reference()
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -148,18 +152,13 @@ def main():
     parser.add_argument('--renderer', type=Path)
     parser.add_argument('--perf', action='store_true', help='collect per-process native performance reports')
     parser.add_argument('--probe', type=Path, help='Wayland compositor capture benchmark executable')
-    parser.add_argument('--reference', type=Path, help='also measure the GPUI Kit input fixture on the same seat')
-    parser.add_argument('--reference-crop', type=int, nargs=4, default=(17, 123, 40, 28), metavar=('X', 'Y', 'W', 'H'))
-    parser.add_argument('--reference-first', action='store_true', help='run the Kit reference first to balance trial order')
     parser.add_argument('--pairs', type=int, default=100)
     parser.add_argument('--warmups', type=int, default=10)
     parser.add_argument('--hz', type=int, default=60)
     parser.add_argument('--measure-only', action='store_true', help='close the measured draft without saving')
     args = parser.parse_args()
-    if (args.reference or args.measure_only) and not args.probe:
-        parser.error('--reference and --measure-only require --probe')
-    if args.reference_first and not args.reference:
-        parser.error('--reference-first requires --reference')
+    if args.measure_only and not args.probe:
+        parser.error('--measure-only requires --probe')
     if min(args.pairs, args.hz) <= 0 or args.warmups < 0:
         parser.error('expected positive pairs and refresh rate and nonnegative warmups')
     args.out.mkdir(parents=True, exist_ok=True)

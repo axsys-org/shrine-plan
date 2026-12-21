@@ -89,12 +89,12 @@ export async function loadGalleryImages() {
     const response=await fetch('./image/catalog.json');
     if (!response.ok) throw Error('Could not load gallery image catalog');
     await Promise.all((await response.json()).map(async key=>{
-        if (key.startsWith('pbr-')) {
-            materialKeys.add(key);
-            return;
-        }
         if (/^[a-zA-Z0-9_-]{1,64}\.mesh$/.test(key)) {
             meshKeys.add(key.slice(0,-5));
+            return;
+        }
+        if (key.startsWith('pbr-')) {
+            materialKeys.add(key);
             return;
         }
         encodedImages.set(key,await imageBytes(key));

@@ -143,7 +143,7 @@ revokes its fetches through the parent’s `RevokeFetch` operation. The
 Enki runtime moves the transfer directly
 to the completion queue and wakes the HTTP pump. Only the pump removes the
 curl handle, even when a response arrives during cancellation. See the
-[Goo surface inspector](../goo/README.md#request-a-platform-capability)
+[Goo surface inspector](../goo/COMPONENTS.md#request-a-platform-capability)
 for a window's physical inputs and effective Grove overlay.
 
 [The native host](runtime.h) transfers immutable messages from the watched

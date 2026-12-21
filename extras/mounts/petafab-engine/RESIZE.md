@@ -6,7 +6,7 @@ These diagnostics run in a private Sway with a headless 1366 × 920 output at 24
 
 ## Reproduce
 
-Install Sway, wlroots 0.20 headers, Wayland, Pixman, pkg-config, a C compiler, D-Bus, Node, Chromium and Playwright. Build a **private** copy of wlroots 0.20.2 with the [paced headless clock](../goo/scripts/bench-gpui-input/README.md#test-headless-fifo-pacing-on-linux). Its soname must match the installed Sway. Do not replace the system library.
+Install Sway, wlroots 0.20 headers, Wayland, Pixman, pkg-config, a C compiler, D-Bus, Node, Chromium and Playwright. Build a **private** copy of wlroots 0.20.2 with the [paced headless clock](../goo/scripts/wlroots-0.20.2-headless-pacing.patch). Its soname must match the installed Sway. Do not replace the system library.
 
 ```sh
 export WLR_LIBRARY=/path/to/fixed-build/libwlroots-0.20.so

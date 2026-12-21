@@ -26,6 +26,7 @@ struct Renderer {
     void open(Window& w,const char* site) {
         surface={w.display,w.surface,0,{uint32(w.width),uint32(w.height)}};
         constexpr auto format=Format::bgra8_unorm;
+        set_error_callback([](const char* message,bool) noexcept { std::cerr<<"Petafab GPU: "<<message<<"\n"; });
         device=create_device({.window=&surface,.swapchain_format=format}).device;
         require(device,"NoGraphicsAPI could not open a Vulkan Wayland device");
         auto vs=shader("vertex.shader"), fs=shader("fragment.shader");

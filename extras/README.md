@@ -73,6 +73,14 @@ legacy declarative source bags; they had no Eden startup entrypoint.
   folder: the runtime reads that folder where it is. `context['io']` is the
   world's own folder, which the runtime sees as `/io`. Register companion
   cleanup on the supplied `ExitStack`.
+- `cache_initial`: opt in to reusing the initial namespace on disposable HTTP
+  launches. Only use this for deterministic publication, activation and
+  installation. Keep credentials and external effects in service startup.
+  Every dependency must opt in. The cache key covers the staged modules,
+  kernel, flat source folders, mount order, node, port and compiler tier.
+  Each launch resumes a private copy through Eden's normal host handshake.
+  Set `EDEN_INITIAL_CACHE=0` to force fresh publication. Saved worlds,
+  terminals, editor wire sessions and explicit Mesa identities bypass this cache.
 - `tests` and `files`: test module mappings and original-path migration inventory.
   These are not overlaid into core at runtime.
 
@@ -117,10 +125,11 @@ becomes `failed` and the next launch retries from the checkpoint. See
 Resume launches that saved code and namespace and opens the launcher's mounts
 in it: a mount the world does not hold is added, and a changed `mount.json`
 is taken. It then assembles the HTTP routes and the `start` hooks from the
-published mount images, restarts the filesystem and HTTP feet, and requests
-source scans through Helm. The saved compiler hand processes scan results just
-as it does during a running session. Unchanged sources reuse their publication;
-invalid changes record a failure while saved services continue to run.
+published mount images and restarts the filesystem and HTTP feet. Eden checks
+granted folders against their saved contents. Settled, identical folders cause
+no scan events. Changes and failed checks go through Helm to the same compiler
+hand used during a running session. Invalid changes record a failure while
+saved services continue to run.
 
 Host companions are recreated by `host.prepare` on every launch. Their current
 ports, tokens, and other string arguments are passed to the service entrypoints;

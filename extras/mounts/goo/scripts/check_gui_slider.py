@@ -1,6 +1,6 @@
 """Prepare a Goo slider in Foil, then exercise its Petafab SDL event path headlessly."""
 import argparse
-from compare_input_trials import compare
+from report_input_trials import summarize
 from contextlib import contextmanager
 import json
 import os
@@ -95,11 +95,10 @@ def wayland(scene, args):
             assert accepted()[1] == {check['id']: 'true', switch['id']: 'false'}
 
 
-
-def checkbox_trial(scene, args, env, out, kit_first):
+def checkbox_trial(scene, args, env, out):
     checkbox = next(item for item in scene if item['kind'] == 'checkbox')
     crop = (round(checkbox['x']) + 6, round(checkbox['y'] + checkbox['h'] / 2) - 6, 12, 12)
-    env = dict(env, PETAFAB_FONT_DIR=str(FONT_DIR), PETAFAB_KIT_CONTROL='checkbox')
+    env = dict(env, PETAFAB_FONT_DIR=str(FONT_DIR))
     env.pop('PETAFAB_PERF_REPORT', None)
 
     def command(*cmd):
@@ -108,11 +107,11 @@ def checkbox_trial(scene, args, env, out, kit_first):
     def keys(*names):
         command('wtype', '-s', '300', *(v for name in names for v in ('-k', name, '-s', '70')), '-s', '150')
 
-    def measure(label, region):
+    def measure(region):
         x, y, w, h = region
         def capture(state):
             time.sleep(.25)
-            shot = out / f'{label}-{state}.png'
+            shot = out / f'petafab-{state}.png'
             command('grim', '-o', 'HEADLESS-1', shot)
             return command('magick', shot, '-crop', f'{w}x{h}+{x}+{y}', '-depth', '8', 'rgb:-')
         empty = capture('unchecked')
@@ -121,55 +120,39 @@ def checkbox_trial(scene, args, env, out, kit_first):
         keys('space')
         restored = capture('restored')
         if empty != restored:
-            raise RuntimeError(f'{label}: unchecked baseline changed after toggle')
+            raise RuntimeError('Unchecked baseline changed after toggle')
         columns = sum(any(sum(abs(empty[i+c] - checked[i+c]) for c in range(3)) >= 60
                           for i in range(3*col, 3*w*h, 3*w)) for col in range(w))
         if columns < 5:
-            raise RuntimeError(f'{label}: checkbox did not change enough visible columns at {region} ({columns})')
+            raise RuntimeError(f'Checkbox did not change enough visible columns at {region} ({columns})')
         measure_capture(env, args.swaymsg, args.toggle_probe, region, args.pairs, args.warmups,
-                        out / (label + '-capture.json'), '--toggle')
+                        out / 'petafab-capture.json', '--toggle')
 
-    def native():
-        with native_window(scene, args, env, out) as (_, accepted):
-            available = [item['id'] for item in scene if item.get('action') and item.get('enabled', True)]
-            keys(*(['Tab'] * (available.index(checkbox['id']) + 1)))
-            measure('petafab', crop)
-            if accepted():
-                raise RuntimeError('toggling the local checkbox submitted a write')
-
-    def kit():
-        with running([args.kit_reference], env, out / 'gpui-kit.log') as proc:
-            wait_for(lambda: b'Kit input benchmark' in command(args.swaymsg, '-rt', 'get_tree'), proc, 'GPUI checkbox window')
-            command(args.swaymsg, '[title="^Kit input benchmark$"] fullscreen enable')
-            keys('Tab')
-            measure('gpui-kit', (*args.kit_crop, crop[2], crop[3]))
-            command(args.swaymsg, '[title="^Kit input benchmark$"] kill')
-    for run in ((kit, native) if kit_first else (native, kit)):
-        run()
+    with native_window(scene, args, env, out) as (_, accepted):
+        available = [item['id'] for item in scene if item.get('action') and item.get('enabled', True)]
+        keys(*(['Tab'] * (available.index(checkbox['id']) + 1)))
+        measure(crop)
+        if accepted():
+            raise RuntimeError('toggling the local checkbox submitted a write')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--wisp', default=os.getenv('WISP'))
-    parser.add_argument('--petafab', type=Path, default=ROOT.parent / 'NoGraphicsAPI')
+    parser.add_argument('--petafab', type=Path, default=Path(os.environ.get('PETAFAB_ROOT', ROOT.parent / 'NoGraphicsAPI')))
     parser.add_argument('--out', type=Path, help='also save the actual display, HTML and native scene for inspection')
     parser.add_argument('--wayland', action='store_true', help='also capture the SDL/Vulkan result on a private seat')
     parser.add_argument('--sway', default='sway')
     parser.add_argument('--swaymsg', default='swaymsg')
     parser.add_argument('--toggle-probe', type=Path, help='benchmark focused checkbox Space on/off using headless compositor capture')
-    parser.add_argument('--kit-reference', type=Path, help='GPUI Kit checkbox benchmark binary')
-    parser.add_argument('--kit-crop', type=int, nargs=2, default=(18, 150), metavar=('X','Y'))
     parser.add_argument('--pairs', type=int, default=100)
     parser.add_argument('--warmups', type=int, default=12)
     parser.add_argument('--trials', type=int, default=1)
     parser.add_argument('--hz', type=int, default=240)
-    parser.add_argument('--kit-first', action='store_true', help='start the first trial with Kit and alternate thereafter')
     parser.add_argument('--prepared-fixture', type=Path, help='reuse the output of a previous Foil preparation')
     args = parser.parse_args()
-    if bool(args.toggle_probe) != bool(args.kit_reference):
-        parser.error('a matched comparison needs --toggle-probe and --kit-reference')
     if args.toggle_probe and (not args.out or min(args.pairs, args.trials, args.hz) <= 0 or args.warmups < 0):
-        parser.error('a matched comparison needs --out, positive pairs/trials/Hz and nonnegative warmups')
+        parser.error('--toggle-probe needs --out, positive pairs/trials/Hz and nonnegative warmups')
 
     if args.wayland and not args.out:
         parser.error('--wayland needs --out for the compositor captures')
@@ -189,13 +172,10 @@ def main():
         for i in range(args.trials):
             out = args.out / f'trial-{i + 1}'
             out.mkdir(exist_ok=True)
-            kit_first = args.kit_first != (i % 2 == 1)
-            print(f'{out.name}: {"Kit" if kit_first else "Petafab"} first', flush=True)
             with private_seat(args.sway, args.swaymsg, args.hz, out / 'compositor.log') as env:
-                checkbox_trial(scene, args, env, out, kit_first)
+                checkbox_trial(scene, args, env, out)
             directories.append(out)
-        report = compare(directories, ('check','uncheck'))
-        report['first_host'] = 'gpui-kit' if args.kit_first else 'petafab'
+        report = summarize(directories, ('check', 'uncheck'))
         (args.out / 'checkbox-summary.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report, indent=2))
         return

@@ -73,7 +73,7 @@ def private_seat(sway, swaymsg, hz, log, *, compositor_library=None, wlroots_lib
                                                   env, seat / 'bus.log'))
             wait_for(bus_socket.is_socket, bus, 'isolated session bus', 5)
         config = seat / 'config'
-        config.write_text(f'xwayland disable\noutput HEADLESS-1 mode --custom 640x760@{hz}Hz scale 1\n'
+        config.write_text(f'xwayland disable\nswaybg_command -\noutput HEADLESS-1 mode --custom 640x760@{hz}Hz scale 1\n'
                           'default_border none\ndefault_floating_border none\n')
         compositor_env = env
         if compositor_library or wlroots_library:

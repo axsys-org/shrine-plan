@@ -1,4 +1,4 @@
-"""Replay an editable published Foil list and compare real Wayland page flips against GPUI Kit."""
+"""Replay an editable published Foil list and measure its Wayland page flips."""
 import argparse
 from contextlib import contextmanager, nullcontext
 import json
@@ -8,12 +8,12 @@ import subprocess
 import time
 from urllib.parse import urlencode
 
-from compare_input_trials import compare
+from report_input_trials import summarize
 from headless_wayland import measure_capture, private_seat, running, wait_for
 
 PACKAGE = Path(__file__).resolve().parents[1]
 CROP = (20, 19, 52, 23)
-TITLE = {'petafab': 'Petafab | Goo workspace', 'gpui-kit': 'Kit input benchmark'}
+TITLE = 'Petafab | Goo workspace'
 
 
 def write_json(path, data):
@@ -55,13 +55,13 @@ def stable_change(first, second):
 
 
 @contextmanager
-def open_pane(args, seat, out, host, count, start, trace=None):
-    if host == 'petafab' and args.local_pin:
+def open_pane(args, seat, out, count, start, trace=None):
+    if args.local_pin:
         from check_virtual_pin import audited_origin
         origin = audited_origin(args.url)
     else:
         origin = nullcontext((args.url, None))
-    with origin as (url, audit), mapped_pane(args, seat, out, host, count, start, url, trace) as process:
+    with origin as (url, audit), mapped_pane(args, seat, out, count, start, url, trace) as process:
         if audit:
             audit.offline = True
         try:
@@ -74,37 +74,30 @@ def open_pane(args, seat, out, host, count, start, trace=None):
 
 
 @contextmanager
-def mapped_pane(args, seat, out, host, count, start, url, trace):
-    title = TITLE[host]
+def mapped_pane(args, seat, out, count, start, url, trace):
     env = dict(seat.env, PETAFAB_FONT_DIR=str(PACKAGE.parent / 'explorer'))
     env.pop('PETAFAB_PERF_REPORT', None)
-    if host == 'petafab':
-        command = [PACKAGE / 'bin/petafab-workspace', url + '?' + urlencode(dict(rows=count, start=start)), '--fullscreen']
-        if args.renderer:
-            command.extend(['--renderer', args.renderer])
-        if trace:
-            command.extend(['--trace', trace, '--perf-report', out / 'native-perf.json',
-                            '--page-report', out / 'pages.jsonl'])
-    else:
-        env.update(PETAFAB_KIT_CONTROL='virtual-list', PETAFAB_LIST_ROWS=str(count), PETAFAB_LIST_START=str(start))
-        if getattr(args, 'kit_smoke', False):
-            env['WAYLAND_DEBUG'] = 'client'
-        command = [args.reference]
-    with running(command, env, out / (host + '.log')) as process:
-        wait_for(lambda: title in seat.command('swaymsg', '-rt', 'get_tree').decode(),
-                 process, f'{host} mapped list')
-        seat.sway(f'[title="{title.split(" | ")[0]}"] fullscreen enable')
+    command = [PACKAGE / 'bin/petafab-workspace', url + '?' + urlencode(dict(rows=count, start=start)), '--fullscreen']
+    if args.renderer:
+        command.extend(['--renderer', args.renderer])
+    if trace:
+        command.extend(['--trace', trace, '--perf-report', out / 'native-perf.json',
+                        '--page-report', out / 'pages.jsonl'])
+    with running(command, env, out / 'petafab.log') as process:
+        wait_for(lambda: TITLE in seat.command('swaymsg', '-rt', 'get_tree').decode(),
+                 process, 'Petafab mapped list')
+        seat.sway('[title="^Petafab.*"] fullscreen enable')
         def painted():
-            path = out / (host + '-initial.png')
+            path = out / 'petafab-initial.png'
             seat.shot(path)
             pixels = crop(path, CROP)
             return sum(v < 200 for v in pixels) > 25 and sum(v > 235 for v in pixels) > len(pixels) // 2
-        wait_for(painted, process, f'{host} initial row text', 30)
+        wait_for(painted, process, 'Petafab initial row text', 30)
         yield process
-        seat.sway(f'[title="{title.split(" | ")[0]}"] kill')
+        seat.sway('[title="^Petafab.*"] kill')
         status = process.wait(timeout=20)
         if status:
-            raise RuntimeError(f'{host} exited with status {status}')
+            raise RuntimeError(f'Petafab exited with status {status}')
 
 
 def edit(seat):
@@ -133,7 +126,7 @@ def verify(args, seat, out):
     trace.write_text('')
     start = 50000
     origin = start * 48
-    with open_pane(args, seat, out, 'petafab', 100000, start, trace) as app:
+    with open_pane(args, seat, out, 100000, start, trace) as app:
         first = trace_frame(trace, app, origin)
         def field(frame, name):
             return next(i for i in frame['items'] if i.get('kind') == 'input' and i.get('label') == name)
@@ -213,30 +206,29 @@ def verify(args, seat, out):
         raise ValueError('Expected a clean native workspace with no scene IPC')
 
 
-def score(args, seat, out, host, count, start):
-    with open_pane(args, seat, out, host, count, start) as app:
-        before = crop(out / (host + '-initial.png'), CROP)
+def score(args, seat, out, count, start):
+    with open_pane(args, seat, out, count, start) as app:
+        before = crop(out / 'petafab-initial.png', CROP)
         edit(seat)
         def changed():
-            path = out / (host + '-draft.png')
+            path = out / 'petafab-draft.png'
             seat.shot(path)
             return stable_change(before, crop(path, CROP))
-        wait_for(changed, app, f'{host} visible draft', 10)
+        wait_for(changed, app, 'Petafab visible draft', 10)
         measure_capture(seat.env, 'swaymsg', args.probe, CROP, args.pairs, args.warmups,
-                        out / (host + '-capture.json'), '--page')
+                        out / 'petafab-capture.json', '--page')
         # Skip the already-visited next page, then read only first visits.
         steps = min(16, (count - start) // 5 - 2)
         measure_capture(seat.env, 'swaymsg', args.probe, (16,16,140,220), steps, 1,
-                        out / (host + '-forward.json'), '--page-forward')
+                        out / 'petafab-forward.json', '--page-forward')
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('url', help='URL of the published /virtual-ledger mount')
     p.add_argument('out', type=Path)
-    p.add_argument('--verify', action='store_true', help='check retained focus, draft, row origins and clipped pixels')
+    p.add_argument('--verify', action='store_true', help='only check retained focus, draft, row origins and clipped pixels')
     p.add_argument('--local-pin', action='store_true', help='audit origin access and require local recipe evaluation')
-    p.add_argument('--reference', type=Path)
     p.add_argument('--renderer', type=Path, help='select the Petafab binary for a matched before/after run')
     p.add_argument('--probe', type=Path, required=True, help='headless keyboard, pointer and capture probe')
     p.add_argument('--sizes', type=int, nargs='+', default=[100, 1000, 10000, 100000])
@@ -244,8 +236,6 @@ def main():
     p.add_argument('--pairs', type=int, default=40)
     p.add_argument('--warmups', type=int, default=8)
     args = p.parse_args()
-    if not (args.verify or args.reference):
-        p.error('use --verify and/or --reference')
     if max(args.sizes) > 100000 or min(args.trials, args.pairs) < 1 or args.warmups < 0:
         p.error('expected at most 100000 rows, positive trials and pairs and nonnegative warmups')
     if any(n - n // 2 < 50 for n in args.sizes):
@@ -256,7 +246,6 @@ def main():
         if args.verify:
             verify(args, seat, args.out)
             print('Offscreen edit, focus, selection, row origins and clipping passed.', flush=True)
-        if not args.reference:
             return
         groups = {}
         for run in range(args.trials):
@@ -265,9 +254,7 @@ def main():
                 for depth, start in (('front', 0), ('middle', count // 2)):
                     folder = args.out / str(count) / depth / f'trial-{run+1}'
                     folder.mkdir(parents=True, exist_ok=True)
-                    kit_first = (run + args.sizes.index(count) + (depth == 'middle')) % 2
-                    for host in (('gpui-kit', 'petafab') if kit_first else ('petafab', 'gpui-kit')):
-                        score(args, seat, folder, host, count, start)
+                    score(args, seat, folder, count, start)
                     groups.setdefault((count, depth), []).append(folder)
                     print(f'Completed {count} rows / {depth} / trial {run+1}', flush=True)
         report = {}
@@ -276,9 +263,9 @@ def main():
             for depth in ('front', 'middle'):
                 trials = groups[count, depth]
                 report[str(count)][depth] = dict(
-                    revisited=compare(trials, ('down','up')),
-                    firstVisit=compare(trials, ('forward',), 'forward'))
-        write_json(args.out / 'comparison.json', report)
+                    revisited=summarize(trials, ('down', 'up')),
+                    firstVisit=summarize(trials, ('forward',), 'forward'))
+        write_json(args.out / 'timings.json', report)
         from pool_virtual_trials import save
         save(args.out, report)
 

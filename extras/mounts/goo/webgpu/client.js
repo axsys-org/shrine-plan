@@ -515,14 +515,14 @@ function point(e) {
     const r=canvas.getBoundingClientRect();
     return {x:e.clientX-r.left,y:e.clientY-r.top};
 }
-function updatePointerPaint(n) {
+function updatePointerPaint(n,immediate=false) {
     const k=rules(), cursor=k.cursor(!!editable(n),!!n?.textSelection,n?.interaction==='drag',!!n?.action);
     const style=cursor===2 && n?.cursor || k.bindings.cursors[cursor];
     if (canvas.style.cursor!==style) canvas.style.cursor=style;
     const id=n?.enabled!==false && (n?.hoverFill || n?.hoverInk) ? n.id : '';
     if (id===state.hover) return;
     state.hover=id;
-    draw();
+    draw(immediate);
 }
 function setCaret(n,x,y,extend=false) {
     state.arrowColumn=undefined;
@@ -604,12 +604,18 @@ function previewReader(n,p,g,immediate=false) {
     }
     return true;
 }
-// Chromium holds pointermove until a rendering opportunity. While a mouse
-// selection is captured, let the first new stop through early. The normal
-// coalesced move still supplies the latest point, including edge scrolling.
-function sampleReader(e) {
+// A raw sample may precede pointermove by a full refresh. Preview only the
+// paint here. Coalesced moves still own Foil events and edge scrolling.
+function samplePointer(e) {
+    if (!scene || e.pointerType==='touch') return;
     const g=gesture;
-    if (!g?.readerAnchor || g.pointer!==e.pointerId || g.sampled || g.readerEdge) return;
+    if (!g) {
+        if (e.buttons || phase) return;
+        pointerPosition=point(e);
+        updatePointerPaint(hit(pointerPosition.x,pointerPosition.y),true);
+        return;
+    }
+    if (!g.readerAnchor || g.pointer!==e.pointerId || g.sampled || g.readerEdge) return;
     const n=find(g.item.id), before=previewPaint;
     if (!n?.readerGeometry) return;
     const p=point(e);
@@ -684,7 +690,6 @@ function detachPointer() {
     const id=gesture?.pointer;
     gesture=undefined;
     clearTimeout(selectionTimer);
-    canvas.removeEventListener('pointerrawupdate',sampleReader);
     state.pressed='';
     if (id!=null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
 }
@@ -728,7 +733,7 @@ function contact(e) {
         case 'hover': {
             pointerPosition=p;
             const item=hit(p.x,p.y);
-            updatePointerPaint(item);
+            updatePointerPaint(item,true);
             const next=item && rules().hover(!!item.observeHover,item.interaction==='hover',!!item.paintOnlyHover)?item.id:'';
             if (hover && next!==hover) send({type:'hover',id:hover,inside:false});
             if (next && (next!==hover || item.hoverMotion))
@@ -751,10 +756,8 @@ function contact(e) {
             if (command==='read') {
                 g.readerBegin=begin;
                 g.readerAnchor=n.readerGeometry && readerHit(rules(),n,p);
-                if (g.readerAnchor) {
-                    previewReader(n,p,g);
-                    if (!touch) canvas.addEventListener('pointerrawupdate',sampleReader);
-                } else previewPaint=undefined;
+                if (g.readerAnchor) previewReader(n,p,g);
+                else previewPaint=undefined;
             }
             send(begin);break;
         }
@@ -775,6 +778,7 @@ function contact(e) {
     }
 }
 for (const type of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture']) listen(type,contact);
+listen('pointerrawupdate',samplePointer,{passive:true});
 listen('pointerleave', () => {
     pointerPosition=undefined;
     updatePointerPaint(undefined);

@@ -1,6 +1,6 @@
 # Goo semantic layout
 
-[layout.foil](layout.foil) ports `Goo.Layout` using finite binary64 arithmetic. It accepts
+[layout.foil](../goo-core/layout.foil) ports `Goo.Layout` using finite binary64 arithmetic. It accepts
 leaf-size and leaf-height callbacks, summarizes the semantic tree, allocates
 leaf/stack plans, enumerates flow candidates, memoizes `(node ID, quantized
 width)`, and emits adjacency traces. Successful results pass the existing

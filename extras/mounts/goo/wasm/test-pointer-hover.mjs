@@ -22,21 +22,24 @@ try {
     await page.evaluate(()=>{
         const canvas=document.querySelector('#gallery');
         const gl=canvas.getContext('webgl2');
-        const results=window.hoverSamples=[];
+        // A changed target can submit inside either handler, before bubbling.
         let input,entry,handler;
-        canvas.addEventListener('pointermove',e=>{input=e.timeStamp;entry=performance.now();},{capture:true});
-        canvas.addEventListener('pointermove',()=>{handler=performance.now();});
+        for(const type of ['pointerrawupdate','pointermove']) {
+            canvas.addEventListener(type,e=>{input=e;entry=performance.now();handler=undefined;},true);
+            canvas.addEventListener(type,()=>{handler=performance.now();});
+        }
         window.expectHover=(x,y,pixel)=>{
             window.hoverFrame=new Promise(resolve=>{
                 canvas.addEventListener('goobase-frame',()=>{
                     const end=performance.now();
-                    const row={frame:end-input,dispatch:entry-input,work:handler-entry};
+                    const row={source:input.type,frame:end-input.timeStamp,
+                        dispatch:entry-input.timeStamp,work:(handler??end)-entry};
                     if(pixel) {
                         const rgba=new Uint8Array(4);
                         gl.readPixels(x,canvas.height-1-Math.floor(y),1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
                         row.rgb=[...rgba].slice(0,3);
                     }
-                    results.push(row);resolve(row);
+                    resolve(row);
                 },{once:true});
             });
         };
@@ -47,17 +50,20 @@ try {
         return page.evaluate(()=>window.hoverFrame);
     };
     for(let i=0;i<6;i++) await move(targets[i%2],false);
-    const before=await page.evaluate(()=>petafab.display);
+    const counters=()=>page.evaluate(()=>({...petafab.display,frames:Number(document.querySelector('#gallery').dataset.frames)}));
+    const before=await counters();
     const rows=[];
     for(let i=0;i<samples;i++) rows.push(await move(targets[i%2],false));
     const colors=[];
     for(let i=0;i<2;i++) colors.push((await move(targets[i],true)).rgb);
     assert.ok(colors[0].every(v=>v===242),'Default hovered fill: '+colors[0]);
     assert.ok(colors[1].every(v=>v===38),'Primary hovered fill: '+colors[1]);
-    const after=await page.evaluate(()=>petafab.display);
+    const after=await counters();
+    assert.equal(after.frames-before.frames,samples+2,'Expected one submission per changed target');
     assert.equal(after.builds,before.builds,'Hover rebuilt the display list');
     assert.ok(after.reused>before.reused,'Hover did not reuse any text');
     const percentile=(key,q)=>rows.map(r=>r[key]).sort((a,b)=>a-b)[Math.ceil(q*rows.length)-1];
     const display={builds:after.builds-before.builds,labels:after.labels-before.labels,reused:after.reused-before.reused};
-    console.log(JSON.stringify({samples,preSubmitMs:{p50:percentile('frame',.5),p95:percentile('frame',.95)},dispatchWaitMs:{p50:percentile('dispatch',.5),p95:percentile('dispatch',.95)},handlerMs:{p50:percentile('work',.5),p95:percentile('work',.95)},colors,display}));
+    const raw=rows.filter(r=>r.source==='pointerrawupdate').length;
+    console.log(JSON.stringify({samples,raw,preSubmitMs:{p50:percentile('frame',.5),p95:percentile('frame',.95)},dispatchWaitMs:{p50:percentile('dispatch',.5),p95:percentile('dispatch',.95)},handlerMs:{p50:percentile('work',.5),p95:percentile('work',.95)},colors,display}));
 } finally {await browser.close();}

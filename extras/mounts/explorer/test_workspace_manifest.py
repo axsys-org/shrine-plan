@@ -17,6 +17,20 @@ class WorkspaceManifestTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_prepared_workspaces_do_not_publish_gallery_or_geometry(self):
+        for name in ('hello-grove', 'virtual-ledger'):
+            with self.subTest(mount=name):
+                names = {m.name for m in select(BAG.parents[1], [name])}
+                self.assertIn('goo-core', names)
+                self.assertFalse({'goo', 'geometry', 'goo-paint'} & names)
+
+    def test_gallery_includes_the_same_core_modules(self):
+        mounts = select(BAG.parents[1], ['goo'])
+        core = next(m for m in mounts if m.name == 'goo-core')
+        for module in ('goo_app/compile', 'goo_app/gui'):
+            self.assertTrue((core.root / core.manifest['modules'][module]).is_file())
+        self.assertIn('goo_app/catalog', mounts[-1].manifest['modules'])
+
     def bag(self, name, **options):
         folder = self.root / 'mounts' / name
         folder.mkdir(parents=True)

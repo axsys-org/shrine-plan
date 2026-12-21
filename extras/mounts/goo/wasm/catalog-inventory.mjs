@@ -1,7 +1,7 @@
-// Compare the compiled, navigable catalog with the checked-in reference inventory.
+// Compare the compiled, navigable catalog with the required Goobase routes.
 import assert from 'node:assert/strict';
 import {openGalleryRuntime} from './enki.mjs';
-import {galleryFixture,referenceCatalog} from './gallery-fixture.mjs';
+import {galleryFixture,requiredRoutes} from './gallery-fixture.mjs';
 import {createPreparedScene} from './prepared-scene.mjs';
 
 const runtime=await openGalleryRuntime(await galleryFixture(process.argv[2],null));
@@ -53,7 +53,7 @@ try {
         report.inspector={opened:slugs.length,withoutPicker};
         if(withoutPicker.length) process.exitCode=1;
     }
-    for (const [family,targets] of Object.entries(await referenceCatalog())) {
+    for (const [family,targets] of Object.entries(requiredRoutes)) {
         const mounted=slugs.filter(s=>s.startsWith(family+'/')).map(s=>s.slice(family.length+1)).sort();
         const extra=mounted.filter(s=>!targets.includes(s));
         report[family]={mounted:mounted.length-extra.length,total:targets.length,missing:targets.filter(s=>!mounted.includes(s)).sort(),extra};

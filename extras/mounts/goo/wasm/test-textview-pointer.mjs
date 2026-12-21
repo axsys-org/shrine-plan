@@ -138,7 +138,7 @@ try {
             } else {
                 const {row,span}=await lineWith('简体中文');
                 await verify('UTF-8 link',position(doc,row,span,-1),position(doc,row,span,0),'简体中文');
-                const {row:linkRow,span:link}=await lineWith('https://gp');
+                const {row:linkRow,span:link}=await lineWith('https://github.com/axsys-org');
                 await verify('rich link',position(doc,linkRow,link,-1),position(doc,linkRow,link,1),null,true);
             }
             const pair=rows.find((n,i)=>n.stops.length>6 && rows[i+1]?.stops.length>6 &&

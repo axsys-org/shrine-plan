@@ -55,7 +55,7 @@ for name,fs in messages.items():
         elif mode=='optional':lines+=['    = '+k+'=maybe[maybe['+base(t)+']]', f'        ? (equal {raw} jnull) (./some .none)', f'        < held ({func} {raw})','        | ./some (./some held)','    < '+k+' '+k]
         else:lines+=['    = '+k+'=maybe[row['+base(t)+']]', f'        < values (goo_wire/array {raw})',f'        < items (values.stream.traverse_maybe({func}))','        | ./some items.row','    < '+k+' '+k]
     lines+=['    | ./some (goo_wire/'+n+' '+' '.join(snake(k) for _,_,k,_ in fs)+')']
-(ROOT.parent/'wire.foil').write_text('\n'.join(lines)+'\n'+(ROOT/'pail_adapter.foil.inc').read_text())
+(ROOT.parents[1]/'goo-core'/'wire.foil').write_text('\n'.join(lines)+'\n'+(ROOT/'pail_adapter.foil.inc').read_text())
 # Rust descriptors are interpreted by a serde Deserializer into existing typed
 # models. Unlike serde_json::Value this does not allocate a second response tree.
 r=['// Generated from goo.proto by protocol/generate.py.','use super::{Field, Kind, Mode, Schema};']

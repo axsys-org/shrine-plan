@@ -302,6 +302,15 @@ try {
     assert.ok(pin_retained()>0 && pin_reused()>200);
     assert.deepEqual(second.items.find(n=>n.id==='cal/single/focus').keys,keys);
     assert.deepEqual(second.display,bytes);
+    // Keep the two most recent sizes, even on the same side of the breakpoint.
+    const adjacent={...size,width:size.width+1};
+    const adjacentBytes=app.prepare(adjacent).display.slice();
+    assert.deepEqual(app.prepare(size).display,bytes);
+    assert.equal(app.dependencies('projection').path,'reused');
+    app.prepare({...size,height:size.height+1});
+    assert.deepEqual(app.prepare(adjacent).display,adjacentBytes);
+    assert.notEqual(app.dependencies('projection').path,'reused');
+    assert.deepEqual(app.prepare(size).display,bytes);
     // Returning across the sidebar restores the other layout and its
     // display spans. Editing either layout invalidates both snapshots.
     const narrow={width:709,height:720};

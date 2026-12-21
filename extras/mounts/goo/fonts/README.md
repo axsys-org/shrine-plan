@@ -1,6 +1,6 @@
 # Font resources
 
-[The font set](../font_set.foil) defines primary face order and fallback
+[The font set](../../goo-core/font_set.foil) defines primary face order and fallback
 priority. Primary metrics come from the pinned Mash profile for printable
 ASCII. The originals are [Inter](https://github.com/google/fonts/tree/main/ofl/inter)
 and [Roboto Mono](https://github.com/google/fonts/tree/main/ofl/robotomono).

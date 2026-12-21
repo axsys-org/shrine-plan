@@ -210,7 +210,7 @@ preparations. The report covers the last Foil computation. Uninstrumented
 pages and full projections have no mounted dependencies. Use
 `surface/dependencies` for discovery before requesting an individual slot.
 
-The [shared paint programs](../goo/README.md#retain-a-component-in-foil)
+The [shared paint programs](../goo/RETENTION.md#retain-a-component-in-foil)
 also expose measured edges, clipped rows and conditional reads. In
 `base/dialog`, inspect the editor closed, open it and type a name, then
 press Escape. While closed, the editor only reads the open flag. With

@@ -6,14 +6,13 @@ from check_virtual_pane import CROP, Seat, crop, edit, open_pane, stable_change
 from headless_wayland import measure_capture, private_seat, wait_for
 
 
-def trace_page(args, env, out, host, start):
+def trace_page(args, env, out, start):
     env = dict(env, PETAFAB_PRESENT_LIBRARY=str(args.presentation_library.resolve(strict=True)),
                PETAFAB_PAGE_TRACE=str(out / 'native.jsonl'), PETAFAB_PRESENT_TRACE=str(out / 'present.jsonl'))
-    if host == 'petafab':
-        env['PETAFAB_PAGE_REPORT'] = str(out / 'worker.jsonl')
+    env['PETAFAB_PAGE_REPORT'] = str(out / 'worker.jsonl')
     seat = Seat(env, args.probe)
-    with open_pane(args, seat, out, host, 100000, start) as process:
-        before = crop(out / (host + '-initial.png'), CROP)
+    with open_pane(args, seat, out, 100000, start) as process:
+        before = crop(out / 'petafab-initial.png', CROP)
         edit(seat)
 
         def painted_draft():
@@ -25,12 +24,10 @@ def trace_page(args, env, out, host, start):
         probe_env = dict(seat.env, PETAFAB_PROBE_TRACE=str(out / 'probe.jsonl'))
         name, mode = (('input-present.json', '--page-present-only') if args.present_only
                       else ('capture.json', '--page-forward'))
-        if getattr(args, 'paced_240', False):
+        if args.paced_240:
             name, mode = 'paced.json', '--page-paced-240'
         measure_capture(probe_env, 'swaymsg', args.probe, (16, 16, 140, 220), args.steps, 1,
                         out / name, mode)
-        if getattr(args, 'kit_smoke', False):
-            seat.shot(out / 'final.png')
 
 
 def main():
@@ -56,7 +53,7 @@ def main():
     args.local_pin = True
     with private_seat('sway', 'swaymsg', 240, args.out / 'compositor.log',
                       compositor_library=args.compositor_library, wlroots_library=args.wlroots_library) as env:
-        trace_page(args, env, args.out, 'petafab', args.start_index)
+        trace_page(args, env, args.out, args.start_index)
 
 
 if __name__ == '__main__':

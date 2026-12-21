@@ -1,4 +1,8 @@
+import hashlib
+import os
+import runpy
 import subprocess
+import tempfile
 import sys
 import json
 import urllib.request
@@ -6,18 +10,59 @@ import urllib.parse
 from pathlib import Path
 
 
-def prepare(root, work, check, cleanup, context):
-    root = root.resolve()
+def bundle(root, checkout, output):
     subprocess.run([sys.executable, str(root.parent / 'goo/scripts/sync-mash-profile.py'), '--check'], check=True)
-    # --profile keeps a garbage-collector root for the node toolchain and the workspace in the checkout, so a
-    # nix-collect-garbage between boots does not turn a seconds-long resume into a rebuild of the bundle
-    checkout = root.parent.parent.parent
-    (checkout / '.check').mkdir(exist_ok=True)
     develop = ['nix', '--extra-experimental-features', 'nix-command flakes', 'develop', '--no-update-lock-file',
                '--profile', str(checkout / '.check/explorer-env'), f'path:{root.parent.parent}#debugger', '--command']
-    # The bundles are built beside their sources: the world reads this folder where it is.
-    subprocess.run(develop + ['node', str(root / 'build-topoi.mjs'), str(root)], check=True)
-    subprocess.run(develop + ['node', str(root / 'build-patch.mjs'), str(root)], check=True)
+    for script in ('build-topoi.mjs', 'build-patch.mjs'):
+        subprocess.run(develop + ['node', str(root / script), str(output)], check=True)
+
+
+def bundle_key(root):
+    extras = root.parent.parent
+    goo = root.parent / 'goo'
+    core = root.parent / 'goo-core'
+    inputs = [extras / 'flake.nix', extras / 'flake.lock', root / 'build-topoi.mjs',
+              root / 'build-patch.mjs', root / 'patch-preview.mjs',
+              goo / 'scripts/sync-mash-profile.py', goo / 'scripts/generate-fonts.py',
+              core / 'fonts.foil', core / 'profile.foil', *sorted((goo / 'profile').rglob('*'))]
+    digest = hashlib.sha256()
+    for path in inputs:
+        if path.is_file():
+            digest.update(os.fsencode(path.relative_to(extras)) + b'\0')
+            if path.is_symlink():
+                digest.update(os.fsencode(path.resolve()) + b'\0')
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    # A copy with identical bytes would still break the browser profile contract.
+    runpy.run_path(str(goo / 'scripts/sync-mash-profile.py'))['check_browser_profile_links']()
+    return digest.hexdigest()
+
+
+def prepare(root, work, check, cleanup, context):
+    # Eden reads the actual folder. Verify the outputs as well as the inputs
+    # so deleted assets or a local Mash build cannot masquerade as a hit.
+    checkout = root.parents[2]
+    stamp = checkout / '.check/explorer-assets.json'
+    stamp.parent.mkdir(exist_ok=True)
+    local = os.environ.get('GOO_PATCH_MASH_ROOT')
+    names = ('goo-topoi-components.js', 'goo-topoi-components.css', 'goo-patch-components.js')
+    def outputs(folder):
+        return [hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in names]
+    key = bundle_key(root)
+    if not local and stamp.is_file() and all((root / n).is_file() for n in names):
+        if stamp.read_text() == json.dumps([key, outputs(root)]):
+            return root, []
+    with tempfile.TemporaryDirectory(dir=stamp.parent) as temp:
+        built = Path(temp)
+        bundle(root, checkout, built)
+        if bundle_key(root) != key:
+            raise ValueError('Explorer inputs changed during bundling. Retry startup.')
+        receipt = built / 'receipt'
+        receipt.write_text(json.dumps([key, outputs(built)]))
+        for name in names:
+            (built / name).replace(root / name)
+        if not local:
+            receipt.replace(stamp)
     return root, []
 
 

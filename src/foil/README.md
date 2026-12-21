@@ -138,7 +138,7 @@ retains the result and scope across calls to `derived/refresh_from`.
 Calling `run` alone still evaluates the original function. Start a fresh
 scope if the definition or its captured inputs change. See the
 [standalone test](tests/derived.foil) for subscription changes and the
-[Goo implementation](../../extras/mounts/goo/README.md#observe-a-pure-record-computation)
+[Goo implementation](../../extras/mounts/goo/RETENTION.md#observe-a-pure-record-computation)
 for a mounted consumer. Explicit typed projections remain available
 through `derived/field/via`.
 

@@ -26,7 +26,7 @@ s+='''    ]
       match !(!(equal[goo/slot] left rule.left) || !(equal[goo/slot] right rule.right))
     | _ i.inc (? match (./some rule) found)
 '''
-p=root/'rules.foil'
+p=root.parent/'goo-core'/'rules.foil'
 if '--check' in sys.argv:
     if p.read_text()!=s:raise SystemExit('generated rule table is stale')
 else:p.write_text(s)

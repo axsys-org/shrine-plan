@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from compare_input_trials import HOSTS, compare, p95_ms
+from report_input_trials import summarize, distribution
 
 
 def pool(directory, by_depth):
@@ -27,7 +27,7 @@ def pool(directory, by_depth):
         if names != [f'trial-{i+1}' for i in range(len(names))] or not names:
             raise ValueError(f'Invalid trials for {count}')
         require_same('trials', names)
-        samples = {host: {w: [[] for _ in names] for w in workloads} for host in HOSTS}
+        samples = {w: [[] for _ in names] for w in workloads}
 
         for depth in depths:
             folders = [directory / count_key / depth / name for name in names]
@@ -37,13 +37,11 @@ def pool(directory, by_depth):
             for workload, actions, capture in (('revisited', ('down', 'up'), 'capture'),
                                                 ('firstVisit', ('forward',), 'forward')):
                 summary = groups[depth][workload]
-                if summary != compare(folders, actions, capture):
+                if summary != summarize(folders, actions, capture):
                     raise ValueError(f'{count}/{depth}/{workload}: raw captures disagree with validated summary')
                 for key in ('endpoint', 'output', 'fullscreen_rect', 'drm_devices', 'vk_driver_files'):
                     require_same(key, summary[key])
-                region = summary['capture_regions']['petafab']
-                if region != summary['capture_regions']['gpui-kit']:
-                    raise ValueError(f'{count}/{depth}: two different capture regions')
+                region = summary['region']
                 require_same(workload + '_region', region)
                 if workload == 'revisited':
                     require_same('pairs_per_depth_trial', summary['pairs_per_trial'])
@@ -54,26 +52,15 @@ def pool(directory, by_depth):
                     if summary['steps_per_trial'] != min(16, (count - start) // 5 - 2):
                         raise ValueError(f'{count}/{depth}: incomplete forward walk')
                 for trial, folder in enumerate(folders):
-                    for host in HOSTS:
-                        raw = json.loads((folder / f'{host}-{capture}.json').read_text())
-                        for action in actions:
-                            values = raw[action]['samples_us']
-                            dest = samples[host]
-                            if action == 'forward':
-                                dest['firstVisit'][trial].extend(values[:fresh_steps])
-                            else:
-                                dest[action][trial].extend(values)
-                                dest['revisited'][trial].extend(values)
-        results[count_key] = {}
-        for host in HOSTS:
-            result = {}
-            for workload in workloads:
-                trials = samples[host][workload]
-                all_samples = [sample for trial in trials for sample in trial]
-                result[workload] = dict(samples=len(all_samples), pooled_p95_ms=p95_ms(all_samples),
-                                        trial_p95_ms=[p95_ms(trial) for trial in trials])
-            results[count_key][host] = result
-
+                    raw = json.loads((folder / f'petafab-{capture}.json').read_text())
+                    for action in actions:
+                        values = raw[action]['samples_us']
+                        if action == 'forward':
+                            samples['firstVisit'][trial].extend(values[:fresh_steps])
+                        else:
+                            samples[action][trial].extend(values)
+                            samples['revisited'][trial].extend(values)
+        results[count_key] = {workload: distribution(samples[workload]) for workload in workloads}
     if common['output'] != dict(width=640, height=760, refresh=240000):
         raise ValueError('Expected the 640×760 240 Hz headless output')
     if any(o is not None for o in origins):
@@ -86,7 +73,7 @@ def pool(directory, by_depth):
                                      bootstrapRequests=sum(len(o['bootstrap']) for o in origins),
                                      scrollRequests=0, recipePin=pins.pop())
     return dict(setup=common,
-                fixture=dict(source='virtual-ledger', reference='GPUI Kit v_virtual_list', row_pitch_px=48,
+                fixture=dict(source='virtual-ledger', row_pitch_px=48,
                              viewport_height_px=240, start_indices=['0', 'count // 2'], rows_per_page=5,
                              fresh_forward_steps_per_depth_trial=fresh_steps,
                              quantile='nearest rank of raw samples, then convert microseconds to milliseconds'),
@@ -102,6 +89,6 @@ def save(directory, by_depth):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('directory', type=Path, help='completed sweep containing comparison.json and raw trials')
+    parser.add_argument('directory', type=Path, help='completed sweep containing timings.json and raw trials')
     directory = parser.parse_args().directory
-    print(save(directory, json.loads((directory / 'comparison.json').read_text())))
+    print(save(directory, json.loads((directory / 'timings.json').read_text())))
