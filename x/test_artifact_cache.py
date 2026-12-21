@@ -30,7 +30,7 @@ def inputs(source, template, wisp):
     namespace = hashlib.sha256(b'foil-test-snapshot/v2-incremental\0')
     namespace.update((template / 'ready').read_bytes())
     namespace.update(Path(__file__).read_bytes())
-    closure = runner.reaver_closure(['foil-test-cache', 'foil-test-runner', 'plangrm'], source)
+    closure = runner.reaver_closure(['foil-test-cache', 'foil-test-runner'], source)
     for path in sorted(source.rglob('*')):
         if not path.is_file():
             continue
@@ -92,9 +92,11 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 import test_phase_profile as timing
                 lines += ['(#bind test_measure (#module test-measure))',
                           timing.mark('begin', 'runtime.group', 'preparation')]
+            tier = os.environ.get('X_CHECK_TIER', '')
+            if tier and not re.fullmatch(r'P[1-6]', tier):
+                raise ValueError('X_CHECK_TIER must be P1..P6')
             if not previous:
-                loads = ['(#bind fixture_tier (#module plangrm))',
-                         '(#bind fixture_std (#module std))', '(#import fixture_std)',
+                loads = ['(#bind fixture_std (#module std))', '(#import fixture_std)',
                          '(#bind fixture_builder (#module foil-test-cache))',
                          '(#bind runner (#module foil-test-runner))',
                          '(define fixture_cache (Pin fixture_builder:empty-images))']
@@ -103,9 +105,11 @@ def prepare(wisp, template, source, targets, destination, timeout, phase_timings
                 lines.extend(loads)
                 if phase_timings:
                     lines.append(timing.mark('end', 'module.load', 'fixture-adapter'))
-            # Wisp resets the active PLAN compiler to the boot tier on snapshot open;
-            # reinstall the already-loaded P6 optimizer on every session (~1ms).
-            lines.append('(Install fixture_tier:compileP6)')
+            if tier:
+                # Wisp resets the active PLAN compiler to the boot tier on snapshot open;
+                # reinstall the requested optimizer tier on every session.
+                lines.extend(['(#bind fixture_tier (#module plangrm))',
+                              f'(Install fixture_tier:compile{tier})'])
             row = lambda names: '[' + ' '.join(runner.rvr_string(n) for n in names) + ']'
             lines.append('(define fixture_cache (Pin (fixture_builder:sync (Unpin fixture_cache) '
                          + row(targets) + ')))')
