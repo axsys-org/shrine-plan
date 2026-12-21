@@ -233,7 +233,7 @@ def copy_snapshot(source, dest):
     os.chmod(dst, 0o644)
 
 
-EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap']
+EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch']
 LIBRARY_SYSTEM_ROOTS = ['sys/slots', 'sys/types', 'sys/shrine']
 LIBRARY_KERNEL = ['stdlib/runtime']
 NIX_ARENA_ENV = {

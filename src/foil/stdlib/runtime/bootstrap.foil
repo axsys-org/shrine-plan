@@ -8,6 +8,7 @@
 -* '/stdlib/runtime/grove/workbench
 -* '/stdlib/runtime/http_foot
 -* '/stdlib/runtime/source_mount
+-* '/stdlib/runtime/tape
 
  ' Typed mount orchestration behind a narrow Reaver compiler_port.
  + bootstrap
@@ -17,6 +18,7 @@
    + compiler_port
      @ mount_ports=source_mount/ports
        draft_ports=change_workbench/ports
+       publish_tapes={\ namespace ^ namespace}
        slots=row[path]
        inspect={\ pin[any] path ^ maybe[{* str str}]}
        evaluate={\ maybe[pin[any]] str ^ either[str pail]}
@@ -28,6 +30,15 @@
      \ self=iota name=str
      ^ path
      [self 'io 'fs (source_mount/mount_key name)]
+
+   + tape_files
+     \ home=path state=namespace
+     ^ row[{* str nat}]
+     ? (source_mount/current home state)
+       > {./some ref=_}
+         > {./some tree=_} (tape/read ref state) (source_mount/snapshot home state)
+         | tape/files tree
+       > ./none (source_mount/snapshot home state)
 
    + manifest_routes
      ' Parse declared HTTP route prefixes directly from mount.json.
@@ -60,12 +71,12 @@
      | mounts.fold http_foot/empty
      \ cfg=http_foot/config m=:/mount_unit
      = home     | :/mount_home state.self m.name
-       snap     | source_mount/snapshot home state
+       files    | :/tape_files home state
        declared | :/manifest_routes m.manifest
        fail     (\ ignored=nat
                   error(pails/t(str/cat_all(["Undeclared mount routes: "
                                              m.name]))))
-     ? (http_fn m.name snap state)
+     ? (http_fn m.name files state)
        > ./none
          ; (? (gt declared.len 0) (fail 0) 0)
          cfg
@@ -77,10 +88,19 @@
    + install_compiler_hand
      \ port=:/compiler_port homes=row[path] state=namespace
      ^ either[iota namespace]
-     = watch   (\ st=namespace grove_draft/dependencies(homes st))
-       publish (\ st=namespace
-                 grove_draft/reconcile(port.draft_ports
-                   source_mount/reconcile(port.mount_ports homes st)))
+     = watch
+         \ st=namespace
+         ^ row[dep]
+         = empty row[path]/empty
+         (tape/watch st).weld(
+           (source_mount/watch homes).weld(
+             grove_draft/dependencies(empty st)))
+       publish
+         \ st=namespace
+         ^ namespace
+         = synced | source_mount/reconcile port.mount_ports homes st
+           taped  | port..publish_tapes(synced)
+         | grove_draft/reconcile port.draft_ports taped
      | publication_hand/install 'compiler watch publish state
 
    + err_any
@@ -89,7 +109,8 @@
      res.map_err(\ why=iota pails/q(why))
 
    + converge_mounts
-     ' Deterministic mount convergence shared by fresh boot and reload.
+     ' Deterministic mount convergence shared by fresh boot, resume,
+     ' and core reload.
      \ port=:/compiler_port mounts=row[:/mount_unit]
        reader={\ str ^ either[str row[fs_read/file]]}
        reload=bool initial=namespace
@@ -100,31 +121,54 @@
            | :/err_any (grove_install/change comp_hand ./cull initial)
          | ./ok initial
      < st0=_ cull_step
-     = preexisting
+     = svc_step=either[any namespace]
+         ? (or reload (compiler_services/get st0).is_none)
+           | :/err_any
+             (compiler_services/install port.slots port.inspect port.evaluate
+               st0)
+         | ./ok st0
+     < st1=_ svc_step
+     = homes mounts.map(\ m=:/mount_unit :/mount_home(st1.self m.name))
+       preexisting
          | mounts.sift
          \ m=:/mount_unit
-         ? (source_mount/is_registered (:/mount_home st0.self m.name) st0)
+         ? (source_mount/is_registered (:/mount_home st1.self m.name) st1)
            (./some m.name) ./none
-       registered
-         | mounts.fold st0
+       touched=row[:/mount_unit]
+         | mounts.keep
+         \ m=:/mount_unit
+         = home | :/mount_home st1.self m.name
+         ? reload ./true
+         ? (not (source_mount/is_registered home st1)) ./true
+         | not (equal[str] (source_mount/manifest home st1) m.manifest)
+       stated
+         | mounts.fold st1
          \ st=namespace m=:/mount_unit
+         ^ namespace
          = home | :/mount_home st.self m.name
-         ? (source_mount/is_registered home st) st
-         | source_mount/register m.name m.folder m.manifest st
-       loaded
-         | mounts.fold registered
+         ? (not (source_mount/is_registered home st))
+           | source_mount/register m.name m.folder m.manifest st
+         ? (equal[str] (source_mount/manifest home st) m.manifest) st
+         | source_mount/restate m.name m.manifest st
+       bind_step=either[any namespace]
+         ? (and (not reload) (gt touched.len 0))
+           | :/err_any (:/install_compiler_hand port homes stated)
+         | ./ok stated
+     < bound=_ bind_step
+     = loaded
+         | touched.fold bound
          \ st=namespace m=:/mount_unit
-         = home      | :/mount_home st.self m.name
-           scanned   | source_mount/scan reader home st
-           published | source_mount/reconcile_one_with port.mount_ports
-                       reload home scanned
+         ^ namespace
+         = home    | :/mount_home st.self m.name
+           scanned | source_mount/scan reader home st
+           published
+             ? reload
+               | source_mount/reconcile_one_with port.mount_ports ./true home
+                 scanned
+             scanned
          | source_mount/require_ready [home] published
-     < capable=_
-       | :/err_any
-         (compiler_services/install port.slots port.inspect port.evaluate
-           loaded)
      < activated=_
-       | mounts.fold_ok capable
+       | touched.fold_ok loaded
        \ st=namespace m=:/mount_unit
        ^ either[any namespace]
        = home    | :/mount_home st.self m.name
@@ -136,10 +180,12 @@
        < next=_ step
        | ./ok (source_mount/mark_activated home next)
      < installed=_
-       | mounts.fold_ok activated
+       | touched.fold_ok activated
        \ st=namespace m=:/mount_unit
        ^ either[any namespace]
        | port..install(m.name (:/mount_home st.self m.name) st)
-     = homes   mounts.map(\ m=:/mount_unit :/mount_home(installed.self m.name))
-       drafted | grove_draft/reconcile port.draft_ports installed
-     | :/err_any (:/install_compiler_hand port homes drafted)
+     ? (or (gt touched.len 0) (not (publication_hand/registered comp_hand installed)))
+       = taped   | port..publish_tapes(installed)
+         drafted | grove_draft/reconcile port.draft_ports taped
+       | :/err_any (:/install_compiler_hand port homes drafted)
+     | ./ok installed

@@ -907,53 +907,30 @@
        h_ent
          | json_mod/json/arr
            [(:/j_s "http_out") (:/j_strs ["svc=secret@https://ok.test/"])]
-       h_json  | json_mod/show (json_mod/json/arr [h_ent])
-       env4    | eden/host_env_from_args ["41234" "tok-abc" h_json "9191"]
-       env3    | eden/host_env_from_args ["41234" "tok-abc" ""]
-       creds   | eden/http_out_creds env4.hosts
+       g_one   | eden/mount_argument h_ent
+       creds   | eden/http_out_creds [(* g_one.name g_one.args)]
        io_http | :/peek_rec [s 'io 'http] b_ns
-       build_rt
-         \ st=namespace
-         ^ http_foot/config
-         ? (not (sovereign_peek_value [s 'app 'dyn] st).fil.is_some)
-           http_foot/empty
-         = rt
-             \ req=http_foot/request now=nat
-             ^ http_foot/action
-             | ./reply (http_driver/response 200 "ok")
-         | http_foot/add_routes [(http_foot/route "/dyn" rt)]
-           http_foot/empty
-       boot0   | eden/startup row[eden/service]/empty row[path]/empty
-       no_set  (\ ignored=nat ^ nat 0)
-       root0
-         | eden/world_root helm/local_access build_rt no_set boot0 b_ns
-       cfg0    | root0..build_http(root0.state)
-       w_on    | writ/make (myth/sing '/on (pails/b ./true))
-       b_ns2
-         | :/ok_ns "p2/dyn" (grove_install/change [s 'app 'dyn] w_on b_ns)
-       root1   root0.set_state(b_ns2)
-       cfg1    | root1..build_http(root1.state)
+       reg_ns  | source_mount/register "demo" "mounts/demo" "{}" b_ns
+       held    | eden/held reg_ns
+       reconn  | eden_store/reconnect 9191 b_ns
      *
-       | testing/nat "host_env_from_args parses scan_port" 41234
-         env4.scan_port
-       | testing/text "host_env_from_args parses scan_token" "tok-abc"
-         env4.scan_token
-       | testing/nat "host_env_from_args parses http_port (arg 3)" 9191
-         env4.http_port
-       | testing/nat
-         "host_env_from_args defaults missing http_port to 0" 0
-         env3.http_port
-       | testing/nat "host_env_from_args feeds http_out_creds" 1 creds.len
-       | testing/nat "http_foot/listen_port honors host_env override"
-         9191 (http_foot/listen_port 9191 io_http)
+       | testing/text "eden/mount_argument parses mount name" "http_out"
+         g_one.name
+       | testing/nat "eden/mount_argument parses host args" 1 g_one.args.len
+       | testing/nat "eden/grant feeds http_out_creds" 1 creds.len
+       | testing/nat "eden/listener_port reads /io/http /port" 8080
+         (eden/listener_port b_ns)
+       | testing/nat "eden_store/reconnect updates /io/http /port" 9191
+         (eden/listener_port reconn)
+       | testing/nat "http_foot/listen_port honors override" 9191
+         (http_foot/listen_port 9191 io_http)
        | testing/nat "http_foot/listen_port falls back to /io/http /port"
          8080 (http_foot/listen_port 0 io_http)
-       | testing/nat
-         "world_root build_http sees 0 routes before state update" 0
-         cfg0.routes.len
-       | testing/nat
-         "world_root build_http derives new route from updated state" 1
-         cfg1.routes.len
+       | testing/nat "eden/held derives registered mounts from /io/fs" 1
+         held.len
+       | testing/text "eden/held returns mount name" "demo" held.at(0)
+       | testing/text "eden/phase writes /phase slot" "ready"
+         (eden/phase "ready").txt_at('/phase)
 
    + bootstrap_phase4_5_checks
      \ ignored=unit
@@ -962,6 +939,10 @@
        b_ns   | :/boot_ns 0
        m_str
          | :/j_manifest "app" [(json_mod/jkv "routes" (:/j_strs ["/app"]))]
+       m_str2
+         | :/j_manifest "app"
+           [(json_mod/jkv "routes" (:/j_strs ["/app"]))
+            (json_mod/jkv "description" (:/j_s "updated"))]
        rts    | bootstrap/manifest_routes m_str
        rt_ok
          \ req=http_foot/request now=nat
@@ -974,7 +955,9 @@
              | http_foot/add_routes [(http_foot/route "/app" rt_ok)]
                http_foot/empty
          | ./some cfg
+       dup_rts | [(http_foot/route "/app" rt_ok) (http_foot/route "/app" rt_ok)]
        mu     | bootstrap/mount_unit "app" "/tmp/app" m_str
+       mu2    | bootstrap/mount_unit "app" "/tmp/app" m_str2
        cfg    | bootstrap/build_http_with http_fn [mu] b_ns
        pub_fn
          \ h=path st=namespace
@@ -995,38 +978,39 @@
          ^ either[grove_backend/diagnostic change_workbench/compiled]
          | ./ok (change_workbench/compiled st row[path]/empty)
        d_pts  | change_workbench/ports d_bld
+       no_tp  (\ st=namespace ^ namespace st)
        insp   (\ img=pin[any] p=path ^ maybe[{* str str}] ./none)
        ev
          \ img=maybe[pin[any]] txt=str
          ^ either[str pail]
          | ./err "no"
        cport
-         | bootstrap/compiler_port m_pts d_pts [[s 'compiler 'artifact]]
-           insp ev act_fn ins_fn http_fn
+         | bootstrap/compiler_port m_pts d_pts no_tp
+           [[s 'compiler 'artifact]] insp ev act_fn ins_fn http_fn
        rd
          \ folder=str
          ^ either[str row[fs_read/file]]
          | ./ok [(fs_read/file "mount.json" (bar/from_str m_str))]
+       rd2
+         \ folder=str
+         ^ either[str row[fs_read/file]]
+         | ./ok [(fs_read/file "mount.json" (bar/from_str m_str2))]
        c1_res | bootstrap/converge_mounts cport [mu] rd ./false b_ns
        c1_ns
          > {./ok ns=_} c1_res b_ns
+         ns
+       c_noop | bootstrap/converge_mounts cport [mu] rd ./false c1_ns
+       noop_ns
+         > {./ok ns=_} c_noop c1_ns
+         ns
+       c_chg  | bootstrap/converge_mounts cport [mu2] rd2 ./false c1_ns
+       chg_ns
+         > {./ok ns=_} c_chg c1_ns
          ns
        c2_res | bootstrap/converge_mounts cport [mu] rd ./true c1_ns
        c2_ns
          > {./ok ns=_} c2_res c1_ns
          ns
-       j_ent  | json_mod/json/arr [(:/j_s "http_out") (:/j_strs ["k=v"])]
-       j_doc
-         | json_mod/json/obj
-           [(json_mod/jkv "scan_port" (:/j_n 51234))
-            (json_mod/jkv "scan_token" (:/j_s "tok-z"))
-            (json_mod/jkv "http_port" (:/j_n 8188))
-            (json_mod/jkv "checkpoint_token" (:/j_s "chk-9"))
-            (json_mod/jkv "status_path" (:/j_s ".eden-status.json"))
-            (json_mod/jkv "hosts" (json_mod/json/arr [j_ent]))]
-       j_env  | eden/host_env_from_json (json_mod/show j_doc)
-       j_def  | eden/host_env 0 "" 0 row[{* str row[str]}]/empty "" ""
-       je     j_env.fall(j_def)
        ch_p=path [s 'compiler 'hands 'compiler]
        has_ch (sovereign_peek_value ch_p c2_ns).fil.is_some
      *
@@ -1035,6 +1019,9 @@
        | testing/nat
          "bootstrap/build_http_with validates and builds routes" 1
          cfg.routes.len
+       | testing/false
+         "bootstrap/routes_declared rejects duplicate prefixes"
+         (bootstrap/routes_declared ["/app" "/other"] dup_rts)
        | testing/true "bootstrap/converge_mounts fresh boot succeeds"
          c1_res.is_ok
        | testing/nat "fresh converge publishes mount once" 1
@@ -1043,6 +1030,13 @@
          (:/peek_n [s 'app 'act] '/n c1_ns)
        | testing/nat "fresh converge installs mount once" 1
          (:/peek_n [s 'app 'ins] '/n c1_ns)
+       | testing/true "unchanged resume converge is a no-op"
+         (equal noop_ns c1_ns)
+       | testing/true "changed manifest restates and republishes without re-activating"
+         (and c_chg.is_ok
+           (and (eq 2 (:/peek_n [s 'app 'pub] '/n chg_ns))
+             (and (eq 1 (:/peek_n [s 'app 'act] '/n chg_ns))
+               (eq 2 (:/peek_n [s 'app 'ins] '/n chg_ns)))))
        | testing/true "bootstrap/converge_mounts reload succeeds"
          c2_res.is_ok
        | testing/nat "reload converge forces republish (2)" 2
@@ -1053,15 +1047,6 @@
          (:/peek_n [s 'app 'ins] '/n c2_ns)
        | testing/true "converge installs compiler publication hand"
          has_ch
-       | testing/true "eden/host_env_from_json parses launch json"
-         j_env.is_some
-       | testing/nat "host_env_from_json scan_port" 51234 je.scan_port
-       | testing/nat "host_env_from_json http_port" 8188 je.http_port
-       | testing/text "host_env_from_json checkpoint_token" "chk-9"
-         je.checkpoint_token
-       | testing/text "host_env_from_json status_path"
-         ".eden-status.json" je.status_path
-       | testing/nat "host_env_from_json hosts count" 1 je.hosts.len
 
  + tests
    ^ row[testing/case]
@@ -1086,10 +1071,10 @@
           "activated marker, core_feet"])
        hand_reform_tests/bootstrap_phase1_checks
      | testing/case
-       "Bootstrap phase 2: world_root, host_env, dynamic routes & port override"
+       "Bootstrap phase 2: eden/grant, namespace port & held mounts"
        hand_reform_tests/bootstrap_phase2_checks
      | testing/case
        (str/cat_all
          ["Bootstrap phases 4-5: Foil bootstrap/converge_mounts, "
-          "CompilerPort & launch json"])
+          "CompilerPort & tape-backed routes"])
        hand_reform_tests/bootstrap_phase4_5_checks
