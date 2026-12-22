@@ -1,0 +1,317 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/goo/vocabulary
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/runtime
+
+ ' Gate 3 Provenance, Multi-Occurrence State Isolation, and Context-Checked Quick-Fixes:
+ ' - Preserves @pane declarations & #select ports across lift/emit.
+ ' - Distinguishes pane list, follow detail, bounded repeat, and finite widget window.
+ ' - Navigates row edits on list/follow to their slot-selected item definition instead
+ '   of injecting illegal explicit bodies.
+ ' - Isolates transient drafts & focus per OccurrenceId across multiple occurrences of
+ '   one shared template definition.
+ ' - Verifies every candidate QuickFix against the enclosing parent context via
+ '   figma_layout/place_tree before offering it.
+
+ + figma_provenance
+   ' --- Occurrence Kind & List/Follow Provenance ---
+
+   + occ_kind
+     & figma_provenance/occ_kind/static_node
+       figma_provenance/occ_kind/pane_list
+       figma_provenance/occ_kind/follow_detail
+       figma_provenance/occ_kind/bounded_repeat
+       figma_provenance/occ_kind/widget_window
+     + static_node
+       @
+     + pane_list
+       @
+     + follow_detail
+       @
+     + bounded_repeat
+       @
+     + widget_window
+       @
+
+   + classify_goo_kind
+     \ ctor=str
+     ^ figma_provenance/occ_kind
+     ? (or (equal ctor "list") (or (equal ctor "list_tree") (equal ctor "diagram_tree")))
+       | (figma_provenance/occ_kind/pane_list)
+     ? (equal ctor "follow") (figma_provenance/occ_kind/follow_detail)
+     ? (or (equal ctor "repeat") (equal ctor "chain")) (figma_provenance/occ_kind/bounded_repeat)
+     (figma_provenance/occ_kind/static_node)
+
+   + slot_def_entry
+     @ slot=path def_id=str root_node_id=str
+
+   + row_provenance
+     @ occ_id=figma_runtime/occurrence_id
+       kind=figma_provenance/occ_kind
+       container_def=str
+       container_node=str
+       item_slot=path
+       member_key=str
+
+   + edit_target
+     & figma_provenance/edit_target/direct_node
+       figma_provenance/edit_target/navigate_to_def
+       figma_provenance/edit_target/rejected
+     + direct_node
+       @ auth_id=figma_runtime/authoring_id
+     + navigate_to_def
+       @ def_id=str node_id=str via_slot=path
+     + rejected
+       @ reason=str
+
+   + find_slot_def
+     \ reg=row[figma_provenance/slot_def_entry] slot=path
+     ^ maybe[figma_provenance/slot_def_entry]
+     % i=nat 0
+     ^ maybe[figma_provenance/slot_def_entry]
+     ? (ge i reg.len) ./none
+     ? (equal[path] reg.at(i).slot slot) (./some reg.at(i))
+     | _ i.inc
+
+   + resolve_row_edit_target
+     ' Editing a rendered row of list/follow navigates to its slot-selected item
+     ' definition instead of injecting an illegal explicit body into list/follow.
+     \ prov=figma_provenance/row_provenance reg=row[figma_provenance/slot_def_entry]
+     ^ figma_provenance/edit_target
+     ? prov.kind
+       > figma_provenance/occ_kind/pane_list
+         ? (figma_provenance/find_slot_def reg prov.item_slot)
+           > {./some se=_} (figma_provenance/edit_target/navigate_to_def se.def_id se.root_node_id prov.item_slot)
+           > ./none        (figma_provenance/edit_target/rejected "No item definition registered for list slot")
+       > figma_provenance/occ_kind/follow_detail
+         ? (figma_provenance/find_slot_def reg prov.item_slot)
+           > {./some se=_} (figma_provenance/edit_target/navigate_to_def se.def_id se.root_node_id prov.item_slot)
+           > ./none        (figma_provenance/edit_target/rejected "No detail definition registered for follow slot")
+       > figma_provenance/occ_kind/bounded_repeat
+         | figma_provenance/edit_target/direct_node
+             (figma_runtime/authoring_id prov.container_def prov.occ_id.node_id)
+       > figma_provenance/occ_kind/widget_window
+         ? (figma_provenance/find_slot_def reg prov.item_slot)
+           > {./some se=_} (figma_provenance/edit_target/navigate_to_def se.def_id se.root_node_id prov.item_slot)
+           > ./none        (figma_provenance/edit_target/rejected "No row template registered for widget window")
+       > figma_provenance/occ_kind/static_node
+         | figma_provenance/edit_target/direct_node
+             (figma_runtime/authoring_id prov.container_def prov.occ_id.node_id)
+
+   + reject_body_in_list_or_follow
+     ' Guard ensuring editor mutations never attach explicit children to list/follow nodes.
+     \ nd=goo/node
+     ^ either[str unit]
+     = k | figma_provenance/classify_goo_kind nd.constructor
+     ? k
+       > figma_provenance/occ_kind/pane_list
+         | ./err "list uses a slot-selected presentation; edit the item definition instead of adding explicit children."
+       > figma_provenance/occ_kind/follow_detail
+         | ./err "follow uses a slot-selected presentation; edit the detail definition instead of adding explicit children."
+       > figma_provenance/occ_kind/bounded_repeat (./ok (*))
+       > figma_provenance/occ_kind/widget_window  (./ok (*))
+       > figma_provenance/occ_kind/static_node    (./ok (*))
+
+   ' --- Dual-Occurrence Transient State Store (Strictly Scoped by OccurrenceId) ---
+
+   + occ_store
+     @ drafts=row[figma_runtime/occ_draft]
+       focused=maybe[figma_runtime/occurrence_id]
+
+   + empty_occ_store
+     ^ figma_provenance/occ_store
+     | figma_provenance/occ_store row[figma_runtime/occ_draft]/empty ./none
+
+   + occ_get_draft
+     \ st=figma_provenance/occ_store occ=figma_runtime/occurrence_id fallback=str
+     ^ str
+     % i=nat 0
+     ^ str
+     ? (ge i st.drafts.len) fallback
+     ? (figma_runtime/occ_eq st.drafts.at(i).occ_id occ) st.drafts.at(i).text
+     | _ i.inc
+
+   + occ_set_draft
+     \ st=figma_provenance/occ_store occ=figma_runtime/occurrence_id text=str
+     ^ figma_provenance/occ_store
+     = keep (\ d=figma_runtime/occ_draft (not (figma_runtime/occ_eq d.occ_id occ)))
+       nxt  | (st.drafts.filter keep).snoc((figma_runtime/occ_draft occ text))
+     | st.set_drafts(nxt)
+
+   + occ_focus
+     \ st=figma_provenance/occ_store occ=figma_runtime/occurrence_id
+     ^ figma_provenance/occ_store
+     | st.set_focused((./some occ))
+
+   + occ_is_focused
+     \ st=figma_provenance/occ_store occ=figma_runtime/occurrence_id
+     ^ bool
+     ? st.focused
+       > ./none ./false
+       > {./some f=_} (figma_runtime/occ_eq f occ)
+
+   ' --- Context-Checked Quick-Fixes ---
+
+   + quick_fix_kind
+     & figma_provenance/quick_fix_kind/set_axis_hug
+       figma_provenance/quick_fix_kind/set_axis_fixed
+       figma_provenance/quick_fix_kind/clamp_inverted_bounds
+       figma_provenance/quick_fix_kind/enable_scroll
+     + set_axis_hug
+       @ node_id=str axis=str
+     + set_axis_fixed
+       @ node_id=str axis=str px=nat
+     + clamp_inverted_bounds
+       @ node_id=str axis=str
+     + enable_scroll
+       @ node_id=str axis=str
+
+   + quick_fix
+     @ label=str kind=figma_provenance/quick_fix_kind
+
+   + count_structural_diags
+     \ ds=row[figma_layout/diag]
+     ^ nat
+     % i=nat 0 c=nat 0
+     ^ nat
+     ? (ge i ds.len) c
+     = is_st=bool
+         ? ds.at(i).dclass
+           > figma_layout/diag_class/structural ./true
+           > figma_layout/diag_class/viewport_overflow ./false
+           > figma_layout/diag_class/unsupported_projection ./false
+     | _ i.inc (? is_st c.inc c)
+
+   + map_node_by_id
+     \ root=figma_layout/node target_id=str fn={\ figma_layout/node ^ figma_layout/node}
+     ^ figma_layout/node
+     = nd1 | ? (equal root.id target_id) (fn root) root
+       ks  | nd1.children.map(\ c=figma_layout/node figma_provenance/map_node_by_id(c target_id fn))
+     | nd1.set_children(ks)
+
+   + apply_quick_fix_to_tree
+     \ root=figma_layout/node qf=figma_provenance/quick_fix_kind
+     ^ figma_layout/node
+     ? qf
+       > {figma_provenance/quick_fix_kind/set_axis_hug node_id=_ axis=_}
+         | figma_provenance/map_node_by_id root node_id
+           \ nd=figma_layout/node
+           = p nd.policy
+             exp (figma_layout/origin/explicit)
+             p1 | ? (equal axis "x")
+                    (p.set_x((figma_layout/axis_hug exp)))
+                    (p.set_y((figma_layout/axis_hug exp)))
+           | nd.set_policy(p1)
+       > {figma_provenance/quick_fix_kind/set_axis_fixed node_id=_ axis=_ px=_}
+         | figma_provenance/map_node_by_id root node_id
+           \ nd=figma_layout/node
+           = p nd.policy
+             exp (figma_layout/origin/explicit)
+             p1 | ? (equal axis "x")
+                    (p.set_x((figma_layout/axis_fixed px exp)))
+                    (p.set_y((figma_layout/axis_fixed px exp)))
+           | nd.set_policy(p1)
+       > {figma_provenance/quick_fix_kind/clamp_inverted_bounds node_id=_ axis=_}
+         | figma_provenance/map_node_by_id root node_id
+           \ nd=figma_layout/node
+           = p nd.policy
+             fix_ax
+               \ a=figma_layout/axis_spec
+               ^ figma_layout/axis_spec
+               ? a.max
+                 > ./none a
+                 > {./some hi=_} (a.set_min((./some hi)))
+             p1 | ? (equal axis "x") (p.set_x((fix_ax p.x))) (p.set_y((fix_ax p.y)))
+           | nd.set_policy(p1)
+       > {figma_provenance/quick_fix_kind/enable_scroll node_id=_ axis=_}
+         ' Enable scroll only valid if the node itself has a definite (non-Hug) viewport on axis
+         | root
+
+   + find_layout_node_by_id
+     \ root=figma_layout/node want=str
+     ^ maybe[figma_layout/node]
+     ? (equal root.id want) (./some root)
+     % i=nat 0
+     ^ maybe[figma_layout/node]
+     ? (ge i root.children.len) ./none
+     ? (figma_provenance/find_layout_node_by_id root.children.at(i) want)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ i.inc)
+
+   + suggest_context_checked_fixes
+     ' Propose quick-fixes for a diagnostic, verifying EVERY candidate against the
+     ' enclosing parent context (tree + viewport) so a fix that would create a
+     ' second structural failure (e.g. unbounded Scroll in Hug parent) is suppressed!
+     \ root=figma_layout/node avail_w=maybe[nat] avail_h=maybe[nat]
+       m=figma_layout/measurer d=figma_layout/diag
+     ^ row[figma_provenance/quick_fix]
+     = base_res | figma_layout/place_tree root 1 avail_w avail_h m figma_layout/empty_cache
+       base_st  | figma_provenance/count_structural_diags base_res.diags
+       cands=row[figma_provenance/quick_fix]
+         ? d.code
+           > figma_layout/diag_code/e_fill_in_hug
+             = f1 | figma_provenance/quick_fix
+                      (str/cat_all ["Set " d.node_id "." d.axis " to Fixed(300)"])
+                      (figma_provenance/quick_fix_kind/set_axis_fixed d.node_id d.axis 300)
+               ' Also offer setting Fill children to Hug
+               child_fixes=row[figma_provenance/quick_fix]
+                 ? (figma_provenance/find_layout_node_by_id root d.node_id)
+                   > ./none row[figma_provenance/quick_fix]/empty
+                   > {./some pnd=_}
+                     % i=nat 0 acc=list[figma_provenance/quick_fix] ./nil
+                     ^ row[figma_provenance/quick_fix]
+                     ? (ge i pnd.children.len) acc.row.rev
+                     = ch pnd.children.at(i)
+                       is_f | ? (equal d.axis "x") (figma_layout/is_fill_axis ch.policy.x) (figma_layout/is_fill_axis ch.policy.y)
+                     ? is_f
+                       = qf | figma_provenance/quick_fix
+                                (str/cat_all ["Set child " ch.id "." d.axis " to Hug"])
+                                (figma_provenance/quick_fix_kind/set_axis_hug ch.id d.axis)
+                       | _ i.inc (list/cons[figma_provenance/quick_fix] qf acc)
+                     | _ i.inc acc
+             | ([f1]).weld(child_fixes)
+           > figma_layout/diag_code/e_inverted_bounds
+             [(figma_provenance/quick_fix
+                 (str/cat_all ["Clamp min <= max on " d.node_id "." d.axis])
+                 (figma_provenance/quick_fix_kind/clamp_inverted_bounds d.node_id d.axis))]
+           > figma_layout/diag_code/e_overflow_fixed
+             ' Offer scroll ONLY if the target node has a definite (non-Hug) viewport on d.axis!
+             = can_scroll=bool
+                 ? (figma_provenance/find_layout_node_by_id root d.node_id)
+                   > ./none ./false
+                   > {./some tnd=_}
+                     = ax | ? (equal d.axis "x") tnd.policy.x tnd.policy.y
+                     | or (figma_layout/is_fixed_axis ax) (figma_layout/is_fill_axis ax)
+               sc_row=row[figma_provenance/quick_fix]
+                 ? can_scroll
+                   [(figma_provenance/quick_fix
+                       (str/cat_all ["Enable scroll on " d.node_id "." d.axis])
+                       (figma_provenance/quick_fix_kind/enable_scroll d.node_id d.axis))]
+                 row[figma_provenance/quick_fix]/empty
+               hug_fix | figma_provenance/quick_fix
+                           (str/cat_all ["Switch " d.node_id "." d.axis " to Hug"])
+                           (figma_provenance/quick_fix_kind/set_axis_hug d.node_id d.axis)
+             | sc_row.snoc(hug_fix)
+           > figma_layout/diag_code/e_unschedulable_dependency
+             = bid | ? (gt d.blocked_ids.len 0) d.blocked_ids.at(0) d.node_id
+             [(figma_provenance/quick_fix
+                 (str/cat_all ["Fix width of blocked child " bid " to 120pt"])
+                 (figma_provenance/quick_fix_kind/set_axis_fixed bid "x" 120))]
+           > figma_layout/diag_code/e_unsupported_feature
+             row[figma_provenance/quick_fix]/empty
+     ' Verify every candidate against the enclosing context!
+     % i=nat 0 ok_acc=list[figma_provenance/quick_fix] ./nil
+     ^ row[figma_provenance/quick_fix]
+     ? (ge i cands.len) ok_acc.row.rev
+     = qf  cands.at(i)
+       t1  | figma_provenance/apply_quick_fix_to_tree root qf.kind
+       r1  | figma_layout/place_tree t1 1 avail_w avail_h m figma_layout/empty_cache
+       st1 | figma_provenance/count_structural_diags r1.diags
+       keeps=bool
+         ? (gt base_st 0) (lt st1 base_st)
+         | eq st1 0
+     ? keeps (_ i.inc (list/cons[figma_provenance/quick_fix] qf ok_acc))
+     | _ i.inc ok_acc

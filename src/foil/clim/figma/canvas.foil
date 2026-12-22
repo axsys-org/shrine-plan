@@ -1,0 +1,162 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/wm
+-* '/clim/ui/text
+-* '/clim/goo/topos
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+
+ ' Gate 3 Direct-Manipulation Metal Canvas & Finite Artboard Shell for x/desktop:
+ ' - Signed-coordinate infinite world (pan_x, pan_y via geom/scalar, zoom_pct).
+ ' - Zoom scales ONLY the viewing transform; resizing the artboard changes layout.
+ ' - Renders live authored editor_shell (Toolbar, Layers, CanvasSurface, Inspector)
+ '   and reflected artboard inside CanvasSurface via the shared figma_layout/place_tree.
+ ' - Live Auto-Layout Type Overlay (Y): H / F / px sizing badges, selection frame,
+ '   resize handle, and diagnostic pills.
+
+ + figma_canvas
+   + viewport_state
+     @ rt=figma_runtime/editor_state
+       pan_x=geom/scalar
+       pan_y=geom/scalar
+       zoom_pct=nat
+       artboard_w=nat
+       artboard_h=nat
+       reflect_on=bool
+       show_type_overlay=bool
+
+   + initial_state
+     \ win_w=nat win_h=nat
+     ^ figma_canvas/viewport_state
+     | figma_canvas/viewport_state
+         (figma_runtime/boot_default win_w win_h)
+         geom/zero geom/zero 100 640 400 ./true ./true
+
+   + pan_by
+     \ vp=figma_canvas/viewport_state dx=geom/scalar dy=geom/scalar
+     ^ figma_canvas/viewport_state
+     | vp.set_pan_x((geom/add vp.pan_x dx)).set_pan_y((geom/add vp.pan_y dy))
+
+   + set_zoom
+     ' Zoom changes ONLY viewing transform; artboard_w/h & layout remain unchanged!
+     \ vp=figma_canvas/viewport_state pct=nat
+     ^ figma_canvas/viewport_state
+     = clamped | figma_layout/clamp_n pct (./some 25) (./some 400)
+     | vp.set_zoom_pct(clamped)
+
+   + resize_artboard
+     ' Resizing the finite artboard changes layout by re-placing at the new budget.
+     \ vp=figma_canvas/viewport_state new_w=nat new_h=nat
+     ^ figma_canvas/viewport_state
+     = w1 | figma_layout/clamp_n new_w (./some 280) (./some 1600)
+       h1 | figma_layout/clamp_n new_h (./some 200) (./some 1200)
+       rm | figma_runtime/mount_one vp.rt vp.rt.reflect_mount w1 h1
+              vp.rt.reflect_mount.artboard_x vp.rt.reflect_mount.artboard_y
+     | vp.set_artboard_w(w1).set_artboard_h(h1).set_rt((vp.rt.set_reflect_mount rm))
+
+   + toggle_reflect
+     \ vp=figma_canvas/viewport_state
+     ^ figma_canvas/viewport_state
+     | vp.set_reflect_on((not vp.reflect_on))
+
+   + toggle_type_overlay
+     \ vp=figma_canvas/viewport_state
+     ^ figma_canvas/viewport_state
+     | vp.set_show_type_overlay((not vp.show_type_overlay))
+
+   + world_to_screen_x
+     \ vp=figma_canvas/viewport_state canvas_x=nat world_x=nat
+     ^ nat
+     = pan_i | geom/to_nat vp.pan_x
+       scaled | div (mul world_x vp.zoom_pct) 100
+     ? (geom/is_neg vp.pan_x) (add canvas_x (add scaled pan_i))
+     | add canvas_x (figma_layout/sub_sat scaled pan_i)
+
+   + world_to_screen_w
+     \ vp=figma_canvas/viewport_state world_w=nat
+     ^ nat
+     | figma_layout/max_n 1 (div (mul world_w vp.zoom_pct) 100)
+
+   + hit_payload
+     @ mount_id=str node_id=str token=maybe[figma_runtime/dispatch_token]
+
+   + draw_placed_node
+     \ vp=figma_canvas/viewport_state ms=figma_runtime/mount_state
+       pl=figma_layout/placed_node ox=nat oy=nat scale_pct=nat
+       fonts=maybe[clim_ui_text/font_set]
+     ^ {* drw=medium/drawing hits=row[clim_topos/hit_region]}
+     = gx | add ox (div (mul pl.x scale_pct) 100)
+       gy | add oy (div (mul pl.y scale_pct) 100)
+       gw | figma_layout/max_n 1 (div (mul pl.w scale_pct) 100)
+       gh | figma_layout/max_n 1 (div (mul pl.h scale_pct) 100)
+       is_sel=bool
+         ? vp.rt.selected
+           > ./none ./false
+           > {./some aid=_} (equal aid.node_id pl.id)
+       bd_col=medium/color
+         ? is_sel clim_topos/col_accent
+         | clim_topos/rgba8 196 196 204 255
+       bg_col=medium/color
+         ? (equal pl.id "canvas_surface") (clim_topos/rgba8 242 243 246 255)
+         ? (equal pl.id "shell_toolbar")  (clim_topos/rgba8 250 250 252 255)
+         clim_topos/col_paper
+       box_d | medium/group
+                 [(clim_topos/fill_rect gx gy gw gh bg_col)
+                  (clim_topos/pill_sdf gx gy gw gh 4 bg_col (if is_sel 10 78))]
+       ' Optional Auto-Layout Type Overlay badge (showing node id & placed WxH)
+       ov_d=medium/drawing
+         ? (and vp.show_type_overlay (and (gt gw 48) (gt gh 18)))
+           ? fonts
+             > ./none medium/empty
+             > {./some fs=_}
+               = tag | str/cat_all [pl.id " " pl.w.show "x" pl.h.show]
+                 sh  | clim_ui_text/shape_sans fs tag 10 (figma_layout/sub_sat gw 8) bd_col
+               | clim_ui_text/left_in (clim_wm/rect_i gx gy gw 16) 4 sh
+         medium/empty
+       ' Selection right-edge resize handle when selected
+       hdl_hs=row[clim_topos/hit_region]
+         ? is_sel
+           = hx | figma_layout/sub_sat (add gx gw) 6
+             hp | figma_canvas/hit_payload ms.mount_id pl.id ./none
+           [(clim_topos/hit_region hx gy 12 gh "figma-resize-handle" hp)]
+         row[clim_topos/hit_region]/empty
+       tok_opt | figma_runtime/find_token_by_node_id ms pl.id
+       own_hp  | figma_canvas/hit_payload ms.mount_id pl.id tok_opt
+       own_hr  | clim_topos/hit_region gx gy gw gh "figma-node" own_hp
+       {* kid_drws=_ kid_hits=_}
+         % i=nat 0 ds=list[medium/drawing] ./nil hs=list[clim_topos/hit_region] ./nil
+         ^ {* row[medium/drawing] row[clim_topos/hit_region]}
+         ? (ge i pl.children.len) (* ds.row.rev hs.row.rev)
+         = {* cd=_ chs=_} | figma_canvas/draw_placed_node vp ms pl.children.at(i) gx gy scale_pct fonts
+         | _ i.inc (list/cons[medium/drawing] cd ds)
+             (chs.fold hs (\ a=_ h=_ list/cons[clim_topos/hit_region](h a)))
+       all_drw | medium/group ([box_d ov_d].weld kid_drws)
+       all_hs  | ([own_hr]).weld(hdl_hs).weld(kid_hits)
+     | (* all_drw all_hs)
+
+   + layout_figma_with_fonts
+     ' Render live authored editor shell + finite reflected artboard inside CanvasSurface
+     ' into a clim_topos/folio_layout ready for x/desktop Metal GPU presentation.
+     \ vp=figma_canvas/viewport_state avail_w=nat avail_h=nat
+       fonts=maybe[clim_ui_text/font_set]
+     ^ clim_topos/folio_layout
+     = rt1 | figma_runtime/remount_all (vp.rt.set_win_w(avail_w).set_win_h(avail_h))
+       vp1 | vp.set_rt(rt1)
+       {* live_d=_ live_hs=_} | figma_canvas/draw_placed_node vp1 rt1.live_mount rt1.live_mount.placed 0 0 100 fonts
+       {* ref_d=_ ref_hs=_}
+         ? vp1.reflect_on
+           = cs_opt | figma_layout/find_placed rt1.live_mount.placed "canvas_surface"
+             cx | cs_opt.run(\ c=figma_layout/placed_node c.x).fall(0)
+             cy | cs_opt.run(\ c=figma_layout/placed_node c.y).fall(44)
+             rx | figma_canvas/world_to_screen_x vp1 cx 24
+             ry | add cy 24
+           | figma_canvas/draw_placed_node vp1 rt1.reflect_mount rt1.reflect_mount.placed rx ry vp1.zoom_pct fonts
+         (* medium/empty row[clim_topos/hit_region]/empty)
+       drw | medium/group [live_d ref_d]
+       hs  | live_hs.weld(ref_hs)
+     | clim_topos/folio_layout drw avail_h hs row[clim_topos/card_band]/empty
+         medium/empty 0 medium/empty 0 row[clim_topos/hit_region]/empty
