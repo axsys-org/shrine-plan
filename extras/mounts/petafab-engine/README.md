@@ -1,6 +1,6 @@
 # Petafab engine
 
-Run the [counter](../petafab-starter/counter.foil) from one Foil pin in a browser or a [native Linux window](#native-linux). The [handbook](guide.foil) runs on this engine. [Pelagic](../pelagic/README.md) adds touch gestures, a shader, photos and a field guide.
+Run the [counter](../petafab-starter/counter.foil) from one Foil pin in a browser or a [native Linux window](#native-linux). The [handbook](guide.foil) runs on this engine. [Pelagic](../pelagic/README.md) adds touch gestures, a shader, [original illustrations](../pelagic/README.md#artwork) and a field guide.
 
 [Quickstart](#quickstart) · [Developer guide](DEVELOPING.md) · [API](API.md) · [Runtime reflection](REFLECTION.md) · [Device events](DEVICES.md) · [Performance](../petafab-perf/README.md) · [Testing](#testing) · [Platform status](#platform-status)
 
@@ -11,7 +11,7 @@ For a data-backed GUI, see [adding a workspace](../goo/README.md#add-a-workspace
 
 ## Quickstart
 
-From the Shrine root with Bash, Node and Nix installed, start the [counter](../petafab-starter/counter.foil) with the [live performance panel](../petafab-perf/README.md).
+Install the [static site toolchain](DEVELOPING.md#toolchain) and Node. From the Shrine root, start the [counter](../petafab-starter/counter.foil) with the [live performance panel](../petafab-perf/README.md).
 
 ```sh
 extras/mounts/petafab-engine/dev
@@ -33,7 +33,7 @@ Open [the handbook in Eden](http://127.0.0.1:8772/petafab-engine/). Keep the tra
 
 ### Static builds
 
-The build uses Bash, Nix and the locked Enki tools. The local server below uses Node. Use a separate directory for each application.
+Use the [static site toolchain](DEVELOPING.md#toolchain) to build each application in a separate directory. The local server below uses Node.
 
 ```sh
 extras/mounts/petafab-engine/build-docs

@@ -706,6 +706,14 @@ Aurora uses one [Foil color function](../goo-paint/aurora.foil) for the selectab
 word, the Animate button and the background. Drag across Prism to select
 letters. Animate advances the phase and Angle takes manual control.
 Switch to a gradient or drag Blur to zero to reveal the clipped stripes.
+
+In Effects and Material Lab, open **Inspect → Model** and select `buttonPaint`
+or `inkPaint`. Cycle the value and choose **Apply**. Try Aurora on the button
+and Conic on the letters, then change the background swatch. **Revert** on
+either slot restores the current swatch. The [Grove role](models.grove)
+shares both slots across the two stories. [Foil](materials.foil) resolves
+their overrides before drawing the button and selectable text.
+
 See [publishing a color function](../goo-paint/README.md#publish-a-color-function).
 Rebuild both the atlas renderer and the Foil package after changing the
 display format. Browser builds also need the matching text WASM and shaders.
@@ -760,8 +768,8 @@ do not participate in the preview.
 
 ### Material Lab
 
-[Material Lab](materials.foil) puts a single finish on a button and a selectable
-word. Drag over the letters and copy, choose a swatch, or press **Sweep light**.
+[Material Lab](materials.foil) starts with a shared finish on the button and
+selectable word. Drag over the letters and copy, choose a swatch, or press **Sweep light**.
 The four sliders set the type size, button height, texture repeat distance and
 light angle. Turning the light manually ends the sweep.
 
@@ -859,8 +867,14 @@ binary STL. If the asset is missing, the terrain remains editable. Each
 model stays resident for the lifetime of its owning window or shared
 application. Sculpting leaves the source file untouched.
 
-[The story](studio.foil) chooses a mesh key and emits commands from Goo
-events. Each key mounts a [Foil viewport](../geometry/viewport.foil) on
+[The story](studio.foil) declares three [woven slots](../../../src/foil/stdlib/runtime/woven_slots.foil).
+`/geometry` selects the terrain or imported mesh, `/brush` selects sculpt
+or orbit in this view, and `/presentation` selects the model color or clay.
+A click overrides one choice against the latest inspector values. Repeating
+the active choice leaves the model mounted and preserves prepared undo.
+Pointer motion uses the selected tool directly.
+
+Each mesh key mounts a [Foil viewport](../geometry/viewport.foil) on
 first use. Its inspector, sliders and [live Eden controls](../geometry/README.md#edit-the-mounted-terrain-from-eden)
 share one sculpt session. The story token carries the visible fields and
 local preferences. Mesh pages stay in Enki. The [native adapter](host/sculpt/mesh.cpp)

@@ -27,7 +27,7 @@ in a disposable preview. The original site stays unchanged.
 | `pelagic` | [Combine gestures, animation and shaders](../pelagic/README.md) |
 | `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/COMPONENTS.md#reduce-a-grove-record) |
 
-For the native gallery, use the [Goobase launcher](../goo/bin/petafab-gallery).
+For the native gallery, [fetch the pinned renderer and build `example_goo_atlas`](../goo/README.md#build-the-native-workspace) first. Stop after the CMake build. The [Goobase launcher](../goo/bin/petafab-gallery) uses that executable.
 
 ```sh
 gallery=extras/mounts/goo/bin/petafab-gallery
@@ -84,6 +84,8 @@ Keep an application in its own mount. Import the smallest layer that supplies it
 | Place an anchored panel or scroll a filtered list | [Geometry](../goo/placement.foil) and [catalog](../goo/catalog_scene.foil) | `extras/mounts/petafab-engine/check --build gallery` |
 | Test a prepared control in Foil | [Story fixture](../goo/styled_fixture_tests.foil) and [interactions](../goo/styled_tests.foil) | `extras/mounts/goo/wasm/compile-pin --test goo_app/styled_tests` |
 | Check the native renderer toolchain | [Native setup](../geometry/README.md#start-with-a-live-property) | `extras/mounts/geometry/device/check --doctor` |
+| Sample a live camera texture in five Goo controls | [Foil view](../render/universe.foil) and [offscreen test](../geometry/README.md#switch-a-running-simulation-through-eden) | `extras/mounts/geometry/device/check --switch` |
+| Compare native and WASM preparation | [Build the runner and replay the same resize sequences](../goo/RETENTION.md#compare-native-and-wasm-preparation) | [Foil workload](../goo/resize_bench.foil) |
 | Edit a shared GPU material from Eden | [Slots](../geometry/finish.grove), [bindings](../geometry/particles.foil) and [live edits](../render/README.md#editing-a-shared-field) | `extras/mounts/geometry/device/check --play` |
 | Publish a closure and HTTP routes in Eden | [Publisher](mount.foil) and [exporter](bundle.foil) | `x/eden-foil --mount petafab-engine --port 8772` |
 | Test passes and materials without a GPU | [Graph tests](../render/tests.foil) | `extras/mounts/geometry/device/check --foil` |

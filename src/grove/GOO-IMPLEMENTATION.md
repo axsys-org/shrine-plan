@@ -144,9 +144,9 @@ inspection can expose published role contracts, view IR, and declaration provena
 
 | Responsibility | Source |
 | --- | --- |
-| Embedded parser and Goo IR | [goo.foil](../foil/goo.foil) |
-| Type resolution, constructor validation, lowering | [grove_views.foil](../foil/grove_views.foil) |
-| Invocation, creation, providers, source evidence | [goo_runtime.foil](../foil/goo_runtime.foil) |
+| Embedded parser and Goo IR | [goo/model.foil](../foil/stdlib/runtime/goo/model.foil) |
+| Type resolution, constructor validation, lowering | [grove/views.foil](../foil/stdlib/runtime/grove/views.foil) |
+| Invocation, creation, providers, source evidence | [goo/runtime.foil](../foil/stdlib/runtime/goo/runtime.foil) |
 | Runtime values and native constructor mapping | [goo_bridge.foil](../../extras/mounts/explorer/goo_bridge.foil) |
 | Pane serialization and initial HTML | [goo_panes.foil](../../extras/mounts/explorer/goo_panes.foil) |
 | Local identity, selection, encounters, captures | [goo-session.js](../../extras/mounts/explorer/goo-session.js) |

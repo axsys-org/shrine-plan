@@ -383,24 +383,20 @@ the ordinary reducer and effects. [Message Scroller](styled_jz_threads.foil)
 keeps a slot per conversation. Scrolling reuses the pane geometry, and
 a draft edit affects only the main pane.
 
-String-backed components can use `goo_retain/continued[c]` and
-`goo_retain/output[c]`. [Chart and Plot](styled_jz_charts.foil) supply
-their own geometry graph and use distinct owner paths.
-
-When input needs prepared state, use `goo_retain/listening[c]` to bind
-a pair of handlers to the current `c`. Attach the program once, as in
-[TextView](base_reading.foil).
+Single-value leaves keep their string reducer and retained paint plan.
+Use a Grove record for a component with private continuation state.
+[Chart and Plot](styled_jz_charts.foil) share a geometry graph with
+distinct owner paths. [TextView](base_reading.foil) binds input handlers
+to its prepared document using `goo_retain/record_listening[c]`.
 
 ```foil
 = plan (goo_reading/program slug)
-| goo_component/retained plan definition
+| goo_catalog/record_retained plan story
 ```
 
-A handler can run only when its owner and public token match. Update
-reads the previous paint. If the state changes, dispatch refreshes the
-listening component at the last painted bounds before collecting effects.
-The following render can reuse that frame. A cold dispatch uses
-the definition's own callbacks until a frame is available.
+Handlers run only when the owner and record match. Update reads the
+previous paint. Effects use the current prepared state. A cold dispatch
+uses the definition's callbacks until a matching frame is available.
 
 The [catalog adapter](catalog_runtime.foil) feeds the same mounted program
 to [scoped projection](skin.foil) in every theme and writing direction.

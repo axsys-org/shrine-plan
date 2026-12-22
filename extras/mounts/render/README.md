@@ -40,7 +40,14 @@ camera. Try these in the launching terminal.
 (shared/edit eden (bunny/read eden) "azimuth" 3142)
 (bunny/patch eden (bunny/read eden) [(* "roughness" 125) (* "exposure" 3000)])
 (bunny/coat eden 875)
+(bunny/preset eden (bunny/read eden) '/finish/roughness "Gloss")
+(bunny/preset eden (bunny/read eden) '/finish/roughness "")
 ```
+
+Eden and both inspectors select presets by their reflected finish slot.
+The woven overlay resolves the choice before Grove admission. An empty
+name restores the declared default. Grove stores the resolved value, so
+a preset and the same slider edit share one receipt and one GPU update.
 
 `--ui` also prints a private loopback URL. Open it in a browser while
 the terminal is running. The [Shrine UI inspector](../../shrine-ui/apps/bunny.foil)
@@ -163,6 +170,35 @@ Grove roots in order and pass the system publication and records to its
 Foil factory. `FOIL_ASSETS=shrine-ui` supplies a third argument, the
 declared mount assets as filename and byte-bar pairs. This runs locally
 with the embedded Eden evaluator.
+
+## Select an implementation
+
+Declare the alternatives with `provision/need`. The order assigns
+one-based indices. Keep names at the editing boundary and let the consumer
+decide what each choice does. For example, in a Foil function returning
+`maybe[myth]` with a `label` argument of type `str`,
+
+```foil
+= paint (provision/need '/paint ["Linear" "Radial" "Conic" "Aurora"] ./true)
+  base (myth/sing paint.slot (pails/n 2))
+< id=_ (woven_slots/index paint label)
+| woven_slots/resolve [paint] base (myth/sing paint.slot (pails/n id))
+```
+
+Here `"Aurora"` selects 4 and `""` clears the override, revealing Radial.
+An unknown or ambiguous name fails. An omitted base selects the first
+choice. Reserve each slot's `/default` child for its inherited value.
+
+[The shared weft](../../../src/foil/stdlib/runtime/woven_slots.foil)
+reads overrides first and observes defaults only where needed.
+[Goobase](../goo/materials.foil) lends it immutable values for a local
+projection. [Orbit](implementation.foil) installs the same weft in a
+namespace with talk and hear arms for a long-lived, revision-checked
+service. Neither route grants a capability. The owner still validates
+provider availability, Grove edits or resource migration before publishing.
+
+Pick an existing implementation this way. Use the following path when
+changing the code of an implementation.
 
 ## Live shader replacement
 

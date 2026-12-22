@@ -29,3 +29,6 @@ the notation and all 18 specimens without requiring prior design context.
 
 Shared namespace slot keys and their documentation format are described in
 [slots/README.md](slots/README.md).
+
+For interactive Foil applications, start with the [Mondo developer guide](extras/mounts/petafab-engine/DEVELOPING.md).
+It covers Goo components, the Petafab runtime and native and browser builds.

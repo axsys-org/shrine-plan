@@ -40,29 +40,30 @@ During preparation, `goo_component/part` gives an item a local name and an ownin
 
 ### Mount a retained calendar
 
-Import `goo_app/styled_calendar`. Keep the instance returned by each frame.
-The prefix scopes input and every child binding. Two calendars can reuse
-the same definition without sharing a selection or a cache.
+Calendar uses a Grove record. Bind the story once at publication, then keep
+the current card and its most recent frame together for each instance.
+This example starts before the host supplies a date, selects a day and
+resizes the calendar.
 
 ```foil
-= story goo_styled_calendar/story
-  calendar story.definition
-  area (goo_paint/bounds 0 0 680 400)
-  first (goo_component/render[str] calendar (goo_component/mount[str] calendar "due") area)
-  id "due/cal/single/day/0/0001-01-02"
-  change (goo_component/dispatch[str] calendar first.after "activate" id id)
-  next (goo_component/render[str] calendar change.after area)
-  taller (goo_component/render[str] calendar next.after area.set_h(401))
-taller.items
+- goo_app/styled_calendar
+
++ calendar_example
+  \ ignored=unit
+  ^ maybe[goo_retain/cache]
+  = calendar (goo_catalog/bind_story (goo_roles/publish ignored) ["component/calendar"] goo_styled_calendar/story)
+    area (goo_paint/bounds 0 0 680 400)
+    id=str "cal/single/day/0/0001-01-02"
+    card (goo_catalog/change calendar calendar.seed ./none "activate" id id)
+  < first (goo_catalog/refresh calendar ./none card area)
+  | goo_catalog/refresh calendar (./some first) card area.set_h(401)
 ```
 
-The example uses the initial calendar before a host supplies its local
-date. A height-only change keeps the same day paint. When the parent
-needs a popup, use the [Date Picker composition](../goo/styled_date_picker.foil)
-to place the grid relative to its anchor. The calendar publishes the
-unplaced child, and the parent adds the surrounding controls and clip.
-For a correctness check, compare the frame with
-`(goo_component/prepare[str] calendar taller.after area.set_h(401))`.
+Read the resulting frame's `items` to draw it. A height-only change keeps
+the same day paint. The [component tests](../goo/component_tests.foil)
+compare the retained result with a fresh frame. [Date Picker](../goo/styled_date_picker.foil)
+places the same grid relative to its anchor and adds the surrounding
+controls and clip.
 
 ## Inspect and reuse a variant
 

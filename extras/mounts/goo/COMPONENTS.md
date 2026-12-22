@@ -423,11 +423,33 @@ geometry, atlas packing and the painted parts of Base choices and sliders.
 [Geometry](geometry.foil) evaluates the expressions in Foil tests and emits
 the same functions for WASM and C++. A conditional branch skips inactive
 transition arms. Changing the event list requires rebuilding both targets.
+The reader calls `geom/selected` for runs and `geom/visible` for table bands. In `goo_placement/layout`,
+`(geom/predicate "selected" (derived/predicate geom/selected))` compiles
+the same rule for local previews. The compiler reads a named predicate’s
+typed body and folds its natural arguments, additions, strict comparisons
+and conjunctions into target operations. Byte offsets fit exactly in the
+host scalar. Visibility extends addition and comparison to signed fractional
+pixels. A body outside this subset yields arity zero. Keep the ordinary
+function for PLAN callers. Geometry export rejects unsupported predicates
+before generating either target.
 
 - The browser instantiates a closed WASM module from the pin. The worker
   shares its compiled module with the window. The module has no imports,
-  memory or state. Local scrolling and drag previews can run without a
-  round trip to the reducer. See [enki-test](wasm/enki-test.mjs).
+  memory or state. Each gallery keeps one unclipped source and one immutable
+  display stream. Replacing the stream changes its identity even when the
+  new bytes have the same length. The painter indexes the visible order
+  separately, so scrolling can reuse the stream.
+- Body scrolls project locally when the worker queue is empty and no one-shot
+  effects need clearing. The next worker request carries the latest offset
+  so binding checks and reflection tickets see the new viewport. Other panes
+  still dispatch their own events. See the [browser test](wasm/test-browser-navigation.mjs).
+- On a stable scroll the browser keeps the last quad buffer and hit bands.
+  It updates a vertical offset for the moving draws and maps pointer positions
+  back into the stored bands. The fixed prefix stays in place. The window
+  still projects visible items for focus, accessibility and inspection.
+  A changed order, clipped field, new paint, animation, overlay or fractional
+  device-pixel shift can require a fresh batch. The [pointer test](wasm/test-pointer-hover.mjs)
+  checks reuse and a jump to newly visible rows.
 - Native builds compile `placement.hpp` into the window driver and check its
   WASM digest against the pin when opening a gallery. The standalone renderer
   includes `examples/goo_atlas/shrine/foil_input.h` in NoGraphicsAPI. After

@@ -6,7 +6,7 @@ The companion is a separate Shrine source mount. Its Foil program draws the char
 
 ## Run a preview
 
-From the Shrine root with Bash, Node and Nix installed, choose one target.
+Install the [static site toolchain](../petafab-engine/DEVELOPING.md#toolchain) and Node. Run one target from the Shrine root.
 
 ```sh
 extras/mounts/petafab-engine/dev

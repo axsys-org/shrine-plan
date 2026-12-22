@@ -328,6 +328,130 @@ installed revision before each [live edit](../render/README.md#editing-a-shared-
 (live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 875)
 ```
 
+### Switch a running simulation through Eden
+
+Each camera renders one image of a shared million-particle simulation.
+The button, avatar, text, badge and progress bar sample that same image.
+The Linux build uses SDL3, FreeType, nlohmann_json and Vulkan. Set
+`PETAFAB_ROOT` to the matching local NoGraphicsAPI checkout containing
+`examples/goo_atlas/atlas.hpp`. The pinned renderer predates that header.
+
+```sh
+export PETAFAB_ROOT=/path/to/NoGraphicsAPI
+extras/mounts/geometry/device/check --switch
+extras/mounts/geometry/device/check --play-switch
+```
+
+The first command verifies the scene offscreen. The second opens two
+native Goo windows and an Eden prompt in the launching terminal.
+
+* Hover to preview the other material. Hold to preview the other shape.
+  Release inside to set Geometry in both views. Leaving the rounded
+  button before release cancels activation.
+* Drag horizontally to orbit just that view. Moving more than five
+  design pixels cancels the click even if you return to the start.
+  R resets that camera. P pauses or resumes the shared clock.
+* Choose a preset in Properties or use Tab to focus a row, then the
+  arrow keys or Space to change it. Auto removes that override.
+  With no row focused, Space or Return activates the button.
+* The panel and Eden use the same revision check. An edit from Eden
+  between press and release invalidates the pending click.
+
+[The Foil view](../render/universe.foil) uses the button's bounds,
+radius and binding for painting, hit testing and activation. Each view
+keeps its camera, preview and capture locally. The shared
+[inspector](../render/instrument.foil) builds the rows from the same
+choices that Eden inspects.
+
+To reuse a mounted image in another Goo control, decorate the prepared
+item that owns the fill or ink. For example, given a prepared `item`,
+choose one of these expressions.
+
+```foil
+(surface/paint '/sim/spiral ./false item)
+(surface/paint '/sim/spiral ./true item)
+```
+
+The first paints a background. The second paints the glyphs. For a
+multi-item control, decorate only the part that should change, such as
+the filled portion of the meter. An avatar already accepts an image
+name, so pass `(path_show universe/source)` directly.
+
+[`surface/paint`](../goo-paint/surface.foil) preserves the item's binding,
+bounds and clip. The [native host](../goo/host/drawing.hpp) binds the
+camera target under its draw address and feeds ordinary prepared items
+to Goo's atlas. The native demo supplies one live image per camera. A
+path alone never starts a simulation. Ticks refresh the texture without
+rebuilding the Foil items. The atlas can replay the same recorded quads
+until a new display, scale, extent or atlas generation invalidates them.
+Adding another consumer costs no extra simulation step or camera render.
+
+Try these expressions individually, allowing at least one tick between edits.
+
+```foil
+(implementation/read eden).projection
+(implementation/use eden (implementation/read eden) 2)
+(ticker/read eden "simulation").completed
+(implementation/use eden (implementation/read eden) 1)
+(implementation/use eden (implementation/read eden) 0)
+```
+
+The IDs select Enki (2), Slang (1), or clear the override (0). For an
+optimistic edit, pass the snapshot you inspected. A stale revision returns
+409. An unavailable provider returns 422. A 200 accepts the choice. The
+producer adopts the latest published choice at the next tick, so a paused
+clock can have a pending choice.
+
+Pause with P to compare one frame. Each Eden expression below changes
+one property shared by both cameras. Pass the empty string to inherit the
+current default again. An explicit choice matching the default keeps a
+separate override, even when the pixels stay the same.
+
+```foil
+(implementation/inspect eden)
+(implementation/set eden (implementation/read eden) '/geometry "knot")
+(implementation/set eden (implementation/read eden) '/material "pearl")
+(implementation/set eden (implementation/read eden) '/animation "wave")
+(implementation/set eden (implementation/read eden) '/geometry "")
+```
+
+[Orbit](orbit.foil) declares the choices once. Material selects ember or
+pearl, geometry selects a spiral or torus knot, and animation selects orbit
+or a traveling wave. These are Foil functions composing Slang expressions
+at publication. The wave offsets the rendered height. All three leave the
+stored phases alone. The driver latches a single settings word for both
+views, including while paused. [The Foil producer](particles.foil) places
+it in the previous 32-bit padding slot. The driver never has to locate a
+field inside a draw packet. The binary mask and its 32-layer limit belong
+to this producer. [Other consumers](../render/README.md#select-an-implementation)
+can offer more than two choices per slot.
+
+`--switch` writes `look-0.ppm` through `look-7.ppm` in its build directory.
+It holds the camera and tick fixed, compares all eight combinations, then
+clears the last override and checks `restored.ppm` against the first frame.
+The check compares pixels in all five consumers with a missing address
+and a changed preview. It also exercises remounting, press, cancellation,
+drag and a shared edit, races a panel release against Eden, then checks
+exact pixel restoration and the original particle allocation.
+
+* [The control actor](../render/implementation.foil) owns a private Shrine
+  namespace. The talk arm edits configuration. The woven view under `/o`
+  reads the active branch and resolves host offers through `provision`.
+  The hear arm publishes the result. Eden receives no device pointers.
+* [The step](orbit.foil) is a closed Foil function with an explicit 32-bit
+  modulus. `derived/word` interprets its additions and multiplications for
+  packed PLAN arithmetic and emits the Slang expression at publication.
+  Unsupported functions report arity zero. This mount requires both paths
+  and rejects unsupported code during the build.
+* Each 8-byte lane stores a fractional phase and a turn counter. The rate
+  and tick bounds prevent carries between lanes. The portable build derives
+  positions when drawing. The original floating-point material demo uses
+  a different layout and remains a separate build.
+* [The driver](device/providers.hpp) reads back the bank once on entering
+  Enki and uploads only for a draw or a return to Slang. Two cameras share
+  one upload per revision. The original allocation stays live. The handoff
+  requires a flat, fixed layout and excludes live layout changes.
+
 ### Run the headless simulation
 
 Run `extras/mounts/geometry/device/check` from the repository root with

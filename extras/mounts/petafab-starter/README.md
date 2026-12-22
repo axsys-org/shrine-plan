@@ -2,7 +2,7 @@
 
 [Counter source](counter.foil) · [Mount descriptor](mount.json) · [Build script](build) · [Stage contract](../petafab-engine/API.md)
 
-The counter is a complete application in one Foil module. Build and inspect it from the Shrine repository root with Bash, Node and Nix installed.
+The counter is a complete application in one Foil module. Install the [static site toolchain](../petafab-engine/DEVELOPING.md#toolchain) and Node, then build and inspect it from the Shrine repository root.
 
 ```sh
 extras/mounts/petafab-engine/dev

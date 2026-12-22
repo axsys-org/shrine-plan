@@ -7,6 +7,11 @@ Install Sway, grim, wtype, ImageMagick, wl-clipboard, a C compiler, pkg-config,
 Wayland development files, Wayland protocols and wlr-protocols. Use a fresh
 output directory for each run.
 
+Use [the Foil profiler](../../profiler/README.md) for PLAN costs. The seat
+reports join Linux input, commits and presentation feedback by timestamp
+and resource ID. They use the same nearest ranks as `profiler/summary`,
+except that text and selection p50 averages the middle pair for even counts.
+
 ```sh
 checks="$PWD/extras/mounts/goo/scripts"
 out=$(mktemp -d)

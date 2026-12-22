@@ -4,7 +4,7 @@ A scroll-driven ocean atlas. The site runs one Foil program locally with Enki/Wi
 
 ## Build and run
 
-From the Shrine checkout with Node and Nix available, use an empty output directory.
+Install the [static site toolchain](../petafab-engine/DEVELOPING.md#toolchain) and Node. From the Shrine root, build into an empty directory.
 
 ```sh
 extras/mounts/pelagic/build .check/pelagic
@@ -28,6 +28,19 @@ Every call passes nine strings in order, `token, op, x, y, key, timeMs, width, h
 ## Desktop and mobile
 
 Open the served site in a browser. Pelagic uses WebGL 2 when available and displays a still image otherwise. The [native Linux stage](../petafab-engine/README.md#native-linux) currently handles vector applications only.
+
+## Artwork
+
+The four ocean illustrations were generated for Pelagic with OpenAI image generation in Codex. The [WebP files](assets/) are the deployable assets. The original 1672 × 941 PNGs are not build inputs.
+
+ImageMagick 7.1.2-36 reproduced each file byte for byte with `magick source.png -quality QUALITY output.webp` and the settings below.
+
+| Asset | Quality | Original PNG SHA-256 |
+| --- | ---: | --- |
+| [Angler](assets/angler.webp) | 94 | `0c36be9e80ba316c09a14d68a35c8dd7b237b1997e54a628ad219f4578eeff6f` |
+| [Nettle](assets/nettle.webp) | 94 | `357d102fc6aa074f52727d1eeb63f2753e50ca32dd7528238d9b5d817221ced1` |
+| [Shoal](assets/shoal.webp) | 92 | `31896ef257395ae42d96a76406ddff156bb263ddcc939e91831ea2c408557205` |
+| [Squid](assets/squid.webp) | 94 | `61a58d8e9c1f99652f8316fc521142de3861cb4e4356787041f68a0633545986` |
 
 ## Verify
 
