@@ -14,11 +14,10 @@ extras/mounts/petafab-engine/dev editor
 extras/mounts/petafab-engine/dev gallery
 extras/mounts/petafab-engine/dev type
 extras/mounts/petafab-engine/dev handbook
-extras/mounts/petafab-engine/dev pelagic 8775
 extras/mounts/petafab-engine/dev .check/my-site 8775
 ```
 
-Open [the preview](http://127.0.0.1:8775/) in a browser. The default target is the [counter](../petafab-starter/README.md). Use Pelagic for continuous sampling. A custom directory must be a trusted, current Petafab static build. Both frames share an origin. The [pairing tool](pair) copies their runtime files into a private preview directory. The original sites stay unchanged. Ctrl+C stops the loopback server and removes its preview. Restart to pick up source changes.
+Open [the preview](http://127.0.0.1:8775/) in a browser. The default target is the [counter](../petafab-starter/README.md). A custom directory must be a trusted, current Petafab static build. Both frames share an origin. The [pairing tool](pair) copies their runtime files into a private preview directory. The original sites stay unchanged. Ctrl+C stops the loopback server and removes its preview. Restart to pick up source changes.
 
 For faster repeated runs, build the monitor and your application once.
 

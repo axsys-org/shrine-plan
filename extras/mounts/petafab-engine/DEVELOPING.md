@@ -24,7 +24,6 @@ in a disposable preview. The original site stays unchanged.
 | `editor` | [Edit while layout moves](../petafab-editor/README.md). Use `--live editor` to [attach Eden](../petafab-live/README.md) |
 | `type` | [Shape multilingual text](../petafab-type/README.md) |
 | `handbook` | [Reflow retained text](guide.foil) |
-| `pelagic` | [Combine gestures, animation and shaders](../pelagic/README.md) |
 | `gallery` | [Inspect a Goobase component](../petafab-goo/README.md) and [edit its Grove model](../goo/COMPONENTS.md#reduce-a-grove-record) |
 
 For the native gallery, [fetch the pinned renderer and build `example_goo_atlas`](../goo/README.md#build-the-native-workspace) first. Stop after the CMake build. The [Goobase launcher](../goo/bin/petafab-gallery) uses that executable.
@@ -137,7 +136,7 @@ engine=extras/mounts/petafab-engine
 npm install --prefix .check/petafab-tools playwright
 .check/petafab-tools/node_modules/.bin/playwright install chromium
 export PLAYWRIGHT_PACKAGE="$PWD/.check/petafab-tools/node_modules/playwright"
-"$engine/check" --build unit studio guide browser
+"$engine/check" --build unit studio guide
 ```
 
 ## Choose the smallest useful test
@@ -154,7 +153,7 @@ Run `extras/mounts/petafab-engine/check foil` for a fresh native Wisp evaluation
 Register a runnable Foil suite once under `tests` in its mount manifest.
 Export a `tests` row of named cases. Each case must produce at least one check.
 [The runner](check) reads declared suites from the Petafab mounts, Actors,
-Geometry, Goo, Goo Paint, Pelagic, Profiler and Profiler View. It stages dependencies
+Geometry, Goo, Goo Paint, Profiler and Profiler View. It stages dependencies
 together under the editor and profiler view mounts. The standalone Petafab
 world runs separately.
 Use `check --list` to see the selected modules. The gallery group also
@@ -195,7 +194,7 @@ The [starter descriptor](../petafab-starter/mount.json) declares a public module
 The entry takes [nine stage arguments](API.md#input). Set `surface.factory` to
 `true` for a [closure built by applying the entry to zero](mount.json).
 List extra filenames from the mount's `assets/` directory in
-[`surface.assets`](../pelagic/mount.json). A direct `petafab-type` dependency
+`surface.assets`. A direct `petafab-type` dependency
 includes Unicode support. Use an empty output directory and keep the notices.
 
 Serve a site with `node extras/mounts/goo/wasm/serve.mjs .check/sketch-book 8776`. A deployable site contains `index.html`, `engine/`, `assets/`, `enki.mjs`, `site.pin.json` and `wisp.wasm`. Deploy a complete directory together, especially after changing the ABI. The preview's two frames and sampler belong only in development.

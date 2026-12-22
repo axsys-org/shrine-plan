@@ -55,7 +55,7 @@ Read `host.backend` for the active presenter and `host.fallback` for the latest 
 | GLSL `fragment` declared | WebGL 2 |
 | No usable shader pass | Canvas 2D with the current `still` texture if supplied |
 
-Vector drawing stays on the same surface when the browser loses a GPU device. WebGPU loss switches to WebGL 2 when a GLSL variant exists. Losing WebGL shows the static layer until the context returns. A missing pass cannot reproduce an animation, so supply a useful `still` texture index in each reply. Shader source is never translated between APIs. Pelagic currently provides GLSL and a still.
+Vector drawing stays on the same surface when the browser loses a GPU device. WebGPU loss switches to WebGL 2 when a GLSL variant exists. Losing WebGL shows the static layer until the context returns. A missing pass cannot reproduce an animation, so supply a useful `still` texture index in each reply. Shader source is never translated between APIs.
 
 ### WebGPU variant
 
@@ -150,7 +150,7 @@ The stage exposes the current stage description, pin inspection, revision and gu
 
 ```sh
 engine=extras/mounts/petafab-engine
-"$engine/check" --build guide browser portable
+"$engine/check" --build guide portable
 ```
 
 [Browser device replay](test-device.mjs) uses Chromium's real input method protocol, emulated touch and a simulated keyboard viewport. It verifies exactly one committed insertion, cancellation, UTF-8 selection direction, safe insets, restoration and cleanup. [Portable checks](test-portable.mjs) cover a generated counter. Test physical keyboards, pens, screen readers and phone hardware separately.

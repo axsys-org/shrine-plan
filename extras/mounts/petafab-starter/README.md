@@ -46,4 +46,4 @@ extras/mounts/petafab-engine/dev --native .check/counter
 Run `extras/mounts/petafab-engine/dev --new sketch-book`, then
 `extras/mounts/petafab-engine/dev sketch-book`. The [generated mount](../petafab-engine/DEVELOPING.md#create-an-application) contains a Foil source and its manifest. The same declaration drives preview and packaging.
 
-For the next step, compare [reflowing a retained article](../petafab-engine/guide.foil) with [animating a shader over retained plates](../pelagic/dive.foil). See the [developer guide](../petafab-engine/DEVELOPING.md) for headless tests and packaging.
+For the next step, see how the [handbook reflows a retained article](../petafab-engine/guide.foil). See the [developer guide](../petafab-engine/DEVELOPING.md) for headless tests and packaging.

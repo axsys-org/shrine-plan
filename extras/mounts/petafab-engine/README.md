@@ -1,6 +1,6 @@
 # Petafab engine
 
-Run the [counter](../petafab-starter/counter.foil) from one Foil pin in a browser or a [native Linux window](#native-linux). The [handbook](guide.foil) runs on this engine. [Pelagic](../pelagic/README.md) adds touch gestures, a shader, [original illustrations](../pelagic/README.md#artwork) and a field guide.
+Run the [counter](../petafab-starter/counter.foil) from one Foil pin in a browser or a [native Linux window](#native-linux). The [handbook](guide.foil) runs on this engine.
 
 [Quickstart](#quickstart) · [Developer guide](DEVELOPING.md) · [API](API.md) · [Runtime reflection](REFLECTION.md) · [Device events](DEVICES.md) · [Performance](../petafab-perf/README.md) · [Testing](#testing) · [Platform status](#platform-status)
 
@@ -42,14 +42,7 @@ node extras/mounts/goo/wasm/serve.mjs .check/petafab-docs 8771
 
 Open [the handbook](http://127.0.0.1:8771/). Choose a chapter in the sidebar or tap Contents on a phone. Left and right arrows change chapters. Swipe, scroll or use Page Down to read longer pages.
 
-For the shader example, use a second terminal.
-
-```sh
-extras/mounts/pelagic/build
-node extras/mounts/goo/wasm/serve.mjs .check/pelagic 8770
-```
-
-Open [Pelagic](http://127.0.0.1:8770/). Both sites use relative assets. The static server can be replaced by an HTTP host that serves JS modules and WASM. The standalone Node servers bind to loopback.
+The handbook uses relative assets. Any static HTTP host that serves JS modules and WASM can serve the build. The local Node server binds to loopback.
 
 ### Shrine publication
 
@@ -123,9 +116,9 @@ Run `extras/mounts/petafab-engine/native/check` to build the starter and test cl
 | [Session](core.mjs) | Calls the pin, retains plates and paint, and prepares shader uniforms. |
 | [Browser](browser/host.mjs) | Pointer and keyboard transport, accessibility mirror, audio, Canvas 2D, WebGPU and WebGL 2. |
 | [Linux](native/stage.hpp) | Drives the vector subset with native Enki and NoGraphicsAPI. |
-| [Application](../pelagic/dive.foil) | State, hit tests, input policy, navigation, typography, layout and effects. |
+| [Application](guide.foil) | State, hit tests, input policy, navigation, typography, layout and effects. |
 
-`petafab-engine` is a version-1 Shrine source mount. It depends on [goo-paint](../goo-paint/README.md) and [geometry](../geometry/README.md). The separate `pelagic` mount depends on `petafab-engine`. These are source registrations. The web build exports a PLAN closure and copies the platform runtime separately. The handbook is a separate entry and the build includes only the selected entry's closure.
+`petafab-engine` is a version-1 Shrine source mount. It depends on [goo-paint](../goo-paint/README.md) and [geometry](../geometry/README.md). These are source registrations. The web build exports a PLAN closure and copies the platform runtime separately. The handbook is a separate entry and the build includes only the selected entry's closure.
 
 The [retained two-field editor](../petafab-editor/README.md) and [Goobase](../petafab-goo/README.md) use the same stage entry and inspection API. The editor shares the Goo data model with the separate [Eden editor](../petafab/mount.json). The gallery uses its richer prepared scene profile with NoGraphicsAPI or the browser GPU renderer.
 
@@ -135,7 +128,7 @@ Read [the device contract](DEVICES.md) for safe areas, keyboard occlusion, point
 
 Retain the logical page, selection and drafts in the Foil token. Recompute bounds when the viewport changes. Save the pointer ID on press, clear it on cancellation and distinguish a tap from a moving finger before activating a control. Use the window's logical width for layout. Only the renderer needs physical pixel dimensions.
 
-The handbook switches to a contents sheet below 850 logical pixels. Pelagic uses compact controls, a continuous swipe and a hold lens. The browser test rotates an open specimen view to landscape and back before dismissing it. On a physical phone, serve the static output from an HTTPS origin the phone can reach. The local loopback address belongs to the machine running the server.
+The handbook switches to a contents sheet below 850 logical pixels. On a physical phone, serve the static output from an HTTPS origin the phone can reach. The local loopback address belongs to the machine running the server.
 
 ### Resize benchmark
 
@@ -175,7 +168,7 @@ engine=extras/mounts/petafab-engine
 "$engine/check" --list
 "$engine/check" unit
 "$engine/check" foil
-"$engine/check" --build studio guide browser
+"$engine/check" --build studio guide
 "$engine/check" --build portable type editor
 "$engine/check" --build gallery interaction
 "$engine/check" all
@@ -188,14 +181,13 @@ engine=extras/mounts/petafab-engine
 | live | Editor and monitor builds, Wisp, Playwright | Foil discovery, real selection, Unicode replacement, two windows, stale tickets and disconnects |
 | studio | Starter and monitor builds, Playwright | Headless dispatch, real pointer capture, keyboard, cursor-only reuse, pause, resume and budget changes |
 | guide | Handbook build, Playwright | Sidebar, touch menu, article width, rotation and scroll |
-| browser | Pelagic build, Playwright | WebGL pixels, gestures, activation, keyboard, rotation and 3,001 positions |
 | portable | Starter and Playwright | Set `PETAFAB_BROWSERS=chromium,firefox` for cross-engine input, resize and render checks. |
 | type | Typography build, Playwright | Multilingual shaping, fallback, byte offsets, selection and rendering |
 | editor | Editor build, Playwright | Full Goo comparisons, moving targets, undo, IME, guarded selection edits |
 | gallery | Goobase build | Enki pin graph, catalog coverage, inspector pickers, Foil component regressions, retained filters, editors, overlays and tables |
 | interaction | Goobase build, Playwright | Reflected actions, worker startup fallback, renderer handoff, pointer, selection and navigation |
 
-Override build and driver paths with `STARTER_SITE`, `PERF_SITE`, `DOCS_SITE`, `PELAGIC_SITE`, `TYPE_SITE`, `EDITOR_SITE`, `GOO_WASM_SITE`. Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. The runner starts isolated servers on ephemeral loopback ports and stops them after each group. It reports individual failures and exits nonzero if any fail.
+Override build and driver paths with `STARTER_SITE`, `PERF_SITE`, `DOCS_SITE`, `TYPE_SITE`, `EDITOR_SITE`, `GOO_WASM_SITE`. Set `PLAYWRIGHT_PACKAGE` and `CHROMIUM` for shared installations. The runner starts isolated servers on ephemeral loopback ports and stops them after each group. It reports individual failures and exits nonzero if any fail.
 
 The registry check verifies module ownership, root order, local documentation links, Eden browser assets and test registration. Run `x/eden-foil-test` separately for the [native publication path](#shrine-publication). The [Foil group](DEVELOPING.md#choose-the-smallest-useful-test) runs named cases before export. The gallery and interaction groups use the deployed pin.
 
