@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Petafab Studio</title>
+<style>
+  body { margin:0; display:grid; grid-template-columns:minmax(0,1fr) 328px; background:#cad8d3; gap:1px }
+  iframe { border:0; height:100dvh; width:100% }
+  iframe[name=perf] { min-height:750px }
+  @media(max-width:680px) {
+    body { grid-template-columns:100% }
+    iframe[name=app] { height:65dvh }
+    iframe[name=perf] { height:750px }
+  }
+</style>
+<iframe title="Application" name="app"></iframe>
+<iframe title="Stage performance" name="perf"></iframe>
+<script type="module">
+  import {createMeter} from './meter.mjs';
+  const meter=createMeter();
+  let timer, paused=false, application, root, panel, message='';
+  let pending=[], presented=[], lastRevision=-1, lastFocus;
+  async function inspect() {
+    if(!application || !panel || paused || lastRevision===application.revision) return;
+    lastRevision=application.revision;
+    const source=application;
+    const view=await source.describe();
+    if(source!==application || paused) return;
+    // Follow focus changes once. Manual navigation stays put between edits.
+    const focus=view.focus && view.focus!==lastFocus?view.controls.findIndex(c=>c.id===view.focus):-1;
+    lastFocus=view.focus;
+    const data=[view.entry,root.arity,root.count,root.hash,view.revision,message,focus+1];
+    pending=view.controls.map(c=>{
+      const action=c.actions.find(a=>a.op==='activate');
+      const range=c.anchor==null?'':c.anchor+' > '+c.caret;
+      data.push((c.sensitive?c.id:c.label||c.id).slice(0,32),c.role||'control',range,Number(!!action));
+      return action?.ticket;
+    });
+    message='';
+    // The panel has a small ASCII type profile. Keep full labels in the application.
+    panel.send({op:'surface',key:data.map(v=>String(v).replace(/[^ -~]|[;|]/g,'?')).join('|')});
+  }
+  // Both frames have independent Wisp instances. Only measure the application.
+  window.attachStage=name=>{
+    if(name==='app') {
+      meter.reset();
+      return {...meter.observer,async ready(host){
+        root=await host.inspectPin();
+        application=host;
+        lastRevision=-1;
+        window.petafab=Object.freeze({describe:host.describe,inspectPin:host.inspectPin,
+          async invoke(ticket,value){
+            const result=await host.invoke(ticket,value);
+            return result.ok?{ok:true}:result;
+          }});
+        window.dispatchEvent(new Event('petafab:ready'));
+        inspect();
+      }};
+    }
+    return {
+      reply(op,packet) {
+        if(packet.reset) meter.reset();
+        paused=packet.paused;
+        meter.pause(paused);
+        const ticket=presented[packet.selected];
+        if(packet.invoke && ticket) {
+          Promise.resolve(application.invoke(ticket)).then(result=>{
+            message=result.ok?'':'Session changed. Try again.';
+            lastRevision=-1;
+            inspect();
+          });
+        }
+      },
+      submitted(){presented=pending;},
+      ready(host) {
+        panel=host;
+        lastRevision=-1;
+        inspect();
+        let last=-1, active=false;
+        clearInterval(timer);
+        timer=setInterval(()=>{
+          if(paused || document.hidden) return;
+          inspect();
+          if(last===meter.total && !active) return;
+          last=meter.total;
+          const {rate,size,work,stage,render,reused,wait,history}=meter.sample();
+          active=rate>0;
+          host.send({op:'sample',key:[rate,size,work,stage,render,reused,wait,...history].join('|')});
+        },500);
+      }
+    };
+  };
+  for(const frame of document.querySelectorAll('iframe')) frame.src='./'+frame.name+'/index.html';
+</script>
+</html>

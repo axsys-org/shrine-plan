@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Preview and package the same surface, without executing a mount's scripts.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../.." && pwd)
+mounts=$root/extras/mounts
+perf=$mounts/petafab-perf
+usage() {
+    echo 'usage: dev --new NAME | --list
+       dev [--live] [MOUNT|SITE_DIRECTORY] [PORT]
+       dev --build MOUNT OUTPUT
+       dev --package linux MOUNT_OR_SITE OUTPUT
+       dev --inspect SITE_OR_PIN [OTHER_SITE_OR_PIN]
+       dev --repl MOUNT
+       dev --native [MOUNT|SITE_DIRECTORY]'
+}
+# Preserve the original short names. All other mounts use their own name.
+resolve() {
+    case $1 in
+        starter|editor|type) echo "petafab-$1" ;;
+        handbook) echo petafab-engine ;;
+        gallery) echo petafab-goo ;;
+        *) echo "$1" ;;
+    esac
+}
+package() {
+    local mount
+    mount=$(resolve "$1")
+    if [[ $mount == petafab-goo ]]; then "$mounts/goo/wasm/build-gallery" "$2"
+    else "$here/build" "$mount" "$2"; fi
+}
+mode=preview
+case ${1-} in
+    --help|-h) usage; exit 0 ;;
+    --list)
+        jq -r 'select(.surface) | [.name, .surface.module, (.surface.entry|join("/"))] | @tsv' "$mounts"/*/mount.json
+        printf 'petafab-goo\t(native and WASM gallery)\n'
+        exit ;;
+    --new)
+        [[ $# == 2 && $2 =~ ^[a-z][a-z0-9_-]*$ && $(resolve "$2") == "$2" ]] ||
+            { echo 'Choose an unused lowercase mount name.' >&2; exit 2; }
+        src=$mounts/petafab-starter
+        name=${2//-/_}
+        module=apps/$name/main
+        owner=$(jq -r --arg m "$module" --arg ns "$name" '
+            select(.modules[$m] or .tests[$m] or .surface.entry[0]==$ns) | .name' "$mounts"/*/mount.json)
+        [[ -z $owner ]] || { echo "Namespace $name already used by $owner" >&2; exit 1; }
+        dst=$mounts/$2
+        mkdir -- "$dst"
+        sed -E "s/^([[:blank:]]*[+] )counter$/\1$name/" "$src/counter.foil" > "$dst/main.foil"
+        jq --arg name "$2" --arg module "$module" --arg ns "$name" '
+            .name=$name | .modules={($module):"main.foil"} | .roots=[["lib",$module]] |
+            .surface.module=$module | .surface.entry[0]=$ns' "$src/mount.json" > "$dst/mount.json"
+        echo "Edit extras/mounts/$2/main.foil, then run $0 $2"
+        exit ;;
+    --build)
+        [[ $# == 3 && -n $3 ]] || { usage >&2; exit 2; }
+        package "$2" "$3"
+        exit ;;
+    --inspect) shift; exec node "$here/inspect.mjs" "$@" ;;
+    --repl)
+        [[ $# == 2 ]] || { usage >&2; exit 2; }
+        exec "$root/x/eden-foil" --mount "$(resolve "$2")" --repl ;;
+    --package)
+        [[ $# == 4 && $2 == linux && -n $4 ]] || { usage >&2; exit 2; }
+        out=$4
+        set -- "$3"
+        mode=bundle ;;
+    --native)
+        shift
+        [[ $# -le 1 && ${1-} != -* ]] || { usage >&2; exit 2; }
+        mode=window ;;
+    --live) shift; mode=live ;;
+esac
+if [[ $# -gt 2 ]]; then usage; exit 2; fi
+mkdir -p "$root/.check"
+work=$(mktemp -d "$root/.check/petafab-preview.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+app="$work/site"
+if [[ $mode == window || $mode == bundle ]]; then
+    [[ $(uname -s) == Linux ]] || { echo "The native surface driver requires Linux Wayland." >&2; exit 2; }
+    if [[ $# -gt 0 && -f $1/site.pin.json ]]; then
+        app=$(cd -- "$1" && pwd)
+    else
+        mount=$(resolve "${1:-starter}")
+        [[ $mount != petafab-goo ]] || { echo 'The gallery has a separate goo/bin/petafab-gallery launcher.' >&2; exit 2; }
+        "$here/build" --native "$mount" "$app"
+    fi
+    driver=$root/.check/petafab-linux
+    "$here/native/build" "$driver"
+    if [[ $mode == window ]]; then
+        PL_HEAP_HUGE=${PL_HEAP_HUGE:-0} "$driver/petafab" "$app"
+    else
+        # Whitelist the native payload even when packaging an existing web export.
+        mkdir -p -- "$work/package/site/assets"
+        install -m755 "$driver/petafab" "$work/package/"
+        install -m644 "$driver/"{vertex.shader,fragment.shader,LICENSE-SLUG} "$work/package/"
+        install -m644 "$app/site.pin.json" "$work/package/site/"
+        install -m644 "$app/assets/paths.json" "$here/assets/"{Enki-LICENSE.txt,InstrumentSerif-OFL.txt} \
+            "$mounts/goo/fonts/"{Inter-OFL.txt,RobotoMono-OFL.txt} "$work/package/site/assets/"
+        "$mounts/petafab-type/copy-fonts" "$app" "$work/package/site"
+        mkdir -p -- "$(dirname -- "$out")"
+        [[ ! -e $out ]] || { echo 'Choose a fresh output directory' >&2; exit 1; }
+        mv -T -- "$work/package" "$out"
+        echo "Run: $out/petafab $out/site"
+    fi
+    exit
+fi
+if [[ $# -gt 0 && ( -f $1/site.pin.json || -f $1/wasm/checkbox.pin.json ) ]]; then
+    app=$(cd -- "$1" && pwd)
+else
+    package "${1:-starter}" "$app"
+fi
+if [[ -z ${PERF_SITE:-} ]]; then
+    PERF_SITE="$work/perf"
+    "$here/build" petafab-perf "$PERF_SITE"
+fi
+"$perf/pair" "$app" "$PERF_SITE" "$work/preview"
+options=()
+if [[ $mode == live ]]; then
+    install -m644 "$mounts/petafab-live/window.mjs" "$work/preview/"
+    echo '<script type="module" src="./window.mjs"></script>' >>"$work/preview/index.html"
+    options=(--live "$work/peer")
+fi
+node "$mounts/goo/wasm/serve.mjs" "$work/preview" "${2:-8775}" "${options[@]}"

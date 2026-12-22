@@ -1,0 +1,175 @@
+--- a/backend/headless/output.c
++++ b/backend/headless/output.c
+@@ -1,5 +1,8 @@
+ #include <assert.h>
++#include <errno.h>
+ #include <stdlib.h>
++#include <sys/timerfd.h>
++#include <unistd.h>
+ #include <stdio.h>
+ #include <wlr/interfaces/wlr_output.h>
+ #include <wlr/types/wlr_output_layer.h>
+@@ -28,7 +31,38 @@
+ 		refresh = HEADLESS_DEFAULT_REFRESH;
+ 	}
+ 
+-	output->frame_delay = 1000000 / refresh;
++	output->period_ns = (1000000000000LL + refresh / 2) / refresh;
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	output->phase_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++}
++
++bool headless_output_schedule_tick(struct wlr_output *wlr_output) {
++	struct wlr_headless_output *output = headless_output_from_output(wlr_output);
++	if (output->armed) {
++		return true;
++	}
++
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	int64_t now_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++	int64_t next = now_ns + output->period_ns - (now_ns - output->phase_ns) % output->period_ns;
++	struct itimerspec timer = {
++		.it_value = { .tv_sec = next / 1000000000, .tv_nsec = next % 1000000000 },
++		.it_interval = { .tv_sec = output->period_ns / 1000000000, .tv_nsec = output->period_ns % 1000000000 },
++	};
++	if (timerfd_settime(output->timer_fd, TFD_TIMER_ABSTIME, &timer, NULL) < 0) {
++		wlr_log_errno(WLR_ERROR, "Failed to arm headless output clock");
++		return false;
++	}
++	output->armed = true;
++	return true;
++}
++
++static void stop_clock(struct wlr_headless_output *output) {
++	struct itimerspec stopped = {0};
++	timerfd_settime(output->timer_fd, 0, &stopped, NULL);
++	output->armed = false;
+ }
+ 
+ static bool output_test(struct wlr_output *wlr_output,
+@@ -64,16 +98,19 @@
+ 
+ 	if (state->committed & WLR_OUTPUT_STATE_MODE) {
+ 		output_update_refresh(output, state->custom_mode.refresh);
+-	}
+-
++		stop_clock(output);
++	}
+ 	if (output_pending_enabled(wlr_output, state)) {
++		if (!headless_output_schedule_tick(wlr_output)) {
++			return false;
++		}
+ 		struct wlr_output_event_present present_event = {
+ 			.commit_seq = wlr_output->commit_seq + 1,
+ 			.presented = true,
+ 		};
+ 		output_defer_present(wlr_output, present_event);
+-
+-		wl_event_source_timer_update(output->frame_timer, output->frame_delay);
++	} else {
++		stop_clock(output);
+ 	}
+ 
+ 	return true;
+@@ -95,6 +132,7 @@
+ 
+ 	wl_list_remove(&output->link);
+ 	wl_event_source_remove(output->frame_timer);
++	close(output->timer_fd);
+ 	free(output);
+ }
+ 
+@@ -110,9 +148,21 @@
+ 	return wlr_output->impl == &output_impl;
+ }
+ 
+-static int signal_frame(void *data) {
++static int signal_frame(int fd, uint32_t mask, void *data) {
++	uint64_t ticks;
++	ssize_t n;
++	do {
++		n = read(fd, &ticks, sizeof(ticks));
++	} while (n < 0 && errno == EINTR);
++	if (n != sizeof(ticks)) {
++		return 0;
++	}
+ 	struct wlr_headless_output *output = data;
+-	wlr_output_send_frame(&output->wlr_output);
++	if (output->wlr_output.frame_pending || output->wlr_output.needs_frame) {
++		wlr_output_send_frame(&output->wlr_output);
++	} else {
++		stop_clock(output);
++	}
+ 	return 0;
+ }
+ 
+@@ -126,6 +176,18 @@
+ 		wlr_log(WLR_ERROR, "Failed to allocate wlr_headless_output");
+ 		return NULL;
+ 	}
++	output->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++	if (output->timer_fd < 0) {
++		free(output);
++		return NULL;
++	}
++	output->frame_timer = wl_event_loop_add_fd(backend->event_loop,
++		output->timer_fd, WL_EVENT_READABLE, signal_frame, output);
++	if (!output->frame_timer) {
++		close(output->timer_fd);
++		free(output);
++		return NULL;
++	}
+ 	output->backend = backend;
+ 	struct wlr_output *wlr_output = &output->wlr_output;
+ 
+@@ -148,8 +210,6 @@
+ 	snprintf(description, sizeof(description), "Headless output %zu", output_num);
+ 	wlr_output_set_description(wlr_output, description);
+ 
+-	output->frame_timer = wl_event_loop_add_timer(backend->event_loop, signal_frame, output);
+-
+ 	wl_list_insert(&backend->outputs, &output->link);
+ 
+ 	if (backend->started) {
+--- a/include/backend/headless.h
++++ b/include/backend/headless.h
+@@ -21,10 +21,14 @@
+ 	struct wl_list link;
+ 
+ 	struct wl_event_source *frame_timer;
+-	int frame_delay; // ms
++	int timer_fd;
++	bool armed;
++	int64_t phase_ns, period_ns;
+ };
+ 
+ struct wlr_headless_backend *headless_backend_from_backend(
+ 	struct wlr_backend *wlr_backend);
+ 
++bool headless_output_schedule_tick(struct wlr_output *output);
++
+ #endif
+--- a/types/output/output.c
++++ b/types/output/output.c
+@@ -8,6 +8,7 @@
+ #include <wlr/types/wlr_compositor.h>
+ #include <wlr/types/wlr_output_layer.h>
+ #include <wlr/util/log.h>
++#include "backend/headless.h"
+ #include "types/wlr_output.h"
+ #include "util/env.h"
+ #include "util/global.h"
+@@ -851,6 +852,11 @@
+ 	// work.
+ 	wlr_output_update_needs_frame(output);
+ 
++	if (wlr_output_is_headless(output) && output->enabled) {
++		headless_output_schedule_tick(output);
++		return;
++	}
++
+ 	if (output->frame_pending || output->idle_frame != NULL) {
+ 		return;
+ 	}

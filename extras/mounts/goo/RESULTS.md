@@ -57,6 +57,6 @@ explicit crashed entry plus stage/message in the terminal result, preserving the
 information needed for both views. Partial rejected outputs match the oracle's
 recoverable-parse behavior. There is no new semantic result JSON codec here.
 
-Run `extras/mounts/goo/bin/goo build`, `extras/mounts/goo/bin/goo fmt --check`, and
-`extras/mounts/goo/bin/goo test`. The package test command includes result behavior,
-compiler rejection, actual cancellation, and frozen parse comparisons.
+See the [current checks](README.md#tests) and [compiler rejection tests](TYPES.md).
+The standalone `goo test` also compares frozen parse results and requires
+the external oracle checkout.

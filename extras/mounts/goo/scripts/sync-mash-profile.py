@@ -22,6 +22,7 @@ from decimal import Decimal
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "profile"
+GENERATED = ROOT.parent / "goo-core" / "profile.foil"
 
 
 def canonical(value):
@@ -379,7 +380,7 @@ def main():
                         raise
         profile = verify_bundle(VENDOR)
         generated = generate(profile)
-        target = ROOT / "profile.foil"
+        target = GENERATED
         if args.check:
             if not target.is_file() or target.read_text() != generated:
                 raise ValueError("generated profile.foil is stale")

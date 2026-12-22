@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Build the native runtime and actor bundle together. Compile the driver
+# against the same system value headers as example_goo_atlas.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../../.." && pwd)
+gpu=$("$here/renderer")
+export PETAFAB_ROOT="$gpu"
+out=${1:-$root/.check/goo-host}
+mkdir -p "$out"
+out=$(cd -- "$out" && pwd)
+stage=$(mktemp -d "$out/.host.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+export TMPDIR="$stage"
+"$here/inputs" petafab-goo > "$stage/native.inputs"
+build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
+runtime=$("${build[@]}" --impure --file "$here/session.nix")
+fallback=$("${build[@]}" --impure --file "$here/../fonts/fallback.nix")
+install -m755 "$runtime/lib/session.so" "$stage/plan.so"
+export GOO_EXPORT_CACHE=${GOO_EXPORT_CACHE:-$root/.check/goo-publications}
+export FOIL_MOUNT=petafab-goo GOO_RUNTIME="$runtime"
+"$here/export-pin" "$stage/host.pin.json" petafab_goo/workspace goo_stage/workspace --workspace >&2
+workspace_root=$(jq -er .root "$stage/host.pin.json")
+FOIL_STAGE=1 GOO_BRIDGE_OUTPUT="$stage" GOO_PACK_OUTPUT="$stage/gallery.p6" \
+    "$here/export-pin" "$stage/checkbox.pin.json" petafab_goo/catalog goo_stage/program --factory >&2
+gallery_root=$(cat "$stage/gallery.p6.root")
+renderer="$gpu/examples/goo_atlas/shrine"
+# Allow the standalone project to format the generated expressions.
+if [[ ! -r $renderer/foil_input.h ]] || ! cmp -s <(tr -d '[:space:]' <"$stage/foil_input.h") <(tr -d '[:space:]' <"$renderer/foil_input.h"); then
+    cp "$stage/foil_input.h" "$out/"
+    echo "Foil input changed. Copy $out/foil_input.h to $renderer/foil_input.h and rebuild example_goo_atlas." >&2
+    exit 1
+fi
+if [[ ${GOO_EDEN:-0} == 1 ]]; then
+    FOIL_MOUNT=render FOIL_LAYOUT=1 GOO_EMBED=1 "$here/export-pin" "$stage/viewport.h" render/live live/gallery --actor >&2
+else
+    FOIL_MOUNT=geometry FOIL_LAYOUT=1 GOO_EMBED=1 "$here/export-pin" "$stage/viewport.h" geometry/viewport viewport/prepare --actor >&2
+fi
+FOIL_MOUNT=geometry GOO_EMBED=1 "$here/export-pin" "$stage/lens.h" geometry/lens lens/prepare --kernel >&2
+"$here/configure" -S "$here/sculpt" -B "$stage" \
+    -DONLY_MESH=ON -DLIVE_SHADER="${GOO_EDEN:-0}" \
+    -DGOO_WORKSPACE_ROOT="$workspace_root" -DGOO_GALLERY_ROOT="$gallery_root" >&2
+cmake --build "$stage" --target workspace -j4 >&2
+if [[ ${GOO_TEST_ACTOR:-} == 1 || ${GOO_EDEN:-0} == 1 ]]; then
+    cmake --build "$stage" --target mesh-check -j4 >&2
+fi
+if [[ ${GOO_TEST_ACTOR:-} == 1 ]]; then
+    (
+        cd "$stage"
+        unset GOO_EDEN_STDIN
+        timeout 90 ./mesh-check
+        if [[ ${GOO_EDEN:-0} == 1 ]]; then
+            timeout 180 ./mesh-check --eden-check
+            printf '%s\n' '(shared/edit eden (shared/read eden "terrain") "height" 380)' |
+                GOO_EDEN_STDIN=1 timeout 90 ./mesh-check --terminal
+        fi
+    ) >&2
+fi
+mkdir -p "$out/image" "$out/font"
+install -m644 "$fallback/"* "$here"/../../explorer/{goo-*.ttf,goo-profile.json} "$here/../fonts/RobotoMono-OFL.txt" "$out/font/"
+"$here/package-assets" --gallery "$out" "$here"/../gallery/{,images/}*.rgba
+if [[ ${GOO_EDEN:-0} == 1 ]]; then
+    install -m755 "$stage"/{mesh-check,liblive_shader.so} "$out/"
+    # Live Slang validates its initial MSL against the offline compiler's output.
+    if [[ $(uname -s) == Darwin ]]; then install -m644 "$stage/paints.frag.metal" "$out/"; fi
+fi
+mv -f -- "$stage"/{plan.so,placement.hpp,host.pin.json,checkbox.pin.json,gallery.p6,gallery.p6.root,text-api.h,text-api.mjs,display-plan.h,paints.slang,viewport.p6,indexed.vert,indexed.frag,paints.frag,workspace.so} "$out/"
+mv -f -- "$stage/native.inputs" "$out/"

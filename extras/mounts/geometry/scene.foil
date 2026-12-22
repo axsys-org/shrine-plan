@@ -1,0 +1,332 @@
+~~ next
+-* '/stdlib/base
+
+ + scene
+   ' A generation names one immutable storage layout at a Shrine path.
+   ' Revisions advance only inside that generation.
+   + version
+     @ address=path generation=nat revision=nat
+   + resource
+     @ version=scene/version count=nat stride=nat
+   + advance
+     \ bank=scene/resource expected=scene/version tick=nat
+     ^ maybe[scene/resource]
+     ? (not (equal expected bank.version)) ./none
+     ? (ne tick expected.revision.inc) ./none
+     | ./some bank.set_version(expected.set_revision(tick))
+   + rebind
+     \ bank=scene/resource generation=nat tick=nat stride=nat
+     ^ maybe[scene/resource]
+     ? (or (ne generation bank.version.generation.inc) (ne tick bank.version.revision)) ./none
+     ? (not stride) ./none
+     | ./some bank.set_stride(stride).set_version(bank.version.set_generation(generation))
+   + view
+     @ yaw=nat anchor=nat selection=nat
+   + move
+     ' Angles are microradians. Events are total displacement from capture.
+     ' Zero means no selection. Indices on the wire are one-based.
+     \ v=scene/view cmd=str a=nat b=nat
+     ^ scene/view
+     ? (eq cmd "anchor") v.set_anchor(v.yaw)
+     ? (eq cmd "select") v.set_selection(a)
+     ? (ne cmd "orbit") v
+     = turn 6283185
+       amount (mod (mul a 8000) turn)
+       offset (? b (sub turn amount) amount)
+     | v.set_yaw (mod (add v.anchor offset) turn)
+   + draw
+     @ source=scene/version shader=path vertices=nat instances=nat arguments=row[nat]
+   + dispatch
+     @ target=scene/resource shader=path threads=nat groups=nat arguments=row[nat]
+   + result
+     @ state=maybe[scene/view] output=scene/view
+   + step
+     \ old=maybe[scene/view] cmd=str a=nat b=nat yaw=nat selected=nat
+     ^ scene/result
+     = v (scene/move old.fall((scene/view yaw yaw selected)) cmd a b)
+     | scene/result (./some v) v
+   ' Each mounted view owns capture, the drag origin and the camera.
+   ' Input positions and wheel deltas arrive in thousandths of a unit.
+   + control
+     @ view=scene/view home=nat zoom=nat held=bool origin=nat
+   + frame
+     @ yaw=nat anchor=nat selection=nat zoom=nat held=bool
+   + transition
+     @ state=maybe[scene/control] output=scene/frame
+   + wheel
+     \ zoom=nat delta=nat down=nat
+     ^ nat
+     ' exp(0.00011) per unit. Clamp before exponentiation and square in
+     ' fixed point so fractional trackpad events need no platform math.
+     % n=nat (? (gt delta 28000) 28000 delta) factor=nat 1000110006 scale=nat 1000000000
+     ? (not n)
+       = x (? down (div (mul zoom 1000000000) scale) (div (mul zoom scale) 1000000000))
+       ? (lt x 250000) 250000
+       ? (gt x 5000000) 5000000
+       x
+     | _ (div n 2) (div (mul factor factor) 1000000000)
+       (? (mod n 2) (div (mul scale factor) 1000000000) scale)
+   + control_step
+     \ old=maybe[scene/control] cmd=str a=nat b=nat yaw=nat selected=nat
+     ^ scene/transition
+     = home (? (eq cmd "mount") (mul a 1350000) yaw)
+       s old.fall((scene/control (scene/view home home selected) home 1000000 ./false 0))
+       v s.view
+       next=scene/control
+         ? (eq cmd "reset") (scene/control (scene/view s.home s.home 0) s.home 1000000 ./false 0)
+         ? (eq cmd "down") s.set_held(./true).set_origin(a).set_view(v.set_anchor(v.yaw))
+         ? (eq cmd "up") s.set_held(./false)
+         ? (eq cmd "wheel") s.set_zoom((scene/wheel s.zoom a b))
+         ? (eq cmd "motion")
+           ? (not s.held) s
+           = dx (div (add (sub s.origin a) (sub a s.origin)) 1000)
+           | s.set_view (scene/move v "orbit" dx (? (lt a s.origin) 1 0))
+         | s.set_view (scene/move v cmd a b)
+       out next.view
+     | scene/transition (./some next) (scene/frame out.yaw out.anchor out.selection next.zoom next.held)
+   + program
+     @ run={\ maybe[scene/control] str nat nat nat nat ^ scene/transition}
+   + prepare
+     \ ignored=nat
+     ^ scene/program
+     | scene/program scene/control_step
+   ' Boundary for a single storage binding and word arguments. Paths are
+   ' printed only here. The scheduler and renderer never retain PLAN pointers.
+   + packet
+     @ address=str generation=nat revision=nat shader=str count=nat stride=nat
+       width=nat multiplicity=nat arguments=row[nat]
+   + compute
+     \ job=scene/dispatch
+     ^ scene/packet
+     = bank job.target
+       v bank.version
+     | scene/packet (path_show v.address) v.generation v.revision (path_show job.shader)
+       bank.count bank.stride job.threads job.groups job.arguments
+   + render
+     \ call=scene/draw
+     ^ scene/packet
+     = v call.source
+     | scene/packet (path_show v.address) v.generation v.revision (path_show call.shader)
+       0 0 call.vertices call.instances call.arguments
+
+ ' Stable Shrine identities are distinct from dense device indices. The
+ ' first node is the root. A synthetic root can keep several entry points.
+ + arena
+   + ref
+     @ address=path generation=nat
+   ' Slang owns the layout. A leaf is an exact bit pattern, including
+   ' 64-bit values. A link always names a Shrine object, never a GPU address.
+   + value
+     @ name=str bits=nat
+   ' A private Grove slot gives a shared scalar a stable name and a
+   ' human-sized unit. A zero scale means integer, otherwise binary32.
+   + parameter
+     @ slot=path id=arena/ref scale=nat maximum=nat initial=nat
+   + member
+     \ p=arena/parameter
+     ^ str
+     | str/from_atom (iota_show p.slot.at(p.slot.len.dec))
+   + encode
+     \ scale=nat value=nat
+     ^ nat
+     ? (or (not scale) (not value)) value
+     ' Small positive integer ratios. Round the mantissa to nearest even.
+     % n=nat value d=nat scale exp=nat 127
+     ? (lt n d) (_ (mul 2 n) d exp.dec)
+     ? (ge n (mul 2 d)) (_ n (mul 2 d) exp.inc)
+     = raw (lsh n 23)
+       q (div raw d)
+       r (mul 2 (mod raw d))
+       up (or (gt r d) (and (eq r d) (eq (mod q 2) 1)))
+     | add (lsh exp.dec 23) (? up q.inc q)
+   + initial
+     \ p=arena/parameter
+     ^ arena/value
+     | arena/value (arena/member p) (arena/encode p.scale p.initial)
+   + values
+     \ params=row[arena/parameter] id=arena/ref
+     ^ row[arena/value]
+     = owned params.filter(\ p=arena/parameter (equal p.id id))
+     | owned.map arena/initial
+   + link
+     @ name=str target=arena/ref
+   + shape
+     @ kind=str fields=row[str] pointers=row[str]
+   + entry
+     @ id=arena/ref words=row[nat] edges=row[arena/ref] shape=arena/shape
+   + node
+     \ id=arena/ref words=row[nat] edges=row[arena/ref]
+     ^ arena/entry
+     | arena/entry id words edges (arena/shape "" row[str]/empty row[str]/empty)
+   + typed
+     \ id=arena/ref kind=str values=row[arena/value] links=row[arena/link]
+     ^ arena/entry
+     = shape (arena/shape kind values.map(\ f=arena/value f.name) links.map(\ p=arena/link p.name))
+     | arena/entry id values.map(\ f=arena/value f.bits) links.map(\ p=arena/link p.target) shape
+   + block
+     @ id=arena/ref words=row[nat] edges=row[nat] shape=arena/shape
+   + bind
+     \ nodes=row[arena/entry]
+     ^ maybe[row[arena/block]]
+     ? (not nodes.len) ./none
+     < keys=_ (derived/schema/bind nodes.map(\ n=arena/entry n.id.address))
+     % todo=list[arena/ref] (list/one[arena/ref] nodes.at(0).id) seen=bee[nat] bee[nat]/empty out=list[arena/entry] ./nil
+     ^ maybe[row[arena/block]]
+     ? todo.is_nil
+       =   emit
+         \ n=arena/entry
+         ^ arena/block
+         = links n.edges.map(\ e=arena/ref seen.get($u((keys.offsets.gut e.address 0))).fall(0))
+         | arena/block n.id n.words links n.shape
+       | ./some out.row.rev.map(emit)
+     = id todo.head
+     < i=_ keys.offsets.get(id.address)
+     = n nodes.at(i)
+     ? (or (not id.generation) (ne id.generation n.id.generation)) ./none
+     ? seen.has($u(i)) (_ todo.tail seen out)
+     = s n.shape
+       invalid=bool
+         ? s.kind.len (or (ne s.fields.len n.words.len) (ne s.pointers.len n.edges.len))
+         | or (add s.fields.len s.pointers.len) n.words.any(\ word=nat (gt word 4294967295))
+     ? invalid ./none
+     = more n.edges.fold(todo.tail (\ rest=list[arena/ref] edge=arena/ref rest.cons(edge)))
+     | _ more seen.put($u(i) seen.size) out.cons(n)
+   + segment
+     @ previous=nat words=row[nat] edges=row[nat] shape=arena/shape
+   ' A changed address forces a new copy of every node pointing at it.
+   ' Trace backwards once, including cycles. Zero means allocate.
+   + plan
+     \ prior=row[arena/block] next=row[arena/block]
+     ^ row[arena/segment]
+     > {./some keys=_} (derived/schema/bind prior.map(\ n=arena/block n.id.address)) row[arena/segment]/empty
+     =   match_old
+       \ n=arena/block
+       ^ nat
+       > {./some i=_} keys.offsets.get(n.id.address) 0
+       = was prior.at(i)
+       ? (not (equal was.shape n.shape)) 0
+       ? (or (ne was.id.generation n.id.generation) (not (equal was.words n.words))) 0
+       ? (not (equal was.edges.map(\ k=nat prior.at(k).id) n.edges.map(\ k=nat next.at(k).id))) 0
+       i.inc
+     = old next.map(match_old)
+       ids (row/range 0 next.len)
+       changed ids.filter(\ i=nat (not old.at(i)))
+       empty=list[nat] ./nil
+       reverse
+         | ids.fold bee[list[nat]]/empty
+         \ parents=bee[list[nat]] i=nat
+         | next.at(i).edges.fold parents
+         \ table=bee[list[nat]] k=nat
+         table.put($u(k) table.get($u(k)).fall(empty).cons(i))
+     % todo=list[nat] changed.stream dirty=bee[nat] bee[nat]/empty
+     ? todo.is_nil
+       | ids.map
+       \ i=nat
+       = n next.at(i)
+       | arena/segment (? dirty.has($u(i)) 0 old.at(i)) n.words n.edges n.shape
+     = i todo.head
+     ? dirty.has($u(i)) (_ todo.tail dirty)
+     = more reverse.get($u(i)).fall(empty).fold(todo.tail (\ rest=list[nat] k=nat rest.cons(k)))
+     | _ more dirty.put($u(i) 1)
+
+ ' Slang owns the storage layout. Foil names each field and supplies
+ ' an expression for new fields in the scope of migration invocation i.
+ + records
+   + spec
+     @ member=str kind=str initial=str relocate=bool owner=path restore=str blocks=row[arena/block]
+   + field
+     \ member=str kind=str initial=str
+     ^ records/spec
+     | records/spec member kind initial ./false row[iota]/empty "" row[arena/block]/empty
+   ' Re-evaluate against destination storage even when a field has the same name.
+   + relocate
+     \ member=str kind=str expression=str
+     ^ records/spec
+     | records/spec member kind expression ./true row[iota]/empty "" row[arena/block]/empty
+   ' One independently allocated element per record. Only the root owns
+   ' storage. Edges between elements borrow within that same generation.
+   + owned
+     \ member=str kind=str owner=path initial=str restore=str
+     ^ records/spec
+     | records/spec member (str/cat_all ["Ptr<" kind ">"]) initial ./true owner restore row[arena/block]/empty
+   + network
+     \ member=str nodes=row[arena/entry]
+     ^ records/spec
+     = blocks (arena/bind nodes).fall(row[arena/block]/empty)
+       owner=path (? blocks.len blocks.at(0).id.address row[iota]/empty)
+       root=str (? blocks.len blocks.at(0).shape.kind "")
+       kind (str/cat_all ["Ptr<" (? root.len root "Branch") ">"])
+     | records/spec member kind "" ./true owner "" blocks
+   + branch
+     ^ str
+     "struct Branch { Ptr<Branch>* edges; uint* words; uint degree; uint size; };"
+   + allocations
+     \ fields=row[records/spec]
+     ^ row[records/spec]
+     | fields.filter (\ f=records/spec (gt f.owner.len 0))
+   + image
+     @ source=nat blocks=row[arena/segment]
+   + images
+     \ prior=row[records/spec] next=row[records/spec]
+     ^ row[records/image]
+     = old (records/allocations prior)
+     > {./some keys=_} (derived/schema/bind old.map(\ f=records/spec f.owner)) row[records/image]/empty
+     | (records/allocations next).map
+     \ f=records/spec
+     > {./some i=_} keys.offsets.get(f.owner) (records/image 0 (arena/plan row[arena/block]/empty f.blocks))
+     | records/image i.inc (arena/plan old.at(i).blocks f.blocks)
+   + header
+     \ name=str fields=row[records/spec]
+     ^ str
+     = decl (fields.map (\ f=records/spec (str/cat_all [f.kind " " f.member "; "])))
+     | str/cat_all ["struct " name " { " (str/cat_all decl) "};"]
+   + valid
+     \ fields=row[records/spec]
+     ^ bool
+     ? (not fields.len) ./false
+     > {./some schema=_} (derived/schema/bind fields.map(\ f=records/spec [$u((str/to_atom f.member))])) ./false
+     = banks (records/allocations fields)
+     > {./some owners=_} (derived/schema/bind banks.map(\ f=records/spec f.owner)) ./false
+     =   invalid
+       \ f=records/spec
+       ^ bool
+       ? f.blocks.len (or (not f.relocate) (not (equal f.owner f.blocks.at(0).id.address)))
+       ? f.owner.len (or (not f.restore.len) (not f.relocate))
+       | or (gt f.restore.len 0) (and f.relocate (not f.initial.len))
+     ? fields.any(invalid) ./false
+     | not fields.any(\ f=records/spec (or (not f.member.len) (not f.kind.len)))
+   + migrate
+     \ types=str prior=row[records/spec] next=row[records/spec]
+     ^ str
+     ? (not (and (records/valid prior) (records/valid next))) ""
+     =   assign
+       \ field=records/spec
+       ^ str
+       ? field.blocks.len (str/cat_all ["r.dst[i]." field.member " = r.owned_" field.member ";"])
+       ? (gt field.owner.len 0)
+         = old prior.filter(\ f=records/spec (equal f.owner field.owner))
+           target (str/cat_all ["r.owned_" field.member "[i]"])
+           kept (str/cat_all [field.restore "(r.src[i]." old.at(0).member "[0], " field.initial ")"])
+           value (? old.len kept field.initial)
+         ? (not field.initial.len) ""
+         | str/cat_all [target " = " value "; r.dst[i]." field.member " = &" target ";"]
+       = hits prior.filter(\ f=records/spec (eq f.member field.member))
+         copy (and (not field.relocate) (gt hits.len 0))
+         rhs=str (? copy (? (eq hits.at(0).kind field.kind) (str/cat_all ["r.src[i]." field.member]) "") field.initial)
+       ? (not rhs.len) ""
+       | str/cat_all ["r.dst[i]." field.member " = " rhs ";"]
+     = moves=row[str] next.map(assign)
+       banks (records/allocations next)
+       pointers banks.map(\ f=records/spec (str/cat_all [f.kind " owned_" f.member "; "]))
+     ? moves.any(\ item=str (not item.len)) ""
+     | str/join str/nl
+       ["#include <NoGraphicsAPI/shader.slang>"
+        types
+        (records/header "Before" prior)
+        (records/header "After" next)
+        (str/cat_all ["struct Transfer { Before* src; After* dst; uint count, pad0, pad1, pad2; " (str/cat_all pointers) "};"])
+        "GPU_ROOT(Transfer, r);"
+        "[numthreads(128,1,1)] void migrateMain(uint3 id:SV_DispatchThreadID) {"
+        "uint i=id.x; if(i>=r.count) return;"
+        (str/join str/nl moves)
+        "}"]

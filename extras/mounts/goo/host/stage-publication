@@ -1,0 +1,75 @@
+# Sourced inside export-pin's private staging directory. Share the compiler
+# and selected images with subsequent builds, never a running application.
+install -m644 "$here/publish.rvr" src/reaver/mondo-publish.rvr
+install -m644 "$here/export.rvr" src/reaver/mondo-export.rvr
+models=0 policy=0
+if [[ $2 == petafab_goo/catalog && $3 == goo_stage/program ]]; then models=1; fi
+if (( models )) || [[ -n $groves ]]; then policy=1; fi
+
+cache=${GOO_EXPORT_CACHE:-0}
+hit=cold
+if ! command -v flock >/dev/null; then cache=0; fi
+if [[ $cache != 0 ]]; then
+    cache=$cache/${2//\//-}
+    mkdir -p "$cache"
+    exec 8>"$cache/lock"
+    flock 8
+    # The trusted policy and its compiler cannot validate themselves.
+    # Hash staged bytes, including any mount overriding a built-in file.
+    foundation=$({
+        echo "$policy $models"
+        sha256sum "$wisp" "$root/x/stage-lib" "$here/stage-publication" "$here/mount-files" | cut -d' ' -f1
+        { (cd "$root" && shrine_sources src); shrine_sources src/reaver; } |
+            LC_ALL=C sort -zu | xargs -0 sha256sum
+    } | sha256sum)
+    if [[ -s $cache/arena.dat && -s $cache/key && $(head -1 "$cache/key") == "$foundation" ]]; then
+        limit=$(sed -n '2p' "$cache/key")
+        # A refresh appends to the native arena. Rebase at twice the
+        # initial footprint instead of keeping an unbounded edit history.
+        if [[ $limit =~ ^[0-9]+$ ]] && (( $(stat -c %s "$cache/arena.dat") <= limit )); then
+            mkdir snap
+            cp --reflink=auto "$cache/arena.dat" snap/
+            hit=refresh
+            if tail -n +3 "$cache/key" | sha256sum -c --status; then hit=exact; fi
+        fi
+    fi
+fi
+
+if [[ $hit == cold ]]; then bootstrap; fi
+if [[ $hit != exact ]]; then
+    {
+        if [[ $hit == cold ]]; then
+            echo '(#bind opt (#module plangrm))'
+            echo '(Install opt:compileP6)'
+            echo '(#bind pub (#module mondo-publish))'
+            echo '(#bind emitter (#module mondo-export))'
+            echo "(define mondo_base (Pin (pub:foundation $policy)))"
+            echo '(define mondo_images (Pin []))'
+            echo '(define mondo_models (Pin 0))'
+        else
+            echo '(Install opt:compileP6)'
+        fi
+        printf '(define mondo_images (pub:sync (Unpin mondo_base) (Unpin mondo_images) "%s"))\n' "$2"
+        if (( models )); then
+            echo '(define mondo_models (Pin (pub:models (Unpin mondo_base) (Unpin mondo_images) (Unpin mondo_models))))'
+        fi
+        echo '(print "EXPORT-READY")'
+    } | timeout "${GOO_EXPORT_TIMEOUT:-3600}" "$wisp" --file-root "$work/src" snap root _ >publication.log 2>&1 || diagnose publication.log
+    if grep -Eq '^\("(error|Error|ERROR)"' publication.log || ! grep -q EXPORT-READY publication.log; then diagnose publication.log; fi
+    grep '"EXPORT-COMPILED"' publication.log >&2 || true
+    if [[ $cache != 0 ]]; then
+        cp --reflink=auto snap/arena.dat "$cache/new.dat"
+        if [[ $hit == cold ]]; then limit=$(( 2 * $(stat -c %s snap/arena.dat) )); fi
+        {
+            printf '%s\n%s\n' "$foundation" "$limit"
+            xargs -d '\n' sha256sum <src/selected
+            if (( models )); then sha256sum src/foil/goo_app/models.grove; fi
+        } >"$cache/new.key"
+        # A missing key after interruption is always a cold miss.
+        : >"$cache/key"
+        mv -f "$cache/new.dat" "$cache/arena.dat"
+        mv -f "$cache/new.key" "$cache/key"
+    fi
+fi
+if [[ $cache != 0 ]]; then exec 8>&-; fi
+echo "Foil publication $2 ($hit)" >&2

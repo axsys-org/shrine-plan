@@ -613,12 +613,12 @@
 
   ;; A directory resolves its local aliases at sync time. From there on the
   ;; only import identity is the fully qualified path and its exact y case.
-  (define (compiler names)
+  (define (compiler names selected)
     (define (name-at path)
       (need (find (lambda (name) (Equal path (home name))) names)))
     (define (locks path state)
       (map (lambda (name) ((tool ["source_mount" "current"]) (home name) state))
-        (MountSpec.dependencies (spec-at state (name-at path)))))
+        (MountSpec.dependencies (selected (name-at path)))))
     (define (publish-mount path state)
       (define refs (map need (locks path state)))
       (define staged (need-ok ((tool ["source_mount" "sync"]) path refs state)))
@@ -626,7 +626,7 @@
       (define result (compile-tape ref (images-at path state) staged))
       ;; Registration belongs to the local application. It runs only
       ;; after compilation, inside the same rollback boundary.
-      (define spec (spec-at state (name-at path)))
+      (define spec (selected (name-at path)))
       (define binding (MountSpec.publish spec))
       (If (Sz binding)
         (need-ok ((driver:get-perc (MountHook.entry binding)
@@ -678,41 +678,58 @@
   ;; HTTP routes and the services. Typed Foil bootstrap/converge_mounts owns
   ;; registration, restating, scanning, activation, install, drafts, and
   ;; compiler-hand binding; bootstrap/build_http_with validates routes.
+  ;; A compiler hand and its hooks share the same validated descriptors.
+  ;; Resolve the constructors once, outside the saved continuation's hot path.
+  (define mount-unit (abi:constructor core ["bootstrap" "mount_unit"]))
+  (define compiler-port-of (abi:constructor core ["bootstrap" "compiler_port"]))
+  (define startup-of (abi:constructor core ["eden" "startup"]))
+  (define service-of (abi:constructor core ["eden" "service"]))
+  (define launch-of (abi:constructor core ["eden" "launch"]))
+  (define some (abi:option core "some"))
+  (define none (abi:option core "none"))
+  (define ok (abi:result core "ok"))
   (define (open renew named state)
-    (define (held name) (manifest-at (home name) state))
     (define known ((tool ["eden" "held"]) state))
-    (define (text-of name)
-      (If (And (includes (Equal name) known) (Nil (includes (Equal name) named)))
-        (held name) (folder-text name)))
+    (define (read name)
+      (define text
+        (If (And (includes (Equal name) known) (Nil (includes (Equal name) named)))
+          (manifest-at (home name) state) (folder-text name)))
+      [name text (json:schema-value codec (parse-json text))])
+    ;; One read and parse per folder, shared by ordering, validation and hooks.
+    (define asked (order (lambda (_) []) (Weld known named)))
+    (define rows (map read asked))
+    (define (row name)
+      (define found (find (lambda (r) (Equal name (_0 r))) rows))
+      (If found (_0 found) (read name)))
+    (define (text-of name) (_1 (row name)))
+    (define (document name) (_2 (row name)))
     (define names
-      (order (lambda (name)
-        (texts (json:jget "dependencies"
-          (json:schema-value codec (parse-json (text-of name)))))) (Weld known named)))
-    (fit (described text-of) (map _0 owners) names)
+      (order (lambda (name) (texts (json:jget "dependencies" (document name)))) asked))
+    (define specs (map (describe text-of document) names))
+    (define (selected name)
+      (need (find (lambda (spec) (Equal (MountSpec.name spec) name)) specs)))
+    (fit selected (map _0 owners) names)
     (define mount-units
-      (map (lambda (name)
-        ((abi:constructor core ["bootstrap" "mount_unit"])
-          name (strWeld "mounts/" name) (text-of name))) names))
-    (define made (compiler names))
+      (map (lambda (name) (mount-unit name (strWeld "mounts/" name) (text-of name))) names))
+    (define made (compiler names selected))
     (define (call-activate name st)
-      (define binding (MountSpec.activate (spec-at st name)))
+      (define binding (MountSpec.activate (selected name)))
       (If (Sz binding)
         (Seq (print ["Activating mount" name])
           ((hook-for name st binding) st))
-        ((abi:result (Unpin core-pin) "ok") st)))
+        (ok st)))
     (define (call-install name target st)
-      (define binding (MountSpec.install (spec-at st name)))
+      (define binding (MountSpec.install (selected name)))
       (If (Sz binding)
         ((hook-for name st binding) target st)
-        ((abi:result (Unpin core-pin) "ok") st)))
+        (ok st)))
     (define (call-http name files st)
-      (define binding (MountSpec.http (spec-at st name)))
-      (define c (Unpin core-pin))
+      (define binding (MountSpec.http (selected name)))
       (If (Sz binding)
-        ((abi:option c "some") ((hook-for name st binding) files st))
-        ((abi:option c "none"))))
+        (some ((hook-for name st binding) files st))
+        (none)))
     (define compiler-port
-      ((abi:constructor core ["bootstrap" "compiler_port"])
+      (compiler-port-of
         (_0 made) (_1 made) publish-tapes [slot bootstrap:library-slot]
         (compiler-services:inspector core) (compiler-services:evaluator core)
         call-activate call-install call-http))
@@ -721,18 +738,17 @@
         compiler-port mount-units read-files renew state)))
     (define config
       ((tool ["bootstrap" "build_http_with"]) call-http mount-units current))
-    (define specs (map (spec-at current) names))
     (define services (map (lambda (spec)
-      ((abi:constructor core ["eden" "service"])
+      (service-of
         (MountSpec.name spec) (hook-for (MountSpec.name spec) current (MountSpec.start spec))))
       (filter (lambda (spec) (Sz (MountSpec.start spec))) specs)))
     (define attached (filter (lambda (name) (includes (Equal name) named)) names))
-    (define startup ((abi:constructor core ["eden" "startup"]) services (map home attached)))
+    (define startup (startup-of services (map home attached)))
     (force [current config startup names]))
   ;; What a saved world runs at each start (eden/resume).
   (define (world named state)
     (define opened (open 0 named state))
-    ((abi:constructor core ["eden" "launch"]) (_0 opened)
+    (launch-of (_0 opened)
       ((tool ["http_foot" "run_with"]) (_1 opened)) (_2 opened)))
   (Seq (force local) (print "Core publication compiled"))
   (define initial
@@ -744,15 +760,31 @@
            "namespace/graph.seed.rex"])))))
   (define opened (open (If prior 1 0) named initial))
   (define terminal-hook
-    (If terminal
-      (hook-for terminal (_0 opened)
-        (MountSpec.terminal (spec-at (_0 opened) terminal)))
-      0))
+    (cond
+      ((Equal terminal "@foil/repl")
+        (define names (_3 opened))
+        (define available (images names (_0 opened)))
+        (define modules (foldl Weld [] (map (lambda (name)
+          (MountSpec.modules (spec-at (_0 opened) name))) names)))
+        (compiler-services:prompt-evaluator core
+          (map (lambda (pair) (module available (_0 pair))) modules)))
+      (terminal (hook-for terminal (_0 opened)
+        (MountSpec.terminal (spec-at (_0 opened) terminal))))
+      (else 0)))
   (force ($PreparedWorld (_0 opened) (tool ["helm" "local_access"]) (_1 opened)
     core-images (_2 opened) terminal-hook world)))
 
 (define (prepare self system resolve slot port named terminal prior)
   (prepare-with self system 0 resolve slot port named terminal prior))
+
+;; A disposable template uses the same Foil keeper and EDEN-HOST continuation
+;; as a kept world. It never starts a service or receives a host grant.
+(define (checkpoint self system mounts-cache resolve slot port names setup)
+  (define built (prepare-with self system mounts-cache resolve slot port names "" 0))
+  (define core (module (PreparedWorld.images built) "stdlib/runtime"))
+  (define keep ((driver:get-perc ["eden" "keeper"] core)
+    (PreparedWorld.access built) (PreparedWorld.world built) setup))
+  (Seq (keep (PreparedWorld.state built)) (print "EDEN-STAGED")))
 
 ;; given is what the launcher says of each mount at this start: its name and
 ;; the host arguments of this process.
@@ -781,6 +813,6 @@
 ;; Fresh HTTP launch owns the root process after the REPL's #run handoff.
 (define (wait-stop ignored)
   (If (Le (Input 65536) 1) 0 (wait-stop 0)))
-(#export mounted start start-session start-terminal prepare module wait-stop
+(#export mounted checkpoint start start-session start-terminal prepare module wait-stop
          order describe fit
          MountHook GroveUnit MountSpec ReloadBase PreparedWorld RunningWorld)

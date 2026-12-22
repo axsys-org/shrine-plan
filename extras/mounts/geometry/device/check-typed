@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Check all bits (including the last binary64 mantissa bit) and device addresses.
+set -euo pipefail
+export LC_ALL=C
+cd "${1:?supply an Eden device build directory}"
+for mode in overlay overlay-mesh; do
+    ./scene-check "--$mode" \
+        '(live/overlay eden (shared/read eden live/spiral.name) "typed").status' \
+        '(live/overlay eden (shared/read eden live/spiral.name) "base").status' \
+        '(live/inspect eden live/spiral).active.layout.fields' --relocate \
+        '(live/network eden (shared/read eden live/spiral.name) (particles/forest ./true)).status' \
+        '(live/network eden (shared/read eden live/spiral.name) (particles/forest ./false)).status'
+    for file in changed moved returned seed moved-advanced advanced fresh fresh-advanced; do
+        key=11
+        if [[ $file == moved* ]]; then key=55; fi
+        for i in 0 1 2 3; do od -An -v -tu4 -w72 "$file.$i.bin"; done |
+        gawk -M -v k="$key" '
+            function ptr(i){ return $i+$(i+1)*4294967296 }
+            function check(ok){ if(!ok) exit 1 }
+            { addr[NR]=ptr(1); check(addr[NR] && !(addr[NR] in seen)); seen[addr[NR]]=1 }
+            NR==1 { check(NF==8 && $3==1); first=ptr(5); second=ptr(7) }
+            NR==2 || NR==3 {
+                key=NR==2?k:22
+                check(NF==18 && $3==key && $5==key && $6==0xfedcba98)
+                check($7==1 && $8==0x40000000 && $9==3)
+                check($11==0xffffffff && $12==0xffffffff && $13==1 && $14==0x3ff00000)
+                check(ptr(15)==(NR==2?second:first))
+                dye[NR]=ptr(17)
+            }
+            NR==4 { check(NF==3 && $3==7) }
+            END {
+                check(NR==4 && first==addr[2] && second==addr[3] && dye[2]==addr[4] && dye[3]==addr[4])
+                for(i=1;i<=4;i++) print addr[i]
+            }' > "$file.addresses"
+        od -An -v -tu4 -w32 "$file.bin" |
+        gawk -M -v root="$(head -1 "$file.addresses")" -v file="$file" -v key="$key" '
+            { if ($5+$6*4294967296!=root || $7!=(file~/advanced$|^fresh/ ? key+33 : 0)) exit 1 }
+            END { if (NR!=100000) exit 1 }'
+        echo "$mode $file matched 100000 roots, nested uint64 and double arrays, cycle and shared leaf"
+    done
+    for pair in 'changed moved' 'moved returned' 'seed moved-advanced' 'moved-advanced advanced'; do
+        read -r a b <<<"$pair"
+        paste "$a.addresses" "$b.addresses" | awk '((NR==4)!=($1==$2)){exit 1} END{if(NR!=4)exit 1}'
+    done
+done

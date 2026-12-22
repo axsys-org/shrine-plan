@@ -1,0 +1,342 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/checkpoint
+-* '/stdlib/actor
+-* '/stdlib/runtime/memory
+
+ + actors
+   + request
+     @ op=str id=nat generation=nat revision=nat value=nat
+   + state
+     @ revision=nat value=nat data=row[nat] cancelled=nat
+   + view
+     @ id=nat kind=str generation=nat revision=nat value=nat cancelled=nat status=nat
+   + report
+     @ commands=nat replies=nat cancelled=nat errors=nat micros=nat collections=nat workers=nat stopped=bool
+   + progress
+     @ running=bool latest=actors/report
+   + kinds
+     ^ row[str]
+     ["geometry" "simulation" "asset" "network" "application"]
+   + kind
+     \ id=nat
+     ^ str
+     | actors/kinds.at((div id 100))
+   + network
+     ' Port zero is a timer-only turn. An explicit local port exercises
+     ' real libcurl transfers with a bounded response and deadline.
+     \ port=nat id=nat
+     ^ nat
+     ? (eq port 0)
+       ; (Await 0 2)
+       0
+     = address (str/cat_all ["http://127.0.0.1:" port.show "/ok?id=" id.show])
+       none row[nat]/empty
+       headers row[{* name=nat value=nat}]/empty
+       req (* (http_foot/bar "GET") (http_foot/bar address) headers none)
+       cfg (* none 3000 0 [4096])
+       ;out (Fetch req cfg)
+     ? out
+       > {./ok answer=_}
+         = {* status=_ url=_ head=_ body=_} answer
+         status
+       > {./err _} 599
+   + change
+     \ id=nat s=actors/state value=nat
+     ^ actors/state
+     = bump (s.set_revision(s.revision.inc))
+       data s.data
+     ? (lt id 100)
+       ' One Y sample in a local 8 x 8 height field.
+       | bump.set_value(value).set_data(data.put_at((mod id 64) value))
+     ? (lt id 200)
+       = velocity (add data.at(0) value)
+       | bump.set_value((add s.value velocity)).set_data([velocity])
+     ? (lt id 300)
+       = name (str/cat_all ["asset/" id.show "/" value.show])
+       | bump.set_value((Blake3 (http_foot/bar name))).set_data([value])
+     ? (lt id 400)
+       = ;status (actors/network value id)
+       | bump.set_value(status).set_data([value])
+     ' A bounded document edit log.
+     | bump.set_value(value).set_data([value].weld(data.take(15)))
+   + worker
+     \ id=nat generation=nat self=nat
+     ^ nat
+     % state=actors/state (actors/state 0 0 (row/range 0 64) 0)
+     = ;{* req=_ caps=_} (Recv[actors/request] 0)
+       op req.op
+       edit (eq op "edit")
+       stale (or (ne generation req.generation) (and edit (ne req.revision state.revision)))
+       update (and (not stale) (or edit (eq op "step")))
+       value (? (and (eq op "step") (ne (div id 100) 3)) state.revision.inc req.value)
+       next (? update (actors/change id state value) state)
+       ;saved (checkpoint/retain[actors/state] update next)
+       status (? stale 409 (? (and update (and (eq (div id 100) 3) (gt saved.value 399))) 502 200))
+       view (actors/view id (actors/kind id) generation saved.revision saved.value saved.cancelled status)
+     ? (eq op "stats")
+       ; (actors/response_to caps.at(0) (actor/observe id))
+       | _ saved
+     ? (eq op "trim")
+       ; (actors/response_to caps.at(0) (ActorTrim req.value))
+       | _ saved
+     = internal (or (eq op "step") (or (eq op "wait") (eq op "wake")))
+     ; (? internal (actor/reply caps.at(0) view) (actors/response_to caps.at(0) view))
+     ? stale (_ saved)
+     ? (eq op "dispose") 0
+     ? (or (eq op "arm") (eq op "wait"))
+       ' The next message interrupts the wait and stays in FIFO order.
+       ? (actor/timer req.value) (_ saved.set_cancelled(saved.cancelled.inc))
+       | _ saved
+     | _ saved
+   + create
+     \ id=nat generation=nat
+     ^ actor/member
+     | actor/mount (actors/worker id generation) generation
+   + wave
+     ' One outstanding request per member. Drain by identity, in any order.
+     \ members=row[actor/member] op=str arg=nat
+     ^ {* nat nat nat bool}
+     = ;count
+       | (row/range 0 members.len).fold 0
+       \ ;n=nat i=nat
+       = item members.at(i)
+       ? (not item.active) n
+       ; (actor/post item (actors/request op i item.generation 0 arg))
+       n.inc
+     % left=nat count seen=nat 0 errors=nat 0 cancelled=nat 0 stop=bool ./false
+     ? (eq left 0) (* count errors cancelled stop)
+     = ;{* v=_ caps=_} (Recv[actors/view] 0)
+     ' Only the directory can send a stop. Drain outstanding replies first.
+     ? (eq v.id members.len) (_ left seen errors cancelled ./true)
+     ' Finish the counters before Recv so a lazy sum cannot keep every reply live.
+     = bit (bex v.id)
+       bad (or (ne v.status 200) (or (ne v.generation members.at(v.id).generation) (ne (mod (div seen bit) 2) 0)))
+       ;faults (add errors bad)
+       ;interrupts (add cancelled v.cancelled)
+       ;mask (add seen bit)
+     | _ left.dec mask faults interrupts stop
+   + stress
+     \ members=row[actor/member] rounds=nat port=nat
+     ^ actors/report
+     = ;start (Now 0)
+       ;before (actor/observe 0)
+       ;{* n=_ initial_errors=_ initial=_ a=_} (actors/wave members "wait" 30000)
+       ;{* got=_ faults=_ end=_ b=_} (actors/wave members "wake" 0)
+     % i=nat 0 total=nat (add n got) errors=nat (add initial_errors faults) stopped=bool (or a b)
+     ? (or stopped (eq i rounds))
+       = ;after (actor/observe 0)
+         ;stop (Now 0)
+       | actors/report (mul n (add 2 i)) total (sub end initial) errors
+         (div (sub stop start) 1000) (sub after.collections before.collections) after.workers stopped
+     = ;{* handled=_ issues=_ cancellations=_ stop=_} (actors/wave members "step" port)
+       ;received (add total handled)
+       ;failed (add errors issues)
+     | _ i.inc received failed stop
+   + batch
+     ' A private reply mailbox per batch. Handles travel as capabilities,
+     ' never as part of the immutable generation list.
+     \ req=actors/request self=nat
+     ^ nat
+     = ;{* gens=_ caps=_} (Recv[row[nat]] 0)
+       background (eq req.op "begin")
+       members
+         | (row/range 0 gens.len).map
+         \ i=nat
+         | actor/member caps.at((add 2 i)) gens.at(i) (ne gens.at(i) 0)
+     ; (? background (actors/response_to caps.at(1) ./true) 0)
+     = ;report (actors/stress members req.revision req.value)
+     ; (Send caps.at(0) report)
+     ; (helm/close_caps caps.drop(2))
+     ; (CloseHandle caps.at(0))
+     ? background 0
+     | actors/response_to caps.at(1) report
+   + address
+     \ self=iota
+     ^ path
+     [self 'io 'actors]
+   + response_to
+     \ reply=nat value=any
+     ^ nat
+     | actor/reply reply (either/ok[str any] value)
+   + directory
+     \ members=row[actor/member]
+     ^ str
+     = names
+       | (row/range 0 actors/kinds.len).map
+       \ k=nat
+       = start (mul k 100)
+         here members.drop(start).take(100)
+         live here.filter(\ node=actor/member node.active)
+       | str/cat_all [actors/kinds.at(k) " " start.show "-" (add start 99).show " (" live.len.show " live)"]
+     | str/join ", " names
+   + serve
+     \ init=feet/init self=nat
+     ^ nat
+     = ;pool (actor/group 500 (\ i=nat actors/create(i 1)))
+       ;tracer (Spawn actor/tracer)
+     % members=row[actor/member] pool job=maybe[nat] ./none last=actors/report (actors/report 0 0 0 0 0 0 0 ./false)
+       waiting=row[nat] row[nat]/empty
+     = ;{* raw=_ caps=_} (Recv[any] 0)
+     ? (eq caps.len 0)
+       = done=actors/report raw
+       ; (CloseHandle job.fall(0))
+       ; (waiting.fold 0 (\ ;ignored=nat dest=nat actors/response_to(dest done)))
+       | _ members ./none done row[nat]/empty
+     ; (helm/close_caps caps.drop(1))
+     = reply caps.at(0)
+       fail (\ text=str actor/reply(reply (either/err[str any] text)))
+     > call=foot_service/call raw
+       ; (fail "expected a service call")
+       | _ members job last waiting
+     > req=actors/request call.body
+       ; (fail "expected an actor request")
+       | _ members job last waiting
+     = id req.id
+       op req.op
+     ? (eq op "discover")
+       ; (actors/response_to reply (actors/directory members))
+       | _ members job last waiting
+     ? (eq op "ids")
+       = ids (row/range 0 members.len).filter(\ i=nat members.at(i).active)
+       ; (actors/response_to reply ids)
+       | _ members job last waiting
+     = busy job.is_some
+     ? (eq op "progress")
+       ; (actors/response_to reply (actors/progress busy last))
+       | _ members job last waiting
+     ? (eq op "stop")
+       ? (not busy)
+         ; (actors/response_to reply last)
+         | _ members job last waiting
+       ; (Send job.fall(0) (actors/view members.len "stop" 0 0 0 0 0))
+       | _ members job last waiting.snoc(reply)
+     ? (and busy (or (eq op "dispose") (eq op "mount")))
+       ; (fail "stop the batch before changing membership")
+       | _ members job last waiting
+     ? (or (eq op "stress") (eq op "begin"))
+       ? (or busy (or (gt req.revision 512) (gt req.value 65535)))
+         ; (fail "batch busy or out of bounds")
+         | _ members job last waiting
+       = gens members.map(\ item=actor/member ? item.active item.generation 0)
+         handles members.map(\ item=actor/member item.handle)
+         ;runner (Spawn (actors/batch req))
+       ; (SendCaps runner gens [0 reply].weld(handles))
+       ; (CloseHandle reply)
+       | _ members (./some runner) last waiting
+     ? (ge id members.len)
+       ; (fail "unknown actor")
+       | _ members job last waiting
+     = item members.at(id)
+       activate (eq op "mount")
+     ? (and activate (not item.active))
+       = ;fresh (actors/create id item.generation.inc)
+       ; (actors/response_to reply fresh.generation)
+       | _ members.put_at(id fresh) job last waiting
+     ? (or activate (not item.active))
+       ; (fail "invalid actor lifetime")
+       | _ members job last waiting
+     ? (eq op "trace")
+       ? (? (ge req.value members.len) ./true (not members.at(req.value).active))
+         ; (fail "invalid peer lifetime")
+         | _ members job last waiting
+       ; (actor/trace tracer item members.at(req.value) reply)
+       | _ members job last waiting
+     = allowed=row[str] ["read" "stats" "trim" "dispose" "edit" "arm" "cancel"]
+     ? (not (allowed.any (\ key=str eq(key op))))
+       ; (fail "invalid actor action")
+       | _ members job last waiting
+     = msg (? (eq op "edit") req req.set_generation(item.generation))
+     ; (actor/forward item msg reply)
+     ? (not (eq op "dispose")) (_ members job last waiting)
+     = ;stopped (actor/detach item)
+     | _ members.put_at(id stopped) job last waiting
+   + start
+     \ server=nat self=iota arguments=row[str]
+     ^ nat
+     = home (actors/address self)
+       card (root/named "Actors" "Live actor directory")
+       commands=row[foot_command] [(task/vines [(* home (writ/make card))])]
+       req (feet/request '/actors/install (feet/query/commit ./none commands))
+     ; (SendCaps server req [0])
+     = ;{* answer=_ caps=_} (Recv[feet/reply] 0)
+     ; (helm/close_caps caps)
+     > result=feet/result/committed answer.body (error (pails/t "Actor installation failed"))
+     ? result.err.is_some (error (pails/t "Actor installation refused"))
+     ; (SendCaps server (helm/startup/register home actors/serve) [0])
+     = ;{* ack=_ more=_} (Recv[helm/startup/ack] 0)
+     ; (helm/close_caps more)
+     ? ack.err.is_some (error (pails/t "Actor registration failed")) 0
+
+   + call
+     \ live=compiler_services/session req=actors/request
+     ^ any
+     = message=pail req
+     | live..call((actors/address live.self) message)
+   + discover
+     \ live=compiler_services/session
+     ^ str
+     | actors/call live (actors/request "discover" 0 0 0 0)
+   + read
+     \ live=compiler_services/session id=nat
+     ^ actors/view
+     | actors/call live (actors/request "read" id 0 0 0)
+   + inspect
+     \ live=compiler_services/session id=nat
+     ^ actor/metrics
+     | actors/call live (actors/request "stats" id 0 0 0)
+   + edit
+     \ live=compiler_services/session before=actors/view value=nat
+     ^ actors/view
+     | actors/call live (actors/request "edit" before.id before.generation before.revision value)
+   + arm
+     \ live=compiler_services/session id=nat millis=nat
+     ^ actors/view
+     | actors/call live (actors/request "arm" id 0 0 millis)
+   + cancel
+     \ live=compiler_services/session id=nat
+     ^ actors/view
+     | actors/call live (actors/request "cancel" id 0 0 0)
+   + dispose
+     \ live=compiler_services/session id=nat
+     ^ actors/view
+     | actors/call live (actors/request "dispose" id 0 0 0)
+   + mount
+     \ live=compiler_services/session id=nat
+     ^ nat
+     | actors/call live (actors/request "mount" id 0 0 0)
+   + run
+     \ live=compiler_services/session rounds=nat port=nat
+     ^ actors/report
+     | actors/call live (actors/request "stress" 0 0 rounds port)
+   + begin
+     \ live=compiler_services/session rounds=nat port=nat
+     ^ bool
+     | actors/call live (actors/request "begin" 0 0 rounds port)
+   + ids
+     \ live=compiler_services/session
+     ^ row[nat]
+     | actors/call live (actors/request "ids" 0 0 0 0)
+   + trace
+     \ live=compiler_services/session id=nat peer=nat
+     ^ memory/retention
+     = ;bins=row[nat] (actors/call live (actors/request "trace" id 0 0 peer))
+     | memory/split bins
+   + trim
+     \ live=compiler_services/session id=nat threshold=nat
+     ^ nat
+     | actors/call live (actors/request "trim" id 0 0 threshold)
+   + capture
+     \ live=compiler_services/session
+     ^ memory/report
+     = ;keys (actors/ids live)
+     | memory/survey[nat] keys (\ i=nat str/cat_all([(actors/kind i) "/" i.show]))
+       (actors/inspect live) row[memory/resource]/empty
+   + stop
+     \ live=compiler_services/session
+     ^ actors/report
+     | actors/call live (actors/request "stop" 0 0 0 0)
+   + progress_of
+     \ live=compiler_services/session
+     ^ actors/progress
+     | actors/call live (actors/request "progress" 0 0 0 0)

@@ -76,51 +76,17 @@ remains outside the agreed scope: non-ASCII text produces the existing ASCII
 error. Counting characters for the inspector's long-line wrapping does not add a
 Unicode measurement backend.
 
-## Reproducing validation
+## Verification
 
-```sh
-bash goo/scripts/porting/build-application-oracle.sh
-python3 goo/scripts/porting/check-application.py --workers 2
-python3 goo/scripts/porting/check-application-cli.py
-python3 goo/scripts/porting/check-application-workers.py
-python3 goo/scripts/porting/check-application-escaping.py
-python3 goo/scripts/porting/check-application-large.py
-# With a replacement server running against an isolated GOO_ROOT:
-python3 goo/test/http-layout.py http://localhost:8000
-python3 goo/scripts/porting/check-application-http.py http://localhost:8000
-```
+Run the [renderer profile checks](README.md#tests) from the Shrine root.
+For a smoke test of the standalone compiler and HTTP adapter, use the
+[commands above](#running). Use an isolated copy of the examples directory
+when testing saves. The inspector writes through to `GOO_ROOT/examples`.
 
-The application oracle is test-only and imports the unchanged Haskell views.
-Its real UUIDs are supplied to the native test invocation, allowing exact snapshot
-comparison without replacing arbitrary strings. HTML comparison parses JSON
-script contents and preserves ordinary text, classes and attributes. Snapshot
-text, summaries, stage order and diff output are compared exactly.
+The earlier Haskell comparison scripts and frozen inputs require a separate
+oracle checkout. They are outside this mount. The [Goobase test suite](README.md#verify-goobase)
+covers the native and WASM gallery.
 
-Create a fresh test root with
-`python3 goo/scripts/porting/prepare-application-root.py /tmp/goo-u-isolated`
-(the directory must be empty). For the live browser lifecycle test, run
-`python3 goo/scripts/porting/application-browser-server.py /tmp/goo-u-isolated 8799`,
-open `http://localhost:8799/_u/harness`, and press
-**Run live endpoint checks**. It serves the real replacement endpoints and only
-delays selected layout responses. It tests both ordinary fetch cancellation and
-the revision guard when cancellation is deliberately ignored. The resulting
-report is written to `.build/application-browser-results.json`.
-
-The HTTP suite saves a disposable `gate-u-save-test` example. Always use a copied
-root for integration tests; never run it against frozen reference inputs.
-
-HTML escaping matches Blaze's removal of nonprinting C0 characters, preserving
-tab, LF and CR. The application escaping regression checks every supported C0
-character, literal escapes and HTML closing tags. The inherited Foil transport
-rejects NUL strings; this chunk does not change that string contract.
-
-The first [performance pass](../../../goo/porting/perf-pass-01/README.md) records warm
-inspection timings against the Haskell oracle, before/after native measurements,
-and sampled memory. It is not the full item-35 acceptance workload.
-
-Static SSR never constructs inspector snapshots. It returns length-delimited raw
-UTF-8 HTML with small status/diagnostic metadata; the HTML is not JSON-escaped on
-the internal wire. Inspector endpoints retain their browser-facing JSON API.
-Examples and editable inspector assets remain live files and do not require a
-compiler rebuild after saves. Fonts and generated rule/metric inputs remain
-verified build dependencies.
+Static SSR returns length-delimited UTF-8 HTML and small status and diagnostic
+records. Inspector endpoints retain their browser-facing JSON API. Saves
+update live files. Changes to fonts, rules or metric inputs require a rebuild.

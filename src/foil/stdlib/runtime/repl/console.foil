@@ -1,5 +1,7 @@
 ~~ next
 -* '/stdlib/runtime/repl/language
+-* '/stdlib/runtime/compiler_services
+-* '/stdlib/json [at=repl_json]
 -* '/stdlib/runtime/presentation/namespace_console
 
  + repl_console
@@ -51,14 +53,19 @@
          out.weld(:/parse_path("/".cat(part)))
      ? (gt result.len 128) (repl/fail[path] "invalid namespace path")
      result
+   + capture
+     \ context=:/context
+     ^ feet/result/snapshot
+     = req | feet/request '/repl/read (feet/query/snapshot)
+     = ;reply (repl_io/namespace context.handler req)
+     > snapshot=feet/result/snapshot reply.body
+       | repl/fail[feet/result/snapshot] "namespace read failed"
+     snapshot
    + read
      \ context=:/context pax=path epoch=maybe[nat] after=maybe[path]
        children=bool operations=bool
      ^ namespace_console/snapshot
-     = req    | feet/request '/repl/read (feet/query/snapshot)
-       ;reply (repl_io/namespace context.handler req)
-     > answer=feet/result/snapshot reply.body
-       | repl/fail[namespace_console/snapshot] "namespace read failed"
+     = ;answer (:/capture context)
      | :/unwrap (namespace_console/read pax epoch after children
        operations answer.state)
    + slot_line
@@ -216,6 +223,42 @@
          (namespace_console/header snapshot).cat(str/nl))
      ; (:/print_slots context.handler held page)
      | :/text context page.total.show.cat(" slots")
+   + receipt_path
+     \ state=namespace
+     ^ path
+     % serial=nat state.local.top.inc
+     = path=path [state.self 'io 'repl 'receipts ($u serial)]
+     ? (sovereign_peek_value path state).is_empty path
+     | _ serial.inc
+   + record_at
+     \ snap=feet/result/snapshot source=path
+     ^ myth
+     > {./some card=_} (sovereign_care_value ./x source snap.state).fil
+       | repl/fail[myth] "record missing"
+     card
+   + send
+     \ handler=nat snap=feet/result/snapshot source=path
+       input=pail
+     ^ compiler_services/receipt
+     = fail repl/fail[compiler_services/receipt]
+     ? (not (pith_prefix [snap.state.self 'lib] source))
+       | fail "expected a local published command hand"
+     = receipt  | :/receipt_path snap.state
+       card     | command_hand/card source input
+       cmd      | task/vine receipt (writ/make card)
+       query    | feet/query/commit (./some snap.revision) [cmd]
+       request  | feet/request '/repl/invoke query
+       ;reply   (repl_io/namespace handler request)
+     > ack=feet/result/committed reply.body
+       | fail "expected a commit reply"
+     ? ack.err
+       > {./some problem=_}
+         > rejected=feet/rejection problem
+           | fail "hand invocation rejected"
+         | fail (str/from_atom (iota_show rejected.reason))
+     > {./some actual=_} (command_hand/result_at receipt ack.state)
+       | fail "missing hand receipt"
+     | compiler_services/receipt receipt actual.status actual.body
    + execute
      \ context=:/context command=:/command
      ^ {* :/context :/value}
@@ -251,3 +294,62 @@
          ? value
            > {./number number=_} number.show
            > {./text text=_} text
+
+   ' A live expression has its compiler descriptor. Use it for the outer
+   ' record so text, numbers and field names survive PLAN lowering.
+   + leaf
+     \ mold=type value=any
+     ^ str
+     = tag=nat
+       > {./nat aura=_} mold "?"
+       aura
+     ? (eq tag "tu")
+       = s=str value
+       ? (le s.len 4096) (repl_json/show_str s)
+       | str/cat_all ["<text " s.len.show " bytes>"]
+     ? (and (eq tag 0) (le (wid value) 128))
+       = n=nat value
+       n.show
+     (value_preview/render value 5 12).text
+   + describe
+     \ mold=type value=any
+     ^ str
+     > {./rec cstr=_ items=_} mold (:/leaf mold value)
+     ? (or (gt items.len 8) (not (eq items.len (rep_sz value))))
+       (value_preview/fields value cstr 6 96).text
+     % i=nat 0 parts=row[str] row[str]/empty
+     ^ str
+     ? (eq i items.len)
+       = name (str/from_atom (show/tail cstr))
+       (value_preview/finish_fields name cstr parts ./false).text
+     = {* face=_ item=_} items.at(i)
+       text (:/leaf item (rep_ix i value))
+       label (str/from_atom (tyshow/atom_text face))
+       part (? (eq face i) text (str/cat_all [label " = " text]))
+     | _ i.inc parts.snoc(part)
+   + fault_message
+     \ value=any
+     ^ str
+     > fault=repl/fault value ""
+     fault.message
+
+   ' Keep the bootstrap evaluator available to worlds without a compiler.
+   + live
+     \ evaluate={\ compiler_services/session str ^ either[str str]}
+       context=:/context text=str
+     ^ {* :/context :/value}
+     = source | repl_language/trim text
+     ? (eq source.len 0) (:/text context "")
+     ? (eq source.at(0) 58) (:/eval context source)
+     = ;snap (:/capture context)
+       read | :/record_at snap
+       send | :/send context.handler snap
+       call
+         \ target=path body=any
+         ^ any
+         = msg | foot_service/request target body
+         | repl_io/call[any] context.handler (repl_protocol/request/service msg)
+       live | compiler_services/session snap.state.self read send call
+     ? (evaluate live source)
+       > {./err why=_} (:/text context "error: ".cat(why))
+       > {./ok shown=_} (:/text context shown)

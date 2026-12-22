@@ -1,0 +1,222 @@
+- goo_app/virtual_list
+- goo_app/display
+
+' Each window and fixed-pitch occurrence owns an independent session.
+' The host stages a step and commits only when all participants are ready.
++ goo_workspace
+  + draft
+    : guard=str fields=mop[str str goo_virtual/key_lt]
+  + attempt
+    : owner=str id=str place=str slot=str form=json
+  + model
+    : choices=mop[str json goo_virtual/key_lt] recipes=mop[str str goo_virtual/key_lt] drafts=mop[str goo_workspace/draft goo_virtual/key_lt] pending=maybe[goo_workspace/attempt]
+  + initial
+    ^ goo_workspace/model
+    | goo_workspace/model (mop/empty) (mop/empty) (mop/empty) .none
+  + step
+    : state=goo_workspace/model error=str
+  + ok
+    \ state=goo_workspace/model
+    ^ goo_workspace/step
+    | goo_workspace/step state ""
+  + placement
+    : height=nat offset=nat first=nat end=nat limit=nat slot=nat hit=bool
+  + move
+    : pages=row[goo_page_cache/page] placement=goo_workspace/placement
+  + place
+    ' Only the four page keys cross a scroll. Keep the book, bindings and
+    ' prepared rows out of the evaluator's normal form.
+    \ pages=row[goo_page_cache/page] count=nat pitch=nat overscan=nat height=nat width=nat available=nat offset=nat
+    ^ maybe[goo_workspace/move]
+    = h (? (lt available height) available height)
+    < win (goo_virtual/viewport count offset h pitch overscan)
+    = limit (sub (mul win.count win.pitch) h)
+      next (goo_page_cache/touch pages [width h win.first win.end])
+      bounds (goo_workspace/placement h win.offset win.first win.end limit next.pages.at(0).slot next.hit)
+    | ./some (goo_workspace/move next.pages bounds)
+  ' A pane owns one outstanding read. Reuse the page cache key within that
+  ' mount generation. The original pixel offset validates the response.
+  + pending
+    : key=row[nat] source=nat decoding=bool
+  + book
+    : pages=row[goo_page_cache/page] work=maybe[goo_workspace/pending]
+  + command
+    : height=nat offset=nat first=nat end=nat limit=nat slot=nat op=nat source=nat
+  + dispatch
+    : book=row[goo_workspace/book] command=goo_workspace/command
+  + advance
+    \ state=row[goo_workspace/book] count=nat pitch=nat overscan=nat height=nat width=nat available=nat offset=nat mode=nat ready=bool
+    ^ maybe[goo_workspace/dispatch]
+    = old (? state.len state.at(0) (goo_workspace/book [] .none))
+    < moved (goo_workspace/place old.pages count pitch overscan height width available offset)
+    ' Host ABI matches Pane::ProviderKind and Pane::Command.
+    = indexed=nat 0 local=nat 2 discovering=nat 3
+      reuse=nat 0 build=nat 1 wait=nat 2 fetch=nat 3 decode=nat 4 install=nat 5
+      p moved.placement
+      issue
+        \ op=nat source=nat work=maybe[goo_workspace/pending]
+        ^ maybe[goo_workspace/dispatch]
+        = pages (? (or p.hit (or (eq op build) (eq op install))) moved.pages old.pages)
+        | ./some (goo_workspace/dispatch [(goo_workspace/book pages work)]
+            (goo_workspace/command p.height p.offset p.first p.end p.limit p.slot op source))
+    ' Indexed providers complete immediately. Discovery has no page yet.
+    ? (eq mode indexed) (issue (? p.hit reuse build) p.offset .none)
+    ? (or (eq mode discovering) (and old.work.is_some !ready))
+      | issue (? p.hit reuse wait) p.offset old.work
+    ? p.hit (issue reuse p.offset .none)
+    = key moved.pages.at(0).key
+      fresh (goo_workspace/pending key p.offset (eq mode local))
+      start (issue (? fresh.decoding decode fetch) p.offset (./some fresh))
+    > (./some job) old.work start
+    ? !(equal[row[nat]] key job.key) start
+    ? job.decoding (issue install job.source .none)
+    | issue decode job.source (./some job.set_decoding(.true))
+  + text
+    \ doc=json key=str
+    ^ str
+    | goo_display/text (goo_display/get doc key)
+  + strings
+    \ items=mop[str str goo_virtual/key_lt]
+    ^ json
+    | json/obj items.tap.map((\ [key value] (jkv key (json/str value))))
+  + edits
+    \ m=goo_workspace/model batch=row[str]
+    ^ goo_workspace/step
+    = book m
+      fail (\ reason=str (goo_workspace/step m reason))
+      invalid (fail "Expected a bound input")
+    ? book.pending.is_some (fail "Resolve the pending save before changing inputs")
+    % i=nat 0 all=mop[str goo_workspace/draft goo_virtual/key_lt] book.drafts
+    ^ goo_workspace/step
+    ? (eq i batch.len) (goo_workspace/ok book.set_drafts(all))
+    ? (gt (add i 7) batch.len) invalid
+    = owner batch.at(i)
+      id batch.at(i.inc)
+      value batch.at((add i 2))
+      seed batch.at((add i 3))
+      flag (eq batch.at((add i 5)) "1")
+      guard batch.at((add i 6))
+    > (./some maximum) (nat/parse batch.at((add i 4))) invalid
+    ? (and flag !(or (eq value "true") (eq value "false"))) (fail "Boolean input requires true or false")
+    = valid=bool
+        ? (eq maximum 0) .true
+        % j=nat 0 number=nat 0
+        ? (gt number maximum) .false
+        ? (eq j value.len) .true
+        = byte value.at(j)
+        ? !(digit_byte byte) .false
+        | _ j.inc (add (mul number 10) (sub byte 48))
+    ? !valid (fail "Slider requires a decimal within its maximum")
+    = draft all.get(owner).fall((goo_workspace/draft guard (mop/empty)))
+      fields (? (eq value seed) draft.fields.del(id) draft.fields.put(id value))
+    ? !(eq draft.guard guard) (fail "Inputs changed at their source while this draft was open")
+    | _ (add i 7) (? fields.size all.put(owner draft.set_fields(fields)) all.del(owner))
+  + validate
+    \ m=goo_workspace/model guards=json
+    ^ goo_workspace/step
+    = drafts m.drafts.tap
+    % i=nat 0
+    ^ goo_workspace/step
+    ? (eq i drafts.len) (goo_workspace/ok m)
+    = entry drafts.at(i)
+      guard (goo_display/get guards entry.key)
+    ? (equal[json] guard jnull) (goo_workspace/step m "The owner of an unsaved draft was replaced")
+    ? !(eq entry.val.guard (goo_display/text guard)) (goo_workspace/step m "Inputs changed at their source while this draft was open")
+    | _ i.inc
+  + select
+    \ m=goo_workspace/model sid=str doc=json
+    ^ goo_workspace/step
+    = book m
+      member (goo_display/get doc "member")
+      retiring (goo_display/array (goo_display/get doc "retiring"))
+      changed !(equal[json] member book.choices.get(sid).fall(jnull))
+    ? !changed (goo_workspace/ok book)
+    ? book.pending.is_some (goo_workspace/step m "Resolve the pending save before switching rows")
+    % i=nat 0 recipes=mop[str str goo_virtual/key_lt] book.recipes
+    ^ goo_workspace/step
+    ? (eq i retiring.len)
+      | goo_workspace/ok book.set_choices(book.choices.put(sid member)).set_recipes(recipes)
+    = follower retiring.at(i)
+    ? book.drafts.has((goo_workspace/text follower "owner"))
+      | goo_workspace/step m "Unsaved input: save before switching rows"
+    | _ i.inc recipes.del((goo_workspace/text follower "place"))
+  + transition
+    \ book=goo_workspace/model place=str slot=str
+    ^ goo_workspace/model
+    ? (eq slot "") book
+    | book.set_recipes(book.recipes.put(place slot))
+  + activate
+    \ m=goo_workspace/model owner=str doc=json
+    ^ goo_workspace/step
+    = book m
+      fail (\ reason=str (goo_workspace/step m reason))
+      text (goo_workspace/text doc)
+      id (text "id")
+      kind (text "kind")
+      place (text "place")
+      slot=str (? (eq kind "invoke") "" (text "slot"))
+      local (eq kind "become")
+    ? !(or local (or (eq kind "invoke") (eq kind "invoke-and-become"))) (fail "Control has no activation")
+    ? (and !(eq kind "invoke") (or (eq slot "") !(equal[json] (goo_display/get doc "follower") (json/boo .true))))
+      | fail "Transition requires a follower"
+    ? book.pending
+     > (./some pending)
+      ? !(and (eq pending.owner owner) (eq pending.id id)) (fail "Resolve the pending save first")
+      | goo_workspace/ok book
+    ? local
+      ? book.drafts.has(owner) (fail "Unsaved input: save before leaving")
+      | goo_workspace/ok (goo_workspace/transition book place slot)
+    ? (equal[json] (goo_display/get doc "captures") (json/boo .true))
+      | fail "This host does not yet support captured selection operands"
+    = snap (goo_display/get doc "snapshot")
+      from (goo_display/get snap)
+      inputs (goo_display/array (goo_display/get doc "inputs"))
+      fields book.drafts.get(owner).fall((goo_workspace/draft "" (mop/empty))).fields
+      arg
+        \ item=json
+        ^ jkv
+        = ident (goo_workspace/text item "id")
+          slot (goo_workspace/text item "slot")
+          value fields.get(ident).fall((goo_workspace/text item "seed"))
+        | jkv (str/cat_all ["input:" slot]) (json/str value)
+      head=row[jkv] [(jkv "target" (from "subject")) (jkv "subject" (from "target"))
+        (jkv "view" (json/str (text "view"))) (jkv "control" (goo_display/get doc "route"))
+        (jkv "expected" (from "expected")) (jkv "displayed" (from "displayed"))
+        (jkv "publication" (from "publication")) (jkv "invocation" (json/str (text "invocation")))]
+      form (json/obj head.weld(inputs.map(arg)))
+      attempt (goo_workspace/attempt owner id place slot form)
+    | goo_workspace/ok book.set_pending((./some attempt))
+  + accepted
+    \ subject=str doc=json
+    ^ bool
+    = text (goo_workspace/text doc)
+      guards=row[str] ["life" "expected" "displayed" "publication" "recipePublication"]
+      valid
+        \ name=str
+        ^ bool
+        = value (text name)
+        ? (eq value.len 0) .false
+        % j=nat 0
+        ? (eq j value.len) .true
+        ? !(digit_byte value.at(j)) .false
+        | _ j.inc
+      covered
+        \ value=json
+        ^ bool
+        > (json/str id) value .false
+        .true
+    ? !(eq subject (text "subject")) .false
+    ? !(eq (text "target").slice(0 1) "/") .false
+    > (json/num negative seq) (goo_display/get doc "projectionSeq") .false
+    > (json/arr ids) (goo_display/get doc "coveredOperationIds") .false
+    | and !negative (and guards.all(valid) ids.all(covered))
+  + receipt
+    \ m=goo_workspace/model status=nat body=json
+    ^ goo_workspace/step
+    > (./some pending) m.pending (goo_workspace/step m "No pending save")
+    = clear m.set_pending(.none)
+    ? (and (ge status 400) (lt status 500)) (goo_workspace/ok clear)
+    ? !(and (eq status 200) (goo_workspace/accepted (goo_workspace/text pending.form "target") body))
+      | goo_workspace/step m "Save outcome unknown. Retry the same control."
+    = next (goo_workspace/transition clear pending.place pending.slot)
+    | goo_workspace/ok next.set_drafts(next.drafts.del(pending.owner))

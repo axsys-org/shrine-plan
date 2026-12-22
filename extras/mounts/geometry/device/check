@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Run from any directory. Wisp and plan.so must implement the same PLAN ABI.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+host="$root/extras/mounts/goo/host"
+mode=check
+case ${1-} in
+    --help|-h)
+        cat <<'HELP'
+Usage: geometry/device/check [--foil|--doctor|--material|--play|--switch|--play-switch|--build] [directory]
+
+  --foil       Check geometry and render behavior without a GPU or C++ build.
+  --doctor     Check the native toolchain and live renderer without launching.
+  --material   Build and verify a million particles, two views and live edits.
+  --switch     Verify five Goo consumers, the shared simulation, inspector and Eden edits.
+  --play-switch  Open two Goo windows with independent cameras, inspectors and Eden.
+  --play       Build and open two native cameras plus an Eden prompt on stdin.
+  --build      Publish and compile only. The default also runs scene-check.
+
+Set PETAFAB_ROOT for an external checkout. ENKI_ROOT overrides the pinned runtime. GOO_RUNTIME and
+WISP select an existing matched toolchain. SLANGC selects the compiler.
+HELP
+        exit 0;;
+    --foil)
+        (( $# == 1 )) || { echo '--foil takes no output directory.' >&2; exit 2; }
+        FOIL_MOUNT=render exec "$host/export-pin" --test geometry/tests render/tests render/implementation_tests;;
+    --material|--play|--doctor|--switch|--play-switch)
+        mode=${1#--}; shift
+        export GOO_EDEN=1 PARTICLE_ENTRY=particles/million;;
+    --build) mode=build; shift;;
+    -*) echo 'Unknown option. See --help.' >&2; exit 2;;
+esac
+(( $# <= 1 )) || { echo 'Expected at most one output directory.' >&2; exit 2; }
+default=geometry-device
+providers=0
+live=${GOO_EDEN:-0}
+if [[ $mode == *switch ]]; then default=geometry-switch; providers=1; live=0; fi
+if [[ $mode == material || $mode == play ]]; then default=geometry-material; fi
+out=${1:-"$root/.check/$default"}
+export FOIL_MOUNT=geometry GOO_EMBED=1
+fail() { echo "$*" >&2; exit 1; }
+for tool in cmake jq; do command -v "$tool" >/dev/null || fail "Missing $tool on PATH."; done
+if [[ -z ${WISP:-} || -z ${GOO_RUNTIME:-} ]]; then
+    command -v nix >/dev/null || fail 'Install Nix or supply both WISP and GOO_RUNTIME.'
+fi
+[[ -z ${WISP:-} ]] || command -v "$WISP" >/dev/null || fail "WISP is unavailable at $WISP"
+if [[ -z ${GOO_RUNTIME:-} ]]; then
+    if [[ -n ${ENKI_ROOT:-} ]]; then
+        grep -qs er_mt_executor_listen "$ENKI_ROOT/pkg/enki/include/enki/actor.h" ||
+            fail "Missing resident mailbox API in ENKI_ROOT=$ENKI_ROOT"
+    fi
+else
+    [[ -x $GOO_RUNTIME/bin/pack && -r $GOO_RUNTIME/lib/session.so && -r $GOO_RUNTIME/share/p6.rvr ]] ||
+        fail "Missing native pack, session.so or p6.rvr under GOO_RUNTIME=$GOO_RUNTIME"
+fi
+gpu=$("$host/renderer")
+if (( providers )) && [[ ! -r $gpu/examples/goo_atlas/atlas.hpp ]]; then
+    fail "The live Goo view requires the shared atlas. Set PETAFAB_ROOT to the matching NoGraphicsAPI checkout."
+fi
+for file in examples/goo_atlas/petafab/{live,pipeline}.h tools/shader_compiler.hpp; do
+    [[ -r $gpu/$file ]] || fail "Missing $file under $gpu. Set PETAFAB_ROOT to the matching petafab checkout."
+done
+if [[ $mode == doctor ]]; then
+    out=$(mktemp -d)
+    trap 'rm -rf -- "$out"' EXIT
+fi
+mkdir -p "$out"
+out=$(realpath "$out")
+# Resolve the GPU toolchain before spending time compiling the Foil program.
+"$host/configure" -S "$here" -B "$out" -DLIVE_SHADER="$live" -DSCENE_PROVIDERS="$providers"
+# Build the actual reflection consumer to check the companion's Slang ABI.
+cmake --build "$out" --target scene-record -j2 ||
+    fail "Building scene-record failed. Check Slang and linked reflection support under $gpu."
+if [[ $mode == doctor ]]; then
+    echo "Native configure passed for $gpu. No GPU commands submitted."
+    exit 0
+fi
+if [[ -z ${GOO_RUNTIME:-} ]]; then
+    GOO_RUNTIME=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/session.nix")
+fi
+export GOO_RUNTIME
+install -m755 "$GOO_RUNTIME/lib/session.so" "$out/plan.so"
+if ((providers)); then
+    FOIL_MOUNT=render "$host/export-pin" "$out/ticker.h" render/live live/providers --actor
+elif [[ ${GOO_EDEN:-0} == 1 ]]; then
+    FOIL_MOUNT=render "$host/export-pin" "$out/ticker.h" render/live live/simulation --actor
+else
+    FOIL_MOUNT=render "$host/export-pin" "$out/ticker.h" render/live live/clock --actor
+fi
+"$host/export-pin" "$out/scene.h" geometry/scene scene/prepare --kernel
+if ((providers)); then
+    "$host/export-pin" "$out/program.h" geometry/particles particles/million --kernel
+    FOIL_SLANG="$out/program.slang" "$host/export-pin" "$out/compute.h" geometry/orbit orbit/prepare --kernel
+else
+    FOIL_SLANG="$out/program.slang" "$host/export-pin" "$out/program.h" geometry/particles "${PARTICLE_ENTRY:-particles/prepare}" --kernel
+fi
+if ((providers)); then
+    FOIL_MOUNT=render GOO_BRIDGE_OUTPUT="$out" "$host/export-pin" "$out/composite.h" render/universe universe/prepare --kernel
+else
+    FOIL_MOUNT=goo-paint FOIL_SLANG="$out/composite.slang" "$host/export-pin" "$out/composite.h" goo_app/loupe loupe/prepare --kernel
+fi
+targets=(scene-check)
+if [[ $(uname -s) == Linux ]]; then targets+=(scene-live); fi
+cmake --build "$out" --target "${targets[@]}" -j4
+cd "$out"
+case $mode in
+    build) exit 0;;
+    material) exec "$here/check-material" "$out";;
+    switch) exec ./scene-check;;
+    play-switch)
+        [[ -x ./scene-live ]] || fail 'The native two-window demo currently requires Linux.'
+        echo 'Hover to preview, click to change shape, drag to orbit. P pauses both views. R resets the camera.'
+        echo 'Try (implementation/use eden (implementation/read eden) 2) for Enki, 1 for Slang, 0 to clear.'
+        echo "Try (implementation/set eden (implementation/read eden) '/geometry \"knot\") and (implementation/inspect eden)."
+        exec ./scene-live --eden --compose;;
+    play)
+        [[ -x ./scene-live ]] || fail 'The native two-window demo currently requires Linux.'
+        echo 'Try (live/overlay eden (shared/read eden live/spiral.name) "material")'
+        echo "Then (live/set eden (shared/read eden live/spiral.name) '/gov/finish/roughness 875)"
+        exec ./scene-live --eden;;
+esac
+if [[ ${GOO_EDEN:-0} == 1 ]]; then exec ./scene-check --eden; fi
+exec ./scene-check

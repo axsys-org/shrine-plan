@@ -1,0 +1,49 @@
+# A first Petafab application
+
+[Counter source](counter.foil) · [Mount descriptor](mount.json) · [Build script](build) · [Stage contract](../petafab-engine/API.md)
+
+The counter is a complete application in one Foil module. Install the [static site toolchain](../petafab-engine/DEVELOPING.md#toolchain) and Node, then build and inspect it from the Shrine repository root.
+
+```sh
+extras/mounts/petafab-engine/dev
+```
+
+Open [the paired preview](http://127.0.0.1:8775/). Click **Add one** or press Space or Enter in the application. Hold the button, drag outside and release. The count stays put. Resize the application and the count stays visible. Click the performance panel to use its [shortcuts](../petafab-perf/README.md).
+
+## Follow one click
+
+1. [The browser shell](../petafab-engine/browser/boot.mjs) loads the pin. [The stage](../petafab-engine/core.mjs) asks for the manifest. The counter declares the outline file and opts into inline layout.
+2. On `init` the engine passes an empty token and the logical window size. [The counter](counter.foil) computes the button position once for both paint and hit testing. The first reply includes the token `0|`, the vector list and a control named `add`.
+3. On `down` the counter records the pointer ID after the separator, asks for capture and darkens the button. On `up` it checks both the pointer and the bounds. Cancellation and resizing clear the press. The count changes only on a matching release inside the button, a key or a semantic activation.
+4. A move with no state change returns only the event properties. The browser updates the cursor and keeps the canvas. The count label and control description update together when the value changes.
+
+The delimiter works here because counts and device IDs are restricted values. Encode arbitrary text with an unambiguous format before storing it in a token. The session lives in memory and ends when the window closes.
+
+## Run without graphics
+
+```sh
+extras/mounts/petafab-starter/build
+node extras/mounts/petafab-starter/headless.mjs
+```
+
+The [headless example](headless.mjs) opens the pin and submits the retained list to an assertion instead of a graphics driver. It checks pointer ownership, cancellation and semantic activation across resize.
+
+## Use the same pin elsewhere
+
+```sh
+extras/mounts/petafab-starter/build .check/counter
+node extras/mounts/goo/wasm/serve.mjs .check/counter 8776
+```
+
+Open [the standalone build](http://127.0.0.1:8776/). The site contains the counter only. For a [native Wayland window](../petafab-engine/README.md#native-linux), run this from the Shrine root. The Linux driver reads the built pin directly, so you can stop the HTTP server.
+
+```sh
+extras/mounts/petafab-engine/dev --native .check/counter
+```
+
+## Start another mount
+
+Run `extras/mounts/petafab-engine/dev --new sketch-book`, then
+`extras/mounts/petafab-engine/dev sketch-book`. The [generated mount](../petafab-engine/DEVELOPING.md#create-an-application) contains a Foil source and its manifest. The same declaration drives preview and packaging.
+
+For the next step, see how the [handbook reflows a retained article](../petafab-engine/guide.foil). See the [developer guide](../petafab-engine/DEVELOPING.md) for headless tests and packaging.

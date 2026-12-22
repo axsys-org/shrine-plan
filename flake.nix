@@ -4,12 +4,9 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main. It has the wormholes work (enki PR #59: actor and Mesa handles are host
-  # capabilities, libmesa is in the runtime as opset-83 operations), the warm-up and huge
-  # pages of a fast start (enki PR #70), the enki-wasm browser runtime (enki PR #79),
-  # native arena packing v3 (enki PR #84), and multithreaded actor perf fixes (enki PR #85).
+  # Resident mailboxes, asynchronous waits and scope operations for Shrine hosts.
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/ct/mondo-runtime";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
@@ -23,6 +20,9 @@
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
       # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
+      edenToolsFor = system:
+        let pkgs = nixpkgs.legacyPackages.${system};
+        in [ (runtimeFor system) pkgs.python3 pkgs.lsof ];
       wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
       arenasFor = system:
         import ./nix/arenas.nix {
@@ -37,6 +37,11 @@
           arenas = arenasFor system;
         in {
           runtime = runtimeFor system;
+          eden-tools = nixpkgs.legacyPackages.${system}.buildEnv {
+            name = "eden-tools";
+            paths = edenToolsFor system;
+            pathsToLink = [ "/bin" ];
+          };
           runtime-wasm = wasmRuntimeFor system;
           inherit (arenas)
             boot-arena
@@ -48,8 +53,7 @@
       devShells = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          enkiPkg = runtimeFor system;
-          edenTools = [ enkiPkg pkgs.python3 pkgs.lsof ];
+          edenTools = edenToolsFor system;
 
           hsPkgs = pkgs.haskellPackages.override {
             overrides = hfinal: hprev: {

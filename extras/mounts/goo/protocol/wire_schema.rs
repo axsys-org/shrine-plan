@@ -201,6 +201,7 @@ pub static SEMANTICS: Schema = Schema { name: "Semantics", fields: &[
     Field { name: "editable", tag: 5, kind: Kind::Bool, mode: Mode::Optional },
     Field { name: "multiline", tag: 6, kind: Kind::Bool, mode: Mode::Optional },
     Field { name: "range", tag: 7, kind: Kind::Message(&RANGE), mode: Mode::Optional },
+    Field { name: "checked", tag: 8, kind: Kind::Bool, mode: Mode::Optional },
 ] };
 pub static CONFIG: Schema = Schema { name: "Config", fields: &[
     Field { name: "grow", tag: 1, kind: Kind::Bool, mode: Mode::Optional },

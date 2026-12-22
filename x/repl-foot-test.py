@@ -1,7 +1,7 @@
 """REPL effects, transient namespace services and blocking host IO regressions.
 
 Set WISP or run in the dev shell. --cli also checks x/eden and live core reload;
-that option needs loopback listener permission. Artifacts are kept in .check.
+that option needs loopback listener permission. Logs are kept in .check.
 """
 import argparse
 import array
@@ -181,6 +181,15 @@ def main():
         "test_fixtures/repl_foot": ROOT / "src/foil/test_fixtures/repl_foot.foil"})], 900)
     run = Path(tempfile.mkdtemp(prefix='repl-foot-', dir=ROOT / '.check'))
     print(f'REPL validation: {run}', flush=True)
+    try:
+        verify(wisp, library, run, args.cli)
+    finally:
+        for path in (run / 'snap', run / 'src'):
+            if path.is_dir():
+                shutil.rmtree(path)
+
+
+def verify(wisp, library, run, check_cli):
     shutil.copytree(ROOT / 'src', run / 'src')
     tests.copy_snapshot(library, run / 'snap')
     code, completed, seconds = tests.run_process(
@@ -200,7 +209,7 @@ def main():
     print(f'Namespace commands, paging and consistent all-slot printing passed ({seconds:.2f}s).', flush=True)
     shutil.rmtree(run / 'snap')
     stdio(wisp, library, run)
-    if args.cli:
+    if check_cli:
         cli(wisp, run)
     print('REPL-FOOT-CHECK-PASS', flush=True)
 

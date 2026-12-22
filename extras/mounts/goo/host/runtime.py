@@ -4,13 +4,24 @@ from wire import DECODE, node, string
 sys.set_int_max_str_digits(0)
 PACKAGE=pathlib.Path(__file__).resolve().parents[1]
 ROOT=PACKAGE.parents[2]
+sys.path[:0] = [str(ROOT / 'x'), str(ROOT / 'extras/x')]
+from eden_mounts import select as select_mounts
+from fixture_sources import materialize
+
+def goo_mounts():
+    return select_mounts(ROOT / 'extras', ['goo'])
+
 GOO=ROOT/'goo'  # Historical oracle/test inputs; never used by production build or serving.
 BUILD=PACKAGE/'.build'
 ATOM=r'("(?:[^"\\]|\\.|"")*"|[0-9]+)'
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def inputs():
-    files=[*PACKAGE.glob('*.foil'),*PACKAGE.glob('host/*.py'),PACKAGE/'package.json',PACKAGE/'mount.json',PACKAGE/'bin/goo-foil',PACKAGE/'flake.lock',PACKAGE/'flake.nix',ROOT/'flake.lock',ROOT/'flake.nix',PACKAGE/'rex/Main.hs',PACKAGE/'rex/Goo/Rex/Layout.hs',ROOT/'x/stage-lib',PACKAGE/'scripts/generate-rules.py',PACKAGE/'scripts/generate-fonts.py',PACKAGE/'scripts/sync-mash-profile.py']
+    files=[*PACKAGE.glob('host/*.py'),PACKAGE/'package.json',PACKAGE/'bin/goo-foil',PACKAGE/'flake.lock',PACKAGE/'flake.nix',ROOT/'flake.lock',ROOT/'flake.nix',PACKAGE/'rex/Main.hs',PACKAGE/'rex/Goo/Rex/Layout.hs',ROOT/'x/stage-lib',PACKAGE/'scripts/generate-rules.py',PACKAGE/'scripts/generate-fonts.py',PACKAGE/'scripts/sync-mash-profile.py']
+    for mount in goo_mounts():
+        files.append(mount.root / 'mount.json')
+        files.extend(mount.root.glob('*.foil'))
+        files.extend(mount.root.glob('*.grove'))
     for folder in ['fonts','rules','profile']:
         files.extend(p for p in (PACKAGE/folder).rglob('*') if p.is_file())
     files.extend([*sorted((PACKAGE/'static').glob('goo-*.ttf')),PACKAGE/'static/reference.css',PACKAGE/'static/ascii-fonts.css'])
@@ -177,11 +188,8 @@ def build(wisp=None):
             verify(destination,False)
             select(key);return destination
         with tempfile.TemporaryDirectory(prefix='build-',dir=BUILD) as temp:
-            work=pathlib.Path(temp);overlay=work/'sources';overlay.mkdir()
-            for name in ('reaver','plan'):shutil.copytree(ROOT/'src'/name,overlay/name)
-            shutil.copytree(ROOT/'src/foil',overlay/'foil')
-            (overlay/'foil/goo_app').mkdir()
-            for source in PACKAGE.glob('*.foil'):shutil.copy2(source,overlay/'foil/goo_app'/source.name)
+            work=pathlib.Path(temp);overlay=work/'sources'
+            materialize(ROOT, ROOT / 'extras', overlay, {mount.name for mount in goo_mounts()})
             toolchain=work/'toolchain';toolchain.mkdir()
             for name in ('flake.nix','flake.lock'):shutil.copy2(PACKAGE/name,toolchain/name)
             logs=[]

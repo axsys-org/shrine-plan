@@ -1,0 +1,207 @@
+#!/usr/bin/env node
+// Inventory is discovered from the checkout. Each test selects a driver,
+// and new probes must explicitly declare which environment they need.
+import {spawn,spawnSync} from 'node:child_process';
+import {once} from 'node:events';
+import {readFileSync,readdirSync,existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs';
+import {dirname,resolve,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import assert from 'node:assert/strict';
+const here=dirname(fileURLToPath(import.meta.url));
+const root=resolve(here,'../../..'), goo=resolve(here,'../goo'), wasm=join(goo,'wasm');
+const gallery=resolve(process.env.GOO_WASM_SITE||join(root,'.check/petafab-gui/goobase-wasm/site'));
+const perf=resolve(here,'../petafab-perf'),starter=resolve(here,'../petafab-starter');
+const docs=resolve(process.env.DOCS_SITE||join(root,'.check/petafab-docs'));
+const counter=resolve(process.env.STARTER_SITE||join(root,'.check/petafab-starter'));
+const monitor=resolve(process.env.PERF_SITE||join(root,'.check/petafab-perf'));
+const bridge=resolve(here,'../petafab-goo');
+const type=resolve(here,'../petafab-type'),editor=resolve(here,'../petafab-editor');
+const typeSite=resolve(process.env.TYPE_SITE||join(root,'.check/petafab-type-demo'));
+const editorSite=resolve(process.env.EDITOR_SITE||join(root,'.check/petafab-editor'));
+const live=resolve(here,'../petafab-live');
+const groups={
+    foil:[],
+    live:[[join(live,'test.mjs')]],
+    unit:[[join(goo,'host/check-assets')],[join(here,'test.mjs')],[join(perf,'test-meter.mjs')]],
+    studio:[[join(starter,'headless.mjs'),counter],[join(perf,'test.mjs')]],
+    guide:[[join(here,'test-guide.mjs')],[join(here,'test-device.mjs')]],
+    portable:[[join(here,'test-portable.mjs'),counter]],
+    type:[[join(type,'test.mjs')]],
+    editor:[[join(editor,'test.mjs'),editorSite],[join(editor,'test-browser.mjs')]],
+    gallery:[[join(bridge,'test.mjs'),gallery],
+        [join(wasm,'catalog-inventory.mjs'),gallery,'--require-complete','--inspect']],
+    interaction:[[join(bridge,'test-browser.mjs')]]
+};
+if(process.env.PETAFAB_TEST_WEBGPU==='1') groups.interaction.push([join(goo,'scripts/check_webgpu_gallery.mjs')]);
+function audit(folder){
+    const m=JSON.parse(readFileSync(join(folder,'mount.json')));
+    assert.equal(resolve(here,'..',m.name),folder);
+    const names=Object.keys(m.modules);
+    if(m.surface){
+        assert.ok(names.includes(m.surface.module),'Unknown surface module in '+m.name);
+        for(const file of m.surface.assets??[]) assert.ok(existsSync(join(folder,'assets',file)),file);
+    }
+    const imports=leaf=>Array.from(readFileSync(join(folder,leaf),'utf8')
+        .matchAll(/^-(?:\* +'\/| +)([\w/]+)/gm),match=>match[1]);
+    const testsToRun=Object.keys(m.tests);
+    if(testsToRun.length) {
+        // A single export can test a mount and its dependencies together.
+        const stage={geometry:'petafab-editor',goo:'petafab-editor','petafab-engine':'petafab-editor',
+            profiler:'profiler-view','petafab-live':'profiler-view'}[m.name]??m.name;
+        const existing=groups.foil.find(([mount])=>mount===stage);
+        if(existing) existing.push(...testsToRun);
+        else groups.foil.push([stage,...testsToRun]);
+    }
+    // Only suites are runnable. Walk their imports to account for test-only helpers in files.
+    const testModules=new Map(Object.entries(m.tests));
+    for(const leaf of testModules.values()) {
+        for(const name of imports(leaf)) {
+            const helper=m.files?.['src/foil/'+name+'.foil'];
+            if(helper && !Object.hasOwn(m.modules,name) && !testModules.has(name)) testModules.set(name,helper);
+        }
+    }
+    const tests=new Set(testModules.values());
+    const sources=new Set([...Object.values(m.modules),...tests]);
+    assert.equal(sources.size,names.length+testModules.size,'Duplicate source in '+m.name);
+    for(const file of readdirSync(folder).filter(f=>f.endsWith('.foil'))) {
+        if(folder===goo && file==='petafab_paint.foil') {
+            assert.equal(realpathSync(join(folder,file)),resolve(goo,'../goo-paint/paint.foil'));
+        } else {
+            const declared=/(^|_)tests\.foil$/.test(file)?tests:sources;
+            assert.ok(declared.has(file),'Unregistered source or test '+join(folder,file));
+        }
+    }
+    const roots=names.map(name=>['lib',name]);
+    for(const grove of m.grove??[]){
+        roots.push(grove.root);
+        for(const file of grove.files) assert.ok(existsSync(join(folder,file)),file);
+    }
+    assert.deepEqual(m.roots,roots,'Publication order for '+m.name);
+    if(folder===here) {
+        assert.ok(!m.host && !existsSync(join(here,'host.py')), 'Publish Petafab in Foil');
+        assert.ok(m.publish && m.http, 'Both publication and serving belong to this mount');
+        assert.ok(!m.assets['/petafab-engine/site.pin.json'], 'Publish the pin with the guide');
+        for(const leaf of Object.values(m.assets)) assert.ok(existsSync(join(here,leaf)),leaf);
+        for(const file of readdirSync(join(here,'browser')).filter(f=>f.endsWith('.mjs'))) {
+            const leaf=m.assets['/petafab-engine/engine/browser/'+file];
+            assert.ok(leaf,'Missing Eden route '+file);
+            assert.equal(realpathSync(join(here,leaf)),join(here,'browser',file));
+        }
+        const paths=JSON.parse(readFileSync(join(here,'assets/paths.json')));
+        assert.equal(paths.length,4*95,'The four ASCII banks must match letters.foil');
+    }
+    for(const leaf of sources){
+        assert.ok(!leaf.includes('/') && existsSync(join(folder,leaf)),leaf);
+    }
+    for(const leaf of Object.values(m.modules)){
+        for(const name of imports(leaf)) assert.ok(!testModules.has(name),'Test dependency '+name+' in '+leaf);
+    }
+}
+const mounts=dirname(here);
+const packages=readdirSync(mounts,{withFileTypes:true})
+    .filter(dir=>dir.isDirectory() && /^petafab(?:-|$)/.test(dir.name)).map(dir=>dir.name).sort();
+const registered=new Set(Object.values(groups).flat().map(([file])=>file));
+registered.add(join(here,'test-eden.mjs')); // Driven by x/eden-foil-test in its own world.
+registered.add(join(live,'test-process.mjs')); // Shared child process helpers for both live suites.
+registered.add(join(live,'test-native.mjs')); // Standalone Sway suite requires a built native gallery.
+registered.add(join(mounts,'render/test-ui.mjs')); // render/check --test-ui requires a mesh and texture.
+for(const name of ['actors','geometry','render','goo-paint','goo-core','goo','profiler',...packages,'profiler-view']){
+    const folder=join(mounts,name);
+    audit(folder);
+    for(const file of readdirSync(folder)){
+        if(/^test(?:-.*)?\.mjs$/.test(file))
+            assert.ok(registered.has(join(folder,file)),'Assign a test group to '+join(folder,file));
+        if(file.endsWith('.md')){
+            const doc=readFileSync(join(folder,file),'utf8');
+            for(const [,link] of doc.matchAll(/\]\(([^)#\s]+)/g)){
+                if(!/^[a-z]+:/i.test(link))
+                    assert.ok(existsSync(resolve(folder,link)),file+' links to missing '+link);
+            }
+        }
+    }
+}
+for(const test of readdirSync(wasm).filter(s=>/^(test-.*|enki-test)\.mjs$/.test(s)).sort()){
+    const file=join(wasm,test);
+    if(test==='enki-test.mjs') groups.gallery.push([file,join(gallery,'wasm')]);
+    else if(test==='test-gallery-visual.mjs') {
+        // The capture suite needs both the served site and its local pin.
+        if(process.env.GOO_SCREENSHOTS) groups.interaction.push([file,gallery]);
+    }
+    else if(/^test-(browser.*|pointer-hover|textview-pointer)\.mjs$/.test(test)) groups.interaction.push([file]);
+    else if(/^test-(gallery-navigation|retained-filter)\.mjs$/.test(test)) groups.gallery.push([file,gallery]);
+    else throw Error('Assign a driver to '+file);
+}
+let failures=0;
+const args=process.argv.slice(2);
+const targets=args.filter(arg=>arg!=='--build');
+if(args.includes('--help')) {
+    console.log('usage: check [--list] [--build] [all|'+Object.keys(groups).join('|')+' ...]');
+    console.log('Defaults to unit. --build rebuilds the selected fixtures first.');
+    process.exit(0);
+}
+if(!targets.length) targets.push('unit');
+if(targets.includes('--list')) {
+    for(const [group,files] of Object.entries(groups)) {
+        const entries=group==='foil'?files.flatMap(([, ...tests])=>tests):files.map(([file])=>file.split('/').pop());
+        console.log(group,entries.join(' '));
+    }
+    process.exit(0);
+}
+function run(tool,...args) {
+    const result=spawnSync(tool,args,{stdio:'inherit'});
+    if(result.status!==0) throw result.error??Error(tool+' failed with '+(result.signal??result.status));
+}
+for(const group of targets)
+    if(group!=='all' && !Object.hasOwn(groups,group)) throw Error('Unknown test group '+group);
+const selected=new Set(targets.includes('all')?Object.keys(groups):targets);
+if(args.includes('--build')){
+    const build=(name,out)=>run(join(here,'dev'),'--build',name,out);
+    if(selected.has('studio') || selected.has('portable')) build('starter',counter);
+    if(selected.has('studio') || selected.has('live')) build('petafab-perf',monitor);
+    if(selected.has('type')) build('type',typeSite);
+    if(selected.has('editor') || selected.has('live')) build('editor',editorSite);
+    if(selected.has('guide')) build('handbook',docs);
+    if(selected.has('gallery') || selected.has('interaction')) build('gallery',gallery);
+}
+// An old static build cannot emit the stage observations used by the probes.
+for(const group of selected){
+    if(group==='guide'){
+        const boot=join(docs,'engine/browser/boot.mjs');
+        if(!existsSync(join(docs,'site.pin.json')) || !existsSync(boot) ||
+            !readFileSync(boot,'utf8').includes('petafab:boot'))
+            throw Error('Missing or obsolete site '+docs+'. Run check --build '+group);
+    }
+    const env={...process.env,TYPE_SITE:typeSite,EDITOR_SITE:editorSite,PERF_SITE:monitor};
+    let server,scratch;
+    try {
+        if(group==='studio'){
+            mkdirSync(join(root,'.check'),{recursive:true});
+            scratch=mkdtempSync(join(root,'.check/studio-test-'));
+            run(join(perf,'pair'),counter,monitor,join(scratch,'preview'));
+        }
+        const web={
+            studio:['STUDIO_URL',scratch && join(scratch,'preview')],
+            type:['TYPE_URL',typeSite],
+            editor:['EDITOR_URL',editorSite],
+            interaction:['GOO_WASM_URL',gallery],
+            guide:['DOCS_URL',docs]
+        }[group];
+        if(web){
+            server=spawn(process.execPath,[join(wasm,'serve.mjs'),web[1],'0'],{stdio:['ignore','pipe','inherit']});
+            const [ready]=await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('Failed to start test server')})]);
+            env[web[0]]=String(ready).match(/http:\/\/\S+/)[0];
+        }
+        for(const args of groups[group]) {
+            console.log('Running',group,args[0].split('/').pop());
+            if(group==='foil') env.FOIL_MOUNT=args[0];
+            const cmd=group==='foil' ? [join(wasm,'compile-pin'),'--test',...args.slice(1)]
+                : args[0].endsWith('.mjs') ? [process.execPath,...args] : args;
+            const result=spawnSync(cmd[0],cmd.slice(1),{stdio:'inherit',env});
+            if(result.status!==0){failures++;console.error('FAILED',args[0],result.error??result.signal??result.status);}
+        }
+    } finally {
+        if(server) server.kill();
+        if(scratch) rmSync(scratch,{recursive:true,force:true});
+    }
+}
+process.exitCode=failures?1:0;

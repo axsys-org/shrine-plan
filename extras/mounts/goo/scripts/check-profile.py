@@ -57,6 +57,7 @@ def main():
     sys.set_int_max_str_digits(0)
     sys.path[:0] = [str(ROOT / 'x'), str(ROOT / 'extras/x')]
     import test_runner as runner
+    from eden_mounts import select
     from fixture_sources import materialize
     wisp = os.environ.get('WISP') or shutil.which('wisp')
     if not wisp:
@@ -67,7 +68,8 @@ def main():
     subprocess.run(sync, check=True)
     output = (args.output or Path(tempfile.mkdtemp(prefix='goo-profile-check-'))).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    materialize(ROOT, ROOT / 'extras', output / 'src', ['goo'])
+    mounts = select(ROOT / 'extras', ['goo'])
+    materialize(ROOT, ROOT / 'extras', output / 'src', {m.name for m in mounts})
     probe, expected_paint = paint_probe()
     with (output / 'src/foil/goo_app/prepared_tests.foil').open('a') as source:
         source.write(probe)

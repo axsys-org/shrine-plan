@@ -374,13 +374,34 @@
        | :/bad_request "Unsupported HTTP version"
      | :/request words.at(0) words.at(1) input.slice(at length)
 
-   + read_request
-     \ fd=nat
-     ^ :/request
+   + local_headers
+     ' A private browser mount accepts only its loopback authority.
+     ' A form submission also needs exactly one matching Origin.
+     \ authority=str method=str headers=str
+     ^ bool
+     = lines (str/split_byte 10 headers)
+       origin (str/cat_all ["http://" authority])
+     % i=nat 1 host=bool ./false source=bool ./false
+     ? (ge i lines.len) (and host (or source (eq method "GET")))
+     = line lines.at(i).trim_ascii
+     > {./some at=_} (str/find ":" line) (_ i.inc host source)
+     = key line.slice(0 at).trim_ascii.ascii_lower
+       value line.slice(at.inc sub(line.len at.inc)).trim_ascii
+     ? (eq key "host")
+       ? (or host (ne value authority)) ./false
+       | _ i.inc ./true source
+     ? (eq key "origin")
+       ? (or source (ne value origin)) ./false
+       | _ i.inc host ./true
+     | _ i.inc host source
+   + read_for
+     \ authority=str fd=nat
+     ^ maybe[:/request]
      % input=str ""
-     ^ :/request
+     ^ maybe[:/request]
      = end | :/header_end input
-     ? (gt end.fall(input.len) 65536) (:/bad_request "Headers too large")
+     ? (gt end.fall(input.len) 65536)
+       | ./some (:/bad_request "Headers too large")
      = done=maybe[:/request]
        > {./some at=_} end ./none
        = length | :/content_length input.slice(0 at)
@@ -388,12 +409,22 @@
          | ./some (:/parse_request_head input at length)
        ./none
      ? done
-       > {./some req=_} req
-     = ;bytes | Read fd 16384
-     ? (eq bytes 0)
-       | :/bad_request (? end.is_some "Incomplete request body"
-                         "Incomplete request headers")
+       > {./some req=_}
+         ? (not authority.len) (./some req)
+         ? (:/local_headers authority req.method input.slice(0 end.fall(0))) done
+         ./none
+     = ;ready (? authority.len (Await fd.inc 5000) 1)
+     ? (ne ready 1) (./some (:/bad_request "Request timed out"))
+     = ;bytes     | Read fd 16384
+       m_body=str "Incomplete request body"
+       m_hdr=str  "Incomplete request headers"
+     ? (eq bytes 0) (./some (:/bad_request (? end.is_some m_body m_hdr)))
      | _ input.cat(:/request_chunk(bytes))
+   + read_request
+     \ fd=nat
+     ^ :/request
+     > {./some req=_} (:/read_for "" fd) (:/bad_request "Forbidden")
+     req
 
    + response_head
      \ status=nat ctype=nat length=nat
@@ -447,11 +478,17 @@
      ' Read and route one request in the listener before spawning a conn.
      \ config=:/config fd=nat
      ^ :/planned
-     ? (Try :/read_request fd)
+     | :/plan_for "" config fd
+   + plan_for
+     \ authority=str config=:/config fd=nat
+     ^ :/planned
+     ? (Try (:/read_for authority) fd)
        > {./err _}
          | ./done (:/encode (http_driver/response 400
                               "Malformed HTTP request"))
-       > {./ok parsed=_}
+       > {./ok request=_}
+         > {./some parsed=_} request
+           | ./done (:/encode (http_driver/response 403 "Forbidden"))
          = route_fn (\ r=:/request :/dispatch(config.routes r
                                      div(Now(0) 1000000000)))
          ? (Try[:/request :/action] route_fn parsed)
@@ -476,9 +513,25 @@
      ' Finish one connection: write reply, stream SSE, or perform action.
      \ fd=nat planned=:/planned self=nat
      ^ nat
-     = ;{* _ caps=_} | Recv[path] 0
-       foot          caps.at(0)
-       streaming=bool
+     = ;{* _ caps=_} (Recv[path] 0)
+     | :/connect ./false fd planned caps.at(0)
+   + private_response
+     ' Insert after the status line, keeping the byte bar intact.
+     \ encoded=nat
+     ^ nat
+     = headers (str/join :/crlf
+         ["Cache-Control: no-store" "Referrer-Policy: no-referrer"
+          "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+          "Cross-Origin-Resource-Policy: same-origin" ""])
+       prefix (str/from_atom (mod encoded (bex 256)))
+       split (bex (mul 8 (add 2 (str/find :/crlf prefix).fall(0))))
+       body (div encoded split)
+       tail (add (str/to_atom headers) (mul body (bex (mul 8 headers.len))))
+     | add (mod encoded split) (mul tail split)
+   + connect
+     \ private=bool fd=nat planned=:/planned foot=nat
+     ^ nat
+     = streaming=bool
          ? planned
            > {./ask action=_}
              ? action
@@ -497,13 +550,14 @@
            ; (CloseHandle foot)
            | :/streaming fd
      = encoded | :/connection_body foot planned
-     ; (Try write_fd encoded)
+     ; (Try write_fd (? private (:/private_response encoded) encoded))
      ; (CloseFd fd)
      | CloseHandle foot
 
    + stream_msg
      & http_foot/stream_msg/reload http_foot/stream_msg/join
-       http_foot/stream_msg/line http_foot/stream_msg/streamed
+       http_foot/stream_msg/line http_foot/stream_msg/delivery
+       http_foot/stream_msg/streamed
        http_foot/stream_msg/close
      + reload
        @ resume={\ any ^ nat}
@@ -511,8 +565,12 @@
        @
      + line
        @ text=str
+     + delivery
+       @ id=nat text=str
      + streamed
-       @
+       ' Transferring a capability mints a fresh opaque handle. Correlate
+       ' acknowledgements by subscription, never by comparing handles.
+       @ id=nat ok=bool
      + close
        @
 
@@ -529,20 +587,25 @@
      | :/bar (str/cat_all ["data: " text :/crlf :/crlf])
 
    + streaming
+     ' A stream connection after its head is written: receive lines
+     ' from the fan-out, write each to the socket, acknowledge it; a
+     ' failed write (the tab went away) ends the connection.
      \ fd=nat
      ^ nat
      = write_fd (\ wire=nat Write(fd wire))
      % ignored=nat 0
      = ;{* message=_ caps=_} | Recv[:/stream_msg] 0
      ? message
-       > {./line text=_}
-         ? (Try write_fd (:/frame text))
+       > {./delivery id=_ text=_}
+         = ;wrote | Try write_fd (:/frame text)
+           ack (\ ok=bool (? caps.len (Send caps.at(0) (:/stream_msg/streamed id ok)) 0))
+         ? wrote
            > {./ok _}
-             = acked=:/stream_msg ./streamed
-             ; (? (gt caps.len 0) (Send caps.at(0) acked) 0)
+             ; (ack ./true)
              ; (helm/close_caps caps)
              | _ 0
            > {./err _}
+             ; (ack ./false)
              ; (helm/close_caps caps)
              ; (CloseFd fd)
              0
@@ -552,60 +615,67 @@
          0
      ; (helm/close_caps caps)
      | _ 0
+   + subscriber
+     @ id=nat h=nat behind=nat
 
    + fanout
      ' SSE stream registry with backpressure drop (> 512 unacked lines).
      \ self=nat
      ^ nat
-     | :/fanout_continue row[{* h=nat behind=nat}]/empty self
+     | :/fanout_continue (* 0 row[:/subscriber]/empty) self
 
    + fanout_broadcast
-     \ streams=row[{* h=nat behind=nat}] text=str
-     ^ row[{* h=nat behind=nat}]
-     = msg | :/stream_msg/line text
-       ;kept
-         | streams.fold list/nil[{* h=nat behind=nat}]
-         \ ;out=list[{* h=nat behind=nat}] {* h=_ behind=_}
-         ? (gt behind 512)
-           = closing=:/stream_msg ./close
-           ; (Try (\ t=nat Send(t closing)) h)
-           ; (CloseHandle h)
+     \ streams=row[:/subscriber] text=str
+     ^ row[:/subscriber]
+     = none list/nil[:/subscriber]
+     = ;kept
+       | streams.fold none
+       \ ;out=list[:/subscriber] stream=:/subscriber
+       ^ list[:/subscriber]
+       ? (gt stream.behind 512)
+         = closing=:/stream_msg ./close
+         ; (Send stream.h closing)
+         ; (CloseHandle stream.h)
+         out
+       = msg (:/stream_msg/delivery stream.id text)
+         ;sent | Try (\ target=nat SendCaps(target msg [0])) stream.h
+       ? sent
+         > {./ok _} out.cons(stream.set_behind(stream.behind.inc))
+         > {./err _}
+           ; (CloseHandle stream.h)
            out
-         ? (Try (\ t=nat SendCaps(t msg [0])) h)
-           > {./ok _} out.cons((* h behind.inc))
-           > {./err _}
-             ; (Try (\ t=nat CloseHandle(t)) h)
-             out
      kept.row.rev
-
    + fanout_continue
-     \ previous=row[{* h=nat behind=nat}] self=nat
+     \ saved={* nat row[:/subscriber]} self=nat
      ^ nat
-     % streams=row[{* h=nat behind=nat}] previous
+     = {* serial=_ previous=_} saved
+     % last=nat serial streams=row[:/subscriber] previous
      = ;{* message=_ caps=_} | Recv[:/stream_msg] 0
      ? message
        > swapped=:/stream_msg/reload
          ; (helm/close_caps caps)
-         swapped..resume((* streams self))
+         swapped..resume((* (* last streams) self))
        > ./join
-         ? (eq caps.len 0) (_ streams)
+         ? (eq caps.len 0) (_ last streams)
          ; (helm/close_caps caps.drop(1))
-         | _ streams.snoc((* caps.at(0) 0))
-       > ./streamed
-         ? (eq caps.len 0) (_ streams)
-         = from caps.at(0)
-           eased
-             | streams.map
-             \ {* h=_ behind=_}
-             (* h (? (and (eq h from) (gt behind 0)) behind.dec behind))
+         | _ last.inc streams.snoc((:/subscriber last.inc caps.at(0) 0))
+       > {./streamed id=_ ok=_}
          ; (helm/close_caps caps)
-         | _ eased
+         = ;eased
+           | streams.sift
+           \ ;stream=http_foot/subscriber
+           ^ maybe[:/subscriber]
+           ? (ne stream.id id) (./some stream)
+           ? ok (./some stream.set_behind(stream.behind.dec))
+           ; (CloseHandle stream.h)
+           ./none
+         | _ last eased
        > {./line text=_}
          ; (helm/close_caps caps)
          = ;kept | :/fanout_broadcast streams text
-         | _ kept
+         | _ last kept
      ; (helm/close_caps caps)
-     | _ streams
+     | _ last streams
 
    + outcome
      \ err=maybe[pail]
@@ -708,6 +778,30 @@
      = ;{* root=_ caps=_} | Recv[path] 0
      | :/listener_continue fd root caps.at(0) self
 
+   + local_connection
+     \ config=pin[:/config] authority=str fd=nat self=nat
+     ^ nat
+     = ;{* _ caps=_} (Recv[path] 0)
+       ;planned (:/plan_for authority (unpin config) fd)
+     | :/connect ./true fd planned caps.at(0)
+   + local_listener
+     ' An embedded host supplies an already bound loopback listener.
+     ' Parse in the connection actor so a speculative browser socket
+     ' cannot hold up the next request. Share the frozen route table.
+     \ config=pin[:/config] port=nat fd=nat self=nat
+     ^ nat
+     = ;{* root=_ caps=_} (Recv[path] 0)
+       foot caps.at(0)
+       authority (str/cat_all ["127.0.0.1:" port.show])
+     % ignored=nat 0
+     = ;ready (Await fd.inc 60000)
+     ? (eq ready 0) (_ 0)
+     ? (ne ready 1) (CloseHandle foot)
+     = ;connection (Accept fd)
+       ;actor (Spawn (:/local_connection config authority connection))
+     ; (SendCaps actor root [foot])
+     ; (CloseHandle actor)
+     | _ 0
    + listener_continue
      \ fd=nat root=path foot=nat self=nat
      ^ nat

@@ -10,20 +10,14 @@ import queue
 from pathlib import Path
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 import threading
-import urllib.error
-import urllib.request
 from eden_mounts import select, prepare, host_arguments, file_mounts, runtime_literal
 from eden_runtime import terminal_exit_status, runtime_exit_status, runtime_failed
 from namespace_identity import parse_node_identity
-from test_runner import stage_mount_layer, stage_system, copy_snapshot
-from foil_wire import Compiler as WireCompiler, Server as WireServer
-from mount_wire import MountWire, EdenMountBridge
 
 ROOT = Path(__file__).resolve().parent.parent
 # How many times a world's runtime enters a law before compiling it (nix/enki-code-warmup.patch).
@@ -33,26 +27,20 @@ WARMUP = '1000'
 def enter_environment(argv):
     if os.environ.pop('_EDEN_NIX_ROOT', None) == str(ROOT):
         return
-    nix = shutil.which('nix')
-    if not nix:
-        raise RuntimeError('x/eden requires Nix on PATH to prepare its tools.')
-    print('Preparing Eden’s Nix environment…', file=sys.stderr, flush=True)
-    # --profile keeps a garbage-collector root in the checkout, so a nix-collect-garbage between boots does not
-    # take the environment with it and turn a seconds-long resume into a rebuild.
+    # The out-link keeps the same tools as the Eden shell alive between boots.
+    # Enter the pinned interpreter directly, including on a kept-world restart.
     (ROOT / '.check').mkdir(exist_ok=True)
-    profile = ROOT / '.check/eden-env'
-    inputs = [ROOT / 'flake.nix', ROOT / 'flake.lock', *(ROOT / 'nix').glob('*')]
-    # A flake reference copies the whole checkout into the Nix store, .check and its snapshots included, each time
-    # anything in it changed. So the flake is read only when what it is built from is newer than the saved
-    # environment, and every start enters the saved environment.
-    # path:, not git: a worktree or a shallow clone has no revCount for a git input.
-    develop = [nix, '--extra-experimental-features', 'nix-command flakes', 'develop']
-    if not (profile.is_symlink() and profile.exists() and all(path.stat().st_mtime <= profile.lstat().st_mtime for path in inputs)):
-        subprocess.run([*develop, '--no-update-lock-file', '--profile', str(profile), f'path:{ROOT}#eden',
-                        '--command', 'true'], check=True)
-        os.utime(profile, follow_symlinks=False)
-    os.execvpe(nix, [*develop, str(profile), '--command', 'env', f'_EDEN_NIX_ROOT={ROOT}',
-                    f'TMPDIR={tempfile.gettempdir()}', 'python3', str(ROOT / 'x/eden'), *argv], os.environ)
+    tools = ROOT / '.check/eden-tools'
+    if not tools.exists() or any((ROOT / f).stat().st_mtime_ns > tools.lstat().st_mtime_ns
+                                 for f in ('flake.nix', 'flake.lock')):
+        print('Preparing Eden tools…', file=sys.stderr, flush=True)
+        subprocess.run(['nix', '--extra-experimental-features', 'nix-command flakes', 'build',
+                        '--no-update-lock-file', '--out-link', str(tools), f'{ROOT}#eden-tools'], check=True)
+        os.utime(tools, follow_symlinks=False)
+    bindir = tools.resolve() / 'bin'
+    python = str(bindir / 'python3')
+    os.execve(python, [python, str(ROOT / 'x/eden'), *argv],
+              dict(os.environ, _EDEN_NIX_ROOT=str(ROOT), PATH=f'{bindir}:{os.environ["PATH"]}'))
 
 
 def held_world(world):
@@ -96,6 +84,13 @@ def request_from_world(process, log, timeout):
 
 
 def main():
+    # Discard only launcher-owned worlds, after the workers and locks close.
+    # Keep the advertised diagnostic log separate from the snapshot.
+    with ExitStack() as scratch:
+        return launch(scratch)
+
+
+def launch(scratch):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mount', action='append', default=[], metavar='NAME',
                         help='a mount the world has; given to a world kept before, it is added to that world')
@@ -113,10 +108,14 @@ def main():
                         help='Keep the world in DIR: a missing or empty DIR is booted into '
                              'and kept, and a world kept there before resumes with every '
                              'record it had (default: a temporary directory, kept nowhere)')
+    parser.add_argument('--ephemeral', action='store_true', help='Require a disposable world')
     parser.add_argument('--wire-port', type=int,
                         help='serve Foil editor requests and live mount save/reload on this loopback port')
-    parser.add_argument('--repl', action='store_true',
-                        help='run the transient /io/repl foot on stdin/stdout')
+    console_mode = parser.add_mutually_exclusive_group()
+    console_mode.add_argument('--repl', action='store_true',
+                              help='run the transient /io/repl foot on stdin/stdout')
+    console_mode.add_argument('--foil-repl', action='store_true',
+                              help='evaluate Foil against the mounted world on stdin/stdout')
     parser.add_argument('--terminal', metavar='MOUNT',
                         help='select a mount and run its terminal entrypoint with stdin/stdout')
     parser.add_argument('--check', action='store_true')
@@ -128,15 +127,16 @@ def main():
                         help='plangrm compiler tier to Install for the session '
                              '(P1..P6, or none for the boot compiler; default P6)')
     args = parser.parse_args()
-    terminal_mode = bool(args.terminal or args.repl)
-    if args.terminal and args.repl:
-        parser.error("--terminal and --repl are mutually exclusive")
+    prompt = args.repl or args.foil_repl
+    terminal_mode = bool(args.terminal or prompt)
+    if args.terminal and prompt:
+        parser.error("--terminal and a REPL are mutually exclusive")
     # A terminated launcher takes its world down with it (the ExitStack
     # runs on SystemExit), instead of leaving the runtime behind.
     signal.signal(signal.SIGTERM, lambda *ignored: sys.exit(143))
     try:
-        if args.world and args.check:
-            raise ValueError('--world cannot be combined with --check')
+        if args.world and (args.ephemeral or args.check):
+            raise ValueError('--world cannot be combined with --ephemeral or --check')
         world = args.world.resolve() if args.world else None
         kept = held_world(world)
         port = 8130 if args.port is None else args.port
@@ -150,11 +150,11 @@ def main():
             raise ValueError('Timeouts must be positive')
         extras = (args.extras_root or ROOT / 'extras').resolve()
         if world and (terminal_mode or args.wire_port is not None):
-            raise ValueError('--world currently supports HTTP launch without --terminal, --repl or --wire-port')
+            raise ValueError('--world currently supports HTTP launch without --terminal, --repl, --foil-repl or --wire-port')
         if args.wire_port is not None and (not 1 <= args.wire_port <= 65535 or args.wire_port == port):
             raise ValueError('--wire-port must be 1..65535 and different from --port')
         if terminal_mode and args.check:
-            raise ValueError('--terminal/--repl and --check cannot be combined')
+            raise ValueError('--terminal/--repl/--foil-repl and --check cannot be combined')
         if args.terminal_args and not args.terminal:
             raise ValueError('positional arguments require --terminal')
         terminal_args = args.terminal_args
@@ -166,6 +166,10 @@ def main():
             raise ValueError(f'{args.terminal}: no terminal entrypoint in mount.json')
         console = sys.stderr if terminal_mode else sys.stdout
         enter_environment(sys.argv[1:])
+        import http.client
+        if args.wire_port:
+            from foil_wire import Compiler as WireCompiler, Server as WireServer
+            from mount_wire import MountWire, EdenMountBridge
         runtime = os.environ.get('WISP') or shutil.which('wisp')
         if not runtime or not os.access(runtime, os.X_OK):
             raise ValueError('Set WISP to a working runtime executable')
@@ -173,11 +177,14 @@ def main():
             world.mkdir(parents=True, exist_ok=True)
             work = world
         else:
-            work = Path(tempfile.mkdtemp(prefix='shrine-eden-'))
+            cache = ROOT / '.check'
+            cache.mkdir(exist_ok=True)
+            work = Path(scratch.enter_context(tempfile.TemporaryDirectory(prefix='shrine-eden-', dir=cache)))
         # Live core reload republishes the local kernel; a shared /sys library is immutable.
         library = os.environ.get('EDEN_LIBRARY', 'system') != 'world' and args.wire_port is None
         has_staged_mounts = False
         if not kept:
+            from test_runner import stage_mount_layer, stage_system, copy_snapshot, initial_key, initial_snapshot
             with redirect_stdout(console):
                 if library:
                     template = stage_mount_layer(runtime, None, number, [
@@ -187,16 +194,10 @@ def main():
                     has_staged_mounts = (template / 'has-staged-mounts').is_file()
                 else:
                     template = stage_system(runtime, None, number, args.startup_timeout, WARMUP)
+        reusable = (has_staged_mounts and not (world or terminal_mode or args.ring or args.address)
+                    and os.environ.get('EDEN_INITIAL_CACHE', '1') != '0'
+                    and all(m.manifest.get('cache_initial') is True for m in selected))
         with ExitStack() as cleanup:
-            # A world kept nowhere leaves nothing behind once it has ended well
-            # or was stopped. After a failure its folder stays, for the log.
-            ended_well = []
-            def dispose(kind, error, trace):
-                stopped = kind is KeyboardInterrupt or (kind is SystemExit and error.code == 143)
-                if ended_well or stopped:
-                    shutil.rmtree(work, ignore_errors=True)
-            if not world:
-                cleanup.push(dispose)
             lock = cleanup.enter_context((work / 'world.lock').open('a'))
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -204,7 +205,7 @@ def main():
                 raise ValueError(f'This world is already running: {work}')
             if held_world(world) != kept:
                 raise ValueError('World changed during startup. Retry the launch.')
-            if not kept:
+            if not (kept or reusable):
                 copy_snapshot(template, work / 'snap')
                 def preserve_unfinished():
                     # A failed first boot may be retried. Never discard an arena,
@@ -237,6 +238,10 @@ def main():
             shutil.rmtree(work / 'host', ignore_errors=True)
             runtime_command = [runtime, *file_mounts(ROOT / 'src', extras, io), 'snap', 'root', '_']
             log_path = work / 'out.log'
+            if not world:
+                # The log outlives the temporary snapshot and its source tree.
+                with tempfile.NamedTemporaryFile(prefix='shrine-eden-', suffix='.log', delete=False) as saved:
+                    log_path = Path(saved.name)
             log = cleanup.enter_context(log_path.open('w'))
             def stop(process):
                 if process.poll() is None:
@@ -266,7 +271,7 @@ def main():
                 owned = script is not None and terminal_mode
                 process = subprocess.Popen([*runtime_command, *arguments], cwd=work,
                                            stdin=None if owned else subprocess.PIPE,
-                                           stdout=None if owned else (subprocess.PIPE if kept else log),
+                                           stdout=None if owned else (subprocess.PIPE if script is None else log),
                                            stderr=log, text=True, errors='replace',
                                            restore_signals=False, env=runtime_environment)
                 cleanup.callback(stop, process)
@@ -275,11 +280,17 @@ def main():
                     process.stdin.flush()
                 return process
             def listening():
+                # A bare TCP connect looks like a truncated request to the HTTP foot.
+                probe = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
                 try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.2):
-                        return True
-                except OSError:
+                    probe.request('GET', '/__eden_unregistered__')
+                    with probe.getresponse() as response:
+                        response.read()
+                    return True
+                except (OSError, http.client.HTTPException):
                     return False
+                finally:
+                    probe.close()
             # The world says in its own folder how a start went.
             status_file = io / 'eden/status'
             result_path, finished_path = io / 'eden/terminal-result.json', io / 'eden/terminal-finished'
@@ -304,20 +315,42 @@ def main():
                            "request_timeout": args.request_timeout}
                 prepared = prepare(selected, work / 'host', args.check, cleanup, context)
             hosted = host_arguments(prepared)
-            if kept:
-                process.stdin.write(json.dumps(hosted, ensure_ascii=False) + '\n')
-                process.stdin.flush()
-            else:
-                print(f'Compiling Eden. Log: {log_path}', file=console, flush=True)
+            if not kept:
+                print(f'Starting Eden. Log: {log_path}', file=console, flush=True)
                 control = cleanup.enter_context(EdenMountBridge(max(args.request_timeout, args.startup_timeout))) if args.wire_port else None
                 # The launch program is the world's (src/reaver/eden-launch.rvr). These are the facts of this start.
-                facts = [number, port, args.compiler, hosted, args.terminal or '', int(args.repl),
+                grants = [[name, []] for name, _ in hosted] if reusable else hosted
+                facts = [number, port, args.compiler, grants, ('@foil/repl' if args.foil_repl else args.terminal or ''), int(prompt),
                          terminal_args, [control.port, control.token] if control else []]
+                entry = 'checkpoint' if reusable else 'main'
                 script = ('(#bind launch (#module eden-launch))\n'
-                          f'(#run (launch:main {"staged_library" if library else "staged_system"} {"staged_mounts" if has_staged_mounts else 0} {runtime_literal(facts)}))\n')
+                          f'(#run (launch:{entry} {"staged_library" if library else "staged_system"} {"staged_mounts" if has_staged_mounts else 0} {runtime_literal(facts)}))\n')
                 if terminal_mode:
                     (io / 'eden/launch.rvr').write_text(script)
-                process = spawn(['io/eden/launch.rvr'] if terminal_mode else [], script)
+                if reusable:
+                    def fingerprint():
+                        return initial_key(ROOT / 'src', template.name, args.compiler, port, selected)
+                    key = fingerprint()
+                    def build():
+                        copy_snapshot(template, work / 'snap')
+                        subprocess.run(runtime_command, cwd=work, input=script, stdout=log, stderr=log,
+                                       text=True, env=runtime_environment, check=True, timeout=args.startup_timeout)
+                        if '"EDEN-STAGED"' not in log_path.read_text(errors='replace').splitlines():
+                            raise RuntimeError(f'Eden checkpoint failed. See {log_path}')
+                        if fingerprint() != key:
+                            raise RuntimeError('Sources changed during publication. Retry startup.')
+                    group = '+'.join(m.name for m in selected)
+                    hit = initial_snapshot(cache / 'eden-initial' / group, key, work, build)
+                    print('Initial checkpoint ' + ('reused' if hit else 'built'), file=console, flush=True)
+                    process = spawn([])
+                    identity = request_from_world(process, log, args.startup_timeout)
+                    if identity[:2] != (node, port) or set(identity[2]) != set(active_mounts):
+                        raise RuntimeError('Unexpected world in Eden checkpoint')
+                else:
+                    process = spawn(['io/eden/launch.rvr'] if terminal_mode else [], script)
+            if kept or reusable:
+                process.stdin.write(json.dumps(hosted, ensure_ascii=False) + '\n')
+                process.stdin.flush()
             deadline = time.monotonic() + args.startup_timeout
             while True:
                 output = log_path.read_text(errors='replace')
@@ -336,7 +369,7 @@ def main():
                     break
                 if time.monotonic() > deadline:
                     raise RuntimeError(f'Startup timed out; inspect {log_path}')
-                time.sleep(.25)
+                time.sleep(.01 if kept or reusable else .25)
             url = f'http://127.0.0.1:{port}'
             if world:
                 print(f'Eden node: {node}', flush=True)
@@ -361,6 +394,7 @@ def main():
                 print(f'Foil editor wire: 127.0.0.1:{args.wire_port} '
                       f'(isolated compiler, live mount controls); log: {wire.work}/out.log', file=console, flush=True)
             if args.check:
+                import urllib.request
                 for path in ('/__eden_unregistered__',):
                     try:
                         urllib.request.urlopen(url + path, timeout=args.request_timeout)
@@ -377,7 +411,6 @@ def main():
                         except urllib.error.HTTPError as error:
                             raise RuntimeError(f'{mount.name}: {error.code} at {error.url}: {error.read().decode(errors="replace")[:1200]}') from error
                 print('Eden checks passed.', flush=True)
-                ended_well.append(True)
                 return 0
             if terminal_mode:
                 # The helm and its feet outlive the terminal function.
@@ -388,12 +421,10 @@ def main():
                 status = terminal_exit_status(process.returncode or 0, result_path, log_path)
             else:
                 status = runtime_exit_status(process.wait(), log_path)
-            if not status:
-                ended_well.append(True)
             return status
     except KeyboardInterrupt:
         return 130
-    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 

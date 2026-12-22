@@ -200,6 +200,11 @@ class Compiler:
             self.process.stdout.close()
         if self.log and not self.log.closed:
             self.log.close()
+        # Preserve out.log for diagnostics. The private copy of the compiler
+        # image and refreshed mount sources have no use after the worker exits.
+        for path in (self.work / 'snap', self.temp_sources):
+            if path.is_dir():
+                shutil.rmtree(path)
 
 
 class Server(socketserver.ThreadingTCPServer):

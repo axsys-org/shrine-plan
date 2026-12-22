@@ -1,0 +1,85 @@
+~~ next
+-* '/stdlib/base
+
+ ' Reflect the declared faces. Handle primitive event fields without
+ ' retaining the compiler's entire type printer in an application pin.
+ + petafab_reflect
+   + field
+     \ entry={* face=nat item=type}
+     ^ jkv
+     = {* face=_ item=_} entry
+       kind=str (? (equal item (^ str)) "str" (? (equal item (^ nat)) "nat" (? (equal item (^ bool)) "bool" "other")))
+     | jkv (str/from_atom face) (json/str kind)
+   + record
+     \ descriptor=type
+     ^ json
+     > {./rec cstr=_ items=_} descriptor jnull
+     | json/obj items.map(petafab_reflect/field)
+
+   ' One policy per distinct shape, independent of IDs, text and geometry.
+   ' The first cell counts bindings for the target in the current projection.
+   + policy
+     @ enabled=bool sensitive=bool ops=row[str] domain=str
+   + resolve
+     \ facts=str
+     ^ petafab_reflect/policy
+     = cells (str/split_byte 9 facts)
+       flags (str/split_byte 32 cells.at(2))
+       has (\ k=str (row/has[str] k flags))
+       private=row[str] ["sensitive" "secure" "masked" "password"]
+       unique (eq cells.at(0) "1")
+       active (and unique (not (or (has "disabled") (has "hidden"))))
+       inputs=row[str] ["input" "textarea" "otp-input" "editor"]
+       op=str (? (has "dismiss") "dismiss" (? (inputs.has(cells.at(1))) "input" "activate"))
+       defaults=row[str] (? (has "notifyTabFocus") [op "focus"] [op])
+       editing=row[str] (? (has "composing") row[str]/empty (? (has "focused") ["focus" "input" "replace"] ["focus" "input"]))
+       primary=row[str] (? (has "dismiss") ["dismiss"] (? (has "drag") row[str]/empty ["activate"]))
+       local=row[str] (? (has "editable") editing (? (eq cells.at(1) "slider") ["input"] primary))
+       offers (? (has "native") local defaults)
+       domain=str (? (has "bool") "bool" (? (has "nat") "nat" "str"))
+       typed=row[str] (? (has "bool") ["activate" "input"] (? (has "nat") ["input"] offers))
+       declared (? (has "declared") cells.drop(3) typed)
+       allowed (\ name=str (not (and (has "readOnly") (or (eq name "replace") (eq name "input")))))
+       ops (? (and active (not (and (has "readOnly") (has "bool")))) declared.keep(allowed) row[str]/empty)
+     | petafab_reflect/policy active (private.any has) ops domain
+   + input
+     \ p=petafab_reflect/policy op=str
+     ^ str
+     ? (eq op "input") p.domain
+     ? (row/has[str] op ["activate" "focus" "dismiss"]) "none"
+     "str"
+   + project
+     \ facts=str
+     ^ json
+     = p (petafab_reflect/resolve facts)
+       offer
+         \ op=str
+         ^ json
+         | json/obj [(jkv "op" (json/str op)) (jkv "input" (json/str (petafab_reflect/input p op)))]
+       public=row[str] ["pressed" "checked" "expanded" "selected" "minimum" "maximum"]
+       fields (? p.sensitive public public.weld(["value" "anchor" "caret"]))
+     | json/obj [(jkv "enabled" (json/boo p.enabled)) (jkv "sensitive" (json/boo p.sensitive))
+         (jkv "fields" (json/arr fields.map(\ key=str (json/str key))))
+         (jkv "actions" (json/arr p.ops.map(offer)))]
+   + query
+     \ source=str session=str revision=str caller=str rev=str id=str op=str payload=str
+     ^ json
+     = code (\ n=nat (json/num ./false n))
+     ? (eq payload "") (json/arr (str/split_nonempty 10 source).map(petafab_reflect/project))
+     ? (or (not (eq session caller)) (not (eq revision rev))) (code 409)
+     ? (or (eq source "") (eq id "")) (code 403)
+     = p (petafab_reflect/resolve source)
+     ? (not (p.ops.has(op))) (code 403)
+     = kind (petafab_reflect/input p op)
+     ? (eq kind "bool") (code (? (or (eq payload "=true") (eq payload "=false")) 200 400))
+     ? (eq kind "nat")
+       ? (not (eq payload.slice(0 1) "=")) (code 400)
+       > {./some n=_} (nat/parse payload.slice(1 payload.len)) (code 400)
+       | code (? (eq payload "=".cat(n.show)) 200 400)
+     | code (? (or (eq payload "empty") (eq payload kind)) 200 400)
+   + stage
+     \ app={\ str str str str str str str str str ^ json}
+       token=str op=str x=str y=str key=str now=str width=str height=str flags=str
+     ^ json
+     ? (eq op "@surface") (petafab_reflect/query token x y key now width height flags)
+     | app token op x y key now width height flags

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(realpath "$here/../../..")
+host="$here/../goo/host"
+mode=render
+case ${1:-} in --scene|--play|--ui|--test-ui) mode=${1#--}; shift;; esac
+default=render
+if [[ $mode != render ]]; then default=render-scene; fi
+out=${2:-"$root/.check/$default"}
+mesh=$(realpath "${1:?usage: check [--scene|--play|--ui|--test-ui] rabbit.stl [build-directory]}")
+steel=${PETAFAB_MATERIAL_DIR:-"$root/.check/goo-materials"}/pbr-steel.rgba
+[[ -r $mesh && -r $steel ]] || { echo "Supply a binary STL and pack the steel map with goo/bin/petafab-materials" >&2; exit 2; }
+steel=$(realpath "$steel")
+mkdir -p "$out"
+out=$(realpath "$out")
+export FOIL_MOUNT=render GOO_EMBED=1
+if [[ -z ${WISP:-} ]]; then
+    WISP="$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/engine.nix")/bin/wisp"
+fi
+export WISP
+if [[ -z ${GOO_RUNTIME:-} ]]; then
+    GOO_RUNTIME=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/session.nix")
+fi
+export GOO_RUNTIME
+if [[ ${RENDER_BUILD_ONLY:-0} == 1 ]]; then echo "Building without running GPU checks"; fi
+install -m755 "$GOO_RUNTIME/lib/session.so" "$out/plan.so"
+if [[ $mode != render ]]; then
+    grove=ON
+    entry=(render/bunny bunny/prepare)
+    if [[ $mode == scene || $mode == test-ui ]]; then entry=(render/tests render_tests/prepare); fi
+    FOIL_ASSETS=shrine-ui FOIL_GROVE=1 GOO_EDEN=1 FOIL_SLANG="$out/surface.slang" "$host/export-pin" "$out/bunny.h" "${entry[@]}" --actor
+    "$host/export-pin" "$out/scene.h" geometry/scene scene/prepare --kernel
+else
+    grove=OFF
+    GOO_EDEN=1 FOIL_SLANG="$out/finish.slang" "$host/export-pin" "$out/material.h" render/finishes finishes/prepare --actor
+    FOIL_SLANG="$out/paint.slang" "$host/export-pin" "$out/projection.h" render/projection projection/prepare --native-kernel
+    FOIL_SLANG="$out/fx.slang" "$host/export-pin" "$out/studio.h" render/studio studio/prepare --native-kernel
+    cat "$out/finish.slang" "$out/paint.slang" > "$out/surface.slang"
+fi
+"$host/configure" -S "$here" -B "$out" -DRENDER_GROVE="$grove"
+cmake --build "$out" -j4
+if [[ ${RENDER_BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
+cd "$out"
+if [[ $mode == ui ]]; then
+    exec ./grove-scene chocolate-rabbit "$mesh" pbr-steel "$steel" --ui
+fi
+if [[ $mode == test-ui ]]; then exec node "$here/test-ui.mjs" chocolate-rabbit "$mesh" pbr-steel "$steel"; fi
+if [[ $mode == play ]]; then exec ./grove-scene chocolate-rabbit "$mesh" pbr-steel "$steel"; fi
+if [[ $mode == scene ]]; then exec ./grove-scene chocolate-rabbit "$mesh" pbr-steel "$steel" --check; fi
+./render-check "$mesh" "$steel" "$here/../goo/static/goo-Sans750.ttf"
+if [[ -x ./glass-studio ]]; then ./glass-studio "$mesh" "$steel" "$here/../goo/static/goo-Sans750.ttf" --check; fi

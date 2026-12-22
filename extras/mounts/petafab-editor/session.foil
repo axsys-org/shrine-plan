@@ -1,0 +1,234 @@
+- petafab_editor/layout
+
++ editor
+  + pack
+    \ m=goo_gui/model
+    ^ str
+    = n nat/show
+      a m.fields.at(0)
+      b m.fields.at(1)
+    | str/join (str/from_atom 29) [(n m.focus) a.text (n a.anchor) (n a.caret) b.text (n b.anchor) (n b.caret)]
+  + unpack
+    \ seed=goo_gui/model raw=str
+    ^ goo_gui/model
+    = r (str/split_byte 29 raw)
+      n (\ i=nat (goo_engine/number r.at(i)))
+      a (goo_gui/field seed.fields.at(0).id r.at(1) (n 3) (n 2))
+      b (goo_gui/field seed.fields.at(1).id r.at(4) (n 6) (n 5))
+    | goo_gui/model [a b] (n 0)
+  + session
+    : model=goo_gui/model past=str future=str drag=str preedit=maybe[str] width=nat layouts=row[str] pending=nat both=bool from=nat target=nat since=nat scroll=nat active=bool shown=nat
+  + save
+    ' Keep the text and undo stacks in an opaque tail. Decode only the small header on a hot event.
+    \ v=editor/session
+    ^ str
+    = n nat/show
+      a v.model.fields.at(0)
+      b v.model.fields.at(1)
+      first v.layouts.at(0)
+      last v.layouts.at(1)
+      ' Zero means idle. An IME can own the range before its first character.
+      preview v.preedit.fall("")
+      header (str/join "," [(n v.model.focus) (n a.text.len) (n a.caret) (n a.anchor)
+        (n b.text.len) (n b.caret) (n b.anchor) (n first.len) (n last.len) (n v.past.len)
+        (n (? v.preedit.is_some preview.len.inc 0)) (n v.width) (n v.pending) (n v.from) (n v.target) (n v.since)
+        (n v.scroll) (? v.active "1" "0") (n v.shown) (n v.drag.len) (? v.both "1" "0")])
+    | str/cat_all [(n (add 1000 header.len)) header a.text b.text first last v.drag preview v.past v.future]
+  + load
+    \ seed=goo_gui/model token=str
+    ^ editor/session
+    ? (eq token "") (editor/session seed "" "" "" .none 0 ["" ""] 0 .false 0 0 0 0 .false 0)
+    = offset (sub (goo_engine/number token.slice(0 4)) 1000)
+      r (str/split_byte 44 token.slice(4 offset))
+      n (\ i=nat (goo_engine/number r.at(i)))
+      a (add offset 4)
+      b (add a (n 1))
+      upper (goo_gui/field seed.fields.at(0).id token.slice(a (n 1)) (n 2) (n 3))
+      lower (goo_gui/field seed.fields.at(1).id token.slice(b (n 4)) (n 5) (n 6))
+      model (goo_gui/model [upper lower] (n 0))
+      first (add b (n 4))
+      last (add first (n 7))
+      drag (add last (n 8))
+      input (add drag (n 19))
+      size (n 10)
+      preview=maybe[str] (? size (./some token.slice(input size.dec)) .none)
+      past (add input size.dec)
+      future (add past (n 9))
+    | editor/session model token.slice(past (n 9)) token.slice(future token.len) token.slice(drag (n 19)) preview (n 11)
+        [token.slice(first (n 7)) token.slice(last (n 8))] (n 12) (eq (n 20) 1) (n 13) (n 14) (n 15) (n 16) (eq (n 17) 1) (n 18)
+  + count
+    \ history=str
+    ^ nat
+    ? (eq history "") 0
+    | sub history.at(0) 65
+  + size
+    ' Five digits encode each record size (two 4 KiB fields plus cursor metadata).
+    \ history=str offset=nat
+    ^ nat
+    | sub (goo_engine/number history.slice(offset 5)) 10000
+  + push
+    \ history=str m=goo_gui/model
+    ^ str
+    = count (editor/count history)
+      offset (add 1 (mul count 5))
+      keep (editor/min count 23)
+      cut (? (eq count 24) (editor/size history (sub offset 5)) 0)
+      snap (editor/pack m)
+    | str/cat_all [(str/from_atom (add 66 keep)) (nat/show (add 10000 snap.len)) history.slice(1 (mul 5 keep))
+        snap history.slice(offset (sub (sub history.len offset) cut))]
+  + travel
+    \ v=editor/session undo=bool
+    ^ editor/session
+    = source (? undo v.past v.future)
+      count (editor/count source)
+    ? (eq count 0) v
+    = offset (add 1 (mul count 5))
+      size (editor/size source 1)
+      rest=str (? (eq count 1) "" (str/cat_all [(str/from_atom (add 64 count)) source.slice(6 (sub offset 6)) source.slice((add offset size) source.len)]))
+      m (editor/unpack v.model source.slice(offset size))
+      new (editor/push (? undo v.future v.past) v.model)
+    | v.set_model(m).set_past((? undo rest new)).set_future((? undo new rest)).set_drag("").set_preedit(.none)
+  + change
+    \ m=goo_gui/model f=goo_gui/field
+    ^ goo_gui/model
+    | m.set_fields(m.fields.take(m.focus).snoc(f).weld(m.fields.drop(m.focus.inc)))
+  + commit
+    \ v=editor/session f=goo_gui/field
+    ^ editor/session
+    = current v.model.fields.at(v.model.focus)
+    ? (gt f.text.len 4096) v.set_preedit(.none)
+    = next v.set_model((editor/change v.model f)).set_preedit(.none)
+    ? (eq f.text current.text) next
+    | next.set_past((editor/push v.past v.model)).set_future("")
+  + clean
+    \ text=str
+    ^ bool
+    = mask (add (bex 127) (sub (bex 32) (add 1 (bex 10))))
+    | eq (scan8_end (str/to_atom text) 0 mask 0) text.len
+  + normalize
+    ' Most insertions are already normalized. Keep Goo's CRLF and tab policy.
+    \ text=str
+    ^ str
+    = mask (add (bex 13) (bex 9))
+    ? (eq (scan8_end (str/to_atom text) 0 mask 0) text.len) text
+    | goo_ascii/normalized text
+  + showing
+    \ v=editor/session index=nat
+    ^ goo_gui/field
+    = f v.model.fields.at(index)
+    > (./some text) v.preedit f
+    ? (or !(eq index v.model.focus) (eq text "")) f
+    | goo_gui/replace f (editor/min f.anchor f.caret) (editor/max f.anchor f.caret) text
+  + motion
+    \ transition=goo_motion/transition v=editor/session now=nat
+    ^ nat
+    = elapsed (mul 1000000 (sub now v.since))
+    ? (or (ge elapsed transition.duration_ns) (eq v.from v.target)) v.target
+    = t ((unpin transition.curve) (div (mul elapsed 1000000) transition.duration_ns))
+      part (\ n=nat (div (add 500000 (mul n t)) 1000000))
+    | sub (add v.from (part (sub v.target v.from))) (part (sub v.from v.target))
+  + keyboard
+    \ v=editor/session e=goo_engine/event sheet=editor/sheet
+    ^ editor/session
+    = m v.model
+      f m.fields.at(m.focus)
+      k e.key
+      cmd (or e.ctrl e.meta)
+      lo (editor/min f.anchor f.caret)
+      hi (editor/max f.anchor f.caret)
+      selected !(eq lo hi)
+      n e.shift
+      left (eq k "ArrowLeft")
+      right (eq k "ArrowRight")
+      backward (eq k "Backspace")
+      erase (eq k "Delete")
+      step
+        \ before=bool
+        ^ nat
+        ? (and selected (or !n (or erase backward))) (? before lo hi)
+        ? cmd (editor/floor sheet (goo_gui/word_edge f.text f.caret before))
+        ? before (editor/floor sheet f.caret.dec)
+        | editor/next sheet f.caret
+    ? (and cmd (or (eq k "z") (eq k "Z"))) (editor/travel v !n)
+    ? (and cmd (or (eq k "y") (eq k "Y"))) (editor/travel v .false)
+    ? (eq k "Tab") v.set_model((goo_gui/dispatch m (? n "backtab" "tab") "" 0 "")).set_active(.true).set_preedit(.none)
+    ? (eq k "Escape") v.set_active(.false).set_drag("").set_preedit(.none)
+    ? (and cmd (or (eq k "a") (eq k "A"))) v.set_model((goo_gui/dispatch m "select-all" "" 0 ""))
+    ? (or backward erase)
+      = start (? (or selected erase) lo (step .true))
+        end (? (or selected backward) hi (step .false))
+      | editor/commit v (goo_gui/replace f start end "")
+    ? (eq k "Enter") (editor/commit v (goo_gui/edit f "insert" 0 (str/from_atom 10)))
+    = position (editor/position sheet f.caret)
+      destination=nat
+        ? (or left right) (step left)
+        ? (eq k "Home") (? cmd 0 (editor/pick sheet position.line 0))
+        ? (eq k "End") (? cmd f.text.len (editor/pick sheet position.line 65535))
+        ? (eq k "ArrowUp") (editor/pick sheet position.line.dec position.x)
+        ? (eq k "ArrowDown") (editor/pick sheet position.line.inc position.x)
+        f.caret
+    ? (and (eq destination f.caret) !(or left right)) v
+    | v.set_model((editor/change m (goo_gui/move f destination n)))
+  + keys
+    ^ row[str]
+    | ["ArrowLeft" "ArrowRight" "ArrowDown" "ArrowUp" "Home" "End" "Backspace" "Delete" "Enter" "Tab" "Escape"]
+  + shortcuts
+    ^ row[str]
+    | ["z" "Z" "a" "A" "Y" "y"]
+  + accepts
+    \ e=goo_engine/event
+    ^ bool
+    = keys editor/keys
+      shortcuts editor/shortcuts
+    | or keys.has(e.key) (and (or e.meta e.ctrl) shortcuts.has(e.key))
+  + update
+    \ v=editor/session e=goo_engine/event style=editor/metrics sheets=row[editor/sheet] hit=nat left=nat top=nat
+    ^ editor/session
+    = m v.model
+      f m.fields.at(m.focus)
+      op e.kind
+      k e.key
+      sheet sheets.at(m.focus)
+      pointer=str (? (eq e.pointer "") "mouse" e.pointer)
+      down (and (eq op "down") (and !(e.secondary) !(e.other)))
+      mine (eq v.drag pointer)
+      release (eq op "up")
+      dragging (and mine (or release (eq op "move")))
+    ' A keyboard resize invalidates pointer coordinates, not the IME's edit range.
+    ? (eq op "resize") v.set_drag("")
+    ? (eq op "cancel") v.set_drag("").set_preedit(.none)
+    ? (and v.preedit.is_some (or (eq op "selection") (eq op "replace"))) v
+    ? (or (eq op "focus") (eq op "activate"))
+      = index (goo_gui/locate m.fields k)
+      ? (ge index m.fields.len) v
+      | v.set_model(m.set_focus(index)).set_active(.true).set_drag("").set_preedit(.none)
+    ? (and v.preedit.is_some (or down dragging)) v.set_drag("").set_preedit(.none)
+    ? (and down (eq hit 0)) v.set_active(.false).set_drag("").set_preedit(.none)
+    ? (or down dragging)
+      = idx (? down hit.dec m.focus)
+        item m.fields.at(idx)
+        target (editor/hit style sheets.at(idx) (sub e.x left) (sub (add e.y v.scroll) top))
+        what=str (? (or dragging e.shift) "extend" "focus")
+        next (goo_gui/dispatch m what item.id target "")
+      | v.set_model(next).set_active(.true).set_drag((? release "" pointer)).set_preedit(.none)
+    ? (eq op "selection")
+      ? (and !(eq k "") !(eq k f.id)) v
+      = to (\ n=nat (editor/floor sheet n))
+      | v.set_model((editor/change m f.set_anchor((to e.x)).set_caret((to e.y))))
+    ? (and (eq op "key") v.preedit.is_some) (? (eq k "Escape") v.set_preedit(.none) v)
+    ? (eq op "key") (editor/keyboard v e sheet)
+    ? (eq op "compositionstart") v.set_drag("").set_preedit((./some ""))
+    ? (eq op "compositionend") v.set_preedit(.none)
+    ? (eq op "compositionupdate")
+      ? (and (editor/clean k) (le k.len 4096)) v.set_preedit((./some k))
+      v
+    ? (and (eq op "replace") !(eq e.target f.id)) v
+    ? (or (eq op "beforeinput") (eq op "replace"))
+      ? (gt k.len 8192) v.set_preedit(.none)
+      = value (editor/normalize k)
+      ? (or (gt value.len 4096) !(editor/clean value)) v.set_preedit(.none)
+      = inserted
+          ? (eq value.len 1) (goo_gui/edit f "insert" 0 value)
+          | goo_gui/replace f (editor/min f.anchor f.caret) (editor/max f.anchor f.caret) value
+      | editor/commit v inserted
+    v

@@ -24,6 +24,22 @@ By default `x/eden` starts a temporary world. Pass `--world DIR` to keep
 a world and resume it on later launches. `--mount NAME` adds a source
 folder to that world. A mount can also be added to an existing world.
 
+The first run builds the pinned Eden tools. Later launches run their Python
+interpreter and Wisp directly from the Nix store. The link in `.check/eden-tools`
+keeps that environment alive until the flake or lock file changes.
+
+To exercise a restart, stop the first command after editing a note, then run
+the second command. The saved world asks for its own mounts.
+
+```sh
+x/eden --world .check/notes --mount hello-grove --mount shrine-actions --mount virtual-ledger
+x/eden --world .check/notes
+```
+
+A saved continuation keeps the boot code that created it. Use a new directory
+to pick up kernel changes. For worlds using the older `world.json` protocol,
+use the original launcher. Eden leaves those directories untouched.
+
 Fresh boot and resume use the same startup protocol. Eden prepares the
 namespace and checkpoints the continuation with `Save`. The world's
 `/phase` at `/<node>/io/eden` starts at `saved`. Once the feet and services
@@ -48,6 +64,17 @@ A directory from an older launcher (`world.json` or `io/eden/world`) must
 be opened with its matching runtime and launcher. Eden refuses to overwrite
 an existing snapshot without a recognized status. A failed fresh launch
 preserves its unconfirmed snapshot under `unfinished-*/snap`.
+
+For an interactive prompt, choose the evaluator and services you need.
+
+| Command | Session |
+| --- | --- |
+| `x/eden --repl` | [Bootstrap evaluator](note/repl-v0.md) with arithmetic, lexical bindings and namespace commands |
+| `x/eden --foil-repl --mount petafab` | Compiler-backed Foil in the same world as the HTTP services and mounted hands |
+| `x/eden-foil --repl --mount geometry` | Local Foil prompt with no HTTP listener. See [geometry examples](extras/mounts/geometry/README.md). |
+
+To operate a running window, use the [live preview's grant](extras/mounts/petafab-live/README.md)
+with the local Foil prompt or the [stdio adapter](extras/mounts/mcp/SETUP.md).
 
 The world uses the native runtime selected by `flake.lock`. Native `Save` and
 reconnection establish persistence independently of arena-sharing optimizations
@@ -103,7 +130,7 @@ Then it opens each mount:
 | --- | --- |
 | does not hold the mount | It is registered, scanned, published and activated. Its routes and services start. |
 | holds it with another descriptor | The new descriptor replaces the old one. The mount is published again and its install hook runs. Activation does not run again. |
-| holds it unchanged | Nothing is written. Its files are scanned again after the services start. |
+| holds it unchanged | After services start, Eden compares names and bytes with the last successful scan. A match skips the scan event. Changed files, pending work and errors go through the filesystem foot. |
 
 Routes and services are assembled from the records at every start. So
 `x/eden --world W --mount new` adds a mount to a kept world, and an edited
@@ -305,8 +332,8 @@ launcher messages go to stderr.
 Return a number from 0 to 255 as the command's exit status. Returning shuts down
 Eden's background actors; an uncaught error reports failure and exits 1.
 Ctrl-C stops the launcher. Terminal mode cannot be combined with `--check`.
-Saved-world launch (`--world`) currently supports HTTP only; it cannot be
-combined with `--terminal` or `--wire-port`.
+Saved-world launch (`--world`) currently supports HTTP only. It cannot be
+combined with `--terminal`, `--repl`, `--foil-repl` or `--wire-port`.
 
 With `--wire-port`, `save-mount` and `reload-mount` continue to work while the
 terminal is waiting in `Input`. Control requests run through a separate actor

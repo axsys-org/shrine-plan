@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -eu
+if [[ $# != 1 ]]; then echo "usage: build-shaders OUTPUT_DIRECTORY" >&2; exit 2; fi
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+renderer=${NOGRAPHICSAPI_ROOT:-$("$here/../host/renderer")}
+compiler=${SLANGC:-$(command -v slangc || true)}
+if [[ -z $compiler && -r "$renderer/build-goo/CMakeCache.txt" ]]; then
+    compiler=$(sed -n 's/^NOGRAPHICSAPI_SLANGC:FILEPATH=//p' "$renderer/build-goo/CMakeCache.txt")
+fi
+if [[ -z $compiler ]]; then echo "Set SLANGC to the shader-slang compiler executable." >&2; exit 1; fi
+
+cross=${SPIRV_CROSS:-$(command -v spirv-cross || true)}
+if [[ -z $cross ]] && command -v nix >/dev/null; then
+    pkg=$(nix --extra-experimental-features 'nix-command flakes' build --no-link \
+          --print-out-paths --inputs-from "$here/../../../.." nixpkgs#spirv-cross)
+    cross="$pkg/bin/spirv-cross"
+fi
+if [[ -z $cross ]]; then echo "Install spirv-cross or set SPIRV_CROSS to its executable." >&2; exit 1; fi
+
+out=$1
+mkdir -p -- "$1"
+stage_dir=$(mktemp -d -- "$1/.slang.XXXXXXXX")
+trap 'rm -f -- "$stage_dir"/{,model-}{vertex,fragment}.{wgsl,spv,glsl}; rmdir -- "$stage_dir"' EXIT
+includes=(-I"$renderer/include" -I"$renderer/utility/include")
+# GLSL ES 3.00 links varyings by name. Slang gives each stage its own SPIR-V names.
+compile_pair() {
+    local source_file=$1 prefix=$2 stage direction location
+    shift 2
+    local -a varyings=("$@") names options
+    for stage in vertex fragment; do
+        local input=$source_file
+        if [[ $stage == vertex && -z $prefix ]]; then input="$here/scroll.slang"; fi
+        options=("${includes[@]}" -entry "${stage}Main" -stage "$stage")
+        "$compiler" "$input" -DPETAFAB_WEBGPU=1 "${options[@]}" -target wgsl -o "$stage_dir/$prefix$stage.wgsl"
+        "$compiler" "$input" -DPETAFAB_WEBGL=1 "${options[@]}" -target spirv -o "$stage_dir/$prefix$stage.spv"
+        direction=out
+        if [[ $stage == fragment ]]; then direction=in; fi
+        names=()
+        for location in "${!varyings[@]}"; do
+            names+=(--rename-interface-variable "$direction" "$location" "${varyings[location]}")
+        done
+        "$cross" "$stage_dir/$prefix$stage.spv" --es --version 300 "${names[@]}" --output "$stage_dir/$prefix$stage.glsl"
+    done
+    mv -- "$stage_dir/$prefix"{vertex,fragment}.{wgsl,glsl} "$out/"
+}
+includes+=(-I"$renderer/examples/goo_atlas")
+compile_pair "$out/wasm/paints.slang" "" canvasPixel atlasUV quadBounds quadUV quadFill quadStroke quadShape quadMaterial
+if [[ -n ${PETAFAB_WEB_MODEL:-} ]]; then
+    compile_pair "$(dirname -- "$PETAFAB_WEB_MODEL")/stl.slang" model- modelNormal modelPosition
+fi

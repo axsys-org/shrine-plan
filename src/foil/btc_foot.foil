@@ -43,6 +43,13 @@
      + disconnected
        @ reason=str
 
+   ' Only subscribers that enroll workers receive a retirement receipt.
+   + retirement
+     @ scope=nat event=btc_chain/best_event
+
+   + subscription
+     @ sink=nat scoped=bool
+
    + msg
      & ,/connect
        ,/sync_now
@@ -57,6 +64,7 @@
        ,/peer_connect_err
        ,/peer_msg
        ,/peer_closed
+       ,/subscribe_scoped
      + connect
        @ host=str port=nat
      + sync_now
@@ -83,6 +91,9 @@
        @ peer_id=nat p2p=btc_types/p2p_msg
      + peer_closed
        @ peer_id=nat reason=str
+
+     + subscribe_scoped
+       @
 
    + pending_filter
      @ height=nat block_hash=nat reply=nat
@@ -111,7 +122,7 @@
        cfheaders_start=nat
        synced_notified=bool
        connect_reply=maybe[nat]
-       subs=row[nat]
+       subs=row[btc_foot/subscription]
        filter_cache=btc_map[nat]
        block_cache=btc_map[btc_types/block]
        pending_filters=row[btc_foot/pending_filter]
@@ -127,7 +138,7 @@
        pbs   row[:/pending_block]/empty
        pts   row[:/pending_tx]/empty
      | :/state net magic chain 1 0 0 ./false ./false ./false ./false
-       0 0 ./false ./false 0 ./false ./none row[nat]/empty
+       0 0 ./false ./false 0 ./false ./none row[btc_foot/subscription]/empty
        (btc_map/empty) (btc_map/empty) pfs pbs pts
 
    ' --- Helper operations ---
@@ -149,16 +160,29 @@
      | CloseHandle cap
 
    + notify_subs
-     \ subs=row[nat] ev=:/sub_event
+     \ subs=row[btc_foot/subscription] ev=:/sub_event
      ^ nat
+     = ;retired
+       ? ev
+         > {./best event=_}
+           ? (:/is_reorg_event event) (CancelScope 0) 0
+       0
+     = receipt=maybe[btc_foot/retirement]
+         ? (eq retired 0) ./none
+         > {./best event=_} ev ./none
+         | ./some (:/retirement retired event)
      % i=nat 0
      ^ nat
      ? (eq i subs.len) 0
-     ; (Try (\ ignored=nat (Send subs.at(i) ev)) 0)
+     = sub subs.at(i)
+       ;sent
+         > {./some notice=_} receipt (Try (Send sub.sink) ev)
+         ? sub.scoped (Try (Send sub.sink) notice)
+         | Try (Send sub.sink) ev
      | _ i.inc
 
    + notify_best_events
-     \ subs=row[nat] evs=row[btc_chain/best_event]
+     \ subs=row[btc_foot/subscription] evs=row[btc_chain/best_event]
      ^ nat
      % i=nat 0
      ^ nat
@@ -643,7 +667,10 @@
        > ./get_status
          ; (:/reply_once[:/status] rcap (:/make_status st))
          st
-       > ./subscribe_best (st.set_subs(st.subs.snoc(rcap)))
+       > ./subscribe_best
+         st.set_subs(st.subs.snoc((:/subscription rcap ./false)))
+       > ./subscribe_scoped
+         st.set_subs(st.subs.snoc((:/subscription rcap ./true)))
        > {./get_header_by_height height=_}
          | :/on_get_header height rcap st
        > {./get_filter_by_height height=_}
@@ -692,7 +719,7 @@
        > ./stop
          ; (:/close_caps caps)
          ; (? st.connected (btc_peer/close_fd_safe st.fd) 0)
-         ; (:/close_caps st.subs)
+         ; (:/close_caps st.subs.map(\ s=:/subscription s.sink))
          ; (:/fail_all_pending "spv foot stopped" st)
          0
      = ;next (:/step_msg msg_ caps st)
@@ -709,6 +736,10 @@
    + cmd_get_status
      ^ :/msg
      ./get_status
+
+   + cmd_subscribe_scoped
+     ^ :/msg
+     ./subscribe_scoped
 
    + cmd_subscribe_best
      ^ :/msg

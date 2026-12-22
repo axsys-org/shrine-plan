@@ -8,6 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 import sys
 
+import foil_modules
 import test_runner as runner
 
 
@@ -573,6 +574,12 @@ class NamespaceIdentityTests(unittest.TestCase):
 
 
 class ArenaCacheTests(unittest.TestCase):
+    def test_core_library_includes_every_member_of_its_publications(self):
+        core = dict(runner.foil_closure(runner.LIBRARY_KERNEL))
+        missing = [name for name, (_, owner) in foil_modules.inventory().items()
+                   if owner in core and name not in core]
+        self.assertEqual(missing, [])
+
     def test_foil_closure_and_library_key_ignore_unrelated_foil_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

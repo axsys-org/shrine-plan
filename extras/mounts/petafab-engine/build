@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Resolve a declared surface or accept an explicit low-level export.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+options=() assets=()
+native=0
+if [[ ${1-} == --native ]]; then native=1; shift; fi
+if (( $# == 2 )); then
+    mount=$1 out=$2
+    [[ $mount =~ ^[a-z][a-z0-9_-]*$ && -n $out ]] || exit 2
+    dir=$here/../$mount
+    spec=$(jq -er --arg name "$mount" '
+        .surface as $s | ($s.assets // []) as $files |
+        if .version==1 and .name==$name and $s.module and .modules[$s.module]
+            and ($s.entry|type=="array" and length>0 and all(test("^[A-Za-z_][A-Za-z_0-9]*$")))
+            and ($s.factory==null or ($s.factory|type=="boolean"))
+            and ($files|type=="array" and all(test("^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")))
+        then [$s.module, ($s.entry|join("/")), ($s.factory//false),
+              (.name=="petafab-type" or (.dependencies|index("petafab-type")!=null)), $files[]] | @tsv
+        else error("Invalid surface in "+$name+"/mount.json") end' "$dir/mount.json")
+    IFS=$'\t' read -ra fields <<< "$spec"
+    module=${fields[0]} entry=${fields[1]}
+    if [[ ${fields[2]} == true ]]; then options+=(--factory); fi
+    if [[ ${fields[3]} == true ]]; then PETAFAB_TYPE=1; fi
+    for leaf in "${fields[@]:4}"; do assets+=("$dir/assets/$leaf"); done
+elif (( $# >= 4 )); then
+    mount=$1 module=$2 entry=$3 out=$4
+    shift 4
+    if [[ ${1-} == --factory ]]; then options+=(--factory); shift; fi
+    assets=("$@")
+else
+    echo "usage: build MOUNT OUTPUT | build MOUNT MODULE ENTRY OUTPUT [--factory] [ASSETS...]" >&2
+    exit 2
+fi
+mkdir -p -- "$out/assets"
+out=$(cd -- "$out" && pwd)
+if (( native )); then
+    FOIL_MOUNT="$mount" FOIL_STAGE=1 "$here/../goo/host/export-pin" "$out/site.pin.json" "$module" "$entry" "${options[@]}"
+    install -m644 "$here/assets/paths.json" "$out/assets/"
+    if [[ ${PETAFAB_TYPE:-0} == 1 ]]; then
+        fonts=${PETAFAB_FONTS:-$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+            --impure -f "$here/../petafab-type/fonts.nix")}
+        "$here/../petafab-type/copy-fonts" "$fonts" "$out"
+    fi
+    exit
+fi
+FOIL_MOUNT="$mount" "$here/../goo/wasm/compile-pin" "$out" site.pin.json "$module" "$entry" "${options[@]}"
+"$here/install-web" "$out"
+install -m644 "$here/assets/"{paths.json,InstrumentSerif-OFL.txt} \
+    "$here/../goo/fonts/"{Inter-OFL.txt,RobotoMono-OFL.txt} "${assets[@]}" "$out/assets/"
+if [[ ${PETAFAB_TYPE:-0} == 1 ]]; then "$here/../petafab-type/install" "$out"; fi
+echo "Built $out"

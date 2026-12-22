@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import foil_modules
+
 ROOT = Path(__file__).resolve().parent.parent
 # Print uses doubled quotes and doubled backslashes inside cords.
 ATOM = r'("(?:[^"\\]|\\.|"")*"|[0-9]+)'
@@ -229,13 +231,24 @@ def copy_snapshot(source, dest):
     if _CLONEFILE is not None and _CLONEFILE(os.fsencode(src), os.fsencode(dst), 0) == 0:
         os.chmod(dst, 0o644)
         return
+    if sys.platform.startswith('linux'):
+        # FICLONE on btrfs/XFS. A hard link would let writes corrupt the template.
+        with src.open('rb') as original, dst.open('wb') as clone:
+            try:
+                fcntl.ioctl(clone, getattr(fcntl, 'FICLONE', 0x40049409), original.fileno())
+                return
+            except OSError:
+                pass  # Cross-device or unsupported filesystem.
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o644)
 
 
 EDEN_STAGE_MODULES = ['std', 'plangrm', 'eden', 'foil-bootstrap', 'eden-launch']
 LIBRARY_SYSTEM_ROOTS = ['sys/slots', 'sys/types', 'sys/shrine']
-LIBRARY_KERNEL = ['stdlib/runtime']
+# Mounts can import optional runtime members outside the kernel's own import
+# graph. Publish them with their owner so a mount never has to define /sys code.
+LIBRARY_KERNEL = sorted(name for name, (_, owner) in foil_modules.inventory().items()
+                        if owner == 'stdlib/runtime')
 NIX_ARENA_ENV = {
     'boot-arena': 'SHRINE_BOOT_ARENA',
     'compiler-arena': 'SHRINE_COMPILER_ARENA',
@@ -577,6 +590,40 @@ def stage_library(wisp, base, mounts, timeout, warmup='1000'):
         prepared.rename(template)
         shutil.rmtree(directory, ignore_errors=True)
     return template
+
+
+def initial_key(source, layer, compiler, port, mounts):
+    """Cover the kernel, flat mount folders and ordered grants, never host arguments."""
+    digest = hashlib.sha256(json.dumps(
+        ['eden-keeper-v1', layer, compiler, port, [m.name for m in mounts]]).encode())
+    def include(root, paths):
+        for path in sorted(paths):
+            if path.is_file():
+                digest.update(os.fsencode(path.relative_to(root)) + b'\0')
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    include(source, source.rglob('*'))
+    for mount in mounts:
+        digest.update(b'\0')
+        include(mount.root, mount.root.iterdir())
+    return digest.hexdigest()
+
+
+def initial_snapshot(cache, key, work, build):
+    """Keep a single completed pre-service arena per mount set. Never open it writable."""
+    cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+    template = cache / key
+    with (cache / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        hit = (template / 'arena.dat').is_file()
+        if not hit:
+            build()
+            (work / 'snap').rename(template)
+            for old in cache.iterdir():
+                if (old != template and re.fullmatch('[0-9a-f]{64}', old.name)
+                        and not old.is_symlink() and old.is_dir()):
+                    shutil.rmtree(old)
+        copy_snapshot(template, work / 'snap')
+        return hit
 
 
 def stage_mount_layer(wisp, base, number, mounts, timeout, warmup='1000'):

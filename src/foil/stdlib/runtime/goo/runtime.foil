@@ -135,12 +135,17 @@
      @ receiver=maybe[rex] action=maybe[rex] values=list[rex]
        make=maybe[rex] role=maybe[rex] allocation=maybe[rex]
        remote=maybe[rex] stencil=maybe[rex]
+   + empty_scope
+     ^ :/scope
+     | :/scope ./none ./none ./nil ./none ./none ./none ./none ./none
+   + invokable
+     \ scope=:/scope
+     ^ bool
+     | or scope.action.is_some (or scope.make.is_some scope.remote.is_some)
    + read_path
      \ expression=rex
      ^ maybe[path]
-     > {./leaf _ _ text=_} expression ./none
-     ? (not (equal expression.leaf_kind (maybe/some[str] "quip"))) ./none
-     | path_parse text.slice(1 text.len.dec)
+     | goo_vocabulary/read_path expression
    + named
      \ name=str arguments=list[rex]
      ^ maybe[rex]
@@ -429,7 +434,7 @@
      \ query=:/request state=namespace
      ^ json
      = target   | :/target query.target state
-       expected target.then(\ t=_ state.case(./x t)).fall(0)
+       expected=nat target.then(\ t=_ state.case(./x t)).fall(0)
        ids      (:/journal state).keep(
          \ e=_ equal(e.request.target query.target)).map(
          \ e=_ json/str(e.identity)).row
@@ -710,8 +715,9 @@
          ["Context writes require the authenticated context bridge; "
           "this invoke adapter cannot execute them."])
      ? scope.remote.is_some
-       ? (or scope.make.is_some
-             (or scope.receiver.is_some scope.action.is_some))
+       ? (:/named "invoke" node.arguments).is_some
+         | ./err "A remote control cannot also invoke a local action."
+       ? (or scope.make.is_some (or scope.receiver.is_some scope.action.is_some))
          | ./err "remote cannot be combined with make, on, or action."
        ? scope.stencil.is_none (./err "remote requires a stencil.")
        | ./ok found
@@ -729,9 +735,8 @@
      \ query=:/request published=goo/published current=myth
      ^ either[str {* goo/view goo/node :/scope}]
      < lowered=_ (:/matching_view published current)
-     = empty | :/scope ./none ./none ./nil ./none ./none ./none ./none ./none
-     > {./some found=_} (:/locate lowered.children query.control empty)
-       | ./err "Unknown control."
+     = located | :/locate lowered.children query.control :/empty_scope
+     > {./some found=_} located (./err "Unknown control.")
      < bound=_ (:/bound_control published.view.binding found)
      = {* node=_ scope=_} bound
      | ./ok (* lowered node scope)
@@ -741,6 +746,14 @@
      < res=_ (:/control_view query published current)
      = {* _ node=_ scope=_} res
      | ./ok (* node scope)
+   ' Only explicit action rejections may carry a message to the client.
+   + rejection
+     @ message=str
+   + reject
+     \ message=str
+     ^ nat
+     = reason=pail | :/rejection message
+     | Throw reason
    + dispatch
      \ action=rex arguments=myth current=myth contract=lash
        state=namespace
@@ -758,13 +771,17 @@
      > handler=grove_action_handler held
        | ./err "Invalid compiled action handler."
      = invoke handler.apply
-     > {./ok result=_} (Try (invoke arguments) current)
-       | ./err (str/cat_all
-         ["Action failed during execution; "
-          "the object was not changed."])
-     > {./some next=_} result
-       | ./err "Action rejected its arguments or receiver."
-     | ./ok next
+       e1=str "Action failed during execution; "
+       e2=str "the object was not changed."
+       attempt | Try (invoke arguments) current
+     ? attempt
+       > {./err failure=_}
+         > reason=:/rejection failure (./err e1.cat(e2))
+         | ./err reason.message
+       > {./ok result=_}
+         > {./some next=_} result
+           | ./err "Action rejected its arguments or receiver."
+         | ./ok next
    + argument_binding
      ' Surface metadata never becomes domain operation input.
      \ arg=rex
@@ -778,14 +795,7 @@
    + path_input
      \ slot=path nodes=list[goo/node]
      ^ maybe[goo/node]
-     | nodes.fold (maybe/none[goo/node])
-     \ found=_ node=goo/node
-     ? found.is_some found
-     = hit
-       ? (and (eq node.constructor "input") node.arguments.len)
-         | equal (:/read_path node.arguments.head) (maybe/some[path] slot)
-       ./false
-     ? hit (./some node) (:/path_input slot node.children)
+     | goo_vocabulary/path_input slot nodes
    + typed_arguments
      \ nodes=list[goo/node] arguments=myth current=myth state=namespace
      ^ either[str myth]
@@ -931,35 +941,57 @@
      \ found=_ n=_
      ? found.is_some found
      = cand full.take(n)
-     > {./some _} (grove/resource/load_mount cand state) ./none
-     | ./some (* cand.drop(desk_root.len) full.drop(cand.len))
-   + invoke_remote
-     ' Route a Goo group(remote=..., stencil=...) interaction through
-     ' the generic grove/resource prepare/dispatch/admit pipeline.
-     \ query=:/request published=myth view=goo/published
-       found={* goo/view goo/node :/scope} current=myth state=namespace
-     ^ either[str namespace]
-     = {* _ _ scope=_} found
-       err_s (\ why=iota str/from_atom(iota_show(why)))
+     > {./some ignored_m=_} (grove/resource/load_mount cand state) ./none
+     = m_rel cand.drop(desk_root.len)
+       r_rel full.drop(cand.len)
+     | ./some (* m_rel r_rel)
+
+   + remote_control
+     @ mount=path receiver=path callable=grove/interface/call revision=nat
+   + resolve_remote
+     ' Discovery and invocation both resolve the public facet at the current
+     ' mount. Never publish a grant or a provider implementation.
+     \ subject=path view=goo/published current=myth scope=:/scope state=namespace
+     ^ either[str :/remote_control]
      > {./some r_expr=_} scope.remote (./err "Missing remote target.")
      > {./some r_path=_} (:/source_path view current r_expr)
        | ./err "Remote target must have a path value."
-     > {./some split=_} (:/find_mount_split query.subject r_path state)
+     > {./some split=_}
+       (:/find_mount_split subject r_path state)
        | ./err "Remote target does not resolve to an installed mount."
      = {* m_rel=_ recv_rel=_} split
      > {./some s_rex=_} scope.stencil (./err "Missing exported stencil.")
      > {./some call_id=_} (:/read_path s_rex)
        | ./err "Exported stencil must be a declaration path."
+     > {./some mounted=_} (grove/resource/load_mount subject.weld(m_rel) state)
+       | ./err "Missing resource mount."
+     < calls=_
+       | (grove/resource/discover_callables mounted.ref [state.self] recv_rel state).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
+     = matches calls.keep(\ {* c=_ _} equal(c.call.id call_id))
+     ? (not (eq matches.len 1)) (./err "Unavailable exported stencil.")
+     = {* c=_ rev=_} matches.at(0)
+     | ./ok (:/remote_control m_rel recv_rel c rev.binding_revision)
+
+   + invoke_remote
+     \ query=:/request published=myth view=goo/published
+       found={* goo/view goo/node :/scope} current=myth
+       state=namespace
+     ^ either[str namespace]
+     = {* _ _ scope=_} found
+     < bound=_ (:/resolve_remote query.subject view current scope state)
      = op_id | :/input_text "$invocation" query
      ? op_id.is_empty
        | ./err "Remote invocation requires an invocation identity."
      < args=_ (:/prepared_with query published view found current state)
      < prepared=_
-       | (grove/resource/prepare_send query.subject m_rel op_id call_id
-           recv_rel args ./none state).map_err err_s
+       | (grove/resource/prepare_send query.subject bound.mount op_id
+           bound.callable.call.id bound.receiver args ./none state).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
      < dispatched=_
-       | (grove/resource/dispatch_pending query.subject m_rel query.now
-           prepared).map_err err_s
+       | (grove/resource/dispatch_pending query.subject bound.mount query.now
+           prepared).map_err
+         (\ why=_ str/from_atom(iota_show(why)))
      = {* next_state=_ maybe_out=_} dispatched
      > {./some out=_} maybe_out (./ok next_state)
      ? out.status.is_admitted (./ok next_state) (./err out.message)

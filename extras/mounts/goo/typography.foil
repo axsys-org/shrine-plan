@@ -1,0 +1,290 @@
+- goo_app/font_data
+- goo_app/fonts
+- goo_app/box
+
+' Metrics for the bundled gallery faces. Round a run once, at its final size.
++ goo_type
+  + step
+    \ byte=nat
+    ^ nat
+    ? (lt byte 128) 1 (? (lt byte 224) 2 (? (lt byte 240) 3 4))
+  ' Nominal fallback metrics, including zero-width marks. Slot zero is
+  ' missing. Keep both the slot and raw advance for inspecting font choice.
+  + glyph
+    : slot=nat advance=nat
+  + lookup
+    \ cp=nat
+    ^ goo_type/glyph
+    = pages goo_font_data/pages
+      key (div cp 64)
+    % lo=nat 0 hi=nat pages.len
+    ^ goo_type/glyph
+    ? (ge lo hi) (goo_type/glyph 0 0)
+    = mid (div (add lo hi) 2)
+      page pages.at(mid)
+      id (loadvar 0 2 page)
+    ? (lt key id) (_ lo mid)
+    ? (gt key id) (_ mid.inc hi)
+    = pos (add 2 (mul 3 (mod cp 64)))
+    | goo_type/glyph (load8 pos page) (loadvar pos.inc 2 page)
+  + fallback
+    \ ch=str
+    ^ nat
+    = first ch.at(0)
+      header (mod first (? (lt first 224) 32 (? (lt first 240) 16 8)))
+    % i=nat 1 cp=nat header
+    ^ nat
+    ? (lt i ch.len) (_ i.inc (add (mul cp 64) (mod ch.at(i) 64)))
+    = glyph (goo_type/lookup cp)
+    ? (eq glyph.slot 0) (? (ge first 227) 2048 1024)
+    = ems goo_font_data/units
+      em ems.at(glyph.slot.dec)
+    | div (add (mul glyph.advance 2048) (div em 2)) em
+  + units
+    \ face=goo_fonts/info text=str
+    ^ nat
+    = end text.len
+      widths face.advances
+    % i=nat 0 total=nat 0
+    ^ nat
+    ? (ge i end) total
+    = b (load8 i text)
+    ? (lt b 32) (_ i.inc total)
+    ? (lt b 127) (_ i.inc (add total widths.at((sub b 32))))
+    ? (lt b 192) (_ i.inc total)
+    = len (goo_type/step b)
+      advance (goo_type/fallback text.slice(i len))
+    | _ (add i len) (add total (div (mul face.units advance) 2048))
+  + pixels
+    \ face=goo_fonts/info total=nat size=nat
+    ^ nat
+    | div (add (mul total size) (div face.units 2)) face.units
+  + measure
+    \ face=goo_fonts/face text=str size=nat
+    ^ nat
+    = f (goo_fonts/metadata face)
+    | goo_type/pixels f (goo_type/units f text) size
+  ' Resolve the face and size before measuring. Only the ink is late-bound.
+  + role
+    : face=goo_fonts/face size=nat symbol=str ink=str
+  + label
+    \ role=goo_type/role id=str text=str x=nat y=nat limit=maybe[nat]
+    ^ json
+    = font (str/cat_all ["goo-" (goo_fonts/metadata role.face).name])
+      width=nat
+        > (./some w) limit (goo_type/measure role.face text role.size)
+        w
+      item (goo_paint/text id text x y width role.size font role.ink)
+    > (json/obj props) item item
+    | json/obj props.snoc((goo_paint/s "inkToken" role.symbol))
+  + width
+    \ text=str size=nat
+    ^ nat
+    | goo_type/measure ./sans400 text size
+  + baseline
+    ' Center the Inter cap height (1490 of 2048 units) in a control.
+    \ height=nat size=nat
+    ^ nat
+    | div (add (add (mul height 2048) (mul size 1490)) 2048) 4096
+  + inset
+    ' Center the run's advance inside its assigned track. Keep the full
+    ' track for hit testing and use the same inset at the mirrored edge.
+    \ face=goo_fonts/face label=str size=nat width=nat
+    ^ nat
+    | div (sub width (goo_type/measure face label size)) 2
+  + centered
+    \ face=goo_fonts/face label=str size=nat b=goo_paint/bounds
+    ^ json
+    = x (add b.x (goo_type/inset face label size b.w))
+      base (add b.y (goo_type/baseline b.h size))
+    | json/obj [(goo_paint/s "text" label) (goo_paint/n "x" x) (goo_paint/n "baseline" base)]
+  + intrinsic
+    ' Keep unrounded advances with the text and the face that produced them.
+    ' A new font size or line width can reuse the same measurements.
+    : face=goo_fonts/info words=row[str] advances=row[nat]
+  + measure_words
+    \ face=goo_fonts/face words=row[str]
+    ^ goo_type/intrinsic
+    = f (goo_fonts/metadata face)
+    | goo_type/intrinsic f words words.map((goo_type/units f))
+  + advance
+    ' Reuse font units across sizes. A changed label at the same ordinal
+    ' must never inherit the old advance.
+    \ run=goo_type/intrinsic i=nat label=str size=nat
+    ^ nat
+    = saved (and (lt i run.advances.len) (eq label run.words.at(i)))
+      units (? saved run.advances.at(i) (goo_type/units run.face label))
+    | goo_type/pixels run.face units size
+  + fit_words
+    \ face=goo_fonts/face words=row[str] width=nat size=nat
+    ^ goo_retain/fit[row[str]]
+    ' One-shot wrapping streams the advances without allocating a second row.
+    | goo_type/reflow (goo_type/intrinsic (goo_fonts/metadata face) words []) width size
+  + reflow
+    ' Record every accepted and rejected break using the same rounding
+    ' as a complete run, including the spaces.
+    \ measured=goo_type/intrinsic width=nat size=nat
+    ^ goo_retain/fit[row[str]]
+    = f measured.face
+      words measured.words
+      advances measured.advances
+      space f.advances.at(0)
+    % i=nat 0 line=str "" units=nat 0 lines=row[str] [] span=goo_retain/widths goo_retain/any_width
+    ^ goo_retain/fit[row[str]]
+    ? (eq i words.len) (goo_retain/fit[row[str]] span lines.snoc(line))
+    = word words.at(i)
+      advance (? advances.len advances.at(i) (goo_type/units f word))
+      next (add units (add space advance))
+      need (goo_type/pixels f next size)
+    ' A word that starts a line must still fit on its own when shrinking.
+    = start
+        \ span=goo_retain/widths
+        = w (goo_type/pixels f advance size)
+        ? (gt w width) (goo_retain/exact width) (goo_retain/require_width span w)
+    ? (eq line "") (_ i.inc word advance lines (start span))
+    ? (gt need width) (_ i.inc word advance lines.snoc(line) (start (goo_retain/below span need)))
+    | _ i.inc line.cat(" ").cat(word) next lines (goo_retain/require_width span need)
+  + fit_face
+    \ face=goo_fonts/face text=str width=nat size=nat
+    ^ goo_retain/fit[row[str]]
+    = hard (str/split_byte 10 text)
+    % i=nat 0 lines=row[str] [] span=goo_retain/widths goo_retain/any_width
+    ^ goo_retain/fit[row[str]]
+    ? (eq i hard.len) (goo_retain/fit[row[str]] span lines)
+    = fit (goo_type/fit_words face (str/split_byte 32 hard.at(i)) width size)
+    | _ i.inc lines.weld(fit.value) (goo_retain/intersect span fit.widths)
+  + fit_text
+    \ text=str width=nat size=nat
+    ^ goo_retain/fit[row[str]]
+    | goo_type/fit_face ./sans400 text width size
+  + wrap_face
+    \ face=goo_fonts/face words=row[str] width=nat size=nat
+    ^ row[str]
+    (goo_type/fit_words face words width size).value
+  + wrap
+    \ words=row[str] width=nat size=nat
+    ^ row[str]
+    | goo_type/wrap_face ./sans400 words width size
+  + fits_bytes
+    ' All profiled scalars fit in 17/16 em per byte except the Arabic
+    ' presentation ligature U+FDFD. Check its leading byte conservatively.
+    ' A failed bound still needs the exact measurement.
+    \ text=str size=nat width=nat
+    ^ bool
+    | and (le (mul (mul text.len size) 17) (mul width 16)) (eq (scan8_end text 0 (bex 239) 0) text.len)
+  + split_token
+    ' Break a solitary overlong word without splitting a UTF-8 code point.
+    ' Consume at least one code point even in a zero-width column.
+    \ face=goo_fonts/info width=nat size=nat text=str
+    ^ list[str]
+    ? (goo_type/fits_bytes text size width) (list/one text)
+    ? (lt (scan8_end text 0 (bex 32) 0) text.len) (list/one text)
+    % i=nat 0 start=nat 0 units=nat 0 lines=list[str] .nil
+    ^ list[str]
+    ? (ge i text.len) (list/cons text.slice(start text.len) lines).reverse
+    = step (goo_type/step text.at(i))
+      advance (goo_type/units face text.slice(i step))
+      sum (add units advance)
+    ? (and (gt i start) (gt (goo_type/pixels face sum size) width))
+      | _ (add i step) i advance (list/cons text.slice(start (sub i start)) lines)
+    | _ (add i step) start sum lines
+  + paragraph_face
+    \ face=goo_fonts/face id=str text=str x=nat y=nat width=nat size=nat leading=nat ink=str
+    ^ goo_paint/child
+    | (goo_type/paragraph_fit face id text x y width size leading ink).value
+  + paragraph_fit
+    ' Publish one measured edge and one item regardless of line count.
+    \ face=goo_fonts/face id=str text=str x=nat y=nat width=nat size=nat leading=nat ink=str
+    ^ goo_retain/fit[goo_paint/child]
+    = flow (goo_type/measure_lines face text width size)
+    | goo_retain/fit[goo_paint/child] flow.widths (goo_type/paint_lines face id flow.value x y width size leading ink .false)
+  + measure_lines
+    \ face=goo_fonts/face text=str width=nat size=nat
+    ^ goo_retain/fit[row[str]]
+    ' Keep the cheap single-line bound when it suffices. If a word can
+    ' split inside a line, the word-break interval alone is insufficient.
+    = font (goo_fonts/metadata face)
+      hard (lt (scan8_end text 0 (bex 10) 0) text.len)
+      bound (div (add (mul (mul text.len size) 17) 15) 16)
+      need (? (or hard (goo_type/fits_bytes text size width)) bound (goo_type/measure face text size))
+    ? (and !hard (le need width)) (goo_retain/fit[row[str]] (goo_retain/widths need 0) [text])
+    = fit (goo_type/fit_face face text width size)
+      lines fit.value.stream.bind((goo_type/split_token font width size)).row
+      span (? (eq lines.len fit.value.len) fit.widths (goo_retain/exact width))
+    | goo_retain/fit[row[str]] span lines
+  + paint_lines
+    ' Place a measured block after its siblings establish the row height.
+    \ face=goo_fonts/face id=str lines=row[str] x=nat y=nat width=nat size=nat leading=nat ink=str center=bool
+    ^ goo_paint/child
+    = font (goo_fonts/metadata face)
+      h (mul lines.len leading)
+      line
+        \ i=nat
+        ^ json
+        = left (? center (add x (goo_type/inset face lines.at(i) size width)) x)
+        | json/obj [(goo_paint/s "text" lines.at(i)) (goo_paint/n "x" left)
+            (goo_paint/n "baseline" (add (add y size) (mul i leading)))]
+      item (goo_paint/item id "text" (goo_paint/bounds x y width h)
+             [(goo_paint/n "size" size) (goo_paint/s "font" "goo-".cat(font.name))
+              (goo_paint/s "ink" ink) (jkv "lines" (json/arr (row/range 0 lines.len).map(line)))])
+    | goo_paint/child id h [item]
+  + paragraph_leaf
+    ' Keep the line breaks with the measurement. Moving the leaf paints
+    ' those lines at the new origin without scanning the text again.
+    \ key=str face=goo_fonts/face text=str size=nat leading=nat ink=str width=goo_retain/flex
+    ^ goo_box/node
+    | goo_box/painted key width
+    \ w=nat
+    = flow (goo_type/measure_lines face text w size)
+      draw
+        \ b=goo_paint/bounds
+        ^ row[json]
+        | (goo_type/paint_lines face key flow.value b.x b.y b.w size leading ink .false).items
+    | goo_retain/fit[goo_box/measured] flow.widths (goo_box/measured (mul leading flow.value.len) draw)
+  + paragraph_box
+    \ key=str face=goo_fonts/face text=str size=nat leading=nat
+    ^ goo_box/node
+    = hard (str/split_byte 10 text)
+      preferred hard.fold(0 (\ w=nat line=str (goo_box/bigger w (goo_type/measure face line size))))
+    | goo_type/paragraph_leaf key face text size leading "#000000" (goo_retain/flex 0 preferred 0 0 1)
+  + paragraph
+    \ id=str text=str x=nat y=nat width=nat size=nat leading=nat ink=str
+    ^ goo_paint/child
+    | goo_type/paragraph_face ./sans400 id text x y width size leading ink
+  + fragment
+    : x=nat y=nat width=nat text=str
+  + flow
+    : origins=goo_retain/widths parts=row[goo_type/fragment] height=nat
+  + around
+    ' Fit an intrinsic word run through the free spans of successive bands.
+    ' Retain local coordinates, including when the caller moves the paragraph.
+    \ measured=goo_type/intrinsic size=nat leading=nat width=nat origin=nat cuts=row[goo_paint/bounds]
+    ^ goo_type/flow
+    = f measured.face
+      words measured.words
+      space f.advances.at(0)
+      step=nat (? leading leading 1)
+      band (goo_flow/query width origin step cuts)
+    % i=nat 0 dy=nat 0 region=goo_flow/band band j=nat 0 valid=goo_retain/widths goo_retain/any_width out=list[goo_type/fragment] .nil
+    ^ goo_type/flow
+    ? (eq i words.len) (goo_type/flow valid out.row.rev (? i (add dy step) 0))
+    = domain (goo_flow/observe dy region valid)
+    ? (ge j region.spans.len)
+      = next (add step dy)
+      ? !(width) (goo_type/flow (goo_retain/exact origin) [] 0)
+      | _ i next (goo_flow/query width (add origin next) step cuts) 0 domain out
+    = s region.spans.at(j)
+      room (sub s.end s.x)
+      stop=nat
+        % k=nat i units=nat 0
+        ^ nat
+        ? (ge k words.len) k
+        = u (add (add units (? (eq k i) 0 space)) measured.advances.at(k))
+        ? (gt (goo_type/pixels f u size) room) k
+        | _ k.inc u
+    ' Never cross an exclusion. A word wider than the whole page takes
+    ' a single clipped line once a complete band is available.
+    ? (and (eq stop i) (lt room width)) (_ i dy region j.inc domain out)
+    = end=nat (? (eq stop i) i.inc stop)
+      text (str/join " " (row/range i end).map((\ k=nat words.at(k))))
+    | _ end dy region j.inc domain out.cons((goo_type/fragment s.x dy room text))

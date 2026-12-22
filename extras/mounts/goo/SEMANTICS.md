@@ -1,4 +1,4 @@
-# Native semantic compiler (items 08–13)
+# Goo semantic compiler
 
 The source adapter executes retained Rex parsing followed by native Foil reading,
 normalization, identity assignment, visibility, and semantic adjacency. The
@@ -20,7 +20,7 @@ synchronous crash, and cancellation.
   traversal, visibility, hidden-path resolution, and adjacency. Each pass takes
   and returns its own nominal phase type.
 - `rules.foil` is generated from the unchanged frozen rules by
-  `scripts/porting/generate-foil-rules.py`. The build checks that it is current.
+  `scripts/generate-rules.py`. The build checks that it is current.
   Rule order, IDs and last-match map semantics are retained. Uniform mode changes
   affinity/provenance while preserving a matched rule ID.
 - `compile.foil` assembles typed pass results. Each action and its typed output
@@ -62,17 +62,15 @@ endpoint IDs/slots and its owning parent ID/slot.
 
 ## Validation
 
-Build the package and both test-only oracles, then run the suites documented in
-[README.md](README.md). `host/gate_checks.py` compares the 397 frozen phase prefixes,
-every source/adversarial/domain file at every budget, all ordered rules in normal
-and uniform modes, aliases, frontend errors, view defaults and hiding probes.
-Only IDs are consistently aliased for structural comparisons; payloads, order,
-origins, Rex spans and diagnostics remain exact. Floating config is compared by
-binary64 bits, without tolerance.
+Edit [the ordered rules](rules/rules.json), then regenerate the Foil table
+and verify it from the Shrine root.
 
-Independent lifecycle checks verify RFC UUIDv4 shape, uniqueness and freshness,
-allocation counts/order before pruning, stable surviving IDs and rebuilt hidden
-adjacency. Foil semantic output is sent through the existing Haskell renderer at
-multiple widths/scales, checking that semantic, prepared, and HTML identities
-remain unchanged. This is a test migration boundary, not a production sidecar.
-Unicode remains outside the agreed port scope.
+```sh
+python3 extras/mounts/goo/scripts/generate-rules.py
+python3 extras/mounts/goo/scripts/generate-rules.py --check
+extras/mounts/petafab-engine/check foil
+```
+
+The [profile checks](README.md#tests) validate the prepared result. The
+historical `test-gate` command additionally needs the Haskell comparator
+and frozen phase data from the external oracle checkout.

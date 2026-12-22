@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Private, native viewer. Both kernels and all source sites are embedded.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../.." && pwd)
+host=$here/../goo/host
+out=${PETAFAB_PROFILER_BUILD:-$root/.check/profiler-view}/native
+case "${1:-}" in
+    --bench) export PETAFAB_PROFILER_BENCH=1; shift ;;
+    --build) build_only=1; shift ;;
+esac
+(( $# == 0 )) || { echo "Usage: watch --sculpt [--bench]" >&2; exit 2; }
+mkdir -p "$out"
+out=$(realpath "$out")
+export PL_HEAP_HUGE=${PL_HEAP_HUGE:-0} PETAFAB_PROFILE=1
+unset GOO_PACK_OUTPUT GOO_BRIDGE_OUTPUT FOIL_STAGE FOIL_SLANG
+inputs=$("$host/inputs" profiler-view)
+if [[ ! -s $out/inputs || $(<"$out/inputs") != "$inputs" || ! -s $out/plan.so ||
+      ! -s $out/indexed-args.h || ! -s $out/stl.slang || ! -s $out/stl.h ||
+      ! -s $out/sculpt.h || ! -s $out/native.h ]]; then
+    (
+        stage=$(mktemp -d "$out/.publish.XXXXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        runtime=${GOO_RUNTIME:-$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --file "$host/session.nix")}
+        export GOO_RUNTIME="$runtime" FOIL_MOUNT=profiler-view GOO_EMBED=1 GOO_SOURCE_TABLE=1
+        FOIL_LAYOUT=1 "$host/export-pin" "$stage/sculpt.h" profiler_sculpt profiler_sculpt/prepare --native-kernel
+        "$host/export-pin" "$stage/native.h" profiler_native profiler_native/prepare --native-kernel
+        FOIL_SLANG="$stage/stl.slang" "$host/export-pin" "$stage/stl.h" geometry/stl stl/prepare --native-kernel
+        install -m755 "$runtime/lib/session.so" "$stage/plan.so"
+        printf '%s\n' "$inputs" > "$stage/inputs"
+        mv -f -- "$stage"/{plan.so,indexed-args.h,sculpt.h,native.h,stl.h,stl.slang,inputs} "$out/"
+    )
+fi
+"$host/configure" -S "$host/sculpt" -B "$out" -DPETAFAB_PROFILER=ON >&2
+cmake --build "$out" --target sculpt -j3 >&2
+if [[ -z ${build_only:-} ]]; then exec "$out/sculpt"; fi

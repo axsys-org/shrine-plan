@@ -1,0 +1,85 @@
+~~ next
+-* '/live_surface
+-* '/geometry/sculpt
+
+ ' This adapter is a client of the standalone profiler. No peer, render
+ ' device, or recorded executable participates in replay.
+ + sculpt_replay
+   + commands
+     \ log=profiler/capture
+     ^ maybe[row[row[nat]]]
+     ? (ne log.entry "sculpt/program") ./none
+     ? (or (not log.samples.len) (gt log.samples.len 32)) ./none
+     = names=row[str] ["" "preview" "commit" "undo" "select" "cancel" "orbit" "zoom"
+                      "material" "" "" "" "radius" "height" "pick"]
+       invalid
+         \ i=nat
+         ^ bool
+         = s log.samples.at(i)
+           a s.snapshot.action
+         ? (or (ne s.sequence i.inc) (ne a.len 3)) ./true
+         ? (or (ge a.at(0) names.len) (not s.event.len)) ./true
+         | or (ne s.event names.at(a.at(0))) (or (gt a.at(1) 4294967295) (gt a.at(2) 4294967295))
+     ? (row/range 0 log.samples.len).any(invalid) ./none
+     | ./some log.samples.map((\ s=profiler/sample s.snapshot.action))
+   + kernel
+     \ program=sculpt/program
+     ^ pin[{\ sculpt/session row[nat] ^ maybe[profiler/step[sculpt/session sculpt/reply]]}]
+     | pin
+     \ last=sculpt/session a=row[nat]
+     ^ maybe[profiler/step[sculpt/session sculpt/reply]]
+     = step program.run
+       r (step (./some last) a.at(0) a.at(1) a.at(2))
+     < next=_ r.state
+     < reply=_ r.output
+     | ./some (profiler/step[sculpt/session sculpt/reply] next reply)
+   + initial
+     \ ignored=unit
+     ^ maybe[sculpt/session]
+     (sculpt/step ./none 0 64 317).state
+   + events
+     ' Preserve event names for the same filters on either trial. Timings
+     ' and pin identity belong solely to the replayed implementation.
+     \ original=profiler/capture measured=profiler/capture
+     ^ profiler/capture
+     = label (\ s=profiler/sample s.set_event(original.samples.at(s.sequence.dec).event))
+     measured.set_samples(measured.samples.map(label))
+   + run
+     \ log=profiler/capture
+     ^ maybe[profiler/trial[sculpt/session sculpt/reply]]
+     < inputs=_ (sculpt_replay/commands log)
+     < start=_ (sculpt_replay/initial ./unit)
+     < trial=_ (profiler/replay[sculpt/session row[nat] sculpt/reply] log.entry
+         (sculpt_replay/kernel (sculpt/prepare 0)) start inputs)
+     | ./some trial.set_log((sculpt_replay/events log trial.log))
+   + verify
+     ' Validate observations at each transition, including subscriptions
+     ' that changed without publishing a new revision.
+     \ log=profiler/capture
+     ^ maybe[row[nat]]
+     < t=_ (sculpt_replay/run log)
+     < f=_ sculpt/fields
+     = differs
+         \ i=nat
+         ^ bool
+         = state t.frames.at(i).state
+           doc (derived/sample (derived/snapshot f.names state.scope state.since))
+           got (surface/observations doc)
+           old log.samples.at(i).snapshot.properties
+           mismatch
+             \ j=nat
+             ^ bool
+             = p old.at(j)
+               q got.at(j)
+             | or (ne p.name q.slot) (or (ne p.revision q.revision) (not (equal p.reads q.reads)))
+         | or (ne old.len got.len) (row/range 0 old.len).any(mismatch)
+     | ./some (row/range 0 log.samples.len).keep(differs).map((\ i=nat i.inc))
+   + compare
+     \ log=profiler/capture candidate=sculpt/program
+     ^ maybe[profiler/comparison]
+     < inputs=_ (sculpt_replay/commands log)
+     < start=_ (sculpt_replay/initial ./unit)
+     < result=_ (profiler/versus[sculpt/session row[nat] sculpt/reply] log.entry
+         (sculpt_replay/kernel (sculpt/prepare 0)) (sculpt_replay/kernel candidate) start inputs)
+     = tag (sculpt_replay/events log)
+     | ./some (profiler/comparison (tag result.before) (tag result.after) result.changed)

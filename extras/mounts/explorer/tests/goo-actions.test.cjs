@@ -180,6 +180,59 @@ function bindingFixture(actions) {
   actions.bind(container,context);return {button,input,container,context,reports,saved};
 }
 
+test('binding many controls scans the proposed DOM once and keeps the first matching node', () => {
+  const {actions} = setup(() => { throw Error('unexpected fetch'); });
+  const fields = Array.from({length: 384}, (_, i) => new Control('field-' + i));
+  const duplicate = new Control('field-0');
+  const controls = fields.map(field => ({id: field.dataset.node, kind: 'input', slot: '/' + field.dataset.node}));
+  let scans = 0;
+  const container = {querySelectorAll(selector) {
+    if (selector !== '[data-node]') return [];
+    scans++;
+    return [...fields, duplicate];
+  }};
+  const bound = [];
+  actions.bind(container, {controls, input: (_, field) => bound.push(field)});
+  assert.equal(scans, 1);
+  assert.deepEqual(bound, fields);
+  assert.equal(duplicate.listeners.length, 0);
+});
+
+test('composing input never captures selection or submits the provisional text', async () => {
+  const {actions, calls} = setup(() => response({ok:true}));
+  const {container, context, button, input, reports} = bindingFixture(actions);
+  let captures = 0;
+  context.capture = () => { captures++; return []; };
+  input.gooComposing = true;
+  input.value = 'とうきょう';
+  await button.fire('click');
+  assert.match(reports.at(-1), /Finish composing/);
+  assert.throws(() => actions.captureActivation(container, context, context.controls[0]), /Finish composing/);
+  assert.equal(captures, 0);
+  assert.equal(calls.length, 0);
+  input.gooComposing = false;
+  input.value = '東京';
+  await button.fire('click');
+  assert.equal(captures, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.body.get('input:/req'), '東京');
+});
+
+test('composition commits before the host can rebind a retained input after resize', () => {
+  const {actions} = setup(() => { throw Error('unexpected fetch'); });
+  const field = Object.assign(new EventTarget(), {dataset:{node:'body'}});
+  const container = {querySelectorAll:selector => selector === '[data-node]' ? [field] : []};
+  const context = {controls:[{id:'body',kind:'input',slot:'/content'}]};
+  context.input = (_, input, signal) => {
+    input.addEventListener('compositionend', () => actions.bind(container, context), {signal});
+  };
+  actions.bind(container, context);
+  field.dispatchEvent(new Event('compositionstart'));
+  assert.equal(field.gooComposing, true);
+  field.dispatchEvent(new Event('compositionend'));
+  assert.equal(field.gooComposing, false);
+});
+
 test('action retries retain one invocation, capture and exact working inputs',async()=>{
   const bodies=[],gate=defer();
   const {actions}=setup((_url,options)=>{bodies.push(options.body.toString());if(bodies.length===1)throw Error('network dropped');return gate.promise;});

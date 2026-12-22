@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Independent little-endian readback oracle for the nested particle fixture.
+set -euo pipefail
+export LC_ALL=C
+cd "${1:?supply an Eden device build directory}"
+for mode in overlay overlay-mesh; do
+    ./scene-check "--$mode" \
+        '(live/overlay eden (shared/read eden live/spiral.name) "linked").status' \
+        '(live/overlay eden (shared/read eden live/spiral.name) "base").status' \
+        '(live/inspect eden live/spiral).active.layout.fields' --relocate \
+        '(live/overlay eden (shared/read eden live/spiral.name) "shifted").status'
+    for file in changed moved returned moved-advanced advanced fresh fresh-advanced; do
+        width=72
+        if [[ $file == moved* ]]; then width=80; fi
+        od -An -v -tu4 -w"$width" "$file.bin" | awk -v file="$file" -v width="$width" '
+            BEGIN { ptr=width==72?15:5; trail=width==72?5:7 }
+            {
+                i=NR-1; nextRow=NR%100000; slot=i%3
+                if (NF*4!=width || $(trail+9)!=NR) exit 1
+                for (k=0;k<3;k++) if ($(trail+3*k+2)!=3*i+k+1) exit 1
+                if (width==80 && ($18!=1065353216 || $19!=1056964608 || $20!=1048576000)) exit 1
+                # Compare address differences without rounding a 64-bit address to a double.
+                if (!i) { lo=$ptr; hi=$(ptr+1); if (!lo && !hi) exit 1 }
+                delta=($(ptr+1)-hi)*4294967296+($ptr-lo)
+                if (delta!=(nextRow-1)*width+slot*12) exit 1
+                # Compute has to load this through the relocated GPU pointer.
+                if ($17!=(file~/advanced$/ ? 3*nextRow+slot+1 : 0)) exit 1
+            }
+            END { if (NR!=100000) exit 1 }' || { echo "$mode $file failed" >&2; exit 1; }
+        if [[ $file == changed || $file == moved || $file == returned ]]; then
+            od -An -v -tu4 -w"$width" "$file.bin" | awk '{print $1,$2,$3,$4}' |
+                cmp - <(od -An -v -tu4 -w16 old.bin | awk '{print $1,$2,$3,$4}')
+        fi
+        echo "$mode $file matched 100000 records"
+    done
+done

@@ -1,0 +1,271 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/actor
+
+ ' A hosted service owns one actor per binding. Native traffic uses a dense
+ ' slot. An attached Eden evaluator uses a name and a single reply capability.
+ + shared
+   + input
+     @ slot=nat name=str value=any
+   + output
+     @ slot=nat publication=bool value=any
+   + binding
+     @ name=str member=actor/member
+   + install
+     ' Ports may send their first message out of order. Reserve gaps
+     ' without changing the numeric route of an existing member.
+     \ slot=nat item=shared/binding members=row[shared/binding]
+     ^ row[shared/binding]
+     % out=row[shared/binding] members
+     ? (eq slot out.len.inc) out.snoc(item)
+     ? (le slot out.len) out.put_at(slot.dec item)
+     | _ out.snoc((shared/binding "" (actor/member 0 0 ./false)))
+   + request
+     @ name=str action=str slot=nat revision=nat value=nat
+   + message
+     @ request=shared/request body=maybe[pail]
+   + snapshot
+     @ name=str slot=nat revision=nat projection=str status=nat
+   + address
+     \ self=iota
+     ^ path
+     [self 'io 'live]
+   + call
+     \ eden=compiler_services/session req=shared/request
+     ^ any
+     = message=pail req
+     | eden..call((shared/address eden.self) message)
+   + submit
+     \ eden=compiler_services/session prior=shared/snapshot action=str item=pail
+     ^ shared/snapshot
+     = req (shared/request prior.name action prior.slot prior.revision 0)
+       message=pail (shared/message req (./some item))
+     | eden..call((shared/address eden.self) message)
+   + discover
+     \ eden=compiler_services/session
+     ^ str
+     | shared/call eden (shared/request "" "list" 0 0 0)
+   + read
+     \ eden=compiler_services/session name=str
+     ^ shared/snapshot
+     | shared/call eden (shared/request name "read" 0 0 0)
+   ' Counters are sampled by the owner on demand. No payloads or handles.
+   + job
+     @ address=str running=nat queued=nat completed=nat
+   + jobs
+     \ eden=compiler_services/session
+     ^ row[shared/job]
+     | shared/call eden (shared/request "" "jobs" 0 0 0)
+   + inspect
+     \ eden=compiler_services/session name=str
+     ^ actor/metrics
+     | shared/call eden (shared/request name "stats" 0 0 0)
+   + edit
+     \ eden=compiler_services/session prior=shared/snapshot action=str value=nat
+     ^ shared/snapshot
+     | shared/call eden (shared/request prior.name action prior.slot prior.revision value)
+   + answer
+     \ reply=nat value=any
+     ^ nat
+     | actor/reply reply (either/ok[str any] value)
+   ' Answer on the service actor itself, so stats and trim address its heap.
+   + maintenance
+     \ req=shared/request reply=nat
+     ^ bool
+     ? (eq req.action "stats")
+       ; (shared/answer reply (actor/observe 0))
+       ./true
+     ? (ne req.action "trim") ./false
+     ; (shared/answer reply (ActorTrim req.value))
+     ./true
+   + publish
+     \ host=nat slot=nat changed=bool value=any
+     ^ nat
+     | Send host (shared/output slot changed value)
+
+   ' A local prompt gets just the live service. No namespace mutation grant.
+   + connect
+     \ parent=nat
+     ^ compiler_services/session
+     = self ($x 17)
+       read (\ key=path repl/fail[myth]("no namespace reader attached"))
+       send (\ key=path body=pail repl/fail[compiler_services/receipt]("no namespace writer attached"))
+       call
+         \ target=path body=any
+         ^ any
+         ? (not (equal target (shared/address self))) (repl/fail[any] "unknown service")
+         = encoded=pail body
+         = msg=shared/message
+             > req=shared/request encoded
+               > full=shared/message encoded (repl/fail[shared/message] "invalid request")
+               full
+             | shared/message req ./none
+         ; (SendCaps parent msg [0])
+         = ;{* result=_ _} (Recv[either[str any]] 0)
+         ? result
+           > {./ok out=_} out
+           > {./err reason=_} (repl/fail[any] reason)
+     | compiler_services/session self read send call
+   + terminal
+     ' Wait for readiness before each byte. Even a partial pipe write leaves
+     ' the worker available and allows application shutdown.
+     \ ignored=nat
+     ^ nat
+     = ;{* _ caps=_} (Recv[nat] 0)
+       console caps.at(0)
+       show (\ text=str Output((helm/bar (str/to_atom text))))
+     ; (show "eden> ")
+     % line=list[nat] ./nil
+     = ;ready (actor/readable 0 60000)
+     ? (eq ready 0) (_ line)
+     ? (ne ready 1) 0
+     = ;input (Input 1)
+       byte (mod input 256)
+     ? (le input 1) 0
+     ? (ne byte 10) (_ (? (or (eq byte 0) (eq byte 13)) line line.cons(byte)))
+     ? line.is_nil (_ ./nil)
+     ; (SendCaps console (str/from_atom (cord/cat_all line.row.rev)) [0])
+     = ;{* result=_ _} (Recv[str] 0)
+     ; (show result.cat((str/from_atom 10)).cat("eden> "))
+     | _ ./nil
+   + prompt
+     \ evaluate={\ compiler_services/session str ^ either[str str]} ignored=nat
+     ^ nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+       session (shared/connect endpoints.at(0))
+     % turn=nat 0
+     = ;{* source=_ caps=_} (Recv[str] 0)
+       text=str
+         ? (evaluate session source)
+           > {./ok value=_} value
+           > {./err reason=_} "error ".cat(reason)
+     ; (? caps.len (actor/reply caps.at(0) text) (shared/publish endpoints.at(1) 0 ./false text))
+     | _ turn.inc
+   + serve
+     \ create={\ str nat nat ^ nat} prompts=row[{\ compiler_services/session str ^ either[str str]}]
+       host=nat ignored=nat
+     ^ nat
+     | shared/hosted create row[{\ nat nat ^ nat}]/empty prompts host ignored
+   + ticket
+     @ request=shared/request reply=nat
+   + probe
+     \ host=nat req=shared/request
+     ^ nat
+     ? (eq req.action "resources") (shared/publish host 0 ./true 1)
+     | shared/publish host 0 ./true req
+   ' The endpoint is a capability. The address alone grants observation.
+   ' A port has one running request and one replaceable demand. Its owner
+   ' sends 1 to request work, 2 to acknowledge return, 0 to retire the port.
+   + foot
+     \ name=str slot=nat self=nat
+     ^ nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+     % completed=nat 0 running=bool ./false pending=bool ./false
+     = ;{* raw=_ caps=_} (Recv[any] 0)
+     ? caps.len
+       = msg=shared/message raw
+         cmd msg.request.action
+         phase=str (? pending "pending" (? running "running" "idle"))
+       ; (? (eq cmd "stats") (shared/answer caps.at(0) (actor/observe 0))
+           (shared/answer caps.at(0) (shared/snapshot name slot completed phase (? (eq cmd "read") 200 403))))
+       | _ completed running pending
+     ? (equal[any] raw 0) 0
+     = ack (equal[any] raw 2)
+     ? (and ack (not running)) (_ completed running pending)
+     ? (and running (not ack)) (_ completed running ./true)
+     = next (? ack completed.inc completed)
+     ? (and ack (not pending)) (_ next ./false ./false)
+     ; (shared/publish endpoints.at(0) slot ./false next.inc)
+     | _ next ./true ./false
+   + hosted
+     ' The optional observer is also a client. It uses its own reply lane
+     ' and never participates in the enumeration it is waiting for.
+     \ create={\ str nat nat ^ nat} observer=row[{\ nat nat ^ nat}]
+       prompts=row[{\ compiler_services/session str ^ either[str str]}] host=nat ignored=nat
+     ^ nat
+     = ;console (? prompts.len (Spawn (shared/prompt prompts.at(0))) 0)
+       ;tracer (? (add prompts.len observer.len) (Spawn actor/tracer) 0)
+       client (\ name=str and((ne observer.len 0) eq(name "$memory")))
+     ; (? prompts.len (SendCaps console 0 [0 host]) 0)
+     % members=row[shared/binding] row[shared/binding]/empty observing=bool ./false waiting=row[shared/ticket] row[shared/ticket]/empty
+     = ;{* raw=_ caps=_} (Recv[any] 0)
+     ? caps.len
+       = message=shared/message raw
+         req message.request
+         reply caps.at(0)
+       ? (or (eq req.action "list") (eq req.action "names"))
+         = names members.filter(\ b=shared/binding and(b.member.active not(client(b.name)))).map(\ b=shared/binding b.name)
+         ; (? (eq req.action "names") (shared/answer reply names) (shared/answer reply (str/join ", " names)))
+         | _ members observing waiting
+       ' A probe borrows the host thread only for the numeric sample. Keep
+       ' its reply capability here and continue routing unrelated messages.
+       ? (or (eq req.action "jobs") (or (eq req.action "resources") (eq req.action "evict")))
+         ? (not observing)
+           ; (shared/answer reply 0)
+           | _ members observing waiting
+         ' Console and inspector can each have one outstanding request.
+         ; (? waiting.len 0 (shared/probe host req))
+         | _ members observing waiting.snoc((shared/ticket req reply))
+       = hits members.filter(\ b=shared/binding and(b.member.active eq(b.name req.name)))
+       ? (eq hits.len 0)
+         ; (actor/reply reply (either/err[str any] "unknown binding"))
+         | _ members observing waiting
+       ? (eq req.action "trace")
+         = other (str/from_atom req.value)
+           peers members.filter(\ b=shared/binding and(b.member.active eq(b.name other)))
+         ? (eq peers.len 0)
+           ; (actor/reply reply (either/err[str any] "unknown peer"))
+           | _ members observing waiting
+         ; (actor/trace tracer hits.at(0).member peers.at(0).member reply)
+         | _ members observing waiting
+       ? (client req.name)
+         ; (actor/reply reply (either/err[str any] "observer only supports tracing"))
+         | _ members observing waiting
+       ; (actor/forward hits.at(0).member message reply)
+       | _ members observing waiting
+     = event=shared/input raw
+     ? (eq event.slot 0)
+       ' Only a trusted host can retire a port. The reply capability is
+       ' never transferred to a caller closing a subscription.
+       ? (eq event.name "detach")
+         = slot=nat event.value
+         ? (or (eq slot 0) (gt slot members.len)) (_ members observing waiting)
+         = current members.at(slot.dec).member
+         ? (not current.active) (_ members observing waiting)
+         ; (RevokeFetch current.handle)
+         ; (Send current.handle 0)
+         = ;closed (actor/detach current)
+         | _ (members.put_at slot.dec (shared/binding "" closed)) observing waiting
+       ? (eq event.name "observe") (_ members ./true waiting)
+       ? (eq event.name "resources")
+         ? (eq waiting.len 0) (_ members observing waiting)
+         ; (shared/answer waiting.at(0).reply event.value)
+         ; (? (gt waiting.len 1) (shared/probe host waiting.at(1).request) 0)
+         | _ members observing waiting.drop(1)
+       ? (and prompts.len (eq event.name "stdin"))
+         = ;reader (Spawn shared/terminal)
+         ; (SendCaps reader 0 [console])
+         ; (CloseHandle reader)
+         ; (shared/publish host 0 ./false "ready")
+         | _ members observing waiting
+       ; (? prompts.len (Send console event.value) (shared/publish host 0 ./false "Eden disabled"))
+       | _ members observing waiting
+     ? (? (le event.slot members.len) members.at(event.slot.dec).member.active ./false)
+       ; (Send members.at(event.slot.dec).member.handle event.value)
+       | _ members observing waiting
+     ' Only one host owns a binding. A rejected port cannot alias a
+     ' later mount or hide a second producer behind the same Eden name.
+     ? (or (not event.name.len) members.any(\ b=shared/binding eq(b.name event.name)))
+       ; (shared/publish host event.slot ./false 0)
+       | _ members observing waiting
+     = watch (client event.name)
+       boot
+         ? watch
+           = start observer.at(0)
+           | start event.slot
+         ? event.name.prefix_at("/io/foot/" 0).is_some (shared/foot event.name event.slot)
+         | create event.name event.slot
+       ;item (actor/mount boot event.slot)
+     ; (SendCaps item.handle 0 (? watch [host 0] [host]))
+     ; (Send item.handle event.value)
+     | _ (shared/install event.slot (shared/binding event.name item) members) observing waiting

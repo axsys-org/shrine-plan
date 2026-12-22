@@ -1,0 +1,155 @@
+~~ next
+-* '/stdlib/base
+
+ ' A fixed block of 32-bit words. Pack the values and publish the host
+ ' and Slang declaration from the same ordered projections.
+ + words
+   + field
+     ! t
+     @ name=str read={\ t ^ nat}
+   + pack
+     ! t
+     \ fields=row[words/field[t]] input=t
+     ^ row[nat]
+     | fields.map (\ f=_ f..read(input))
+   + header
+     ! t
+     \ name=str fields=row[words/field[t]]
+     ^ str
+     = names fields.map(\ f=_ f.name)
+     | str/cat_all ["struct " name " { uint32 " (str/join ", " names) "; };" str/nl]
+
+ + geometry
+   ' Coordinates are signed s iotas in local integer ticks.
+   + point
+     @ x=iota y=iota z=iota
+   + xy
+     \ x=iota y=iota
+     ^ geometry/point
+     | geometry/point x y '0s0
+
+   ' An edge starts at the previous endpoint. A missing control is a line.
+   + edge
+     @ control=maybe[nat] end=nat
+   + contour
+     @ start=nat edges=row[geometry/edge]
+   + triangle
+     @ a=nat b=nat c=nat
+   + topology
+     & ,/outline ,/mesh
+     + outline
+       @ contours=row[geometry/contour]
+     + mesh
+       @ triangles=row[geometry/triangle]
+
+   + shape
+     @ format=str units=nat points=pin[row[geometry/point]] topology=pin[geometry/topology]
+   + format
+     ^ str
+     "geometry/v1"
+   ' A branded record can occupy a Shrine slot. Its root names the data.
+   + asset
+     @ root=pin[geometry/shape]
+
+   + valid_point
+     \ flat=bool p=geometry/point
+     ^ bool
+     ? (ne (aura_tag p.x) "s") ./false
+     ? (ne (aura_tag p.y) "s") ./false
+     ? (ne (aura_tag p.z) "s") ./false
+     | or (not flat) (eq_iota p.z '0s0)
+   + closed
+     \ count=nat loop=geometry/contour
+     ^ bool
+     ? (eq loop.edges.len 0) ./false
+     ? (ne loop.start loop.edges.at(loop.edges.len.dec).end) ./false
+     = valid
+       \ e=geometry/edge
+       ^ bool
+       ? (ge e.end count) ./false
+       > {./some index=_} e.control ./true
+       | lt index count
+     loop.edges.all(valid)
+   + indexed
+     \ count=nat f=geometry/triangle
+     ^ bool
+     ? (or (ge f.a count) (or (ge f.b count) (ge f.c count))) ./false
+     ? (or (eq f.a f.b) (eq f.b f.c)) ./false
+     | ne f.c f.a
+   + valid
+     \ units=nat points=row[geometry/point] topology=geometry/topology
+     ^ bool
+     ? (or (eq units 0) (eq points.len 0)) ./false
+     ? topology
+       > {./outline contours=_}
+         ? (eq contours.len 0) ./false
+         | and points.all(geometry/valid_point(./true)) contours.all(geometry/closed(points.len))
+       > {./mesh triangles=_}
+         ? (eq triangles.len 0) ./false
+         | and points.all(geometry/valid_point(./false)) triangles.all(geometry/indexed(points.len))
+   + make
+     \ units=nat points=row[geometry/point] topology=geometry/topology
+     ^ maybe[geometry/asset]
+     ? (not (geometry/valid units points topology)) ./none
+     = data (geometry/shape geometry/format units (pin points) (pin topology))
+     | ./some (geometry/asset (pin data))
+   + read
+     ' Check both representation and invariants on entry from PLAN.
+     \ raw=any
+     ^ maybe[geometry/asset]
+     < root=_ (fit[pin[geometry/shape]] raw)
+     = data (unpin root)
+     ? (ne data.format geometry/format) ./none
+     ? (not (geometry/valid data.units (unpin data.points) (unpin data.topology))) ./none
+     | ./some (geometry/asset root)
+
+   + move
+     @ expected=nat index=nat point=geometry/point
+   + apply
+     ' Update a checked asset. Connectivity stays valid at the same length.
+     \ asset=geometry/asset change=geometry/move
+     ^ maybe[geometry/asset]
+     ? (ne change.expected (PinHash asset.root)) ./none
+     = data (unpin asset.root)
+       points (unpin data.points)
+       flat=bool
+         > {./outline _} (unpin data.topology) ./false
+         ./true
+     ? (ge change.index points.len) ./none
+     ? (not (geometry/valid_point flat change.point)) ./none
+     ? (equal points.at(change.index) change.point) (./some asset)
+     = changed (row/put_at[geometry/point] change.index change.point points)
+     | ./some (geometry/asset (pin data.set_points(pin(changed))))
+
+   + bounds
+     @ low=geometry/point high=geometry/point
+   + include
+     \ box=geometry/bounds p=geometry/point
+     ^ geometry/bounds
+     = lo box.low
+       hi box.high
+       lesser (\ a=iota b=iota (? (lte_iota a b) a b))
+       greater (\ a=iota b=iota (? (lte_iota a b) b a))
+     | geometry/bounds
+       (geometry/point (lesser lo.x p.x) (lesser lo.y p.y) (lesser lo.z p.z))
+       (geometry/point (greater hi.x p.x) (greater hi.y p.y) (greater hi.z p.z))
+   + info
+     @ hash=nat units=nat points=nat primitives=nat bounds=geometry/bounds
+       shape=type topology=type move=type
+   + inspect
+     ' Derive on demand. The compiler's type descriptors stay outside the pin.
+     \ asset=geometry/asset
+     ^ geometry/info
+     = data (unpin asset.root)
+       points (unpin data.points)
+       first points.at(0)
+       box (row/fold[geometry/point geometry/bounds] (geometry/bounds first first) geometry/include points)
+       info
+         \ count=nat kind=type
+         | geometry/info (PinHash asset.root) data.units points.len count box
+           (^ geometry/shape) kind (^ geometry/move)
+     ? (unpin data.topology)
+       > {./mesh triangles=_} (info triangles.len (^ geometry/topology/mesh))
+       > {./outline contours=_}
+         = count (\ n=nat c=geometry/contour (add n c.edges.len))
+         | info (row/fold[geometry/contour nat] 0 count contours) (^ geometry/topology/outline)

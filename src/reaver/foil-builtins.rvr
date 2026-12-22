@@ -139,6 +139,10 @@
   (core:quantify ["a"] (nt:tfun [(row-of (nt:type-var "a")) (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
 (define row-cons-ty
   (core:quantify ["a"] (nt:tfun [(nt:type-var "a") (row-of (nt:type-var "a"))] (row-of (nt:type-var "a")))))
+(define row-put-at-ty
+  (core:quantify ["a"]
+    (nt:tfun [uint-ty (nt:type-var "a") (row-of (nt:type-var "a"))]
+      (row-of (nt:type-var "a")))))
 (define row-map-ty
   (core:quantify ["a" "b"]
     (nt:tfun [(nt:tfun [(nt:type-var "a")] (nt:type-var "b")) (row-of (nt:type-var "a"))]
@@ -345,20 +349,36 @@
 (define (bat-run t) (DeepSeq t (bat:bat-flatten t)))
 (define (scan8-end src start class pol) (_0 (scan8 src start class pol)))
 
-(define (row-size xs) (Sz xs))
-(define (row-get idx xs) (Ix idx xs))
-(define (row-weld ys xs) (weld xs ys))
-(define (row-cons x xs) (cons x xs))
+;; Foil rows use head 0, the representation Weld produces directly.
+;; Keep receiver-last order without materializing a list of every field.
+(define (row-weld ys xs) (Weld xs ys))
+(define (row-cons x xs) (Weld [x] xs))
 (define (row-snoc x xs) (snoc x xs))
-(define (row-take n xs) (take n xs))
+;; Slice clamps. Foil take pads beyond the end, and put_at can grow
+;; a row. Preserve those cases while copying an ordinary edit just once.
+(define (row-take n xs)
+  (If (Le n (Sz xs)) (Slice 0 n xs) (take n xs)))
+(define (row-put-at i x xs)
+  (If (Lt i (Sz xs)) (Up i x xs) (snoc x (row-take i xs))))
 (define (row-drop n xs) (drop n xs))
-(define (row-map f xs) (map f xs))
-(define (row-filter f xs) (filter f xs))
+;; Produce only the result stream. Row consumes untagged cells lazily.
+(define (row-map f xs)
+  (gen (Sz xs) (lambda (i) (f (Ix i xs)))))
+(define (row-filter f xs)
+  (define n (Sz xs))
+  (define (go i)
+    (If (Ge i n) 0
+      (let ((x (Ix i xs)))
+        (If (f x) [x (go (Inc i))] (go (Inc i))))))
+  (define kept (go 0))
+  (Row 0 (llen kept) kept))
 (define (row-fold f z xs) (foldl f z xs))
 (define (row-find f def xs)
   (define hit (find f xs))
   (Ifz hit def (_0 hit)))
-(define (row-rev xs) (rev xs))
+(define (row-rev xs)
+  (define n (Sz xs))
+  (gen n (lambda (i) (Ix (Dec (Sub n i)) xs))))
 (define (row-any f xs) (any f xs))
 (define (row-all f xs) (all f xs))
 
@@ -482,8 +502,7 @@
 ;; str/cat is receiver-LAST like row/weld: base.cat(tail) is base ++
 ;; tail, so the direct spelling is (str/cat tail base).
 (define (str-cat tail base) (strWeld base tail))
-(define (str-slice s off len) (Mod (Rsh s (Mul 8 off)) (Bex (Mul 8 len))))
-(define (str-len s) (Bytes s))
+(define (str-slice s off len) (LoadVar off len s))
 (define (str-at s i) (Load8 i s))
 (define (nat-show n) (showNat n))
 ;; decimal text to nat: none on empty text or any non-digit byte
@@ -594,6 +613,17 @@
     (insert-ffi ["Stamp"] Stamp path-io-ty)
     (insert-ffi ["Now"] Now unary-nat-ty)
     (insert-ffi ["Sleep"] Sleep unary-nat-ty)
+    (insert-ffi ["Snapshot"] Snapshot
+      (core:quantify ["a"] (nt:tfun [(nt:type-var "a")] (nt:type-var "a"))))
+    (insert-ffi ["ActorStats"] ActorStats (nt:tfun [(nt:tnat 0)] (row-of (nt:tnat 0))))
+    (insert-ffi ["ActorTrace"] ActorTrace (nt:tfun [(nt:tnat 0) (nt:tnat 0)] (row-of (nt:tnat 0))))
+    (insert-ffi ["ActorTrim"] ActorTrim unary-nat-ty)
+    (insert-ffi ["RevokeFetch"] RevokeFetch unary-nat-ty)
+    (insert-ffi ["StopParked"] StopParked unary-nat-ty)
+    (insert-ffi ["JoinScope"] JoinScope binary-nat-ty)
+    (insert-ffi ["CancelScope"] CancelScope unary-nat-ty)
+    (insert-ffi ["Await"] Await binary-nat-ty)
+    (insert-ffi ["Until"] Until unary-nat-ty)
     (insert-ffi ["Listen"] Listen unary-nat-ty)
     (insert-ffi ["Accept"] Accept unary-nat-ty)
     (insert-ffi ["Connect"] Connect connect-ty)
@@ -783,16 +813,17 @@
     (insert-uint-methods ["nat"])
     (insert-uint-methods ["uint"])
     (insert-ffi ["unit" "unit"] "/unit" unit-ty)
-    (insert-ffi ["row" "size"] row-size row-size-ty)
-    (insert-ffi ["row" "len"] row-size row-size-ty)
-    (insert-ffi ["row" "get"] row-get row-get-ty)
-    (insert-ffi ["row" "at"] row-get row-get-ty)
+    (insert-ffi ["row" "size"] Sz row-size-ty)
+    (insert-ffi ["row" "len"] Sz row-size-ty)
+    (insert-ffi ["row" "get"] Ix row-get-ty)
+    (insert-ffi ["row" "at"] Ix row-get-ty)
     (insert-ffi ["row" "take"] row-take row-take-ty)
     (insert-ffi ["row" "drop"] row-drop row-take-ty)
     (insert-ffi ["row" "weld"] row-weld row-weld-ty)
     (insert-ffi ["row" "append"] row-weld row-weld-ty)
     (insert-ffi ["row" "cons"] row-cons row-cons-ty)
     (insert-ffi ["row" "snoc"] row-snoc row-cons-ty)
+    (insert-ffi ["row_put"] row-put-at row-put-at-ty)
     (insert-ffi ["row" "map"] row-map row-map-ty)
     (insert-ffi ["row" "filter"] row-filter row-filter-ty)
     (insert-ffi ["row" "fold"] row-fold row-fold-ty)
@@ -834,7 +865,7 @@
     ;; text: the aura-preserving primitives (stage-1 types)
     (insert-ffi ["str" "cat"] str-cat str-cat-ty)
     (insert-ffi ["str" "slice"] str-slice str-slice-ty)
-    (insert-ffi ["str" "len"] str-len str-len-ty)
+    (insert-ffi ["str" "len"] Bytes str-len-ty)
     (insert-ffi ["str" "at"] str-at str-at-ty)
     (insert-ffi ["str" "sym"] str-sym str-sym-ty)
     (insert-ffi ["sym" "text"] sym-text sym-text-ty)

@@ -11,6 +11,7 @@ dependency layers:
 | 2 | `stdlib/rex.foil` | Typed Rex construction, parsing, and traversal. |
 | 2 | `stdlib/lint.foil` | Style diagnostics and rules; imports Rex. |
 | 2 | `stdlib/base.foil` | Container operations, record helpers, vocabulary, reference indexing, pure view/graph policies, standalone utilities, and imports of the three modules above. |
+| 2 | [`stdlib/packed.foil`](stdlib/packed.foil) | Typed, fixed-width little-endian pages over PLAN bars. |
 | 2 | `runtime_context.foil` | The compiling world's node identity; imported explicitly by node-dependent applications. |
 | 3 | `namespace.foil` | Versioned storage, namespace composition, reads, transactions, dispatch, reactions, and publication primitives. |
 | 4 | `vanes.foil` | Pact, HTTP, fetch, chore, filesystem sync, and schema behaviors. |
@@ -45,6 +46,114 @@ using the publication owners in `modules.tsv`. Modules that import
 constructors such as `pact/card`, `fetch/cfg`, and `chore/cfg` take that identity
 as an explicit argument. `EDEN_LIBRARY=world` selects local library compilation;
 `--wire-port` selects it automatically so live core reload can republish the kernel.
+
+## Packed collections
+
+Import `-* '/stdlib/packed` to store a bounded page of homogeneous records.
+A `packing/codec[t]` lists consecutive fields in byte order. Its writer
+returns a raw little-endian natural or `./none`. Its reader must invert
+the writer for every accepted record. Use the same codec for every
+operation on a page. The page stores data only, so a byte stream needs
+its layout supplied by the caller.
+
+```foil
+ + edit
+   ! t
+   \ fmt=packing/codec[t] items=row[t] index=nat update={\ t ^ t}
+   ^ maybe[packed[t]]
+   = page (packed/from_row[t] fmt items)
+   < old=_ page.get(fmt index)
+   page.put(fmt index (update old))
+```
+
+A dense page uses one bar with a trailing sentinel. `packed/open[t]`
+checks the sentinel and record alignment. The codec owns field semantics.
+If a write cannot fit, the whole page retains the exact typed row.
+An edit that brings all values back into range repacks it. Random reads
+use `loadvar`. A write copies at most one page, and `page.row(fmt)`
+materializes all its records. Keep page sizes bounded for frequent edits.
+See [byte tests](tests/packed.foil) and [point and triangle layouts](../../extras/mounts/geometry/pages.foil).
+
+## Cost of common operations
+
+The [Foil bindings](../reaver/foil-builtins.rvr) target PLAN primitives.
+A shared value can be cheap to retain and still expensive to reconstruct.
+
+| Operation | Work to expect |
+| --- | --- |
+| Indexed reads | `row/at` and `row/get` bind to `Ix`. Both length methods use `Sz`. The [execution tests](../reaver/foil-exec-tests.rvr) cover the receiver-last calling convention. |
+| Row construction | `snoc` grows a flat application. Repeated growth copies prefixes. For a long sequence, collect with constant-time list conses and materialize once with `row`, reversing if needed. |
+| Row concatenation | `weld` and `append` use `Weld`. It copies the two rows of references. Repeated prefix concatenation still has quadratic cost. |
+| Flattening children | `row/bind` merges up to 32 child rows in a balanced tree. Larger fan-outs collect elements and materialize one result to bound copying. |
+| Slices and updates | In-bounds `take` and `drop` use `Slice`. `put_at` uses `Up` for an existing slot. A write at the end appends, and a write beyond the end keeps the existing padding behavior. |
+| Record updates | [Generated field setters](../reaver/foil-new-elab.rvr) also use `Up`. Each copies the outer application. Prefer one constructor for many simultaneous changes to a wide record. |
+| Map, filter and reverse | The bindings walk the source by index and produce one result stream. Chaining operations can still allocate intermediate rows. Use [`row/sift` or a fold](sys/types.foil) when filtering and projecting together. |
+| Text | Cords are little-endian packed bytes. `str/from_atom` and `str/to_atom` preserve the value. `str/len` uses `Bytes`. Slices use `LoadVar`. `str/split_byte` scans for delimiters with `scan8`. The input length excludes trailing NUL bytes. |
+| Building text | `str/cat_all` handles short rows directly and balances longer merges. `str/join` shares the separator in a balanced tree and uses `StrTree` to flatten the result. |
+| Ordered data | [`mop` and `bee`](sys/types.foil) share unchanged branches. A bee replaces slots along the search path. Converting the whole tree to a row before an edit loses that advantage. |
+| Namespace paths | `axal` walks a path by index. `fit` returns the suffix after the deepest stored value. Descending through empty intermediate nodes does not consume that suffix. Avoid copying a path with `drop(1)` on every edge. |
+| Equality | `equal` calls PLAN `Equal`, which can recognize shared values before structural comparison. Reconstructing equal data can require traversal. Numeric `eq` has a different contract. |
+| Pins | `pin`, `unpin`, hash observation and byte export are separate operations. Byte export can materialize the payload. Keep the original pin when only identity is needed. |
+
+See [compiler execution tests](../reaver/foil-exec-tests.rvr) for edge
+cases. When changing these bindings, rebuild the published program before
+measuring it. Existing pins continue to execute their captured code.
+
+## Retaining a Grove computation
+
+Import `stdlib/runtime/grove/access` to track a pure computation over an
+immutable Grove record. Choose a boundary with a stable owner, such as
+one document or one scene instance.
+
+```foil
++ caption
+  \ model=myth
+  ^ str
+  ? model.bool_at('/expanded ./false) model.txt_at('/content)
+  model.txt_at('/title)
+
++ observed_caption
+  ^ derived/call[{\ myth ^ str}]
+  | derived/observe[str] caption
+```
+
+At a direct call to `derived/observe`, the [compiler](../reaver/foil-observe.rvr)
+builds the possible input paths in `slots` and a companion function
+`active` that returns indices into them. Inspect `dependencies(model)` for
+the paths active on one record. Here a collapsed caption subscribes to
+`/expanded` and `/title`. The companion rechecks simple guards, includes
+both arms of unknown conditions, and uses the empty path to watch the
+whole record if a key cannot be resolved.
+
+Use `derived/capture[f]` for a function of type `f` with additional
+arguments. The first remaining parameter must be the record. For example,
+`(derived/capture[paint] (draw column))` fixes an immutable column at
+publication. The owner supplies the remaining layout arguments at paint
+time and tracks them independently. A branch on one of those arguments
+subscribes to both alternatives. Captures belong to the definition and
+must stay fixed for the lifetime of its scope.
+
+The owner binds the paths once with `grove_access/observations` and
+retains the result and scope across calls to `derived/refresh_from`.
+Calling `run` alone still evaluates the original function. Start a fresh
+scope if the definition or its captured inputs change. See the
+[standalone test](tests/derived.foil) for subscription changes and the
+[Goo implementation](../../extras/mounts/goo/RETENTION.md#observe-a-pure-record-computation)
+for a mounted consumer. Explicit typed projections remain available
+through `derived/field/via`.
+
+`derived/evaluate` records each port once in first-read order. Changing
+that order updates the trace you inspect. Only added or removed ports
+change subscriptions. Wide traces compare the changed range by numeric
+address, so a sparse port number needs no array of intervening slots.
+
+## Variable-height collections
+
+Use [`extents/pattern`](stdlib/extents.foil) to represent a run of estimated
+heights. `update` corrects one row and `join` combines runs in a balanced
+tree. To preserve a scroll position, `capture` the anchor before a change,
+map its rank through the edit, then `restore` it on the new tree. The
+[history test](tests/extents.foil) covers prepends and zero-height rows.
 
 ## Runtime components
 

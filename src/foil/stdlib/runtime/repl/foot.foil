@@ -1,5 +1,6 @@
 ~~ next
 -* '/stdlib/runtime/repl/console
+-* '/stdlib/runtime/compiler_services
 
  ' Transient state and single-shot reply capabilities live in actor.
  + repl_foot
@@ -14,12 +15,12 @@
    + state
      @ started=bool done=bool latest=repl_protocol/chunk
        subscribers=row[:/subscriber] next_id=nat
-       offered=maybe[:/offered] input=nat output=maybe[:/output]
-       completion=nat namespace=nat
+       offered=maybe[:/offered] input=maybe[nat] output=maybe[:/output]
+       completion=maybe[nat] namespace=maybe[nat]
    + empty
      ^ :/state
      | :/state ./false ./false (repl_protocol/chunk 0 "")
-       row[:/subscriber]/empty 1 ./none 0 ./none 0 0
+       row[:/subscriber]/empty 1 ./none ./none ./none ./none ./none
    + reply
      ! a
      \ endpoint=nat value=a
@@ -150,7 +151,7 @@
            = sub
                | :/subscriber ready.next_id row[repl_protocol/chunk]/empty
                  ./none
-             r1  ready.set_completion(reply).set_next_id(ready.next_id.inc)
+             r1  ready.set_completion(./some(reply)).set_next_id(ready.next_id.inc)
            r1.set_subscribers(ready.subscribers.snoc(sub))
          | :/respond reply 0 ready
        ;actor (Spawn (:/worker[c v] eval show initial))
@@ -190,7 +191,7 @@
      ^ :/state
      = st
        | repl_protocol/status state.started state.done state.latest
-         state.subscribers.len (gt state.input 0) state.output.is_some
+         state.subscribers.len state.input.is_some state.output.is_some
      ; (:/encoded_reply[repl_protocol/status] wire
          repl_protocol/status_wire reply st)
      state
@@ -216,9 +217,9 @@
    + dispatch_namespace
      \ parent=nat gift=feet/request reply=nat state=:/state
      ^ :/state
-     ? state.namespace (:/deny reply "namespace call already pending" state)
+     ? state.namespace.is_some (:/deny reply "namespace call already pending" state)
      ; (Send parent gift)
-     state.set_namespace(reply)
+     state.set_namespace(./some(reply))
    + dispatch_emit
      \ capacity=nat text=str reply=nat state=:/state
      ^ :/state
@@ -231,8 +232,8 @@
    + dispatch_read
      \ reply=nat state=:/state
      ^ :/state
-     ? state.input (:/deny reply "input effect already pending" state)
-     > {./some offered=_} state.offered state.set_input(reply)
+     ? state.input.is_some (:/deny reply "input effect already pending" state)
+     > {./some offered=_} state.offered state.set_input(./some(reply))
      ; (:/reply offered.reply 0)
      | :/respond reply offered.line state.set_offered(./none)
    + dispatch_offer
@@ -240,9 +241,9 @@
      ^ :/state
      ? state.done (:/deny reply "REPL stopped" state)
      ? state.offered.is_some (:/deny reply "input already pending" state)
-     ? state.input
-       ; (:/reply state.input line)
-       | :/respond reply 0 state.set_input(0)
+     ? state.input.is_some
+       ; (:/reply state.input.fall(0) line)
+       | :/respond reply 0 state.set_input(./none)
      state.set_offered(./some(:/offered(line reply)))
    + dispatch_restart
      ! c v
@@ -260,33 +261,51 @@
      ! c v
      \ eval={\ c str ^ {* c v}} show={\ either[any v] ^ str}
        initial={\ nat ^ c} capacity=nat parent=nat wire=bool
-       request=repl_protocol/request reply=nat state=:/state
+       request=repl_protocol/request caps=row[nat] state=:/state
      ^ :/state
+     = reply caps.at(0)
      ? request
        > ./done
-         ; (? reply (CloseHandle reply) 0)
+         ; (? caps.len (CloseHandle reply) 0)
          | :/finish state
        > ./drained
-         ; (? reply (CloseHandle reply) 0)
-         ? state.completion
-           | :/respond state.completion 0 state.set_completion(0)
+         ; (? caps.len (CloseHandle reply) 0)
+         ? state.completion.is_some
+           | :/respond state.completion.fall(0) 0
+             state.set_completion(./none)
          state
-     ? (not reply) state
+     ? (not caps.len) state
      ? request
-       > {./namespace gift=_} (:/dispatch_namespace parent gift reply state)
+       > {./service call=_}
+         ' Only the local evaluator can issue this request. Forward the
+         ' single-use reply directly through the registered Helm gateway.
+         ? (not (feet/literal call 128 1048576))
+           ; (:/reject reply "invalid service request")
+           state
+         ; (SendCaps parent call [reply])
+         ; (CloseHandle reply)
+         state
+       > {./namespace gift=_}
+         | :/dispatch_namespace parent gift reply state
        > ./status (:/dispatch_status wire reply state)
        > ./latest (:/dispatch_latest wire reply state)
        > ./subscribe (:/dispatch_subscribe reply state)
-       > {./next id=_} (:/next capacity id (:/chunk_reply reply wire) state)
-       > {./unsubscribe id=_} (:/dispatch_unsubscribe capacity id reply state)
-       > {./emit text=_} (:/dispatch_emit capacity text reply state)
+       > {./next id=_}
+         = cr | :/chunk_reply reply wire
+         | :/next capacity id cr state
+       > {./unsubscribe id=_}
+         | :/dispatch_unsubscribe capacity id reply state
+       > {./emit text=_}
+         | :/dispatch_emit capacity text reply state
        > ./read (:/dispatch_read reply state)
        > {./offer line=_} (:/dispatch_offer line reply state)
        > {./start bootstrap=_}
          | :/start[c v] eval show initial bootstrap reply state
        > {./restart bootstrap=_}
-         | :/dispatch_restart[c v] eval show initial bootstrap reply state
-     | :/deny reply "unknown REPL request" state
+         | :/dispatch_restart[c v] eval show initial bootstrap
+           reply state
+     ; (:/reject reply "unknown REPL request")
+     state
    + run
      ! c v
      \ home=path eval={\ c str ^ {* c v}} show={\ either[any v] ^ str}
@@ -294,26 +313,26 @@
      ^ nat
      % state=:/state :/empty
      = ;{* raw=_ caps=_} (Recv[any] 0)
-       reply (? caps.len caps.at(0) 0)
        wire=bool
          > typed=repl_protocol/envelope raw ./true
          ./false
        ns_ans=maybe[feet/reply]
-         ? (and state.namespace (eq caps.len 0))
+         ? (and state.namespace.is_some (eq caps.len 0))
            > ns_reply=feet/reply raw ./none
            | ./some ns_reply
          ./none
      = ;next=repl_foot/state
          ? ns_ans
            > {./some ns_reply=_}
-             | :/respond state.namespace ns_reply state.set_namespace(0)
+             | :/respond state.namespace.fall(0) ns_reply state.set_namespace(./none)
          ? (:/decode home raw)
-           > {./err reason=_} (? reply (:/deny reply reason state) state)
+           > {./err reason=_} (? caps.len (:/deny caps.at(0) reason state) state)
            > {./ok request=_}
              | :/dispatch[c v] eval show initial capacity init.parent wire
-               request reply state
+               request caps state
      ; (helm/close_caps caps.drop(1))
-     ; (DeepSeq[nat] next 0)
+     ' Drain deferred subscriber sends without normalizing reply handles.
+     ; (DeepSeq[nat] (next.subscribers.map (\ s=_ s.queue.len)) 0)
      | _ next
    + request
      \ server=nat target=path body=any
@@ -361,6 +380,13 @@
      ; (helm/close_caps caps)
      ? registered.err.is_some (repl/fail[path] "REPL registration failed")
      home
+   + install_evaluator
+     \ evaluate={\ compiler_services/session str ^ either[str str]}
+       server=nat self=iota capacity=nat
+     ^ path
+     | :/install_with[repl_console/context repl_console/value]
+       server self (repl_console/live evaluate) repl_console/show
+       (repl_console/initial self) capacity
    + install_console
      \ server=nat self=iota capacity=nat
      ^ path

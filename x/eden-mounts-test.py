@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
-from eden_mounts import select, host_arguments, file_mounts, prepare
+from eden_mounts import select, host_arguments, file_mounts, prepare, runtime_literal
 from eden_runtime import runtime_failed, terminal_exit_status
 
 
@@ -98,6 +98,67 @@ class MountTests(unittest.TestCase):
         prepared = select(self.root, ['shared', 'consumer'], installed=['shared'])
         self.assertEqual([m.name for m in prepared], ['consumer'])
 
+    def test_initial_world_is_private_and_bound_to_inputs(self):
+        from test_runner import initial_key, initial_snapshot
+        source = self.bag('example')
+        kernel = self.root / 'kernel'
+        kernel.mkdir()
+        self.bag('other')
+        asset = source / 'sample.txt'
+        asset.write_text('seed')
+        def key(layer='image1', compiler='P6', port=8130, names=('example', 'other')):
+            return initial_key(kernel, layer, compiler, port, select(self.root, names))
+        first = key()
+        for other in (key(layer='image2'), key(compiler='P5'), key(port=8131), key(names=('other', 'example'))):
+            self.assertNotEqual(first, other)
+        cache = self.root / 'cache'
+        def launch(name):
+            work = self.root / name
+            work.mkdir()
+            arena = work / 'snap/arena.dat'
+            def build():
+                arena.parent.mkdir()
+                arena.write_bytes(asset.read_bytes())
+            return initial_snapshot(cache, key(), work, build), arena
+        hit, live = launch('first')
+        self.assertFalse(hit)
+        live.write_text('private edit')
+        hit, other = launch('next')
+        self.assertTrue(hit)
+        self.assertEqual(other.read_text(), 'seed')
+        asset.write_text('changed')
+        def failed():
+            raise RuntimeError('publication failed')
+        with self.assertRaisesRegex(RuntimeError, 'publication failed'):
+            initial_snapshot(cache, key(), self.root / 'failed', failed)
+        self.assertFalse((cache / key()).exists())
+        self.assertTrue((cache / first / 'arena.dat').is_file())
+        hit, updated = launch('updated')
+        self.assertFalse(hit)
+        self.assertEqual(updated.read_text(), 'changed')
+        self.assertEqual(live.read_text(), 'private edit')
+        self.assertFalse((cache / first).exists())
+
+    @unittest.skipUnless(os.environ.get('WISP'), 'Native descriptor check requires WISP')
+    def test_native_launch_and_opaque_helm(self):
+        import test_runner as runner
+        bag = self.bag('example')
+        mount = select(self.root, ['example'])[0]
+        hosts = host_arguments([(mount, bag, ['session token'], None)])
+        facts = [17, 8130, 'P6', hosts, '', 0, [], []]
+        source = runner.ROOT / 'src'
+        work = self.root / 'worker'
+        template = Path(os.environ['TEST_TEMPLATE']) if os.environ.get('TEST_TEMPLATE') else runner.stage(os.environ['WISP'], False, 60)
+        runner.copy_template(template, work / 'snap')
+        fixture = Path(__file__).with_suffix('.rvr').read_text()
+        script = fixture + f'\n(#run (check {runtime_literal(facts)}))\n'
+        command = [os.environ['WISP'], '--file-root', str(source), 'snap', 'root', '_']
+        code, complete, _ = runner.run_process(command, work, script, 60)
+        log = (work / 'out.log').read_text()
+        self.assertTrue(complete, log)
+        self.assertEqual(code, 0, log)
+        self.assertIn('"EDEN-MOUNT-ABI-PASS"', log)
+
     @unittest.skipUnless(os.environ.get('WISP'), 'Native handoff check requires WISP')
     def test_run_handoff_preserves_the_programs_saved_root(self):
         import test_runner as runner
@@ -162,6 +223,10 @@ class MountTests(unittest.TestCase):
         self.assertEqual(mount.manifest['terminal'], {'module': 'apps/terminal_demo/cli', 'entry': ['terminal', 'main']})
         launcher = Path(__file__).with_name('eden')
         for flags, error in ((['--terminal', 'terminal-demo', '--check'], 'cannot be combined'),
+                             (['--repl', '--foil-repl'], 'not allowed with argument'),
+                             (['--terminal', 'terminal-demo', '--foil-repl'], 'mutually exclusive'),
+                             (['--foil-repl', '--check'], 'cannot be combined'),
+                             (['--world', str(self.root / 'world'), '--foil-repl'], 'currently supports HTTP'),
                              (['--world', str(self.root / 'world'), '--terminal', 'terminal-demo'], 'currently supports HTTP'),
                              (['--world', str(self.root / 'world'), '--wire-port', '8679'], 'currently supports HTTP'),
                              (['--', 'unexpected'], 'require --terminal')):

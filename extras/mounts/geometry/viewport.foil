@@ -1,0 +1,214 @@
+~~ next
+-* '/geometry/sculpt
+-* '/stdlib/checkpoint
+-* '/stdlib/runtime/workspace_io
+-* '/stdlib/runtime/memory
+
+ + viewport
+   + layout
+     ^ str
+     sculpt/layout
+   ' A window can mount the same pin more than once. Only published pages,
+   ' kernel arguments and the inspector cross the boundary, never this state.
+   + session
+     @ model=sculpt/session previous=nat
+   + frame
+     @ vertices=row[pin[row[geometry/point]]] faces=row[pin[row[geometry/triangle]]]
+       patch=maybe[sculpt/patch] args=row[nat] extra=nat projection=str
+       later=str inspection=maybe[json] reverse=bool
+   + result
+     @ state=maybe[viewport/session] output=maybe[viewport/frame]
+   + draw
+     \ s=sculpt/session out=sculpt/reply later=str
+     ^ maybe[viewport/frame]
+     < point=_ s.scene.point(s.focus)
+     < text=_ (sculpt/inspector s)
+     = data (unpin s.root)
+       faces (unpin data.triangles).count
+       captured s.params.preview
+       busy (ne later "")
+       phase=nat (? busy 1 (? captured.is_some 2 0))
+       info (str/join "," [text (nat/show phase) (nat/show s.scene.count) (nat/show faces)])
+       height (sculpt/ticks point)
+       y captured.run((\ p=sculpt/patch (sculpt/ticks p.point))).fall(height)
+       lift (mod (sub (add 4294967296 y) height) 4294967296)
+       args (words/pack[sculpt/inputs] sculpt/arguments (sculpt/inputs s lift data.units phase))
+       ' One immutable fan link per triangle corner on an unstructured mesh.
+       extra (? s.scene.side 0 (mul faces 3))
+       ' A forward edit installs its inverse. Only restoring that inverse
+       ' publishes a patch and clears it. Keep the full patch for cold readers.
+       reverse (and out.upload.is_some (not s.undo.is_some))
+     | ./some (viewport/frame out.vertices out.faces out.upload args extra info later out.inspection reverse)
+   + advance
+     \ run={\ maybe[sculpt/session] nat nat nat ^ sculpt/result}
+       state=maybe[viewport/session] cmd=str a=nat b=nat scale=nat
+     ^ viewport/result
+     = reject (viewport/result state ./none)
+       emit
+         \ result=sculpt/result previous=nat later=str
+         ^ viewport/result
+         > {./some s=_} result.state reject
+         > {./some out=_} result.output reject
+         | viewport/result (./some (viewport/session s previous)) (viewport/draw s out later)
+     ? (eq cmd "open")
+       = opened (? b (run ./none 15 a b) (run ./none 0 64 317))
+       | emit opened 0 ""
+     > {./some current=_} state reject
+     = s current.model
+       step (run (./some s))
+       send (\ op=nat x=nat y=nat (emit (step op x y) current.previous ""))
+       idle (send 11 0 0)
+     ? (eq cmd "inspect") (send 9 0 0)
+     ? (eq cmd "cancel") (send 5 0 0)
+     ? s.params.preview
+       > {./some tip=_}
+         ? (eq cmd "settle") (send 2 tip.index (sculpt/ticks tip.point))
+         = end (eq cmd "end")
+         ? (not (or end (eq cmd "move"))) idle
+         > {./some p=_} s.scene.point(tip.index) reject
+         ' Total displacement from capture. Scale is ticks per pixel in millionths.
+         = height (sculpt/ticks p)
+           amount (div (add (mul a scale) 500000) 1000000)
+           target (? b (add height amount) (sub height amount))
+           limit (? s.scene.side 768 6144)
+           y (? (gt target limit) limit target)
+         ? (not end) (send 1 tip.index y)
+         ? (or (eq y height) (eq tip.radius 0)) (send 2 tip.index y)
+         ' Preserve the exact release pose while Enki evaluates its continuation.
+         | emit (step 1 tip.index y) current.previous "settle"
+       > ./none
+         ? (eq cmd "pick") (? a (send 14 a.dec 0) idle)
+         ' A view can resume its own camera before an absolute drag.
+         ? (eq cmd "anchor") (emit (? a (step 16 a.dec 0) (step 11 0 0)) 0 "")
+         ? (eq cmd "orbit")
+           ' Coalesced motion is absolute. Publish the delta from the last
+           ' sample so a return to the origin still wakes the camera slot.
+           = turn 6283185
+             amount (mod (mul 1000 a) turn)
+             pos (? b (sub turn amount) amount)
+             delta (mod (sub (add pos turn) current.previous) turn)
+           | emit (step 6 (mul 2 delta) 0) pos ""
+         ? (eq cmd "height") (? b (send 2 b.dec a) (send 13 0 a))
+         ? (eq cmd "radius") (send 12 a 0)
+         ? (eq cmd "material") (send 8 a 0)
+         ? (and (eq cmd "undo") s.undo.is_some) (send 3 0 0)
+         idle
+   + message
+     @ cmd=str a=nat b=nat scale=nat
+   + changed
+     ' The positions computation publishes the initial bank or a patch only
+     ' when geometry changes. An empty projection cannot advance the root.
+     \ result=viewport/result
+     ^ bool
+     > {./some frame=_} result.output ./false
+     | or frame.patch.is_some (ne frame.vertices.len 0)
+   + version
+     @ current=viewport/result inverse=maybe[viewport/result]
+   + advance_version
+     ' Prepare the inverse while a wide edit is still on the worker. Only
+     ' inspection preserves it. Any intervening input takes the ordinary
+     ' transition so undo keeps the latest camera, selection and material.
+     \ run={\ maybe[viewport/session] str nat nat nat ^ viewport/result}
+       state=maybe[viewport/session] inverse=maybe[viewport/result] msg=viewport/message
+     ^ viewport/version
+     = step (run state msg.cmd msg.a msg.b msg.scale)
+       current (? (eq msg.cmd "undo") inverse.fall(step) step)
+       saved=maybe[viewport/result]
+         ? (eq msg.cmd "inspect") inverse
+         ? (not (and (eq msg.cmd "settle") (viewport/changed current))) ./none
+         | ./some (run current.state "undo" 0 0 0)
+     | viewport/version current saved
+   + serve
+     ' Both clients enter the same serialized transition. The actor publishes
+     ' a native change before answering an Eden writer.
+     \ run={\ maybe[viewport/session] str nat nat nat ^ viewport/result}
+       name=str slot=nat ignored=nat
+     ^ nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+       host endpoints.at(0)
+     % state=maybe[viewport/session] ./none inverse=maybe[viewport/result] ./none
+       revision=nat 0 projection=str ""
+     = ;{* raw=_ caps=_} (Recv[any] 0)
+       remote (ne caps.len 0)
+       message=shared/message raw
+       req message.request
+       say
+         \ status=nat
+         ^ nat
+         | shared/answer caps.at(0) (shared/snapshot name slot revision projection status)
+     ? (and remote (shared/maintenance req caps.at(0)))
+       | _ state inverse revision projection
+     = status=nat
+       ? (not remote) 0
+       = allowed=row[str] ["height" "radius" "material" "undo"]
+       ? (eq req.action "read") 200
+       ? (or (ne slot req.slot) (ne revision req.revision)) 409
+       ? (eq req.action "discard") (? inverse.is_some 204 304)
+       ? (not (allowed.any (\ cmd=str eq(cmd req.action)))) 400
+       > {./some active=_} state 409
+       ? active.model.params.preview.is_some 409
+       ? (and (eq req.action "undo") (not active.model.undo.is_some)) 409
+       0
+     ? status
+       ; (say status)
+       ' Only the speculative undo result is disposable. The immutable
+       ' undo value lives in state and can regenerate it on demand.
+       ? (ne status 204) (_ state inverse revision projection)
+       ' Force both projections before the tail call. A lazy selector can
+       ' otherwise keep the whole checkpoint, including its inverse, alive.
+       = ;kept state
+         ;label projection
+       | _ kept ./none revision label
+     = local=viewport/message raw
+       msg (? remote (viewport/message req.action req.value 0 0) local)
+       next (viewport/advance_version run state inverse msg)
+       ;saved=viewport/version (checkpoint/retain[viewport/version] (viewport/changed next.current) next)
+       out saved.current.output
+     > {./some frame=_} out
+       ; (? remote (say 422) (shared/publish host slot ./false out))
+       | _ state inverse revision projection
+     = version (? (eq msg.cmd "inspect") revision revision.inc)
+     ; (shared/publish host slot remote out)
+     ; (? remote (shared/answer caps.at(0) (shared/snapshot name slot version frame.projection 200)) 0)
+     | _ saved.current.state saved.inverse version frame.projection
+   ' Local capability for a host with a resident evaluator and no actor service.
+   ' Use precisely the same message, private state and published frame as serve.
+   + kernel
+     @ run={\ maybe[viewport/session] str nat nat nat ^ viewport/result}
+   + local
+     \ ignored=nat
+     ^ viewport/kernel
+     | viewport/kernel (viewport/advance sculpt/step)
+   + program
+     @ start={\ row[{\ compiler_services/session str ^ either[str str]}] nat nat ^ nat}
+   + route
+     \ create={\ str nat nat ^ nat} name=str slot=nat self=nat
+     ^ nat
+     ? name.prefix_at("/io/workspace/" 0).is_some (workspace_io/serve name slot self)
+     | create name slot self
+   + prepare
+     \ ignored=nat
+     ^ viewport/program
+     | viewport/program (shared/hosted (viewport/route (viewport/serve (viewport/advance sculpt/step))) [memory/watch])
+   ' The damage benchmark consumes sculpt replies directly. Keep its
+   ' opcode ABI and immutable page checkpoints on the same hosted scheduler.
+   + stroke
+     @ op=nat index=nat value=nat
+   + standalone
+     \ ignored=nat
+     ^ viewport/program
+     = run sculpt/step
+     | viewport/program
+     | shared/serve
+     \ name=str slot=nat arg=nat
+     = ;{* _ endpoints=_} (Recv[nat] 0)
+     % state=maybe[sculpt/session] ./none
+     = ;{* msg=viewport/stroke caps=_} (Recv[viewport/stroke] 0)
+     ? caps.len
+       ; (actor/reply caps.at(0) (either/err[str any] "local benchmark"))
+       | _ state
+     = next (run state msg.op msg.index msg.value)
+       changed next.output.run((\ r=sculpt/reply (or r.upload.is_some (ne r.vertices.len 0)))).fall(./false)
+       ;saved (checkpoint/retain[sculpt/result] changed next)
+     ; (shared/publish endpoints.at(0) slot ./false saved.output)
+     | _ saved.state

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Exercise the real compositor in a private session. Accept the browser's counter
+# export as an optional oracle for the packaged pin.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+work=$(mktemp -d)
+cleanup() {
+    local result=$?
+    if [[ -n ${client:-} ]]; then kill "$client" 2>/dev/null || true; fi
+    if [[ -n ${server:-} ]]; then kill "$server" 2>/dev/null || true; wait "$server" || true; fi
+    if (( result )) && [[ -f $work/log ]]; then
+        cat "$work/log" "$work/sway.log" >&2
+        if [[ -d /sys/module/nvidia_modeset && ! -e /dev/nvidia-modeset ]] &&
+           grep -q 'vkCreateSwapchainKHR failed: VK_ERROR_UNKNOWN' "$work/log"; then
+            echo 'NVIDIA modeset is loaded but /dev/nvidia-modeset is missing. For NVIDIA, run nvidia-modprobe -m from a normal terminal and retry.' >&2
+        fi
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+printf '#!/bin/sh\necho "Unexpected Node invocation" >&2\nexit 99\n' >"$work/node"
+chmod +x "$work/node"
+export PATH="$work:$PATH"
+app=$work/app
+"$here/../dev" --package linux "${1:-starter}" "$app"
+if [[ -n ${1-} ]]; then cmp "$1/site.pin.json" "$app/site/site.pin.json"; fi
+[[ -z $(find "$app" -type f \( -name '*.wasm' -o -name '*.mjs' -o -name '*.js' -o -name '*.html' \) -print -quit) ]]
+"$here/../../goo/scripts/bench-input-probe-build.sh" "$work/input"
+
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$work" WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=${WLR_RENDERER:-gles2}
+printf '%s\n' 'xwayland disable' 'swaybg_command -' 'output HEADLESS-1 mode --custom 1280x800@240Hz' 'default_border none' >"$work/config"
+sway -c "$work/config" >"$work/sway.log" 2>&1 &
+server=$!
+for ((i=0;i<150;i++)); do
+    ipc=("$work"/sway-ipc*.sock)
+    wl=("$work"/wayland-?)
+    if [[ -S ${wl[0]} && -S ${ipc[0]} ]]; then break; fi
+    sleep .04
+done
+[[ -S ${wl[0]} && -S ${ipc[0]} ]] || { cat "$work/sway.log" >&2; exit 1; }
+export SWAYSOCK=${ipc[0]} WAYLAND_DISPLAY=${wl[0]##*/}
+"$app/petafab" "$app/site" >"$work/log" 2>&1 &
+client=$!
+for ((i=0;i<150;i++)); do
+    if grep -q '^ready:' "$work/log"; then break; fi
+    kill -0 "$client" 2>/dev/null || break
+    sleep .04
+done
+grep '^ready:' "$work/log"
+if grep -Ei '/lib(SDL|webkit|javascriptcore|node|v8)' "/proc/$client/maps"; then exit 1; fi
+
+# Read the composited digit region. Pointer movement and button tint are outside it.
+digit() {
+    local w=$1 h=$2 previous=$3 value
+    for ((i=0;i<60;i++)); do
+        grim "$work/frame.png"
+        if [[ $(magick identify -format '%wx%h' "$work/frame.png") == "${w}x${h}" ]]; then
+            value=$(magick "$work/frame.png" -crop "100x86+$((w/2-50))+$((h/2-105))" +repage -format '%k %#' info:)
+            if [[ ${value%% *} -gt 2 && $value != "$previous" ]]; then echo "$value"; return; fi
+        fi
+        sleep .03
+    done
+    echo "No new digit at ${w}x${h}" >&2
+    return 1
+}
+zero=$(digit 1280 800 '')
+"$work/input" --click 630 426
+one=$(digit 1280 800 "$zero")
+# The virtual keyboard is a new seat capability. Allow time for keymap delivery.
+wtype -s 150 -k Return -s 60
+two=$(digit 1280 800 "$one")
+[[ $zero != "$two" ]]
+swaymsg -q 'output HEADLESS-1 mode --custom 390x760@240Hz'
+[[ $(digit 390 760 '') == "$two" ]]
+swaymsg -q '[app_id="petafab"] kill'
+wait "$client"
+client=
+echo 'Native counter passed click, Enter and narrow reflow'

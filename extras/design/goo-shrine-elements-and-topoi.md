@@ -331,14 +331,14 @@ These references describe the inspected checkout, including uncommitted work. Th
 
 1. [Shrine records, care scopes, and lifetimes](../../src/foil/sys/shrine.foil); [namespace publications and history](../../src/foil/namespace.foil).
 2. [Derived record and tree constructors](../../src/foil/sys/shrine.foil); [slot vocabulary](../../slots/README.md).
-3. [Grove role and action contracts](../../src/foil/grove_role_runtime.foil); [action compilation](../../src/foil/grove_actions.foil).
-4. [Goo authoring reference](../../src/grove/GOO.md); [constructor validation, view selection, and pane composition](../../src/foil/grove_views.foil).
+3. [Grove role and action contracts](../../src/foil/stdlib/runtime/grove/roles.foil); [action compilation](../../src/foil/stdlib/runtime/grove/actions.foil).
+4. [Goo authoring reference](../../src/grove/GOO.md); [constructor validation, view selection, and pane composition](../../src/foil/stdlib/runtime/grove/views.foil).
 5. [Pane contracts and lifecycle](../mounts/explorer/PANES.md); [pane description production](../mounts/explorer/goo_panes.foil); [route host](../mounts/explorer/goo_workspace_mount.foil).
-6. [Binding and ordinary surface lowering](../mounts/explorer/goo_bridge.foil); [typed surface IR](../mounts/goo/types.foil); [shared theme resolution](../mounts/explorer/goo_theme.foil).
+6. [Binding and ordinary surface lowering](../mounts/explorer/goo_bridge.foil); [typed surface IR](../mounts/goo-core/types.foil); [shared theme resolution](../mounts/explorer/goo_theme.foil).
 7. [Prepared rendering boundary](../mounts/goo/HTML.md); [portable paint, editing, range, and binding contracts](../mounts/goo/PORTABLE.md).
-8. [Server action admission and invocation receipts](../../src/foil/goo_runtime.foil); [egui editor owners](/Users/test/dev/shrine-egui/src/session.rs); [frozen client invocations](/Users/test/dev/shrine-egui/src/transport.rs).
-9. [Server membership and paging](../../src/foil/goo_runtime.foil); [web topos adapter](../mounts/explorer/goo-topoi.js); [selection/session implementation](../mounts/explorer/goo-session.js).
-10. [egui workspace admission](/Users/test/dev/shrine-egui/src/explorer.rs); [egui workspace realization](/Users/test/dev/shrine-egui/src/explorer_app.rs).
-11. [UIKit renderer specification](/Users/test/dev/shrine_ios/GOO_RENDERER_SPEC.md); [UIKit current scope](/Users/test/dev/shrine_ios/README.md). The specification explicitly labels some boundaries as proposals.
+8. [Server action admission and invocation receipts](../../src/foil/stdlib/runtime/goo/runtime.foil); egui editor owners in `shrine-egui/src/session.rs`; frozen client invocations in `shrine-egui/src/transport.rs`.
+9. [Server membership and paging](../../src/foil/stdlib/runtime/goo/runtime.foil); [web topos adapter](../mounts/explorer/goo-topoi.js); [selection/session implementation](../mounts/explorer/goo-session.js).
+10. egui workspace admission in `shrine-egui/src/explorer.rs`; egui workspace realization in `shrine-egui/src/explorer_app.rs`.
+11. UIKit renderer specification in `shrine_ios/GOO_RENDERER_SPEC.md`; UIKit current scope in `shrine_ios/README.md`. The specification explicitly labels some boundaries as proposals.
 12. [Linked-text model and reader](../mounts/torah-study/README.md); [routed reader and comparison declarations](../mounts/torah-study/chunks.grove); [actual zoo views and workspace](../mounts/goo-style-zoo/main.grove).
-13. [Real pane fixture](../tests/fixtures/panes/README.md); [incremental source fixture](../tests/fixtures/tree-pages/README.md); [egui page and guard tests](/Users/test/dev/shrine-egui/tests/explorer.rs).
+13. [Real pane fixture](../tests/fixtures/panes/README.md); [incremental source fixture](../tests/fixtures/tree-pages/README.md); egui page and guard tests in `shrine-egui/tests/explorer.rs`.

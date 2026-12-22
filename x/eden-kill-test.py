@@ -98,7 +98,8 @@ class World:
             with urllib.request.urlopen(request, timeout=60) as reply:
                 return reply.status, reply.read().decode(errors='replace')
         except urllib.error.HTTPError as error:
-            return error.code, error.read().decode(errors='replace')
+            with error:
+                return error.code, error.read().decode(errors='replace')
 
     def read(self, path):
         status, body = self.request('GET', '/probe/read?path=' + urllib.parse.quote(path, safe='/'))
@@ -175,7 +176,7 @@ class KillTest(unittest.TestCase):
                 subprocess.check_output([inspector, snap, 'verify'], text=True)
                 measured['restart_s'] = round(world.boot(), 2)
                 measured['footprint_after_restart_mb'] = world.footprint_mb()
-                # A start scans the mounts again, and each scan is an event.
+                # An unchanged folder needs no new scan event.
                 resumed = world.read('/' + NODE)[1]['epoch']
                 self.assertGreaterEqual(resumed, epoch)
                 for i in range(WRITES):

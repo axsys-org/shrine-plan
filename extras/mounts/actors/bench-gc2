@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Linux, CPU only. Use the same native bundle decoder as Goo's session.nix.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ ( $# == 3 || ( $# == 4 && $4 == --actors && $3 != control ) ) &&
+    -f $1 && -f $1.root && $2 =~ ^[1-9][0-9]{0,4}$ && $2 -le 30000 &&
+    $3 =~ ^(poll|force|control)$ ]] || {
+    echo "usage: $0 gallery.p6 samples poll|force|control [--actors]" >&2
+    exit 2
+}
+if command -v nix >/dev/null; then
+    probe=$(nix --extra-experimental-features "nix-command flakes" build --impure --no-link --print-out-paths -f "$here/gc2.nix")
+    gallery=$probe/bin/gallery
+    if [[ ${4:-} == --actors ]]; then gallery=$probe/bin/actors; fi
+else
+    enki=$("$here/enki-source")
+    goo=$here/../goo
+    build=$(mktemp -d)
+    trap 'rm -rf -- "$build"' EXIT
+    cc=${CC:-clang}
+    prefix=${SECP256K1_PREFIX:-}
+    libs=()
+    if [[ -n $prefix ]]; then
+        export CPPFLAGS="${CPPFLAGS:-} -I$prefix/include"
+        libs+=(-L"$prefix/lib" -Wl,-rpath,"$prefix/lib")
+    fi
+    make -s -C "$enki" -j4 BUILD_TYPE=release BUILD_DIR="$build" CC="$cc" CFLAGS=-fPIC MESA=0 lib
+    extra=()
+    if [[ ${4:-} == --actors ]]; then
+        extra=(-DGC2_EDEN -D_GNU_SOURCE -Wno-macro-redefined "$enki/pkg/enki/app/wisp.c"
+            -Wl,--wrap=er_mt_executor_drive,--wrap=pl_thread_deposit,--wrap=pl_store_gc_poll
+            -Wl,--wrap=pl_store_code_demand,--wrap=pl_store_code_demand_callee)
+    fi
+    "$cc" -std=c23 -DNDEBUG -O3 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$build" -I"$goo/host" -I"$goo/wasm" -I"$enki/pkg/plan/src" -I"$enki"/pkg/{axsys,plan,enki}/include \
+        "$here/gc2-gallery.c" "${extra[@]}" "$build"/lib/lib{enki,plan,axsys}.a "${libs[@]}" \
+        -Wl,--wrap=pthread_mutex_lock -lpthread -lm -lgmp -llmdb -lssl -lcrypto -lwebsockets -lcurl -lsodium -lblake3 -lsecp256k1 -o "$build/gallery"
+    gallery=$build/gallery
+fi
+if [[ ${4:-} != --actors ]]; then
+    "$gallery" "$@"
+    exit
+fi
+export WISP="$gallery" ENKI_WORKERS=4 ENKI_GC2_BYTES=${ENKI_GC2_BYTES:-16777216}
+GC2_GALLERY=$(realpath "$1")
+export GC2_GALLERY GC2_COUNT=$2 GC2_MODE=$3
+# Include cancellation and remounting. Fail if the console finishes before
+# all slider samples, or any batch lacks its own validated Foil report.
+waves=$(( 1 + ($2 + 639) / 640 ))
+for ((i=0; i<waves; i++)); do
+    echo '(actors/run eden 512 0)'
+done | timeout 600 "$here/repl" | awk -v waves="$waves" -v frames="$2" '
+    { print }
+    /frames=/ { if (index($0, "frames=" frames " ")) measured++ }
+    /actors=500 actor_replies=/ { overlap++ }
+    /replies = 257000$/ { replies++ }
+    /errors = 0$/ { clean++ }
+    /cancelled = 500$/ { cancelled++ }
+    /workers = 4$/ { workers++ }
+    END { exit !(measured == 1 && overlap == 1 && replies == waves &&
+                 clean == waves && cancelled == waves && workers == waves) }'

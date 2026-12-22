@@ -102,6 +102,12 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
     await library.click();
   }
 
+  // Automatic routing shares /goo/act with named inspector forms.
+  const inspectorResponse = (response) => {
+    if (new URL(response.url()).pathname !== "/goo/act") return false;
+    const fields = new URLSearchParams(response.request().postData());
+    return ![...fields.keys()].some((key) => key.endsWith("/operation"));
+  };
   async function submit(label, values = {}, semantic = true) {
     console.log(name, "submit", label);
     await revealForm(label);
@@ -109,24 +115,21 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
       () => !document.querySelector(".goo-native[data-loading-key]"),
     );
     const before = await state();
-    const sequence = await page
-      .locator("goo-patch")
-      .evaluate((el) => el.installedScene.header.viewSeq);
     for (const [key, value] of Object.entries(values))
       await input(label, key).fill(String(value));
-    const action = page.waitForResponse(
-      (r) => new URL(r.url()).pathname === "/goo/act",
-    );
+    const action = page.waitForResponse(inspectorResponse);
     await form(label).getByRole("button", { name: label, exact: true }).click();
     const response = await action;
     lastAction = response.request().postData();
     const body = await response.json();
     assert.equal(response.status(), 200, JSON.stringify(body));
+    // A routing save may also advance viewSeq while the inspector is open.
+    // Wait for our own accepted write, not just any newer projection.
     await page.waitForFunction(
       (seq) =>
-        document.querySelector("goo-patch")?.installedScene.header.viewSeq >
+        document.querySelector("goo-patch")?.installedScene.header.viewSeq >=
         seq,
-      sequence,
+      body.projectionSeq,
     );
     await page.waitForFunction(
       () =>
@@ -318,9 +321,7 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
     // Stale explicit revision must be rejected by server admission/action code.
     await revealForm("Publish revision");
     await input("Publish revision", "revision").fill(stale);
-    const rejected = page.waitForResponse(
-      (r) => new URL(r.url()).pathname === "/goo/act",
-    );
+    const rejected = page.waitForResponse(inspectorResponse);
     await form("Publish revision")
       .getByRole("button", { name: "Publish revision", exact: true })
       .click();

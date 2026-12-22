@@ -688,7 +688,7 @@ New-style file: [04-node-json.foil](foil-1.0-specimens/04-node-json.foil).
 <details>
 <summary>Original production code</summary>
 
-Source: [extras/mounts/goo/prepared.foil](../extras/mounts/goo/prepared.foil), starting at line 325.
+Source: [extras/mounts/goo-core/prepared.foil](../extras/mounts/goo-core/prepared.foil), starting at line 325.
 
 ```foil
   + node_json
@@ -793,7 +793,7 @@ New-style file: [05-pane-codec.foil](foil-1.0-specimens/05-pane-codec.foil).
 <details>
 <summary>Original production code</summary>
 
-Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting at line 1104.
+Source: [extras/mounts/goo-core/wire.foil](../extras/mounts/goo-core/wire.foil), starting at line 1104.
 
 ```foil
   + pane
@@ -854,7 +854,7 @@ New-style file: [06-host-decoder.foil](foil-1.0-specimens/06-host-decoder.foil).
 <details>
 <summary>Original production code</summary>
 
-Source: [extras/mounts/goo/wire.foil](../extras/mounts/goo/wire.foil), starting at line 1091.
+Source: [extras/mounts/goo-core/wire.foil](../extras/mounts/goo-core/wire.foil), starting at line 1091.
 
 ```foil
   + host_from_json
@@ -1191,7 +1191,7 @@ New-style file: [11-numeric-errors.foil](foil-1.0-specimens/11-numeric-errors.fo
 <details>
 <summary>Original production code</summary>
 
-Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), starting at line 16.
+Source: [extras/mounts/goo-core/binary64.foil](../extras/mounts/goo-core/binary64.foil), starting at line 16.
 
 ```foil
   + rounded
@@ -1202,7 +1202,7 @@ Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), s
     | Seq[goo/scalar] (error (goo_fp/fault "finite binary64 overflow")) (goo/scalar 0)
 ```
 
-Source: [extras/mounts/goo/binary64.foil](../extras/mounts/goo/binary64.foil), starting at line 51.
+Source: [extras/mounts/goo-core/binary64.foil](../extras/mounts/goo-core/binary64.foil), starting at line 51.
 
 ```foil
   + quotient

@@ -1,0 +1,123 @@
+~~ next
+-* '/stdlib/base
+
+ ' One input node per layer. Each consumer gets one independent resolver
+ ' per property. The input rows may be sparse, including an explicit zero.
+ + properties
+   + field
+     @ key=path member=str base=nat
+   + graph
+     @ schema=derived/schema names=row[row[path]] defaults=row[maybe[nat]]
+       layers=nat reads=row[list[derived/port]]
+   + bind
+     \ fields=row[properties/field] sources=row[path] consumers=row[path] order=row[row[nat]]
+     ^ maybe[properties/graph]
+     ? (or (not fields.len) (ne consumers.len order.len)) ./none
+     ? (or (not sources.len) (not consumers.len)) ./none
+     ? fields.any(\ f=properties/field (or (not f.member.len) (gt f.base 4294967295))) ./none
+     ? order.any(\ ids=row[nat] (or (not ids.len) (or (ne ids.at(ids.len.dec) 0)
+         ids.any(\ id=nat (ge id sources.len))))) ./none
+     = keys fields.map(\ f=properties/field f.key)
+     < schema=_ (derived/schema/bind keys)
+     < members=_ (derived/schema/bind fields.map(\ f=properties/field [$u((str/to_atom f.member))]))
+     =   outputs
+       \ name=path
+       ^ row[row[path]]
+       | keys.map (\ k=path [name.weld(k)])
+     =   ports
+       \ ids=row[nat]
+       ^ row[list[derived/port]]
+       | (row/range 0 keys.len).map
+         \ i=nat
+         | (ids.map (\ n=nat (derived/port n i))).stream
+     = names sources.map(\ name=path keys.map(\ k=path name.weld(k)))
+       all names.weld((row/bind[path row[path]] outputs consumers))
+     < checked=_ (derived/definition/bind all)
+     | ./some (properties/graph schema checked.names (derived/present fields.map(\ f=properties/field f.base))
+       sources.len (row/bind[row[nat] list[derived/port]] ports order))
+   ' Name every reader with its priority list. Defaults are implicit.
+   + consumer
+     @ key=path priority=row[path]
+   + author
+     \ fields=row[properties/field] sources=row[path] consumers=row[properties/consumer]
+     ^ maybe[properties/graph]
+     < schema=_ (derived/schema/bind sources)
+     < unique=_ (derived/schema/bind consumers.map(\ c=properties/consumer c.key))
+     % i=nat 0 order=row[row[nat]] row[row[nat]]/empty
+     ^ maybe[properties/graph]
+     ? (eq i consumers.len)
+       | properties/bind fields sources unique.names order
+     = keys consumers.at(i).priority
+     < once=_ (derived/schema/bind keys)
+     < ids=_ once.names.stream.traverse_maybe(\ k=path schema.offsets.get(k))
+     ? (row/has[nat] 0 ids.row) ./none
+     | _ i.inc order.snoc(ids.row.snoc(0))
+   + run
+     \ g=properties/graph s=derived/scope edits=mop[nat derived/edit lt]
+     ^ maybe[derived/frame[nat]]
+     | derived/run[nat] s 0 edits
+       \ id=nat state=nat
+       | derived/overlay[nat] g.reads.at((sub id g.layers)) state
+   + start
+     \ g=properties/graph
+     ^ maybe[derived/frame[nat]]
+     % i=nat g.layers jobs=mop[nat derived/edit lt] derived/pending.put(0 ./publish(g.defaults))
+     ? (eq i g.names.len) (properties/run g derived/scope/empty jobs)
+     | _ i.inc jobs.put(i ./invalidate)
+   + write
+     \ g=properties/graph s=derived/scope p=derived/port value=maybe[nat]
+     ^ maybe[derived/frame[nat]]
+     ? (or (not p.node) (or (ge p.node g.layers) (ge p.slot g.defaults.len))) ./none
+     ? (gt value.fall(0) 4294967295) ./none
+     = row0=row[maybe[nat]] (row/range 0 g.defaults.len).map(\ i=nat (derived/scope/read (derived/port p.node i) s))
+       values=row[maybe[nat]] row0.put_at(p.slot value)
+     | properties/run g s derived/pending.put(p.node ./publish(values))
+   + output
+     \ g=properties/graph consumer=nat i=nat
+     ^ derived/port
+     | derived/port (add g.layers (add (mul consumer g.defaults.len) i)) 0
+   + words
+     \ g=properties/graph s=derived/scope consumer=nat
+     ^ row[nat]
+     | (row/range 0 g.defaults.len).map
+       \ i=nat
+       | (derived/scope/read (properties/output g consumer i) s).fall 0
+   ' Inspect actual observed edges, including absent higher-priority reads.
+   ' Only the names of lower-priority providers leave the mount.
+   + origin
+     @ slot=path winner=path waiting=row[path] shadowed=row[path] revision=nat
+   + inspect
+     \ g=properties/graph scope=derived/scope
+     ^ row[properties/origin]
+     = name (\ p=derived/port g.names.at(p.node).at(p.slot))
+     | (row/range 0 g.reads.len).map
+     \ i=nat
+     = port (derived/port (add g.layers i) 0)
+       reads (derived/explain scope scope.clock port).reads
+       named reads.map(name)
+       skipped g.reads.at(i).row.drop(reads.len).map(name)
+       winner=path (? named.len named.at(named.len.dec) row[iota]/empty)
+     | properties/origin (name port) winner named.stream.take(named.len.dec).row skipped (derived/revision port scope)
+   + describe
+     \ g=properties/graph scope=derived/scope
+     ^ json
+     = names (\ keys=row[path] (json/arr keys.map(\ k=path (json/str (path_show k)))))
+       rows (properties/inspect g scope)
+     | json/arr
+     | rows.map
+     \ p=properties/origin
+     | json/obj [(jkv "slot" (json/str (path_show p.slot))) (jkv "winner" (json/str (path_show p.winner)))
+         (jkv "waiting" (names p.waiting)) (jkv "shadowed" (names p.shadowed)) (jkv "revision" (json/num ./false p.revision))]
+   + refresh
+     ' Keep each immutable block until a resolved property actually changes.
+     \ g=properties/graph scope=derived/scope since=nat prior=row[row[nat]]
+     ^ row[row[nat]]
+     % i=nat 0 out=row[row[nat]] prior
+     ? (eq i prior.len) out
+     = changed (row/range 0 g.defaults.len).any(\ j=nat (gt (derived/revision (properties/output g i j) scope) since))
+     ? (not changed) (_ i.inc out)
+     | _ i.inc out.put_at(i (properties/words g scope i))
+   + header
+     \ fields=row[properties/field] name=str
+     ^ str
+     | str/cat_all ["struct " name " { uint " (str/join ", " fields.map(\ f=properties/field f.member)) "; };" str/nl]

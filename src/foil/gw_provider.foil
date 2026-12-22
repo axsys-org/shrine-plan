@@ -65,18 +65,20 @@
 
    + scan_hit
      ' Single-height BIP-158 liveness scan result.
-     & ,/unknown ,/clean ,/spent
+     & ,/unknown ,/clean ,/spent ,/cancelled
      + unknown
        @
      + clean
        @
      + spent
        @
+     + cancelled
+       @
 
    + msg
      & ,/verify ,/cancel ,/add_known_public ,/ingest_own ,/get_status
        ,/stop ,/btc_status_snap ,/btc_event ,/verify_done
-       ,/liveness_progress ,/block_watch_done
+       ,/liveness_progress ,/block_watch_done ,/retired
      + verify
        @ ticket=nat
          who=nat
@@ -102,12 +104,15 @@
        @ job_id=nat
          is_own=bool
          who=nat
-         ticket=nat
+         revision=nat
          out=gw_provider/worker_out
      + liveness_progress
-       @ who=nat last_height=nat last_txid=nat clean_to=nat
+       @ revision=nat who=nat last_height=nat last_txid=nat clean_to=nat
      + block_watch_done
-       @ height=nat block_hash=nat spent_peers=row[nat]
+       @ revision=nat spent_peers=row[nat]
+
+     + retired
+       @ notice=btc_foot/retirement
 
    + cmd_get_status
      ^ :/msg
@@ -118,7 +123,10 @@
      ./stop
 
    + inflight_job
-     @ job_id=nat ticket=nat who=nat
+     @ job_id=nat ticket=nat who=nat worker=nat scope=nat
+
+   + own_job
+     @ job_id=nat worker=nat scope=nat
 
    + clean_mark
      @ last_height=nat last_txid=nat clean_to=nat
@@ -129,10 +137,18 @@
    + anchor_entry
      @ who=nat anc=gw_verify/anchor
 
+   ' The row is in first-acceptance order. Updating a peer keeps its slot.
+   + anchors
+     @ entries=row[gw_provider/anchor_entry] slots=btc_map[nat]
+
+   ' Job IDs increase in launch order. Tickets may cover several peers.
+   + pending
+     @ by_id=btc_map[gw_provider/inflight_job] by_peer=btc_map[nat]
+
    + verify_args
      @ job_id=nat
        is_own=bool
-       ticket=nat
+       revision=nat
        who=nat
        pass=gw_pass/pass
        chain=row[gw_pass/custody_entry]
@@ -149,18 +165,20 @@
      @ foot=nat
        host=nat
        sub_bridge=nat
+       source=nat
        synced=bool
        ready_notified=bool
        best_height=nat
        best_hash=nat
        watched_height=nat
+       revision=nat
        next_job_id=nat
-       anchors=row[gw_provider/anchor_entry]
+       anchors=:/anchors
        clean=btc_map[gw_provider/clean_mark]
-       inflight=row[gw_provider/inflight_job]
+       inflight=:/pending
        known_public=row[nat]
        own_log=row[gw_pass/custody_entry]
-       own_inflight=maybe[nat]
+       own_inflight=maybe[gw_provider/own_job]
 
    ' --- Collection & helper utilities ---
 
@@ -170,63 +188,82 @@
      ; (Try (Send host) ev)
      0
 
+   + index_anchors
+     \ entries=row[gw_provider/anchor_entry]
+     ^ :/anchors
+     % i=nat 0 slots=btc_map[nat] (btc_map/empty)
+     ^ :/anchors
+     ? (eq i entries.len) (:/anchors entries slots)
+     | _ i.inc (btc_map/put[nat] entries.at(i).who i slots)
+
    + find_anchor
-     \ who=nat anchors=row[gw_provider/anchor_entry]
+     \ who=nat anchors=:/anchors
      ^ maybe[gw_verify/anchor]
-     = same={\ :/anchor_entry ^ bool}
-       \ e=:/anchor_entry
-       | btc_bytes/eq_bar e.who who
-     = hits anchors.filter(same)
-     ? (eq hits.len 0) ./none
-     | ./some hits.at(0).anc
+     > {./some i=_} (btc_map/get[nat] who anchors.slots) ./none
+     | ./some anchors.entries.at(i).anc
 
    + put_anchor
-     \ who=nat
-       anc=gw_verify/anchor
-       anchors=row[gw_provider/anchor_entry]
-     ^ row[gw_provider/anchor_entry]
-     = ent | :/anchor_entry who anc
-     = same={\ :/anchor_entry ^ bool}
-       \ e=:/anchor_entry
-       | btc_bytes/eq_bar e.who who
-     = rep={\ :/anchor_entry ^ :/anchor_entry}
-       \ e=:/anchor_entry
-       ? (same e) ent e
-     ? anchors.any(same) anchors.map(rep)
-     anchors.snoc(ent)
+     \ who=nat anc=gw_verify/anchor anchors=:/anchors
+     ^ :/anchors
+     = entry | :/anchor_entry who anc
+       rows  anchors.entries
+     ? (btc_map/get[nat] who anchors.slots)
+       > {./some i=_}
+         = ;next rows.put_at(i entry)
+         | :/anchors next anchors.slots
+       > ./none
+         = ;next  rows.snoc(entry)
+           ;slots | btc_map/put[nat] who rows.len anchors.slots
+         | :/anchors next slots
 
    + remove_anchor
-     \ who=nat anchors=row[gw_provider/anchor_entry]
-     ^ row[gw_provider/anchor_entry]
-     = diff={\ :/anchor_entry ^ bool}
-       \ e=:/anchor_entry
-       | not (btc_bytes/eq_bar e.who who)
-     anchors.filter(diff)
+     \ who=nat anchors=:/anchors
+     ^ :/anchors
+     > {./some i=_} (btc_map/get[nat] who anchors.slots) anchors
+     = rows anchors.entries
+     | :/index_anchors rows.take(i).weld(rows.drop(i.inc))
 
-   + has_inflight_peer
-     \ who=nat jobs=row[gw_provider/inflight_job]
-     ^ bool
-     = same={\ :/inflight_job ^ bool}
-       \ j=:/inflight_job
-       | btc_bytes/eq_bar j.who who
-     jobs.any(same)
+   + no_jobs
+     ^ :/pending
+     | :/pending (btc_map/empty) (btc_map/empty)
 
-   + find_inflight_job
-     \ job_id=nat jobs=row[gw_provider/inflight_job]
-     ^ maybe[gw_provider/inflight_job]
-     = hits jobs.filter(\ j=:/inflight_job (eq j.job_id job_id))
-     ? (eq hits.len 0) ./none
-     | ./some hits.at(0)
+   + add_job
+     \ job=:/inflight_job jobs=:/pending
+     ^ :/pending
+     ' Force both index roots here. A status request must not finish earlier inserts.
+     = ;ids   | btc_map/put[gw_provider/inflight_job] job.job_id job jobs.by_id
+       ;peers | btc_map/put[nat] job.who job.job_id jobs.by_peer
+     | :/pending ids peers
 
-   + remove_inflight_job
-     \ job_id=nat jobs=row[gw_provider/inflight_job]
-     ^ row[gw_provider/inflight_job]
-     jobs.filter(\ j=:/inflight_job (ne j.job_id job_id))
+   + remove_job
+     \ job=:/inflight_job jobs=:/pending
+     ^ :/pending
+     = ;ids   | btc_map/remove[gw_provider/inflight_job] job.job_id jobs.by_id
+       ;peers | btc_map/remove[nat] job.who jobs.by_peer
+     | :/pending ids peers
 
-   + remove_inflight_ticket
-     \ ticket=nat jobs=row[gw_provider/inflight_job]
-     ^ row[gw_provider/inflight_job]
-     jobs.filter(\ j=:/inflight_job (ne j.ticket ticket))
+   + cancel_worker
+     ' StopParked consumes the handle only when it retires a child
+     ' waiting on Recv. A racing reply needs the signal.
+     \ worker=nat
+     ^ nat
+     ? (eq (StopParked worker) 1) 0
+     ' Only cancellation carries a capability with the error.
+     ; (SendCaps worker (either/err[str any] "cancelled") [0])
+     | CloseHandle worker
+
+   + cancel_ticket
+     \ ticket=nat jobs=:/pending
+     ^ :/pending
+     % tree=btc_map[gw_provider/inflight_job] jobs.by_id cur=:/pending jobs
+     ^ :/pending
+     ? tree
+       > ./empty cur
+       > n=btc_map/node[gw_provider/inflight_job]
+         = ;left | _ n.l cur
+         ? (ne n.val.ticket ticket) (_ n.r left)
+         ; (:/cancel_worker n.val.worker)
+         | _ n.r (:/remove_job n.val left)
 
    + max_entry_height
      \ so=gw_pass/spawn_opening chain=row[gw_pass/custody_entry]
@@ -262,29 +299,37 @@
 
    ' --- Light-client query helpers (used inside worker actors) ---
 
+   + read_result
+     ' Cancellation is the only reply carrying a capability. The
+     ' one-shot verifier leaves its local handles to actor teardown.
+     ! t
+     \ ignored=nat
+     ^ either[maybe[str] t]
+     = ;{* answer=_ caps=_} | Recv[either[str t]] 0
+     ? (ne caps.len 0) (./err ./none)
+     ? answer
+       > {./err why=_} (./err (./some why))
+       > {./ok value=_} (./ok value)
+
    + fetch_tx_at
      ' Resolve canonical block hash at height, then fetch verified tx.
      \ foot=nat height=nat want_txid=nat
-     ^ either[str {* block_hash=nat tx=btc_types/tx}]
+     ^ either[maybe[str] {* block_hash=nat tx=btc_types/tx}]
      ; (SendCaps foot (btc_foot/msg/get_header_by_height height) [0])
-     = ;{* h_ans=_ h_caps=_} | Recv[either[str btc_chain/entry]] 0
-     ; (btc_foot/close_caps h_caps)
-     < hent=_ h_ans
-     ? (ne hent.height height) (./err "header height mismatch")
+     < hent=_ (:/read_result[btc_chain/entry] 0)
+     ? (ne hent.height height) (./err (./some "header height mismatch"))
      ; (SendCaps foot (btc_foot/msg/get_tx hent.hash want_txid) [0])
-     = ;{* t_ans=_ t_caps=_} | Recv[either[str btc_foot/tx_found]] 0
-     ; (btc_foot/close_caps t_caps)
-     < found=_ t_ans
-     ? (ne found.height height) (./err "tx height mismatch")
+     < found=_ (:/read_result[btc_foot/tx_found] 0)
+     ? (ne found.height height) (./err (./some "tx height mismatch"))
      ? (not (btc_bytes/eq_bar found.tx.txid want_txid))
-       | ./err "txid mismatch"
+       | ./err (./some "txid mismatch")
      | ./ok (* hent.hash found.tx)
 
    + fetch_entries
      \ foot=nat chain=row[gw_pass/custody_entry]
-     ^ either[str {* txl=row[btc_types/tx] last_block=nat}]
+     ^ either[maybe[str] {* txl=row[btc_types/tx] last_block=nat}]
      % i=nat 0 acc=list[btc_types/tx] ./nil last_bh=nat btc_bytes/empty
-     ^ either[str {* txl=row[btc_types/tx] last_block=nat}]
+     ^ either[maybe[str] {* txl=row[btc_types/tx] last_block=nat}]
      ? (eq i chain.len) (./ok (* acc.row.rev last_bh))
      = ent chain.at(i)
      < pair=_ (:/fetch_tx_at foot ent.height ent.txid)
@@ -296,7 +341,7 @@
      ^ :/scan_hit
      ; (SendCaps foot (btc_foot/msg/get_block_by_height h) [0])
      = ;{* b_ans=_ b_caps=_} | Recv[either[str btc_types/block]] 0
-     ; (btc_foot/close_caps b_caps)
+     ? (ne b_caps.len 0) ./cancelled
      > {./ok blk=_} b_ans ./unknown
      ? (not (btc_bytes/eq_bar blk.header.hash block_hash)) ./unknown
      ? (:/block_spends_outpoint blk tip_txid tip_vout) ./spent
@@ -308,7 +353,7 @@
      ^ :/scan_hit
      ; (SendCaps foot (btc_foot/msg/get_filter_by_height h) [0])
      = ;{* f_ans=_ f_caps=_} | Recv[either[str btc_foot/filter_found]] 0
-     ; (btc_foot/close_caps f_caps)
+     ? (ne f_caps.len 0) ./cancelled
      > {./ok fnd=_} f_ans ./unknown
      ? (ne fnd.height h) ./unknown
      ? (eq (btc_bytes/len fnd.filter) 0) ./unknown
@@ -319,9 +364,9 @@
 
    + scan_liveness
      ' Scan [max(tip_height, clean_from+1) .. best_height] for spends.
-     ' Returns ./none (unknown), ./some ./false (spent), ./some ./true.
      \ coord=nat
        foot=nat
+       revision=nat
        who=nat
        tip=gw_pass/sont
        tip_spk=nat
@@ -329,8 +374,8 @@
        last_txid=nat
        best_height=nat
        clean_from=maybe[nat]
-     ^ maybe[bool]
-     ? (gt tip_height best_height) ./none
+     ^ :/scan_hit
+     ? (gt tip_height best_height) ./unknown
      = start_h
        ? clean_from
          > ./none tip_height
@@ -338,21 +383,22 @@
            = nxt cf.inc
            ? (gt nxt tip_height) nxt tip_height
      % h=nat start_h
-     ^ maybe[bool]
+     ^ :/scan_hit
      ? (gt h best_height)
        = prog
-         | gw_provider/msg/liveness_progress who tip_height last_txid
-           best_height
+         | gw_provider/msg/liveness_progress revision who tip_height
+           last_txid best_height
        ; (? (gt best_height tip_height) (Send coord prog) 0)
-       | ./some ./true
+       ./clean
      = ;hit | :/scan_height foot h tip_spk tip.txid tip.vout
      ? hit
-       > ./unknown ./none
-       > ./spent (./some ./false)
+       > ./unknown hit
+       > ./spent hit
+       > ./cancelled hit
        > ./clean
          = prog
-           | gw_provider/msg/liveness_progress who tip_height last_txid
-             h
+           | gw_provider/msg/liveness_progress revision who tip_height
+             last_txid h
          = tick | and (gt h tip_height) (eq (mod h 256) 0)
          ; (? tick (Send coord prog) 0)
          | _ h.inc
@@ -381,9 +427,9 @@
 
    + fetch_job_txs
      \ foot=nat a=:/verify_args
-     ^ either[str {* start_tx=btc_types/tx
-                     txl=row[btc_types/tx]
-                     last_bh=nat}]
+     ^ either[maybe[str] {* start_tx=btc_types/tx
+                            txl=row[btc_types/tx]
+                            last_bh=nat}]
      < p_start=_ (:/fetch_tx_at foot a.so.start_height a.so.spawn.txid)
      = {* _ start_tx=_} p_start
      < p_ents=_ (:/fetch_entries foot a.chain)
@@ -392,9 +438,11 @@
 
    + run_verify_job
      \ coord=nat foot=nat a=:/verify_args
-     ^ :/worker_out
+     ^ maybe[gw_provider/worker_out]
      ? (:/fetch_job_txs foot a)
-       > {./err why=_} (./infra_err why)
+       > {./err failure=_}
+         > {./some why=_} failure ./none
+         | ./some (./infra_err why)
        > {./ok fetched=_}
          = {* start_tx=_ txl=_ last_bh=_} fetched
          | :/check_fetched coord foot a start_tx txl last_bh
@@ -406,30 +454,42 @@
        start_tx=btc_types/tx
        txl=row[btc_types/tx]
        last_bh=nat
-     ^ :/worker_out
+     ^ maybe[gw_provider/worker_out]
      ? (gw_verify/derive_tip a.so.spawn start_tx txl)
        > ./none
-         | ./checked (gw_verify/abort_result a.who "derive-tip") ./true
+         = ab | gw_verify/abort_result a.who "derive-tip"
+         | ./some (./checked ab ./true)
        > {./some tip=_}
          = last_tx txl.at(txl.len.dec)
          ? (ge tip.vout last_tx.outputs.len)
            = ab | gw_verify/abort_result a.who "tip-vout-range"
-           | ./checked ab ./true
+           | ./some (./checked ab ./true)
          = tip_spk  last_tx.outputs.at(tip.vout).script_pubkey
            last_ent a.chain.at(a.chain.len.dec)
-         = ;live
-           | :/scan_liveness coord foot a.who tip tip_spk
+         = ;hit
+           | :/scan_liveness coord foot a.revision a.who tip tip_spk
              last_ent.height last_ent.txid a.best_height a.clean_from
-         = res
-           | gw_verify/run_checks a.who a.pass a.chain start_tx txl live
-             a.tracked a.known_public (./some last_bh)
-         = cok
-           ? res.point
-             > ./none ./true
-             > {./some pt=_}
-               | :/claims_match pt a.expected_life
-                 a.expected_rift a.expected_live_key
-         | ./checked res cok
+         = run | :/finish_checks a start_tx txl last_bh
+         ? hit
+           > ./cancelled ./none
+           > ./unknown (./some (run ./none))
+           > ./spent (./some (run (./some ./false)))
+           > ./clean (./some (run (./some ./true)))
+
+   + finish_checks
+     \ a=:/verify_args start_tx=btc_types/tx txl=row[btc_types/tx]
+       last_bh=nat live=maybe[bool]
+     ^ :/worker_out
+     = res
+       | gw_verify/run_checks a.who a.pass a.chain start_tx txl live
+         a.tracked a.known_public (./some last_bh)
+     = cok
+       ? res.point
+         > ./none ./true
+         > {./some pt=_}
+           | :/claims_match pt a.expected_life
+             a.expected_rift a.expected_live_key
+     | ./checked res cok
 
    + verify_worker
      \ a=:/verify_args self=nat
@@ -437,13 +497,14 @@
      = ;{* _ caps=_} | Recv[nat] 0
      = coord caps.at(0)
        foot  caps.at(1)
-     = ;out | :/run_verify_job coord foot a
+     ' The coordinator already retired a cancelled ticket. Do not
+     ' enqueue another completion or yield to close expiring handles.
+     > {./some out=_} (:/run_verify_job coord foot a) 0
      = done
-       | gw_provider/msg/verify_done a.job_id a.is_own a.who a.ticket
+       | gw_provider/msg/verify_done a.job_id a.is_own a.who a.revision
          out
      ; (Try (Send coord) done)
-     ; (CloseHandle coord)
-     | CloseHandle foot
+     0
 
    + match_block_spends
      \ foot=nat
@@ -483,7 +544,7 @@
      ' Scan synced heights [from_h .. to_h] for spends of tracked tips.
      \ from_h=nat
        to_h=nat
-       block_hash=nat
+       revision=nat
        items=row[gw_provider/watch_item]
        self=nat
      ^ nat
@@ -496,7 +557,7 @@
        ? (gt h to_h) acc
        = ;hits | :/scan_block_for_spends foot h items
        | _ h.inc acc.weld(hits)
-     = done | gw_provider/msg/block_watch_done to_h block_hash spent
+     = done | gw_provider/msg/block_watch_done revision spent
      ; (Try (Send coord) done)
      ; (CloseHandle coord)
      | CloseHandle foot
@@ -508,6 +569,7 @@
      & btc_foot/sub_event/best
        btc_foot/sub_event/synced
        btc_foot/sub_event/disconnected
+       btc_foot/retirement
        gw_provider/sub_stop
 
    + sub_bridge_actor
@@ -522,6 +584,9 @@
      ; (btc_foot/close_caps rcaps)
      ? msg
        > gw_provider/sub_stop (CloseHandle coord)
+       > notice=btc_foot/retirement
+         ; (Try (Send coord) (:/msg/retired notice))
+         | _ step.inc
      ; (Try (Send coord) (gw_provider/msg/btc_event msg))
      | _ step.inc
 
@@ -548,14 +613,14 @@
      | :/watch_item ae.who ae.anc.tip ae.anc.point.tip_spk
 
    + maybe_watch_synced
-     \ h=nat bh=nat st=:/state
+     \ h=nat st=:/state
      ^ :/state
      ? (le h st.watched_height) st
-     ? (eq st.anchors.len 0) st.set_watched_height(h)
+     ? (eq st.anchors.entries.len 0) st.set_watched_height(h)
      = from_h st.watched_height.inc
-       items  st.anchors.map(:/to_watch_item)
+       items  st.anchors.entries.map(:/to_watch_item)
      = ;watcher
-       | Spawn (:/range_spend_watcher from_h h bh items)
+       | Spawn (:/range_spend_watcher from_h h st.revision items)
      ; (SendCaps watcher 0 [0 st.foot])
      ; (CloseHandle watcher)
      st.set_watched_height(h)
@@ -571,49 +636,76 @@
    + is_orphaned_anchor
      \ stale=row[btc_chain/block_ref] lca_h=nat ae=:/anchor_entry
      ^ bool
-     = seen_orphaned
-       ? ae.anc.point.seen_block
-         > ./none ./false
-         > {./some sb=_} (:/has_stale_hash sb stale)
-     | or seen_orphaned (gt ae.anc.point.tip_height lca_h)
+     ? (gt ae.anc.point.tip_height lca_h) ./true
+     ? ae.anc.point.seen_block
+       > ./none ./false
+       > {./some sb=_} (:/has_stale_hash sb stale)
 
-   + partition_reorg
-     \ anchors=row[gw_provider/anchor_entry]
+   + withdraw_orphans
+     ' Decide once per anchor. Preserve both anchor and event order.
+     \ host=nat anchors=row[gw_provider/anchor_entry]
        stale=row[btc_chain/block_ref]
        lca_h=nat
-     ^ {* keep=row[gw_provider/anchor_entry] gone=row[nat]}
-     = orph | :/is_orphaned_anchor stale lca_h
-     = stay={\ :/anchor_entry ^ bool}
-       \ ae=:/anchor_entry
-       | not (orph ae)
-     = keep anchors.filter(stay)
-       gone (anchors.filter(orph)).map(\ ae=:/anchor_entry ae.who)
-     (* keep gone)
-
-   + emit_withdrawals
-     \ host=nat peers=row[nat] reason=str
-     ^ nat
-     % j=nat 0
-     ^ nat
-     ? (eq j peers.len) 0
-     = ev | gw_provider/event/withdraw peers.at(j) reason
+     ^ row[gw_provider/anchor_entry]
+     % i=nat 0 keep=list[gw_provider/anchor_entry] ./nil
+     ^ row[gw_provider/anchor_entry]
+     ? (eq i anchors.len) keep.row.rev
+     = item anchors.at(i)
+     ? (not (:/is_orphaned_anchor stale lca_h item))
+       | _ i.inc keep.cons(item)
+     = ev | gw_provider/event/withdraw item.who "reorg-orphaned"
      ; (:/emit_host host ev)
-     | _ j.inc
+     | _ i.inc keep
+
+   + retire_worker
+     ' A late join can belong to the next scope. Never skip it on
+     ' the strength of an old receipt. Zero means no scope support.
+     \ receipt=nat scope=nat worker=nat
+     ^ nat
+     ? (and (ne receipt 0) (eq receipt scope)) 0
+     | :/cancel_worker worker
+
+   + retire_jobs
+     \ notify=bool receipt=nat st=:/state
+     ^ nat
+     ; (:/cancel_own receipt st.own_inflight)
+     % tree=btc_map[gw_provider/inflight_job] st.inflight.by_id
+     ^ nat
+     ? tree
+       > ./empty 0
+       > n=btc_map/node[gw_provider/inflight_job]
+         ; (_ n.l)
+         = job n.val
+         ; (:/retire_worker receipt job.scope job.worker)
+         ? (not notify) (_ n.r)
+         = ev | gw_provider/event/unavailable job.ticket job.who "reorg"
+         ; (:/emit_host st.host ev)
+         | _ n.r
+
+   + cancel_own
+     \ receipt=nat active=maybe[gw_provider/own_job]
+     ^ nat
+     ? active
+       > ./none 0
+       > {./some job=_} (:/retire_worker receipt job.scope job.worker)
 
    + handle_reorg
-     \ lca_h=nat
+     \ receipt=nat
+       lca_h=nat
        stale=row[btc_chain/block_ref]
        new_h=nat
        new_hash=nat
        st=:/state
      ^ :/state
-     = st0  st.set_best_height(new_h).set_best_hash(new_hash)
-       ;st1 st0.set_watched_height(lca_h)
-     = {* keep=_ orphaned=_}
-       | :/partition_reorg st1.anchors stale lca_h
-     ; (:/emit_withdrawals st1.host orphaned "reorg-orphaned")
-     = ;st2 st1.set_anchors(keep).set_clean(btc_map/empty)
-     st2
+     = rows  st.anchors.entries
+       ;kept | :/withdraw_orphans st.host rows stale lca_h
+       keep  (? (eq kept.len rows.len) st.anchors (:/index_anchors kept))
+     ; (:/retire_jobs ./true receipt st)
+     ' Commit the replacement once, after ordered withdrawal and retirement.
+     | :/state st.foot st.host st.sub_bridge st.source st.synced
+       st.ready_notified new_h new_hash lca_h st.revision.inc
+       st.next_job_id keep (btc_map/empty) :/no_jobs
+       st.known_public st.own_log ./none
 
    + handle_btc_event
      \ ev=btc_foot/sub_event st=:/state
@@ -627,7 +719,7 @@
            = ev_r | gw_provider/event/ready ./true h bh
            ; (:/emit_host st1.host ev_r)
            st1.set_ready_notified(./true)
-         | :/maybe_watch_synced h bh st2
+         | :/maybe_watch_synced h st2
        > {./disconnected _}
          = ;st1 st.set_synced(./false)
          ? (not st1.ready_notified) st1
@@ -636,11 +728,15 @@
              st1.best_hash
          ; (:/emit_host st1.host ev_r)
          st1.set_ready_notified(./false)
-       > {./best bev=_}
-         ? bev
-           > {./new h=_ bh=_} st.set_best_height(h).set_best_hash(bh)
-           > {./reorg_rollback lca_h=_ _ stale=_ new_h=_ new_hash=_}
-             | :/handle_reorg lca_h stale new_h new_hash st
+       > {./best bev=_} (:/apply_best 0 bev st)
+
+   + apply_best
+     \ receipt=nat bev=btc_chain/best_event st=:/state
+     ^ :/state
+     ? bev
+       > {./new h=_ bh=_} st.set_best_height(h).set_best_hash(bh)
+       > {./reorg_rollback lca_h=_ _ stale=_ new_h=_ new_hash=_}
+         | :/handle_reorg receipt lca_h stale new_h new_hash st
 
    + lookup_clean
      \ who=nat last_ent=gw_pass/custody_entry st=:/state
@@ -689,13 +785,13 @@
            cf       | :/lookup_clean who last_ent st
            tracked  | :/find_anchor who st.anchors
          = args
-           | :/verify_args job_id ./false ticket who pass chain so
+           | :/verify_args job_id ./false st.revision who pass chain so
              st.best_height cf tracked st.known_public el er ek
          = ;worker | Spawn (:/verify_worker args)
+           ;scope  | JoinScope st.source worker
          ; (SendCaps worker 0 [0 st.foot])
-         ; (CloseHandle worker)
-         = job  | :/inflight_job job_id ticket who
-           jobs st.inflight.snoc(job)
+         = job  | :/inflight_job job_id ticket who worker scope
+           ;jobs | :/add_job job st.inflight
          st.set_next_job_id(job_id.inc).set_inflight(jobs)
 
    + handle_verify_req
@@ -707,7 +803,7 @@
        ek=maybe[nat]
        st=:/state
      ^ :/state
-     ? (:/has_inflight_peer who st.inflight)
+     ? (btc_map/has[nat] who st.inflight.by_peer)
        | :/unavail_req ticket who "in-flight" st
      ? (gw_pass/parse_pass pass_bytes)
        > {./err _} (:/reject_req ticket who "undecodable" st)
@@ -752,13 +848,14 @@
        rebuilt base_pass.set_xtr(new_xtr)
        job_id  st.next_job_id
      = args
-       | :/verify_args job_id ./true 0 who rebuilt ext_log so
+       | :/verify_args job_id ./true st.revision who rebuilt ext_log so
          st.best_height ./none ./none st.known_public ./none ./none
          ./none
      = ;worker | Spawn (:/verify_worker args)
+       ;scope  | JoinScope st.source worker
      ; (SendCaps worker 0 [0 st.foot])
-     ; (CloseHandle worker)
-     st.set_next_job_id(job_id.inc).set_own_inflight(./some(job_id))
+     = job | :/own_job job_id worker scope
+     st.set_next_job_id(job_id.inc).set_own_inflight(./some(job))
 
    + apply_own_valid
      \ who=nat pt=gw_verify/point st1=:/state
@@ -774,8 +871,9 @@
      ^ :/state
      ? st.own_inflight
        > ./none st
-       > {./some active_id=_}
-         ? (ne active_id job_id) st
+       > {./some job=_}
+         ? (ne job.job_id job_id) st
+         ; (CloseHandle job.worker)
          = ;st1 st.set_own_inflight(./none)
          ? out
            > {./infra_err _} st1
@@ -793,7 +891,7 @@
        > {./valid pt=_}
          = seen    pt.seen_block.fall(btc_bytes/zeros(32))
            anc     | gw_verify/anchor pt pt.tip
-           new_anc | :/put_anchor who anc st1.anchors
+           ;new_anc | :/put_anchor who anc st1.anchors
            ;st2    st1.set_anchors(new_anc)
          = ev
            | gw_provider/event/accept job.ticket who pt.snapshot.life
@@ -825,13 +923,13 @@
      \ job_id=nat
        is_own=bool
        who=nat
-       ticket=nat
        out=:/worker_out
        st=:/state
      ^ :/state
      ? is_own (:/handle_own_done job_id who out st)
-     > {./some job=_} (:/find_inflight_job job_id st.inflight) st
-     = rem  | :/remove_inflight_job job_id st.inflight
+     > {./some job=_} (btc_map/get[gw_provider/inflight_job] job_id st.inflight.by_id) st
+     ; (CloseHandle job.worker)
+     = ;rem | :/remove_job job st.inflight
        ;st1 st.set_inflight(rem)
      ? out
        > {./infra_err why=_}
@@ -846,21 +944,27 @@
    + handle_block_watch
      \ spent=row[nat] st=:/state
      ^ :/state
-     % i=nat 0 cur=:/state st
+     ' Spend reports may overlap. Notify once in report order and compact once.
+     % i=nat 0 slots=btc_map[nat] st.anchors.slots
      ^ :/state
-     ? (eq i spent.len) cur
+     ? (eq i spent.len)
+       ? (eq (btc_map/size[nat] slots) st.anchors.entries.len) st
+       = live={\ :/anchor_entry ^ bool}
+         \ e=:/anchor_entry
+         | btc_map/has[nat] e.who slots
+       = kept | :/index_anchors st.anchors.entries.filter(live)
+       st.set_anchors(kept)
      = p spent.at(i)
-     ? (maybe/is_none (:/find_anchor p cur.anchors))
-       | _ i.inc cur
-     = ev | gw_provider/event/withdraw p "tip-spent"
-     ; (:/emit_host cur.host ev)
-     = kept  | :/remove_anchor p cur.anchors
-       ;cur1 cur.set_anchors(kept)
-     | _ i.inc cur1
+     ? (not (btc_map/has[nat] p slots)) (_ i.inc slots)
+     ; (:/emit_host st.host (gw_provider/event/withdraw p "tip-spent"))
+     | _ i.inc (btc_map/remove[nat] p slots)
 
    + handle_btc_snap
      \ fst=btc_foot/status st=:/state
      ^ :/state
+     ' The one startup probe can race a newer subscription event.
+     ? (or st.ready_notified (ne st.revision 0)) st
+     ? (lt fst.best_height st.best_height) st
      = st0  st.set_synced(fst.synced).set_best_height(fst.best_height)
        st1  st0.set_best_hash(fst.best_hash)
        ;st2 st1.set_watched_height(fst.best_height)
@@ -876,7 +980,7 @@
      ^ :/state
      = snap
        | :/status st.synced st.best_height st.best_hash
-         st.anchors.len st.inflight.len
+         st.anchors.entries.len (btc_map/size[gw_provider/inflight_job] st.inflight.by_id)
      ? (eq caps.len 0) st
      ; (btc_foot/reply_once[gw_provider/status] caps.at(0) snap)
      ; (? (gt caps.len 1) (btc_foot/close_caps caps.drop(1)) 0)
@@ -891,6 +995,9 @@
        > {./btc_status_snap fst=_}
          ; (btc_foot/close_caps caps)
          | :/handle_btc_snap fst st
+       > {./retired notice=_}
+         ; (btc_foot/close_caps caps)
+         | :/apply_best notice.scope notice.event st
        > {./btc_event ev=_}
          ; (btc_foot/close_caps caps)
          | :/handle_btc_event ev st
@@ -899,7 +1006,7 @@
          | :/handle_verify_req tk who pb el er ek st
        > {./cancel tk=_}
          ; (btc_foot/close_caps caps)
-         = rem | :/remove_inflight_ticket tk st.inflight
+         = ;rem | :/cancel_ticket tk st.inflight
          st.set_inflight(rem)
        > {./add_known_public who=_}
          ; (btc_foot/close_caps caps)
@@ -908,16 +1015,19 @@
        > {./ingest_own who=_ base_pb=_ ent=_}
          ; (btc_foot/close_caps caps)
          | :/handle_ingest_own who base_pb ent st
-       > {./verify_done jid=_ own=_ who=_ tk=_ out=_}
+       > {./verify_done jid=_ own=_ who=_ rev=_ out=_}
          ; (btc_foot/close_caps caps)
-         | :/handle_verify_done jid own who tk out st
-       > {./liveness_progress who=_ lh=_ ltx=_ to=_}
+         ? (ne rev st.revision) st
+         | :/handle_verify_done jid own who out st
+       > {./liveness_progress rev=_ who=_ lh=_ ltx=_ to=_}
          ; (btc_foot/close_caps caps)
+         ? (ne rev st.revision) st
          = cm   | :/clean_mark lh ltx to
            next | btc_map/put[gw_provider/clean_mark] who cm st.clean
          st.set_clean(next)
-       > {./block_watch_done _ _ spent=_}
+       > {./block_watch_done rev=_ spent=_}
          ; (btc_foot/close_caps caps)
+         ? (ne rev st.revision) st
          | :/handle_block_watch spent st
 
    ' --- Main actor loop & entry point ---
@@ -928,18 +1038,20 @@
      = ;{* _ init_caps=_} | Recv[nat] 0
      = foot    init_caps.at(0)
        host    init_caps.at(1)
+       source  (? (gt init_caps.len 2) init_caps.at(2) foot)
        ;bridge | Spawn :/sub_bridge_actor
      ; (SendCaps bridge 0 [0])
-     ; (SendCaps foot btc_foot/cmd_subscribe_best [bridge])
+     ; (SendCaps foot btc_foot/cmd_subscribe_scoped [bridge])
      = ;probe | Spawn :/status_probe_actor
      ; (SendCaps probe 0 [0 foot])
      ; (CloseHandle probe)
      = st0
        | :/state
-         foot host bridge ./false ./false 0 (btc_bytes/zeros 32) 0 1
-         row[gw_provider/anchor_entry]/empty
+         foot host bridge source ./false ./false 0
+         (btc_bytes/zeros 32) 0 0 1
+         (:/anchors row[gw_provider/anchor_entry]/empty (btc_map/empty))
          (btc_map/empty)
-         row[gw_provider/inflight_job]/empty
+         :/no_jobs
          row[nat]/empty
          row[gw_pass/custody_entry]/empty
          ./none
@@ -949,6 +1061,7 @@
      ? message
        > ./stop
          ; (btc_foot/close_caps caps)
+         ; (:/retire_jobs ./false 0 st)
          ; (Try (Send st.sub_bridge) (gw_provider/sub_stop))
          ; (CloseHandle st.sub_bridge)
          ; (CloseHandle st.foot)

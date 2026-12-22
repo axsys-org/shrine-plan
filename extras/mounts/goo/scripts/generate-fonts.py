@@ -35,7 +35,7 @@ s+='''  + all
     = f (goo_fonts/metadata face)
     | json/obj [(jkv "name" (json/str f.name)) (jkv "source" (json/str f.source)) (jkv "sourceSHA256" (json/str f.source_sha256)) (jkv "fontSHA256" (json/str f.font_sha256)) (jkv "weight" (json/num .false f.weight)) (jkv "unitsPerEm" (json/num .false f.units)) (jkv "italic" (json/boo f.italic)) (jkv "advances" (json/arr f.advances.map((\\ n=nat (json/num .false n))))) (jkv "ratios" (json/arr f.advances.map((\\ n=nat (goo_number/encode (goo_fp/quotient (goo_fp/integer n) (goo_fp/integer f.units)))))))]
 '''
-p=root/'fonts.foil'
+p=root.parent/'goo-core'/'fonts.foil'
 if '--check' in sys.argv:
  if p.read_text()!=s:raise SystemExit('generated font table is stale')
 else:p.write_text(s)

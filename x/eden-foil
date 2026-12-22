@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Prepare the compiler image, then run it with a restricted file root.
+set -euo pipefail
+umask 077
+peer=${EDEN_PEER_FILE:-}
+if [[ -n $peer && $peer != /* ]]; then peer="$PWD/$peer"; fi
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+if [[ ${1-} == --help ]]; then
+    echo 'Usage: x/eden-foil --mount NAME [--port PORT] [--check|--repl [--services]]'
+    exit 0
+fi
+wisp=${WISP:-}
+library=${SHRINE_CORE_LIBRARY_ARENA:-}
+if [[ -z $wisp ]]; then
+    library=${library:-$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths .#core-library-arena)}
+    wisp=$(<"$library/wisp-path")
+fi
+wisp=$(realpath "$(command -v "$wisp")")
+export PL_CODE_WARMUP=${PL_CODE_WARMUP:-1000}
+if [[ -n $library ]]; then
+    library=$(realpath "$library")
+    [[ $(<"$library/wisp-path") == "$wisp" && $(<"$library/warmup") == "$PL_CODE_WARMUP" ]] ||
+        { echo "Incompatible Shrine core library" >&2; exit 1; }
+fi
+cache="$root/.check/eden-foil"
+mkdir -p "$cache"
+# The template holds the compiler and launcher only. Re-read mounts on every boot.
+key=$({ printf '%s\n' "$library" "$PL_CODE_WARMUP"
+        sha256sum "$wisp" x/eden-foil x/stage-lib x/eden-boot.rvr x/eden-launch.foil
+        find src/plan src/foil src/reaver -type f ! -name all.plan -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum
+      } | sha256sum | cut -d' ' -f1)
+work=$(mktemp -d "$cache/session.XXXXXXXX")
+child=
+cleanup() {
+    if [[ -n $child ]]; then
+        kill -TERM "$child" 2>/dev/null || :
+        wait "$child" 2>/dev/null || :
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+cp -Rp src "$work/src"
+cp x/eden-launch.foil "$work/src/foil/eden_launcher.foil"
+mkdir -p "$work/src/mounts" "$work/src/io/eden"
+cd "$work"
+. "$root/x/stage-lib"
+(
+    flock 9
+    if [[ ! -d $cache/$key ]]; then
+        echo 'Compiling the Eden Foil launcher…' >&2
+        log="$cache/$key.log"
+        trap 'echo "Compiler log: $log" >&2' ERR
+        if [[ -n $library ]]; then
+            mkdir snap
+            cp --reflink=auto "$library/arena.dat" snap/arena.dat
+            chmod u+w snap/arena.dat
+        else
+            stage_repl "$wisp" "$work" >"$log" 2>&1
+            {
+                echo '(#bind eden (#module eden)) (#bind bootstrap (#module foil-bootstrap))'
+                echo '(#bind tier (#module plangrm)) (Install tier:compileP6)'
+                echo '(define staged_library (bootstrap:build-library (Pin eden:start) ['
+                while IFS=$'\t' read -r name file owner; do
+                    if [[ $owner == stdlib/runtime ]]; then printf '"%s"\n' "$name"; fi
+                done <src/foil/modules.tsv
+                echo ']))'
+            } | "$wisp" --file-root "$work/src" snap root _ >>"$log" 2>&1
+        fi
+        "$wisp" --file-root "$work/src" snap root _ <"$root/x/eden-boot.rvr" >>"$log" 2>&1
+        if ! grep -qx '"EDEN-FOIL-READY"' "$log"; then
+            tail -60 "$log" >&2
+            exit 1
+        fi
+        mv snap "$cache/$key"
+    fi
+) 9>"$cache/build.lock" </dev/null
+cp -R --reflink=auto "$cache/$key" snap
+# Only the selection phase sees the checkout. The serving phase runs
+# the saved Foil continuation with its own disposable source tree.
+"$wisp" --file-mount "/source=$root/extras/mounts" --file-mount "/mounts=$work/src/mounts" snap root _ "$@" </dev/null
+# A different server can answer the probe on an occupied port. Require
+# our own HTTP foot to bind first, and reap its parked accept worker on exit.
+prompt=no
+check=no
+for option in "$@"; do
+    if [[ $option == --check ]]; then check=yes; fi
+    if [[ $option == --repl ]]; then prompt=yes; fi
+done
+if [[ $prompt == yes ]]; then
+    # Only a local console can opt into an external peer. Keep its grant
+    # outside the mount tree and the saved compiler image.
+    if [[ -n $peer ]]; then
+        cp -- "$peer" "$work/src/.eden-peer"
+    fi
+    # The prompt has no trailing newline. Let Wisp own the terminal directly
+    # and reap the local Helm after the output actor drains.
+    "$wisp" --file-root "$work/src" snap root _ <&0 &
+    child=$!
+    while [[ ! -f $work/src/.console-finished ]]; do
+        if ! kill -0 "$child" 2>/dev/null; then wait "$child"; exit 1; fi
+        sleep 0.1
+    done
+    exit 0
+fi
+exec 3< <(exec "$wisp" --file-root "$work/src" snap root _ 2>&1)
+child=$!
+listening=no
+probe=no
+timeout=(-t 180)
+while IFS= read -r "${timeout[@]}" line <&3; do
+    printf '%s\n' "$line"
+    case "$line" in
+        'bind/listen failed:'*) exit 1 ;;
+        '"HTTP foot listening"') listening=yes ;;
+        'Eden checks passed.') probe=yes ;;
+    esac
+    if [[ $listening == yes ]]; then
+        if [[ $check == no ]]; then
+            timeout=()
+        elif [[ $probe == yes ]]; then
+            exit 0
+        fi
+    fi
+done
+if [[ $check == no && $listening == yes ]]; then
+    wait "$child"
+    child=
+    exit 0
+fi
+echo 'Eden stopped or timed out before its HTTP foot was ready.' >&2
+exit 1

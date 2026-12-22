@@ -54,7 +54,6 @@ Run:
 ```sh
 extras/mounts/goo/bin/goo build
 extras/mounts/goo/bin/goo test-types  # real positive and negative compiler clients
-extras/mounts/goo/bin/goo test       # unit, type, and frozen parse regression suites
 extras/mounts/goo/bin/goo fmt --check
 ```
 

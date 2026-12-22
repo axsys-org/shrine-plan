@@ -1,0 +1,248 @@
+~~ next
+-* '/goo_app/materials
+-* '/goo_app/display
+-* '/goo_app/text_input
+-* '/geometry/scene
+-* '/goo_app/properties
+
+ + projection
+   + number
+     \ item=json key=str
+     ^ nat
+     > {json/num _ n=_} (goo_display/get item key) 0
+     | n
+   + text
+     \ item=json key=str
+     ^ str
+     | goo_display/text (goo_display/get item key)
+   + item
+     \ items=row[json] id=str
+     ^ json
+     % i=nat 0
+     ^ json
+     ? (eq items.len i) jnull
+     ? (eq (projection/text items.at(i) "id") id) items.at(i)
+     | _ i.inc
+   + packet
+     @ kind=nat label=str font=str size=nat w=nat h=nat radius=nat map=str first=nat end=nat
+   + project
+     \ item=json anchor=nat focus=nat
+     ^ projection/packet
+     = n (projection/number item)
+       text (projection/text item)
+       ink (eq (text "kind") "input")
+       label (text (? ink "value" "label"))
+       pos (\ at=nat (geom/px (goo_caret/endpoint (geom/sample at) (geom/sample label.len) (geom/sample 0))))
+       lo (? (lt anchor focus) anchor focus)
+       hi (? (lt anchor focus) focus anchor)
+     | projection/packet (? ink 2 1) label (text "font")
+       (n "size") (n "w") (n "h") (n "radius") (text "surfaceMap")
+       (? ink (pos lo) 0) (? ink (pos hi) 0)
+   ' One independent scope per attachment. The button owns playback, the
+   ' platform supplies elapsed microseconds, and only Foil advances phase.
+   + fields
+     ^ row[properties/field]
+     [(properties/field '/camera/yaw "yaw" 0)
+      (properties/field '/light/phase "phase" 0)
+      (properties/field '/geometry/source "sourceId" 0)
+      (properties/field '/pass/visible "visible" 1)
+      (properties/field '/effects/normals "normals" 0)]
+   + bindings
+     @ graph=properties/graph initial=derived/scope yaw=derived/port phase=derived/port
+       source=derived/port visible=derived/port normals=derived/port
+   + bind
+     \ ignored=nat
+     ^ maybe[projection/bindings]
+     < g=_ (properties/author projection/fields ['/base '/view '/preview] [(properties/consumer '/draw ['/preview '/view])])
+     < init=_ (properties/start g)
+     = port (\ key=path (derived/schema/resolve 1 key g.schema))
+     < yaw=_ (port '/camera/yaw)
+     < phase=_ (port '/light/phase)
+     < source=_ (port '/geometry/source)
+     < visible=_ (port '/pass/visible)
+     < normals=_ (port '/effects/normals)
+     | ./some (projection/bindings g init.scope yaw phase source visible normals)
+   + view
+     @ scope=derived/scope token=myth moving=bool anchor=nat
+   + change
+     \ k=projection/bindings v=projection/view cmd=str a=nat b=nat
+     ^ projection/view
+     = read (\ p=derived/port (derived/scope/read (properties/output k.graph 0 p.slot) v.scope).fall(0))
+       put
+         \ p=derived/port value=maybe[nat]
+         ^ projection/view
+         > {./some f=_} (properties/write k.graph v.scope p value) v
+         | v.set_scope f.scope
+       ' Toggle the underlying view value even when a preview masks it.
+       toggle
+         \ p=derived/port
+         = saved (derived/scope/read p v.scope).fall(k.graph.defaults.at(p.slot).fall(0))
+         | put p (./some (sub 1 saved))
+     ? (eq cmd "reset") (projection/view k.initial myth/new ./false 0)
+     ? (eq cmd "activate")
+       = token (goo_materials/update v.token cmd "lab/light" "")
+       | v.set_token(token).set_moving((goo_materials/restore token).moving)
+     ? (eq cmd "tick")
+       ? (not v.moving) v
+       | put k.phase (./some (mod (add (read k.phase) a) 6600000))
+     ? (eq cmd "anchor") v.set_anchor((read k.yaw))
+     ? (eq cmd "orbit")
+       = camera (scene/move (scene/view (read k.yaw) v.anchor 0) cmd a b)
+       | put k.yaw (./some camera.yaw)
+     ? (eq cmd "geometry") (toggle k.source)
+     ? (eq cmd "pass") (toggle k.visible)
+     ? (eq cmd "normals") (toggle k.normals)
+     ? (eq cmd "preview") (put k.normals.set_node(2) (? a (./some 1) ./none))
+     | v
+   + frame
+     @ items=row[projection/packet] words=row[nat] kind=nat visible=nat moving=nat
+   + result
+     @ state=maybe[projection/view] output=projection/frame
+   + step
+     \ k=projection/bindings old=maybe[projection/view] cmd=str width=nat a=nat b=nat c=nat
+     ^ projection/result
+     = v (projection/change k old.fall((projection/view k.initial myth/new ./false 0)) cmd a b)
+       words (properties/words k.graph v.scope 0)
+       layout (or (eq cmd "layout") (or (eq cmd "reset") (or (eq cmd "select") (eq cmd "activate"))))
+       items (? layout (goo_materials/items v.token 0 0 width 600) row[json]/empty)
+       at (projection/item items)
+       kind (? words.at(k.source.slot) 3 0)
+       solid (\ id=nat (projection/packet id "" "" 0 512 512 0 "pbr-steel" 0 0))
+       packets=row[projection/packet]
+         ? (not layout) row[projection/packet]/empty
+         [(solid kind) (projection/project (at "lab/light") 0 0) (projection/project (at "lab/word") a b) (solid 3)]
+     | projection/result (./some v) (projection/frame packets words kind words.at(k.visible.slot) (? v.moving 1 0))
+   + program
+     @ run={\ maybe[projection/view] str nat nat nat nat ^ projection/result}
+   + prepare
+     \ ignored=nat
+     ^ projection/program
+     = k (either/ok_val (maybe/ok_or "Invalid projection slots" (projection/bind 0)))
+     | projection/program (projection/step k)
+   + shader
+     ^ str
+     | str/join str/nl
+       ["#include <NoGraphicsAPI/shader.slang>"
+        "#include ""atlas_shared.h"""
+        "struct Letter { float4 bounds, bands; float2 origin; float size; uint first; };"
+        (properties/header projection/fields "View")
+        "struct Root {"
+        "    uint* triangles;"
+        "    Letter* letters;"
+        "    Finish* finish;"
+        "    PathBand* paths;"
+        "    uint kind, width, height, radius, first, end, hover, count;"
+        "    View view; uint pad[3];"
+        "};"
+        "GPU_ROOT(Root, root);"
+        "#include ""slug.slang"""
+        "struct Pixel { float4 pos:SV_Position; float3 normal:TEXCOORD0; float2 uv:TEXCOORD1; float2 local:TEXCOORD2; };"
+        "float scalar(uint offset) {"
+        "    uint i=offset/4;"
+        "    uint x=root.triangles[i];"
+        "    if(offset%4!=0) x=(x>>16)|(root.triangles[i+1]<<16);"
+        "    return asfloat(x);"
+        "}"
+        "float3 point(uint o) { return float3(scalar(o),scalar(o+4),scalar(o+8)); }"
+        "float3 orbit(float3 x) {"
+        "    float a=float(root.view.yaw)*.000001;"
+        "    return float3(dot(x.xy,float2(cos(a),sin(a))),-x.z,dot(x.xy,float2(-sin(a),cos(a))));"
+        "}"
+        "Pixel vertexMain(uint v:SV_VertexID) {"
+        "    Pixel o;"
+        "    if(root.kind==0) {"
+        "        uint t=84+50*(v/3);"
+        "        float3 p=point(t+12+12*(v%3));"
+        "        float3 q=orbit(p-float3(0,0,5.8))/6.45;"
+        "#ifdef LIVE_SCALE"
+        "        q.y*=LIVE_SCALE;"
+        "#endif"
+        "        o.pos=float4(q.xy,.5+.45*q.z,1);"
+        "        o.normal=orbit(point(t))*float3(1,1,-1);"
+        "        o.uv=p.xz*.25;"
+        "    } else {"
+        "        float2 p=float2((v==1||v==3||v==4)?1:0,(v==2||v==4||v==5)?1:0);"
+        "        o.pos=float4(p*2-1,.5,1);"
+        "        o.normal=float3(0,0,1);"
+        "        o.uv=p;"
+        "    }"
+        "    o.local=o.pos.xy*256; return o;"
+        "}"
+        "float4 fragmentMain(Pixel p):SV_Target {"
+        "    float2 xy=p.local;"
+        "    float3 n=normalize(p.normal);"
+        "    float2 uv=p.uv;"
+        "    float coverage=1;"
+        "    bool selected=false;"
+        "    if(root.kind==3) {"
+        "        float2 q=xy/209;"
+        "        if(dot(q,q)>1) discard;"
+        "        n=float3(q,sqrt(saturate(1-dot(q,q))));"
+        "        uv=n.xy*.7;"
+        "    }"
+        "    if(root.kind==1 || root.kind==2) {"
+        "        float2 stepPx=max(fwidth(xy),.0001);"
+        "        float glyph=0;"
+        "        for(uint i=0;i<root.count;++i) {"
+        "            Letter g=root.letters[i];"
+        "            if(any(xy<g.bounds.xy-stepPx)||any(xy>g.bounds.zw+stepPx)) continue;"
+        "            float2 pt=(xy-g.origin)*float2(1,-1)/g.size;"
+        "            float a=slugCoverage(g.first,g.bands,pt,g.size/stepPx);"
+        "            if(a>glyph) { glyph=a; selected=i>=root.first && i<root.end; }"
+        "        }"
+        "        if(root.kind==2) {"
+        "            if(glyph==0) discard;"
+        "            coverage=glyph;"
+        "        } else {"
+        "            float2 q=abs(xy)-float2(root.width,root.height)*.5+root.radius;"
+        "            float d=length(max(q,0))+min(max(q.x,q.y),0)-root.radius;"
+        "            if(d>0) discard;"
+        "            n=normalize(float3(xy*.0007+sign(xy)*saturate(q+5-root.radius)*.6,1));"
+        "            coverage=1-glyph;"
+        "        }"
+        "    }"
+        "    Texture2D<float4> tex=gpu_texture<Texture2D<float4>>(0);"
+        "    float2 st=clamp(frac(uv)*512,.5,511.5)/float2(768,1024);"
+        "    float3 base=pow(tex.SampleLevel(gpu_sampler(0),st,0).rgb,2.2);"
+        "    float4 map=tex.SampleLevel(gpu_sampler(0),st+float2(0,.5),0);"
+        "    float rough=clamp(root.finish->roughness*.001*(.65+map.z),.08,1);"
+        "    float metal=saturate(root.finish->metallic*.001);"
+        "    n=normalize(n+float3((map.xy-.5)*.38,0));"
+        "    float a=root.finish->azimuth*.001+root.view.phase*(6.283185/6600000.); float2 dir=float2(cos(a),sin(a));"
+        "    float3 v=normalize(float3(-xy/690,1)),l=normalize(float3(dot(dir,float2(-.4,.5)),dot(dir,float2(-.5,-.4)),1)),h=normalize(l+v);"
+        "    float nl=saturate(dot(n,l)),nv=max(.01,dot(n,v)),nh=saturate(dot(n,h));"
+        "    float a2=pow(rough,4),k=(rough+1)*(rough+1)/8;"
+        "    float d=a2/(3.141593*pow(max(.00001,nh*nh*(a2-1)+1),2));"
+        "    float3 f0=lerp(float3(.04,.04,.04),base,metal);"
+        "    float3 f=f0+(1-f0)*pow(1-saturate(dot(v,h)),5);"
+        "    float3 direct=nl*((1-metal)*(1-f)*base/3.141593+d*f*.25/(lerp(nl,1.,k)*lerp(nv,1.,k)));"
+        "    float band=dot(reflect(-v,n),float3(dot(dir,float2(.8,-.6)),dot(dir,float2(.6,.8)),0));"
+        "    float env=.15+1.8*exp(-pow((band+.26)/(.08+.4*rough),2))*(1-.68*rough);"
+        "    float3 color=direct+env*f0+.1*base;"
+        "    color*=root.finish->exposure*.001;"
+        "#ifdef LIVE_TINT"
+        "    color*=LIVE_TINT;"
+        "#endif"
+        "    color=pow(color/(1+color),1./2.2);"
+        "    if(root.view.normals!=0) color=n*.5+.5;"
+        "    if(root.hover!=0) color+=.09;"
+        "    if(selected) color=lerp(color,float3(.18,.64,1),.48);"
+        "    return float4(lerp(float3(.045,.052,.08),color,coverage),1);"
+        "}"
+        "Pixel captureVertex(uint v:SV_VertexID) {"
+        "    Pixel o=vertexMain(v); o.pos.xy=o.pos.xy*.78+float2(.125,.036); return o;"
+        "}"
+        "float4 chocolateMain(Pixel p):SV_Target {"
+        "    float3 base=fragmentMain(p).rgb;"
+        "    float3 n=normalize(p.normal);"
+        "    float rim=pow(1-saturate(abs(n.z)),3);"
+        "    float grain=.014*sin(91*p.uv.y+sin(77*p.uv.x));"
+        "    float3 cocoa=(base+grain)*float3(.81,.41,.27)+float3(.061,.016,.01);"
+        "    cocoa+=float3(1,.78,.45)*pow(saturate(base.r),5)+rim*float3(.35,.14,.058);"
+        "    return float4(root.view.normals!=0?base:cocoa,1);"
+        "}"
+        "struct Capture { float4 color:SV_Target0; float4 depth:SV_Target1; float4 normals:SV_Target2; };"
+        "Capture captureMain(Pixel p) {"
+        "    Capture o; o.color=chocolateMain(p); float3 n=normalize(p.normal);"
+        "    o.depth=float4(p.pos.zzz,1); o.normals=float4(.5+.5*n,1); return o;"
+        "}"]

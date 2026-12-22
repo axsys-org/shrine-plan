@@ -1,0 +1,1 @@
+../../shrine-ui/protocol.mjs

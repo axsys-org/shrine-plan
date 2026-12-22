@@ -1,0 +1,116 @@
+~~ next
+-* '/geometry/scene
+-* '/goo_app/shader
+
+ ' One pass can publish several attachments. Only publication uses names.
+ ' Parameter ports and sampled-image ports share derived's invalidation.
+ + passes
+   + pass
+     @ shader=nat outputs=row[path] images=row[path] parameters=row[path]
+   + effect
+     @ stage=passes/pass expression=str
+   + arms
+     \ effects=row[passes/effect]
+     ^ row[goo_shader/arm]
+     | effects.map(\ e=passes/effect (goo_shader/arm e.stage.shader e.expression))
+   + describe
+     \ p=passes/pass
+     ^ str
+     | str/join " " [(str/join " " p.outputs.map(path_show)) "<-" (str/join " " p.images.weld(p.parameters).map(path_show))]
+   + draw
+     @ shader=nat outputs=row[nat] images=row[nat] parameters=row[nat]
+   + binding
+     @ draw=passes/draw reads=list[derived/port] pipeline=nat
+   + graph
+     @ definition=derived/definition stages=row[passes/binding]
+   ' Derived already assigns inputs first, then each producer's attachments.
+   ' The device sees only the suffix. No second address table is needed.
+   + surface
+     \ d=derived/definition key=path
+     ^ maybe[nat]
+     < i=_ d.keys.offsets.get(key)
+     = n d.names.at(0).len
+     ? (lt i n) ./none
+     | ./some (sub i n)
+   + version
+     ' The mount owns the generation. A consumer can retain the attachment
+     ' across unrelated changes, just like any other scene resource.
+     \ g=passes/graph scope=derived/scope generation=nat key=path
+     ^ maybe[scene/version]
+     < port=_ (derived/definition/resolve g.definition key)
+     ? (not port.node) ./none
+     < stamp=_ (derived/scope/read port scope)
+     | ./some (scene/version key generation stamp)
+   + bind
+     \ inputs=row[path] stages=row[passes/pass]
+     ^ maybe[passes/graph]
+     | passes/link inputs stages (\ p=passes/pass (./some p.shader))
+   ' Several operations can share a live shader. Resolve each call against
+   ' exactly one pipeline at publication, independently of its wiring.
+   + resolve
+     \ pipelines=row[row[passes/pass]] p=passes/pass
+     ^ maybe[nat]
+     =   matches
+       \ spec=passes/pass
+       | and (eq p.shader spec.shader)
+         (and (eq p.outputs.len spec.outputs.len)
+           (and (eq p.images.len spec.images.len) (eq p.parameters.len spec.parameters.len)))
+     = hits (row/range 0 pipelines.len).filter(\ i=nat pipelines.at(i).any(matches))
+     ? (ne hits.len 1) ./none
+     | ./some hits.at(0)
+   + link
+     \ inputs=row[path] stages=row[passes/pass] resolve={\ passes/pass ^ maybe[nat]}
+     ^ maybe[passes/graph]
+     ? (not stages.len) ./none
+     = names stages.map(\ p=passes/pass p.outputs)
+     < d=_ (derived/definition/bind ([inputs].weld(names)))
+     % i=nat 0 base=nat 0 out=row[passes/binding] row[passes/binding]/empty
+     ^ maybe[passes/graph]
+     ? (eq i stages.len) (./some (passes/graph d out))
+     = p=passes/pass stages.at(i)
+       end (add base p.outputs.len)
+     ? (not p.outputs.len) ./none
+     < pipeline=_ (resolve p)
+     < images=_ p.images.stream.traverse_maybe((passes/surface d))
+     < args=_ p.parameters.stream.traverse_maybe(\ k=path d.keys.offsets.get(k))
+     = src=row[nat] images.row
+       params=row[nat] args.row
+     ? (or (row/any[nat] (\ j=nat (ge j base)) src) (row/any[nat] (\ j=nat (ge j inputs.len)) params)) ./none
+     = draw (passes/draw p.shader (row/range base end) src params)
+       images_in=row[derived/port] src.map(\ j=nat d.ports.at((add inputs.len j)))
+       reads images_in.weld(params.map(\ j=nat d.ports.at(j)))
+     | _ i.inc end out.snoc((passes/binding draw reads.stream pipeline))
+   + prepare
+     \ g=passes/graph scope=derived/scope values=row[nat]
+     ^ maybe[derived/frame[row[passes/draw]]]
+     | passes/refresh g scope values 0
+   + refresh
+     \ g=passes/graph scope=derived/scope values=row[nat] changed=nat
+     ^ maybe[derived/frame[row[passes/draw]]]
+     | passes/emit[passes/draw] g scope values changed
+     \ i=nat words=row[nat]
+     | g.stages.at(i).draw.set_parameters(words)
+   ' Consumers which keep the graph resident need only the stage index and
+   ' changed parameter block. Projection does not alter dependency tracking.
+   + emit
+     ! a
+     \ g=passes/graph scope=derived/scope values=row[nat] changed=nat project={\ nat row[nat] ^ a}
+     ^ maybe[derived/frame[row[a]]]
+     ? (ne values.len g.definition.names.at(0).len) ./none
+     = jobs derived/pending.put(0 ./publish((derived/present values)))
+       initial
+         ? (and scope.clock (not changed)) jobs
+         | (row/range 1 g.stages.len.inc).fold jobs
+         \ todo=_ id=nat
+         = dirty (get_bit g.stages.at(id.dec).pipeline changed)
+         ? (and scope.clock (not dirty)) todo
+         | todo.put(id ./invalidate)
+     | derived/run[row[a]] scope row[a]/empty initial
+     \ id=nat draws=row[a]
+     = b g.stages.at(id.dec)
+       d b.draw
+     | derived/watch[row[a]] b.reads
+     \ ignored=unit
+     = call (project id.dec d.parameters.map(\ j=nat values.at(j)))
+       revisions d.outputs.map(\ j=nat scope.clock.inc)
+     | ./done draws.snoc(call) (derived/present revisions)

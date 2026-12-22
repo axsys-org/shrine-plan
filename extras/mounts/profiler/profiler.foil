@@ -1,0 +1,323 @@
+~~ next
+-* '/stdlib/base
+
+ ' A recording contains measurements, observations and, on request,
+ ' numeric commands. Application states stay in the separate replay trial.
+ + profiler
+   + cost
+     @ runs=nat entries=nat bytes=nat ns=nat
+     + zero
+       ^ profiler/cost
+       | profiler/cost 0 0 0 0
+     + plus
+       \ a=profiler/cost b=profiler/cost
+       ^ profiler/cost
+       | profiler/cost (add a.runs b.runs) (add a.entries b.entries)
+         (add a.bytes b.bytes) (add a.ns b.ns)
+   + zone
+     ' One charge per computation, even when it published multiple slots.
+     @ outputs=row[str] changed=row[str] causes=row[str] cost=profiler/cost
+   + definition
+     @ symbol=str module=str line=nat column=nat
+   + property
+     @ name=str revision=nat reads=row[str] added=row[str] removed=row[str]
+       definition=maybe[profiler/definition]
+   + snapshot
+     ' Replay is opt-in. Strip numeric commands before exporting a view.
+     @ properties=row[profiler/property] action=row[nat]
+     + empty
+       ^ profiler/snapshot
+       | profiler/snapshot row[profiler/property]/empty row[nat]/empty
+   + sample
+     @ sequence=nat event=str total=profiler/cost zones=row[profiler/zone]
+       kept=row[str] geometry_bytes=nat index_bytes=nat pending=bool snapshot=profiler/snapshot
+   + property_at
+     \ item=profiler/sample key=str
+     ^ maybe[profiler/property]
+     = hits item.snapshot.properties.keep((\ p=profiler/property (eq p.name key)))
+     ? (eq hits.len 1) (./some hits.at(0)) ./none
+   + source
+     \ item=profiler/sample key=str
+     ^ maybe[profiler/definition]
+     < p=_ (profiler/property_at item key)
+     p.definition
+   + capture
+     @ entry=str pin=str counters=bool samples=row[profiler/sample]
+   + measurement
+     ! a
+     @ value=a sample=profiler/sample
+   + measure
+     ' Force just the supplied result. Close this thread's explicit Enki
+     ' zone on either outcome, before returning or rethrowing the failure.
+     ! a
+     \ label=str task={\ unit ^ a}
+     ^ profiler/measurement[a]
+     = ;zone (ZoneStart label)
+       ;begin (Now 0)
+       ;result (Try[unit a] task ./unit)
+       ;end (Now 0)
+     ; (ZoneEnd zone)
+     ? result
+       > {./err reason=_}
+         ; (Throw reason)
+         | profiler/measure[a] label task
+       > {./ok value=_}
+         = total (profiler/cost 1 0 0 (sub end begin))
+           item (profiler/zone [label] row[str]/empty row[str]/empty total)
+         | profiler/measurement[a] value (profiler/sample 1 label total [item] row[str]/empty 0 0 ./false profiler/snapshot/empty)
+   + record
+     ' Assign local sequence numbers only for explicitly timed Foil calls.
+     \ entry=str samples=row[profiler/sample]
+     ^ profiler/capture
+     | profiler/capture entry "" ./false ((row/range 0 samples.len).map
+       (\ i=nat samples.at(i).set_sequence(i.inc)))
+   + slot
+     @ node=nat name=str updated=bool causes=row[str] cost=profiler/cost
+   + group
+     ' Every derived port of a node carries the same aggregate charge.
+     ' Discard local node offsets after grouping this one transition.
+     \ slots=row[profiler/slot]
+     ^ row[profiler/zone]
+     = empty=mop[nat profiler/zone lt] (mop/empty)
+       grouped
+         | slots.fold empty
+         \ acc=mop[nat profiler/zone lt] s=profiler/slot
+         ? (not s.cost.runs) acc
+         = old acc.gut(s.node (profiler/zone row[str]/empty row[str]/empty s.causes s.cost))
+           changes=row[str] (? s.updated old.changed.snoc(s.name) old.changed)
+         | acc.put s.node old.set_outputs(old.outputs.snoc(s.name)).set_changed(changes)
+     | grouped.tap.map (\ pair=_ pair.val)
+   + accounted
+     \ item=profiler/sample
+     ^ profiler/cost
+     | item.zones.fold profiler/cost/zero
+     \ total=profiler/cost zone=profiler/zone
+     | profiler/cost/plus total zone.cost
+   + other
+     ' Host call time outside observed derived-evaluation intervals.
+     \ item=profiler/sample
+     ^ profiler/cost
+     = used (profiler/accounted item)
+       all item.total
+     | profiler/cost (sub all.runs used.runs) (sub all.entries used.entries)
+       (sub all.bytes used.bytes) (sub all.ns used.ns)
+   + stats
+     @ count=nat p50_ns=nat p95_ns=nat p99_ns=nat max_ns=nat
+       budget_ns=nat late=nat worst=nat total=profiler/cost outside=profiler/cost
+       retained=nat geometry_bytes=nat index_bytes=nat
+   + summary
+     \ log=profiler/capture hz=nat
+     ^ profiler/stats
+     = rows log.samples
+       budget (? hz (div 1000000000 hz) 0)
+       ns (\ item=profiler/sample item.total.ns)
+       sorted rows.map(ns).stream.sort_by(le).row
+       at (\ p=nat (? sorted.len sorted.at((div (mul sorted.len p).dec 100)) 0))
+       count rows.len
+       late rows.keep((\ item=_ (and (gt hz 0) (gt item.total.ns budget))))
+       maximum (at 100)
+       peak rows.keep((\ item=_ (eq item.total.ns maximum)))
+       sum (\ read={\ profiler/sample ^ nat} (row/fold[nat nat] 0 add rows.map(read)))
+       total (\ read={\ profiler/sample ^ profiler/cost} (row/fold[profiler/cost profiler/cost] profiler/cost/zero profiler/cost/plus rows.map(read)))
+     | profiler/stats count (at 50) (at 95) (at 99) maximum budget late.len
+       (? count peak.at(0).sequence 0) (total (\ item=_ item.total)) (total profiler/other)
+       (sum (\ item=_ item.kept.len)) (sum (\ item=_ item.geometry_bytes)) (sum (\ item=_ item.index_bytes))
+   + focus
+     \ name=str log=profiler/capture
+     ^ profiler/capture
+     | log.set_samples(log.samples.keep((\ s=_ eq(s.event name))))
+   + hotspot
+     @ outputs=row[str] cost=profiler/cost
+   + hotspots
+     ' Local node offsets can change between publications. Group by the
+     ' declared output paths and never sum shared outputs individually.
+     \ log=profiler/capture
+     ^ row[profiler/hotspot]
+     = empty=mop[nat profiler/hotspot lt] (mop/empty)
+       table
+         | log.samples.fold empty
+         \ acc=mop[nat profiler/hotspot lt] item=profiler/sample
+         | item.zones.fold acc
+         \ t=mop[nat profiler/hotspot lt] z=profiler/zone
+         = segment (\ s=str (str/cat_all [s.len.show "/" s]))
+           key (str/cat_all z.outputs.map(segment)).to_atom
+           old t.gut(key (profiler/hotspot z.outputs profiler/cost/zero))
+         | t.put key old.set_cost((profiler/cost/plus old.cost z.cost))
+       rows table.tap.map((\ pair=_ pair.val))
+       heavier (\ a=profiler/hotspot b=profiler/hotspot (ge a.cost.ns b.cost.ns))
+     | rows.stream.sort_by(heavier).row
+   + why
+     \ item=profiler/sample name=str
+     ^ maybe[profiler/zone]
+     = hits item.zones.keep((\ z=profiler/zone (row/has[str] name z.outputs)))
+     ? hits.len (./some hits.at(0)) ./none
+   + limits
+     @ ns=nat bytes=nat geometry=nat
+   + allocations
+     \ item=profiler/sample key=str
+     ^ maybe[nat]
+     < p=_ (profiler/property_at item key)
+     ? (row/has[str] key item.kept) (./some 0)
+     < z=_ (profiler/why item key)
+     | ./some z.cost.bytes
+   + rule
+     ' Empty target measures the enclosing call. Empty event matches all.
+     @ target=str event=str maximum=profiler/limits keep=row[str] timing_only=bool
+   + budget
+     \ target=path maximum=profiler/limits
+     ^ profiler/rule
+     | profiler/rule (? target.len (path_show target) "") "" maximum row[str]/empty ./false
+   + timing
+     \ ns=nat
+     ^ profiler/rule
+     | profiler/rule "" "" (profiler/limits ns 0 0) row[str]/empty ./true
+   + violation
+     @ sequence=nat event=str slot=str metric=str actual=nat limit=nat causes=row[str]
+   + verdict
+     @ entry=str pin=str rule=profiler/rule checked=nat failures=row[profiler/violation]
+     + passed
+       \ v=profiler/verdict
+       ^ bool
+       | and (gt v.checked 0) (eq v.failures.len 0)
+   + check
+     ' Cost belongs to a producer. Uploads are charged once to the event
+     ' as a whole, never attributed speculatively to individual ports.
+     \ log=profiler/capture rule=profiler/rule
+     ^ profiler/verdict
+     = rows (? rule.event.len (profiler/focus rule.event log).samples log.samples)
+       name rule.target
+       limit rule.maximum
+       missing (profiler/violation 0 rule.event name "no samples" 0 1 row[str]/empty)
+       examine
+         \ item=profiler/sample
+         ^ row[profiler/violation]
+         = zone (profiler/why item name)
+           held (row/has[str] name item.kept)
+           unit_cost zone.fall((profiler/zone row[str]/empty row[str]/empty row[str]/empty profiler/cost/zero))
+           cost (? name.len unit_cost.cost item.total)
+           fail
+             \ slot=str metric=str value=nat max=nat
+             = why (profiler/why item slot)
+             > {./some producer=_} why
+               | profiler/violation item.sequence item.event slot metric value max row[str]/empty
+             | profiler/violation item.sequence item.event slot metric value max producer.causes
+           over
+             \ metric=str value=nat max=nat
+             ^ row[profiler/violation]
+             ? (gt value max) [(fail name metric value max)]
+             row[profiler/violation]/empty
+           kept
+             | rule.keep.keep
+             \ key=str
+             | or (not (row/has[str] key item.kept)) (profiler/why item key).is_some
+           lost kept.map((\ key=str (fail key "retention" 0 1)))
+           times=row[profiler/violation]
+             ? (and (gt name.len 0) (not (or zone.is_some held))) [(fail name "unknown computation" 0 1)]
+             | over "ns" cost.ns limit.ns
+           computed times.weld(lost)
+         ? rule.timing_only computed
+         ? (not log.counters) computed.snoc((fail name "counters unavailable" 0 1))
+         = result computed.weld((over "bytes" cost.bytes limit.bytes))
+         ? item.pending result.snoc((fail "" "upload pending" 1 0))
+         ? (le item.geometry_bytes limit.geometry) result
+         | result.snoc (fail "" "geometry bytes" item.geometry_bytes limit.geometry)
+       errors=row[profiler/violation] (? rows.len (row/bind[profiler/sample profiler/violation] examine rows) [missing])
+     | profiler/verdict log.entry log.pin rule rows.len errors
+   + difference
+     @ before=profiler/stats after=profiler/stats same_pin=bool
+       ns_saved=nat ns_added=nat
+   + compare
+     ' The caller can compare different versions of the same entry.
+     \ before=profiler/capture after=profiler/capture hz=nat
+     ^ maybe[profiler/difference]
+     ? (not (and (eq before.entry after.entry) (eq before.counters after.counters))) ./none
+     ? (or (eq before.samples.len 0) (eq after.samples.len 0)) ./none
+     = a (profiler/summary before hz)
+       b (profiler/summary after hz)
+       known (and (gt before.pin.len 0) (eq before.pin after.pin))
+     | ./some (profiler/difference a b known (sub a.p95_ns b.p95_ns) (sub b.p95_ns a.p95_ns))
+   + bars
+     ' Scale to the peak within this capture. Mark every late sample.
+     \ log=profiler/capture hz=nat stats=profiler/stats
+     ^ str
+     = axis=row[str] ["." ":" "-" "=" "+" "*" "#" "%"]
+       bar
+         \ item=profiler/sample
+         ^ str
+         ? (and (gt hz 0) (gt item.total.ns stats.budget_ns)) "!"
+         = at (? stats.max_ns (div (mul item.total.ns axis.len.dec) stats.max_ns) 0)
+         axis.at(at)
+     | str/cat_all log.samples.map(bar)
+   + timeline
+     \ log=profiler/capture hz=nat
+     ^ str
+     | profiler/bars log hz (profiler/summary log hz)
+   + report
+     \ log=profiler/capture hz=nat
+     ^ row[str]
+     = summary (profiler/summary log hz)
+       us (\ ns=nat (nat/show (div (add ns 500) 1000)).cat(" us"))
+       limit=str (? hz (str/cat_all ["   " summary.late.show " late at " hz.show " Hz"]) "")
+       header (str/cat_all [log.entry "   " summary.count.show " samples" limit])
+       times (str/cat_all ["p50  " (us summary.p50_ns) "    p95  " (us summary.p95_ns)
+         "    p99  " (us summary.p99_ns) "    max  " (us summary.max_ns) "  #" summary.worst.show])
+       counters (str/cat_all [summary.total.entries.show " entries   " summary.total.bytes.show
+         " B allocated   " summary.retained.show " retained slots"])
+       base=row[str] [header (profiler/bars log hz summary) times]
+       rows=row[str] (? log.counters base.snoc(counters) base)
+       line
+         \ h=profiler/hotspot
+         | str/cat_all [(us h.cost.ns) "   " h.cost.runs.show "x   " (str/join " + " h.outputs)]
+     | rows.weld((profiler/hotspots log).map(line)).snoc((us summary.outside.ns).cat("   outside zones"))
+   + bench
+     ' Each call receives a distinct index. Exclude warmup and fully
+     ' evaluate each sample before advancing to the next index.
+     ! a
+     \ label=str warmup=nat count=nat run={\ nat ^ a}
+     ^ profiler/capture
+     % i=nat 0 out=list[profiler/sample] ./nil
+     ^ profiler/capture
+     ? (ge i (add warmup count)) (profiler/record label out.row.rev)
+     = call (\ ignored=unit (run i))
+       item (profiler/measure[a] label call).sample
+       ;ready (DeepSeq[profiler/sample] item item)
+     | _ i.inc (? (lt i warmup) out out.cons(ready))
+   + step
+     ! s a
+     @ state=s value=a
+   + trial
+     ' Only an explicit replay keeps application state. It never enters
+     ' the recorder, a published capture or a display pin.
+     ! s a
+     @ log=profiler/capture frames=row[profiler/step[s a]]
+   + replay
+     ! s e a
+     \ name=str kernel=pin[{\ s e ^ maybe[profiler/step[s a]]}] initial=s inputs=row[e]
+     ^ maybe[profiler/trial[s a]]
+     ? (or (not inputs.len) (gt inputs.len 32)) ./none
+     ; (DeepSeq[nat] initial 0)
+     ; (DeepSeq[nat] inputs 0)
+     = ;id (bar/to_hex (PinHash kernel))
+       run (unpin kernel)
+     % i=nat 0 last=s initial frames=list[profiler/step[s a]] ./nil samples=list[profiler/sample] ./nil
+     ^ maybe[profiler/trial[s a]]
+     ? (eq i inputs.len)
+       = log (profiler/record name samples.row.rev)
+       | ./some (profiler/trial[s a] log.set_pin(id) frames.row.rev)
+     = ;next (profiler/measure[maybe[profiler/step[s a]]] name (\ ignored=unit (run last inputs.at(i))))
+     < frame=_ next.value
+     | _ i.inc frame.state frames.cons(frame) samples.cons(next.sample)
+   + comparison
+     @ before=profiler/capture after=profiler/capture changed=row[nat]
+   + versus
+     ' Compare the observable result at every step, including intermediate
+     ' differences that disappear before the final frame.
+     ! s e a
+     \ name=str left=pin[{\ s e ^ maybe[profiler/step[s a]]}]
+       right=pin[{\ s e ^ maybe[profiler/step[s a]]}] initial=s inputs=row[e]
+     ^ maybe[profiler/comparison]
+     < old=_ (profiler/replay[s e a] name left initial inputs)
+     < new=_ (profiler/replay[s e a] name right initial inputs)
+     = diff (\ i=nat (not (equal[a] old.frames.at(i).value new.frames.at(i).value)))
+       changed (row/range 0 inputs.len).keep(diff)
+     | ./some (profiler/comparison old.log new.log changed.map((\ i=nat i.inc)))

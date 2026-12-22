@@ -1,0 +1,1 @@
+../../shrine-ui/web/shrine-client.mjs

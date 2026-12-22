@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Build a plain static site. Browser Wisp evaluates the same Foil pin as native.
+set -euo pipefail
+if (( $# < 1 || $# > 2 )); then echo 'Usage: build-gallery OUTPUT_DIRECTORY [NATIVE_PACKAGE]' >&2; exit 2; fi
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+goo=$(cd -- "$here/.." && pwd)
+renderer=${NOGRAPHICSAPI_ROOT:-$("$goo/host/renderer")}
+export NOGRAPHICSAPI_ROOT="$renderer"
+out=$1
+mkdir -p -- "$out/font" "$out/wasm" "$out/image"
+
+"$here/enki-build.sh" "$out/wasm" "${@:2}"
+text=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure \
+    --file "$here/text.nix" --argstr api "$(realpath "$out/wasm/text-api.h")" --argstr renderer "$(realpath "$renderer/examples/goo_atlas/shrine")")
+install -m644 "$text/text.wasm" "$out/wasm/"
+install -m644 "$text/fallback/"* "$out/font/"
+mkdir -p "$out/licenses"
+install -m644 "$text/licenses/"* "$renderer/examples/goo_atlas/LICENSE-SLUG" "$out/licenses/"
+"$goo/webgpu/build-shaders" "$out"
+install -m 644 "$goo/webgpu/"{client.js,paint.js,atlas.js,gl.js,index.html} "$out/"
+# Index this build's inputs. An incremental build can leave old textures in the output.
+images=("$goo/gallery/"*.rgba "$goo/gallery/images/"*.rgba)
+if [[ -n ${PETAFAB_MATERIAL_DIR:-} ]]; then
+    images+=("$PETAFAB_MATERIAL_DIR"/pbr-*.rgba)
+fi
+# Never publish a local sculpt implicitly. Only copy the explicitly selected pack.
+if [[ -n ${PETAFAB_WEB_MODEL:-} ]]; then
+    [[ $PETAFAB_WEB_MODEL == *.mesh ]] || { echo "Expected PETAFAB_WEB_MODEL to be a .mesh file" >&2; exit 2; }
+    images+=("$PETAFAB_WEB_MODEL")
+fi
+"$goo/host/package-assets" --gallery "$out" "${images[@]}"
+printf '%s\n' "${images[@]##*/}" | jq -Rs 'split("\n") | map(select(length>0) | rtrimstr(".rgba")) | sort' > "$out/image/catalog.json"
+# The shared atlas requests these named bundled faces, including RTL and italics.
+for font in "$goo/../explorer"/goo-*.ttf; do
+    install -m 644 "$font" "$out/font/"
+done
+install -m 644 "$goo/fonts/"{Inter,RobotoMono}-OFL.txt "$out/font/"
+install -m 644 "$here/prepared-scene.mjs" "$here/browser-scene.mjs" "$here/gallery-worker.mjs" "$out/wasm/"

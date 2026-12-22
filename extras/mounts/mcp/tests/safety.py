@@ -41,31 +41,27 @@ def check(base, node, timeout):
     inlined = sum(len(list(walk(v))) for e in log['events'] for v in (e.get('with') or {}).values())
     expect('3 history after 0 with x over the boot events answers under the cap, no event (took %.0f ms; the bar is 100)' % ms, (len(log['events']) <= 40, inlined <= 40 * 500, epoch() - e0), (True, True, 0))
     expect('3 under 100 ms', ms < 100, True) if os.environ.get('SAFETY_STRICT') else print('3 boot page: %.0f ms (bar 100 ms)' % ms, flush=True)
-    expect('3 boot events are system and hidden by default: the page is empty', log['events'], [])
+    # x/eden announces the world via mcp/write after the system boots.
+    world = '/' + node + '/agent/launcher/world'
+    expect('3 default history contains only the launcher receipt',
+           [(event['who'], list(event['with'])) for event in log['events']], [('launcher', [world])])
     everyone, ms_all = rpc('history', after=0, limit=40, who='all', **{'with': 'x'})
     boot = everyone['structuredContent']['events']
-    expect('3 asked for all, the boot events come back as who: system with no records inlined, under the cap', (len(boot) > 0, sorted(set(e['who'] for e in boot)), all(e['with'] is None for e in boot), ms_all < 1000), (True, ['system'], True, True))
+    system = [event for event in boot if event['who'] == 'system']
+    expect('3 all history includes system events without inlining their records',
+           (bool(system), all(event['with'] is None for event in system), ms_all < 1000), (True, True, True))
+    expect('3 all history preserves the launcher receipt',
+           [event for event in boot if event['who'] != 'system'], log['events'])
     sizes = [len(json.dumps(e)) for e in log['events']]
     expect('3 no event carries a compiled law inline', max(sizes, default=0) < 200000, True)
 
-    # 1. a law record reads as references, never its text
-    weft, _ = rpc('read', path='/' + node + '/weft', care='y', limit=100)
-    law = None
-    for module in weft['structuredContent']['children']:        # a published module's compiled content, or a law at /weft/<module>/<len>/<name>
-        sub, _ = rpc('read', path=module['path'], care='z', limit=200)
-        if 'structuredContent' not in sub:
-            continue
-        for v in walk(sub['structuredContent']):
-            if any(isinstance(x, dict) and x.get('type') == 'code' for x in (v.get('properties') or {}).values()):
-                law = v['path']; break
-        if law:
-            break
-    assert law, 'no compiled module or law found under /weft'
-    law, ms = rpc('read', path=law, care='x')
-    props = law['structuredContent']['properties']
-    forms = [v for v in props.values() if isinstance(v, dict)]
-    expect('1 a published module or law record answers in milliseconds', ms < 100, True)
-    expect('1 its compiled value is a reference form, not text', (len(forms) >= 1, all(set(f) == {'type', 'size', 'reference'} for f in forms), all(f['type'] == 'code' for f in forms), all(f['reference'] == law['structuredContent']['reference'] for f in forms)), (True, True, True, True))
+    # 1. /weft/stdlib stores formula names. The node publishes compiled services here.
+    services, ms = rpc('read', path='/' + node + '/compiler/services', care='x')
+    record = services['structuredContent']
+    props = record['properties']
+    expect('1 the compiler services record answers in milliseconds', ms < 100, True)
+    expect('1 compiled services are represented by a pinned code reference',
+           props['/sys/content'], {'type': 'code', 'size': 0, 'reference': record['reference']})
     expect('1 no rendered value is longer than 8 KB', max([len(v) for v in props.values() if isinstance(v, str)], default=0) <= 8192, True)
 
     # 2. a 9 KB text reads as a reference form; an 8 KB one inlines

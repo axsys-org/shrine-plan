@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# One temporary headless Sway and an independent bus. No desktop sockets.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p "${1:?Usage: bench-wayland RESULTS}"
+export GPU=${GPU:-vulkan} HZ=${HZ:-240}
+export WAYLAND_TRACE_DIR=$(realpath "$1")
+: "${WLR_LIBRARY:?Set WLR_LIBRARY to the paced build of libwlroots-0.20.so}"
+lib=$(realpath "$WLR_LIBRARY")
+sha256sum "$lib" > "$WAYLAND_TRACE_DIR/wlroots.sha256"
+seat=$(mktemp -d /dev/shm/peta-wl.XXXXXXXX)
+pid=
+cleanup(){
+    if [[ -n $pid ]]; then kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; fi
+    rm -rf -- "$seat"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK WAYLAND_DEBUG SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR=$seat
+export XDG_CURRENT_DESKTOP=sway
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1
+export WLR_RENDERER=pixman
+# Native tiled windows may be cropped and offset within their client buffers.
+if [[ ${WINDOW_RESIZE:-0} == 1 ]]; then export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1; fi
+cc -shared -fPIC -O2 -Wall -Wextra -Werror "$here/bench-wayland-output.c" \
+    $(pkg-config --cflags --libs wlroots-0.20 wayland-server pixman-1) -o "$WAYLAND_TRACE_DIR/read.so"
+install -m700 "$(command -v sway)" "$WAYLAND_TRACE_DIR/sway"
+cat > "$seat/config" <<'CONF'
+xwayland disable
+output HEADLESS-1 mode --custom 1366x920@240Hz scale 1
+default_border none
+default_floating_border none
+for_window [app_id=".*"] fullscreen enable
+seat * hide_cursor 50
+CONF
+PETAFAB_PROTOCOL_TRACE="$WAYLAND_TRACE_DIR/protocol.log" \
+PETAFAB_COMPOSITOR_TRACE="$WAYLAND_TRACE_DIR/output.csv" \
+LD_PRELOAD="$WAYLAND_TRACE_DIR/read.so" LD_LIBRARY_PATH="$(dirname "$lib")" \
+"$WAYLAND_TRACE_DIR/sway" -d -c "$seat/config" >"$WAYLAND_TRACE_DIR/sway.log" 2>&1 &
+pid=$!
+for ((i=0;i<200;i++)); do
+    ipc=("$seat"/sway-ipc*.sock)
+    wl=("$seat"/wayland-?)
+    if [[ -S ${wl[0]} && -S ${ipc[0]} ]];then break;fi
+    if ! kill -0 "$pid" 2>/dev/null;then cat "$WAYLAND_TRACE_DIR/sway.log" >&2;exit 1;fi
+    sleep 0.05
+done
+[[ -S ${wl[0]} && -S ${ipc[0]} ]]
+export SWAYSOCK=${ipc[0]} WAYLAND_DISPLAY=${wl[0]##*/}
+grep -Fq "$lib" /proc/"$pid"/maps
+swaymsg -rt get_outputs >"$WAYLAND_TRACE_DIR/outputs.json"
+node -e 'const o=require(process.argv[1]);if(o.length!==1 ||o[0].name!=="HEADLESS-1"||o[0].current_mode.refresh!==240000)process.exit(1)' "$WAYLAND_TRACE_DIR/outputs.json"
+export TRACE_FILE="$WAYLAND_TRACE_DIR/requests.json"
+cat > "$seat/bus.conf" <<'BUS'
+<busconfig><type>session</type><listen>unix:tmpdir=/dev/shm</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy>
+</busconfig>
+BUS
+dbus-run-session --config-file="$seat/bus.conf" -- node "$here/bench-resize.mjs" | tee "$WAYLAND_TRACE_DIR/browser.log"
+node "$here/report-wayland.mjs" "$WAYLAND_TRACE_DIR"

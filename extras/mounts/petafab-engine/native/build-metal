@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Cross-build an ARM64 stage with Tomacco's Darwin SDK on Linux.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+goo=$here/../../goo
+gpu=$("$goo/host/renderer")
+enki=${ENKI_ROOT:-$(nix --extra-experimental-features 'nix-command flakes' eval --raw --impure -f "$here/../../../../nix/enki.nix" src)}
+enki=$(realpath "$enki")
+base=${DARWIN_SDK:-$HOME/.config/swiftpm/swift-sdks/darwin.artifactbundle}
+case ${1:-} in
+  gallery-device) platform=iPhoneOS; target=arm64-apple-ios27.0; os=ios; shift; set -- gallery "$@" ;;
+  sim|app|gallery|bench-sim) platform=iPhoneSimulator; target=arm64-apple-ios27.0-simulator; os=ios-simulator ;;
+  mac|bench-mac) platform=MacOSX; target=arm64-apple-macos27.0; os=macos ;;
+  *) echo "Usage: build-metal sim|mac OUTPUT or build-metal app OUTPUT SITE or build-metal gallery|gallery-device|bench-sim|bench-mac OUTPUT GOO_PACKAGE [ASSET.mesh|MAP.rgba ...]" >&2; exit 2 ;;
+esac
+sdk=$base/Developer/Platforms/$platform.platform/Developer/SDKs/$platform.sdk
+mkdir -p "$2"
+out=$(realpath "$2")
+driver=metal.mm; exe=mount; frameworks=()
+if [[ $1 == app || $1 == gallery ]]; then
+    site=$(realpath "${3:?Supply a native site directory}")
+    driver=uikit.mm
+    frameworks=(-framework UIKit -framework MetalKit -framework QuartzCore)
+    if [[ $1 == gallery ]]; then
+        out=$out/Goobase.app; exe=Goobase
+        "$goo/host/package-assets" "$out" "${@:4}"
+        "$goo/host/package-assets" --gallery "$out" "$site"/image/*.rgba
+        sed "s/>Mondo</>Goobase</g;s/org.axsys.mondo/org.axsys.goobase/;s/iPhoneSimulator/$platform/" "$here/Info.plist" > "$out/Info.plist"
+        install -m644 "$site/gallery.p6" "$out/"
+        # The gallery supplies the Goo faces. The Type package supplies
+        # a full replacement font and the CJK fallback.
+        fonts=${PETAFAB_FONTS:-$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+            --impure -f "$here/../../petafab-type/fonts.nix")}
+        dest=$out/assets/type
+        mkdir -p "$dest"
+        FOIL_MOUNT=petafab-goo FOIL_STAGE=1 "$goo/host/export-pin" "$out/site.pin.json" petafab_goo/fonts goo_typeset/program
+        install -m644 "$site"/font/{*.ttf,*-OFL.txt} "$fonts"/assets/type/{RobotoMono.ttf,noto-sans-jp.ttf,noto-sans-jp-OFL.txt} "$dest/"
+    else
+        out=$out/Mondo.app; exe=Mondo
+        mkdir -p "$out/site/assets"
+        install -m644 "$here/Info.plist" "$out/"
+        install -m644 "$site/site.pin.json" "$out/site/"
+        install -m644 "$site/assets/paths.json" "$out/site/assets/"
+        "$here/../../petafab-type/copy-fonts" "$site" "$out/site"
+    fi
+fi
+if [[ $1 == bench-* ]]; then
+    site=$(realpath "${3:?Supply a native gallery package}")
+    driver=gallery-bench.mm; exe=gallery-bench
+fi
+build=$(mktemp -d)
+trap 'rm -rf -- "$build"' EXIT
+cd "$build"
+ln -s "${JSON_INCLUDE:-/usr/include}/nlohmann" nlohmann
+flags=(-target "$target" -isysroot "$sdk" -O2 -DNDEBUG)
+# ENKI_WASM selects Enki's freestanding C evaluator. Omit both JS host
+# modules. Use the ordinary C session ABI and the bounded bundle store.
+cc=(clang "${flags[@]}" -std=gnu2x -DENKI_WASM -DGOO_NATIVE_SESSION
+    -I"$enki/pkg/axsys/include" -I"$enki/pkg/plan/include" -I"$enki/pkg/plan/src")
+if [[ $os == ios-simulator ]]; then
+    # An x86Sim memcpy thunk receives the address on x86, where ARM's
+    # top-byte-ignore does not apply. Use pl_ptr's canonical address path.
+    printf '%s\n' '#include <axsys/util.h>' '#undef AX_USE_TBI' '#define AX_USE_TBI 0' > sim.h
+    cc+=(-include sim.h)
+fi
+if [[ -z ${ENKI_GENERATED:-} ]]; then
+    make -C "$enki" BUILD_DIR="$build" "$build/generated/plangrm_passes.inc" "$build/generated/plangrm_version.h"
+    ENKI_GENERATED=$build/generated
+fi
+cc+=(-I"$ENKI_GENERATED")
+sources=()
+for src in "$enki"/pkg/{axsys,plan}/src/*.c; do
+    case ${src##*/} in
+        profile.c|nat.c|rplan.c|host_native.c|host_wasm.c|store_silo.c|store_silo_wasm.c|store.c) continue ;;
+    esac
+    sources+=("$src")
+done
+printf '%s\0' "${sources[@]}" | xargs -0 -P4 -n1 "${cc[@]}" -c
+"${cc[@]}" -include "$goo/wasm/store-capacity.h" '-DPL_STORE_REGION_BYTES=goobase_store_capacity()' -c "$enki/pkg/plan/src/store.c"
+"${cc[@]}" -include "$goo/wasm/enki-session.c" -c "$goo/host/plan.c"
+atlas=$gpu/examples/goo_atlas
+FOIL_MOUNT=petafab-type GOO_EMBED=1 "$goo/host/export-pin" "$build/breaker.h" petafab_type/line_breaks line_breaks/local --kernel
+includes=(-I"$gpu/include" -I"$gpu/utility/include")
+if [[ $1 == gallery || $1 == bench-* ]]; then
+    "${SLANGC:-slangc}" "$here/coverage.slang" -I"$atlas" -target metal -entry coverageMain -stage compute \
+        -DPETAFAB_WEBGPU -fvk-use-c-layout -matrix-layout-row-major "${includes[@]}" -o "$out/coverage.metal"
+    FOIL_MOUNT=petafab-engine GOO_EMBED=1 "$goo/host/export-pin" "$build/gesture.h" petafab_engine/gesture_input gesture_input/local --kernel
+    kernels=${GOO_GEOMETRY:-$build}
+    if [[ -z ${GOO_GEOMETRY:-} ]]; then
+        FOIL_MOUNT=geometry FOIL_LAYOUT=1 GOO_EMBED=1 "$goo/host/export-pin" "$build/local.h" geometry/viewport viewport/local --kernel
+    fi
+    sculpt=$goo/host/sculpt
+    "${SLANGC:-slangc}" "$sculpt/indexed.slang" -entry indexedFrame -target cpp -matrix-layout-row-major \
+        -I"$gpu/utility/include" -I"$kernels" -o indexed.cpp
+    clang++ "${flags[@]}" -std=c++20 -c indexed.cpp
+    FOIL_MOUNT=geometry FOIL_SLANG="$build/stl.slang" GOO_EMBED=1 "$goo/host/export-pin" "$build/stl.h" geometry/stl stl/prepare --kernel
+    mkdir -p "$out/mesh" "$out/model"
+    for stage in vertex fragment; do
+        "${SLANGC:-slangc}" "$sculpt/terrain.slang" -target metal -entry "${stage}Main" -stage "$stage" \
+            -DGOO_INDEXED -DNOGRAPHICSAPI_METAL -fvk-use-c-layout -matrix-layout-row-major "${includes[@]}" -o "$out/mesh/$stage.metal"
+        "${SLANGC:-slangc}" "$build/stl.slang" -target metal -entry "${stage}Main" -stage "$stage" \
+            -DGOO_MODEL -DNOGRAPHICSAPI_METAL -fvk-use-c-layout -matrix-layout-row-major -I"$atlas/shrine" "${includes[@]}" -o "$out/model/$stage.metal"
+    done
+    flags+=(-I"$kernels" -I"$site" -DGOO_GALLERY_ROOT="\"$(cat "$site/gallery.p6.root")\"")
+fi
+clang++ "${flags[@]}" -std=c++20 -fobjc-arc -I. -I"$atlas" "${includes[@]}" \
+    -isystem "${FREETYPE_INCLUDE:-/usr/include/freetype2}" -c "$here/$driver" "$gpu/utility/src/bump_allocator.cpp"
+"$base/toolset/bin/ld64.lld" -arch arm64 -platform_version "$os" 27.0 27.3 -syslibroot "$sdk" \
+    -framework Metal -framework Foundation -framework CoreFoundation -framework IOSurface -framework CoreText -framework CoreGraphics \
+    -lc++ -lSystem -lobjc "${frameworks[@]}" -dead_strip -o "$out/$exe" ./*.o
+for stage in vertex fragment; do
+    source="$atlas/atlas.slang"
+    if [[ $stage == fragment && ( $1 == gallery || $1 == bench-* ) ]]; then
+        source="$site/paints.slang"
+    fi
+    "${SLANGC:-slangc}" "$source" -I"$atlas" -target metal -entry "${stage}Main" -stage "$stage" \
+        -DPETAFAB_WEBGPU -fvk-use-c-layout -matrix-layout-row-major "${includes[@]}" -o "$out/$stage.metal"
+done
+install -m644 "$atlas/LICENSE-SLUG" "$out/"

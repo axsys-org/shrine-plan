@@ -337,16 +337,19 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
       scope.querySelector("button").click();
     }, stale);
     const rejected = await responsePromise;
-    assert((await rejected.json()).error);
+    assert.equal(rejected.status(), 409);
+    assert.equal((await rejected.json()).error, "Invalid or stale routing proposal");
     await routed();
     assert.deepEqual((await scene()).connections, arranged.connections);
     checks.push(
       "server rejects stale routing basis without replacing the successful scene",
     );
     await page.locator('[data-workspace="library"]').click();
-    await page
-      .getByRole("checkbox", { name: "Show role cards", exact: true })
-      .press("Space");
+    // Routing and visibility are independently admitted native forms. A
+    // keyboard press on a disabled checkbox would silently do nothing.
+    const roleToggle = page.getByRole("checkbox", { name: "Show role cards", exact: true });
+    await engines.expect(roleToggle).toBeEnabled({ timeout: 60000 });
+    await roleToggle.press("Space");
     await page.waitForFunction(
       () =>
         document.querySelector("goo-patch").installedScene.nodes.length === 3,
@@ -355,9 +358,8 @@ for (const name of (process.env.BROWSERS || "chromium,firefox,webkit").split(
     const filtered = await scene();
     checkRoutes(filtered);
     assert(!filtered.nodes.some((n) => n.key === "2"));
-    await page
-      .getByRole("checkbox", { name: "Show role cards", exact: true })
-      .press("Space");
+    await engines.expect(roleToggle).toBeEnabled({ timeout: 60000 });
+    await roleToggle.press("Space");
     await page.waitForFunction(
       () =>
         document.querySelector("goo-patch").installedScene.nodes.length === 4,

@@ -168,11 +168,23 @@
    + role_fields
      \ context=:/context stack=list[path] role=path span=rex/source_span
      ^ either[grove/error list[goo/field]]
-     = err (goo/fail[list[goo/field]] span)
-     ? stack.has(role) (err "Cyclic role inheritance.")
-     = external context.roles.keep(\ s=_ equal(s.name role))
-     ? (gt external.len 1) (err "Competing imported role schemas.")
-     ? (not external.is_nil) (./ok external.head.fields)
+     < slots=_ (:/declarations context stack role span)
+     | ./ok slots.map(\ d=:/source d.field)
+   ' Keep provenance while walking #with. Imported flat schemas contain
+   ' no declaration history, so do not attribute them to the receiver.
+   + source
+     @ field=goo/field owner=maybe[path]
+   + declarations
+     \ context=:/context stack=list[path] role=path
+       span=rex/source_span
+     ^ either[grove/error list[:/source]]
+     ? stack.has(role)
+       | goo/fail[list[:/source]] span "Cyclic role inheritance."
+     = external context.roles.keep(\ schema=_ equal(schema.name role))
+     ? (gt external.len 1)
+       | goo/fail[list[:/source]] span
+         "Competing imported role schemas."
+     ? (not external.is_nil) (./ok external.head.fields.map(\ f=goo/field (:/source f ./none)))
      = matches=list[{* rex/source_span list[grove/statement]}]
        | context.document.items.sift
        \ item=_
@@ -181,16 +193,20 @@
        ? (equal context.root.snoc($ts(name)) role) (./some (* at body)) ./none
      ? matches.is_nil
        > {./some imported=_} (:/imported_role_fields context role)
-         | err "Unknown role; imported roles require field type information."
-       | ./ok imported
+         = m0=str "Unknown role; imported roles require field type "
+         | goo/fail[list[:/source]] span m0.cat("information.")
+       | ./ok imported.map(\ f=goo/field (:/source f ./none))
      = {* at=_ body=_} matches.head
      ? (not (grove/has_tag ./role body))
-       | goo/fail[list[goo/field]] at "View receiver is not a role."
-     < fields=_ (:/fields context stack.cons(role) ./false body)
+       | goo/fail[list[:/source]] at "View receiver is not a role."
+     < fields=_
+       | :/fields context stack.cons(role) ./false body
      = empty={* list[str] list[path]} (* ./nil ./nil)
      < _
        | fields.fold_ok empty
-       \ {* names=_ slots=_} field=_
+       \ acc=_ d=_
+       = field d.field
+       = {* names=_ slots=_} acc
        ? (or names.has(field.name) slots.has(field.slot))
          | ./err (grove/error/syntax at "Duplicate or inherited role field.")
        | ./ok (* names.cons(field.name) slots.cons(field.slot))
@@ -198,32 +214,37 @@
    + fields
      \ context=:/context stack=list[path] optional=bool
        body=list[grove/statement]
-     ^ either[grove/error list[goo/field]]
+     ^ either[grove/error list[:/source]]
      < groups=_
        | body.map_ok
        \ stmt=grove/statement
-       ^ either[grove/error list[goo/field]]
+       ^ either[grove/error list[:/source]]
        ? stmt
          > {grove/property span=_ slot=_ type=_}
            < s_p=_ (:/ctx_ref context slot)
            < t_p=_ (:/ctx_ref context type)
            ? (not s_p.len)
-             | goo/fail[list[goo/field]] span "Empty role field path."
-           = name | str/from_atom (quip_val s_p.at(s_p.len.dec))
-           | ./ok (list/one (goo/field name s_p t_p optional))
+             | goo/fail[list[:/source]] span "Empty role field path."
+           = seg  s_p.at(s_p.len.dec)
+             name | str/from_atom (quip_val seg)
+           | ./ok (list/one (:/source (goo/field name s_p t_p optional) (./some stack.head)))
          > {grove/block span=_ kind=_ kids=_}
            ? kind.is_meta (./ok ./nil)
            ? (not (or kind.is_or kind.is_opt))
-             | goo/fail[list[goo/field]] span "Unsupported role block."
+             | goo/fail[list[:/source]] span "Unsupported role block."
            | :/fields context stack ./true kids
          > {grove/directive span=_ kind=_ target=_}
            ? (not kind.is_with)
-             | goo/fail[list[goo/field]] span "Unsupported role directive."
-           < role=_ (:/ctx_ref context (:/local_role context.document target))
-           | :/role_fields context stack role span
-         > {grove/tag _ _} (./ok ./nil)
-         > {grove/comment _ _} (./ok ./nil)
-       | goo/fail[list[goo/field]] rex/zero_span "Invalid role body."
+             | goo/fail[list[:/source]] span
+               "Unsupported role directive."
+           = loc | :/local_role context.document target
+           < role=_
+             | :/reference context.root context.document
+               context.lookup loc
+           | :/declarations context stack role span
+         > {grove/tag span=_ kind=_} (./ok ./nil)
+         > {grove/comment span=_ text=_} (./ok ./nil)
+       | goo/fail[list[:/source]] rex/zero_span "Invalid role body."
      | ./ok groups.bind(\ xs=_ xs)
    + local_role
      ' #with historically permits bare local names as well as ;/name.
@@ -416,50 +437,69 @@
      ? (not (:/local_key node.arguments.head))
        | err "Local keys must be path or text literals."
      ? (and leaf.has(node.constructor) (gt node.children.len 0))
-       | err (str/cat_all
-         ["list/follow use a slot-selected presentation; "
-          "explicit bodies are not supported."])
+       = m0=str "list/follow use a slot-selected presentation; "
+         m1=str "explicit bodies are not supported."
+       | goo/fail[unit] node.span (str/cat_all [m0 m1])
      | :/local_validate_kind context view node
-   + make_validate
+   + bind_group
      \ context=:/context view=goo/view node=goo/node
-     ^ either[grove/error unit]
-     ? (not (eq node.constructor "group")) (./ok (*))
-     = err         (goo/fail[unit] node.span)
-       allocation  | :/local_named "allocation" node
+     ^ either[grove/error goo/node]
+     ? (not (eq node.constructor "group")) (./ok node)
+     ' Resolve imported names while the declaring document is in scope.
+     = bind_path
+       \ name=str pax=path
+       = bound
+         | node.arguments.map
+         \ arg=rex
+         ? (goo_vocabulary/named_in name (list/one arg)).is_none arg
+         | rex/rune "=" [(rex/word name) (:/path_literal pax)]
+       | node.set_arguments bound
+     = allocation  | :/local_named "allocation" node
        destination | :/local_named "make" node
        remote      | :/local_named "remote" node
        stencil     | :/local_named "stencil" node
-     = has_on_act
-       | or (:/local_named "on" node).is_some
-         (:/local_named "action" node).is_some
-     ? (and remote.is_some stencil.is_none) (err "remote requires stencil.")
-     ? (and stencil.is_some remote.is_none) (err "stencil requires remote.")
+     ? (and remote.is_some stencil.is_none)
+       | goo/fail[goo/node] node.span "remote requires stencil."
+     ? (and stencil.is_some remote.is_none)
+       | goo/fail[goo/node] node.span "stencil requires remote."
      ? (and remote.is_some destination.is_some)
-       | err "remote cannot be combined with make."
-     ? (and remote.is_some has_on_act)
-       | err "remote cannot be combined with on or action."
+       | goo/fail[goo/node] node.span "remote cannot be combined with make."
+     ? (and remote.is_some
+         (or (:/local_named "on" node).is_some
+             (:/local_named "action" node).is_some))
+       | goo/fail[goo/node] node.span
+         "remote cannot be combined with on or action."
      ? remote
        > {./some r_target=_}
-         < _ (:/source_validate context view r_target)
-         > {./some s_ref=_} stencil (err "remote requires stencil.")
-         < _ (:/ctx_ref context s_ref)
-         | ./ok (*)
+         < r_ok=_ (:/source_validate context view r_target)
+         > {./some s_ref=_} stencil
+           | goo/fail[goo/node] node.span "remote requires stencil."
+         < s_pax=_
+           | :/reference context.root context.document
+             context.lookup s_ref
+         | ./ok (bind_path "stencil" s_pax)
        > ./none
          ? (and allocation.is_some destination.is_none)
-           | err "allocation requires make."
-         > {./some target=_} destination (./ok (*))
+           | goo/fail[goo/node] node.span "allocation requires make."
+         > {./some target=_} destination (./ok node)
          = mode allocation.fall(rex/cord("child"))
          ? (not (eq mode.print (rex/cord "child").print))
-           | err "allocation must be child."
-         ? has_on_act (err "make cannot be combined with on or action.")
-         = dest_chk=either[grove/error unit]
+           | goo/fail[goo/node] node.span "allocation must be child."
+         = has_on  (:/local_named "on" node).is_some
+           has_act (:/local_named "action" node).is_some
+         ? (or has_on has_act)
+           | goo/fail[goo/node] node.span
+             "make cannot be combined with on or action."
+         = destination_check=either[grove/error unit]
            ? (eq target.print view.binding) (./ok (*))
            | :/source_validate context view target
-         < _ dest_chk
+         < valid=_ destination_check
          > {./some role=_} (:/local_named "role" node)
-           | err "make requires a role."
-         < _ (:/ctx_ref context role)
-         | ./ok (*)
+           | goo/fail[goo/node] node.span "make requires a role."
+         < pax=_
+           | :/reference context.root context.document
+             context.lookup role
+         | ./ok (bind_path "role" pax)
    + capture_head
      \ expression=rex
      ^ bool
@@ -566,10 +606,12 @@
        | :/lower_show context stack view node
      ? (not (:/lower_constructors).has(node.constructor))
        | goo/fail[goo/node] node.span "Unknown Goo constructor."
-     < _ (:/make_validate context view node)
-     < _ (:/local_validate context view node)
-     < children=_ (:/lower_nodes context stack view node.children)
-     = args     node.arguments.map((:/interaction_reference context))
+     < group=_ (:/bind_group context view node)
+     < valid=_ (:/local_validate context view node)
+     < children=_
+       | :/lower_nodes context stack view node.children
+     = ir       | :/interaction_reference context
+       args     group.arguments.map(ir)
        resolved node.set_children(children).set_arguments(args)
      < _ (goo_vocabulary/check resolved)
      | ./ok resolved

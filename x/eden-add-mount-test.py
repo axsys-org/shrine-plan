@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +29,15 @@ class AddMountTest(unittest.TestCase):
                 shutil.copytree(ROOT / 'extras/mounts' / name, extras / 'mounts' / name)
             world = harness.World(Path(temporary) / 'world', harness.free_port(), ('probe',), extras=extras)
             status = world.directory / 'io/eden/status'
+            def settled_probe():
+                # HTTP can serve the last accepted tape while a new scan runs.
+                deadline = time.monotonic() + 90
+                while '"EDEN-RESUMED"' not in (world.directory / 'out.log').read_text(errors='replace'):
+                    if time.monotonic() >= deadline:
+                        self.fail('Startup scans did not finish')
+                    time.sleep(.05)
+                return world.tool('read', path=f'/{NODE}/io/fs/probe', care='x')['reference']
+
             try:
                 world.boot()
                 self.assertEqual(world.put('make', HOME + '/kept', 7), 200)
@@ -57,6 +67,19 @@ class AddMountTest(unittest.TestCase):
                 self.assertEqual(world.read(HOME + '/kept')[0], 200)
                 held = world.tool('read', path=f'/{NODE}/io/fs/probe', care='x')
                 self.assertIn('taken at this start', json.dumps(held))
+                before = settled_probe()
+                world.stop()
+
+                # A byte-identical restart must preserve the source record.
+                world.boot()
+                self.assertEqual(settled_probe(), before)
+                world.stop()
+
+                # A source change without a descriptor change still reaches the tape.
+                (descriptor.parent / 'added.txt').write_text('new file')
+                world.boot()
+                self.assertNotEqual(settled_probe(), before)
+                self.assertIn('added.txt', json.dumps(world.tool('read', path=f'/{NODE}/tap/probe', care='y')))
                 world.stop()
 
                 # The published applications and their routes survive detaching the source.

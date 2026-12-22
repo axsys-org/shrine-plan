@@ -1,0 +1,221 @@
+- goo_app/base_system
+- goo_app/virtual_list
+- stdlib/json [at=json_source]
+
++ goo_pane
+  + props
+    \ s=str
+    ^ row[jkv]
+    > (jres/ok doc end) (json_source/parse s) []
+    > (json/obj values) doc []
+    values
+  + get
+    \ values=row[jkv] key=str
+    ^ json
+    | goo_paint/get values key
+  + string
+    \ vals=row[jkv] key=str
+    ^ str
+    > (json/str text) (goo_pane/get vals key) ""
+    text
+  + signed
+    : negative=bool magnitude=nat
+  + integer
+    \ vals=row[jkv] key=str
+    ^ goo_pane/signed
+    = raw (goo_pane/get vals key)
+    ? raw
+     > (json/num negative magnitude) (goo_pane/signed negative magnitude)
+    > (json/real s) raw (goo_pane/signed .false 0)
+    = dec (goo_number_field/read s).fall((goo_number_field/decimal .false 0 1 0))
+    | goo_pane/signed dec.negative (div (add dec.magnitude (div dec.scale 2)) dec.scale)
+  + turn
+    : capture=bool yaw=nat
+  + orbit
+    ' Drag displacement is relative to pointer down, even for coalesced events.
+    \ current=nat anchor=nat home=nat op=str value=str
+    ^ maybe[goo_pane/turn]
+    ? (eq op "key")
+      ? (eq value "Home") (./some (goo_pane/turn .false home))
+      ? (eq value "Right") (./some (goo_pane/turn .false (mod (add current 50) 1000)))
+      ? (eq value "Left") (./some (goo_pane/turn .false (mod (add current 950) 1000)))
+      .none
+    ? !(eq op "drag") .none
+    = event (goo_pane/props value)
+    ? (eq (goo_pane/string event "phase") "begin") (./some (goo_pane/turn .true current))
+    = dx (goo_pane/integer event "dx")
+      delta (mod (mul 3 dx.magnitude) 1000)
+      shift (? dx.negative (sub 1000 delta) delta)
+    | ./some (goo_pane/turn .false (mod (add anchor shift) 1000))
+  ' Inclusive offsets for which the prepared children cover the viewport.
+  ' Narrow this interval when a stationary control (e.g. a thumb) changes.
+  + travel
+    : low=nat high=nat
+  + around
+    \ pos=nat limit=nat pad=nat
+    ^ goo_pane/travel
+    | goo_pane/travel (sub pos pad) (goo_base/limit limit (add pos pad))
+  + covers
+    \ span=goo_pane/travel height=nat y=nat size=nat
+    ^ bool
+    | and (gt (add y size) span.low) (lt y (add span.high height))
+  + prepared
+    \ span=goo_pane/travel pane=json
+    ^ json
+    > (json/obj fields) pane pane
+    ? (eq span.low span.high) pane
+    | json/obj fields.weld([(goo_paint/n "preparedFrom" span.low) (goo_paint/n "preparedTo" span.high)])
+  ' Intersect with the offsets that leave floor(pos * pixels / limit)
+  ' unchanged. Invert both edges with ceiling division.
+  + stationary
+    \ span=goo_pane/travel pos=nat limit=nat pixels=nat
+    ^ goo_pane/travel
+    ? (or !(limit) !(pixels)) span
+    = tick (div (mul pos pixels) limit)
+      edge (\ i=nat (div (add (mul i limit) pixels.dec) pixels))
+      first (edge tick)
+    | goo_pane/travel (add span.low (sub first span.low)) (goo_base/limit span.high (edge tick.inc).dec)
+  + offset
+    ' Button baselines can land on half pixels. Translate in the original
+    ' decimal scale so the cold layout and retained transform agree.
+    \ raw=json forward=nat back=nat
+    ^ json
+    ? raw
+     > (json/num negative v) (goo_paint/shift (add forward (? negative 0 v)) (add back (? negative v 0)))
+    > (json/real text) raw raw
+    > (./some d) (goo_number_field/read text) raw
+    = pos (add (mul forward d.scale) (? d.negative 0 d.magnitude))
+      neg (add (mul back d.scale) (? d.negative d.magnitude 0))
+      n (add (sub pos neg) (sub neg pos))
+    ? (eq d.places 0) (goo_paint/shift pos neg)
+    | json/real (str/cat_all [(? (lt pos neg) "-" "") (nat/show (div n d.scale)) "." (goo_number_field/pad (mod n d.scale) d.places)])
+  + absolute
+    ' The cold projection places the lines and boxes explicitly. This also
+    ' gives the Grove inspector ungrouped subjects to pick.
+    \ x=nat top=nat y=nat item=json
+    ^ json
+    > (json/obj fields) item item
+    = move
+        \ p=jkv
+        ^ jkv
+        ? (eq p.k "x") (? x (jkv p.k (goo_pane/offset p.v x 0)) p)
+        ? !(or (eq p.k "y") (eq p.k "baseline")) p
+        | jkv p.k (goo_pane/offset p.v top y)
+      field
+        \ p=jkv
+        ^ jkv
+        ? !(eq p.k "lines") (move p)
+        > (json/arr lines) p.v p
+        = line
+            \ z=json
+            ^ json
+            > (json/obj props) z z
+            | json/obj props.map(move)
+        | jkv p.k (json/arr lines.map(line))
+    | json/obj fields.map(field)
+  ' Use the same document-space paint for a retained transform and for
+  ' the portable absolute projection. Fixed overlays stay outside the group.
+  + project
+    \ grouped=bool id=str pane=str clip=json origin=nat scroll=nat nodes=row[json]
+    ^ row[json]
+    ? grouped [(goo_paint/group id 0 (sub origin scroll) (sub scroll origin) nodes [(goo_paint/s "pane" pane) (jkv "clip" clip)])]
+    = attach (goo_pane/attached pane clip)
+    | nodes.map((\ node=json (attach (? (eq origin scroll) node (goo_pane/absolute 0 origin scroll node)))))
+  + attached
+    \ pane=str clip=json node=json
+    ^ json
+    > (json/obj kvs) node node
+    | json/obj kvs.weld([(goo_paint/s "pane" pane) (jkv "clip" clip)])
+  + list_max
+    ^ nat
+    3199810
+  + position
+    : offset=nat grab=maybe[nat]
+  + model_of
+    \ card=myth
+    ^ goo_pane/position
+    | goo_pane/position (goo_base/limit goo_pane/list_max card.field_nat('/gov/goo/models/offset 0))
+        (nat/parse card.field_text('/gov/goo/models/edited))
+  + change
+    \ card=myth op=str id=str value=str
+    ^ myth
+    = m (goo_pane/update (goo_pane/model_of card) op id value)
+      grab=str
+        > (./some n) m.grab ""
+        | nat/show n
+      next (grove_access/number '/gov/goo/models/offset).set(m.offset card)
+    | goo_base/write next '/gov/goo/models/edited grab
+  + items
+    \ card=myth x=nat y=nat width=nat height=nat
+    ^ row[json]
+    | goo_pane/list_items .true (goo_pane/model_of card) x y width height
+  + update
+    \ m=goo_pane/position op=str id=str value=str
+    ^ goo_pane/position
+    = max goo_pane/list_max
+    ? (or (and (eq op "scroll") (eq id "virtual-list/scroll")) (and (eq op "input") (eq id "virtual-list/rail")))
+      > (./some offset) (nat/parse value) m
+      | m.set_offset((goo_base/limit max offset))
+    ? !(and (eq op "drag") (eq id "virtual-list/rail")) m
+    = vals (goo_pane/props value)
+      phase (goo_pane/string vals "phase")
+      py (goo_pane/integer vals "y")
+      px (goo_pane/integer vals "x")
+      y (? py.negative 0 py.magnitude)
+      leading (add 4 (div (mul m.offset 142) max))
+      grab_ok (and (le px.magnitude 12) (and (ge y leading) (lt y (add leading 40))))
+      grab=maybe[nat] (? (eq phase "begin") (? grab_ok (./some (sub y leading)) .none) m.grab)
+    ? (and !(grab.is_some) !(eq phase "begin")) m
+    = relative (goo_base/limit 142 (sub y (add 4 grab.fall(20))))
+      next (div (add (mul relative max) 71) 142)
+    | goo_pane/position next (? (eq phase "end") .none grab)
+  + list_items
+    \ buffered=bool m=goo_pane/position x=nat y=nat width=nat height=nat
+    ^ row[json]
+    = offset m.offset
+      w (goo_base/limit width 288)
+      b goo_paint/box
+      n goo_paint/n
+      s goo_paint/s
+      flag goo_paint/flag
+      pane=str "virtual-list/scroll"
+      target=str "virtual-list/rail"
+      part (goo_component/part target)
+      left x.inc
+      top y.inc
+      clip (json/obj [(n "x" left) (n "y" top) (n "w" (sub w 2)) (n "h" 190)])
+      attach (goo_pane/attached pane clip)
+      max goo_pane/list_max
+      raw=nat (? (gt offset max) max offset)
+      thumb=nat (? m.grab.is_some 8 6)
+      thumb_y (add (add y 5) (div (mul raw 142) max))
+      pad=nat (? (and buffered !(m.grab.is_some)) (goo_base/limit 64 (sub top 32)) 0)
+      span (goo_pane/stationary (goo_pane/around raw max pad) raw max 142)
+      pane_node (goo_pane/prepared span (goo_paint/item pane "scroll-pane" (goo_paint/bounds left top (sub w 2) 190)
+                   [(s "bindingId" pane) (n "offset" raw) (n "maxOffset" max) (n "lineStep" 57) (flag "wheelBatch" .true)]))
+      frame (goo_field/framed "list-frame" x y w 192 "#ffffff" "#171717")
+      rail (goo_paint/item target "group" (goo_paint/bounds (add x (sub w 17)) top 16 190)
+        [(s "bindingId" target) (s "inputType" "nat") (s "value" (nat/show raw)) (flag "action" .true) (flag "enabled" .true) (s "focusStroke" "none") (s "interaction" "drag") (flag "latestDrag" .true)])
+      bar (b "list-scrollbar" (goo_paint/bounds (add x (sub w (add 5 thumb))) thumb_y thumb 40)
+        "#171717" [(jkv "fillOpacity" (json/real (? (eq thumb 6) "0.35" "0.55")))])
+    > (./some view) (goo_virtual/viewport 100000 span.low (add 190 (sub span.high span.low)) 32 0) []
+    = at
+        \ i=nat
+        ^ list[json]
+        = prefix (str/cat_all ["customer/" (nat/show i) "/"])
+          key (\ suffix=str (str/cat_all [prefix suffix]))
+          cy (sub (add top (mul i 32)) raw)
+          id (str/cat_all ["ID-" (nat/show (add 100000 i))])
+          label (str/cat_all ["Customer " (goo_number_field/pad i.inc 6)])
+          text (\ k=str v=str l=nat (goo_system/text (key k) v (add x l) (add cy 8) 12 "#19332a" "goo-Sans400"))
+          nodes=row[json] [(b (key "rule") (goo_paint/bounds left (add cy 31) (sub w 2) 1) "#000000" [])
+              (goo_field/framed (key "badge") (add x 9) (add cy 7) 18 18 "#ffffff" "#000000")
+              (text "number" (nat/show (mod i 9).inc) 14) (part "row" (text "label" label 35))
+              (text "id" id (sub w (add 20 (goo_system/width id 12))))]
+        | nodes.map(attach).stream
+      head=row[json] [(part "frame" frame) pane_node]
+    | head.weld((list/range view.first view.end).bind(at).row).snoc((part "thumb" bar)).snoc(rail)
+  + component
+    ^ goo_component/definition[goo_pane/position]
+    | goo_component/define[goo_pane/position] (goo_pane/position 0 .none)
+      goo_pane/update (goo_pane/list_items .false) goo_component/quiet[goo_pane/position]

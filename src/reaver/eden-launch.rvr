@@ -48,23 +48,7 @@
     ((Equal tier "P6") (Install optimizer:compileP6))
     (else (error ["invalid-compiler-tier" tier]))))
 
-;; system is the staged library, or 0 for a world that compiles its own kernel.
-(define (serve system mounts-cache facts)
-  (define node (Launch.node facts))
-  (define self (quip:IOTA-X node))
-  (define port (Launch.port facts))
-  ;; The saved world keeps setup. It must hold the tier and nothing else of
-  ;; this start: host arguments are not saved.
-  (define tier (Launch.tier facts))
-  (define (setup ignored) (install tier))
-  (define (resolve name)
-    (Weld [["x" node] ["ts" "lib"]] (source:module-segments name)))
-  (define slot [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
-  (define built
-    (If system system (bootstrap:build-system (Pin eden:start) resolve slot)))
-  (define started
-    (eden:mounted self built mounts-cache resolve slot port (Launch.mounts facts)
-      setup (Launch.terminal facts)))
+(define (serve self built port setup facts started)
   (define helm (RunningWorld.helm started))
   (define images (RunningWorld.images started))
   (define (core ignored) (eden:module images "stdlib/runtime"))
@@ -77,14 +61,19 @@
   (define (after ignored)
     (cond
       ((Launch.console facts)
-        (SeqHost ((driver:get-perc ["repl_foot" "install_console"] (core 0)) helm self 16)
+        (define (repl name) (driver:get-perc ["repl_foot" name] (core 0)))
+        (define start (repl "start_console"))
+        (define init (If (Equal (Launch.terminal facts) "@foil/repl")
+          ((repl "install_evaluator") (RunningWorld.terminal started))
+          (repl "install_console")))
+        (SeqHost (init helm self 16)
           (talk (lambda (parent arguments)
-            ((driver:get-perc ["repl_foot" "start_console"] (core 0)) parent self)))))
+            (start parent self)))))
       ((Launch.terminal facts) (talk (RunningWorld.terminal started)))
       (else (eden:wait-stop 0))))
   (define control (Launch.wire facts))
-  (Seq tier
-    (Seq (install tier)
+  (Seq (Launch.tier facts)
+    (Seq (setup 0)
       (SeqHost helm
         (If (Sz control)
             (SeqHost (wire:start built helm self (_0 control) (_1 control) images
@@ -92,9 +81,30 @@
               (after 0))
             (after 0))))))
 
+;; system is the staged library, or 0 for a world that compiles its own kernel.
+(define (launch system mounts-cache facts seed)
+  (define node (Launch.node facts))
+  (define self (quip:IOTA-X node))
+  (define port (Launch.port facts))
+  ;; The saved world keeps setup. It must hold the tier and nothing else of
+  ;; this start: host arguments are not saved.
+  (define tier (Launch.tier facts))
+  (define (setup ignored) (install tier))
+  (define (resolve name)
+    (Weld [["x" node] ["ts" "lib"]] (source:module-segments name)))
+  (define slot [self (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])
+  (define built
+    (If system system (bootstrap:build-system (Pin eden:start) resolve slot)))
+  (define given (Launch.mounts facts))
+  (If seed
+    (eden:checkpoint self built mounts-cache resolve slot port (map _0 given) setup)
+    (serve self built port setup facts
+      (eden:mounted self built mounts-cache resolve slot port given setup (Launch.terminal facts)))))
+
 ;; A start that fails is not tried here. The runtime does not let a program
 ;; try a computation that holds the helm's handle: it would report its own
 ;; error in place of the failure. The failure goes to the top level, which
 ;; prints it, and the launcher reads it there.
-(define (main system mounts-cache facts) (serve system mounts-cache facts))
-(#export main Launch)
+(define (main system mounts-cache facts) (launch system mounts-cache facts 0))
+(define (checkpoint system mounts-cache facts) (launch system mounts-cache facts 1))
+(#export main checkpoint Launch)

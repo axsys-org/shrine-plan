@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Stage source files for Wisp. Publication, specialization and code generation live in PLAN.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd -- "$here/../../../.." && pwd)
+name='^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*$'
+if [[ ${1:-} == --test ]]; then
+    shift
+    (( $# > 0 )) || exit 2
+    for module; do [[ $module =~ $name ]] || exit 2; done
+    tests=1
+else
+    [[ $# -ge 3 && $2 =~ $name && $3 =~ $name ]] || exit 2
+    tests=0
+    out=$(realpath -m "$1")
+    mode=${4:-}
+    [[ $# -le 4 || $mode == --text ]] || exit 2
+    case $mode in ''|--recipe|--factory|--text|--workspace|--kernel|--native-kernel|--actor) ;; *) exit 2;; esac
+fi
+build=(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths)
+if (( ! tests )) && [[ $mode != --recipe ]]; then
+    if [[ $mode == --actor ]]; then
+        [[ ${GOO_EDEN:-0} == 0 || ${GOO_EDEN:-0} == 1 ]] || exit 2
+        export PL_CODE_WARMUP=${PL_CODE_WARMUP:-1000}
+    fi
+    runtime=${GOO_RUNTIME:-$("${build[@]}" --impure --file "$here/session.nix")}
+fi
+if [[ -z ${WISP:-} ]]; then
+    WISP=$("${build[@]}" --impure --file "$here/engine.nix")/bin/wisp
+fi
+wisp=$(realpath "$(command -v "$WISP")")
+if [[ -z ${GOO_EXPORT_CACHE:-} && $tests == 0 && $2 == petafab_goo/catalog ]]; then
+    GOO_EXPORT_CACHE="$root/.check/goo-publications"
+fi
+if [[ ${GOO_EXPORT_CACHE:-0} != 0 ]]; then GOO_EXPORT_CACHE=$(realpath -m "$GOO_EXPORT_CACHE"); fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/goo-export.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cp -R "$root/src" "$work/"
+# A text generator may read explicitly supplied files by basename, like Grove assets.
+if (( ! tests && $# > 4 )); then
+    install -Dm644 -t "$work/src/export-assets" -- "${@:5}"
+fi
+cd "$work"
+source "$here/mount-files"
+mount_file() {
+    if [[ -z $3 ]]; then : > "$1.files"; return; fi
+    printf '%s\t%s\n' "$3" "${2##*/}" >> "$1.files"
+    install -Dm644 "$2" "$3"
+}
+mount_sources "${FOIL_MOUNT:-goo}"
+# A hosted resource may take its publication and the compiled records
+# of its own Grove roots as factory arguments. Preserve manifest order.
+groves= assets=
+if [[ ${FOIL_GROVE:-0} == 1 ]]; then
+    [[ $mode == --actor ]] || exit 2
+    if [[ -n ${FOIL_ASSETS:-} ]]; then
+        [[ $FOIL_ASSETS =~ ^[a-z][a-z0-9_-]*$ && ${seen[$FOIL_ASSETS]:-} ]] || exit 2
+        src=$root/extras/mounts/$FOIL_ASSETS
+        jq -er '.assets | [.[]] | unique[]' "$src/mount.json" > asset.files
+        while read -r leaf; do
+            [[ $leaf =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || exit 2
+            install -Dm644 "$src/$leaf" "src/export-assets/$leaf"
+            assets+="\"$leaf\" "
+        done < asset.files
+    fi
+    src=$root/extras/mounts/${FOIL_MOUNT:-goo}
+    jq -er '.grove[] | [(.root|@json),.files[]] | @tsv' "$src/mount.json" > grove.units
+    while IFS=$'\t' read -r path leaf; do
+        [[ $leaf =~ ^[A-Za-z0-9_-]+\.grove$ ]] || exit 2
+        install -Dm644 "$src/$leaf" "src/grove/export/$leaf"
+        parts=$(jq -er 'if all(.[]; test("^[A-Za-z0-9_-]+$")) then map(@json)|join(" ") else error("invalid Grove path") end' <<<"$path")
+        groves+="[[$parts] \"grove/export/$leaf\"] "
+    done < grove.units
+fi
+bootstrap() {
+    sh -ec '. "$1"; stage_repl "$2" "$3"' stage "$root/x/stage-lib" "$wisp" "$work" >bootstrap.log 2>&1 || { tail -c 3000 bootstrap.log; exit 1; }
+}
+# The last error often names a downstream consumer. Preserve the first
+# failed declaration and its source coordinates even for long cascades.
+diagnose() {
+    local log=$1
+    if grep -A3 -E '^\("TEST" +"(fail|error)"' "$log" >&2 && ! grep -q '^("error"' "$log"; then
+        exit 1
+    fi
+    if ! grep -m1 -A32 -E '^\("(error|ERROR)"|\(0 "in-decl"' "$log" >&2; then
+        tail -c 4000 "$log" >&2
+    fi
+    exit 1
+}
+if (( tests )); then
+    bootstrap
+    # A batch shares one publication cache and one deadline across all suites.
+    # Give it the same allowance as the complete gallery export.
+    limit=900
+    if (( $# > 1 )); then limit=3600; fi
+    status=0
+    {
+        echo '(#bind opt (#module plangrm))'
+        echo '(Install opt:compileP6)'
+        echo '(#bind runner (#module foil-test-runner))'
+        printf '(runner:run 0 "native" ['
+        printf '"%s" ' "$@"
+        echo '])'
+        echo '(print "TEST-RUN-DONE")'
+    } | timeout "${GOO_TEST_TIMEOUT:-$limit}" "$wisp" --file-root "$work/src" snap root _ >tests.log 2>&1 || status=$?
+    if (( status == 124 )); then
+        echo "Foil test batch timed out. Set GOO_TEST_TIMEOUT in seconds to change the deadline." >&2
+        grep '^("TEST" "start"' tests.log | tail -1 >&2 || true
+        exit 1
+    fi
+    if (( status )); then diagnose tests.log; fi
+    if ! grep -q '"TEST-RUN-DONE"' tests.log || grep -qE '^\("(ERROR"|TEST" +"(fail|error)")' tests.log; then
+        diagnose tests.log
+    fi
+    for module; do grep -Fq "(\"TEST\" \"pass\" \"$module\"" tests.log || { diagnose tests.log; }; done
+    echo "$(grep -c '^("TEST" "pass"' tests.log) native Foil checks passed in $*"
+    exit 0
+fi
+gallery=0 stage=0 shader=0 bridge=0 layout=0
+if [[ -n ${GOO_BRIDGE_OUTPUT:-} && ( $2 == petafab_goo/catalog || $mode == --kernel ) ]]; then bridge=1; fi
+if [[ -n ${GOO_PACK_OUTPUT:-} ]]; then
+    [[ $2 == petafab_goo/catalog && $mode == --factory ]] || exit 2
+    gallery=1
+fi
+if [[ -n ${FOIL_STAGE:-} ]]; then stage=1; fi
+if [[ -n ${FOIL_SLANG:-} ]]; then shader=1; fi
+if [[ ${FOIL_LAYOUT:-0} == 1 ]]; then layout=1; fi
+modules=
+if (( gallery )) || [[ -n ${GOO_EMBED:-} && $mode == --*kernel ]]; then
+    # A staged module can live in another mount and have a different file name.
+    awk -F '\t' '$1 ~ /^src\/foil\/.*\.foil$/ && $2 ~ /\.foil$/ {
+        sub(/^src\/foil\//,"",$1); sub(/\.foil$/,"",$1); sub(/\.foil$/,"",$2)
+        mount=FILENAME; sub(/\.files$/,"",mount); print $1 "\t" mount "/" $2
+    }' *.files > sources.tsv
+    modules=$(cut -f1 sources.tsv | LC_ALL=C sort -u | jq -Rr 'tojson')
+fi
+text_arg=0
+if [[ $mode == --text && -n ${FOIL_TEXT_ARGS:-} ]]; then
+    text_arg=$(jq -ers '
+        if length==1 and (.[0]|type=="array" and all(.[];
+            type=="number" and .>=0 and .<=9007199254740991 and .==floor))
+        then .[0] | "[" + (map(tostring)|join(" ")) + "]"
+        else error("Expected a single array of unsigned integers") end' <<<"$FOIL_TEXT_ARGS")
+fi
+source "$here/stage-publication"
+cat >src/export.rvr <<EOF
+(Install opt:compileP6)
+(#run (emitter:run mondo_base mondo_images mondo_models
+  ["$2" "$3" "$mode" $stage $gallery $bridge $shader $layout
+   $([[ ${GOO_EDEN:-0} == 1 ]] && echo 1 || echo 0) $text_arg [$modules] [$groves] [$assets]]))
+EOF
+# The one-shot actor saves its deep result before parking on an empty mailbox.
+status=0 export_timeout=600
+# Both standalone and packed galleries publish the entire Grove model.
+if [[ $2 == petafab_goo/catalog && $3 == goo_stage/program ]]; then export_timeout=3600; fi
+timeout "${GOO_EXPORT_TIMEOUT:-$export_timeout}" "$wisp" --file-root "$work/src" snap root _ export.rvr >export.log 2>&1 || status=$?
+if [[ $status == 124 ]]; then
+    echo "Timed out exporting $3. Increase GOO_EXPORT_TIMEOUT (seconds) and retry." >&2
+    exit 1
+fi
+if [[ $status != 1 ]] || ! grep -q deadlock export.log; then diagnose export.log; fi
+if [[ $mode == --recipe ]]; then
+    wrapper=$(od -An -v -tx1 src/wrapper | tr -d ' \n')
+    provider=$(od -An -v -tx1 src/provider | tr -d ' \n')
+    [[ $wrapper =~ ^[0-9a-f]{64}$ && $provider =~ ^[0-9a-f]{64}$ ]] || exit 1
+    "${wisp%/*}/enki" bundle --store snap --entry "$wrapper" -o "$out/$provider" >&2
+    echo "$provider"
+    exit 0
+fi
+if [[ $mode == --text ]]; then cp src/result.txt "$out"; exit 0; fi
+if (( shader )); then cp src/kernel.slang "$FOIL_SLANG"; fi
+if [[ -f src/live-bindings.h ]]; then cp src/live-bindings.h "$(dirname "$out")/"; fi
+if (( layout )); then cp src/layout.h "$(dirname "$out")/indexed-args.h"; fi
+if (( bridge )); then cp src/display-plan.h src/text-api.{h,mjs} "$GOO_BRIDGE_OUTPUT/"; fi
+pack=("$runtime/bin/pack" snap portable)
+if [[ $mode == --*kernel || $mode == --actor || $mode == --workspace ]]; then
+    pack+=(--bytecode)
+elif (( gallery )); then
+    pack+=("$GOO_PACK_OUTPUT")
+fi
+if [[ $cache != 0 && ${#pack[@]} == 4 ]]; then
+    # The same law hash is reusable only under the same P6 compiler.
+    engine=$(sha256sum "$runtime/bin/pack" "$runtime/lib/session.so" | sha256sum)
+    exec 9>"$cache/lock"
+    flock 9
+    prior=()
+    if [[ -s $cache/code && -s $cache/compiler && $(head -1 "$cache/compiler") == "$engine" ]]; then
+        prior=("$cache/code" "$(tail -1 "$cache/compiler")")
+    fi
+    "${pack[@]}" "${prior[@]}" >roots || {
+        status=$?
+        if (( status != 3 )); then exit "$status"; fi
+        echo "Ignoring invalid P6 cache" >&2
+        "${pack[@]}" >roots
+    }
+    cp --reflink=auto "${GOO_PACK_OUTPUT:-portable}" "$cache/new.code"
+    { echo "$engine"; tail -1 roots; } >"$cache/new.compiler"
+    mv -f "$cache/new.code" "$cache/code"
+    mv -f "$cache/new.compiler" "$cache/compiler"
+    exec 9>&-
+else
+    "${pack[@]}" >roots
+fi
+read -r hash < roots
+[[ $hash =~ ^[0-9a-f]{64}$ ]] || exit 1
+symbols() {
+    # An ambiguous local law name must never point to the wrong definition.
+    local table
+    table=$(jq -ac --rawfile paths sources.tsv '
+        ($paths | split("\n") | map(select(length>0) | split("\t") | {key:.[0],value:.[1]}) | from_entries) as $src
+        | group_by(.[0]) | map(select(length == 1 and .[0][2] > 0) | .[0]
+            | {key:.[0],value:[$src[.[1]],.[2],.[3]]}) | from_entries | tojson' src/locations.json)
+    if [[ -n ${GOO_SOURCE_TABLE:-} ]]; then
+        echo 'struct ProfileLocation { const char *name, *module; unsigned line, column; }; static constexpr ProfileLocation profile_locations[] = {'
+        jq -r 'fromjson | to_entries[] | "{\(.key|@json),\(.value[0]|@json),\(.value[1]),\(.value[2])},"' <<<"$table"
+        echo '};'
+    else
+        printf 'static constexpr char profile_symbols[] = %s;\n' "$table"
+    fi
+}
+if (( gallery )); then
+    target=$(dirname "$GOO_PACK_OUTPUT")
+    tail -1 roots > "$GOO_PACK_OUTPUT.root"
+    sha=$(sha256sum src/geometry.wasm)
+    printf 'namespace placement { constexpr char hash[]="%s"; }\n' "${sha%% *}" >>src/placement.hpp
+    { echo 'namespace placement {'; symbols; echo '}'; } >>src/placement.hpp
+    cp src/{placement.hpp,foil_input.h,display-plan.h,paints.slang} "$target/"
+fi
+if [[ -n ${GOO_EMBED:-} ]]; then
+    {
+        if [[ $mode == --actor ]]; then
+            cp portable "${out%.h}.p6"
+        else
+            echo 'static const unsigned char bundle[] = {'
+            od -An -v -tu1 portable | awk '{ for (i=1;i<=NF;i++) printf "%s,", $i; print "" }'
+            echo '};'
+        fi
+        printf 'static const unsigned char hash[] = {'
+        printf '%s' "$hash" | sed 's/../0x&,/g'
+        echo '};'
+        if [[ -n $modules ]]; then symbols; fi
+    } > "$out"
+else
+    {
+        printf '{"format":"enki-silo-bundle-v1","entry":"%s","root":"%s","bundle":"' "$3" "$hash"
+        base64 -w0 portable
+        printf '"}\n'
+    } > "$out"
+fi
+echo "Exported Foil pin $3 $hash ($(wc -c < portable) bytes of binary PLAN)"
