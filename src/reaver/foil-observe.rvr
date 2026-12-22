@@ -1,5 +1,5 @@
 ;;;; Compile the observation of a pure myth reader alongside its ordinary law.
-;;;; Only derived/observe and derived/capture request this pass.
+;;;; Only explicit stdlib/derived calls request specialization.
 (#bind std (#module std))
 (#import std)
 (#bind reef (#module reef))
@@ -204,4 +204,54 @@
     (apply-bound arg [])
     0))
 
-(#export specialize)
+;; Fold a closed scalar function directly into calls to a caller's algebra.
+;; No traversal of arbitrary globals, effects, captures or user-defined
+;; operators. The ordinary marker reports arity zero on any miss.
+(define (scalar sut marker arg)
+  (define path (resolve-path (tc-global-path marker)))
+  (define word? (Eq "word" (_3 path)))
+  (define (natural? ty)
+    (and (Eq "/boot/types/path" (Hd ty)) (Eq 3 (Sz (_0 ty)))
+         (Eq "nat" (_2 (_0 ty))) (Eq "$system/core" (definition-module (_0 ty) sut))))
+  (define (compile fn shape)
+    (define n (Dec (tc-lam-arity fn)))
+    (define (walk x expected)
+      (cond
+        ((and (Eq expected "nat") (Eq "TC_LOCAL" (Hd x)))
+          (define i (tc-local-slot x))
+          (If (and (IsNat i) i (Le i n)) (ir:fold-app (ir:V 1) [(ir:K (Dec i))]) 0))
+        ((and (Eq "TC_APP" (Hd x)) (Eq "TC_APP" (Hd (tc-app-f x)))
+              (Eq "TC_FFI" (Hd (tc-app-f (tc-app-f x)))))
+          (define op (tc-ffi-val (tc-app-f (tc-app-f x))))
+          (define left (tc-app-x (tc-app-f x)))
+          (define right (tc-app-x x))
+          (define (binary slot kind)
+            (define a (walk left kind))
+            (define b (walk right kind))
+            (If (and a b) (ir:fold-app (ir:V slot) [a b]) 0))
+          ;; Only a final reduction makes wrapping intermediate sums and
+          ;; products exact. Predicate operands must retain natural order.
+          (cond
+            ((Eq expected "word")
+              (If (and (Equal op Mod) (Eq "TC_LIT" (Hd right)) (Eq 4294967296 (tc-lit-val right)))
+                (walk left "nat") 0))
+            ((Eq expected "bool")
+              (cond ((Equal op Lt) (binary 3 "nat"))
+                    ((Equal op And) (binary 4 "bool"))
+                    (else 0)))
+            ((Equal op Add) (binary 2 "nat"))
+            ((and word? (Equal op Mul)) (binary 3 "nat"))
+            (else 0)))
+        (else 0)))
+    (define body (walk (tc-lam-body fn) (If word? "word" "bool")))
+    (If (and n (all natural? (drop 1 (tc-lam-args fn))) body)
+      (ir:fold-app (ir:K (tc-row-hd shape))
+        [(ir:K n) (ir:F yes yes yes (_3 path) (If word? 3 4) body)]) 0))
+  (If (and (Eq "stdlib/derived" (definition-module path sut))
+           (Eq "TC_GLOBAL" (Hd arg)) (get-const (tc-global-path arg) sut))
+    (let* ((fn (got-entry-tc (tc-global-path arg) sut))
+           (shape (tc-lam-body (got-entry-tc path sut))))
+      (If (and (Eq "TC_LAM" (Hd fn)) (Eq "TC_ROW" (Hd shape)) (Eq 2 (Sz (tc-row-items shape))))
+        (compile fn shape) 0)) 0))
+
+(#export specialize scalar)

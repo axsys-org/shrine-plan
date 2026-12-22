@@ -25,9 +25,16 @@ unsigned goo_tag(pl_val v) {
 size_t goo_text(pl_val v, char *dst) {
     if (!pl_is_nat(v)) return 0;
     size_t n = pl_nat_byte_len(v);
-    if (dst)
+    if (dst && n) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        // Packed PLAN bytes already have the host byte order on these targets.
+        const void *bytes = pl_is_nat63(v) ? (const void *)&v : (const void *)pl_nat_limb_ptr(pl_ptr(v));
+        memcpy(dst, bytes, n);
+#else
         for (size_t i = 0; i < n; i++)
             dst[i] = pl_nat_byte_at(v, i);
+#endif
+    }
     return n;
 }
 
