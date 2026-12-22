@@ -142,6 +142,19 @@ scope if the definition or its captured inputs change. See the
 for a mounted consumer. Explicit typed projections remain available
 through `derived/field/via`.
 
+`derived/evaluate` records each port once in first-read order. Changing
+that order updates the trace you inspect. Only added or removed ports
+change subscriptions. Wide traces compare the changed range by numeric
+address, so a sparse port number needs no array of intervening slots.
+
+## Variable-height collections
+
+Use [`extents/pattern`](stdlib/extents.foil) to represent a run of estimated
+heights. `update` corrects one row and `join` combines runs in a balanced
+tree. To preserve a scroll position, `capture` the anchor before a change,
+map its rank through the edit, then `restore` it on the new tree. The
+[history test](tests/extents.foil) covers prepends and zero-height rows.
+
 ## Runtime components
 
 `stdlib/runtime.foil` imports the complete runtime. Existing bare imports keep

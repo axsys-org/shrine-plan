@@ -200,6 +200,29 @@
      \ values=row[nat]
      ^ row[maybe[nat]]
      | values.map (\ n=nat ./some(n))
+   + ports
+     ' Transient membership for changing traces. Node zero holds dense
+     ' publication inputs. Bound its mask so a sparse slot cannot allocate
+     ' storage proportional to its ordinal. Other ports keep exact keys.
+     @ inputs=nat other=mop[nat bool lt]
+     + dense
+       \ p=derived/port
+       ^ bool
+       | and (eq p.node 0) (lt p.slot 1024)
+     + insert
+       \ found=derived/ports p=derived/port
+       ^ derived/ports
+       ? (derived/ports/dense p) found.set_inputs((set_bit p.slot found.inputs))
+       | found.set_other found.other.put((derived/index/address p) ./true)
+     + collect
+       \ keys=row[derived/port]
+       ^ derived/ports
+       | keys.fold (derived/ports 0 (mop/empty)) derived/ports/insert
+     + has
+       \ p=derived/port found=derived/ports
+       ^ bool
+       ? (derived/ports/dense p) (ne 0 (get_bit p.slot found.inputs))
+       | found.other.has (derived/index/address p)
    + index
      ' A port is a pair of natural numbers. A diagonal pairing gives
      ' each pair one key without imposing a bit width on either ordinal.
@@ -220,10 +243,79 @@
        | derived/index
        ? subs.size index.watchers.put(at subs)
        index.watchers.del(at)
+     + ordered
+       ' Ordered traces need one pass. For arbitrary order, use the library
+       ' merge sort. Only membership is sorted, never the saved read trace.
+       \ keys=row[derived/port]
+       ^ row[nat]
+       = xs keys.map(derived/index/address)
+       ? (lt xs.len 2) xs
+       = up (lt xs.at(0) xs.at(1))
+       % i=nat 1
+       ^ row[nat]
+       ? (eq i xs.len) (? up xs xs.rev)
+       = a xs.at(i.dec)
+         b xs.at(i)
+       ? (? up (lt a b) (gt a b)) (_ i.inc)
+       ' Also accept repeated keys when seeding a fresh index directly.
+       % rest=list[nat] (list/sort_by[nat] le xs.stream) rev=list[nat] ./nil
+       ^ row[nat]
+       ? rest.is_nil rev.row.rev
+       ? (and (not rev.is_nil) (eq rev.head rest.head)) (_ rest.tail rev)
+       | _ rest.tail rev.cons(rest.head)
+     + seed
+       ' Build a balanced map once, sharing the first subscriber.
+       \ id=nat keys=row[nat]
+       ^ derived/index
+       = single (mop/sing[nat bool lt] id ./true)
+         tree
+           % low=nat 0 high=nat keys.len
+           ^ mop[nat mop[nat bool lt] lt]
+           ? (eq low high) (mop/empty)
+           = mid (div (add low high) 2)
+           | mop/n[nat mop[nat bool lt] lt] keys.at(mid) single (_ low mid) (_ mid.inc high)
+       | derived/index tree
+     + revise
+       \ id=nat was=row[nat] now=row[nat] index=derived/index
+       ^ derived/index
+       ? (equal was now) index
+       % i=nat 0 j=nat 0 m=mop[nat mop[nat bool lt] lt] index.watchers
+       ^ derived/index
+       = a was.at(i)
+         b now.at(j)
+         old (lt i was.len)
+         new (lt j now.len)
+       ? (and old (and new (eq a b))) (_ i.inc j.inc m)
+       ? (and old (or (not new) (lt a b)))
+         = left m.gut(a (mop/empty)).del(id)
+         | _ i.inc j (? left.size m.put(a left) m.del(a))
+       ? new (_ i j.inc m.put(b m.gut(b (mop/empty)).put(id ./true)))
+       | derived/index m
      + refile
+       ' evaluate supplies distinct reads in first-use order. Skip shared
+       ' ends before merging a changed range. A short side bounds the cost
+       ' of direct membership scans and needs no temporary index.
        \ id=nat was=row[derived/port] now=row[derived/port]
          index=derived/index
        ^ derived/index
+       ? (and (gt now.len 8) (eq index.watchers.size 0))
+         | derived/index/seed id (derived/index/ordered now)
+       ? (and (gt was.len 8) (gt now.len 8))
+         = start
+             % i=nat 0
+             ^ nat
+             ? (or (ge i was.len) (ge i now.len)) i
+             ? (equal was.at(i) now.at(i)) (_ i.inc) i
+           end
+             % i=nat 0
+             ^ nat
+             ? (or (ge (add start i) was.len) (ge (add start i) now.len)) i
+             ? (equal was.at((sub was.len.dec i)) now.at((sub now.len.dec i))) (_ i.inc) i
+           changed
+             \ keys=row[derived/port]
+             ^ row[nat]
+             | derived/index/ordered keys.take(sub(keys.len end)).drop(start)
+         | derived/index/revise id (changed was) (changed now) index
        =   kept
          | was.fold index
          \ tree=_ key=_
@@ -390,6 +482,24 @@
    + frame
      ! t
      @ state=t scope=derived/scope visited=nat published=nat
+   + extend
+     ' Once a long read trace diverges, append in constant space per
+     ' distinct read and materialize the ordered row only on success.
+     ! t
+     \ id=nat s=derived/scope prefix=row[derived/port] first=derived/plan[t]
+     ^ maybe[{* t row[maybe[nat]] row[derived/port]}]
+     % step=derived/plan[t] first known=derived/ports (derived/ports/collect prefix)
+       added=list[derived/port] ./nil
+     ^ maybe[{* t row[maybe[nat]] row[derived/port]}]
+     ? step
+       > {./done after=_ values=_}
+         | ./some (* after values (? added.is_nil prefix prefix.weld(added.row.rev)))
+       > {./need key=_ next=_}
+         ? (ge key.node id) ./none
+         = resume=derived/plan[t] (next (derived/scope/read key s))
+         ? (known.has key) (_ resume known added)
+         | _ resume (derived/ports/insert known key) added.cons(key)
+     ./none
    + evaluate
      ! t
      \ id=nat s=derived/scope prior=row[derived/port] first=derived/plan[t]
@@ -411,6 +521,7 @@
          ? (and (lt used seen.len) (equal seen.at(used) key))
            | _ resume seen used.inc
          = prefix=row[derived/port] (? (eq used seen.len) seen seen.take(used))
+         ? (gt used 8) (derived/extend[t] id s prefix step)
          ? (and used (prefix.has key)) (_ resume seen used)
          | _ resume prefix.snoc(key) used.inc
    + wake
