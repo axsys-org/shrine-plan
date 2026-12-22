@@ -708,11 +708,17 @@ def stage_mount_layer(wisp, base, number, mounts, timeout, warmup='1000'):
             [wisp, '--file-root', str(directory / 'src'), 'snap', 'root', '_'], directory, source, timeout,
             dict(os.environ, PL_CODE_WARMUP=effective_warmup))
         log = (directory / 'out.log').read_text(errors='replace')
-        match = re.search(r'^\((?:0\s+)?"MOUNT-LAYER-STAGED"\s+([0-9]+)\s+([0-9]+)\)', log, re.M)
+        match = re.search(
+            r'^\((?:0\s+)?"MOUNT-LAYER-STAGED"\s+([0-9]+|"(?:[^"\\]|\\.)*")\s+([0-9]+|"(?:[^"\\]|\\.)*")\)',
+            log, re.M)
         if not verdict(log, code, complete)[0] or not match:
             raise RuntimeError(f'staging mount layer failed: {directory}/out.log')
+        def _decode_plan_nat(tok):
+            if tok.startswith('"') and tok.endswith('"'):
+                return int.from_bytes(tok[1:-1].encode('utf-8'), 'little')
+            return int(tok)
         print(f'Mount layer staged in {seconds:.1f}s '
-              f'({match.group(1)} compiled, {match.group(2)} staged)', flush=True)
+              f'({_decode_plan_nat(match.group(1))} compiled, {_decode_plan_nat(match.group(2))} staged)', flush=True)
         prepared = directory / 'snap'
         (prepared / 'ready').write_text(key)
         (prepared / 'has-staged-mounts').write_text('1\n')
