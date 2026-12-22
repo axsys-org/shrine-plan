@@ -1,13 +1,13 @@
 """Profile the first viewport, new pages and revisits in a real Petafab workspace."""
 import argparse
 import json
-import math
 from pathlib import Path
 import random
 from time import perf_counter_ns
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from report_input_trials import quantiles
 from native_workspace import window, workload as foil_workload
 
 
@@ -48,11 +48,6 @@ def measure_windows(send, count, width, plan, local_pin):
     return rows, first_view
 
 
-def quantiles_ns(values):
-    ordered = sorted(values)
-    return {f'p{q}': ordered[math.ceil(len(values) * q / 100) - 1] for q in (50, 95, 99)}
-
-
 def profile_endpoint(url, count, width, offsets):
     parts = urlsplit(url)
     with urlopen(Request(entry(url, count), headers={'Accept': 'application/json'}), timeout=90) as response:
@@ -74,7 +69,7 @@ def profile_endpoint(url, count, width, offsets):
         observations.append(dict(offset=offset, bytes=len(body), headersNs=headers-start,
                                  bodyNs=received-headers, jsonNs=decoded-received, totalNs=decoded-start))
     return dict(count=count, width=width, observations=observations,
-                timings={key: quantiles_ns([row[key] for row in observations])
+                timings={key: quantiles([row[key] for row in observations])
                          for key in ('headersNs', 'bodyNs', 'jsonNs', 'totalNs')})
 
 
@@ -114,15 +109,15 @@ def main():
             for workload in ('first-visit', 'revisited'):
                 samples = [v for v in values if v['workload'] == workload]
                 group[workload] = dict(samples=len(samples), mounted=9,
-                    windowNs=quantiles_ns([v['windowNs'] for v in samples]),
-                    prepareNs=quantiles_ns([v['prepareNs'] for v in samples]),
-                    pageFetchNs=quantiles_ns([v['pageFetchNs'] for v in samples]))
+                    windowNs=quantiles([v['windowNs'] for v in samples]),
+                    prepareNs=quantiles([v['prepareNs'] for v in samples]),
+                    pageFetchNs=quantiles([v['pageFetchNs'] for v in samples]))
                 if samples[0].get('pageSource') == 'local-pin':
                     pins = {v['recipePin'] for v in samples}
                     if len(pins) != 1:
                         raise ValueError('Recipe changed within a measured case')
                     group[workload].update(recipePin=pins.pop(),
-                        localRecipeNs=quantiles_ns([v['localRecipeNs'] for v in samples]))
+                        localRecipeNs=quantiles([v['localRecipeNs'] for v in samples]))
             print(count, width, group, flush=True)
     summary = dict(units='ns', seed=args.seed, widths=args.widths, sizes=args.sizes,
                    fresh=args.fresh, warm=args.warm, caseOrder=cases, results=result)

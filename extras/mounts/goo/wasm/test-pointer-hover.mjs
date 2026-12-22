@@ -6,6 +6,13 @@ const samples=Number(process.env.GOO_HOVER_SAMPLES || 40);
 const browser=await launch();
 const page=await browser.newPage({viewport:{width:1280,height:900},reducedMotion:'reduce'});
 try {
+    await page.addInitScript(()=>addEventListener('petafab:boot',({detail})=>{
+        let body;
+        detail.observer={
+            projection(scene){body=scene.scrollPanes.find(p=>p.id==='catalog/body');},
+            submitted(){window.bodyPane=body;}
+        };
+    }));
     await page.goto(new URL('?renderer=webgl2&page=component/button&inspect=1',base).href);
     const canvas=page.locator('#gallery');
     await canvas.locator('xpath=self::*[@data-page="catalog/component/button"]').waitFor({timeout:60000});
@@ -66,4 +73,33 @@ try {
     const display={builds:after.builds-before.builds,labels:after.labels-before.labels,reused:after.reused-before.reused};
     const raw=rows.filter(r=>r.source==='pointerrawupdate').length;
     console.log(JSON.stringify({samples,raw,preSubmitMs:{p50:percentile('frame',.5),p95:percentile('frame',.95)},dispatchWaitMs:{p50:percentile('dispatch',.5),p95:percentile('dispatch',.95)},handlerMs:{p50:percentile('work',.5),p95:percentile('work',.95)},colors,display}));
+    // A stable scroll should draw the existing batch. Crossing a row must
+    // repopulate it so newly visible controls and labels enter the frame.
+    await page.setViewportSize({width:974,height:550});
+    await page.waitForFunction(()=>window.bodyPane?.maxOffset>100 && document.querySelector('#gallery').width===974);
+    const pane=await page.evaluate(()=>window.bodyPane);
+    await page.mouse.move(pane.x+pane.w-2,pane.y+1);
+    const wheel=async(delta,expected)=>{
+        await page.mouse.wheel(0,delta);
+        await page.waitForFunction(y=>window.bodyPane.offset===y,expected);
+        return counters();
+    };
+    const start=await wheel(1,1);
+    await page.evaluate(()=>{
+        const gl=document.querySelector('#gallery').getContext('webgl2');
+        const upload=gl.bufferSubData.bind(gl);
+        window.batches=0;
+        gl.bufferSubData=(target,...args)=>{
+            if(target===gl.ARRAY_BUFFER) window.batches++;
+            upload(target,...args);
+        };
+    });
+    await wheel(-1,0);
+    const again=await wheel(1,1);
+    assert.ok(again.frames>=start.frames+2);
+    assert.equal(again.builds,start.builds,'Stable scroll remounted the display');
+    assert.equal(again.labels,start.labels,'Stable scroll repainted text');
+    assert.equal(await page.evaluate(()=>window.batches),0,'Stable scroll uploaded geometry');
+    assert.ok((await wheel(pane.maxOffset-1,pane.maxOffset)).builds>again.builds,'Missing newly visible rows');
+    assert.ok(await page.evaluate(()=>window.batches)>0);
 } finally {await browser.close();}

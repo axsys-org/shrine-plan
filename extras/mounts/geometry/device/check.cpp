@@ -1,6 +1,7 @@
 // Headless contract test. The fixture exposes one update counter in the
 // first word of each record. All simulation and rendering laws live in Foil.
 #include "scheduled.hpp"
+#include "pixels.hpp"
 #ifdef LIVE_SHADER
 #include "reload.hpp"
 #endif
@@ -18,19 +19,6 @@ static void verify(Program& gpu,Residency& cache,const Packet& tick) {
         memcpy(&count,image.data()+size_t(i)*tick.stride,4);
         check(count==tick.version.revision,"GPU counter mismatch");
     }
-}
-
-static std::vector<byte> pixels(Program& gpu,Target& target,const char* path) {
-    auto image=gpu.read(target.surface,uint64(target.side)*target.side*4);
-    std::ofstream out(path,std::ios::binary);
-    out<<"P6\n"<<target.side<<" "<<target.side<<"\n255\n";
-    unsigned lit=0;
-    for (size_t i=0;i<image.size();i+=4) {
-        out.write(reinterpret_cast<const char*>(image.data()+i),3);
-        lit+=image[i]||image[i+1]||image[i+2];
-    }
-    check(out && lit>0,"empty render");
-    return image;
 }
 
 // The 512px fixture has a 480px main image and a 118px inner lens.
@@ -440,7 +428,9 @@ static void reload(Device* device,bool mesh,const char* const* edits=nullptr,boo
         while (steady_clock::now()<deadline) {
             frame();
             if (stream.gpu->update(shader)) break;
-            if (!success && stream.last.version.revision%25==0 && status().find("failed")!=std::string::npos) break;
+            // Failed compilations publish a status without a replacement.
+            // A software device may draw fewer than 25 frames by the deadline.
+            if (!success && status().find("failed")!=std::string::npos) break;
         }
         check(steady_clock::now()<deadline && shader.installed==before+success,"unexpected replacement");
         frame();

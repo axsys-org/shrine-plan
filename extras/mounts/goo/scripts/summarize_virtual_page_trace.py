@@ -2,8 +2,9 @@
 import argparse
 from collections import Counter, defaultdict
 import json
-from math import ceil
 from pathlib import Path
+
+from report_input_trials import quantiles, ranked
 
 
 def require(value, message):
@@ -42,25 +43,20 @@ def tail(cpu, native, end, endpoint):
     return phases(cpu + [('submitAndPresentBeforeEndpoint', submitted), (endpoint, end)])
 
 
-def ranked(rows, key, percentile):
-    ordered = sorted(rows, key=key)
-    return ordered[ceil(len(rows) * percentile / 100) - 1]
-
-
 def endpoint_summary(samples, name):
     selected = [row for row in samples if name in row]
     if not selected:
         return dict(samples=0)
-    p95 = ranked(selected, lambda row: row[name]['totalNs'], 95)
+    p95 = ranked(sorted(selected, key=lambda row: row[name]['totalNs']), 95)
     times = {}
     for field in ['totalNs', *p95[name]['stagesNs']]:
         entries = [r[name]['totalNs'] if field == 'totalNs' else r[name]['stagesNs'][field] for r in selected]
-        times[field] = {f'p{q}': ranked(entries, lambda n: n, q) for q in (50, 95)}
+        times[field] = timing_range(entries)
     return dict(samples=len(selected), timingsNs=times, p95Sample=p95)
 
 
 def timing_range(values):
-    return {f'p{q}': ranked(values, lambda n: n, q) for q in (50, 95)}
+    return quantiles(values, (50, 95))
 
 
 def summarize(directory, start_index=50000):

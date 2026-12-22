@@ -25,6 +25,7 @@ struct StorageSummary {
 struct Target {
     Residency& cache;
     Storage surface;
+    std::string address;
     Storage layout;
     uint32x2 extent{};
     uint32 layers=0;
@@ -86,6 +87,31 @@ class Program {
     };
     std::vector<Allocation> layout;
     goo_live::Usage traffic;
+    Storage staging;
+
+    // Host snapshots contain only flat records. Device addresses in a
+    // graph cannot be transferred independently of the heaps they name.
+    Storage* flat_bank(const Packet& p) {
+        auto* bank=cache.resolve(p.version);
+        if (!bank || !bank->owned.empty() || p.shader!=shader || p.width!=threads ||
+            uint64(p.count)*p.stride!=bank->buffer.range.size) return nullptr;
+        return bank;
+    }
+
+    void copy_to_bank(CommandBuffer* cmd,GpuRange src,GpuRange dst) {
+        auto stages=(mesh?Stage::mesh:Stage::vertex)|Stage::fragment|Stage::compute|Stage::transfer;
+        auto access=Access::shader_read|Access::shader_write|Access::transfer_read|Access::transfer_write;
+        barrier(cmd,stages,access,Stage::transfer,Access::transfer_write);
+        copy_memory(cmd,src,dst);
+        barrier(cmd,Stage::transfer,Access::transfer_write,stages,access);
+    }
+
+    uint64 upload_bank(Storage& bank,Storage& upload,TimelinePoint gate={}) {
+        auto& slot=acquire();
+        auto cmd=begin_commands(slot.pool);
+        copy_to_bank(cmd,gpu_range(upload.buffer),gpu_range(bank.buffer));
+        return cache.submit_one(cmd,{&bank,&slot.root,&upload},gate);
+    }
 
     // Allocate all destinations before wiring any edge. Reused heaps
     // change owners only after the transaction is certain to submit.
@@ -171,6 +197,7 @@ public:
     }
     Program(const Program&) = delete;
     ~Program() {
+        cache.retire(staging);
         for (auto& slot : slots) {
             cache.wait(slot.root.last);
             if (slot.transient) destroy_pso(slot.transient);
@@ -183,6 +210,7 @@ public:
 
     StorageSummary frames() const {
         StorageSummary result;
+        result.add(staging);
         for (const auto& slot : slots) result.add(slot.root);
         return result;
     }
@@ -216,12 +244,38 @@ public:
             for (size_t i=0;i<p.count;++i,address+=stride)
                 memcpy(upload.buffer.range.cpu+i*p.stride+offset,&address,sizeof address);
         }
-        auto& slot = acquire();
-        auto cmd = begin_commands(slot.pool);
-        copy_memory(cmd,gpu_range(upload.buffer),gpu_range(bank->buffer));
-        barrier(cmd,Stage::transfer,Access::transfer_write,Stage::compute,Access::shader_read|Access::shader_write);
-        cache.submit_one(cmd,{bank,&slot.root,&upload},gate);
+        upload_bank(*bank,upload,gate);
         cache.retire(upload);
+    }
+
+    void release_upload() { cache.retire(staging); }
+
+    std::vector<byte> export_state(const Packet& p) {
+        auto* bank=flat_bank(p);
+        if (!bank) return {};
+        return read(*bank,bank->buffer.range.size);
+    }
+
+    // Queue one copy after previous readers. The next draw or dispatch
+    // uses the same allocation, without waiting on the host for completion.
+    template<class Write>
+    bool import_state(const Packet& prior,const Packet& next,Write write) {
+        auto* bank=flat_bank(prior);
+        const auto& from=prior.version;
+        const auto& to=next.version;
+        if (!bank || from.address!=to.address || from.generation!=to.generation || from.revision>=to.revision ||
+            prior.count!=next.count || prior.stride!=next.stride ||
+            prior.shader!=next.shader || prior.width!=next.width) return false;
+        auto size=bank->buffer.range.size;
+        // A slow reader must never make us overwrite an in-flight upload.
+        if (staging.buffer.owner && (staging.buffer.range.size!=size ||
+            staging.last>timeline_completed_value(cache.clock))) release_upload();
+        if (!staging.buffer.owner) staging.buffer=create_gpu_heap(device,size);
+        if (!staging.buffer.owner) return false;
+        write(reinterpret_cast<char*>(staging.buffer.range.cpu),size);
+        auto serial=upload_bank(*bank,staging);
+        check(cache.publish(to,serial,to.revision-from.revision),"publish after import");
+        return true;
     }
 
     template<class Host,class Transfer,class Rebind>
@@ -349,11 +403,7 @@ public:
         if (bytes>src.size) return false;
         memcpy(src.cpu,edit.data.data,bytes);
         auto cmd=begin_commands(slot.pool);
-        auto stages=(mesh?Stage::mesh:Stage::vertex)|Stage::fragment|Stage::compute|Stage::transfer;
-        auto access=Access::shader_read|Access::shader_write|Access::transfer_read|Access::transfer_write;
-        barrier(cmd,stages,access,Stage::transfer,Access::transfer_write);
-        copy_memory(cmd,{src.gpu,bytes},{dst.gpu+at,bytes});
-        barrier(cmd,Stage::transfer,Access::transfer_write,stages,access);
+        copy_to_bank(cmd,{src.gpu,bytes},{dst.gpu+at,bytes});
         cache.submit_one(cmd,{bank,&slot.root});
         // Reopening the producer seeds the most recently committed value.
         memcpy(block.bytes.data()+at,edit.data.data,bytes);
@@ -392,7 +442,8 @@ public:
             auto& surface = view->surface;
             auto frame=view->begin(cmd);
             if (!frame.render_view) { end_commands(cmd); return true; }
-            begin_render_pass(cmd,{.colors={{.render_view=frame.render_view,.load=LoadOp::clear}}});
+            view->address=p.shader;
+            begin_render_pass(cmd,{.colors={{.render_view=frame.render_view,.load=LoadOp::clear,.clear={0,0,0,view->chain?1.f:0.f}}}});
             if (view->chain || view->zoom!=1) {
                 float w=frame.extent.x, h=frame.extent.y, side=std::min(w,h)*view->zoom;
                 set_viewport(cmd,{.x=(w-side)*.5f,.y=(h-side)*.5f,.width=side,.height=side});

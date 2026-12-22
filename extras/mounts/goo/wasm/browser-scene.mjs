@@ -1,3 +1,4 @@
+import {createScrollProjection} from './scroll-scene.mjs';
 import {loadGalleryImages} from '../atlas.js';
 import {openWebScene} from './prepared-scene.mjs';
 
@@ -36,11 +37,12 @@ export async function openGallery(story='catalog',observer) {
 async function openWorker(loading,observer) {
     const worker=new Worker(new URL('./gallery-worker.mjs',import.meta.url),{type:'module',name:'Goobase Foil'});
     const pending=new Map();
-    let sequence=0,closed,geometry;
+    let sequence=0,closed,geometry,project,source,body,scroll;
     function close(error=new Error('Gallery closed')) {
         if (closed) return;
         closed=error;
         worker.terminate();
+        project=source=body=scroll=undefined;
         for (const job of pending.values()) job.reject(error);
         pending.clear();
     }
@@ -62,7 +64,7 @@ async function openWorker(loading,observer) {
         return new Promise((resolve,reject)=>{
             const seq=++sequence;
             pending.set(seq,{resolve,reject,start:observer?performance.now():0});
-            try { worker.postMessage({seq,op,arg}); }
+            try { worker.postMessage({seq,op,arg,scroll}); scroll=undefined; }
             catch(error) { pending.delete(seq); reject(error); }
         });
     }
@@ -70,16 +72,39 @@ async function openWorker(loading,observer) {
     try {
         const source=await loading;
         deadline=setTimeout(()=>close(new Error('Enki worker startup timed out')),10000);
-        const {module,bindings}=await request('open',{...source,profile:!!observer});
-        geometry={bindings,...new WebAssembly.Instance(module).exports};
+        const {module,...spec}=await request('open',{...source,profile:!!observer});
+        geometry={...spec,...new WebAssembly.Instance(module).exports};
     } catch(error) {close(error);throw error;}
     finally {clearTimeout(deadline);}
+    project=createScrollProjection(geometry);
+    function mount(packet) {
+        if (packet.source) {
+            if (packet.source.display===null) packet.source.display=source.display;
+            source=packet.source;
+        }
+        const result=project(source,packet.offset);
+        body=result.body;
+        return result.scene;
+    }
     return {
         execution:'worker',geometry,
         describe:()=>request('describe'),
-        invoke:(ticket,value)=>request('invoke',{ticket,value}),
+        async invoke(ticket,value) {
+            const result=await request('invoke',{ticket,value});
+            if (result.ok) result.reply=mount(result.reply);
+            return result;
+        },
         inspectPin:(path,start)=>request('pin',{path,start}),
-        dispatch:event=>request('event',event),
+        async dispatch(event) {
+            // Preserve ordering with queued edits and let the worker consume
+            // one-shot effects. Flush the latest position before any query.
+            if (!pending.size && body && !source.once && event.type==='scroll'
+                && event.id===body.id && Number.isFinite(event.offset)) {
+                scroll={type:event.type,id:event.id,offset:event.offset};
+                return mount(scroll);
+            }
+            return mount(await request('event',event));
+        },
         async *fileChunks(file) {
             let read=0;
             while (read<file.chunks) {

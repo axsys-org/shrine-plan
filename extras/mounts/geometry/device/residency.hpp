@@ -116,6 +116,7 @@ public:
         return bytes;
     }
     size_t page_count() const { return pages.size(); }
+    TimelinePoint next_use() const { return {clock,submitted+1}; }
     void wait(uint64 serial) const {
         if (serial) wait_timeline({clock,serial});
     }
@@ -179,11 +180,14 @@ public:
         if (b.generation != id.generation || b.revision != id.revision || !b.storage.buffer.owner) return nullptr;
         return &b.storage;
     }
-    bool publish(const Version& id, uint64 serial) {
+    // A device dispatch commits one tick. A host producer may return a
+    // batch of completed ticks in one upload.
+    bool publish(const Version& id, uint64 serial, uint64 ticks=1) {
         auto it = bindings.find(id.address);
         if (it == bindings.end()) return false;
         auto& b = it->second;
-        if (b.generation != id.generation || !b.storage.buffer.owner || id.revision != b.revision+1 ||
+        if (b.generation != id.generation || !b.storage.buffer.owner ||
+            id.revision <= b.revision || id.revision-b.revision != ticks ||
             serial != b.storage.last || serial <= b.published) return false;
         b.published = serial;
         b.revision = id.revision;

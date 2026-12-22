@@ -3,9 +3,9 @@ import argparse
 from bisect import bisect_right
 from collections import Counter
 import json
-from math import ceil
 from pathlib import Path
 
+from report_input_trials import quantiles
 from summarize_virtual_page_trace import indexed, records, require
 
 
@@ -14,8 +14,13 @@ PHASES = [('toSurfaceCommit', 'commit'), ('toStateApplied', 'applied'), ('toOutp
 
 
 def stats(values):
-    ordered = sorted(values)
-    return {f'p{p}': ordered[ceil(len(ordered) * p / 100) - 1] for p in (50, 95, 99, 100)}
+    return quantiles(values, (50, 95, 99, 100))
+
+
+def events_from(path):
+    for line in path.read_text().splitlines():
+        stamp, event, obj, arg = line.split()
+        yield int(stamp), event, int(obj), int(arg)
 
 
 def compositor_trace(path):
@@ -23,9 +28,7 @@ def compositor_trace(path):
     # attached buffer, following commit, and presented event on one surface.
     frames = {}
     events = {}
-    for line in path.read_text().splitlines():
-        raw, event, obj, arg = line.split()
-        stamp = int(raw)
+    for stamp, event, obj, arg in events_from(path):
         if event == 'request':
             events = {}
             surface, feedback_id = obj, arg
@@ -35,7 +38,7 @@ def compositor_trace(path):
             continue
         if event == 'presented':
             require(obj == feedback_id, 'Unexpected surface feedback object')
-            end = stamp - (stamp - int(arg)) % 10**9
+            end = stamp - (stamp - arg) % 10**9
             require(end not in frames and events['request'] <= events['attach'] <= events['commit'] <= end,
                     'Feedback did not cover a fresh surface commit')
             frames[end] = events
@@ -52,9 +55,7 @@ def paced_output_trace(path, feedback):
     pending = None
     count = verified = 0
     verify_fifo = all(f['type'] == 'presented' for f in feedback.values())
-    for line in path.read_text().splitlines():
-        raw, event, obj, arg = line.split()
-        stamp = int(raw)
+    for stamp, event, obj, arg in events_from(path):
         if event == 'outputFrame':
             frames.append(stamp)
         elif event == 'outputCommit':
@@ -74,7 +75,7 @@ def paced_output_trace(path, feedback):
                 pending = None
         if event == 'presented':
             seq = outstanding.pop(obj)
-            require(feedback[seq]['presentNs'] % 10**9 == int(arg) and
+            require(feedback[seq]['presentNs'] % 10**9 == arg and
                     0 <= stamp - feedback[seq]['presentNs'] < 10**9, 'Different surface presentation')
             verified += 1
     if verify_fifo:

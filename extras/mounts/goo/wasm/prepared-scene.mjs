@@ -34,8 +34,8 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         return [platform,!!notifications,local,reducedMotion].join('|');
     }
     const tickStart=performance.now();
-    const scrollScene=createScrollProjection(runtime.project);
     const input=geometry(runtime.project);
+    const scrollScene=createScrollProjection(input);
     // Resolve against the projected bindings: modal scope, clips, enabled
     // state and visible bindings must match the scene the user is operating.
     const reflection=createReflection(runtime.stage?.query,()=>{
@@ -64,7 +64,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         const modal=scene.items.some(item=>item.modal);
         function bind(item,pane) {
             if (item===body || !input.binds(item.enabled!==false,!!item.action,!!item.observeHover || item.interaction==='hover',
-                pane,modal,!!item.modal,item.interaction==='dismiss')) return;
+                pane,modal,!!item.modal,item.interaction===input.dismiss)) return;
             if (!item.id || !item.bindingId || active.has(item.id))
                 throw new Error('Missing or ambiguous input binding for '+item.id);
             active.set(item.id,item);
@@ -166,7 +166,7 @@ export function createPreparedScene(runtime,{platform='native',notifications=fal
         doc.capabilities=Array.from(capabilities.values());
         return doc;
     }
-    return {dispatch,fileChunks,geometry:input,describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
+    return {dispatch,fileChunks,snapshot:()=>({source,offset}),geometry:input,describe,invoke:reflection.invoke,inspectPin:runtime.stage?.inspectPin};
 }
 
 // Both browser execution modes open the exact same resident pin and page.
@@ -194,28 +194,26 @@ export function readerHit(k,n,p,anchor) {
     }
     if (!best) return null;
     const span=best.spans.find(s=>x<=s.endX) || best.spans.at(-1);
-    let position=best.begin;
-    if (span) {
-        let low=0,high=span.stops.length-1;
-        while (low<high) {
-            const mid=(low+high)>>>1;
-            if (k.before(x,span.stops[mid],span.stops[mid+1])) high=mid; else low=mid+1;
-        }
-        position=span.bytes[low];
-    }
+    const position=span?span.bytes[stopIndex(span.stops,i=>k.before(x,span.stops[i],span.stops[i+1]))]:best.begin;
     return {position,cell:best.begin,lock:best.lock};
 }
-// The source offsets in Foil are UTF-8 bytes. Never index JavaScript text with them.
-function spanEdge(span,byte) {
-    const bytes=span.bytes;
-    if (byte<=bytes[0]) return span.stops[0];
-    if (byte>=bytes.at(-1)) return span.stops.at(-1);
-    return span.stops[bytes.indexOf(byte)];
+// Lower bound, saturated at the final stop, matching goo_reading/stop.
+// A byte between UTF-8 boundaries advances to the next physical stop.
+function stopIndex(stops,atOrAfter) {
+    let low=0,high=stops.length-1;
+    while (low<high) {
+        const mid=(low+high)>>>1;
+        if (atOrAfter(mid)) high=mid; else low=mid+1;
+    }
+    return low;
+}
+function spanEdge({bytes,stops},byte) {
+    return stops[stopIndex(bytes,i=>bytes[i]>=byte)];
 }
 export function projectReader(k,scene,n,p,g,previewPaint) {
     const geometry=n.readerGeometry;
     const y=Math.round(p.y-n.y);
-    if (y<n.dragTopEdge || y>n.h-n.dragBottomEdge || g.readerEdge) return false;
+    if (g.readerEdge || k.readerEdge(y,n.dragTopEdge,n.h-n.dragBottomEdge)) return false;
     const anchor=g.readerAnchor;
     const target=readerHit(k,n,p,anchor);
     if (!target) return false;
@@ -226,7 +224,7 @@ export function projectReader(k,scene,n,p,g,previewPaint) {
     for (const row of geometry.rows) {
         if (anchor.lock && row.begin!==anchor.cell) continue;
         for (const span of row.spans) {
-            if (span.bytes[0]>=hi || span.bytes.at(-1)<=lo) continue;
+            if (!k.selected(lo,hi,span.bytes[0],span.bytes.at(-1))) continue;
             const left=spanEdge(span,lo),right=spanEdge(span,hi);
             if (right>left) marks.set(span.before,{id:span.before+'/highlight',kind:'rect',x:n.x+left,
                 y:n.y+row.top-geometry.offset,w:right-left,h:row.height,clip:n.clip,pane:n.pane,fill:geometry.fill});

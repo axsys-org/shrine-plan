@@ -1,21 +1,19 @@
 """Measure single-step thumb motion during an uninterrupted native Wayland drag."""
 import argparse
 import json
-import math
 import os
 import subprocess
 import time
 from collections import defaultdict
 from pathlib import Path
 
+from report_input_trials import quantiles
 from check_virtual_pane import PACKAGE, Seat
 from headless_wayland import prepared_viewport, private_seat, running, wait_for
 
 
 def distribution(values):
-    ordered = sorted(values)
-    return {key:round(ordered[math.ceil(len(ordered)*q)-1],3) for key,q in
-            [('p50',.50),('p95',.95),('p99',.99)]} if ordered else {}
+    return {key: round(value, 3) for key, value in quantiles(values).items()} if values else {}
 
 
 def analyze(raw):

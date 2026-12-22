@@ -58,10 +58,11 @@ function install(gl, vertex, fragment) {
     const blockCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORM_BLOCKS);
     if (blockCount !== 1) throw Error('The WebGL atlas shader must expose the 16-byte viewport uniform block.');
     gl.uniformBlockBinding(program, 0, 0);
-    const uniforms = gl.createBuffer();
-    gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
-    gl.bufferData(gl.UNIFORM_BUFFER, 16, gl.DYNAMIC_DRAW);
-    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniforms);
+    const uniforms = [gl.createBuffer(), gl.createBuffer()];
+    for (const buffer of uniforms) {
+        gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
+        gl.bufferData(gl.UNIFORM_BUFFER, 16, gl.DYNAMIC_DRAW);
+    }
     for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
         const u = gl.getActiveUniform(program, i);
         if (u.type===gl.UNSIGNED_INT_SAMPLER_2D) gl.uniform1i(gl.getUniformLocation(program,u.name),2);
@@ -91,6 +92,7 @@ function install(gl, vertex, fragment) {
     let capacity = 0;
     let backdrop, snapshotWidth, snapshotHeight;
     const viewport = new Float32Array(4);
+    let bound;
 
     function texture(target) {
         const handle = gl.createTexture();
@@ -187,27 +189,40 @@ function install(gl, vertex, fragment) {
             backdrop=null;
         }
         if (!frame.runs.length) return;
-        viewport[0] = 2 / width;
-        viewport[1] = 2 / height;
-        gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
-        gl.bufferSubData(gl.UNIFORM_BUFFER, 0, viewport);
+        if (viewport[0] !== Math.fround(2 / width) || viewport[1] !== Math.fround(2 / height)) {
+            viewport.set([2 / width, 2 / height, 0, 0]);
+            for (const buffer of uniforms) {
+                gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
+                gl.bufferSubData(gl.UNIFORM_BUFFER, 0, viewport);
+            }
+        } else if (frame.dy) {
+            viewport[3] = frame.dy;
+            gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms[1]);
+            gl.bufferSubData(gl.UNIFORM_BUFFER, 12, viewport, 3, 1);
+        }
         gl.bindBuffer(gl.ARRAY_BUFFER, quads);
         const bytes = frame.count * QUAD_BYTES;
         if (capacity < bytes) {
             capacity = 2 ** Math.ceil(Math.log2(bytes));
             gl.bufferData(gl.ARRAY_BUFFER, capacity, gl.DYNAMIC_DRAW);
         }
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.memory);
+        if (frame.memory) gl.bufferSubData(gl.ARRAY_BUFFER, 0, frame.memory);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlasTexture);
         gl.activeTexture(gl.TEXTURE1);
         gl.enable(gl.SCISSOR_TEST);
         const sx = pw / width, sy = ph / height;
         for (const run of frame.runs) {
-            const c = run.clip;
-            const x = Math.max(0, Math.round(c.x * sx)), y = Math.max(0, Math.round(c.y * sy));
+            const dy = run.body ? frame.dy : 0;
+            const buffer = uniforms[dy ? 1 : 0];
+            if (bound !== buffer) {
+                gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, buffer);
+                bound = buffer;
+            }
+            const c = run.clip, top=c.y+(run.local?dy:0);
+            const x = Math.max(0, Math.round(c.x * sx)), y = Math.max(0, Math.round(top * sy));
             const right = Math.min(pw, Math.round((c.x + c.w) * sx));
-            const bottom = Math.min(ph, Math.round((c.y + c.h) * sy));
+            const bottom = Math.min(ph, Math.round((top + c.h) * sy));
             if (right <= x || bottom <= y) continue;
             gl.scissor(x, ph - bottom, right - x, bottom - y);
             if (run.mesh) {
@@ -258,7 +273,7 @@ function install(gl, vertex, fragment) {
         textures.clear();
         gl.deleteFramebuffer(copyFramebuffer);
         gl.deleteVertexArray(vao);
-        for (const buffer of [quads, corners, uniforms]) gl.deleteBuffer(buffer);
+        for (const buffer of [quads, corners, ...uniforms]) gl.deleteBuffer(buffer);
         gl.deleteProgram(program);
     }
 

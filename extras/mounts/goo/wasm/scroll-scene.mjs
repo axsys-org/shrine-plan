@@ -48,7 +48,13 @@ function overlays(g,source,markers) {
             const {n,modes}=box;
             const anchor=moved(box.anchor), boundary=moved(box.boundary);
             if (!anchor || (n.boundaryId && !boundary)) continue;
-            const area=boundary?intersection(g,intersection(g,boundary,source.contentViewport),viewport):viewport;
+            let area=viewport;
+            if (boundary) {
+                const view=source.contentViewport;
+                const [x,w]=g.boundary(boundary.x,boundary.w,view.x,view.w,source.width,g.inset);
+                const [y,h]=g.boundary(boundary.y,boundary.h,view.y,view.h,source.height,g.inset);
+                area={x,y,w,h};
+            }
             if (!area.w || !area.h) continue;
             const gap=n.gap??g.gap;
             const [x,edgeX]=g.axis(anchor.x,anchor.w,n.w,area.x,area.w,gap,modes[0]);
@@ -58,6 +64,11 @@ function overlays(g,source,markers) {
         return panels;
     };
 }
+
+// Attach placement to the projected order, outside the serializable scene.
+// Only a fixed prefix followed by one moving layer can use a single offset.
+const layers=new WeakMap();
+export const scrollLayer=items=>layers.get(items);
 
 function retain(g,source) {
     const view=source.contentViewport;
@@ -82,6 +93,9 @@ function retain(g,source) {
     }
     const place=markers.length && overlays(g,source,markers);
     const end=view.y+view.h;
+    const layer=!markers.length && nodes.every(node=>node.moving) && rail.every(n=>
+        n.x+n.w<=view.x || n.x>=view.x+view.w || n.y+n.h<=view.y || n.y>=end)
+        ? {first:rail.length,view} : null;
     return requested=>{
         const [offset,maxOffset]=g.limits(requested,bottom,end);
         const panels=place?place(offset):null;
@@ -120,11 +134,12 @@ function retain(g,source) {
                 if(h) scrollPanes.push({...n,y,h});
             }
         }
+        if (layer && body) layers.set(items,{layer,offset});
         return {offset,items,scrollPanes,body};
     };
 }
 
-export function createScrollProjection(project) {
+export function createScrollProjection(input) {
     let records,render,previous;
     return (source,requested)=>{
         if (!source.contentViewport) {
@@ -132,7 +147,7 @@ export function createScrollProjection(project) {
             return {scene:source,offset:0};
         }
         if (source.items!==records) {
-            render=retain(geometry(project),source);
+            render=retain(input,source);
             records=source.items;
             previous=null;
         }

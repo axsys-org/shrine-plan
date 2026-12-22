@@ -52,7 +52,7 @@ class TestStdio(unittest.TestCase):
             return 200, '{"version":5}'
 
         session = Session(str, None, surface)
-        session.handle(INIT)
+        self.assertIn("goo_actions", session.handle(INIT)["result"]["instructions"])
         session.handle(READY)
         listed = session.handle(request("tools/list"))["result"]["tools"]
         self.assertEqual({t["name"] for t in listed} - {"eden_list", "eden_eval", "eden_inspect"},
@@ -103,6 +103,7 @@ class TestStdio(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], -32700)
         self.assertEqual(early["error"]["code"], -32002)
         self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+        self.assertNotIn("goo_actions", init["result"]["instructions"])
         self.assertEqual(ping["result"], {})
         self.assertEqual(tools["id"], "tools")
         self.assertEqual({t["name"] for t in tools["result"]["tools"]}, {"eden_list", "eden_inspect", "eden_eval"})

@@ -3,14 +3,15 @@
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <stdexcept>
 
 namespace goo_plan {
 using Json = nlohmann::json;
 using std::string;
 
-inline void require(bool ok, const string &detail) {
-    if (!ok) throw std::runtime_error(detail);
+inline void require(bool ok, std::string_view detail) {
+    if (!ok) throw std::runtime_error(string(detail));
 }
 inline string hex(const unsigned char *data, size_t n) {
     string result;

@@ -142,7 +142,8 @@ function syncAccessibleControls(current) {
         proxies.delete(id);
     }
     let cursor=accessibleChoices.firstElementChild;
-    for (const [id,{n,role}] of controls) {
+    for (const [id,{at,role}] of controls) {
+        const n=indexedItems[at];
         let el=proxies.get(id);
         if (!el) {
             el=document.createElement('button');
@@ -244,12 +245,13 @@ function indexScene(items) {
         order[at]=n.paintAt??0xffffffff;
         if(n.moved || n.focusFor) patches.push(at);
         if (!byId.has(n.id)) byId.set(n.id,at);
-        if (!rules().scope(hasModal,!!n.modal,n.interaction==='dismiss')) continue;
-        if (n.interaction==='dismiss' && n.enabled!==false) dismiss=n;
+        const closing=n.interaction===rules().dismiss;
+        if (!rules().scope(hasModal,!!n.modal,closing)) continue;
+        if (closing && n.enabled!==false) dismiss=n;
         if (focusable(n)||n.observeHover||n.interaction==='hover') order[at]|=1;
         if (hasModal && !n.modal) continue;
         const role=semantic(n);
-        if (role) controls.set(n.id,{n,role});
+        if (role) controls.set(n.id,{at,role});
     }
     painter.index(scene,byId,{order,patches});
 }
@@ -258,7 +260,7 @@ function reconcile(next,wasModal) {
     const target=find(next.focusTarget), origin=find(modalOrigin), current=find(state.focus);
     const held=gesture?.item, live=held && indexedItems[byId.get(held.id)];
     const capture=live && rules().survives(live.enabled!==false,held.kind===live.kind,held.bindingId===live.bindingId,
-        hasModal,!!live.modal,live.interaction==="dismiss");
+        hasModal,!!live.modal,live.interaction===rules().dismiss);
     const mounted=gesture?.panes.some(p=>byPane.has(p.id) && rules().scope(hasModal,!!byPane.get(p.id).modal,false));
     const {command}=step('project',!!capture,typeof next.focusTarget==='string',valid(target),
         wasModal&&!hasModal,valid(origin),valid(current),hasModal,!!mounted);
@@ -279,7 +281,11 @@ function setScene(next,event) {
     if (previewPaint?.source!==next) previewPaint=undefined;
     scene=next;
     if (!Array.isArray(next.items)) throw new Error('Foil returned no prepared items.');
-    if (next.items!==indexedItems) indexScene(next.items);
+    if (next.items!==indexedItems) {
+        // A translated batch keeps the same control and command ordinals.
+        if (painter.slide(next)) indexedItems=next.items;
+        else indexScene(next.items);
+    }
     byPane.clear();
     for (const pane of next.scrollPanes||[]) {
         if (!pane.id || byPane.has(pane.id)) throw Error('Missing or duplicate pane ID '+pane.id);
@@ -575,7 +581,7 @@ function dragCaret(g,p) {
 function primary(n) {
     if (!n || n.enabled===false) return;
     const k=rules(),on=value(n)==='true';
-    const command=k.press(n.interaction==='dismiss',k.bindings.picker.includes(n.kind),!!n.activateOnClick,
+    const command=k.press(n.interaction===k.dismiss,k.bindings.picker.includes(n.kind),!!n.activateOnClick,
         k.bindings.toggle.includes(n.kind),k.bindings.exclusive.includes(n.kind),on);
     switch(k.bindings.press[command]) {
         case 'activate': send({type:'activate',id:n.id});break;
@@ -633,7 +639,7 @@ function moveReader(g,p) {
     const ev=dragEvent(g,p,'move');
     const n=find(g.item.id);
     if (!n) return;
-    const edge=ev.y<(n?.dragTopEdge || 0)?-1:ev.y>n.h-(n?.dragBottomEdge || 0)?1:0;
+    const edge=rules().readerEdge(ev.y,n.dragTopEdge||0,n.h-(n.dragBottomEdge||0));
     const coalesce=n.latestDrag && (g.readerEdge??0)===edge;
     g.readerEdge=edge;
     send(ev,coalesce?'drag/'+n.id:'');
@@ -938,7 +944,7 @@ function keydown(e) {
         case 'adjust': updateValue(n,String(k.adjust(arrow,Number(value(n))||0,!!n.rtl,n.maximum)));break;
         case 'activate': primary(n);break;
         case 'next': case 'previous': {
-            const pane=byPane.get(n?.pane)||byPane.get('catalog/body');
+            const pane=byPane.get(n?.pane)||byPane.get(k.body);
             if (pane && k.scope(hasModal,!!pane.modal,false)) scroll(pane,command==='previous'?-pane.h:pane.h);
             break;
         }

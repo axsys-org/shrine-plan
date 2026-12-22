@@ -61,7 +61,8 @@ try {
   assert.equal(await set(1, 0, origin, "expected"), 422);
   assert.equal(await set(1, 0, origin, "unknown"), 422);
   assert.equal(await set(1, 6284, origin, "azimuth"), 422);
-  app.stdin.write("(bunny/coat eden 110)\n");
+  assert.equal(await set(1, 4, origin, "/finish/roughness"), 422);
+  app.stdin.write(`(bunny/preset eden (bunny/read eden) '/finish/roughness "Gloss")\n`);
   await check(2, 110, "Eden");
   await observer.getByText("Rev 2", {exact: true}).waitFor();
   assert.equal(await observer.getByRole("slider", {name: "Roughness"}).inputValue(), "110");
@@ -117,9 +118,18 @@ try {
   assert.equal(await observer.getByRole("slider", {name: "Roughness"}).inputValue(), await slider.inputValue());
   assert.equal(streams, 1);
   const writes = [...log.matchAll(/Grove revision (\d+) +both mounts .*?GPU (\d+) bytes/g)];
-  assert.deepEqual(writes.map(m => Number(m[1])), Array.from({length: latest + 1}, (_, i) => i));
-  assert.ok(writes.slice(1).every(m => m[2] === "4"));
-  console.log("PASS", writes.length - 1, "changes from Shrine UI and Eden, one four-byte copy per revision");
+  // Only the unpaced pointer burst can commit more than once per draw.
+  // Every discrete edit and the final scrub position must reach both views.
+  assert.equal(+writes[0][1], 0);
+  assert.equal(+writes.at(-1)[1], latest);
+  for (let i = 1; i < writes.length; ++i) {
+    const prior = +writes[i - 1][1], next = +writes[i][1];
+    assert.ok(next > prior);
+    if (next !== prior + 1) assert.ok(prior >= 3 && next <= revision);
+    assert.equal(+writes[i][2], 4);
+  }
+  console.log("PASS", latest, "revisions,", writes.length - 1, "four-byte copies,",
+    latest + 1 - writes.length, "pointer updates coalesced");
 } finally {
   await browser?.close();
   app.kill();

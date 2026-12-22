@@ -16,6 +16,23 @@ try {
         if (process.env.GOO_TEST_RENDERER) url.searchParams.set('renderer',process.env.GOO_TEST_RENDERER);
         await page.goto(url.href);
         await page.locator('canvas[data-page="catalog"]').waitFor();
+        if (!touch) await page.evaluate(async()=>{
+            const url=location.href;
+            const {openGallery}=await import('/wasm/browser-scene.mjs');
+            history.replaceState({},'','?page=component/button');
+            const app=await openGallery();
+            try {
+                const first=await app.dispatch({type:'viewport',width:974,height:550});
+                const ticket=(await app.describe()).controls.flatMap(c=>c.actions)[0].ticket;
+                const id=first.scrollPanes.find(p=>p.maxOffset && p.id===app.geometry.body).id;
+                const next=await app.dispatch({type:'scroll',id,offset:1});
+                if (app.execution!=='worker' || !first.display || next.display!==first.display ||
+                    next.scrollPanes.find(p=>p.id===id).offset!==1) throw Error('Lost retained scroll');
+                if ((await app.invoke(ticket)).ok) throw Error('Accepted pre-scroll ticket');
+                const resized=await app.dispatch({type:'viewport',width:390,height:550});
+                if (resized.display===next.display) throw Error('Stale display after resize');
+            } finally {app.close();history.replaceState({},'',url);}
+        });
         await context.setOffline(true);
         const id=value=>page.locator('[id="'+value+'"]');
         const activate=async value=>{await id(value).focus();await page.keyboard.press('Enter');};

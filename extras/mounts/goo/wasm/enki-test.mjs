@@ -129,6 +129,13 @@ try {
   assert.equal(editor.dispatch({...size,width:970}).items.find(n=>n.id===field.id).value,'Ωllo');
   const projected=createPreparedScene(createGalleryInstance(traced,'catalog',undefined,'component/popover'));
   const start=projected.dispatch({type:'viewport',width:974,height:690});
+  // Probe the actual publication, including signed, fractional scroll positions.
+  const {selected:overlaps,visible}=projected.geometry;
+  for(let lo=0;lo<8;lo++) for(let hi=lo+1;hi<=8;hi++)
+    for(let l=0;l<8;l++) for(let r=l+1;r<=8;r++)
+      assert.equal(!!overlaps(lo,hi,l,r),Math.max(lo,l)<Math.min(hi,r));
+  for(let y=-5;y<=10;y+=0.25)
+    assert.equal(!!visible(y,4,0,2,7),y>-4 && y<9);
   const body=start.scrollPanes.find(p=>p.id==='catalog/body');
   assert.ok(body?.maxOffset>0);
   const ready=calls;

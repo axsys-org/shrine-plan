@@ -86,7 +86,7 @@ struct Preview {
         if (crossed) event["linkGesture"] = "drag";
         if (event.at("phase") != "move") return false;
         auto y = std::round(coord(event, "y"));
-        if (y < top || y > bottom) return false;
+        if (placement::readerEdge(y, top, bottom)[0]) return false;
         end = reader->hit(event, &start).byte;
         crossed |= start.byte != end;
         last = event;
@@ -104,7 +104,7 @@ struct Preview {
         for (auto &row : reader->rows) {
             if (start.lock && row.begin != start.cell) continue;
             for (auto &s : row.spans) {
-                if (s.bytes[0] >= hi || s.bytes.back() <= lo) continue;
+                if (!placement::selected(lo, hi, s.bytes.front(), s.bytes.back())[0]) continue;
                 float left = s.at(lo), right = s.at(hi);
                 if (right > left) marks.emplace(s.before, Rect{x + left, y + row.y, right - left, float(row.h)});
             }

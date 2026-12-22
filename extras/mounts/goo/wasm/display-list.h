@@ -58,17 +58,20 @@ static int builds,misses,reused;
 static unsigned lastGeneration;
 static float lastDensity,lastX,lastY;
 static int lastSlug;
-static void span(Box clip,int first,int resource=0) {
+// Quad passes use the first two spare model words for the inclusive
+// source range. A scroll must move the entire pass together.
+static void span(int index,Box clip,int first,int resource=0) {
     const int length=int(output.size())-first;
     if (!length) return;
     if (!draws.empty()) {
         auto& p=draws.back();
         if (resource!=-1 && p.resource==resource && p.clip.x==clip.x && p.clip.y==clip.y && p.clip.w==clip.w && p.clip.h==clip.h) {
+            p.root[1]=float(index);
             p.count+=length;
             return;
         }
     }
-    draws.push_back({clip,float(first),float(length),float(resource)});
+    draws.push_back({clip,float(first),float(length),float(resource),{float(index),float(index)}});
 }
 static void model(const Command& c,const Detail& d,float turns) {
     const Box b=c.box, v=list.viewport;
@@ -266,7 +269,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             output.push_back(q);
         }
         if(d.path && !icon(d.path,b,rgba(ink,c.opacity))) return false;
-        span(c.clip,first,bg.kind==19?-1:bg.kind==12?material:0);
+        span(index,c.clip,first,bg.kind==19?-1:bg.kind==12?material:0);
         first=int(output.size());
         if(c.op==Op::image && d.image) {
             const bool poster=(d.flags&Model) && d.image>0;
@@ -281,7 +284,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
                 q.fill=d.flags&ImageMask?rgba(ink):Color{};
                 double a=turns*6.28318530718;
                 q.stroke=turns?Color{float(cos(a)),float(sin(a)),0,1}:Color{};
-                output.push_back(q); span(c.clip,first,d.image);
+                output.push_back(q); span(index,c.clip,first,d.image);
             }
             continue;
         }
@@ -295,7 +298,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
                 const Color tint=rgba(ink);
                 for(int i=first;i<int(output.size());++i) output[i].fill=tint;
             }
-            span(c.clip,first); ++reused;
+            span(index,c.clip,first); ++reused;
             continue;
         }
         ++misses;
@@ -339,7 +342,7 @@ static bool emit(float density,double now,int focus,int hover,int pressed,int ke
             d.cachedFirst=int(retained.size()); d.cachedCount=int(output.size())-first; d.cachedInk=ink;
             retained.insert(retained.end(),output.begin()+first,output.end());
         }
-        span(d.field?c.visible:c.clip,first,surface?material:0);
+        span(index,d.field?c.visible:c.clip,first,surface?material:0);
     }
     return true;
 }

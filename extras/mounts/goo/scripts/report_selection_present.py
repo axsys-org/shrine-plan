@@ -2,17 +2,9 @@
 import argparse
 from bisect import bisect_left
 import json
-from math import ceil
 from pathlib import Path
-from statistics import median
-
-
-def read_events(path):
-    events=[]
-    for line in path.read_text().splitlines():
-        stamp,kind,resource,arg=line.split()
-        events.append((int(stamp),kind,int(resource),int(arg)))
-    return events
+from report_input_trials import latency_ms, ranked
+from report_page_cadence import events_from
 
 
 def analyze(matched,events,stamps):
@@ -40,21 +32,17 @@ def analyze(matched,events,stamps):
                          repaintToPresent=(end-repaint[0])/1e6,
                          encodeToPresent=(end-frame['encodedNs'])/1e6,
                          inputToPresent=(end-start)/1e6))
-    index=ceil(.95*len(rows))-1
-    def stats(key):
-        values=sorted(r[key] for r in rows)
-        return dict(p50Ms=round(median(values),3),p95Ms=round(values[index],3))
     return dict(samples=len(rows),earlierCommitSamples=sum(r['earlierOutputCommits']>0 for r in rows),
                 withinRefresh=sum(r['inputToPresent']<1000/240 for r in rows),
-                stages={key:stats(key) for key in rows[0] if key not in ('seq','earlierOutputCommits')},
-                atEncodeToPresentP95=sorted(rows,key=lambda r:r['encodeToPresent'])[index])
+                stages={key:latency_ms(r[key] for r in rows) for key in rows[0] if key not in ('seq','earlierOutputCommits')},
+                atEncodeToPresentP95=ranked(sorted(rows,key=lambda r:r['encodeToPresent']), 95))
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory',type=Path)
     out=parser.parse_args().directory
-    events=read_events(out/'compositor-phases.txt')
+    events=list(events_from(out/'compositor-phases.txt'))
     stamps=[e[0] for e in events]
     result={p.stem.removesuffix('-matched'):analyze(json.loads(p.read_text()),events,stamps)
             for p in sorted(out.glob('*-matched.json'))}

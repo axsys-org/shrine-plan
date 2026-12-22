@@ -148,7 +148,17 @@ struct Gallery {
     unsigned paintFirst = 0;
     float paintEdge = 0;
     vector<Node> nodes, scratch;
-    unordered_map<string, Binding> bindings;
+    unordered_map<string, size_t> bindings;
+    Node *bound(const string &id) {
+        auto at = bindings.find(id);
+        if (at == bindings.end()) return nullptr;
+        const size_t index = at->second;
+        if (index < nodes.size() && nodes[index].item.id == id) return &nodes[index];
+        // Flushing a pending selection can reorder the projection before paint.
+        for (auto &n : nodes)
+            if (n.item.id == id) return &n;
+        return nullptr;
+    }
     std::ofstream trace;
     bool viewportOnly = false;
 #ifdef GOO_BUNDLE_ONLY
@@ -607,7 +617,9 @@ struct Gallery {
             if (!n->boundary.empty()) {
                 auto boundary = lookup(n->boundary);
                 if (!boundary) continue;
-                area = boundary->intersect(view).intersect(area);
+                auto [left, w] = placement::boundary(boundary->x, boundary->w, view.x, view.w, width, inset);
+                auto [top, h] = placement::boundary(boundary->y, boundary->h, view.y, view.h, height, inset);
+                area = {float(left), float(top), float(w), float(h)};
                 p.clip = area;
             }
             if (area.w <= 0 || area.h <= 0) continue;
@@ -624,7 +636,8 @@ struct Gallery {
             p.edgeY = ey;
             panels.emplace(i.id, p);
         }
-        for (const auto &n : nodes) {
+        for (size_t index = 0; index < nodes.size(); ++index) {
+            const auto &n = nodes[index];
             auto &i = n.item;
             if (i.kind == marker) continue;
             bool pane = !n.pane.id.empty();
@@ -728,8 +741,8 @@ struct Gallery {
                 if (item.pane != i.pane) item.pane = i.pane;
             }
             if (foil_input::binds(i.enabled, i.action, i.observe_hover || i.interaction == "hover", pane, modal, i.modal, i.interaction == dismiss)) {
-                require(!i.id.empty() && !n.bind.id.empty() && bindings.emplace(i.id, n.bind).second,
-                        "Ambiguous binding " + i.id);
+                if (i.id.empty() || n.bind.id.empty() || !bindings.emplace(i.id, index).second)
+                    throw std::runtime_error("Ambiguous binding " + i.id);
             }
         }
         stamps.resize(frame.items.size());
@@ -801,18 +814,18 @@ struct Gallery {
             return;
         }
         if (op == "hover" && !e.at("inside").get<bool>() && id == hovered) hovered.clear();
-        auto at = bindings.find(id);
-        if (at == bindings.end()) return;
-        const Binding &bind = at->second;
+        const Node *target = bound(id);
+        if (!target) return;
+        const Binding &bind = target->bind;
         if (op == "scroll") {
             const int pos = integer(e.at("offset"));
-            for (const Node &n : nodes)
-                if (!fullProjection && n.pane.id == id && n.preparedFrom >= 0 && pos >= n.preparedFrom && pos <= n.preparedTo &&
-                    (shift.pane.empty() || shift.pane == id)) {
-                    shift = {id, bind.id, pos, pos - n.pane.offset, n.pane.horizontal, n.box()};
-                    translated = id == drawing && !e.contains("drafts") && preview.last.is_null();
-                    return;
-                }
+            const auto &n = *target;
+            if (!fullProjection && n.pane.id == id && n.preparedFrom >= 0 && pos >= n.preparedFrom && pos <= n.preparedTo &&
+                (shift.pane.empty() || shift.pane == id)) {
+                shift = {id, bind.id, pos, pos - n.pane.offset, n.pane.horizontal, n.box()};
+                translated = id == drawing && !e.contains("drafts") && preview.last.is_null();
+                return;
+            }
         }
         if (op == "hover") {
             if (e.at("inside").get<bool>()) hovered = id;
@@ -831,13 +844,9 @@ struct Gallery {
             value = e.at("key");
             if (e.value("shift", false) && !value.starts_with("Shift+")) value = "Shift+" + value;
         } else if (op == "hover" || op == "focus") {
-            for (auto &n : nodes)
-                if (n.item.id == id) {
-                    if (op == "focus" && !n.item.notify_tab_focus) return;
-                    if (op == "hover" && !n.item.observe_hover && n.item.interaction != "hover") return;
-                    if (op == "hover" && n.paintOnlyHover) return;
-                    break;
-                }
+            const auto &item = target->item;
+            if (op == "focus" && !item.notify_tab_focus) return;
+            if (op == "hover" && (target->paintOnlyHover || (!item.observe_hover && item.interaction != "hover"))) return;
             if (op == "hover") value = e.at("inside").dump();
         } else if (op == "combo")
             value = e.at("action");
@@ -846,13 +855,10 @@ struct Gallery {
         else if (op == "drag") {
             Json motion = e;
             if (!e.contains("timeMs")) motion["timeMs"] = ns() / 1000000;
-            if (bind.reflected)
-                for (auto &n : nodes)
-                    if (n.item.id == id) {
-                        motion["x"] = n.item.w - coord(e, "x");
-                        motion["dx"] = -coord(e, "dx");
-                        break;
-                    }
+            if (bind.reflected) {
+                motion["x"] = target->item.w - coord(e, "x");
+                motion["dx"] = -coord(e, "dx");
+            }
             value = motion.dump();
         } else if (op != "activate" && op != "input-focus" && op != "dismiss")
             value = e.dump();
@@ -865,14 +871,13 @@ struct Gallery {
         if (e.contains("captureFor")) {
             capture = str(e.at("captureFor"));
             e.erase("captureFor");
-            if (auto at = bindings.find(capture); at != bindings.end()) previous = at->second.id;
+            if (auto *n = bound(capture)) previous = n->bind.id;
         }
         if (e.contains("drafts")) {
             for (auto &[id, value] : e.at("drafts").items()) {
-                const auto &binding = bindings.at(id);
-                auto it = std::find_if(nodes.begin(), nodes.end(), [&](auto &n) { return n.item.id == id; });
-                require(it != nodes.end() && !it->item.live, "Unexpected retained value");
-                prepare("input", binding.id, str(value), true);
+                auto *it = bound(id);
+                require(it && !it->item.live, "Unexpected retained value");
+                prepare("input", it->bind.id, str(value), true);
                 it->item.value = str(value);
                 it->stamp = 0;
             }
@@ -903,8 +908,8 @@ struct Gallery {
                     break;
                 }
         if (!capture.empty()) {
-            const auto at = bindings.find(capture);
-            out["sameBinding"] = at != bindings.end() && at->second.id == previous;
+            const auto *n = bound(capture);
+            out["sameBinding"] = n && n->bind.id == previous;
         }
         out["draftBatchVersion"] = 1;
         out["draftsApplied"] = true;

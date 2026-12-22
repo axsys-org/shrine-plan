@@ -1,6 +1,9 @@
 #pragma once
 #include "kernel.hpp"
 #include "ticks.hpp"
+#ifdef SCENE_PROVIDERS
+#include "providers.hpp"
+#endif
 #include <functional>
 
 namespace clock_program {
@@ -27,13 +30,20 @@ inline Application open_runtime() {
 struct Scheduled {
     Ticks clock;
     Simulation sim;
+#ifdef SCENE_PROVIDERS
+    Providers providers;
+#endif
     Packet last{};
     std::unique_ptr<Program> gpu;
 
     uint64 clockGeneration=0;
     const bool mesh;
     Scheduled(GooRuntime* app, const char* binding, unsigned hz,bool use_mesh=false)
-        : clock(app,binding,hz),mesh(use_mesh) {}
+        : clock(app,binding,hz),
+#ifdef SCENE_PROVIDERS
+          providers(app),
+#endif
+          mesh(use_mesh) {}
 
     // A layout generation changes independently of the producer clock.
     template<class Host> bool update(Host& writer) {
@@ -81,14 +91,28 @@ struct Scheduled {
               packet->version.revision==t.serial,"invalid dispatch");
         if (!gpu) gpu=std::make_unique<Program>(cache,*packet,format,mesh);
         if (opening) gpu->open(*packet);
+#ifdef SCENE_PROVIDERS
+        if (opening) {
+            providers.reset(*gpu);
+            last=*packet;
+            last.version.revision=0;
+        }
+        check(providers.issue(*gpu,last,*packet),"compute dispatch");
+#else
         check(gpu->issue(*packet),"clock dispatch");
+#endif
         last=std::move(*packet);
         check(clock.submitted(t).status==200,"clock acknowledgement");
     }
 
-    void draw(Target& target, Value view) {
+    void draw(Target& target, Camera view,std::optional<uint32> projection={}) {
+        uint32 settings=projection.value_or(0);
+#ifdef SCENE_PROVIDERS
+        providers.flush(*gpu,last);
+        settings=projection.value_or(providers.drawWord);
+#endif
         const auto& v=last.version;
-        auto packet=sim.request(mesh?"mesh":"draw",v.generation,v.revision,view);
+        auto packet=sim.request(mesh?"mesh":"draw",v.generation,v.revision,view,0,false,settings);
         check(packet && gpu->issue(*packet,&target),"scene draw");
     }
 };
@@ -110,15 +134,17 @@ struct DeviceProbe {
     std::function<Views()> views;
 
     static unsigned sample(void* context,PinSession* vm,Value request) {
-        // The live simulation bank is authoritative. Completed retired
-        // allocations drain through Residency::collect on the owner thread.
+        // Device residency can lag the active host revision until a draw.
         if (request != 1) return 0;
         return static_cast<DeviceProbe*>(context)->report(vm);
     }
     unsigned report(PinSession* vm) const {
         auto state=cache.deferred();
         auto attached=views();
-        const auto& v=stream.last.version;
+        auto v=stream.last.version;
+#ifdef SCENE_PROVIDERS
+        if (stream.providers.local) v=stream.providers.resident.version;
+#endif
         unsigned count=0;
         auto write=[&](const char* domain,StorageSummary storage,bool released=false,bool pending=false) {
             if (!storage.bytes) return;

@@ -1,3 +1,4 @@
+import {scrollLayer} from './wasm/scroll-scene.mjs';
 import {flags as F} from './wasm/text-api.mjs';
 import {PAGE, openText, Images, slug} from './atlas.js';
 
@@ -82,15 +83,21 @@ function displayList(atlas) {
         for(let p=0;p<packed.length;p+=19) {
             const clip={x:packed[p],y:packed[p+1],w:packed[p+2],h:packed[p+3]}, key=packed[p+6];
             runs.push(key< -1?{clip,mesh:resources[-key-1],root:packed.subarray(p+7,p+19)}:
-                {clip,start:packed[p+4],count:packed[p+5],image:resources[key],snapshot:key===-1});
+                {clip,first:packed[p+7],last:packed[p+8],start:packed[p+4],count:packed[p+5],image:resources[key],snapshot:key===-1});
         }
-        return {count,runs,memory:new Uint8Array(api.memory.buffer,api.batch(),count*80),animated:api.animated()};
+        return {count,runs,dy:0,memory:new Uint8Array(api.memory.buffer,api.batch(),count*80),animated:api.animated()};
     }
     function stats() {
         const [builds,labels,reused,visible]=[0,1,2,3].map(api.displayStats);
         return {builds,labels,reused,visible};
     }
-    return {index,frame,pick:api.pick,stats};
+    // Editable glyphs use the intersection of the field and its clip.
+    // Remount a field crossing the viewport edge instead of moving that cut.
+    function clipped(view,dy) {
+        return inputs.some(({field,i})=>field && i.clip===view &&
+            (i.y+Math.min(0,dy)<view.y || i.y+i.h+Math.max(0,dy)>view.y+view.h));
+    }
+    return {index,frame,pick:api.pick,stats,clipped,editing:id=>id && inputs.some(({field,i})=>field && i.id===id)};
 }
 
 async function webgpuDevice(canvas,retry) {
@@ -151,7 +158,8 @@ async function configureWebGPU(canvas,device) {
     device.addEventListener('uncapturederror',event=>{
         canvas.dispatchEvent(new CustomEvent('goobase-device-lost',{detail:event.error}));
     });
-    const uniform=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+    const viewport=new Float32Array(4);
+    const uniforms=[0,1].map(()=>device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}));
     const sampler=device.createSampler({minFilter:'linear',magFilter:'linear'});
     let storage=null, storageSize=0, bindingAtlas=null;
     let modelPipeline, depth, backdrop;
@@ -188,8 +196,14 @@ async function configureWebGPU(canvas,device) {
             groups.clear();
         }
         if(bindingAtlas!==atlas.view) {bindingAtlas=atlas.view;groups.clear();}
-        device.queue.writeBuffer(uniform,0,new Float32Array([2/width,2/height,0,0]));
-        if(frame.count) device.queue.writeBuffer(storage,0,frame.memory,0,frame.count*80);
+        if(viewport[0]!==Math.fround(2/width) || viewport[1]!==Math.fround(2/height)) {
+            viewport.set([2/width,2/height,0,0]);
+            for(const buffer of uniforms) device.queue.writeBuffer(buffer,0,viewport);
+        } else if(frame.dy) {
+            viewport[3]=frame.dy;
+            device.queue.writeBuffer(uniforms[1],12,viewport,3,1);
+        }
+        if(frame.memory && frame.count) device.queue.writeBuffer(storage,0,frame.memory,0,frame.count*80);
         const encoder=device.createCommandEncoder();
         const [r,g,b,a]=clear;
         const target=context.getCurrentTexture(),view=target.createView();
@@ -204,8 +218,9 @@ async function configureWebGPU(canvas,device) {
         pass.setPipeline(pipeline);
         for(const run of frame.runs) {
             const c=run.clip, fx=pw/width, fy=ph/height;
-            const x=Math.max(0,Math.round(c.x*fx)),y=Math.max(0,Math.round(c.y*fy));
-            const right=Math.min(pw,Math.round((c.x+c.w)*fx)),bottom=Math.min(ph,Math.round((c.y+c.h)*fy));
+            const top=c.y+(run.local?frame.dy:0);
+            const x=Math.max(0,Math.round(c.x*fx)),y=Math.max(0,Math.round(top*fy));
+            const right=Math.min(pw,Math.round((c.x+c.w)*fx)),bottom=Math.min(ph,Math.round((top+c.h)*fy));
             if(right<=x||bottom<=y) continue;
             if(run.mesh) {
                 pass.end();
@@ -245,13 +260,16 @@ async function configureWebGPU(canvas,device) {
                 pass.setPipeline(pipeline);
             }
             const image=run.snapshot?backdrop:run.image||blank;
-            if(!groups.has(image)) {
+            if(!groups.has(image)) groups.set(image,[]);
+            const pair=groups.get(image), lane=run.body && frame.dy?1:0;
+            if(!pair[lane]) {
+                const uniform=uniforms[lane];
                 const resources=[{buffer:uniform},{buffer:storage},atlas.view,sampler,image.view,sampler,pathView];
-                groups.set(image,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
-                    entries:resources.map((resource,binding)=>({binding,resource}))}));
+                pair[lane]=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+                    entries:resources.map((resource,binding)=>({binding,resource}))});
             }
             pass.setScissorRect(x,y,right-x,bottom-y);
-            pass.setBindGroup(0,groups.get(image));
+            pass.setBindGroup(0,pair[lane]);
             pass.draw(6,run.count,0,run.start);
         }
         pass.end();device.queue.submit([encoder.finish()]);
@@ -291,7 +309,7 @@ async function configureWebGPU(canvas,device) {
 
 export async function createPainter(canvas, preference='auto') {
     if (!['auto','webgpu','webgl2'].includes(preference)) throw Error('Unknown renderer: '+preference);
-    let device;
+    let device, destroyed=false;
     if (preference==='webgpu' || (preference==='auto' && navigator.gpu)) {
         // A canvas can acquire only one context type. Keep the original available
         // for WebGL if WebGPU fails after acquiring its presentation context.
@@ -318,10 +336,49 @@ export async function createPainter(canvas, preference='auto') {
         device=await webglDevice(canvas);
         canvas.dataset.renderer='webgl2';
     }
-    const glyphs=await openText(device).catch(error=>{device.destroy();throw error;});
-    let scene=null, model={}, destroyed=false, redraw=0;
-    let patches,indices,targets,bounds;
+    const glyphs=await openText(device).catch(error=>{destroyed=true;device.destroy();throw error;});
+    let scene=null, model={}, redraw=0;
+    let patches,indices,targets,bounds,resident,translation;
+    // Keep only metadata for the last GPU upload. No borrowed WASM views
+    // survive render, and a new source order always starts a new layer.
+    function slide(next) {
+        const w=canvas.clientWidth,h=canvas.clientHeight;
+        const place=scrollLayer(next.items);
+        if (!resident || next.display!==scene.display || resident.layer!==place?.layer || bounds[0]!==w || bounds[1]!==h) return;
+        const {items,layer:{view,first},offset}=resident;
+        const dy=offset-place.offset;
+        if (items.length!==next.items.length || display.clipped(view,dy)) return;
+        for(let i=first;i<items.length;i++) {
+            const a=items[i], b=next.items[i];
+            if (a.paintAt===undefined || a.paintAt!==b.paintAt || a.y+dy!==b.y) return;
+            if (a.clip!==view && (a.clip.y+dy!==b.clip.y || a.clip.h!==b.clip.h)) return;
+        }
+        scene=next;
+        translation=dy;
+        return true;
+    }
+    function mount() {
+        resident=translation=undefined;
+        display.index(scene,indices,targets,...bounds);
+    }
+    function pick(x,y) {
+        if (translation) {
+            const v=resident.layer.view;
+            if (x>=v.x && x<v.x+v.w && y>=v.y && y<v.y+v.h) {
+                const local=y-translation;
+                if (local>=v.y && local<v.y+v.h) return display.pick(x,local);
+                // A newly exposed strip was outside the old hit bands.
+                mount();
+            }
+        }
+        return display.pick(x,y);
+    }
+    function canReuse(state) {
+        return !patches && !state.drafts.size && !state.preedit && !display.editing(state.focus);
+    }
     function schedule() {
+        if (translation!==undefined) mount();
+        resident=undefined;
         if(!redraw && !destroyed) redraw=requestAnimationFrame(()=>{redraw=0; if(scene) render();});
     }
     const display=displayList(glyphs);
@@ -343,8 +400,9 @@ export async function createPainter(canvas, preference='auto') {
     }
     function index(next,ids,hits) {
         scene=next; indices=ids; targets=hits; patches=null;
-        bounds=[canvas.clientWidth,canvas.clientHeight];
-        display.index(scene,ids,hits,...bounds);
+        const w=canvas.clientWidth,h=canvas.clientHeight;
+        bounds=[w,h];
+        mount();
     }
     device.listen?.(schedule);
     window.addEventListener('online',schedule);
@@ -357,17 +415,45 @@ export async function createPainter(canvas, preference='auto') {
         const pw=Math.max(1,Math.round(width*density)), ph=Math.max(1,Math.round(height*density));
         if(canvas.width!==pw||canvas.height!==ph) {canvas.width=pw;canvas.height=ph;}
         if(width!==bounds[0]||height!==bounds[1]) index(scene,indices,targets);
-        const frame=display.frame(model,patches,density,pw,ph,images);
-        glyphs.publish();
+        let frame;
+        if (translation!==undefined && canReuse(model) && resident.hover===model.hover &&
+            resident.focus===model.focus && resident.keyboard===model.keyboard && resident.reduce===motion.matches &&
+            resident.pressed===model.pressed && resident.pw===pw && resident.ph===ph &&
+            Number.isInteger(translation*ph/height)) {
+            frame=resident.frame;
+            frame.dy=translation;
+        } else {
+            if (translation!==undefined) mount();
+            frame=display.frame(model,patches,density,pw,ph,images);
+            glyphs.publish();
+            resident=undefined;
+            const place=scrollLayer(scene.items);
+            if (place && !frame.animated && canReuse(model)) {
+                const {first,view}=place.layer;
+                if (frame.runs.every(r=>!r.mesh && !r.snapshot && (r.last<first || r.first>=first))) {
+                    for(const r of frame.runs) {
+                        r.body=r.first>=first;
+                        const c=r.clip;
+                        r.local=r.body && (c.y!==view.y || c.h!==view.h);
+                    }
+                    resident={layer:place.layer,offset:place.offset,items:scene.items,pw,ph,reduce:motion.matches,
+                        focus:model.focus,keyboard:model.keyboard,hover:model.hover,pressed:model.pressed,frame};
+                }
+            }
+        }
         const bg=rgb(scene.background,0xffffff);
         device.submit(frame,width,height,pw,ph,bg<0?[0,0,0,0]:[(bg>>16)/255,(bg>>8&255)/255,(bg&255)/255,1],glyphs.texture,images.blank);
+        frame.memory=null;
         if(frame.animated) schedule();
     }
     return {
         canvas,
-        index,pick:display.pick,displayStats:display.stats,
+        index,slide,pick,displayStats:display.stats,
         draw(state,marks) {model=state;patches=marks;render();},
-        formatEdit:glyphs.formatEdit,scrollField:glyphs.scrollField,moveCaret:glyphs.moveCaret,caretHit:glyphs.caretHit,
+        formatEdit:glyphs.formatEdit,scrollField:glyphs.scrollField,moveCaret:glyphs.moveCaret,caretHit(id,x,y,clip) {
+            const dy=translation && indices.get(id)>=resident.layer.first?translation:0;
+            return glyphs.caretHit(id,x,y-dy,{y:clip.y-dy,h:clip.h});
+        },
         destroy() {
             destroyed=true;glyphs.clear();
             canvas.removeEventListener('webglcontextlost',suspend);

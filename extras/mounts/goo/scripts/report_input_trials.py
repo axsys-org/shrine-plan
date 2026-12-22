@@ -3,11 +3,28 @@ import argparse
 import json
 import math
 from pathlib import Path
+from statistics import median
+
+
+def ranked(ordered, p):
+    """Nearest rank on a nonempty sorted sequence, as in profiler/summary."""
+    return ordered[(len(ordered) * p - 1) // 100]
+
+
+def quantiles(values, points=(50, 95, 99)):
+    ordered = sorted(values)
+    return {f'p{p}': ranked(ordered, p) for p in points}
+
+
+def latency_ms(values):
+    # Text and selection reports use the midpoint median for even counts.
+    ordered = sorted(values)
+    return dict(p50Ms=round(median(ordered), 3), p95Ms=round(ranked(ordered, 95), 3))
 
 
 def distribution(trials):
     def p95_ms(samples):
-        return round(sorted(samples)[math.ceil(.95 * len(samples)) - 1] / 1000, 3)
+        return round(ranked(sorted(samples), 95) / 1000, 3)
     pooled = [sample for trial in trials for sample in trial]
     return dict(samples=len(pooled), pooled_p95_ms=p95_ms(pooled),
                 trial_p95_ms=[p95_ms(trial) for trial in trials])

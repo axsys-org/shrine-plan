@@ -2,12 +2,11 @@
 import argparse
 from contextlib import contextmanager
 import json
-import math
 from pathlib import Path
-import statistics
 import subprocess
 import time
 
+from report_input_trials import latency_ms
 from check_virtual_pane import PACKAGE, Seat
 from headless_wayland import prepared_viewport, private_seat, running
 
@@ -42,9 +41,7 @@ def gallery(slug, seat, args, out):
 
 
 def dist(samples):
-    ordered = sorted(samples)
-    return {'n': len(samples), 'p50Ms': round(statistics.median(ordered),3),
-            'p95Ms': round(ordered[math.ceil(.95*len(ordered))-1],3)}
+    return dict(n=len(samples), **latency_ms(samples))
 
 
 def presentation_replay(seat, out, slug, samples, coords):

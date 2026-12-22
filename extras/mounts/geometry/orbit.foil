@@ -1,0 +1,109 @@
+~~ next
+-* '/geometry/particles
+-* '/stdlib/runtime/provision
+
+ ' One turn is 2^32. Store whole turns beside the fraction so a tick
+ ' can cross zero without a carry into the next particle.
+ + orbit
+   + move
+     \ p=nat v=nat dt=nat
+     ^ nat
+     | mod (add p (mul v dt)) 4294967296
+   + speeds
+     ' In base R=2^64, ones has n digits equal to one. Dividing
+     ' (n-1)*R^n - (ones-1) by R-1 gives the digits 0..n-1.
+     \ first=nat n=nat
+     ^ nat
+     ? (not n) 0
+     = top (bex (mul n 64))
+       divisor (bex 64).dec
+       ones (div top.dec divisor)
+       ramp (div (sub (mul n.dec top) ones.dec) divisor)
+     | add (mul first ones) ramp
+   + state
+     @ count=nat rates=nat phases=nat revision=nat
+   + advance
+     \ previous=maybe[:/state] input=nat count=nat stride=nat prior=nat tick=nat
+     ^ {* maybe[:/state] maybe[nat]}
+     = reject={* maybe[:/state] maybe[nat]} (* previous ./none)
+     ? (or (ne stride 8) (or (not count) (gt count 1000000))) reject
+     ? (or (ne tick prior.inc) (gt tick 4294967295)) reject
+     = old=:/state
+         > {./some s=_} previous (:/state count (:/speeds count count) input prior)
+         s
+     ? (or (ne old.revision prior) (ne old.count count)) reject
+     ' Lift p + v*dt to separated lanes. dt is one scalar for the bank.
+     ' (2*count-1)*tick < 2^53, so the upper word always absorbs carry.
+     = law=derived/word_form[nat] (derived/word orbit/move)
+       emit law.emit
+       values [old.phases old.rates 1]
+     ? (ne law.arity 3) reject
+     = next (emit (\ i=nat values.at(i)) add (\ a=nat b=nat (? (eq b 1) a (mul a b))))
+     (* (./some (:/state count old.rates next tick)) (./some next))
+   + program
+     @ run={\ maybe[:/state] nat nat nat nat nat ^ {* maybe[:/state] maybe[nat]}}
+   + prepare
+     \ ignored=nat
+     ^ :/program
+     | :/program :/advance
+   ' One declaration supplies both the Eden choices and the draw word.
+   ' The functions run at publication. Only the word varies between draws.
+   + layers
+     ^ row[provision/need]
+     [(provision/need '/material ["ember" "pearl"] ./true)
+      (provision/need '/geometry ["spiral" "knot"] ./true)
+      (provision/need '/animation ["orbit" "wave"] ./true)]
+   + vary
+     \ slot=path base=str change={\ str ^ str}
+     ^ str
+     = layers orbit/layers
+       hits (row/range 0 layers.len).filter(\ i=nat (equal slot layers.at(i).slot))
+     ? (ne hits.len 1) "#error Unknown orbit slot"
+     | str/cat_all ["((root.look & " (bex hits.at(0)).show "u) != 0u ? " (change base) " : " base ")"]
+   + wave
+     \ p=str
+     ^ str
+     | str/cat_all ["(" p " + float3(0,.16*sin(6.*" p ".x + 2.5*" p ".z - float(root.tick%1440u)*(6.28318530718/1440.)),0))"]
+   + knot
+     ' A (2,3) torus knot. Retain a little of the disk as strand thickness.
+     \ disk=str
+     ^ str
+     | str/cat_all ["(float3((.59+.23*cos(3*a))*cos(2*a),.23*sin(3*a),"
+         "(.59+.23*cos(3*a))*sin(2*a)) + .085*" disk ")"]
+   + pearl
+     \ pigment=str
+     ^ str
+     | str/cat_all ["lerp(" pigment ",float3(.68,.71,.78)+.32*cos(float3(.1,1.55,3.)+11.*length(p)+3.*p.y),.94)"]
+   + shader
+     ' Emit only this closed expression at publication. No source patching
+     ' or compilation occurs when the live provider changes.
+     ^ str
+     = law=derived/word_form[str] (derived/word orbit/move)
+       emit law.emit
+       args=row[str] ["before" "(root.count+i)" "1u"]
+       op (\ symbol=str a=str b=str (str/cat_all ["(" a symbol b ")"]))
+     ? (ne law.arity 3) "#error Unsupported orbit step"
+     = fraction (emit (\ i=nat args.at(i)) (op "+") (op "*"))
+     | str/join str/nl
+       ["#include <NoGraphicsAPI/shader.slang>"
+        "struct Phase { uint fraction, turns; };"
+        "struct Root { Phase* data; uint count, tick, hz, yaw, selection, look; };"
+        "GPU_ROOT(Root, root);"
+        "[numthreads(128,1,1)]"
+        "void computeMain(uint i : SV_DispatchThreadID) {"
+        "    if (i >= root.count) return;"
+        "    Phase p=root.data[i]; uint before=p.fraction;"
+        (str/cat_all ["    p.fraction=" fraction ";"])
+        "    p.turns += uint(p.fraction < before);"
+        "    root.data[i]=p;"
+        "}"
+        "float3 position(uint i) {"
+        "    float r=.045+.88*sqrt(frac(float(i)*.618034));"
+        "    float a=(i%3)*2.094395+5*r+.35*sin(i*114.31);"
+        "    a+=float(root.data[i].fraction)*(6.28318530718/4294967296.0);"
+        "    float y=.115*sin(6*r+root.tick*.003)+.05*sin(i*23.32);"
+        (str/cat_all ["    float3 point=" (orbit/vary '/geometry "float3(r*cos(a),y,r*sin(a))" orbit/knot) ";"])
+        (str/cat_all ["    return " (orbit/vary '/animation "point" orbit/wave) ";"])
+        "}"
+        (particles/project "    float3 p=position(i);"
+          (str/cat_all ["    if(!picked) o.rgb=" (orbit/vary '/material "o.rgb" orbit/pearl) ";"]))]

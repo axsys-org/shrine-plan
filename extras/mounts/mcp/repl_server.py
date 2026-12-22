@@ -130,12 +130,13 @@ class Session:
                     or not isinstance(params.get("capabilities"), dict)):
                 raise RpcError(-32602, "Expected protocolVersion, clientInfo and capabilities")
             self.phase = "negotiated"
+            actions = "Use goo_actions on a record to discover controls and their inputs. " if self.goo else ""
             return {
                 "protocolVersion": version if version in VERSIONS else VERSIONS[0],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "eden-repl", "version": "1.0"},
                 "instructions": "Discover live records with eden_list and eden_inspect. "
-                                "Use goo_actions on a record to discover controls and their inputs. "
+                                + actions +
                                 "Mounted Foil constructors and published hands are available in eden_eval.",
             }
         if self.phase != "ready":
