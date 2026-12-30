@@ -12,6 +12,9 @@
 -* '/clim/desktop/state
 -* '/clim/desktop/render
 -* '/clim/desktop/actions
+-* '/clim/figma/layout
+-* '/clim/figma/drag
+-* '/clim/figma/canvas
 
  ' Shrine Spatial Desktop Application Runner & Foot Entrypoint.
  ' Connects the native Metal GPU + Cocoa window host loop to a live
@@ -56,6 +59,108 @@
              | _ cur
          | _ cur
 
+   + count_placed_nodes
+     \ pl=figma_layout/placed_node
+     ^ nat
+     % i=nat 0 acc=nat 1
+     ^ nat
+     ? (ge i pl.children.len) acc
+     | _ i.inc (add acc (clim_desktop_app/count_placed_nodes pl.children.at(i)))
+
+   + pack_xy
+     \ x=nat y=nat
+     ^ nat
+     | add (mul x 4294967296) y
+
+   + emit_figma_traj
+     \ on=bool frame_id=nat seq=nat st=clim_desktop/state
+     ^ nat
+     ? (not on) 0
+     ? st.figma_vp
+       > ./none 0
+       > {./some vp=_}
+         = sel_id | figma_canvas/selected_node_id vp
+           obj_xy=nat
+             ? (figma_layout/find_placed vp.rt.reflect_mount.placed sel_id)
+               > ./none 0
+               > {./some pl=_} (clim_desktop_app/pack_xy pl.x pl.y)
+           obj_wh=nat
+             ? (figma_layout/find_placed vp.rt.reflect_mount.placed sel_id)
+               > ./none 0
+               > {./some pl=_} (clim_desktop_app/pack_xy pl.w pl.h)
+           raw_xy=nat
+             ? vp.gesture
+               > ./none 0
+               > {./some g=_} (clim_desktop_app/pack_xy g.ptr_x g.ptr_y)
+           cand_xy=nat
+             ? vp.gesture
+               > ./none 0
+               > {./some g=_} (clim_desktop_app/pack_xy g.dst_rect.x g.dst_rect.y)
+           cand_wh=nat
+             ? vp.gesture
+               > ./none 0
+               > {./some g=_} (clim_desktop_app/pack_xy g.cand_w g.cand_h)
+         ; (clim_native/diag_mark ./true 8 224 0 frame_id seq raw_xy obj_xy)
+         ; (if vp.gesture.is_some
+              (clim_native/diag_mark ./true 8 225 0 frame_id obj_wh cand_xy cand_wh)
+              0)
+         0
+
+   + emit_alloc_snap
+     \ on=bool fid=nat
+     ^ nat
+     ? (not on) 0
+     = ;dc | clim_native/diag_config 0
+       nb  | if (gt dc.len 3) dc.at(3) 0
+       oa  | if (gt dc.len 4) dc.at(4) 0
+       g2l | if (gt dc.len 6) dc.at(6) 0
+     | clim_native/diag_mark ./true 3 185 3 fid nb oa g2l
+
+   + select_scopes
+     \ exp_static=bool frozen=row[clim_render/gpu_scope] st=clim_desktop/state
+       fonts=clim_ui_text/font_set sc=clim_desktop_render/scene_cache
+     ^ {* scopes=row[clim_render/gpu_scope] cache=clim_desktop_render/scene_cache}
+     ? (and exp_static (gt frozen.len 0)) (* frozen sc)
+     | clim_desktop_render/render_gpu_scopes_with_fonts st (./some fonts) sc
+
+   + maybe_capture_mode_d
+     \ on=bool sess=clim_window/session fonts=clim_ui_text/font_set st=clim_desktop/state
+     ^ nat
+     ? (not on) 0
+     = drw_cap | clim_desktop_render/render_with_fonts st (./some fonts)
+       ;px_cap | clim_render/render sess.device sess.layer_pso fonts.ctx st.win_w st.win_h geom/one drw_cap
+     ; (Seq px_cap 0)
+     0
+
+   + present_step
+     \ d_on=bool exp_no_pres=bool exp_static=bool exp_mode_d=bool
+       sess=clim_window/session fonts=clim_ui_text/font_set st_c=clim_desktop/state
+       fid1=nat serial=nat nodes_pl=nat hit_cnt=nat
+       cache=clim_render/gpu_scoped_cache sc=clim_desktop_render/scene_cache
+       frozen_scopes=row[clim_render/gpu_scope]
+     ^ {* presented=bool cache=clim_render/gpu_scoped_cache sc=clim_desktop_render/scene_cache next_fr=row[clim_render/gpu_scope]}
+     ; (clim_native/diag_mark d_on 5 168 1 fid1 st_c.figma_rev 0 0)
+     = ;built | clim_desktop_app/select_scopes exp_static frozen_scopes st_c fonts sc
+     = {* scopes=_ next_sc=_} built
+     = next_fr=row[clim_render/gpu_scope]
+         ? (and exp_static (eq frozen_scopes.len 0)) scopes
+         frozen_scopes
+     ; (Seq next_fr 0)
+     ; (clim_native/diag_mark d_on 5 169 2 fid1 scopes.len 0 0)
+     ? exp_no_pres
+       (* ./true cache next_sc next_fr)
+     ; (clim_native/diag_mark d_on 6 170 1 fid1 serial scopes.len 0)
+     = ;pr | clim_window/present_gpu_scopes sess serial fonts.ctx st_c.win_w st_c.win_h scopes cache
+     = {* ok=_ nc=_} pr
+     = ok_n | if ok 1 0
+       hr_n | if nc.heap_reused 1 0
+     ; (clim_native/diag_mark d_on 6 171 2 fid1 serial ok_n hr_n)
+     ; (clim_native/diag_mark d_on 9 240 0 fid1 nodes_pl nc.prims_reused hit_cnt)
+     ; (clim_native/diag_mark d_on 9 241 0 fid1 nc.unique_blobs nc.scopes_reused hr_n)
+     = ;_cap | clim_desktop_app/maybe_capture_mode_d (and exp_mode_d ok) sess fonts st_c
+     ; (Seq _cap 0)
+     | (* ok nc next_sc next_fr)
+
    + run_window
      \ parent=nat has_parent=bool shader_path=str title=str
        initial_st=clim_desktop/state max_ticks=nat
@@ -63,29 +168,83 @@
      = ;shader | ReadFile shader_path
        ;sess   | clim_window/open title initial_st.win_w initial_st.win_h shader
        ;fonts  | clim_ui_text/open_default_fonts 0
+       ;dcfg0  | clim_native/diag_config 0
+       d_on    | and (gt dcfg0.len 0) (gt dcfg0.at(0) 0)
+       d_lvl   | if (gt dcfg0.len 1) dcfg0.at(1) 0
+       d_exp   | if (gt dcfg0.len 2) dcfg0.at(2) 0
+       exp_no_pres | clim_native/diag_has_exp d_exp 1
+       exp_static  | clim_native/diag_has_exp d_exp 2
+       exp_st_only | clim_native/diag_has_exp d_exp 4
+       exp_mode_d  | clim_native/diag_has_exp d_exp 8
      ; (GCCollect 0)
      = ;done_pair
          % st=clim_desktop/state initial_st serial=nat 1 tick=nat 0
            cache=clim_render/gpu_scoped_cache clim_render/empty_gpu_scoped_cache
            sc=clim_desktop_render/scene_cache clim_desktop_render/empty_scene_cache
            kb_on=bool ./false
+           cap_pid=nat 0
+           fid=nat 0
+           frozen_scopes=row[clim_render/gpu_scope] row[clim_render/gpu_scope]/empty
          ^ {* clim_desktop/state clim_render/gpu_scoped_cache}
          ? (and (gt max_ticks 0) (ge tick max_ticks)) (* st cache)
+         = fid1 | fid.inc
+         ; (clim_native/diag_mark d_on 3 160 1 fid1 serial st.figma_rev (if st.dirty 1 0))
          = ;st_h=clim_desktop/state
              ? has_parent (clim_desktop_app/drain_helm_messages parent st)
              st
            q0     | clim_input/make_queue 256
-           poll_ms | if (or st_h.dirty (clim_desktop/is_animating st_h)) 0 16
-           ;q1    | clim_host/poll sess.host q0 poll_ms
+           poll_ms | if (or st_h.dirty (or (clim_desktop/is_animating st_h) exp_static)) 0 16
+         ; (clim_native/diag_mark d_on 3 162 1 fid1 poll_ms 0 0)
+         = ;q1    | clim_host/poll sess.host q0 poll_ms
            evs    q1.events
-           stepped=clim_desktop_actions/step_result
-             % i=nat 0 cur=clim_desktop/state st_h
-             ^ clim_desktop_actions/step_result
-             ? (ge i evs.len) (clim_desktop_actions/step_result cur ./false)
-             = sr | clim_desktop_actions/handle_event cur evs.at(i)
-             ? sr.quit sr
-             | _ i.inc sr.state
-         ? stepped.quit (* stepped.state cache)
+           last_ev_ts=nat
+             ? (gt evs.len 0) evs.at(evs.len.dec).monotonic_ns 0
+           last_ev_seq=nat
+             ? (gt evs.len 0) evs.at(evs.len.dec).surface 0
+         ; (clim_native/diag_mark d_on 3 163 2 fid1 evs.len last_ev_ts q1.coalesced)
+         ; (clim_native/diag_mark d_on 3 164 1 fid1 evs.len st_h.figma_rev 0)
+         = {* stepped=_ next_down_pid=_}
+             ? (and exp_static (gt frozen_scopes.len 0))
+               = has_quit=bool
+                   % i=nat 0
+                   ^ bool
+                   ? (ge i evs.len) ./false
+                   ? evs.at(i).body
+                     > ./surface_lost ./true
+                   | _ i.inc
+               | (* (clim_desktop_actions/step_result (st_h.set_dirty(./true)) has_quit) cap_pid)
+             % i=nat 0 cur=clim_desktop/state st_h dpid=nat cap_pid
+             ^ {* clim_desktop_actions/step_result nat}
+             ? (ge i evs.len) (* (clim_desktop_actions/step_result cur ./false) dpid)
+             = ev_i evs.at(i)
+               foreign=bool (and (gt ev_i.surface 0) (not (eq ev_i.surface sess.surface)))
+             ? foreign (_ i.inc cur dpid)
+             = dpid1=nat
+                 ? ev_i.body
+                   > {./pointer pp=_}
+                     ? pp.phase
+                       > ./down (if (eq dpid 0) pp.id dpid)
+                     dpid
+                 dpid
+               sr | clim_desktop_actions/handle_event cur ev_i
+             ? sr.quit (* sr dpid1)
+             | _ i.inc sr.state dpid1
+         = want_cap=nat
+             ? stepped.quit 0
+             ? (clim_desktop_actions/has_active_drag stepped.state)
+               ? (gt next_down_pid 0) next_down_pid 1
+             0
+         ; (if (not (eq want_cap cap_pid))
+              (Seq (if (gt cap_pid 0)
+                     (clim_native/unit "InputCapture" [sess.host] [sess.surface cap_pid 0])
+                     0)
+                   (if (gt want_cap 0)
+                     (clim_native/unit "InputCapture" [sess.host] [sess.surface want_cap 1])
+                     0))
+              0)
+         ; (clim_native/diag_mark d_on 3 165 2 fid1 evs.len stepped.state.figma_rev (if stepped.state.dirty 1 0))
+         ? stepped.quit
+           (Seq (clim_native/diag_mark d_on 3 161 2 fid1 serial 0 0) (* stepped.state cache))
          = ;st_fl=clim_desktop/state
              ? (and has_parent (gt stepped.state.pending_commits.len 0))
                = ;cr | feet/commit parent ['clim 'commit] ./none stepped.state.pending_commits
@@ -94,31 +253,46 @@
              stepped.state
            ;now    | Now 0
            st_t    | clim_desktop/tick st_fl now
-           st_tc   | if st_t.dirty (clim_desktop/ensure_talmud_cache st_t (./some fonts)) st_t
-           st_c    | if st_tc.dirty (clim_desktop_render/ensure_pane_layout st_tc (./some fonts)) st_tc
-           want_kb | clim_desktop/wants_keyboard st_c
+         ; (clim_native/diag_mark d_on 4 166 1 fid1 st_t.revision st_t.figma_rev 0)
+         = st_tc   | if (and st_t.dirty (not exp_st_only)) (clim_desktop/ensure_talmud_cache st_t (./some fonts)) st_t
+           st_c    | if (and st_tc.dirty (not exp_st_only)) (clim_desktop_render/ensure_pane_layout st_tc (./some fonts)) st_tc
+           hit_cnt=nat
+             ? st_c.active_pane
+               > ./none 0
+               > {./some ap=_} ap.hits.len
+           nodes_pl=nat
+             ? (not d_on) 0
+             ? st_c.figma_vp
+               > ./none 0
+               > {./some vp=_}
+                 | add (clim_desktop_app/count_placed_nodes vp.rt.live_mount.placed)
+                     (if vp.reflect_on (clim_desktop_app/count_placed_nodes vp.rt.reflect_mount.placed) 0)
+         ; (clim_native/diag_mark d_on 4 167 2 fid1 hit_cnt (if st_c.dirty 1 0) nodes_pl)
+         ; (clim_desktop_app/emit_figma_traj d_on fid1 last_ev_ts st_c)
+         = want_kb | clim_desktop/wants_keyboard st_c
          ; (if (not (equal want_kb kb_on))
               (clim_native/unit "InputTextKeyboard" [sess.host] [sess.surface (if want_kb 1 0)])
               0)
-         = ;pres_res={* presented=bool cache=clim_render/gpu_scoped_cache sc=clim_desktop_render/scene_cache}
-             ? st_c.dirty
-               = built | clim_desktop_render/render_gpu_scopes_with_fonts st_c (./some fonts) sc
-                 {* scopes=_ next_sc=_} built
-                 ;pr   | clim_window/present_gpu_scopes sess serial fonts.ctx st_c.win_w st_c.win_h scopes cache
-                 {* ok=_ nc=_} pr
-               (* ok nc next_sc)
-             (* ./false cache sc)
-         = {* shown=_ next_cache=_ next_sc=_} pres_res
+         = ;pres_res={* presented=bool cache=clim_render/gpu_scoped_cache sc=clim_desktop_render/scene_cache next_fr=row[clim_render/gpu_scope]}
+             ? (or (not st_c.dirty) exp_st_only)
+               (* ./false cache sc frozen_scopes)
+             | clim_desktop_app/present_step d_on exp_no_pres exp_static exp_mode_d
+                 sess fonts st_c fid1 serial nodes_pl hit_cnt cache sc frozen_scopes
+         = {* shown=_ next_cache=_ next_sc=_ next_fr=_} pres_res
          = next_s    | if shown serial.inc serial
            next_tick | if (gt max_ticks 0) tick.inc 0
-           still_a   | clim_desktop/is_animating st_c
-           st_done   | if shown (st_c.set_dirty(still_a)) st_c
+           still_a   | or (clim_desktop/is_animating st_c) exp_static
+           st_done   | if (or shown exp_st_only) (st_c.set_dirty(still_a)) st_c
+         ; (clim_native/diag_mark d_on 3 172 1 fid1 serial 0 0)
          ; (clim_desktop/force_state st_done)
          ; (clim_desktop_render/force_scene_cache next_sc)
          ; (clim_render/force_gpu_scoped_cache next_cache)
-         ; (Seq next_s (Seq next_tick 0))
+         ; (Seq next_s (Seq next_tick (Seq next_fr (Seq want_kb (Seq want_cap (Seq fid1 0))))))
          ; (if shown (GCCollect 33554432) 0)
-         | _ st_done next_s next_tick next_cache next_sc want_kb
+         ; (clim_native/diag_mark d_on 3 173 2 fid1 serial 0 0)
+         ; (clim_desktop_app/emit_alloc_snap d_on fid1)
+         ; (clim_native/diag_mark d_on 3 161 2 fid1 serial (if shown 1 0) (if still_a 1 0))
+         | _ st_done next_s next_tick next_cache next_sc want_kb want_cap fid1 next_fr
      = {* final_st=_ final_cache=_} done_pair
      ; (clim_native/unit "GfxWaitIdle" [sess.device] row[any]/empty)
      ; (clim_render/release_gpu_scoped_cache final_cache)

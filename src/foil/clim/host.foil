@@ -33,6 +33,8 @@
    + pointer_phase_of
      \ code=nat
      ^ clim_input/pointer_phase
+     ? (eq code 1) (clim_input/pointer_phase/enter)
+     ? (eq code 2) (clim_input/pointer_phase/leave)
      ? (eq code 3) (clim_input/pointer_phase/down)
      ? (eq code 4) (clim_input/pointer_phase/move)
      ? (eq code 5) (clim_input/pointer_phase/up)
@@ -252,7 +254,8 @@
        mode=row[any] [1 0]
        d1     | clim_render/row_set defs 1 mode
        d2     | clim_render/row_set d1 2 3
-       d_arg=row[any] [1 d2]
+       d3     | clim_render/row_set d2 4 3
+       d_arg=row[any] [1 d3]
        ;dev   | clim_native/resource "GfxCreateDevice" [win] [d_arg]
        ;pso   | clim_render/pipeline_format dev shader 3
        ;pool  | clim_native/resource "GfxCreateCommandPool" [dev] [0]
@@ -330,24 +333,68 @@
      = slot     | mod (sub serial 1) 3
        cur_pool | if (eq slot 0) s.pool (if (eq slot 1) s.pool2 s.pool3)
        cur_ring | if (eq slot 0) s.ring0 (if (eq slot 1) s.ring1 s.ring2)
+       wait_prev
+         \ _u=nat
+         ^ nat
+         ? (gt serial 1) (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial.dec])
+         0
+       paper_clr=row[any] [(f32_from_rat 0 245 255) (f32_from_rat 0 245 255) (f32_from_rat 0 247 255) (f32_from_nat 1)]
      ; (if (gt serial 3) (clim_native/unit "GfxWaitTimeline" [s.timeline] [(sub serial 3)]) 0)
+     = can_pre | and (gt prev.width 0)
+                   (and (gt prev.height 0)
+                     (not (clim_render/scopes_have_dirty_opacity scopes prev)))
+     ? can_pre
+       ' Late Drawable Acquisition: perform all CPU scope prep, primitive packing,
+       ' atlas build, and staging buffer upload BEFORE acquiring CAMetalDrawable!
+       = dummy_r
+           \ ps=row[clim_render/primitive]
+           ^ clim_render/layer_pixels
+           | clim_render/layer_pixels/cpu 0 0 1
+         pre_mat | clim_window/pixel_matrix width height prev.width prev.height
+         ;pre    | clim_render/upload_gpu_scopes_pipelined s.device 0 ctx dummy_r pre_mat scopes
+                     prev.width prev.height (./some s.scratch) (./some cur_ring) ./none wait_prev prev
+       ; (clim_native/unit "GfxResetCommandPool" [cur_pool] row[any]/empty)
+       = ;cmds | clim_native/resource "GfxBeginCommands" [cur_pool] row[any]/empty
+         ;acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
+         data  | clim_native/as_row acq.value
+         ok_r  | clim_native/at_row data 1
+       ? (eq (clim_native/at_nat ok_r 0) 0) (* ./false pre.cache)
+       = view  acq.handles.at(0)
+         ext   | clim_native/at_row data 0
+         ew    | clim_native/at_nat ext 0
+         eh    | clim_native/at_nat ext 1
+         same_ext | and (eq ew prev.width) (eq eh prev.height)
+         ;nc=clim_render/gpu_scoped_cache
+           ? same_ext
+             ; (clim_render/record_staged_copies cmds cur_ring.gpu pre.arena.gpu pre.copies)
+             = pass | clim_render/rendering_pass_desc 1 paper_clr
+             ; (clim_native/unit "GfxBeginRenderPass" [cmds view] [pass 0])
+             ; (clim_native/unit "GfxBindPso" [cmds s.pso] row[any]/empty)
+             ; (clim_render/draw_uploaded_scopes cmds pre.arena scopes pre.cache.scopes)
+             ; (clim_native/unit "GfxEndRenderPass" [cmds] row[any]/empty)
+             pre.cache
+           = mat | clim_window/pixel_matrix width height ew eh
+           | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
+               ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
+               ./none wait_prev pre.cache
+       ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
+       = c_refs=row[any] [(clim_render/ref_idx 1)]
+         waits=row[any] row[any]/empty
+         sig=row[any] [1 (clim_render/ref_idx 2) serial]
+         sub_desc=row[any] [1 c_refs waits sig]
+       ; (clim_native/unit "GfxSubmitAndPresent" [s.device cmds s.timeline] [sub_desc])
+       | (* ./true nc)
      ; (clim_native/unit "GfxResetCommandPool" [cur_pool] row[any]/empty)
      = ;cmds | clim_native/resource "GfxBeginCommands" [cur_pool] row[any]/empty
        ;acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
        data  | clim_native/as_row acq.value
        ok_r  | clim_native/at_row data 1
      ? (eq (clim_native/at_nat ok_r 0) 0) (* ./false prev)
-     = wait_prev
-         \ _u=nat
-         ^ nat
-         ? (gt serial 1) (clim_native/unit "GfxWaitTimeline" [s.timeline] [serial.dec])
-         0
-       view  acq.handles.at(0)
+     = view  acq.handles.at(0)
        ext   | clim_native/at_row data 0
        ew    | clim_native/at_nat ext 0
        eh    | clim_native/at_nat ext 1
        mat   | clim_window/pixel_matrix width height ew eh
-       paper_clr=row[any] [(f32_from_rat 0 245 255) (f32_from_rat 0 245 255) (f32_from_rat 0 247 255) (f32_from_nat 1)]
        ;nc   | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
                  ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
                  ./none wait_prev prev

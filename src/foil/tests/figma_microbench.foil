@@ -1,0 +1,925 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/bytebuffer
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/input
+-* '/clim/wm
+-* '/clim/medium
+-* '/clim/ui/text
+-* '/clim/render
+-* '/clim/goo/topos
+-* '/clim/desktop/state
+-* '/clim/desktop/render
+-* '/clim/desktop/actions
+-* '/clim/figma/canvas
+-* '/tests/figma_diag_runner
+-* '/tests/testing
+
+ ' Isolated diagnostic microbenchmark, primitive census, laziness attribution,
+ ' and canvas-pan transform-reuse measurement suite.
+ ' Strictly diagnostic: preserves all existing rendering/layout algorithms.
+
+ + figma_microbench
+   + census_rec
+     @ empty=nat pinned=nat group=nat transform=nat clip=nat opacity=nat
+       hairline=nat surface=nat glyph_runs=nat glyphs=nat stroke=nat stroke_segs=nat
+       fill=nat fill_segs=nat image=nat max_depth=nat max_clip=nat
+
+   + empty_census
+     ^ figma_microbench/census_rec
+     | figma_microbench/census_rec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+   + max2
+     \ a=nat b=nat
+     ^ nat
+     ? (gt a b) a
+     b
+
+   + walk_drawing
+     \ d=medium/drawing dep=nat cdep=nat acc=figma_microbench/census_rec
+     ^ figma_microbench/census_rec
+     = md | figma_microbench/max2 acc.max_depth dep
+       mc | figma_microbench/max2 acc.max_clip cdep
+       a0 | acc.set_max_depth(md).set_max_clip(mc)
+     ? d
+       > ./empty
+         | a0.set_empty(a0.empty.inc)
+       > {./pinned inner=_}
+         | figma_microbench/walk_drawing (unpin inner) dep.inc cdep (a0.set_pinned(a0.pinned.inc))
+       > {./group cs=_}
+         = a1 | a0.set_group(a0.group.inc)
+         % i=nat 0 cur=figma_microbench/census_rec a1
+         ^ figma_microbench/census_rec
+         ? (ge i cs.len) cur
+         | _ i.inc (figma_microbench/walk_drawing cs.at(i) dep.inc cdep cur)
+       > {./transform _ ch=_}
+         | figma_microbench/walk_drawing ch dep.inc cdep (a0.set_transform(a0.transform.inc))
+       > {./clip _ ch=_}
+         | figma_microbench/walk_drawing ch dep.inc cdep.inc (a0.set_clip(a0.clip.inc))
+       > {./opacity _ ch=_}
+         | figma_microbench/walk_drawing ch dep.inc cdep (a0.set_opacity(a0.opacity.inc))
+       > {./hairline _ _}
+         | a0.set_hairline(a0.hairline.inc)
+       > {./surface_paint _ _ _ _}
+         | a0.set_surface(a0.surface.inc)
+       > {./glyphs run=_ _ _}
+         | a0.set_glyph_runs(a0.glyph_runs.inc).set_glyphs((add a0.glyphs run.encoded.len))
+       > {./stroke segs=_ _ _}
+         | a0.set_stroke(a0.stroke.inc).set_stroke_segs((add a0.stroke_segs segs.len))
+       > {./fill segs=_ _ _}
+         | a0.set_fill(a0.fill.inc).set_fill_segs((add a0.fill_segs segs.len))
+       > {./image _ _ _}
+         | a0.set_image(a0.image.inc)
+
+   + dummy_raster
+     \ _ps=row[clim_render/primitive]
+     ^ clim_render/layer_pixels
+     | clim_render/layer_pixels/cpu 0 0 1
+
+   + census_figma_scene
+     \ _u=nat
+     ^ row[str]
+     = ;fonts | clim_ui_text/open_default_fonts 0
+       f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       d1     | figma_diag_runner/init_figma_desktop 0
+       d2     | clim_desktop_render/ensure_pane_layout d1 f_opt
+     ; (Seq d2 0)
+     = sc_res | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt clim_desktop_render/empty_scene_cache
+     = {* scopes=_ _} sc_res
+     ; (DeepSeq scopes 0)
+     = mat    | geom/scale geom/two geom/two
+       ;scratch | bytebuffer/create 4096
+       lines=row[str]
+         % i=nat 0 acc=list[str] ./nil
+         ^ row[str]
+         ? (ge i scopes.len) acc.row.rev
+         = s   scopes.at(i)
+           c   | figma_microbench/walk_drawing s.drw 0 0 figma_microbench/empty_census
+           ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty s.drw
+         ; (DeepSeq ps 0)
+         = ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+           ;buf | bytebuffer/create (add 64 pk.end_off)
+           ;pk2 | bytebuffer/pack_primitives buf 64 ps ./true
+           ;at  | bytebuffer/build_atlas buf pk2.end_off pk2.offsets ps
+         ; (bytebuffer/close buf)
+         = m_cnts={* nat nat nat nat nat nat}
+             % k=nat 0 m0=nat 0 m12=nat 0 m3=nat 0 m4=nat 0 m5=nat 0 cl_sum=nat 0
+             ^ {* nat nat nat nat nat nat}
+             ? (ge k ps.len) (* m0 m12 m3 m4 m5 cl_sum)
+             = p  ps.at(k)
+               m  p.mode
+               cs (add cl_sum p.clips.len)
+             ? (eq m 0) (_ k.inc m0.inc m12 m3 m4 m5 cs)
+             ? (or (eq m 1) (eq m 2)) (_ k.inc m0 m12.inc m3 m4 m5 cs)
+             ? (eq m 3) (_ k.inc m0 m12 m3.inc m4 m5 cs)
+             ? (eq m 4) (_ k.inc m0 m12 m3 m4.inc m5 cs)
+             | _ k.inc m0 m12 m3 m4 m5.inc cs
+         = {* m0=_ m12=_ m3=_ m4=_ m5=_ cl_sum=_} m_cnts
+         = atlas_b | sub at.end_off pk2.end_off
+           vis_s   | figma_microbench/bstr s.visible
+           ln1 | str/cat_all ["CENSUS|" s.id "|vis=" vis_s "|prims=" ps.len.show "|m0=" m0.show "|m12=" m12.show "|m3=" m3.show "|m4=" m4.show "|m5=" m5.show "|clip_refs=" cl_sum.show "|inline_b=" pk2.end_off.show "|atlas_b=" atlas_b.show "|uniq_blobs=" at.unique_count.show]
+           ln2 | str/cat_all ["|d_empty=" c.empty.show "|d_pin=" c.pinned.show "|d_grp=" c.group.show "|d_tx=" c.transform.show "|d_clip=" c.clip.show "|d_op=" c.opacity.show "|d_hair=" c.hairline.show "|d_surf=" c.surface.show]
+           ln3 | str/cat_all ["|d_gruns=" c.glyph_runs.show "|d_glyphs=" c.glyphs.show "|d_stroke=" c.stroke.show "|d_ssegs=" c.stroke_segs.show "|d_fill=" c.fill.show "|d_fsegs=" c.fill_segs.show "|d_img=" c.image.show "|max_dep=" c.max_depth.show "|max_clip=" c.max_clip.show]
+           ln  | str/cat_all [ln1 ln2 ln3]
+         ; (Print (str/cat_all [ln "\n"]))
+         | _ i.inc (list/cons[str] ln acc)
+     ; (DeepSeq lines 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     lines
+
+   + bstr
+     \ b=bool
+     ^ str
+     ? b "1"
+     "0"
+
+   + pan_desktop
+     \ st=clim_desktop/state dx=nat dy=nat
+     ^ clim_desktop/state
+     ? st.figma_vp
+       > {./some vp=_} (st.set_figma_vp((./some (figma_canvas/pan_by vp (geom/int dx) (geom/int dy)))).set_revision(st.revision.inc).set_active_pane_key(./none))
+       > ./none
+         = vp0 | figma_canvas/initial_state st.win_w st.win_h
+         | st.set_figma_vp((./some (figma_canvas/pan_by vp0 (geom/int dx) (geom/int dy)))).set_revision(st.revision.inc).set_active_pane_key(./none)
+
+   + find_body_scope
+     \ scopes=row[clim_render/gpu_scope]
+     ^ clim_render/gpu_scope
+     % i=nat 0
+     ^ clim_render/gpu_scope
+     ? (ge i scopes.len) scopes.at(0)
+     = s scopes.at(i)
+     ? (equal s.id "win:body") s
+     | _ i.inc
+
+   + bench_laziness_figma_body
+     \ _u=nat
+     ^ row[str]
+     = ;fonts | clim_ui_text/open_default_fonts 0
+       f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       d1     | figma_diag_runner/init_figma_desktop 0
+       d2     | clim_desktop_render/ensure_pane_layout d1 f_opt
+     ; (Seq d2 0)
+     = mat    | geom/scale geom/two geom/two
+       ' Measure 1: render_gpu_scopes_with_fonts lazy return (NO DeepSeq on scopes)
+       ;t0 | Now 0
+       ;a0 | clim_native/diag_alloc_bytes 0
+       ;p0 | clim_native/diag_promo_bytes 0
+       sc1 | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt clim_desktop_render/empty_scene_cache
+     = {* sc1_s=_ _} sc1
+     = s_body1 | figma_microbench/find_body_scope sc1_s
+     ; (Seq s_body1 0)
+     = ;t1 | Now 0
+       ;a1 | clim_native/diag_alloc_bytes 0
+       ;p1 | clim_native/diag_promo_bytes 0
+       ' Measure 2: forcing s_body1.drw (the deferred drawing!)
+     ; (DeepSeq s_body1.drw 0)
+     = ;t2 | Now 0
+       ;a2 | clim_native/diag_alloc_bytes 0
+       ;p2 | clim_native/diag_promo_bytes 0
+       ' Measure 3: equal on identical pointer (already forced)
+       eq_ptr | equal s_body1.drw s_body1.drw
+     ; (Seq eq_ptr 0)
+     = ;t3 | Now 0
+       ;a3 | clim_native/diag_alloc_bytes 0
+       ;p3 | clim_native/diag_promo_bytes 0
+       ' Measure 4: fresh identical copy of win:body (unforced), then equal s_body1.drw s_body2.drw
+       sc2     | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt clim_desktop_render/empty_scene_cache
+     = {* sc2_s=_ _} sc2
+     = s_body2 | figma_microbench/find_body_scope sc2_s
+     ; (Seq s_body2 0)
+     = ;t4a | Now 0
+       ;a4a | clim_native/diag_alloc_bytes 0
+       ;p4a | clim_native/diag_promo_bytes 0
+       eq_unforced | equal s_body1.drw s_body2.drw
+     ; (Seq eq_unforced 0)
+     = ;t4b | Now 0
+       ;a4b | clim_native/diag_alloc_bytes 0
+       ;p4b | clim_native/diag_promo_bytes 0
+       ' Measure 5: equal on two ALREADY-FORCED structurally equal copies
+       ;t5a | Now 0
+       ;a5a | clim_native/diag_alloc_bytes 0
+       ;p5a | clim_native/diag_promo_bytes 0
+       eq_forced | equal s_body1.drw s_body2.drw
+     ; (Seq eq_forced 0)
+     = ;t5b | Now 0
+       ;a5b | clim_native/diag_alloc_bytes 0
+       ;p5b | clim_native/diag_promo_bytes 0
+       ' Measure 6: panned Figma state (unforced vs forced equal)
+       d_pan0 | figma_microbench/pan_desktop d2 10 5
+       d_pan1 | clim_desktop_render/ensure_pane_layout d_pan0 f_opt
+     ; (Seq d_pan1 0)
+     = sc_pan | clim_desktop_render/render_gpu_scopes_with_fonts d_pan1 f_opt clim_desktop_render/empty_scene_cache
+     = {* sc_ps=_ _} sc_pan
+     = s_pan  | figma_microbench/find_body_scope sc_ps
+     ; (Seq s_pan 0)
+     = ;t6a | Now 0
+       ;a6a | clim_native/diag_alloc_bytes 0
+       ;p6a | clim_native/diag_promo_bytes 0
+       eq_pan_u | equal s_body1.drw s_pan.drw
+     ; (Seq eq_pan_u 0)
+     = ;t6b | Now 0
+       ;a6b | clim_native/diag_alloc_bytes 0
+       ;p6b | clim_native/diag_promo_bytes 0
+       ' Now equal on ALREADY-FORCED panned copy!
+       ;t6c | Now 0
+       ;a6c | clim_native/diag_alloc_bytes 0
+       ;p6c | clim_native/diag_promo_bytes 0
+       eq_pan_f | equal s_body1.drw s_pan.drw
+     ; (Seq eq_pan_f 0)
+     = ;t6d | Now 0
+       ;a6d | clim_native/diag_alloc_bytes 0
+       ;p6d | clim_native/diag_promo_bytes 0
+       ' Measure 7: clim_render/prepare UNFORCED (only forces row spine ps.len!)
+       ;t7a | Now 0
+       ;a7a | clim_native/diag_alloc_bytes 0
+       ;p7a | clim_native/diag_promo_bytes 0
+       ps_lazy | clim_render/prepare fonts.ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty s_body1.drw
+     ; (Seq ps_lazy.len 0)
+     = ;t7b | Now 0
+       ;a7b | clim_native/diag_alloc_bytes 0
+       ;p7b | clim_native/diag_promo_bytes 0
+       ' Measure 8: DeepSeq ps_lazy (forces all lazy primitive fields!)
+     ; (DeepSeq ps_lazy 0)
+     = ;t8b | Now 0
+       ;a8b | clim_native/diag_alloc_bytes 0
+       ;p8b | clim_native/diag_promo_bytes 0
+       ' Measure 9: pack_primitives on ALREADY-FORCED ps_lazy
+       ;scratch | bytebuffer/create 4096
+       ;t9a | Now 0
+       ;a9a | clim_native/diag_alloc_bytes 0
+       ;p9a | clim_native/diag_promo_bytes 0
+       ;pk_f | bytebuffer/pack_primitives scratch 0 ps_lazy ./true
+     ; (Seq pk_f.end_off 0)
+     = ;t9b | Now 0
+       ;a9b | clim_native/diag_alloc_bytes 0
+       ;p9b | clim_native/diag_promo_bytes 0
+       ' Measure 10: prepare + pack_primitives on UNFORCED ps (live path!)
+       ;t10a | Now 0
+       ;a10a | clim_native/diag_alloc_bytes 0
+       ;p10a | clim_native/diag_promo_bytes 0
+       ps_live | clim_render/prepare fonts.ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty s_body1.drw
+       ;pk_u   | bytebuffer/pack_primitives scratch 0 ps_live ./true
+     ; (Seq pk_u.end_off 0)
+     = ;t10b | Now 0
+       ;a10b | clim_native/diag_alloc_bytes 0
+       ;p10b | clim_native/diag_promo_bytes 0
+       ' Measure 11: read_bar + DeepSeq offsets
+       ;pbar | bytebuffer/read_bar scratch 0 pk_u.end_off
+     ; (Seq pbar 0)
+     ; (DeepSeq pk_u.offsets 0)
+     = ;t11b | Now 0
+       ;a11b | clim_native/diag_alloc_bytes 0
+       ;p11b | clim_native/diag_promo_bytes 0
+       ' Measure 12: build_atlas on real Figma body
+       ;abuf | bytebuffer/create (add 64 pk_u.end_off)
+       ;pk_a | bytebuffer/pack_primitives abuf 64 ps_lazy ./true
+       ;t12a | Now 0
+       ;a12a | clim_native/diag_alloc_bytes 0
+       ;p12a | clim_native/diag_promo_bytes 0
+       ;at_r | bytebuffer/build_atlas abuf pk_a.end_off pk_a.offsets ps_lazy
+     ; (Seq at_r.end_off 0)
+     = ;t12b | Now 0
+       ;a12b | clim_native/diag_alloc_bytes 0
+       ;p12b | clim_native/diag_promo_bytes 0
+     ; (bytebuffer/close abuf)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     = fmt
+         \ tag=str dt=nat da=nat dp=nat extra=str
+         ^ str
+         | str/cat_all ["LAZY|" tag "|ns=" dt.show "|alloc_b=" da.show "|promo_b=" dp.show "|" extra]
+       out=row[str]
+         [(fmt "01_render_scopes_lazy" (sub t1 t0) (sub a1 a0) (sub p1 p0) "note=returns_unforced_scopes")
+          (fmt "02_deepseq_win_body_drw" (sub t2 t1) (sub a2 a1) (sub p2 p1) "note=deferred_drawing_eval")
+          (fmt "03_equal_same_ptr" (sub t3 t2) (sub a3 a2) (sub p3 p2) (str/cat_all ["res=" (figma_microbench/bstr eq_ptr)]))
+          (fmt "04_equal_struct_same_unforced" (sub t4b t4a) (sub a4b a4a) (sub p4b p4a) (str/cat_all ["res=" (figma_microbench/bstr eq_unforced)]))
+          (fmt "05_equal_struct_same_preforced" (sub t5b t5a) (sub a5b a5a) (sub p5b p5a) (str/cat_all ["res=" (figma_microbench/bstr eq_forced)]))
+          (fmt "06a_equal_pan_diff_unforced" (sub t6b t6a) (sub a6b a6a) (sub p6b p6a) (str/cat_all ["res=" (figma_microbench/bstr eq_pan_u)]))
+          (fmt "06b_equal_pan_diff_preforced" (sub t6d t6c) (sub a6d a6c) (sub p6d p6c) (str/cat_all ["res=" (figma_microbench/bstr eq_pan_f)]))
+          (fmt "07_prepare_unforced_spine" (sub t7b t7a) (sub a7b a7a) (sub p7b p7a) (str/cat_all ["prims=" ps_lazy.len.show]))
+          (fmt "08_deepseq_prims_thunks" (sub t8b t7b) (sub a8b a7b) (sub p8b p7b) (str/cat_all ["prims=" ps_lazy.len.show]))
+          (fmt "09_pack_primitives_preforced" (sub t9b t9a) (sub a9b a9a) (sub p9b p9a) (str/cat_all ["bytes=" pk_f.end_off.show]))
+          (fmt "10_prepare_plus_pack_live_unforced" (sub t10b t10a) (sub a10b a10a) (sub p10b p10a) (str/cat_all ["bytes=" pk_u.end_off.show]))
+          (fmt "11_read_bar_and_offsets" (sub t11b t10b) (sub a11b a10b) (sub p11b p10b) (str/cat_all ["bytes=" pk_u.end_off.show]))
+          (fmt "12_build_atlas" (sub t12b t12a) (sub a12b a12a) (sub p12b p12a) (str/cat_all ["uniq=" at_r.unique_count.show ",end=" at_r.end_off.show]))]
+     = _pr=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i out.len) 0
+         ; (Print (str/cat out.at(i) "\n"))
+         | _ i.inc
+     ; (Seq _pr 0)
+     out
+
+   ' -- Microbenchmark Drawing Builders ----------------------------------------
+
+   + mk_color
+     \ k=nat
+     ^ medium/color
+     | medium/color (geom/make_scalar ./false (add 20 (mod k 200)) 255)
+         (geom/make_scalar ./false 120 255)
+         (geom/make_scalar ./false 200 255)
+         geom/one
+
+   + mk_rects
+     \ n=nat
+     ^ medium/drawing
+     = kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = x  | geom/int (mul (mod i 40) 24)
+           y  | geom/int (mul (div i 40) 20)
+           r  | geom/make_rect x y (geom/int 20) (geom/int 16)
+           d  | medium/fill_quad r (figma_microbench/mk_color i)
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + mk_hairlines
+     \ n=nat
+     ^ medium/drawing
+     = kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = x  | geom/int (mul (mod i 40) 24)
+           y  | geom/int (mul (div i 40) 20)
+           r  | geom/make_rect x y (geom/int 20) (geom/int 16)
+           d  | medium/hairline r (figma_microbench/mk_color i)
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + mk_rect_path
+     \ x=geom/scalar y=geom/scalar w=geom/scalar h=geom/scalar
+     ^ row[medium/segment]
+     = x2 | geom/add x w
+       y2 | geom/add y h
+     [(medium/segment/move (geom/point x y))
+      (medium/segment/line (geom/point x2 y))
+      (medium/segment/line (geom/point x2 y2))
+      (medium/segment/line (geom/point x y2))
+      (medium/segment/close)]
+
+   + mk_strokes
+     \ n=nat
+     ^ medium/drawing
+     = pen | medium/make_pen geom/one (medium/join_style/miter) (medium/cap_style/butt) (geom/int 4)
+       kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = x  | geom/int (mul (mod i 20) 30)
+           y  | geom/int (mul (div i 20) 24)
+           sg | figma_microbench/mk_rect_path x y (geom/int 24) (geom/int 18)
+           d  | medium/stroke sg (figma_microbench/mk_color i) pen
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + mk_fills
+     \ n=nat
+     ^ medium/drawing
+     = kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = x  | geom/int (mul (mod i 20) 30)
+           y  | geom/int (mul (div i 20) 24)
+           sg | figma_microbench/mk_rect_path x y (geom/int 24) (geom/int 18)
+           d  | medium/fill sg (figma_microbench/mk_color i) (medium/fill_rule/nonzero)
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + mk_glyph_runs
+     \ fonts=clim_ui_text/font_set n=nat unique=bool
+     ^ medium/drawing
+     = col | figma_microbench/mk_color 0
+       sh0 | clim_ui_text/shape_sans fonts "Inspector" 12 200 col
+       kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = x  | mul (mod i 10) 90
+           y  | mul (div i 10) 18
+           sh | if unique
+                  (clim_ui_text/shape_sans fonts (str/cat_all ["Node_" i.show "_xy"]) 12 200 col)
+                  sh0
+           d  | clim_ui_text/at x y sh
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + wrap_groups
+     \ depth=nat inner=medium/drawing
+     ^ medium/drawing
+     % d=nat 0 cur=medium/drawing inner
+     ^ medium/drawing
+     ? (ge d depth) cur
+     | _ d.inc (medium/group [cur])
+
+   + wrap_clips
+     \ depth=nat inner=medium/drawing
+     ^ medium/drawing
+     % d=nat 0 cur=medium/drawing inner
+     ^ medium/drawing
+     ? (ge d depth) cur
+     = r | geom/make_rect (geom/int d) (geom/int d) (geom/int (sub 1200 (mul d 2))) (geom/int (sub 800 (mul d 2)))
+     | _ d.inc (medium/clip r cur)
+
+   + wrap_prime_transforms
+     \ depth=nat inner=medium/drawing
+     ^ medium/drawing
+     = primes=row[nat] [3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59]
+     % d=nat 0 cur=medium/drawing inner
+     ^ medium/drawing
+     ? (ge d depth) cur
+     = p  primes.at((mod d primes.len))
+       q  primes.at((mod d.inc primes.len))
+       sx | geom/make_scalar ./false (add p 1) p
+       sy | geom/make_scalar ./false (add q 1) q
+       tx | geom/make_scalar ./false 1 p
+       ty | geom/make_scalar ./false 1 q
+       m  | geom/matrix sx geom/zero geom/zero sy tx ty
+     | _ d.inc (medium/transform m cur)
+
+   + mk_rects_num_kind
+     \ n=nat kind=nat
+     ^ medium/drawing
+     ' kind: 0=small_int, 1=pow2_rat(/256), 2=dec_rat(/100), 3=bignum_rat(65bit primes)
+     = big_d | mul 1000000007 1000000009
+       kids=row[medium/drawing]
+         % i=nat 0 acc=list[medium/drawing] ./nil
+         ^ row[medium/drawing]
+         ? (ge i n) acc.row.rev
+         = bx | mul (mod i 40) 24
+           by | mul (div i 40) 20
+           sx=geom/scalar
+             ? (eq kind 0) (geom/int bx)
+             ? (eq kind 1) (geom/make_scalar ./false (add (mul bx 256) 17) 256)
+             ? (eq kind 2) (geom/make_scalar ./false (add (mul bx 100) 37) 100)
+             | geom/make_scalar ./false (add (mul bx big_d) (add 1000003 i)) big_d
+           sy=geom/scalar
+             ? (eq kind 0) (geom/int by)
+             ? (eq kind 1) (geom/make_scalar ./false (add (mul by 256) 29) 256)
+             ? (eq kind 2) (geom/make_scalar ./false (add (mul by 100) 73) 100)
+             | geom/make_scalar ./false (add (mul by big_d) (add 1000033 i)) big_d
+           sw=geom/scalar
+             ? (eq kind 0) (geom/int 20)
+             ? (eq kind 1) (geom/make_scalar ./false 5133 256)
+             ? (eq kind 2) (geom/make_scalar ./false 2037 100)
+             | geom/make_scalar ./false (add (mul 20 big_d) 1000037) big_d
+           sh=geom/scalar
+             ? (eq kind 0) (geom/int 16)
+             ? (eq kind 1) (geom/make_scalar ./false 4111 256)
+             ? (eq kind 2) (geom/make_scalar ./false 1629 100)
+             | geom/make_scalar ./false (add (mul 16 big_d) 1000039) big_d
+           r | geom/make_rect sx sy sw sh
+           d | medium/fill_quad r (figma_microbench/mk_color i)
+         | _ i.inc (list/cons[medium/drawing] d acc)
+     | medium/group kids
+
+   + run_micro_one
+     \ ctx=nat scratch=nat name=str n_items=nat mat=geom/matrix drw=medium/drawing iters=nat
+     ^ str
+     ; (DeepSeq drw 0)
+     ; (DeepSeq mat 0)
+     ' Warmup 1 iteration
+     = wp  | clim_render/prepare ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     = ;wpk | bytebuffer/pack_primitives scratch 0 wp ./true
+     ; (Seq wpk.end_off 0)
+     ' Timed loop: measures prep_lazy, force_prims, pack_forced, pack_live, build_atlas
+     = sums={* nat nat nat nat nat nat nat nat nat nat nat nat nat}
+         % it=nat 0
+           tp_l=nat 0 ap_l=nat 0
+           tf_p=nat 0 af_p=nat 0
+           tk_f=nat 0 ak_f=nat 0
+           tk_u=nat 0 ak_u=nat 0
+           ta_t=nat 0 aa_t=nat 0
+           n_pr=nat 0 b_in=nat 0 b_at=nat 0
+         ^ {* nat nat nat nat nat nat nat nat nat nat nat nat nat}
+         ? (ge it iters)
+           (* tp_l ap_l tf_p af_p tk_f ak_f tk_u ak_u ta_t aa_t n_pr b_in b_at)
+         ' 1. prepare unforced
+         = ;t0 | Now 0
+           ;a0 | clim_native/diag_alloc_bytes 0
+           ps  | clim_render/prepare ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty drw
+         ; (Seq ps.len 0)
+         = ;t1 | Now 0
+           ;a1 | clim_native/diag_alloc_bytes 0
+           ' 2. force prims (DeepSeq)
+         ; (DeepSeq ps 0)
+         = ;t2 | Now 0
+           ;a2 | clim_native/diag_alloc_bytes 0
+           ' 3. pack_primitives on pre-forced ps
+           ;pk_f | bytebuffer/pack_primitives scratch 0 ps ./true
+         ; (Seq pk_f.end_off 0)
+         = ;t3 | Now 0
+           ;a3 | clim_native/diag_alloc_bytes 0
+           ' 4. prepare + pack_primitives live unforced
+           ;t4a | Now 0
+           ;a4a | clim_native/diag_alloc_bytes 0
+           ps2   | clim_render/prepare ctx figma_microbench/dummy_raster mat row[clim_render/clip_entry]/empty drw
+           ;pk_u | bytebuffer/pack_primitives scratch 0 ps2 ./true
+         ; (Seq pk_u.end_off 0)
+         = ;t4b | Now 0
+           ;a4b | clim_native/diag_alloc_bytes 0
+           ' 5. build_atlas
+           ;ab  | bytebuffer/create (add 64 pk_f.end_off)
+           ;pk3 | bytebuffer/pack_primitives ab 64 ps ./true
+           ;t5a | Now 0
+           ;a5a | clim_native/diag_alloc_bytes 0
+           ;at  | bytebuffer/build_atlas ab pk3.end_off pk3.offsets ps
+         ; (Seq at.end_off 0)
+         = ;t5b | Now 0
+           ;a5b | clim_native/diag_alloc_bytes 0
+         ; (bytebuffer/close ab)
+         | _ it.inc
+             (add tp_l (sub t1 t0)) (add ap_l (sub a1 a0))
+             (add tf_p (sub t2 t1)) (add af_p (sub a2 a1))
+             (add tk_f (sub t3 t2)) (add ak_f (sub a3 a2))
+             (add tk_u (sub t4b t4a)) (add ak_u (sub a4b a4a))
+             (add ta_t (sub t5b t5a)) (add aa_t (sub a5b a5a))
+             ps.len pk_f.end_off (sub at.end_off pk3.end_off)
+     = {* tp_l=_ ap_l=_ tf_p=_ af_p=_ tk_f=_ ak_f=_ tk_u=_ ak_u=_ ta_t=_ aa_t=_ n_pr=_ b_in=_ b_at=_} sums
+     = ln | str/cat_all [
+              "MICRO|" name "|n=" n_items.show "|prims=" n_pr.show "|iters=" iters.show
+              "|prep_lazy_ns=" (div tp_l iters).show "|prep_lazy_b=" (div ap_l iters).show
+              "|force_prims_ns=" (div tf_p iters).show "|force_prims_b=" (div af_p iters).show
+              "|pack_forced_ns=" (div tk_f iters).show "|pack_forced_b=" (div ak_f iters).show
+              "|live_prep_pack_ns=" (div tk_u iters).show "|live_prep_pack_b=" (div ak_u iters).show
+              "|atlas_ns=" (div ta_t iters).show "|atlas_b=" (div aa_t iters).show
+              "|inline_bytes=" b_in.show "|atlas_bytes=" b_at.show
+            ]
+     ; (Print (str/cat_all [ln "\n"]))
+     ln
+
+   + bench_primitives_suite
+     \ _u=nat
+     ^ row[str]
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       ctx      fonts.ctx
+       m_ret    | geom/scale geom/two geom/two
+       m_id     geom/identity
+       m_tr     | geom/translate (geom/int 123) (geom/int 456)
+       m_fsc    | geom/scale (geom/make_scalar ./false 133 100) (geom/make_scalar ./false 133 100)
+       m_rot    | geom/matrix (geom/make_scalar ./false 866 1000) (geom/make_scalar ./false 500 1000)
+                    (geom/make_scalar ./true 500 1000) (geom/make_scalar ./false 866 1000)
+                    (geom/int 100) (geom/int 200)
+       run1
+         \ name=str n=nat mat=geom/matrix drw=medium/drawing it=nat
+         ^ str
+         | figma_microbench/run_micro_one ctx scratch name n mat drw it
+       ' Suite A: Primitive type x count
+       r1  | run1 "rect_1"    1    m_ret (figma_microbench/mk_rects 1) 10
+       r2  | run1 "rect_10"   10   m_ret (figma_microbench/mk_rects 10) 10
+       r3  | run1 "rect_100"  100  m_ret (figma_microbench/mk_rects 100) 5
+       r4  | run1 "rect_500"  500  m_ret (figma_microbench/mk_rects 500) 3
+       r5  | run1 "rect_1000" 1000 m_ret (figma_microbench/mk_rects 1000) 3
+       h1  | run1 "hairline_1"    1    m_ret (figma_microbench/mk_hairlines 1) 10
+       h2  | run1 "hairline_10"   10   m_ret (figma_microbench/mk_hairlines 10) 10
+       h3  | run1 "hairline_100"  100  m_ret (figma_microbench/mk_hairlines 100) 5
+       h4  | run1 "hairline_500"  500  m_ret (figma_microbench/mk_hairlines 500) 3
+       h5  | run1 "hairline_1000" 1000 m_ret (figma_microbench/mk_hairlines 1000) 3
+       s1  | run1 "stroke_1"  1  m_ret (figma_microbench/mk_strokes 1) 5
+       s2  | run1 "stroke_5"  5  m_ret (figma_microbench/mk_strokes 5) 3
+       s3  | run1 "stroke_10" 10 m_ret (figma_microbench/mk_strokes 10) 3
+       s4  | run1 "stroke_25" 25 m_ret (figma_microbench/mk_strokes 25) 2
+       f1  | run1 "fill_1"   1   m_ret (figma_microbench/mk_fills 1) 5
+       f2  | run1 "fill_10"  10  m_ret (figma_microbench/mk_fills 10) 5
+       f3  | run1 "fill_50"  50  m_ret (figma_microbench/mk_fills 50) 3
+       f4  | run1 "fill_100" 100 m_ret (figma_microbench/mk_fills 100) 3
+       g1  | run1 "glyph_shared_1run"   1   m_ret (figma_microbench/mk_glyph_runs fonts 1 ./false) 10
+       g2  | run1 "glyph_shared_10run"  10  m_ret (figma_microbench/mk_glyph_runs fonts 10 ./false) 5
+       g3  | run1 "glyph_shared_50run"  50  m_ret (figma_microbench/mk_glyph_runs fonts 50 ./false) 3
+       g4  | run1 "glyph_shared_100run" 100 m_ret (figma_microbench/mk_glyph_runs fonts 100 ./false) 3
+       g5  | run1 "glyph_unique_50run"  50  m_ret (figma_microbench/mk_glyph_runs fonts 50 ./true) 3
+       ' Suite B: Nesting depth (groups & clips over 100 rects)
+       base100 | figma_microbench/mk_rects 100
+       d_g1  | run1 "group_depth_1"  100 m_ret (figma_microbench/wrap_groups 1 base100) 5
+       d_g4  | run1 "group_depth_4"  100 m_ret (figma_microbench/wrap_groups 4 base100) 5
+       d_g16 | run1 "group_depth_16" 100 m_ret (figma_microbench/wrap_groups 16 base100) 5
+       d_g64 | run1 "group_depth_64" 100 m_ret (figma_microbench/wrap_groups 64 base100) 5
+       c_d0  | run1 "clip_depth_0" 100 m_ret (figma_microbench/wrap_clips 0 base100) 5
+       c_d1  | run1 "clip_depth_1" 100 m_ret (figma_microbench/wrap_clips 1 base100) 5
+       c_d2  | run1 "clip_depth_2" 100 m_ret (figma_microbench/wrap_clips 2 base100) 5
+       c_d4  | run1 "clip_depth_4" 100 m_ret (figma_microbench/wrap_clips 4 base100) 5
+       c_d8  | run1 "clip_depth_8" 100 m_ret (figma_microbench/wrap_clips 8 base100) 5
+       ' Suite C: Transform complexity (200 rects + 20 glyph runs = 180 glyphs)
+       base200 | figma_microbench/mk_rects 200
+       tx1 | run1 "tx_rect_identity"      200 m_id  base200 5
+       tx2 | run1 "tx_rect_int_translate" 200 m_tr  base200 5
+       tx3 | run1 "tx_rect_int_scale2"    200 m_ret base200 5
+       tx4 | run1 "tx_rect_frac_scale133" 200 m_fsc base200 5
+       tx5 | run1 "tx_rect_rotated"       200 m_rot base200 5
+       tx6 | run1 "tx_rect_nested_prime1"  200 m_ret (figma_microbench/wrap_prime_transforms 1 base200) 5
+       tx7 | run1 "tx_rect_nested_prime4"  200 m_ret (figma_microbench/wrap_prime_transforms 4 base200) 5
+       tx8 | run1 "tx_rect_nested_prime8"  200 m_ret (figma_microbench/wrap_prime_transforms 8 base200) 3
+       tx9 | run1 "tx_rect_nested_prime16" 200 m_ret (figma_microbench/wrap_prime_transforms 16 base200) 3
+       gbase20 | figma_microbench/mk_glyph_runs fonts 20 ./false
+       gx1 | run1 "tx_glyph_identity"      20 m_id  gbase20 5
+       gx2 | run1 "tx_glyph_int_scale2"    20 m_ret gbase20 5
+       gx3 | run1 "tx_glyph_frac_scale133" 20 m_fsc gbase20 5
+       gx4 | run1 "tx_glyph_rotated"       20 m_rot gbase20 5
+       gx5 | run1 "tx_glyph_nested_prime8" 20 m_ret (figma_microbench/wrap_prime_transforms 8 gbase20) 3
+       ' Suite D: Numeric representation (200 rects, unclipped + clipped depth 2)
+       n0 | run1 "num_small_int"  200 m_ret (figma_microbench/mk_rects_num_kind 200 0) 5
+       n1 | run1 "num_pow2_rat"   200 m_ret (figma_microbench/mk_rects_num_kind 200 1) 5
+       n2 | run1 "num_dec_rat"    200 m_ret (figma_microbench/mk_rects_num_kind 200 2) 5
+       n3 | run1 "num_bignum_rat" 200 m_ret (figma_microbench/mk_rects_num_kind 200 3) 5
+       cbase200 | figma_microbench/wrap_clips 2 base200
+       tc1 | run1 "txc2_rect_identity"      200 m_id  cbase200 5
+       tc2 | run1 "txc2_rect_int_scale2"    200 m_ret cbase200 5
+       tc3 | run1 "txc2_rect_frac_scale133" 200 m_fsc cbase200 5
+       tc4 | run1 "txc2_rect_rotated"       200 m_rot cbase200 5
+       tc5 | run1 "txc2_rect_nested_prime8" 200 m_ret (figma_microbench/wrap_prime_transforms 8 cbase200) 3
+       nc0 | run1 "numc2_small_int"  200 m_ret (figma_microbench/wrap_clips 2 (figma_microbench/mk_rects_num_kind 200 0)) 5
+       nc1 | run1 "numc2_pow2_rat"   200 m_ret (figma_microbench/wrap_clips 2 (figma_microbench/mk_rects_num_kind 200 1)) 5
+       nc2 | run1 "numc2_dec_rat"    200 m_ret (figma_microbench/wrap_clips 2 (figma_microbench/mk_rects_num_kind 200 2)) 5
+       nc3 | run1 "numc2_bignum_rat" 200 m_ret (figma_microbench/wrap_clips 2 (figma_microbench/mk_rects_num_kind 200 3)) 5
+       ' Suite E: Structural sharing & Equal traversal (200 rects)
+       eq_a  | figma_microbench/mk_rects 200
+       eq_b  | figma_microbench/mk_rects 200
+       eq_c0 | medium/group ([(medium/fill_quad (geom/make_rect (geom/int 999) geom/zero (geom/int 20) (geom/int 16)) (figma_microbench/mk_color 0))].weld([(figma_microbench/mk_rects 199)]))
+       eq_c1 | medium/group ([(figma_microbench/mk_rects 199)].weld([(medium/fill_quad (geom/make_rect (geom/int 999) geom/zero (geom/int 20) (geom/int 16)) (figma_microbench/mk_color 0))]))
+     ; (DeepSeq eq_a (DeepSeq eq_b (DeepSeq eq_c0 (DeepSeq eq_c1 0))))
+     = eq_bench
+         \ tag=str d1=medium/drawing d2=medium/drawing it=nat
+         ^ str
+         = ;t0 | Now 0
+           ;a0 | clim_native/diag_alloc_bytes 0
+           cnt=nat
+             % i=nat 0 c=nat 0
+             ^ nat
+             ? (ge i it) c
+             = r | equal d1 d2
+             | _ i.inc (if r c.inc c)
+         ; (Seq cnt 0)
+         = ;t1 | Now 0
+           ;a1 | clim_native/diag_alloc_bytes 0
+           ln | str/cat_all ["EQBENCH|" tag "|iters=" it.show "|ns_per=" (div (sub t1 t0) it).show "|alloc_b_per=" (div (sub a1 a0) it).show "|eq_hits=" cnt.show]
+         ; (Print (str/cat ln "\n"))
+         ln
+       eb1 | eq_bench "eq_200_ptr_same"    eq_a  eq_a  50
+       eb2 | eq_bench "eq_200_struct_same" eq_a  eq_b  20
+       eb3 | eq_bench "eq_200_diff_first"  eq_a  eq_c0 50
+       eb4 | eq_bench "eq_200_diff_last"   eq_c0 eq_c1 50
+       out_rows=row[str]
+         [r1 r2 r3 r4 r5 h1 h2 h3 h4 h5 s1 s2 s3 s4 f1 f2 f3 f4 g1 g2 g3 g4 g5
+          d_g1 d_g4 d_g16 d_g64 c_d0 c_d1 c_d2 c_d4 c_d8
+          tx1 tx2 tx3 tx4 tx5 tx6 tx7 tx8 tx9 gx1 gx2 gx3 gx4 gx5
+          n0 n1 n2 n3 tc1 tc2 tc3 tc4 tc5 nc0 nc1 nc2 nc3 eb1 eb2 eb3 eb4]
+     ; (DeepSeq out_rows 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     out_rows
+
+   ' -- Canvas Pan Invalidation vs Existing Transform-Only Reuse Path ----------
+
+   + bench_pan_transform_reuse
+     \ _u=nat
+     ^ row[str]
+     = ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pool   | clim_native/resource "GfxCreateCommandPool" [dev] [0]
+       ;tl     | clim_native/resource "GfxCreateTimelineSemaphore" [dev] [0]
+       ;slot   | clim_render/create_shift_ring_slot dev 4096
+       ;scr    | bytebuffer/create 4096
+       ;fonts  | clim_ui_text/open_default_fonts 0
+       f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       d1      | figma_diag_runner/init_figma_desktop 0
+       d2      | clim_desktop_render/ensure_pane_layout d1 f_opt
+     ; (DeepSeq d2 0)
+     = sc0_r   | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt clim_desktop_render/empty_scene_cache
+     = {* scopes0=_ scene_c=_} sc0_r
+     ; (DeepSeq scopes0 0)
+     = mat     | geom/scale geom/two geom/two
+       noop_w  (\ _x=nat ^ nat 0)
+       flush_cmd
+         \ c=nat seqv=nat
+         ^ nat
+         ; (clim_native/unit "GfxEndCommands" [c] row[any]/empty)
+         = c_refs=row[any] [(clim_render/ref_idx 1)]
+           waits=row[any] row[any]/empty
+           sig=row[any] [1 (clim_render/ref_idx 2) seqv]
+           sub_desc=row[any] [1 c_refs waits sig]
+         ; (clim_native/unit "GfxSubmit" [dev c tl] [sub_desc 0])
+         | clim_native/unit "GfxWaitTimeline" [tl] [seqv]
+       ' Cold initial upload to populate gpu_scoped_cache
+       ;cmds0  | clim_native/resource "GfxBeginCommands" [pool] row[any]/empty
+       ;up0    | clim_render/upload_gpu_scopes_pipelined dev cmds0 fonts.ctx figma_microbench/dummy_raster
+                   mat scopes0 2560 1600 (./some scr) (./some slot) ./none noop_w clim_render/empty_gpu_scoped_cache
+       gc0     up0.cache
+     ; (flush_cmd cmds0 1)
+     = shift_body
+         \ scs=row[clim_render/gpu_scope] dx=nat dy=nat
+         ^ row[clim_render/gpu_scope]
+         % i=nat 0 acc=list[clim_render/gpu_scope] ./nil
+         ^ row[clim_render/gpu_scope]
+         ? (ge i scs.len) acc.row.rev
+         = s scs.at(i)
+           ns | if (equal s.id "win:body")
+                  (s.set_tx((geom/add s.tx (geom/int dx))).set_ty((geom/add s.ty (geom/int dy))))
+                  s
+         | _ i.inc (list/cons[clim_render/gpu_scope] ns acc)
+       ' Run 10 iterations of Path A (transform-only reuse with ring_slot!)
+       res_a={* nat nat nat nat clim_render/gpu_scoped_cache}
+         % i=nat 0 gc=clim_render/gpu_scoped_cache gc0 tn=nat 0 an=nat 0 pn=nat 0 reused=nat 0
+         ^ {* nat nat nat nat clim_render/gpu_scoped_cache}
+         ? (ge i 10) (* tn an pn reused gc)
+         = sc_s | shift_body scopes0 (mul i.inc 3) (mul i.inc 2)
+         ; (DeepSeq sc_s 0)
+         = ;cmds | clim_native/resource "GfxBeginCommands" [pool] row[any]/empty
+           ;t0 | Now 0
+           ;a0 | clim_native/diag_alloc_bytes 0
+           ;p0 | clim_native/diag_promo_bytes 0
+           ;up | clim_render/upload_gpu_scopes_pipelined dev cmds fonts.ctx figma_microbench/dummy_raster
+                   mat sc_s 2560 1600 (./some scr) (./some slot) ./none noop_w gc
+         ; (Seq up.cache.heap_reused 0)
+         = ;t1 | Now 0
+           ;a1 | clim_native/diag_alloc_bytes 0
+           ;p1 | clim_native/diag_promo_bytes 0
+         ; (flush_cmd cmds (add 2 i))
+         | _ i.inc up.cache (add tn (sub t1 t0)) (add an (sub a1 a0)) (add pn (sub p1 p0))
+             (if up.cache.heap_reused reused.inc reused)
+     = {* ta=_ aa=_ pa=_ ra=_ gc_a=_} res_a
+       ' Path A2: Transform-Only Reuse Path when scopes are FRESHLY BUILT from render_gpu_scopes_with_fonts
+       ' (tests structural equal s.drw oe.drw cost when pointer identity is preserved via scene_cache!)
+     = res_a2={* nat nat nat nat clim_render/gpu_scoped_cache}
+         % i=nat 0 gc=clim_render/gpu_scoped_cache gc_a tn=nat 0 an=nat 0 pn=nat 0 reused=nat 0
+         ^ {* nat nat nat nat clim_render/gpu_scoped_cache}
+         ? (ge i 10) (* tn an pn reused gc)
+         = ;cmds | clim_native/resource "GfxBeginCommands" [pool] row[any]/empty
+           ;t0 | Now 0
+           ;a0 | clim_native/diag_alloc_bytes 0
+           ;p0 | clim_native/diag_promo_bytes 0
+           sc_r | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt scene_c
+         = {* sc_rs=_ _} sc_r
+         = sc_s | shift_body sc_rs (mul i.inc 3) (mul i.inc 2)
+           ;up  | clim_render/upload_gpu_scopes_pipelined dev cmds fonts.ctx figma_microbench/dummy_raster
+                    mat sc_s 2560 1600 (./some scr) (./some slot) ./none noop_w gc
+         ; (Seq up.cache.heap_reused 0)
+         = ;t1 | Now 0
+           ;a1 | clim_native/diag_alloc_bytes 0
+           ;p1 | clim_native/diag_promo_bytes 0
+         ; (flush_cmd cmds (add 12 i))
+         | _ i.inc up.cache (add tn (sub t1 t0)) (add an (sub a1 a0)) (add pn (sub p1 p0))
+             (if up.cache.heap_reused reused.inc reused)
+     = {* ta2=_ aa2=_ pa2=_ ra2=_ gc_a2=_} res_a2
+       ' Path B: Current Pan Behaviour (pan_by -> ensure_pane_layout -> render_gpu_scopes -> upload_gpu_scopes_pipelined)
+     = res_b={* nat nat nat nat nat nat nat nat clim_render/gpu_scoped_cache}
+         % i=nat 0 st=clim_desktop/state d2 sc_c=clim_desktop_render/scene_cache scene_c
+           gc=clim_render/gpu_scoped_cache gc_a2
+           t_lay=nat 0 t_ren=nat 0 t_up=nat 0 a_tot=nat 0 p_tot=nat 0 reused=nat 0 pr_re=nat 0
+         ^ {* nat nat nat nat nat nat nat nat clim_render/gpu_scoped_cache}
+         ? (ge i 5) (* t_lay t_ren t_up a_tot p_tot reused pr_re gc.prims_reused gc)
+         = ;cmds | clim_native/resource "GfxBeginCommands" [pool] row[any]/empty
+           ;t0 | Now 0
+           ;a0 | clim_native/diag_alloc_bytes 0
+           ;p0 | clim_native/diag_promo_bytes 0
+           st1 | figma_microbench/pan_desktop st 4 2
+           st2 | clim_desktop_render/ensure_pane_layout st1 f_opt
+         ; (Seq st2 0)
+         = ;t1 | Now 0
+           scr_r | clim_desktop_render/render_gpu_scopes_with_fonts st2 f_opt sc_c
+         = {* scr_s=_ scr_c=_} scr_r
+         ; (Seq scr_s.len 0)
+         = ;t2 | Now 0
+           ;up | clim_render/upload_gpu_scopes_pipelined dev cmds fonts.ctx figma_microbench/dummy_raster
+                   mat scr_s 2560 1600 (./some scr) (./some slot) ./none noop_w gc
+         ; (Seq up.cache.heap_reused 0)
+         = ;t3 | Now 0
+           ;a3 | clim_native/diag_alloc_bytes 0
+           ;p3 | clim_native/diag_promo_bytes 0
+         ; (flush_cmd cmds (add 22 i))
+         | _ i.inc st2 scr_c up.cache
+             (add t_lay (sub t1 t0)) (add t_ren (sub t2 t1)) (add t_up (sub t3 t2))
+             (add a_tot (sub a3 a0)) (add p_tot (sub p3 p0))
+             (if up.cache.heap_reused reused.inc reused)
+             (add pr_re up.cache.prims_reused)
+     = {* tb_l=_ tb_r=_ tb_u=_ ab=_ pb=_ rb=_ pr_re=_ _ gc_b=_} res_b
+     ; (Seq tb_l (Seq tb_r (Seq tb_u (Seq ab (Seq pb (Seq rb (Seq pr_re (Seq ta (Seq ta2 0)))))))))
+     ; (clim_render/release_gpu_scoped_cache gc_b)
+     ; (clim_render/destroy_shift_ring_slot slot)
+     ; (bytebuffer/close scr)
+     ; (clim_ui_text/close_fonts fonts)
+     ; (clim_native/unit "GfxDestroyTimelineSemaphore" [tl] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyCommandPool" [pool] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     = l1 | str/cat_all ["PAN|transform_only_reuse_upload|iters=10|ns_per=" (div ta 10).show "|alloc_b_per=" (div aa 10).show "|promo_b_per=" (div pa 10).show "|heap_reused=" ra.show "|gpu_shift_bytes=" (mul 16 scopes0.len).show "|scopes=" scopes0.len.show]
+       l2 | str/cat_all ["PAN|transform_only_with_render_scopes|iters=10|ns_per=" (div ta2 10).show "|alloc_b_per=" (div aa2 10).show "|promo_b_per=" (div pa2 10).show "|heap_reused=" ra2.show "|gpu_shift_bytes=" (mul 16 scopes0.len).show]
+       l3 | str/cat_all ["PAN|current_full_rebuild_pan|iters=5|lay_ns_per=" (div tb_l 5).show "|ren_lazy_ns_per=" (div tb_r 5).show "|upload_ns_per=" (div tb_u 5).show "|alloc_b_per=" (div ab 5).show "|promo_b_per=" (div pb 5).show "|heap_reused=" rb.show "|prims_reused_per=" (div pr_re 5).show]
+     ; (Print (str/cat l1 "\n"))
+     ; (Print (str/cat l2 "\n"))
+     ; (Print (str/cat l3 "\n"))
+     | [l1 l2 l3]
+
+   ' -- Targeted SHRINE_LAW_PROF=micro Entry Points ----------------------------
+
+   + prof_micro_rects_200
+     \ _u=nat
+     ^ nat
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       m_ret    | geom/scale geom/two geom/two
+       drw      | figma_microbench/mk_rects 200
+     ; (DeepSeq drw 0)
+     = wp | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     ; (clim_native/diag_mark ./true 10 250 1 0 0 0 0)
+     = ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+       ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+     ; (Seq pk.end_off 0)
+     ; (clim_native/diag_mark ./true 10 251 2 0 0 0 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     pk.end_off
+
+   + prof_micro_strokes_20
+     \ _u=nat
+     ^ nat
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       m_ret    | geom/scale geom/two geom/two
+       drw      | figma_microbench/mk_strokes 20
+     ; (DeepSeq drw 0)
+     = wp | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     ; (clim_native/diag_mark ./true 10 250 1 0 0 0 0)
+     = ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+       ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+     ; (Seq pk.end_off 0)
+     ; (clim_native/diag_mark ./true 10 251 2 0 0 0 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     pk.end_off
+
+   + prof_micro_glyphs_50runs
+     \ _u=nat
+     ^ nat
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       m_ret    | geom/scale geom/two geom/two
+       drw      | figma_microbench/mk_glyph_runs fonts 50 ./false
+     ; (DeepSeq drw 0)
+     = wp | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     ; (clim_native/diag_mark ./true 10 250 1 0 0 0 0)
+     = ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+       ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+     ; (Seq pk.end_off 0)
+     ; (clim_native/diag_mark ./true 10 251 2 0 0 0 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     pk.end_off
+
+   + prof_micro_clips_d4
+     \ _u=nat
+     ^ nat
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       m_ret    | geom/scale geom/two geom/two
+       drw      | figma_microbench/wrap_clips 4 (figma_microbench/mk_rects 100)
+     ; (DeepSeq drw 0)
+     = wp | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     ; (clim_native/diag_mark ./true 10 250 1 0 0 0 0)
+     = ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+       ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+     ; (Seq pk.end_off 0)
+     ; (clim_native/diag_mark ./true 10 251 2 0 0 0 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     pk.end_off
+
+   + prof_micro_bignum_200
+     \ _u=nat
+     ^ nat
+     = ;fonts   | clim_ui_text/open_default_fonts 0
+       ;scratch | bytebuffer/create 4096
+       m_ret    | geom/scale geom/two geom/two
+       drw      | figma_microbench/mk_rects_num_kind 200 3
+     ; (DeepSeq drw 0)
+     = wp | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+     ; (DeepSeq wp 0)
+     ; (clim_native/diag_mark ./true 10 250 1 0 0 0 0)
+     = ps  | clim_render/prepare fonts.ctx figma_microbench/dummy_raster m_ret row[clim_render/clip_entry]/empty drw
+       ;pk | bytebuffer/pack_primitives scratch 0 ps ./true
+     ; (Seq pk.end_off 0)
+     ; (clim_native/diag_mark ./true 10 251 2 0 0 0 0)
+     ; (bytebuffer/close scratch)
+     ; (clim_ui_text/close_fonts fonts)
+     pk.end_off
+
+   + test_smoke
+     \ ignored=unit
+     ^ row[testing/check]
+     = d | figma_microbench/mk_rects 4
+       c | figma_microbench/walk_drawing d 0 0 figma_microbench/empty_census
+     [(testing/true "microbench census counts 4 rects" (eq c.surface 4))]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "figma_microbench smoke" figma_microbench/test_smoke)]

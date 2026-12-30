@@ -1,0 +1,179 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/tests/testing
+-* '/clim/geometry
+-* '/clim/medium
+-* '/clim/goo/topos
+-* '/clim/figma/layout
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/drag
+-* '/clim/figma/canvas
+
+ ' Divider Stutter Fix Regression Suite:
+ '   1. Bit-for-bit geometric parity between preview_divider_fast / resize_viewport_fast
+ '      and full remount_all / apply_property_edit (live & reflected trees, odd & even widths)
+ '   2. Zero release jump on pointer-up + single undo + Escape cancel restores original geometry
+ '   3. No-op move short-circuit (zero redundant work on unchanged pixel / clamped edges)
+ '   4. Live inspector remains valid (draft_defs preserved) throughout fast divider preview
+ '   5. Scope reuse invariance during left_panel & inspector_host divider drags + hit preservation
+ '   6. Graceful fallback when inspector is broken or shell is structurally modified
+
+ + figma_divider_perf
+   + find_scope
+     \ scs=row[figma_canvas/scope_spec] id=str
+     ^ maybe[figma_canvas/scope_spec]
+     % i=nat 0
+     ^ maybe[figma_canvas/scope_spec]
+     ? (ge i scs.len) ./none
+     ? (equal scs.at(i).id id) (./some scs.at(i))
+     | _ i.inc
+
+   + scope_drw_eq
+     \ a=row[figma_canvas/scope_spec] b=row[figma_canvas/scope_spec] id=str
+     ^ bool
+     ? (figma_divider_perf/find_scope a id)
+       > ./none ./false
+       > {./some sa=_}
+         ? (figma_divider_perf/find_scope b id)
+           > ./none ./false
+           > {./some sb=_} (equal sa.drw sb.drw)
+
+   + test_fast_reflow_exact_parity
+     \ _u=unit
+     ^ row[testing/check]
+     = rt0 | figma_runtime/boot_default 1148 576
+       lp_ok=bool
+         = ws=row[nat] [160 230 287 390 420]
+         % i=nat 0
+         ^ bool
+         ? (ge i ws.len) ./true
+         = w   ws.at(i)
+           rf  | figma_runtime/preview_divider_fast rt0 "left_panel" "w" w
+           ra  | figma_runtime/preview_property_edit rt0 figma_self_doc/def_shell_id "left_panel" "w" w.show
+         ? (not (and (equal rf.live_mount.placed ra.live_mount.placed)
+                     (equal rf.reflect_mount.placed ra.reflect_mount.placed))) ./false
+         | _ i.inc
+       in_ok=bool
+         = ws=row[nat] [200 240 271 311 380 420]
+         % i=nat 0
+         ^ bool
+         ? (ge i ws.len) ./true
+         = w   ws.at(i)
+           rf  | figma_runtime/preview_divider_fast rt0 "inspector_host" "w" w
+           ra  | figma_runtime/preview_property_edit rt0 figma_self_doc/def_shell_id "inspector_host" "w" w.show
+         ? (not (and (equal rf.live_mount.placed ra.live_mount.placed)
+                     (equal rf.reflect_mount.placed ra.reflect_mount.placed))) ./false
+         | _ i.inc
+       tb_ok=bool
+         = hs=row[nat] [36 44 61 84]
+         % i=nat 0
+         ^ bool
+         ? (ge i hs.len) ./true
+         = h   hs.at(i)
+           rf  | figma_runtime/preview_divider_fast rt0 "shell_toolbar" "h" h
+           ra  | figma_runtime/preview_property_edit rt0 figma_self_doc/def_shell_id "shell_toolbar" "h" h.show
+         ? (not (and (equal rf.live_mount.placed ra.live_mount.placed)
+                     (equal rf.reflect_mount.placed ra.reflect_mount.placed))) ./false
+         | _ i.inc
+       vp_rf | figma_runtime/resize_viewport_fast rt0 1007 519
+       vp_ra | figma_runtime/remount_all (rt0.set_win_w(1007).set_win_h(519))
+       vp_ok | equal vp_rf.live_mount.placed vp_ra.live_mount.placed
+     [(testing/true "left_panel fast reflow matches full remount_all bit-for-bit" lp_ok)
+      (testing/true "inspector_host fast reflow matches full remount_all (odd & even widths)" in_ok)
+      (testing/true "shell_toolbar fast reflow matches full remount_all bit-for-bit" tb_ok)
+      (testing/true "resize_viewport_fast matches full remount_all bit-for-bit" vp_ok)]
+
+   + test_draft_defs_and_release_continuity
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1148 576
+       mh  | figma_canvas/manip_hit "divider" figma_self_doc/def_shell_id "left_panel" "w" 0 44 230 532
+       s0  | figma_canvas/start_manip_down vp0 mh 230 300 1
+       s1  | figma_canvas/step_pointer_move s0.vp 287 300 ./false
+       insp_ok | (figma_runtime/get_render_def s1.vp.rt figma_self_doc/def_inspector_id).run(\ d=figma_runtime/def_record d.view.is_some).fall(./false)
+       pre_lp  | (figma_layout/find_placed s1.vp.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+       s2  | figma_canvas/step_pointer_move s1.vp 287 305 ./false
+       noop_ok | equal s2.vp.rt s1.vp.rt
+       s3  | figma_canvas/end_pointer_up s2.vp 287 305
+       post_lp | (figma_layout/find_placed s3.vp.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+       rt_u    | figma_runtime/undo s3.vp.rt
+       und_lp  | (figma_layout/find_placed rt_u.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+       c0  | figma_canvas/start_manip_down vp0 mh 230 300 1
+       c1  | figma_canvas/step_pointer_move c0.vp 350 300 ./false
+       c2  | figma_canvas/handle_escape c1.vp
+       can_lp | (figma_layout/find_placed c2.vp.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+     [(testing/true "inspector definition stays valid during fast divider preview" insp_ok)
+      (testing/nat  "preview width equals 287pt" 287 pre_lp)
+      (testing/true "no-op pointer move short-circuits without mutating rt" noop_ok)
+      (testing/nat  "release width equals 287pt (0pt jump)" 287 post_lp)
+      (testing/nat  "single undo entry created on release" 1 s3.vp.rt.undo_stack.len)
+      (testing/nat  "undo restores original 230pt width" 230 und_lp)
+      (testing/nat  "Escape cancel restores original 230pt width" 230 can_lp)
+      (testing/nat  "Escape cancel creates 0 undo entries" 0 c2.vp.rt.undo_stack.len)]
+
+   + test_scope_reuse_and_hits
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1148 576
+       {* _ vp1=_} | figma_canvas/layout_figma_cached vp0 1148 576 ./none
+       mh_l | figma_canvas/manip_hit "divider" figma_self_doc/def_shell_id "left_panel" "w" 0 44 230 532
+       l0   | figma_canvas/start_manip_down vp1 mh_l 230 300 1
+       l1   | figma_canvas/step_pointer_move l0.vp 250 300 ./false
+       {* _ vpl1=_} | figma_canvas/layout_figma_cached l1.vp 1148 576 ./none
+       l2   | figma_canvas/step_pointer_move vpl1 260 300 ./false
+       {* lay_l2=_ vpl2=_} | figma_canvas/layout_figma_cached l2.vp 1148 576 ./none
+       lp_reuse
+         | and (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:layers_bg")
+           (and (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:layers_rule")
+             (and (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:layers_rows")
+               (and (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:ref_layers_bg")
+                 (and (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:ref_layers_rows")
+                   (figma_divider_perf/scope_drw_eq vpl1.last_scopes vpl2.last_scopes "figma:overlay")))))
+       mh_i | figma_canvas/manip_hit "divider" figma_self_doc/def_shell_id "inspector_host" "w" 908 44 240 532
+       i0   | figma_canvas/start_manip_down vp1 mh_i 908 300 1
+       i1   | figma_canvas/step_pointer_move i0.vp 888 300 ./false
+       {* _ vpi1=_} | figma_canvas/layout_figma_cached i1.vp 1148 576 ./none
+       i2   | figma_canvas/step_pointer_move vpi1 868 300 ./false
+       {* lay_i2=_ vpi2=_} | figma_canvas/layout_figma_cached i2.vp 1148 576 ./none
+       in_reuse
+         | and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:inspector_ltext")
+           (and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:inspector_rtext")
+             (and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:inspector_ptext")
+               (and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:inspector_m1")
+                 (and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:inspector_m2")
+                   (and (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:ref_inspector_ltext")
+                     (figma_divider_perf/scope_drw_eq vpi1.last_scopes vpi2.last_scopes "figma:ref_inspector_rtext"))))))
+       has_hits | and (gt lay_l2.hits.len 20) (gt lay_i2.hits.len 20)
+     [(testing/true "left_panel divider drag reuses layers/ref_layers/overlay scopes" lp_reuse)
+      (testing/true "inspector_host divider drag reuses all live & reflected text scopes" in_reuse)
+      (testing/true "hit regions preserved during both left and inspector divider drags" has_hits)]
+
+   + test_broken_inspector_fallback
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1148 576
+       rt_b | figma_runtime/publish_raw_def vp0.rt figma_self_doc/def_inspector_id "broken ((("
+       vp_b | vp0.set_rt(rt_b)
+       rt_d | figma_runtime/preview_divider_fast rt_b "left_panel" "w" 280
+       {* lay=_ _} | figma_canvas/layout_figma_cached (vp_b.set_rt rt_d) 1148 576 ./none
+       lp_w | (figma_layout/find_placed rt_d.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+     [(testing/nat  "broken inspector fallback still resizes left_panel to 280pt" 280 lp_w)
+      (testing/true "broken inspector fallback emits recovery hit regions" (gt lay.hits.len 5))]
+
+   + suite
+     \ _u=unit
+     ^ row[testing/check]
+     = a | figma_divider_perf/test_fast_reflow_exact_parity _u
+       b | figma_divider_perf/test_draft_defs_and_release_continuity _u
+       c | figma_divider_perf/test_scope_reuse_and_hits _u
+       d | figma_divider_perf/test_broken_inspector_fallback _u
+     | a.weld(b).weld(c).weld(d)
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "Divider: fast reflow bit-for-bit parity with full remount_all" figma_divider_perf/test_fast_reflow_exact_parity)
+    (testing/case "Divider: draft_defs valid, no-op short-circuit, zero release jump, undo & escape" figma_divider_perf/test_draft_defs_and_release_continuity)
+    (testing/case "Divider: scope reuse invariance & hit target preservation" figma_divider_perf/test_scope_reuse_and_hits)
+    (testing/case "Divider: graceful fallback on broken inspector" figma_divider_perf/test_broken_inspector_fallback)]

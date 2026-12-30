@@ -1,0 +1,431 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/input
+-* '/clim/host
+-* '/clim/wm
+-* '/clim/medium
+-* '/clim/ui/text
+-* '/clim/render
+-* '/clim/goo/topos
+-* '/clim/world/bridge
+-* '/clim/desktop/state
+-* '/clim/desktop/render
+-* '/clim/desktop/actions
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/provenance
+-* '/clim/figma/canvas
+-* '/tests/testing
+
+ ' End-to-End Interactive x/desktop Figma Walkthrough & Worst-Case Frame Profiler:
+ ' 1. Exercises the full live x/desktop pipeline via real Dock click, pointer down/move/up,
+ '    keyboard text/Return/Cmd+Z, live self-editing of editor_inspector, and Host Recovery.
+ ' 2. Profiles all 6 worst-case frame classes with nanosecond Now(0) + DeepSeq timing
+ '    (min / p50 / p95 / max / mean in microseconds), including real HarfBuzz font shaping
+ '    and Metal GPU offscreen rasterization.
+
+ + figma_profile_tests
+   + make_figma_ns
+     ^ namespace
+     = fx  fixture/namespace_tests/initial
+       ns0 | namespace ($x 17) sov/new fx.system mop/empty
+       m0  | myth/sing '/sys/kind (pails/t "figma")
+       m1  | m0.put('/sys/lede (pails/t "Shrine Figma"))
+       m2  | m1.put('/sys/figma/shell_def (pails/t "/app/figma/shell"))
+       m3  | m2.put('/sys/figma/inspector_def (pails/t "/app/figma/inspector"))
+     ? (grove_install/change [($x 17) 'app 'figma] (writ/make m3) ns0)
+       > {./ok ns1=_} ns1
+       > {./err _}    ns0
+
+   + sort_nats
+     \ xs=row[nat]
+     ^ row[nat]
+     ? (le xs.len 1) xs
+     = mid | div xs.len 2
+       l   | figma_profile_tests/sort_nats (xs.take mid)
+       r   | figma_profile_tests/sort_nats (xs.drop mid)
+     % i=nat 0 j=nat 0 acc=list[nat] ./nil
+     ^ row[nat]
+     ? (and (ge i l.len) (ge j r.len)) acc.row.rev
+     ? (ge i l.len) (_ i j.inc (list/cons[nat] r.at(j) acc))
+     ? (ge j r.len) (_ i.inc j (list/cons[nat] l.at(i) acc))
+     ? (le l.at(i) r.at(j)) (_ i.inc j (list/cons[nat] l.at(i) acc))
+     | _ i j.inc (list/cons[nat] r.at(j) acc)
+
+   + stats_str
+     \ name=str samples_ns=row[nat]
+     ^ str
+     ? (eq samples_ns.len 0) (str/cat_all [name ": (no samples)"])
+     = s    | figma_profile_tests/sort_nats samples_ns
+       n    s.len
+       p50i | div n 2
+       p95i | div (mul n.dec 95) 100
+       tot=nat
+         % i=nat 0 acc=nat 0
+         ^ nat
+         ? (ge i n) acc
+         | _ i.inc (add acc s.at(i))
+       mn_us   | div s.at(0) 1000
+       p50_us  | div s.at(p50i) 1000
+       p95_us  | div s.at(p95i) 1000
+       mx_us   | div s.at(n.dec) 1000
+       avg_us  | div (div tot n) 1000
+     | str/cat_all
+         ["PROFILE " name " (n=" n.show "): min=" mn_us.show "us p50=" p50_us.show
+          "us p95=" p95_us.show "us max=" mx_us.show "us mean=" avg_us.show "us"]
+
+   + find_hit_center
+     \ win=clim_wm/window lay=clim_topos/folio_layout kind=str match_mount=str match_id=str
+     ^ maybe[{* nat nat}]
+     = body_r | clim_wm/body_rect win
+     % i=nat lay.hits.len
+     ^ maybe[{* nat nat}]
+     ? (eq i 0) ./none
+     = h lay.hits.at(i.dec)
+     ? (not (equal h.kind kind)) (_ i.dec)
+     = ok=bool
+         ? (equal kind "figma-tool")
+           ? (fit[figma_canvas/tool_hit] h.payload)
+             > ./none ./false
+             > {./some th=_} (and (equal th.action match_mount) (equal th.arg match_id))
+         ? (or (equal kind "figma-node") (equal kind "figma-resize-handle"))
+           ? (fit[figma_canvas/hit_payload] h.payload)
+             > ./none ./false
+             > {./some hp=_} (and (equal hp.mount_id match_mount) (equal hp.node_id match_id))
+         ./false
+     ? ok (./some (* (add body_r.x (add h.x (div h.w 2))) (add body_r.y (add h.y (div h.h 2)))))
+     | _ i.dec
+
+   + ptr_ev
+     \ phase=clim_input/pointer_phase x=nat y=nat seq=nat
+     ^ clim_input/event
+     = pp | clim_input/pointer_payload 1 phase (geom/point (geom/int x) (geom/int y)) 1 ./none ./none
+     | clim_input/event 0 seq seq 0 (clim_input/event_body/pointer pp)
+
+   + key_ev
+     \ code=nat mods=nat seq=nat
+     ^ clim_input/event
+     = kp | clim_host/key_payload code code "Down" ./false 1
+     | clim_input/event 0 seq seq mods (clim_input/event_body/key kp)
+
+   + text_ev
+     \ txt=str seq=nat
+     ^ clim_input/event
+     = tp | clim_input/text_payload "Commit" 1 1 0 0 (* 0 0) (clim_native/bar_str txt) (* 0 0) ./none
+     | clim_input/event 0 seq seq 0 (clim_input/event_body/text tp)
+
+   + click_hit
+     \ st=clim_desktop/state fonts=maybe[clim_ui_text/font_set] kind=str m=str id=str seq=nat
+     ^ clim_desktop/state
+     = st0 | clim_desktop_render/ensure_pane_layout st fonts
+       ws  st0.wm.windows
+     ? (eq ws.len 0) st0
+     = win st0.wm.windows.at(ws.len.dec)
+       lay | clim_desktop_render/authoritative_pane_for st0 win
+     ? (figma_profile_tests/find_hit_center win lay kind m id)
+       > ./none st0
+       > {./some pt=_}
+         = {* px=_ py=_} pt
+           sr | clim_desktop_actions/handle_event st0 (figma_profile_tests/ptr_ev (clim_input/pointer_phase/down) px py seq)
+         sr.state
+
+   ' --- Test 1: Interactive x/desktop Full Walkthrough (Click, Self-Edit, Reorder, Drag, Undo, Recover) ---
+
+   + test_interactive_desktop_walkthrough
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0 | figma_profile_tests/make_figma_ns
+       d0  | clim_desktop/init ns0 [($x 17)] 1280 800
+       ' 1. Click Dock item 6 (Figma) -> opens /app/figma window!
+       d1  | clim_desktop/open_dock_item d0 6
+       d2  | clim_desktop_render/ensure_pane_layout d1 ./none
+       ' 2. Click reflected insp_width_field -> selects it in design mode (0 command invocations!)
+       d3  | figma_profile_tests/click_hit d2 ./none "figma-node" "reflect" "insp_width_field" 1
+       sel_after_ref=str
+         ? d3.figma_vp
+           > ./none ""
+           > {./some vp=_} (figma_canvas/selected_node_id vp)
+       sinks_after_ref=nat
+         ? d3.figma_vp
+           > ./none 99
+           > {./some vp=_} vp.rt.sink_events.len
+       ' 3. Click live insp_label_field -> opens subject-bound EditSession, clear & type "PanelW", press Return!
+       d4  | figma_profile_tests/click_hit d3 ./none "figma-node" "live" "insp_label_field" 2
+       kb_on | clim_desktop/wants_keyboard d4
+       ' Backspace 5 times ("Width" -> ""), then type "PanelW", then Return
+       d5=clim_desktop/state
+         % i=nat 0 s=clim_desktop/state d4
+         ^ clim_desktop/state
+         ? (ge i 5) s
+         = sr | clim_desktop_actions/handle_event s (figma_profile_tests/key_ev 42 0 (add 10 i))
+         | _ i.inc sr.state
+       d6  | (clim_desktop_actions/handle_event d5 (figma_profile_tests/text_ev "PanelW" 20)).state
+       d7  | (clim_desktop_actions/handle_event d6 (figma_profile_tests/key_ev 40 0 21)).state
+       new_lbl=str
+         ? d7.figma_vp
+           > ./none ""
+           > {./some vp=_} (figma_runtime/node_label_str vp.rt figma_self_doc/def_inspector_id "insp_width_field")
+       ' 4. Click live authored "Move Later" button -> self-reorders live inspector's insp_width_field to index 1!
+       d8  | figma_profile_tests/click_hit d7 ./none "figma-node" "live" "insp_move_down" 22
+       reordered_ok=bool
+         ? d8.figma_vp
+           > ./none ./false
+           > {./some vp=_}
+             ? (figma_canvas/find_parent_and_index vp.rt figma_self_doc/def_inspector_id "insp_width_field")
+               > ./none ./false
+               > {./some loc=_}
+                 = {* parent_id=_ idx=_ total=_} loc
+                 | eq idx 1
+       ' 5. Select left_panel via Layers tree -> drag resize handle +80pt -> release -> Cmd+Z undo!
+       d9  | figma_profile_tests/click_hit d8 ./none "figma-tool" "select_node" "left_panel" 23
+       d9e | clim_desktop_render/ensure_pane_layout d9 ./none
+       win9 | d9e.wm.windows.at(d9e.wm.windows.len.dec)
+       lay9 | clim_desktop_render/authoritative_pane_for d9e win9
+       hdl_pt | figma_profile_tests/find_hit_center win9 lay9 "figma-resize-handle" "reflect" "left_panel"
+       {* d_dragged=_ d_committed=_ d_undone=_}
+         ? hdl_pt
+           > ./none (* d9e d9e d9e)
+           > {./some pt=_}
+             = {* hx=_ hy=_} pt
+               s0 | (clim_desktop_actions/handle_event d9e (figma_profile_tests/ptr_ev (clim_input/pointer_phase/down) hx hy 30)).state
+               s1=clim_desktop/state
+                 % step=nat 1 s=clim_desktop/state s0
+                 ^ clim_desktop/state
+                 ? (gt step 10) s
+                 = nx | add hx (mul step 8)
+                   sr | clim_desktop_actions/handle_event s (figma_profile_tests/ptr_ev (clim_input/pointer_phase/move) nx hy (add 30 step))
+                 | _ step.inc sr.state
+               s2 | (clim_desktop_actions/handle_event s1 (figma_profile_tests/ptr_ev (clim_input/pointer_phase/up) (add hx 80) hy 50)).state
+               s3 | (clim_desktop_actions/handle_event s2 (figma_profile_tests/key_ev 29 8 51)).state
+             | (* s1 s2 s3)
+       w_committed=nat
+         ? d_committed.figma_vp
+           > ./none 0
+           > {./some vp=_} (figma_runtime/node_width_px vp.rt figma_self_doc/def_shell_id "left_panel")
+       w_undone=nat
+         ? d_undone.figma_vp
+           > ./none 0
+           > {./some vp=_} (figma_runtime/node_width_px vp.rt figma_self_doc/def_shell_id "left_panel")
+       ' 6. Enable Dev Mode -> click "Break Insp" -> inspector breaks -> click "Restore Inspector" -> restored!
+       d_dev | figma_profile_tests/click_hit d_undone ./none "figma-node" "live" "tb_dev" 59
+       d_brk | figma_profile_tests/click_hit d_dev ./none "figma-tool" "break_insp" "" 60
+       is_broken=bool
+         ? d_brk.figma_vp
+           > ./none ./false
+           > {./some vp=_}
+             | not ((figma_runtime/get_render_def vp.rt figma_self_doc/def_inspector_id).run(\ d=figma_runtime/def_record d.view.is_some).fall(./true))
+       d_rec | figma_profile_tests/click_hit d_brk ./none "figma-tool" "recover" "" 61
+       is_recovered=bool
+         ? d_rec.figma_vp
+           > ./none ./false
+           > {./some vp=_}
+             | (figma_runtime/get_render_def vp.rt figma_self_doc/def_inspector_id).run(\ d=figma_runtime/def_record d.view.is_some).fall(./false)
+     [(testing/true "Dock item 6 opened /app/figma as active window" (clim_desktop/active_is_figma d2))
+      (testing/text "Clicking reflected insp_width_field selected it" "insp_width_field" sel_after_ref)
+      (testing/nat  "Reflected click invoked 0 commands (DesignMode authority)" 0 sinks_after_ref)
+      (testing/true "Clicking live insp_label_field enabled wants_keyboard" kb_on)
+      (testing/text "Typing 'PanelW' + Return renamed insp_width_field live" "PanelW" new_lbl)
+      (testing/true "Clicking Move Down self-reordered insp_width_field to index 1" reordered_ok)
+      (testing/nat  "Dragging reflected left_panel handle +80pt committed width 310pt" 310 w_committed)
+      (testing/nat  "Cmd+Z undo restored left_panel width to 230pt" 230 w_undone)
+      (testing/true "Break Insp broke editor_inspector while shell stayed live" is_broken)
+      (testing/true "Recover restored KnownGoodShellBundle inspector" is_recovered)]
+
+   ' --- Test 2: Worst-Case Frame Profiler (WC-1 .. WC-6 with HarfBuzz + Metal GPU) ---
+
+   + test_worst_case_frame_profiles
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0 | figma_profile_tests/make_figma_ns
+       ;fonts | clim_ui_text/open_default_fonts 0
+       f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       ' WC-1: Cold Boot + First Full Frame (5 iterations)
+       ;wc1_samples=row[nat]
+         % i=nat 0 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i 5) acc.row.rev
+         = ;t0 | Now 0
+           d0  | clim_desktop/init ns0 [($x 17)] 1280 800
+           d1  | clim_desktop/open_dock_item d0 6
+           d2  | clim_desktop_render/ensure_pane_layout d1 f_opt
+           b   | clim_desktop_render/render_gpu_scopes_with_fonts d2 f_opt clim_desktop_render/empty_scene_cache
+         ; (DeepSeq b 0)
+         = ;t1 | Now 0
+         | _ i.inc (list/cons[nat] (figma_layout/sub_sat t1 t0) acc)
+       ' WC-2: Live Reflected Resize Drag (30 continuous drag frames with HarfBuzz + full desktop render)
+       d_base0 | clim_desktop/open_dock_item (clim_desktop/init ns0 [($x 17)] 1280 800) 6
+       d_base1 | clim_desktop_render/ensure_pane_layout d_base0 f_opt
+       w_base  | d_base1.wm.windows.at(d_base1.wm.windows.len.dec)
+       l_base  | clim_desktop_render/authoritative_pane_for d_base1 w_base
+       h_base  | (figma_profile_tests/find_hit_center w_base l_base "figma-resize-handle" "reflect" "left_panel").fall((* 320 260))
+       {* hbx=_ hby=_} h_base
+       d_drag0 | (clim_desktop_actions/handle_event d_base1 (figma_profile_tests/ptr_ev (clim_input/pointer_phase/down) hbx hby 1)).state
+       ;wc2_parts={* row[nat] row[nat] row[nat] row[nat]}
+         % i=nat 0 s=clim_desktop/state d_drag0 sc=clim_desktop_render/scene_cache clim_desktop_render/empty_scene_cache
+           at=list[nat] ./nil a1=list[nat] ./nil a2=list[nat] ./nil a3=list[nat] ./nil
+         ^ {* row[nat] row[nat] row[nat] row[nat]}
+         ? (ge i 30) (* at.row.rev a1.row.rev a2.row.rev a3.row.rev)
+         = ;t0 | Now 0
+           nx  | add hbx (mul (mod i 15) 6)
+           s1  | (clim_desktop_actions/handle_event s (figma_profile_tests/ptr_ev (clim_input/pointer_phase/move) nx hby (add 2 i))).state
+         ; (Seq s1 0)
+         = ;t1 | Now 0
+           s2  | clim_desktop_render/ensure_pane_layout s1 f_opt
+         ; (DeepSeq s2.active_pane 0)
+         = ;t2 | Now 0
+           b   | clim_desktop_render/render_gpu_scopes_with_fonts s2 f_opt sc
+           {* scopes=_ next_sc=_} b
+         ; (DeepSeq scopes 0)
+         = ;t3 | Now 0
+         | _ i.inc s2 next_sc
+             (list/cons[nat] (figma_layout/sub_sat t3 t0) at)
+             (list/cons[nat] (figma_layout/sub_sat t1 t0) a1)
+             (list/cons[nat] (figma_layout/sub_sat t2 t1) a2)
+             (list/cons[nat] (figma_layout/sub_sat t3 t2) a3)
+       {* wc2_samples=_ wc2_drag=_ wc2_lay=_ wc2_sc=_} wc2_parts
+       ' WC-3: Decisive Self-Edit + Reorder Frame (10 iterations, HarfBuzz + full desktop render)
+       d_se0 | figma_profile_tests/click_hit d_base1 f_opt "figma-node" "reflect" "insp_width_field" 90
+       ;wc3_samples=row[nat]
+         % i=nat 0 s=clim_desktop/state d_se0 sc=clim_desktop_render/scene_cache clim_desktop_render/empty_scene_cache
+           acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i 10) acc.row.rev
+         = ;t0 | Now 0
+           nid=str (? (eq (mod i 2) 0) "insp_move_down" "insp_move_up")
+           s1  | figma_profile_tests/click_hit s f_opt "figma-node" "live" nid (add 100 i)
+           s2  | clim_desktop_render/ensure_pane_layout s1 f_opt
+           b   | clim_desktop_render/render_gpu_scopes_with_fonts s2 f_opt sc
+           {* scopes=_ next_sc=_} b
+         ; (DeepSeq scopes 0)
+         = ;t1 | Now 0
+         | _ i.inc s2 next_sc (list/cons[nat] (figma_layout/sub_sat t1 t0) acc)
+       ' WC-4: Wide-Row 64-Child Staggered-Cap Drag (32 frames: O(N log N) solver + draw_placed_node)
+       exp (figma_layout/origin/explicit)
+       kids64=row[figma_layout/node]
+         % i=nat 0 acc=list[figma_layout/node] ./nil
+         ^ row[figma_layout/node]
+         ? (ge i 64) acc.row.rev
+         = cap | add 10 (mul i 2)
+           ax  | figma_layout/axis_spec (figma_layout/size_kind/fill 1) ./none (./some cap) exp
+           nd  | figma_layout/node (str/cat_all ["k" i.show]) (figma_layout/node_kind/input) "" "" '/sys/content [i]
+                   (figma_layout/make_policy 1 ax (figma_layout/axis_fixed 32 exp)
+                      figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                   1 row[figma_layout/node]/empty
+         | _ i.inc (list/cons[figma_layout/node] nd acc)
+       vp_w4 | figma_canvas/initial_state 1280 720
+       ;wc4_samples=row[nat]
+         % i=nat 0 c=figma_layout/summary_cache figma_layout/empty_cache vp_c=figma_canvas/viewport_state vp_w4 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i 32) acc.row.rev
+         = ;t0 | Now 0
+           w   | add 800 (mul i 100)
+           rpl | figma_layout/make_policy 1 (figma_layout/axis_fixed w exp) (figma_layout/axis_fixed 32 exp)
+                   figma_layout/insets_zero 0 exp (figma_layout/align/start) exp
+           rnd | figma_layout/node "wide64" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty rpl 1 kids64
+           res | figma_layout/place_tree rnd 1 (./some w) (./some 32) figma_layout/default_measurer c
+           {* drw=_ _ vp_n=_} | figma_canvas/draw_placed_node_cached vp_c vp_c.rt.reflect_mount res.placed 0 0 100 f_opt
+         ; (DeepSeq drw 0)
+         = ;t1 | Now 0
+         | _ i.inc res.cache vp_n (list/cons[nat] (figma_layout/sub_sat t1 t0) acc)
+       ' WC-5: 24-Chip Wrapped Row + Ratio Cycle + Quick-Fixes (20 frames)
+       chips24=row[figma_layout/node]
+         % i=nat 0 acc=list[figma_layout/node] ./nil
+         ^ row[figma_layout/node]
+         ? (ge i 24) acc.row.rev
+         = cw  | add 40 (mul (mod i 4) 15)
+           nd  | figma_layout/node (str/cat_all ["c" i.show]) (figma_layout/node_kind/action) "Chip" "Chip" row[iota]/empty row[nat]/empty
+                   (figma_layout/make_policy 1 (figma_layout/axis_fixed cw exp) (figma_layout/axis_fixed 24 exp)
+                      figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                   1 row[figma_layout/node]/empty
+         | _ i.inc (list/cons[figma_layout/node] nd acc)
+       ;wc5_samples=row[nat]
+         % i=nat 0 c=figma_layout/summary_cache figma_layout/empty_cache vp_c=figma_canvas/viewport_state vp_w4 acc=list[nat] ./nil
+         ^ row[nat]
+         ? (ge i 20) acc.row.rev
+         = ;t0 | Now 0
+           w   | add 200 (mul (mod i 10) 20)
+           wpl | figma_layout/policy 1 (figma_layout/axis_fixed w exp) (figma_layout/axis_hug exp)
+                   figma_layout/insets_zero 6 exp (figma_layout/align/start) exp ./true 6
+           wnd | figma_layout/node "wrap24" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty wpl 1 chips24
+           res | figma_layout/place_tree wnd 1 (./some w) ./none figma_layout/default_measurer c
+           {* drw=_ _ vp_n=_} | figma_canvas/draw_placed_node_cached vp_c vp_c.rt.reflect_mount res.placed 0 0 100 f_opt
+         ; (DeepSeq drw 0)
+         = ;t1 | Now 0
+         | _ i.inc res.cache vp_n (list/cons[nat] (figma_layout/sub_sat t1 t0) acc)
+       ' WC-6: Real Metal GPU Offscreen Rasterize Frame (5 frames: full uncached + interactive Figma scope)
+       ;gpu_pair={* row[nat] row[nat] row[nat] row[nat]}
+         ? (not (clim_render/has_gpu_device (*))) (* row[nat]/empty row[nat]/empty row[nat]/empty row[nat]/empty)
+         = ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+           ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+           ;pso    | clim_render/pipeline dev shader
+           ;wc6a_s=row[nat]
+             % i=nat 0 acc=list[nat] ./nil
+             ^ row[nat]
+             ? (ge i 5) acc.row.rev
+             = ;t0 | Now 0
+               drw | clim_desktop_render/render_with_fonts d_base1 f_opt
+               ;px | clim_render/render dev pso fonts.ctx d_base1.win_w d_base1.win_h geom/one drw
+             ; (Seq px 0)
+             = ;t1 | Now 0
+             | _ i.inc (list/cons[nat] (figma_layout/sub_sat t1 t0) acc)
+           ' WC-6b: Interactive Figma-only GPU scope render (split layout vs Metal render!)
+           f_vp0 | clim_desktop/ensure_figma_vp d_base1 960 580
+           ;wc6b_p={* row[nat] row[nat] row[nat]}
+             % i=nat 0 vp_c=figma_canvas/viewport_state f_vp0 at=list[nat] ./nil al=list[nat] ./nil ag=list[nat] ./nil
+             ^ {* row[nat] row[nat] row[nat]}
+             ? (ge i 5) (* at.row.rev al.row.rev ag.row.rev)
+             = ;t0 | Now 0
+               {* fl=_ vp_n=_} | figma_canvas/layout_figma_cached vp_c 960 580 f_opt
+             ; (DeepSeq fl 0)
+             = ;t1 | Now 0
+               ;px | clim_render/render dev pso fonts.ctx 960 580 geom/one fl.drawing
+             ; (Seq px 0)
+             = ;t2 | Now 0
+             | _ i.inc vp_n (list/cons[nat] (figma_layout/sub_sat t2 t0) at)
+                 (list/cons[nat] (figma_layout/sub_sat t1 t0) al)
+                 (list/cons[nat] (figma_layout/sub_sat t2 t1) ag)
+           {* wc6b_s=_ wc6b_l=_ wc6b_g=_} wc6b_p
+         ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+         ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+         | (* wc6a_s wc6b_s wc6b_l wc6b_g)
+       {* wc6a_samples=_ wc6b_samples=_ wc6b_lay=_ wc6b_gpu=_} gpu_pair
+       s1 | figma_profile_tests/stats_str "WC-1 Cold Boot + First Frame (HarfBuzz)" wc1_samples
+       s2 | figma_profile_tests/stats_str "WC-2 Reflected Resize Drag TOTAL (30f)" wc2_samples
+       s2a | figma_profile_tests/stats_str "  WC-2a drag_move+remount (30f)" wc2_drag
+       s2b | figma_profile_tests/stats_str "  WC-2b ensure_pane_layout (30f)" wc2_lay
+       s2c | figma_profile_tests/stats_str "  WC-2c render_gpu_scopes (30f)" wc2_sc
+       s3 | figma_profile_tests/stats_str "WC-3 Self-Edit Reorder Frame (10f, HarfBuzz)" wc3_samples
+       s4 | figma_profile_tests/stats_str "WC-4 64-Child Staggered-Cap Drag (32f, Solver+Draw)" wc4_samples
+       s5 | figma_profile_tests/stats_str "WC-5 24-Chip Wrapped Row Drag (20f, Solver+Draw)" wc5_samples
+       s6a | figma_profile_tests/stats_str "WC-6a Full Desktop Metal GPU Frame (5f, 1280x800)" wc6a_samples
+       s6b | figma_profile_tests/stats_str "WC-6b Interactive Figma Scope TOTAL (5f, 960x580)" wc6b_samples
+       s6bl | figma_profile_tests/stats_str "  WC-6b-lay layout_figma_cached (5f)" wc6b_lay
+       s6bg | figma_profile_tests/stats_str "  WC-6b-gpu Metal clim_render/render (5f)" wc6b_gpu
+     ; (clim_ui_text/close_fonts fonts)
+     = ;gstats | clim_native/as_nats (clim_native/value "GfxResourceStats" row[nat]/empty row[any]/empty)
+       gpu_ok  | equal gstats [0 0 0]
+       out=row[testing/check]
+         [(testing/nat  s1 5 wc1_samples.len)
+          (testing/nat  s2 30 wc2_samples.len)
+          (testing/nat  s2a 30 wc2_drag.len)
+          (testing/nat  s2b 30 wc2_lay.len)
+          (testing/nat  s2c 30 wc2_sc.len)
+          (testing/nat  s3 10 wc3_samples.len)
+          (testing/nat  s4 32 wc4_samples.len)
+          (testing/nat  s5 20 wc5_samples.len)
+          (testing/nat  s6a 5 wc6a_samples.len)
+          (testing/true s6b gpu_ok)
+          (testing/nat  s6bl 5 wc6b_lay.len)
+          (testing/nat  s6bg 5 wc6b_gpu.len)]
+     out
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "figma interactive x/desktop walkthrough (Dock, Self-Edit, Reorder, Drag, Undo, Recover)" figma_profile_tests/test_interactive_desktop_walkthrough)
+    (testing/case "figma worst-case frame profiler (WC-1..WC-6 with HarfBuzz + Metal GPU)" figma_profile_tests/test_worst_case_frame_profiles)]

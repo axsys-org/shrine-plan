@@ -11,6 +11,7 @@
 -* '/clim/goo/view
 -* '/clim/goo/talmud
 -* '/clim/goo/sheet
+-* '/clim/figma/canvas
 -* '/clim/ui/text
 -* '/clim/time_machine
 -* '/clim/constellation
@@ -80,6 +81,7 @@
        view_overrides=row[clim_goo_view/slot_override]
        pane_selections=row[clim_goo_view/pane_sel_entry]
        sheet_ui=clim_sheet/ui_state
+       figma_rev=nat
        ts_ver=nat ts_target=path
 
    + explode_state
@@ -138,11 +140,30 @@
        dirty=bool
        explode=clim_desktop/explode_state
        sheet_state=clim_sheet/ui_state
+       figma_vp=maybe[figma_canvas/viewport_state]
+       figma_rev=nat
        pending_commits=row[foot_command]
 
+   + detach_figma_vp
+     \ m=maybe[figma_canvas/viewport_state]
+     ^ nat
+     ? m
+       > ./none 0
+       > {./some vp=_} (figma_canvas/detach_viewport_state vp)
+
+   + detach_pending_commits
+     \ cs=row[foot_command]
+     ^ nat
+     % i=nat 0
+     ^ nat
+     ? (ge i cs.len) 0
+     ; (Seq cs.at(i) 0)
+     | _ i.inc
+
    + force_state
-     ' Force all mutable state sub-structs to normal form (stops at Pin boundaries,
-     ' skips st.ns) so chained .set_* updates never retain prior frames' windows or caches.
+     ' Force mutable state sub-structs at frame publication so chained .set_* updates
+     ' never retain prior frames. Skips st.ns and detaches st.figma_vp narrowly without
+     ' forcing full documents, undo history, offscreen drawings, or caches.
      \ st=clim_desktop/state
      ^ nat
      ; (Seq st.ns (Seq st.revision (Seq st.win_w (Seq st.win_h (Seq st.safe_top (Seq st.safe_bottom 0))))))
@@ -151,7 +172,7 @@
      ; (DeepSeq st.xray (DeepSeq st.xray_source (DeepSeq st.timesplit (DeepSeq st.goo_state 0))))
      ; (DeepSeq st.talmud_drawer (DeepSeq st.talmud_cache (DeepSeq st.talmud_lru (DeepSeq st.talmud_miss_rev (DeepSeq st.talmud_miss_target 0)))))
      ; (DeepSeq st.active_pane_key (DeepSeq st.active_pane (Seq st.active_pane_has_fonts (DeepSeq st.inline_edit (DeepSeq st.pane_lru 0)))))
-     ; (DeepSeq st.clipboard_text (Seq st.invocation_seq (Seq st.show_links (Seq st.mobile_drawer_open (DeepSeq st.scenes (DeepSeq st.status (Seq st.dirty (DeepSeq st.explode (DeepSeq st.sheet_state (Seq st.pending_commits 0))))))))))
+     ; (DeepSeq st.clipboard_text (Seq st.invocation_seq (Seq st.show_links (Seq st.mobile_drawer_open (DeepSeq st.scenes (DeepSeq st.status (Seq st.dirty (DeepSeq st.explode (DeepSeq st.sheet_state (Seq (clim_desktop/detach_figma_vp st.figma_vp) (Seq st.figma_rev (Seq (clim_desktop/detach_pending_commits st.pending_commits) 0))))))))))))
      0
 
    + default_scenes
@@ -255,7 +276,7 @@
        clim_spotlight/closed ./none ./none
        ep0 row[clim_magic/pulse]/empty clim_magic/xray_closed ./none ./none
        clim_goo_view/initial_state clim_talmud/initial_drawer ./none row[clim_talmud/cached_layers]/empty 0 row[iota]/empty ./none ./none ./false ./none clim_desktop/empty_pane_cache "" 1
-       ./false ./false scns st_msg ./true clim_desktop/explode_closed clim_sheet/initial_ui row[foot_command]/empty
+       ./false ./false scns st_msg ./true clim_desktop/explode_closed clim_sheet/initial_ui ./none 0 row[foot_command]/empty
 
    + init
      \ ns=namespace initial_path=path win_w=nat win_h=nat
@@ -267,12 +288,56 @@
      ^ bool
      | lt st.win_w 640
 
+   + figma_has_session
+     \ st=clim_desktop/state
+     ^ bool
+     ? st.figma_vp
+       > ./none ./false
+       > {./some fvp=_} (figma_canvas/has_active_session fvp)
+
+   + figma_is_dragging
+     \ st=clim_desktop/state
+     ^ bool
+     ? st.figma_vp
+       > ./none ./false
+       > {./some fvp=_} (figma_canvas/is_dragging fvp)
+
+   + is_figma_path
+     \ st=clim_desktop/state tgt=path
+     ^ bool
+     ? (clim_world/live_record st.ns tgt)
+       > ./none ./false
+       > {./some card=_}
+         ? (card.get '/sys/kind)
+           > {./some kv=_} (equal (clim_world/pail_display kv) "figma")
+           > ./none        ./false
+
+   + active_is_figma
+     \ st=clim_desktop/state
+     ^ bool
+     | clim_desktop/is_figma_path st (clim_desktop/active_path st)
+
+   + ensure_figma_vp
+     \ st=clim_desktop/state w=nat h=nat
+     ^ figma_canvas/viewport_state
+     ? st.figma_vp
+       > {./some fvp=_} fvp
+       > ./none         (figma_canvas/initial_state w h)
+
+   + apply_figma_step
+     \ st=clim_desktop/state so=figma_canvas/step_out
+     ^ clim_desktop/state
+     = s1 | st.set_figma_vp((./some so.vp)).set_figma_rev(st.figma_rev.inc).set_dirty(./true)
+     ? (gt so.msg.len 0) (s1.set_status so.msg)
+     s1
+
    + wants_keyboard
      \ st=clim_desktop/state
      ^ bool
      | or st.spotlight.is_open
          (or st.inline_edit.is_some
-           (or st.goo_state.focused_slot.is_some st.sheet_state.editing))
+           (or st.goo_state.focused_slot.is_some
+             (or st.sheet_state.editing (clim_desktop/figma_has_session st))))
 
    + set_viewport
      \ st=clim_desktop/state w=nat h=nat safe_t=nat safe_b=nat
@@ -617,6 +682,13 @@
            = add_s | clim_native/unbar_str text_bar
              ui1   | st.sheet_state.set_draft((st.sheet_state.draft.cat(add_s)))
            | st.set_sheet_state(ui1).set_dirty(./true)
+         ? (clim_desktop/figma_has_session st)
+           ? st.figma_vp
+             > ./none st
+             > {./some fvp=_}
+               = add_s | clim_native/unbar_str text_bar
+                 so    | figma_canvas/handle_text fvp add_s
+               | clim_desktop/apply_figma_step st so
          ? st.goo_state.focused_slot
            > {./some slot_p=_}
              ? st.goo_state.focused_recipe
@@ -654,6 +726,11 @@
            = nxt | clim_desktop/utf8_drop_last st.sheet_state.draft
              ui1 | st.sheet_state.set_draft(nxt)
            | st.set_sheet_state(ui1).set_dirty(./true)
+         ? (clim_desktop/figma_has_session st)
+           ? st.figma_vp
+             > ./none st
+             > {./some fvp=_}
+               | clim_desktop/apply_figma_step st (figma_canvas/handle_backspace fvp)
          ? st.goo_state.focused_slot
            > ./none st
            > {./some slot_p=_}
@@ -973,6 +1050,10 @@
        sh_p=path
          ? (namespace/case ./x sh_p0 st.ns).is_some sh_p0
          | [st.ns.self 'app]
+       fg_p0=path [st.ns.self 'app 'figma]
+       fg_p=path
+         ? (namespace/case ./x fg_p0 st.ns).is_some fg_p0
+         | [st.ns.self 'app]
        tal_eff=path
          ? (namespace/case ./x tal_p st.ns).is_some tal_p
          self_p
@@ -985,7 +1066,8 @@
          ? (eq idx 2) (* "Chat" "pane" chat_eff 460 390)
          ? (eq idx 3) (* "Explorer" "inspector" self_p 280 260)
          ? (eq idx 4) (* "Wallet" "inspector" wal_p 320 280)
-         (* "Sheet" "pane" sh_p 640 440)
+         ? (eq idx 5) (* "Sheet" "pane" sh_p 640 440)
+         (* "Figma" "pane" fg_p 1148 576)
      = {* title=_ kind=_ tgt=_ ww=_ wh=_} spec
      = found=maybe[{* nat nat}]
          % i=nat 0
@@ -1011,7 +1093,14 @@
          | st.set_wm(wm1).set_status(msg).set_dirty(./true)
        > ./none
          = sp  | clim_wm/spawn st.wm kind (clim_wm/target_ref/abs tgt) 0 ww wh title
-         = {* wm1=_ _} sp
+         = {* wm0=_ new_wid=_} sp
+         = wm1=clim_wm/state
+             ? (eq idx 6)
+               = fx | if (gt st.win_w ww) (div (sub st.win_w ww) 2) 16
+                 fy | add clim_wm/header_h 12
+                 fr | clim_wm/clamp_rect st.win_w st.win_h (clim_wm/rect_i fx fy ww wh)
+               | clim_wm/update_window wm0 new_wid (\ w=clim_wm/window (w.set_rect fr))
+             wm0
          = msg | str/cat_all ["Opened " title " · " (clim_world/path_str tgt)]
          | st.set_wm(wm1).set_status(msg).set_dirty(./true)
 
@@ -1026,6 +1115,10 @@
        | clim_desktop/cancel_inline_edit st
      ? st.sheet_state.editing
        | clim_desktop/sheet_cancel st
+     ? (or (clim_desktop/figma_is_dragging st) (clim_desktop/figma_has_session st))
+       ? st.figma_vp
+         > ./none st
+         > {./some fvp=_} (clim_desktop/apply_figma_step st (figma_canvas/handle_escape fvp))
      ? st.goo_state.focused_slot.is_some
        | clim_desktop/blur_goo_focus st
      ? (clim_talmud/is_drawer_open st.talmud_drawer)

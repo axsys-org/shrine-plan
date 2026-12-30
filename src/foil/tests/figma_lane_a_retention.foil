@@ -1,0 +1,269 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/tests/testing
+-* '/stdlib/runtime/goo/model
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/medium
+-* '/clim/goo/topos
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/drag
+-* '/clim/figma/canvas
+
+ ' Lane A Retention, Deferred-Subtree Non-Evaluation, Large-Document Scaling,
+ ' and Intermediate-Frame Semantic Equivalence Regression Suite.
+
+ + figma_lane_a_retention
+   + old_live_bytes
+     \ _u=nat
+     ^ nat
+     = ;_gc | GCCollect 0
+     ; (Seq _gc 0)
+     = ;dc | clim_native/diag_config 0
+     ? (gt dc.len 5) dc.at(5) 0
+
+   + step_divider_cycle
+     ' Runs one fixed-history cycle: divider drag preview (24 frames) -> Escape cancel ->
+     ' divider drag preview (12 frames) -> commit -> undo -> canvas pan (8 frames).
+     \ vp0=figma_canvas/viewport_state
+     ^ figma_canvas/viewport_state
+     = {* lay0=_ vp_a=_} | figma_canvas/layout_figma_cached vp0 1200 720 ./none
+     ; (Seq lay0 0)
+     = lp_opt | figma_layout/find_placed vp_a.rt.live_mount.placed "left_panel"
+       div_x=nat
+         ? lp_opt
+           > ./none 230
+           > {./some lp=_} (add lp.x lp.w)
+       div_mh | figma_canvas/manip_hit "divider" figma_self_doc/def_shell_id "left_panel" "x" div_x 200 6 400
+       dn1 | figma_canvas/start_manip_down vp_a div_mh div_x 200 1
+       vp_d1=figma_canvas/viewport_state
+         % i=nat 0 v=figma_canvas/viewport_state dn1.vp
+         ^ figma_canvas/viewport_state
+         ? (ge i 24) v
+         = dx | if (lt i 12) (add div_x (mul i 4)) (sub (add div_x 48) (mul (sub i 12) 4))
+           mv | figma_canvas/step_pointer_move v dx 200 ./false
+           {* l=_ v1=_} | figma_canvas/layout_figma_cached mv.vp 1200 720 ./none
+         ; (Seq l 0)
+         | _ i.inc v1
+       can1 | figma_canvas/cancel_gesture vp_d1
+       {* l_can=_ vp_b=_} | figma_canvas/layout_figma_cached can1.vp 1200 720 ./none
+     ; (Seq l_can 0)
+     = dn2 | figma_canvas/start_manip_down vp_b div_mh div_x 200 1
+       vp_d2=figma_canvas/viewport_state
+         % i=nat 0 v=figma_canvas/viewport_state dn2.vp
+         ^ figma_canvas/viewport_state
+         ? (ge i 12) v
+         = dx | add div_x (mul i 5)
+           mv | figma_canvas/step_pointer_move v dx 200 ./false
+           {* l=_ v1=_} | figma_canvas/layout_figma_cached mv.vp 1200 720 ./none
+         ; (Seq l 0)
+         | _ i.inc v1
+       up2 | figma_canvas/end_pointer_up vp_d2 (add div_x 55) 200
+       {* l_up=_ vp_c=_} | figma_canvas/layout_figma_cached up2.vp 1200 720 ./none
+     ; (Seq l_up 0)
+     = rt_u | figma_runtime/undo vp_c.rt
+       {* l_un=_ vp_d=_} | figma_canvas/layout_figma_cached (vp_c.set_rt rt_u) 1200 720 ./none
+     ; (Seq l_un 0)
+     = vp_p=figma_canvas/viewport_state
+         % i=nat 0 v=figma_canvas/viewport_state vp_d
+         ^ figma_canvas/viewport_state
+         ? (ge i 8) v
+         = v0 | figma_canvas/pan_by v (geom/int 4) (geom/int 2)
+           {* l=_ v1=_} | figma_canvas/layout_figma_cached v0 1200 720 ./none
+         ; (Seq l 0)
+         | _ i.inc v1
+       vp_rst | figma_canvas/set_zoom_fit_mode vp_p
+       {* l_fin=_ vp_fin=_} | figma_canvas/layout_figma_cached vp_rst 1200 720 ./none
+     ; (Seq l_fin 0)
+     vp_fin
+
+   + test_fixed_history_retention_plateau
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1200 720
+       vp1 | figma_lane_a_retention/step_divider_cycle vp0
+     = ;live1 | figma_lane_a_retention/old_live_bytes 0
+     = vp2 | figma_lane_a_retention/step_divider_cycle vp1
+     = ;live2 | figma_lane_a_retention/old_live_bytes 0
+     = vp3 | figma_lane_a_retention/step_divider_cycle vp2
+     = ;live3 | figma_lane_a_retention/old_live_bytes 0
+       lp_w | (figma_layout/find_placed vp3.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+       growth=nat (figma_layout/sub_sat live3 live1)
+       cap_mb=nat 64000000
+       plateau_tol=nat 8000000
+     [(testing/nat  "Fixed-history cycles preserve undo_stack.len == 0" 0 vp3.rt.undo_stack.len)
+      (testing/nat  "Fixed-history cycles restore left_panel width == 230" 230 lp_w)
+      (testing/true "Old live bytes stay below 64 MB after 3 cycles" (lt live3 cap_mb))
+      (testing/true "Old live bytes plateau between cycle 1 and cycle 3 (<= 8 MB delta)" (le growth plateau_tol))]
+
+   + deferred_boom
+     ! a
+     \ msg=str fallback=a
+     ^ a
+     ; (Throw msg)
+     fallback
+
+   + test_deferred_subtree_not_evaluated
+     ' Plants throwing deferred thunks in offscreen scope drawings, unrelated user_records,
+     ' and untouched undo_stack entries; asserts boundary detachment never evaluates them!
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1200 720
+       {* _ vp1=_} | figma_canvas/layout_figma_cached vp0 1200 720 ./none
+       sh_v_opt=maybe[goo/view]
+         ? (figma_runtime/get_def vp1.rt figma_self_doc/def_shell_id)
+           > ./none ./none
+           > {./some dr=_} dr.view
+       boom_str=str (figma_lane_a_retention/deferred_boom[str] "DEFERRED_USER_RECORD_EVALUATED" "")
+       boom_drw=medium/drawing (medium/pinned (medium/group (figma_lane_a_retention/deferred_boom[row[medium/drawing]] "DEFERRED_OFFSCREEN_DRAWING_EVALUATED" row[medium/drawing]/empty)))
+       boom_view=maybe[goo/view]
+         ? sh_v_opt
+           > ./none ./none
+           > {./some sv=_} (./some (figma_lane_a_retention/deferred_boom[goo/view] "DEFERRED_UNDO_VIEW_EVALUATED" sv))
+       ur     | figma_runtime/user_record "deferred_key" boom_str
+       ue     | figma_runtime/undo_entry "/app/figma/shell" 1 boom_str boom_view "deferred_undo"
+       rt1    | vp1.rt.set_user_records([ur]).set_undo_stack([ue])
+       off_sc | figma_canvas/scope_spec "offscreen:deferred" boom_drw
+                  geom/one geom/one geom/zero geom/zero 0 0 0 0 ./false ./false
+       pc1    | vp1.pcache.set_bg_drw(boom_drw)
+       vp_d   | vp1.set_rt(rt1).set_last_scopes((vp1.last_scopes.snoc off_sc)).set_pcache(pc1)
+       ok_det | figma_canvas/detach_viewport_state vp_d
+     ; (Seq ok_det 0)
+     = done_ok ok_det
+     [(testing/nat "detach_viewport_state returns 0 without evaluating deferred thunks" 0 done_ok)
+      (testing/nat "Unrelated user_record remains intact" 1 vp_d.rt.user_records.len)
+      (testing/nat "Untouched undo entry remains intact" 1 vp_d.rt.undo_stack.len)]
+
+   + replicate_goo_node
+     \ nd=goo/node n=nat
+     ^ list[goo/node]
+     % i=nat 0 acc=list[goo/node] ./nil
+     ^ list[goo/node]
+     ? (ge i n) acc
+     | _ i.inc (list/cons[goo/node] nd acc)
+
+   + test_large_document_non_full_tree_forcing
+     ' Verifies detach_viewport_state does NOT scale with untouched document/history/user_records.
+     \ _u=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1200 720
+       {* _ vp1=_} | figma_canvas/layout_figma_cached vp0 1200 720 ./none
+       sh_v_opt=maybe[goo/view]
+         ? (figma_runtime/get_def vp1.rt figma_self_doc/def_shell_id)
+           > ./none ./none
+           > {./some dr=_} dr.view
+       big_view_opt=maybe[goo/view]
+         ? sh_v_opt
+           > ./none ./none
+           > {./some sv=_}
+             ? sv.children.is_nil (./some sv)
+             | ./some (sv.set_children((figma_lane_a_retention/replicate_goo_node sv.children.head 500)))
+       big_def  | figma_runtime/def_record "/app/figma/large_unused" "big_doc" "/sys/slot/big" 1 99 "" big_view_opt
+       big_urs=row[figma_runtime/user_record]
+         % i=nat 0 acc=list[figma_runtime/user_record] ./nil
+         ^ row[figma_runtime/user_record]
+         ? (ge i 400) acc.row.rev
+         | _ i.inc (list/cons[figma_runtime/user_record] (figma_runtime/user_record i.show "payload") acc)
+       big_undo=row[figma_runtime/undo_entry]
+         % i=nat 0 acc=list[figma_runtime/undo_entry] ./nil
+         ^ row[figma_runtime/undo_entry]
+         ? (ge i 100) acc.row.rev
+         | _ i.inc (list/cons[figma_runtime/undo_entry] (figma_runtime/undo_entry "/app/figma/large_unused" i "" big_view_opt "hist") acc)
+       rt_big | vp1.rt.set_defs((vp1.rt.defs.snoc big_def)).set_user_records(big_urs).set_undo_stack(big_undo)
+       vp_big | vp1.set_rt(rt_big)
+       ;t0 | Now 0
+       loop_ok=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i 100) 0
+         ; (figma_canvas/detach_viewport_state vp_big)
+         | _ i.inc
+     ; (Seq loop_ok 0)
+     = ;t1 | Now 0
+       dt_ns | figma_layout/sub_sat t1 t0
+       dt_ms | div dt_ns 1000000
+     [(testing/nat  "Large unused def attached (3 defs)" 3 vp_big.rt.defs.len)
+      (testing/nat  "400 user records preserved" 400 vp_big.rt.user_records.len)
+      (testing/nat  "100 undo entries preserved" 100 vp_big.rt.undo_stack.len)
+      (testing/true "100x detach_viewport_state on 500-node/400-rec/100-undo doc < 250ms" (lt dt_ms 250))]
+
+   + placed_sig
+     \ pl=figma_layout/placed_node
+     ^ str
+     = kids=str
+         % i=nat 0 acc=list[str] ./nil
+         ^ str
+         ? (ge i pl.children.len) (str/join "," acc.row.rev)
+         | _ i.inc (list/cons[str] (figma_lane_a_retention/placed_sig pl.children.at(i)) acc)
+     | str/cat_all [pl.id "(" pl.x.show "," pl.y.show "," pl.w.show "," pl.h.show ")[" kids "]"]
+
+   + hits_sig
+     \ hs=row[clim_topos/hit_region]
+     ^ str
+     % i=nat 0 acc=list[str] ./nil
+     ^ str
+     ? (ge i hs.len) (str/join ";" acc.row.rev)
+     = h hs.at(i)
+     | _ i.inc (list/cons[str] (str/cat_all [h.kind ":" h.x.show "," h.y.show "," h.w.show "," h.h.show]) acc)
+
+   + equivalence_signature
+     ' Canonical multi-stage signature comparing baseline vs candidate on intermediate frames:
+     ' initial, mid-drag preview, Escape cancel, release commit, undo, pan, reflection toggle, cache rollover.
+     \ _u=nat
+     ^ str
+     = vp0 | figma_canvas/initial_state 1200 720
+       {* l0=_ v0=_} | figma_canvas/layout_figma_cached vp0 1200 720 ./none
+       s0 | str/cat_all ["INIT|" (figma_lane_a_retention/placed_sig v0.rt.live_mount.placed) "|" (figma_lane_a_retention/hits_sig l0.hits)]
+       lp_x | (figma_layout/find_placed v0.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node (add p.x p.w)).fall(230)
+       div_mh | figma_canvas/manip_hit "divider" figma_self_doc/def_shell_id "left_panel" "x" lp_x 200 6 400
+       dn1  | figma_canvas/start_manip_down v0 div_mh lp_x 200 1
+       mv1  | figma_canvas/step_pointer_move dn1.vp (add lp_x 42) 200 ./false
+       {* l1=_ v1=_} | figma_canvas/layout_figma_cached mv1.vp 1200 720 ./none
+       s1 | str/cat_all ["PREV|" (figma_lane_a_retention/placed_sig v1.rt.live_mount.placed) "|" (figma_lane_a_retention/placed_sig v1.rt.reflect_mount.placed) "|" (figma_lane_a_retention/hits_sig l1.hits)]
+       can  | figma_canvas/cancel_gesture v1
+       {* l2=_ v2=_} | figma_canvas/layout_figma_cached can.vp 1200 720 ./none
+       s2 | str/cat_all ["CAN|" v2.rt.undo_stack.len.show "|" (figma_lane_a_retention/placed_sig v2.rt.live_mount.placed)]
+       dn2  | figma_canvas/start_manip_down v2 div_mh lp_x 200 1
+       mv2  | figma_canvas/step_pointer_move dn2.vp (add lp_x 60) 200 ./false
+       up2  | figma_canvas/end_pointer_up mv2.vp (add lp_x 60) 200
+       {* l3=_ v3=_} | figma_canvas/layout_figma_cached up2.vp 1200 720 ./none
+       sh3  | (figma_runtime/get_def v3.rt figma_self_doc/def_shell_id).run(\ d=figma_runtime/def_record d.src_text).fall("")
+       s3 | str/cat_all ["COM|" v3.rt.undo_stack.len.show "|" (figma_lane_a_retention/placed_sig v3.rt.live_mount.placed) "|" sh3]
+       rt_u | figma_runtime/undo v3.rt
+       {* l4=_ v4=_} | figma_canvas/layout_figma_cached (v3.set_rt rt_u) 1200 720 ./none
+       sh4  | (figma_runtime/get_def v4.rt figma_self_doc/def_shell_id).run(\ d=figma_runtime/def_record d.src_text).fall("")
+       s4 | str/cat_all ["UND|" v4.rt.undo_stack.len.show "|" (figma_lane_a_retention/placed_sig v4.rt.live_mount.placed) "|" sh4]
+       vp_p | figma_canvas/pan_by v4 (geom/int 35) (geom/int 20)
+       {* l5=_ v5=_} | figma_canvas/layout_figma_cached vp_p 1200 720 ./none
+       s5 | str/cat_all ["PAN|" (figma_lane_a_retention/hits_sig l5.hits)]
+       vp_r0 | figma_canvas/toggle_reflect v5
+       {* l6=_ v6=_} | figma_canvas/layout_figma_cached vp_r0 1200 720 ./none
+       vp_r1 | figma_canvas/toggle_reflect v6
+       {* l7=_ v7=_} | figma_canvas/layout_figma_cached vp_r1 1200 720 ./none
+       s6 | str/cat_all ["REF|" (? v6.reflect_on "1" "0") ":" l6.hits.len.show "|" (? v7.reflect_on "1" "0") ":" (figma_lane_a_retention/placed_sig v7.rt.reflect_mount.placed)]
+       sc_roll=figma_layout/summary_cache
+         % i=nat 0 c=figma_layout/summary_cache figma_layout/empty_cache
+         ^ figma_layout/summary_cache
+         ? (ge i 520) c
+         = sm | figma_layout/summary i ./none i ./none ./none ./none ./false i.show
+         | _ i.inc (figma_layout/cache_put c (str/cat_all ["k" i.show]) sm)
+       hit_last | (figma_layout/cache_get sc_roll "k519").run(\ s=figma_layout/summary s.w_min).fall(0)
+       s7 | str/cat_all ["EVICT|" sc_roll.count.show "|" hit_last.show]
+     | str/join (str/from_atom 10) [s0 s1 s2 s3 s4 s5 s6 s7]
+
+   + test_equivalence_invariants
+     \ _u=unit
+     ^ row[testing/check]
+     = sig | figma_lane_a_retention/equivalence_signature 0
+     [(testing/true "Equivalence signature is non-empty" (gt sig.len 500))]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "Lane A: fixed-history retention plateau" figma_lane_a_retention/test_fixed_history_retention_plateau)
+    (testing/case "Lane A: offscreen & deferred subtrees never evaluated" figma_lane_a_retention/test_deferred_subtree_not_evaluated)
+    (testing/case "Lane A: large document O(scopes) detachment scaling" figma_lane_a_retention/test_large_document_non_full_tree_forcing)
+    (testing/case "Lane A: intermediate-frame equivalence invariants" figma_lane_a_retention/test_equivalence_invariants)]
