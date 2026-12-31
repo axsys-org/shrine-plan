@@ -162,33 +162,6 @@
      ; (clim_native/unit "InputConsume" [host] [token consumed])
      next_q
 
-   + apply_actions
-     \ host=nat surface=nat acts=row[clim_input/action]
-     ^ nat
-     % i=nat 0
-     ^ nat
-     ? (ge i acts.len) 0
-     = _step=nat
-         ? acts.at(i)
-           > {./capture _ pid=_ active=_}
-             | clim_native/unit "InputCapture" [host]
-               [surface pid (if active 1 0)]
-           > {./cancel _ pid=_ _}
-             | clim_native/unit "InputCapture" [host] [surface pid 0]
-           > {./text_close sess=_}
-             | clim_native/unit "InputTextClose" [host] [surface sess]
-           > {./text_ack sess=_ ep=_ rev=_}
-             | clim_native/unit "InputTextAck" [host] [surface sess ep rev]
-           > {./pointer _ _ _}  0
-           > {./focus_lost _ _} 0
-           > {./text _ _}       0
-           > {./stale_text _ _ _} 0
-           > {./key _ _}        0
-           > {./scroll _ _}     0
-           > {./gesture _ _}    0
-           > {./wrong_surface _} 0
-     | _ i.inc
-
    + is_shift
      \ ev=clim_input/event
      ^ bool
@@ -198,11 +171,6 @@
      \ ev=clim_input/event
      ^ bool
      | eq (mod (div ev.modifiers 2) 2) 1
-
-   + is_alt
-     \ ev=clim_input/event
-     ^ bool
-     | eq (mod (div ev.modifiers 4) 2) 1
 
    + is_super
      \ ev=clim_input/event
@@ -214,21 +182,6 @@
      ^ bool
      | or (clim_host/is_ctrl ev) (clim_host/is_super ev)
 
-   + text_open
-     \ host=nat surface=nat st=row[any]
-     ^ nat
-     | clim_native/unit "InputTextOpen" [host] [surface st]
-
-   + text_layout
-     \ host=nat surface=nat geometry=row[any]
-     ^ nat
-     | clim_native/unit "InputTextLayout" [host] [surface geometry]
-
-   + text_close
-     \ host=nat surface=nat sess=nat
-     ^ nat
-     | clim_native/unit "InputTextClose" [host] [surface sess]
-
  + clim_window
    + session
      @ window=nat host=nat surface=nat device=nat pso=nat pool=nat
@@ -236,7 +189,6 @@
        ring0=clim_render/shift_ring_slot
        ring1=clim_render/shift_ring_slot
        ring2=clim_render/shift_ring_slot
-       prep_workers=row[nat]
        timeline=nat layer_pso=nat scratch=nat
 
    + open
@@ -262,17 +214,15 @@
        ring0 | clim_render/create_shift_ring_slot dev 4096
        ring1 | clim_render/create_shift_ring_slot dev 4096
        ring2 | clim_render/create_shift_ring_slot dev 4096
-       pws=row[nat] row[nat]/empty
        tl    | clim_native/resource "GfxCreateTimelineSemaphore" [dev] [0]
        lpso  | clim_render/pipeline dev shader
        buf   | bytebuffer/create 4096
      | clim_window/session win host surf dev pso pool pool2 pool3
-         ring0 ring1 ring2 pws tl lpso buf
+         ring0 ring1 ring2 tl lpso buf
 
    + close
      \ s=clim_window/session
      ^ nat
-     ; (clim_render/stop_prep_pool s.prep_workers)
      ; (bytebuffer/close s.scratch)
      ; (clim_native/unit "GfxWaitIdle" [s.device] row[any]/empty)
      ; (clim_render/destroy_shift_ring_slot s.ring0)
@@ -344,13 +294,9 @@
      ? can_pre
        ' Late Drawable Acquisition: perform all CPU scope prep, primitive packing,
        ' atlas build, and staging buffer upload BEFORE acquiring CAMetalDrawable!
-       = dummy_r
-           \ ps=row[clim_render/primitive]
-           ^ clim_render/layer_pixels
-           | clim_render/layer_pixels/cpu 0 0 1
-         pre_mat | clim_window/pixel_matrix width height prev.width prev.height
-         pre     | clim_render/upload_gpu_scopes_pipelined s.device 0 ctx dummy_r pre_mat scopes
-                     prev.width prev.height (./some s.scratch) (./some cur_ring) ./none wait_prev prev
+       = pre_mat | clim_window/pixel_matrix width height prev.width prev.height
+         pre     | clim_render/upload_gpu_scopes_pipelined s.device 0 ctx clim_render/noop_raster pre_mat scopes
+                     prev.width prev.height (./some s.scratch) (./some cur_ring) wait_prev prev
        ; (clim_native/unit "GfxResetCommandPool" [cur_pool] row[any]/empty)
        = cmds | clim_native/resource "GfxBeginCommands" [cur_pool] row[any]/empty
          acq  | clim_native/call "GfxAcquire" [cmds] row[any]/empty
@@ -374,7 +320,7 @@
            = mat | clim_window/pixel_matrix width height ew eh
            | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
                ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
-               ./none wait_prev pre.cache
+               wait_prev pre.cache
        ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
        = c_refs=row[any] [(clim_render/ref_idx 1)]
          waits=row[any] row[any]/empty
@@ -395,7 +341,7 @@
        mat   | clim_window/pixel_matrix width height ew eh
        nc    | clim_render/record_gpu_scopes_pipelined s.device cmds s.pso s.layer_pso ctx view
                  ew eh mat scopes 1 paper_clr (./some s.scratch) (./some cur_ring)
-                 ./none wait_prev prev
+                 wait_prev prev
      ; (clim_native/unit "GfxEndCommands" [cmds] row[any]/empty)
      = c_refs=row[any] [(clim_render/ref_idx 1)]
        waits=row[any] row[any]/empty
@@ -403,12 +349,3 @@
        sub_desc=row[any] [1 c_refs waits sig]
      ; (clim_native/unit "GfxSubmitAndPresent" [s.device cmds s.timeline] [sub_desc])
      | (* ./true nc)
-
-   + present
-     \ s=clim_window/session serial=nat ctx=nat width=nat height=nat
-       drw=medium/drawing
-     ^ bool
-     = res | clim_window/present_cached s serial ctx width height drw clim_render/empty_cache
-     = {* ok=_ nc=_} res
-     ; (clim_render/release_cache nc)
-     ok

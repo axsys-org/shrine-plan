@@ -46,18 +46,15 @@
      ; (clim_native/unit "GfxRelease" [slot.gpu] row[any]/empty)
      | clim_native/unit "GfxDestroyGpuHeap" [slot.heap] row[any]/empty
 
-   + prep_msg
-     & clim_render/prep_msg/work clim_render/prep_msg/stop
-     + work
-       @ idx=nat mat=geom/matrix drw=medium/drawing
-     + stop
-       @
+   + noop_raster
+     \ ps=row[clim_render/primitive]
+     ^ clim_render/layer_pixels
+     | clim_render/layer_pixels/cpu 0 0 1
 
-   + prep_result
-     @ idx=nat prims=row[clim_render/primitive] packed_bar=nat local_offs=row[nat]
-
-   + prep_stopped
-     @
+   + noop_wait
+     \ _u=nat
+     ^ nat
+     0
 
    + drawing_has_opacity
      \ d=medium/drawing
@@ -80,94 +77,6 @@
        > {./glyphs _ _ _} ./false
        > {./stroke _ _ _} ./false
        > {./fill _ _ _} ./false
-
-   + prep_worker_loop
-     \ ctx=nat scratch=nat
-     ^ nat
-     = {* msg=_ caps=_} | Recv[clim_render/prep_msg] 0
-       reply caps.at(0)
-     ? msg
-       > ./stop
-         ; (bytebuffer/close scratch)
-         ; (clim_native/unit "FontDestroy" [ctx] row[any]/empty)
-         ; (Send reply (clim_render/prep_stopped))
-         ; (CloseHandle reply)
-         0
-       > {./work idx=_ mat=_ drw=_}
-         = dummy_r
-             \ ps=row[clim_render/primitive]
-             ^ clim_render/layer_pixels
-             | clim_render/layer_pixels/cpu 0 0 1
-           ps    | clim_render/prepare ctx dummy_r mat row[clim_render/clip_entry]/empty drw
-           pk   | bytebuffer/pack_primitives scratch 0 ps ./true
-           pbar | if (gt pk.end_off 0) (bytebuffer/read_bar scratch 0 pk.end_off) 1
-         ; (DeepSeq pk.offsets 0)
-         = res | clim_render/prep_result idx ps pbar pk.offsets
-         ; (DeepSeq res 0)
-         ; (Send reply res)
-         ; (CloseHandle reply)
-         | clim_render/prep_worker_loop ctx scratch
-
-   + prep_worker_entry
-     \ self=nat
-     ^ nat
-     = ctx     | clim_native/resource "FontCreate" row[nat]/empty row[any]/empty
-       scratch | bytebuffer/create 4096
-     | clim_render/prep_worker_loop ctx scratch
-
-   + start_prep_pool
-     \ count=nat
-     ^ row[nat]
-     = n | if (lt count 1) 1 count
-     % i=nat 0 acc=list[nat] ./nil
-     ^ row[nat]
-     ? (ge i n) acc.row.rev
-     = w | Spawn clim_render/prep_worker_entry
-     | _ i.inc (list/cons[nat] w acc)
-
-   + stop_prep_pool
-     \ workers=row[nat]
-     ^ nat
-     ? (eq workers.len 0) 0
-     = _send=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i workers.len) 0
-         ; (SendCaps workers.at(i) (clim_render/prep_msg/stop) [0])
-         | _ i.inc
-       stashed=row[clim_jobs/stashed_msg]
-         % rem=nat workers.len st=list[clim_jobs/stashed_msg] ./nil
-         ^ row[clim_jobs/stashed_msg]
-         ? (eq rem 0) st.row.rev
-         = {* msg=_ caps=_} | Recv[any] 0
-         ? (fit[clim_render/prep_stopped] msg)
-           > {./some _} (_ rem.dec st)
-           > ./none (_ rem (list/cons[clim_jobs/stashed_msg] (clim_jobs/stashed_msg msg caps) st))
-       _requeue=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i stashed.len) 0
-         = sm stashed.at(i)
-         ; (SendCaps 0 sm.msg sm.caps)
-         | _ i.inc
-     % i=nat 0
-     ^ nat
-     ? (ge i workers.len) 0
-     ; (CloseHandle workers.at(i))
-     | _ i.inc
-
-   + find_prep_result
-     \ rs=row[clim_render/prep_result] idx=nat
-     ^ maybe[clim_render/prep_result]
-     % i=nat 0
-     ^ maybe[clim_render/prep_result]
-     ? (ge i rs.len) ./none
-     = r rs.at(i)
-     ? (eq r.idx idx) (./some r)
-     | _ i.inc
-
-   + persistent_arena
-     @ heap=nat cpu=nat gpu=nat capacity=nat
 
    + atlas_item
      @ blob=nat rel_off=nat
@@ -239,12 +148,6 @@
        clip=maybe[geom/rect] vis=bool
      ^ clim_render/gpu_scope
      | clim_render/gpu_scope id drw sx sy tx ty skx sky clip ./none vis ./true
-
-   + tinted_scope
-     \ id=str drw=medium/drawing tx=geom/scalar ty=geom/scalar clip=maybe[geom/rect]
-       col=maybe[medium/color]
-     ^ clim_render/gpu_scope
-     | clim_render/gpu_scope id drw geom/one geom/one tx ty geom/zero geom/zero clip col ./true ./true
 
    + tinted_scope_vis
      \ id=str drw=medium/drawing tx=geom/scalar ty=geom/scalar clip=maybe[geom/rect]
@@ -543,12 +446,7 @@
      ; (clim_render/write_clips buf 128 clips)
      ; (if (gt atlas_sz 0) (bytebuffer/write_bar buf atlas_off inline_b 0 atlas_sz) 0)
      = bytes | bytebuffer/read_bar buf 0 length
-     | Seq bytes bytes
-
-   + primitive_bytes_into
-     \ buf=nat prim=clim_render/primitive width=nat height=nat
-     ^ nat
-     | clim_render/primitive_bytes_shared_into buf prim width height ./false
+     bytes
 
    + axis_aligned
      \ m=geom/matrix
@@ -569,20 +467,6 @@
            | geom/box_rect (geom/min x0 x1) (geom/min y0 y1)
              (geom/max x0 x1) (geom/max y0 y1)
          | geom/transform_bounds m r
-
-   + is_visible
-     \ m=geom/matrix b=geom/rect clips=row[clim_render/clip_entry]
-     ^ bool
-     ? (eq clips.len 0) ./true
-     ? (geom/is_empty b) ./false
-     = world | geom/inflate (clim_render/fast_transform_bounds m b) geom/one
-     % i=nat 0
-     ^ bool
-     ? (ge i clips.len) ./true
-     = cl    clips.at(i)
-       local | clim_render/fast_transform_bounds cl.inverse world
-     ? (geom/is_empty (geom/intersection cl.rect local)) ./false
-     | _ i.inc
 
    + rect_contains
      \ outer=geom/rect inner=geom/rect
@@ -1276,12 +1160,10 @@
    + upload_gpu_scopes_pipelined
      ' Hardware-shifted scoped GPU upload (medium.metal root.reserved.y = 1)
      ' with optional 3-frames-in-flight GPU shift staging ring (zero CPU wait on
-     ' scroll/animation frames when ring_slot is supplied) and optional parallel
-     ' scope prepare + byte-pack worker pool for cold rebuilds.
+     ' scroll/animation frames when ring_slot is supplied).
      \ device=nat cmds=nat ctx=nat raster={\ row[clim_render/primitive] ^ clim_render/layer_pixels}
        mat=geom/matrix scopes=row[clim_render/gpu_scope] width=nat height=nat
        scratch_buf=maybe[nat] ring_slot=maybe[clim_render/shift_ring_slot]
-       prep_workers=maybe[row[nat]]
        wait_prev={\ nat ^ nat} prev=clim_render/gpu_scoped_cache
      ^ clim_render/gpu_scoped_upload_result
      = same_dim | and (eq width prev.width)
@@ -1589,60 +1471,8 @@
                     upd_sc prev.lru_scopes prev.arena prev.unique_blobs scopes.len tot_p ./true
            | clim_render/gpu_scoped_upload_result ar nc pending_copies
          > ./none (clim_render/gpu_scoped_upload_result (clim_render/arena 0 0 0 0) prev row[clim_render/staged_copy]/empty)
-     ' Partial or full rebuild: fan out >= 2 pure dirty scopes across prep_workers
-     ' in parallel (each worker owns its own FontContext + ByteBuffer -> lock-free!).
-     = dirty_pure_idxs=row[nat]
-         ? prep_workers
-           > ./none row[nat]/empty
-           > {./some ws=_}
-             ? (eq ws.len 0) row[nat]/empty
-             % i=nat 0 acc=list[nat] ./nil
-             ^ row[nat]
-             ? (ge i scopes.len) acc.row.rev
-             = s scopes.at(i)
-               is_hit=bool
-                 ? (clim_render/find_gpu_scoped_entry old_sc s.id)
-                   > {./some oe=_}
-                     ? (equal oe.drw s.drw) ./true
-                     | (clim_render/find_gpu_scoped_by_drw old_lru s.drw).is_some
-                   > ./none
-                     | (clim_render/find_gpu_scoped_by_drw old_lru s.drw).is_some
-             ? (or is_hit (clim_render/drawing_has_opacity s.drw)) (_ i.inc acc)
-             | _ i.inc (list/cons[nat] i acc)
-       par_results=row[clim_render/prep_result]
-         ? (lt dirty_pure_idxs.len 2) row[clim_render/prep_result]/empty
-         ? prep_workers
-           > ./none row[clim_render/prep_result]/empty
-           > {./some ws=_}
-             = wn ws.len
-               dn dirty_pure_idxs.len
-               _fanout=nat
-                 % k=nat 0
-                 ^ nat
-                 ? (ge k dn) 0
-                 = si dirty_pure_idxs.at(k)
-                   s  scopes.at(si)
-                   w  ws.at((mod k wn))
-                 ; (SendCaps w (clim_render/prep_msg/work si mat s.drw) [0])
-                 | _ k.inc
-               {* got=_ stashed=_}
-                 % rem=nat dn acc=list[clim_render/prep_result] ./nil
-                   st=list[clim_jobs/stashed_msg] ./nil
-                 ^ {* row[clim_render/prep_result] row[clim_jobs/stashed_msg]}
-                 ? (eq rem 0) (* acc.row.rev st.row.rev)
-                 = {* msg=_ caps=_} | Recv[any] 0
-                 ? (fit[clim_render/prep_result] msg)
-                   > {./some r=_} (_ rem.dec (list/cons[clim_render/prep_result] r acc) st)
-                   > ./none (_ rem acc (list/cons[clim_jobs/stashed_msg] (clim_jobs/stashed_msg msg caps) st))
-               _requeue=nat
-                 % k=nat 0
-                 ^ nat
-                 ? (ge k stashed.len) 0
-                 = sm stashed.at(k)
-                 ; (SendCaps 0 sm.msg sm.caps)
-                 | _ k.inc
-             got
-       scratch | bytebuffer/create 4096
+     ' Partial or full rebuild
+     = scratch | bytebuffer/create 4096
        d_l2 | ge (clim_native/diag_level 0) 2
      ; (clim_native/diag_mark d_l2 5 174 1 scopes.len 0 0 0)
      ; (if d_l3 (clim_native/diag_mark ./true 5 182 1 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) scopes.len 0) 0)
@@ -1670,25 +1500,18 @@
              | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
                  (add tot_p oe.prims.len) sr_cnt.inc (add pr_cnt oe.prims.len)
            > ./none
-             ? (clim_render/find_prep_result par_results i)
-               > {./some pr=_}
-                 = ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.skx s.sky s.fixed_clip s.color_patch 0 0
-                          tot_p pr.prims.len pr.prims pr.packed_bar pr.local_offs ./false
-                 | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
-                     (add tot_p pr.prims.len) sr_cnt pr_cnt
-               > ./none
-                 ; (if d_l3 (clim_native/diag_mark ./true 5 184 1 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) i 0) 0)
-                 = ps | clim_render/prepare ctx raster mat row[clim_render/clip_entry]/empty s.drw
-                   pk | bytebuffer/pack_primitives scratch 0 ps ./true
-                 ; (if d_l3 (clim_native/diag_mark ./true 5 185 2 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) ps.len pk.end_off) 0)
-                 = pbar | if (gt pk.end_off 0) (bytebuffer/read_bar scratch 0 pk.end_off) 1
-                 ; (DeepSeq pk.offsets 0)
-                 ; (if d_l3 (clim_native/diag_mark ./true 5 186 2 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) ps.len pk.end_off) 0)
-                 = has_op | if s.may_have_opacity (clim_render/drawing_has_opacity s.drw) ./false
-                   ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.skx s.sky s.fixed_clip s.color_patch 0 0
-                          tot_p ps.len ps pbar pk.offsets has_op
-                 | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
-                     (add tot_p ps.len) sr_cnt pr_cnt
+             ; (if d_l3 (clim_native/diag_mark ./true 5 184 1 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) i 0) 0)
+             = ps | clim_render/prepare ctx raster mat row[clim_render/clip_entry]/empty s.drw
+               pk | bytebuffer/pack_primitives scratch 0 ps ./true
+             ; (if d_l3 (clim_native/diag_mark ./true 5 185 2 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) ps.len pk.end_off) 0)
+             = pbar | if (gt pk.end_off 0) (bytebuffer/read_bar scratch 0 pk.end_off) 1
+             ; (DeepSeq pk.offsets 0)
+             ; (if d_l3 (clim_native/diag_mark ./true 5 186 2 (clim_native/diag_alloc_bytes 0) (clim_native/diag_promo_bytes 0) ps.len pk.end_off) 0)
+             = has_op | if s.may_have_opacity (clim_render/drawing_has_opacity s.drw) ./false
+               ne | clim_render/gpu_scoped_entry s.id s.drw s.sx s.sy s.tx s.ty s.skx s.sky s.fixed_clip s.color_patch 0 0
+                      tot_p ps.len ps pbar pk.offsets has_op
+             | _ i.inc (list/cons[clim_render/gpu_scoped_entry] ne sc_acc)
+                 (add tot_p ps.len) sr_cnt pr_cnt
      = {* raw_scopes=_ nprims=_ sc_reused=_ pr_reused=_} prep_res
      ; (DeepSeq raw_scopes 0)
      ; (bytebuffer/close scratch)
@@ -1854,9 +1677,8 @@
        mat=geom/matrix scopes=row[clim_render/gpu_scope] width=nat height=nat
        scratch_buf=maybe[nat] prev=clim_render/gpu_scoped_cache
      ^ clim_render/gpu_scoped_upload_result
-     = noop_wait (\ _u=nat ^ nat 0)
      | clim_render/upload_gpu_scopes_pipelined device 0 ctx raster mat scopes width height
-         scratch_buf ./none ./none noop_wait prev
+         scratch_buf ./none clim_render/noop_wait prev
 
    + upload_gpu_scopes
      \ device=nat ctx=nat raster={\ row[clim_render/primitive] ^ clim_render/layer_pixels}
@@ -1870,7 +1692,7 @@
        width=nat height=nat mat=geom/matrix scopes=row[clim_render/gpu_scope]
        load_op=nat clear_col=row[any] scratch_buf=maybe[nat]
        ring_slot=maybe[clim_render/shift_ring_slot]
-       prep_workers=maybe[row[nat]] wait_prev={\ nat ^ nat}
+       wait_prev={\ nat ^ nat}
        prev=clim_render/gpu_scoped_cache
      ^ clim_render/gpu_scoped_cache
      = raster
@@ -1878,7 +1700,7 @@
          ^ clim_render/layer_pixels
          | clim_render/gpu_layer device cmds layer_pso width height ps
        res  | clim_render/upload_gpu_scopes_pipelined device cmds ctx raster mat scopes width height
-                 scratch_buf ring_slot prep_workers wait_prev prev
+                 scratch_buf ring_slot wait_prev prev
        ar    res.arena
        nc    res.cache
        pass  | clim_render/rendering_pass_desc load_op clear_col
@@ -1898,9 +1720,8 @@
        width=nat height=nat mat=geom/matrix scopes=row[clim_render/gpu_scope]
        load_op=nat clear_col=row[any] scratch_buf=maybe[nat] prev=clim_render/gpu_scoped_cache
      ^ clim_render/gpu_scoped_cache
-     = noop_wait (\ _u=nat ^ nat 0)
      | clim_render/record_gpu_scopes_pipelined device cmds pso layer_pso ctx view
-         width height mat scopes load_op clear_col scratch_buf ./none ./none noop_wait prev
+         width height mat scopes load_op clear_col scratch_buf ./none clim_render/noop_wait prev
 
    + record_gpu_scopes_cached
      \ device=nat cmds=nat pso=nat layer_pso=nat ctx=nat view=nat
@@ -1910,18 +1731,6 @@
      = clr=row[any] [0 0 0 0]
      | clim_render/record_gpu_scopes_fast device cmds pso layer_pso ctx view
          width height mat scopes load_op clr ./none prev
-
-   + record_drawing
-     \ device=nat cmds=nat pso=nat layer_pso=nat ctx=nat view=nat
-       width=nat height=nat mat=geom/matrix drw=medium/drawing load_op=nat
-     ^ nat
-     = raster
-         \ ps=row[clim_render/primitive]
-         ^ clim_render/layer_pixels
-         | clim_render/gpu_layer device cmds layer_pso width height ps
-       prims | clim_render/prepare ctx raster mat
-                 row[clim_render/clip_entry]/empty drw
-     | clim_render/record_pass device cmds pso view width height prims load_op
 
    + capture_offscreen
      ! a
