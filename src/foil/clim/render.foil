@@ -78,28 +78,6 @@
        > {./stroke _ _ _} ./false
        > {./fill _ _ _} ./false
 
-   + atlas_item
-     @ blob=nat rel_off=nat
-
-   + atlas_tree
-     & clim_render/atlas_tree/empty clim_render/atlas_tree/node
-     + empty
-       @
-     + node
-       @ key=nat bucket=list[clim_render/atlas_item]
-         left=clim_render/atlas_tree right=clim_render/atlas_tree
-
-   + cached_entry
-     @ prim=maybe[clim_render/primitive] bytes=nat
-
-   + frame_cache
-     @ width=nat height=nat entries=row[clim_render/cached_entry]
-       arena=maybe[clim_render/arena] unique_blobs=nat
-       reused_blocks=nat heap_reused=bool
-
-   + upload_result
-     @ arena=clim_render/arena cache=clim_render/frame_cache
-
    + gpu_scope
      @ id=str drw=medium/drawing
        sx=geom/scalar sy=geom/scalar
@@ -191,57 +169,6 @@
      | clim_render/gpu_scoped_cache 0 0 geom/identity 0 0
          row[clim_render/gpu_scoped_entry]/empty
          row[clim_render/gpu_scoped_entry]/empty ./none 0 0 0 ./false
-
-   + empty_cache
-     ^ clim_render/frame_cache
-     | clim_render/frame_cache 0 0 row[clim_render/cached_entry]/empty
-       ./none 0 0 ./false
-
-   + blob_key
-     \ blob=nat
-     ^ nat
-     = sz | clim_native/bar_size blob
-       w0 | if (ge sz 4) (clim_native/load32 0 blob) 0
-       w1 | if (ge sz 8) (clim_native/load32 4 blob) 0
-       w2 | if (ge sz 16) (clim_native/load32 (mul 4 (div sz 8)) blob) 0
-       h  | mod (add w0 (add (mul w1 31) (mul w2 131))) 1073741824
-     | add (mul sz 1073741824) h
-
-   + bucket_find
-     \ b=list[clim_render/atlas_item] blob=nat
-     ^ maybe[nat]
-     ? b
-       > ./nil ./none
-       > {./cons head=_ tail=_}
-         ? (eq head.blob blob) (./some head.rel_off)
-         | clim_render/bucket_find tail blob
-
-   + atlas_lookup
-     \ t=clim_render/atlas_tree key=nat blob=nat
-     ^ maybe[nat]
-     ? t
-       > ./empty ./none
-       > {./node k=_ b=_ l=_ r=_}
-         ? (lt key k) (clim_render/atlas_lookup l key blob)
-         ? (gt key k) (clim_render/atlas_lookup r key blob)
-         | clim_render/bucket_find b blob
-
-   + atlas_insert
-     \ t=clim_render/atlas_tree key=nat blob=nat rel_off=nat
-     ^ clim_render/atlas_tree
-     ? t
-       > ./empty
-         = it | clim_render/atlas_item blob rel_off
-           bk | list/cons[clim_render/atlas_item] it ./nil
-         | clim_render/atlas_tree/node key bk
-             (clim_render/atlas_tree/empty) (clim_render/atlas_tree/empty)
-       > {./node k=_ b=_ l=_ r=_}
-         ? (lt key k)
-           | clim_render/atlas_tree/node k b (clim_render/atlas_insert l key blob rel_off) r
-         ? (gt key k)
-           | clim_render/atlas_tree/node k b l (clim_render/atlas_insert r key blob rel_off)
-         = it | clim_render/atlas_item blob rel_off
-         | clim_render/atlas_tree/node k (list/cons[clim_render/atlas_item] it b) l r
 
    + row_set
      \ xs=row[any] idx=nat val=any
@@ -710,71 +637,26 @@
      ; (clim_native/unit "GfxRelease" [ar.cpu] row[any]/empty)
      | clim_native/unit "GfxDestroyGpuHeap" [ar.heap] row[any]/empty
 
-   + release_cache
-     \ fc=clim_render/frame_cache
-     ^ nat
-     ? fc.arena
-       > ./none 0
-       > {./some ar=_} (clim_render/release_uploaded ar)
-
-   + upload_cached
+   + upload_primitives
      ' Uploads primitives using a frame-local deduplicated mode-6 glyph outline atlas.
-     ' Reuses cached primitive byte blocks for unchanged primitives, and reuses the
-     ' entire persistent GPU heap with 0 allocations when the scene is unchanged.
      \ device=nat prims=row[clim_render/primitive] width=nat height=nat
-       prev=clim_render/frame_cache
-     ^ clim_render/upload_result
+     ^ clim_render/arena
      ? (gt prims.len 16384)
        ; (Throw "frame-primitive-budget")
-       | clim_render/upload_result (clim_render/arena 0 0 0 0) prev
-     = same_dim | and (eq width prev.width) (eq height prev.height)
-       old_ents=row[clim_render/cached_entry]
-         ? same_dim prev.entries
-         row[clim_render/cached_entry]/empty
-       can_reuse_arena=bool
-         ? (not (and same_dim (and prev.arena.is_some (eq prims.len old_ents.len)))) ./false
-         % i=nat 0
-         ^ bool
-         ? (ge i prims.len) ./true
-         = pr prims.at(i)
-         ? (eq pr.mode 3) ./false
-         ? old_ents.at(i).prim
-           > ./none ./false
-           > {./some op=_}
-             ? (equal pr op) (_ i.inc)
-             ./false
-     ? can_reuse_arena
-       ? prev.arena
-         > {./some ar=_}
-           = nc | clim_render/frame_cache width height old_ents (./some ar)
-                    prev.unique_blobs prims.len ./true
-           | clim_render/upload_result ar nc
-         > ./none (clim_render/upload_result (clim_render/arena 0 0 0 0) prev)
-     ; (clim_render/release_cache prev)
-     = next_ents=row[clim_render/cached_entry]
-         % i=nat 0 el=list[clim_render/cached_entry] ./nil
-         ^ row[clim_render/cached_entry]
-         ? (ge i prims.len) el.row.rev
-         = pr prims.at(i)
-           p_opt=maybe[clim_render/primitive]
-             ? (eq pr.mode 3) ./none
-             | ./some pr
-           ce | clim_render/cached_entry p_opt 1
-         | _ i.inc (list/cons[clim_render/cached_entry] ce el)
-       table_sz | mul 16 (div (add (mul 4 prims.len) 15) 16)
+       | clim_render/arena 0 0 0 0
+     = table_sz | mul 16 (div (add (mul 4 prims.len) 15) 16)
        base_off | add 48 table_sz
        init_rel=row[any] [0 2]
-     = buf    | bytebuffer/create base_off
-       pk     | bytebuffer/pack_primitives buf base_off prims ./true
+       buf      | bytebuffer/create base_off
+       pk       | bytebuffer/pack_primitives buf base_off prims ./true
        atlas_base pk.end_off
        prim_offs  pk.offsets
-       at_res | bytebuffer/build_atlas buf atlas_base prim_offs prims
-       total_sz  at_res.end_off
-       uniq_cnt  at_res.unique_count
+       at_res   | bytebuffer/build_atlas buf atlas_base prim_offs prims
+       total_sz   at_res.end_off
      ? (gt total_sz 67108864)
        ; (bytebuffer/close buf)
        ; (Throw "frame-upload-budget")
-       | clim_render/upload_result (clim_render/arena 0 0 0 0) clim_render/empty_cache
+       | clim_render/arena 0 0 0 0
      = meta_res
          % i=nat 0 tbl=list[any] ./nil
            rels=list[any] (list/cons[any] init_rel ./nil)
@@ -818,16 +700,7 @@
            ; (clim_native/unit "GfxDestroyGpuHeap" [pr.layer_heap] row[any]/empty)
            | _ i.inc
          | _ i.inc
-       ar | clim_render/arena heap cpu gpu prims.len
-       nc | clim_render/frame_cache width height next_ents (./some ar)
-              uniq_cnt 0 ./false
-     | clim_render/upload_result ar nc
-
-   + upload_primitives
-     \ device=nat prims=row[clim_render/primitive] width=nat height=nat
-     ^ clim_render/arena
-     = res | clim_render/upload_cached device prims width height clim_render/empty_cache
-     res.arena
+     | clim_render/arena heap cpu gpu prims.len
 
    + draw_uploaded
      \ commands=nat ar=clim_render/arena
@@ -1030,39 +903,6 @@
      ; (clim_native/unit "GfxDestroyTexture" [tex] row[any]/empty)
      ; (clim_native/unit "GfxDestroyTextureHeap" [heap] row[any]/empty)
      | clim_render/layer_pixels/gpu width height pheap gpu
-
-   + record_pass_cached
-     \ device=nat cmds=nat pso=nat view=nat width=nat height=nat
-       prims=row[clim_render/primitive] load_op=nat prev=clim_render/frame_cache
-     ^ clim_render/frame_cache
-     = res  | clim_render/upload_cached device prims width height prev
-       ar   res.arena
-       nc   res.cache
-       defs | clim_native/as_row
-                 (clim_native/value "GfxDefaultRenderingDesc"
-                   row[nat]/empty row[any]/empty)
-       clr=row[any] [0 0 0 0]
-       att=row[any] [1 (clim_render/ref_idx 1) load_op 0 clr]
-       atts=row[any] [att]
-       pass | clim_render/row_set defs 1 atts
-     ; (clim_native/unit "GfxBeginRenderPass" [cmds view] [pass 0])
-     ; (clim_native/unit "GfxBindPso" [cmds pso] row[any]/empty)
-     ; (clim_render/draw_uploaded cmds ar)
-     ; (clim_native/unit "GfxEndRenderPass" [cmds] row[any]/empty)
-     nc
-
-   + record_drawing_cached
-     \ device=nat cmds=nat pso=nat layer_pso=nat ctx=nat view=nat
-       width=nat height=nat mat=geom/matrix drw=medium/drawing load_op=nat
-       prev=clim_render/frame_cache
-     ^ clim_render/frame_cache
-     = raster
-         \ ps=row[clim_render/primitive]
-         ^ clim_render/layer_pixels
-         | clim_render/gpu_layer device cmds layer_pso width height ps
-       prims | clim_render/prepare ctx raster mat
-                 row[clim_render/clip_entry]/empty drw
-     | clim_render/record_pass_cached device cmds pso view width height prims load_op prev
 
    + release_gpu_scoped_cache
      \ sc=clim_render/gpu_scoped_cache

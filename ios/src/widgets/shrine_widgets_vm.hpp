@@ -114,8 +114,6 @@ class WidgetsVM {
   uint64_t session_id_ = 0;
 
   // Owned exclusively by VM worker after start() until join().
-  void* bundle_map_ = nullptr;
-  size_t bundle_len_ = 0;
   pl_store* store_ = nullptr;
   pl_heap* heap_ = nullptr;
   en_wisp* w_ = nullptr;

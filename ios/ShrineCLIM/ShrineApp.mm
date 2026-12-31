@@ -52,132 +52,26 @@ static pl_val make_str_row(en_wisp* w, int argc, const char* const* argv) {
   return row;
 }
 
-#include <cstring>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
+#include "shrnpk_store.hpp"
 
 /* ── Portable SHRNPK01 Silo Store + Writable In-Memory Overlay ─────────── */
 
-struct PackEntry {
-  const uint8_t* ptr;
-  size_t len;
-};
-
-struct PackStoreCtx {
-  NSData* data; /* retained while store lives */
-  std::mutex mu;
-  uint8_t root_hash[32];
-  std::unordered_map<std::string, PackEntry> entries;
-  std::unordered_map<std::string, std::vector<uint8_t>> overlay;
-};
-
-static bool pack_get(void* ctx, const uint8_t hash[32], uint8_t** out_b,
-                     size_t* out_s) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  auto oit = p->overlay.find(key);
-  if (oit != p->overlay.end()) {
-    size_t n = oit->second.size();
-    uint8_t* buf = static_cast<uint8_t*>(malloc(n ? n : 1));
-    if (!buf) return false;
-    if (n) memcpy(buf, oit->second.data(), n);
-    *out_b = buf;
-    *out_s = n;
-    return true;
-  }
-  auto it = p->entries.find(key);
-  if (it == p->entries.end())
-    return false;
-  uint8_t* buf = static_cast<uint8_t*>(malloc(it->second.len));
-  if (!buf)
-    return false;
-  memcpy(buf, it->second.ptr, it->second.len);
-  *out_b = buf;
-  *out_s = it->second.len;
-  return true;
-}
-
-static bool pack_has(void* ctx, const uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  return p->overlay.find(key) != p->overlay.end() ||
-         p->entries.find(key) != p->entries.end();
-}
-
-static bool pack_put(void* ctx, const uint8_t hash[32], const uint8_t* bytes,
-                     size_t len) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  std::vector<uint8_t> copy;
-  if (bytes && len) copy.assign(bytes, bytes + len);
-  p->overlay[std::move(key)] = std::move(copy);
-  return true;
-}
-
-static bool pack_put_root(void* ctx, const uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  memcpy(p->root_hash, hash, 32);
-  return true;
-}
-
-static bool pack_get_root(void* ctx, uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  memcpy(hash, p->root_hash, 32);
-  return true;
-}
-
-static void pack_close(void* ctx) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  p->data = nil;
-  delete p;
+static void release_cf_owner(void* ptr) {
+  if (ptr)
+    CFRelease(ptr);
 }
 
 static pl_store* open_shrine_pack_store(NSData* blob, uint8_t out_root[32]) {
-  const uint8_t* bytes = static_cast<const uint8_t*>(blob.bytes);
-  size_t len = blob.length;
-  if (len < 44 || memcmp(bytes, "SHRNPK01", 8) != 0)
+  if (!blob)
     return nullptr;
-  auto* ctx = new PackStoreCtx();
-  ctx->data = blob;
-  memcpy(ctx->root_hash, bytes + 8, 32);
-  memcpy(out_root, bytes + 8, 32);
-  uint32_t count = 0;
-  memcpy(&count, bytes + 40, 4);
-  size_t pos = 44;
-  ctx->entries.reserve(count);
-  for (uint32_t i = 0; i < count; i++) {
-    if (pos + 40 > len) {
-      delete ctx;
-      return nullptr;
-    }
-    std::string key(reinterpret_cast<const char*>(bytes + pos), 32);
-    uint64_t slen = 0;
-    memcpy(&slen, bytes + pos + 32, 8);
-    pos += 40;
-    if (slen > len - pos) {
-      delete ctx;
-      return nullptr;
-    }
-    ctx->entries.emplace(std::move(key), PackEntry{bytes + pos, static_cast<size_t>(slen)});
-    pos += static_cast<size_t>(slen);
-  }
-  pl_store_backend be{};
-  be.ctx = ctx;
-  be.get = pack_get;
-  be.put = pack_put;
-  be.has = pack_has;
-  be.put_root = pack_put_root;
-  be.get_root = pack_get_root;
-  be.close = pack_close;
-  pl_store* store = pl_store_new(be);
-  store->format = PL_STORE_FORMAT_BUNDLE_V1;
+  shrine::ShrnpkOpenOptions opts;
+  opts.writable = true;
+  opts.owner = (__bridge_retained void*)blob;
+  opts.close_owner = release_cf_owner;
+  pl_store* store = shrine::open_shrnpk_buffer(
+      static_cast<const uint8_t*>(blob.bytes), blob.length, out_root, opts);
+  if (!store && opts.owner)
+    CFRelease(opts.owner);
   return store;
 }
 
