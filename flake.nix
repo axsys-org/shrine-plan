@@ -4,12 +4,10 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main (includes merged enki PR #77 native-gui alongside PR #59/#70/#79/#80/#84/#85):
-  # no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
-  # TryTimed, TryRecv, SeqHost, wormholes, Kelvin-8 libmesa, enki-wasm, native arena packing v3,
-  # and multithreaded actor perf fixes.
+  # enki's lf/vulkan-support (bumps no-gfx to NoGraphicsAPI 6f5f336 with Linux Wayland/X11 Vulkan
+  # presentation, descriptor-buffer fallback, and shader tools).
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/lf/vulkan-support";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
