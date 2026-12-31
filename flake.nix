@@ -4,12 +4,12 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's lf/native-gui (enki PR #77, synced with enki main PR #59/#70/#79/#80/#84/#85):
-  # adds no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
+  # enki's main (includes merged enki PR #77 native-gui alongside PR #59/#70/#79/#80/#84/#85):
+  # no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
   # TryTimed, TryRecv, SeqHost, wormholes, Kelvin-8 libmesa, enki-wasm, native arena packing v3,
   # and multithreaded actor perf fixes.
   inputs.enki = {
-    url = "github:axsys-org/enki/lf/native-gui";
+    url = "github:axsys-org/enki";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
