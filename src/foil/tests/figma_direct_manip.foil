@@ -1,0 +1,466 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/test_fixtures/namespace_fixture [at=fixture]
+-* '/clim/geometry
+-* '/clim/native
+-* '/clim/input
+-* '/clim/host
+-* '/clim/wm
+-* '/clim/medium
+-* '/clim/ui/text
+-* '/clim/render
+-* '/clim/goo/topos
+-* '/clim/desktop/state
+-* '/clim/desktop/render
+-* '/clim/desktop/actions
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/drag
+-* '/clim/figma/canvas
+-* '/tests/testing
+
+ ' Comprehensive Direct Manipulation Trajectory Verification & Multi-Frame Visual Harness.
+ ' Drives the real x/desktop Figma application through full pointer-down -> move -> up / Esc
+ ' trajectories across all 15 manipulation gestures, verifying:
+ ' - Armed vs Dragging threshold (<4px no mutation, >=4px live preview).
+ ' - Zero oscillation, hysteresis, pointer-object attachment, returning to start = 0 undo.
+ ' - Metacircular live-reflow stability (dragging inspector_host to opposite side of workspace).
+ ' - First-class reparenting + invalid target rejection (self/descendant & cross-definition).
+ ' - Edge/corner resize at 100% & 150% zoom with axis-policy preservation + clamp + Escape cancel.
+ ' - Direct canvas gap & padding handles, live panel dividers, inspector numeric scrubbers.
+ ' - Layers tree spatial reorder, auto-expand collapsed container, layer-to-canvas drop, scrollbar.
+ ' - Empty canvas marquee multi-selection, Artboard title move, and Hand/Space canvas pan.
+
+ + figma_dm_tests
+   + make_figma_ns
+     ^ namespace
+     = fx  fixture/namespace_tests/initial
+       ns0 | namespace ($x 17) sov/new fx.system mop/empty
+       m0  | myth/sing '/sys/kind (pails/t "figma")
+       m1  | m0.put('/sys/lede (pails/t "Shrine Figma"))
+       m2  | m1.put('/sys/figma/shell_def (pails/t "/app/figma/shell"))
+       m3  | m2.put('/sys/figma/inspector_def (pails/t "/app/figma/inspector"))
+     ? (grove_install/change [($x 17) 'app 'figma] (writ/make m3) ns0)
+       > {./ok ns1=_} ns1
+       > {./err _}    ns0
+
+   + boot_figma
+     \ fonts=maybe[clim_ui_text/font_set]
+     ^ clim_desktop/state
+     = ns0 | figma_dm_tests/make_figma_ns
+       d0  | clim_desktop/init ns0 [($x 17)] 1280 800
+       d1  | clim_desktop/open_dock_item d0 6
+     | clim_desktop_render/ensure_pane_layout d1 fonts
+
+   + ptr_ev
+     \ phase=clim_input/pointer_phase x=nat y=nat mods=nat btns=nat seq=nat
+     ^ clim_input/event
+     = pp | clim_input/pointer_payload 1 phase (geom/point (geom/int x) (geom/int y)) btns ./none ./none
+     | clim_input/event 0 seq seq mods (clim_input/event_body/pointer pp)
+
+   + key_ev
+     \ code=nat phase_s=str mods=nat seq=nat
+     ^ clim_input/event
+     = kp | clim_host/key_payload code code phase_s ./false 1
+     | clim_input/event 0 seq seq mods (clim_input/event_body/key kp)
+
+   + body_origin
+     \ st=clim_desktop/state
+     ^ {* nat nat}
+     = ws st.wm.windows
+     ? (eq ws.len 0) (* 0 0)
+     = br | clim_wm/body_rect (ws.at ws.len.dec)
+     (* br.x br.y)
+
+   + find_hit_rect
+     \ st=clim_desktop/state kind=str a=str b=str
+     ^ maybe[{* nat nat nat nat}]
+     = ws st.wm.windows
+     ? (eq ws.len 0) ./none
+     = win ws.at(ws.len.dec)
+       br  | clim_wm/body_rect win
+       lay | clim_desktop_render/authoritative_pane_for st win
+     % i=nat lay.hits.len
+     ^ maybe[{* nat nat nat nat}]
+     ? (eq i 0) ./none
+     = h lay.hits.at(i.dec)
+     ? (not (equal h.kind kind)) (_ i.dec)
+     = ok=bool
+         ? (equal kind "figma-tool")
+           ? (fit[figma_canvas/tool_hit] h.payload)
+             > ./none ./false
+             > {./some th=_} (and (equal th.action a) (equal th.arg b))
+         ? (or (equal kind "figma-node") (equal kind "figma-resize-handle"))
+           ? (fit[figma_canvas/hit_payload] h.payload)
+             > ./none ./false
+             > {./some hp=_} (and (equal hp.mount_id a) (equal hp.node_id b))
+         ? (equal kind "figma-manip")
+           ? (fit[figma_canvas/manip_hit] h.payload)
+             > ./none ./false
+             > {./some mh=_} (and (equal mh.kind a) (or (equal b "") (or (equal mh.sub_key b) (equal mh.target_node b))))
+         ./false
+     ? ok (./some (* (add br.x h.x) (add br.y h.y) h.w h.h))
+     | _ i.dec
+
+   + center_of
+     \ r=maybe[{* nat nat nat nat}]
+     ^ {* nat nat}
+     ? r
+       > ./none (* 0 0)
+       > {./some b=_}
+         = {* x=_ y=_ w=_ h=_} b
+         | (* (add x (div w 2)) (add y (div h 2)))
+
+   + step_ev
+     \ st=clim_desktop/state fonts=maybe[clim_ui_text/font_set] ev=clim_input/event
+     ^ clim_desktop/state
+     = sr | clim_desktop_actions/handle_event st ev
+     | clim_desktop_render/ensure_pane_layout sr.state fonts
+
+   + click_down_up
+     \ st=clim_desktop/state fonts=maybe[clim_ui_text/font_set] x=nat y=nat seq=nat
+     ^ clim_desktop/state
+     = s1 | figma_dm_tests/step_ev st fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) x y 0 1 seq)
+     | figma_dm_tests/step_ev s1 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) x y 0 1 seq.inc)
+
+   + save_shot
+     \ dev=nat pso=nat fonts=clim_ui_text/font_set st=clim_desktop/state fname=str
+     ^ nat
+     = f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       st1 | clim_desktop_render/ensure_pane_layout st f_opt
+       drw | clim_desktop_render/render_with_fonts st1 f_opt
+       ;px | clim_render/render dev pso fonts.ctx st1.win_w st1.win_h geom/one drw
+       ;wr | WriteFile fname px
+     wr
+
+   + node_idx_of
+     \ st=clim_desktop/state def_id=str node_id=str
+     ^ nat
+     ? st.figma_vp
+       > ./none 99
+       > {./some vp=_}
+         ? (figma_canvas/find_parent_and_index vp.rt def_id node_id)
+           > ./none 99
+           > {./some loc=_}
+             = {* _ idx=_ _} loc
+             idx
+
+   + node_parent_of
+     \ st=clim_desktop/state def_id=str node_id=str
+     ^ str
+     ? st.figma_vp
+       > ./none ""
+       > {./some vp=_}
+         ? (figma_canvas/find_parent_and_index vp.rt def_id node_id)
+           > ./none ""
+           > {./some loc=_}
+             = {* p=_ _ _} loc
+             p
+
+   + undo_len
+     \ st=clim_desktop/state
+     ^ nat
+     ? st.figma_vp
+       > ./none 0
+       > {./some vp=_} vp.rt.undo_stack.len
+
+   ' --- Trajectory Suite (Shared Between Assertions & Real Metal Multi-Frame Capture) ---
+
+   + run_all_trajectories
+     \ fonts=maybe[clim_ui_text/font_set]
+     ^ {* states=row[clim_desktop/state] checks=row[testing/check]}
+     = s0 | figma_dm_tests/boot_figma fonts
+       ' === TRAJECTORY 1: Auto-Layout Reorder on Reflected Toolbar (Armed -> Slow Drag -> Reverse -> Commit -> Undo) ===
+       r_ref   | figma_dm_tests/find_hit_rect s0 "figma-node" "reflect" "tb_reflect"
+       {* rx0=_ ry0=_} | figma_dm_tests/center_of r_ref
+       r_zres  | figma_dm_tests/find_hit_rect s0 "figma-node" "reflect" "tb_zoom_reset"
+       {* zrx=_ _} | figma_dm_tests/center_of r_zres
+       t1_down | figma_dm_tests/step_ev s0 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) rx0 ry0 0 1 10)
+       ' Sub-threshold movement (+2px): must stay Armed with 0 draft mutations!
+       t1_arm  | figma_dm_tests/step_ev t1_down fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add rx0 2) ry0 0 1 11)
+       arm_ok  | t1_arm.figma_vp.run(\ v=figma_canvas/viewport_state (and (not (figma_canvas/is_active_dragging v)) (not v.rt.has_draft))).fall(./false)
+       ' Slow monotonic drag right across "-" and "Fit" (8 steps) -> check monotonicity (0 oscillation!)
+       {* t1_mid=_ t1_cand=_ mono_ok=_}
+         % step=nat 1 s=clim_desktop/state t1_arm mid_s=clim_desktop/state t1_arm prev_i=nat 1 ok=bool ./true
+         ^ {* clim_desktop/state clim_desktop/state bool}
+         ? (gt step 8) (* mid_s s ok)
+         = nx | add rx0 (div (mul (add (figma_layout/sub_sat zrx rx0) 26) step) 8)
+           s1 | figma_dm_tests/step_ev s fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) nx ry0 0 1 (add 20 step))
+           ci | s1.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_idx).fall(0))).fall(0)
+           ok1 | and ok (ge ci prev_i)
+           ms1 | ? (eq step 4) s1 mid_s
+         | _ step.inc s1 ms1 ci ok1
+       ' Drag back to starting point -> verify exact restoration to original index 1!
+       t1_back | figma_dm_tests/step_ev t1_cand fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) rx0 ry0 0 1 35)
+       back_i  | t1_back.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_idx).fall(99))).fall(99)
+       ' Move back to candidate drop slot (after Fit) and commit on pointer-up!
+       drop_x1 | add zrx 26
+       t1_cand2 | figma_dm_tests/step_ev t1_back fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) drop_x1 ry0 0 1 36)
+       t1_cand_idx | t1_cand2.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_idx).fall(99))).fall(99)
+       t1_comm | figma_dm_tests/step_ev t1_cand2 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) drop_x1 ry0 0 1 37)
+       t1_comm_idx | figma_dm_tests/node_idx_of t1_comm figma_self_doc/def_shell_id "tb_reflect"
+       t1_comm_u   | figma_dm_tests/undo_len t1_comm
+       ' Undo via Cmd+Z -> original index 1 restored!
+       t1_undo | figma_dm_tests/step_ev t1_comm fonts (figma_dm_tests/key_ev 29 "Down" 8 38)
+       t1_undo_idx | figma_dm_tests/node_idx_of t1_undo figma_self_doc/def_shell_id "tb_reflect"
+
+       ' === TRAJECTORY 2: Metacircular Live-Reflow Drag (Move Reflected Inspector to Opposite Side of Workspace!) ===
+       r_insp_t | figma_dm_tests/find_hit_rect t1_undo "figma-tool" "select_node" "inspector_host"
+       {* ix0=_ iy0=_} | figma_dm_tests/center_of r_insp_t
+       r_lp_ref | figma_dm_tests/find_hit_rect t1_undo "figma-node" "reflect" "left_panel"
+       {* lpx=_ lpy=_ _ _} | r_lp_ref.fall((* 400 260 200 300))
+       ' Drag Inspector Panel from Layers straight onto the left edge of the reflected workspace on Canvas!
+       t2_dn  | figma_dm_tests/step_ev t1_undo fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) ix0 iy0 0 1 50)
+       t2_mid | figma_dm_tests/step_ev t2_dn fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add lpx 22) (add lpy 80) 0 1 51)
+       t2_over_c | t2_mid.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_over_canvas).fall(./false))).fall(./false)
+       t2_comm | figma_dm_tests/step_ev t2_mid fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add lpx 22) (add lpy 80) 0 1 52)
+       t2_idx  | figma_dm_tests/node_idx_of t2_comm figma_self_doc/def_shell_id "inspector_host"
+       t2_undo | figma_dm_tests/step_ev t2_comm fonts (figma_dm_tests/key_ev 29 "Down" 8 53)
+       t2_uidx | figma_dm_tests/node_idx_of t2_undo figma_self_doc/def_shell_id "inspector_host"
+
+       ' === TRAJECTORY 3: First-Class Reparenting (Move Control Between Groups) + Invalid Cross-Def Target ===
+       r_wa | figma_dm_tests/find_hit_rect t2_undo "figma-node" "reflect" "insp_width_apply"
+       {* wax=_ way=_} | figma_dm_tests/center_of r_wa
+       r_hg | figma_dm_tests/find_hit_rect t2_undo "figma-node" "reflect" "insp_height_group"
+       {* hgx=_ hgy=_} | figma_dm_tests/center_of r_hg
+       t3_dn   | figma_dm_tests/step_ev t2_undo fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) wax way 0 1 60)
+       t3_prev | figma_dm_tests/step_ev t3_dn fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) hgx hgy 0 1 61)
+       t3_comm | figma_dm_tests/step_ev t3_prev fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) hgx hgy 0 1 62)
+       t3_par  | figma_dm_tests/node_parent_of t3_comm figma_self_doc/def_inspector_id "insp_width_apply"
+       t3_undo | figma_dm_tests/step_ev t3_comm fonts (figma_dm_tests/key_ev 29 "Down" 8 63)
+       t3_upar | figma_dm_tests/node_parent_of t3_undo figma_self_doc/def_inspector_id "insp_width_apply"
+       ' Invalid cross-definition drag: drag tb_reflect (shell) over insp_height_group (inspector) -> rejected!
+       t3_inv_d | figma_dm_tests/step_ev t3_undo fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) rx0 ry0 0 1 65)
+       t3_inv_m | figma_dm_tests/step_ev t3_inv_d fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) hgx hgy 0 1 66)
+       t3_inv_v | t3_inv_m.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_valid).fall(./true))).fall(./true)
+       t3_inv_u | figma_dm_tests/step_ev t3_inv_m fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) hgx hgy 0 1 67)
+       t3_inv_ul | figma_dm_tests/undo_len t3_inv_u
+
+       ' === TRAJECTORY 4: Edge & Corner Resize (Policy Preservation, 150% Zoom, Clamp+Reverse, Escape Cancel) ===
+       ' 4a. Select Toolbar -> drag S edge +20px -> W stays Fill(1), H becomes Fixed 64pt!
+       r_tb_row | figma_dm_tests/find_hit_rect t3_inv_u "figma-tool" "select_node" "shell_toolbar"
+       {* tbx=_ tby=_} | figma_dm_tests/center_of r_tb_row
+       t4_s0  | figma_dm_tests/click_down_up t3_inv_u fonts tbx tby 70
+       r_s_hd | figma_dm_tests/find_hit_rect t4_s0 "figma-manip" "resize-edge" "s"
+       {* shx=_ shy=_} | figma_dm_tests/center_of r_s_hd
+       t4_sd  | figma_dm_tests/step_ev t4_s0 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) shx shy 0 1 72)
+       t4_sm  | figma_dm_tests/step_ev t4_sd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) shx (add shy 20) 0 1 73)
+       t4_su  | figma_dm_tests/step_ev t4_sm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) shx (add shy 20) 0 1 74)
+       t4_tb_h | t4_su.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_height_px v.rt figma_self_doc/def_shell_id "shell_toolbar")).fall(0)
+       t4_tb_x_fill | t4_su.figma_vp.run(\ v=figma_canvas/viewport_state ((figma_runtime/node_policy_of v.rt figma_self_doc/def_shell_id "shell_toolbar").run(\ p=figma_layout/policy (figma_layout/is_fill_axis p.x)).fall(./false))).fall(./false)
+       t4_s_undo | figma_dm_tests/step_ev t4_su fonts (figma_dm_tests/key_ev 29 "Down" 8 75)
+       ' 4b. Zoom to 150% -> select tb_reflect -> drag SE corner (+45px, +18px) -> exact (+30pt, +12pt) = 94x40pt!
+       t4_z1  | figma_dm_tests/step_ev t4_s_undo fonts (figma_dm_tests/key_ev 46 "Down" 0 76)
+       t4_z2  | figma_dm_tests/step_ev t4_z1 fonts (figma_dm_tests/key_ev 46 "Down" 0 77)
+       r_refz | figma_dm_tests/find_hit_rect t4_z2 "figma-node" "reflect" "tb_reflect"
+       {* rzx=_ rzy=_} | figma_dm_tests/center_of r_refz
+       t4_sel | figma_dm_tests/click_down_up t4_z2 fonts rzx rzy 78
+       r_se   | figma_dm_tests/find_hit_rect t4_sel "figma-manip" "resize-corner" "se"
+       {* sex=_ sey=_} | figma_dm_tests/center_of r_se
+       t4_cd  | figma_dm_tests/step_ev t4_sel fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) sex sey 0 1 80)
+       t4_cm  | figma_dm_tests/step_ev t4_cd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add sex 45) (add sey 18) 0 1 81)
+       t4_cu  | figma_dm_tests/step_ev t4_cm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add sex 45) (add sey 18) 0 1 82)
+       t4_cw  | t4_cu.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_width_px v.rt figma_self_doc/def_shell_id "tb_reflect")).fall(0)
+       t4_ch  | t4_cu.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_height_px v.rt figma_self_doc/def_shell_id "tb_reflect")).fall(0)
+       ' Undo corner resize + reset Fit zoom
+       t4_cundo | figma_dm_tests/step_ev t4_cu fonts (figma_dm_tests/key_ev 29 "Down" 8 83)
+       r_fit_btn | figma_dm_tests/find_hit_rect t4_cundo "figma-node" "live" "tb_zoom_reset"
+       {* fbx=_ fby=_} | figma_dm_tests/center_of r_fit_btn
+       t4_fit | figma_dm_tests/click_down_up t4_cundo fonts fbx fby 84
+       ' 4c. Escape cancel & No-op return-to-start -> 0 undo entries!
+       r_lp_row | figma_dm_tests/find_hit_rect t4_fit "figma-tool" "select_node" "left_panel"
+       {* lrx=_ lry=_} | figma_dm_tests/center_of r_lp_row
+       t4_lp0 | figma_dm_tests/click_down_up t4_fit fonts lrx lry 85
+       r_eh   | figma_dm_tests/find_hit_rect t4_lp0 "figma-resize-handle" "reflect" "left_panel"
+       {* ehx=_ ehy=_} | figma_dm_tests/center_of r_eh
+       t4_ed  | figma_dm_tests/step_ev t4_lp0 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) ehx ehy 0 1 86)
+       t4_em  | figma_dm_tests/step_ev t4_ed fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add ehx 60) ehy 0 1 87)
+       t4_esc | figma_dm_tests/step_ev t4_em fonts (figma_dm_tests/key_ev 41 "Down" 0 88)
+       t4_esc_w | t4_esc.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_width_px v.rt figma_self_doc/def_shell_id "left_panel")).fall(0)
+       t4_esc_u | figma_dm_tests/undo_len t4_esc
+       ' Clamp past min_w(160) then reverse back to ehx -> restores 230pt with 0 undo!
+       t4_rd  | figma_dm_tests/step_ev t4_esc fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) ehx ehy 0 1 89)
+       t4_rm1 | figma_dm_tests/step_ev t4_rd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (figma_layout/sub_sat ehx 120) ehy 0 1 90)
+       t4_clamped_w | t4_rm1.figma_vp.run(\ v=figma_canvas/viewport_state (v.gesture.run(\ g=figma_drag/gesture g.cand_w).fall(0))).fall(0)
+       t4_rm2 | figma_dm_tests/step_ev t4_rm1 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) ehx ehy 0 1 91)
+       t4_ru  | figma_dm_tests/step_ev t4_rm2 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) ehx ehy 0 1 92)
+       t4_rev_w | t4_ru.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_width_px v.rt figma_self_doc/def_shell_id "left_panel")).fall(0)
+       t4_rev_u | figma_dm_tests/undo_len t4_ru
+
+       ' === TRAJECTORY 5: Direct Canvas Gap, Padding, Panel Divider, and Inspector Numeric Scrubber ===
+       ' 5a. Select Toolbar -> drag Canvas Gap handle right +10px -> gap 8 -> 18pt!
+       t5_tb0 | figma_dm_tests/click_down_up t4_ru fonts tbx tby 100
+       r_gh   | figma_dm_tests/find_hit_rect t5_tb0 "figma-manip" "gap-handle" ""
+       {* ghx=_ ghy=_} | figma_dm_tests/center_of r_gh
+       t5_gd  | figma_dm_tests/step_ev t5_tb0 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) ghx ghy 0 1 101)
+       t5_gm  | figma_dm_tests/step_ev t5_gd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add ghx 10) ghy 0 1 102)
+       t5_gu  | figma_dm_tests/step_ev t5_gm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add ghx 10) ghy 0 1 103)
+       t5_gap | t5_gu.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_gap_px v.rt figma_self_doc/def_shell_id "shell_toolbar")).fall(0)
+       ' 5b. Drag Canvas Padding handle on Toolbar right +8px -> pad 8 -> 16pt!
+       r_ph   | figma_dm_tests/find_hit_rect t5_gu "figma-manip" "pad-handle" ""
+       {* phx=_ phy=_} | figma_dm_tests/center_of r_ph
+       t5_pd  | figma_dm_tests/step_ev t5_gu fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) phx phy 0 1 104)
+       t5_pm  | figma_dm_tests/step_ev t5_pd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add phx 8) phy 0 1 105)
+       t5_pu  | figma_dm_tests/step_ev t5_pm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add phx 8) phy 0 1 106)
+       t5_pad | t5_pu.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_pad_insets v.rt figma_self_doc/def_shell_id "shell_toolbar").top).fall(0)
+       ' Undo pad + gap
+       t5_u1  | figma_dm_tests/step_ev t5_pu fonts (figma_dm_tests/key_ev 29 "Down" 8 107)
+       t5_u2  | figma_dm_tests/step_ev t5_u1 fonts (figma_dm_tests/key_ev 29 "Down" 8 108)
+       ' 5c. Drag live Panel Divider (left_panel | canvas_surface) right +40px -> left_panel 230 -> 270pt!
+       r_div  | figma_dm_tests/find_hit_rect t5_u2 "figma-manip" "divider" "left_panel"
+       {* dvx=_ dvy=_} | figma_dm_tests/center_of r_div
+       t5_dd  | figma_dm_tests/step_ev t5_u2 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) dvx dvy 0 1 110)
+       t5_dm  | figma_dm_tests/step_ev t5_dd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add dvx 40) dvy 0 1 111)
+       t5_du  | figma_dm_tests/step_ev t5_dm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add dvx 40) dvy 0 1 112)
+       t5_div_w | t5_du.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_width_px v.rt figma_self_doc/def_shell_id "left_panel")).fall(0)
+       t5_u3  | figma_dm_tests/step_ev t5_du fonts (figma_dm_tests/key_ev 29 "Down" 8 113)
+       ' 5d. Scrub Inspector Height label on Toolbar (+16px) -> Toolbar height 44 -> 60pt!
+       r_scr  | figma_dm_tests/find_hit_rect t5_u3 "figma-manip" "scrub" "h"
+       {* scx=_ scy=_} | figma_dm_tests/center_of r_scr
+       t5_sd  | figma_dm_tests/step_ev t5_u3 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) scx scy 0 1 115)
+       t5_sm  | figma_dm_tests/step_ev t5_sd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add scx 16) scy 0 1 116)
+       t5_su  | figma_dm_tests/step_ev t5_sm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add scx 16) scy 0 1 117)
+       t5_scr_h | t5_su.figma_vp.run(\ v=figma_canvas/viewport_state (figma_runtime/node_height_px v.rt figma_self_doc/def_shell_id "shell_toolbar")).fall(0)
+       t5_u4  | figma_dm_tests/step_ev t5_su fonts (figma_dm_tests/key_ev 29 "Down" 8 118)
+
+       ' === TRAJECTORY 6: Layers Collapse Auto-Expand + Scrollbar Thumb Drag ===
+       ' 6a. Drag Layers scrollbar thumb down +24px -> layers_scroll_y > 0!
+       r_sb   | figma_dm_tests/find_hit_rect t5_u4 "figma-manip" "layer-scrollbar" ""
+       {* sbx=_ sby=_} | figma_dm_tests/center_of r_sb
+       t6_sd  | figma_dm_tests/step_ev t5_u4 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) sbx sby 0 1 120)
+       t6_sm  | figma_dm_tests/step_ev t6_sd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) sbx (add sby 24) 0 1 121)
+       t6_su  | figma_dm_tests/step_ev t6_sm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) sbx (add sby 24) 0 1 122)
+       t6_scy | t6_su.figma_vp.run(\ v=figma_canvas/viewport_state v.layers_scroll_y).fall(0)
+       ' Scroll back to top so Toolbar chevron is visible, collapse Toolbar, then hover-expand during drag!
+       r_sb2  | figma_dm_tests/find_hit_rect t6_su "figma-manip" "layer-scrollbar" ""
+       {* sbx2=_ sby2=_} | figma_dm_tests/center_of r_sb2
+       t6_t0  | figma_dm_tests/step_ev t6_su fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) sbx2 sby2 0 1 123)
+       t6_t1  | figma_dm_tests/step_ev t6_t0 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) sbx2 (figma_layout/sub_sat sby2 40) 0 1 124)
+       t6_top | figma_dm_tests/step_ev t6_t1 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) sbx2 (figma_layout/sub_sat sby2 40) 0 1 125)
+       r_chev | figma_dm_tests/find_hit_rect t6_top "figma-manip" "layer-chevron" "shell_toolbar"
+       {* chx=_ chy=_} | figma_dm_tests/center_of r_chev
+       t6_col | figma_dm_tests/click_down_up t6_top fonts chx chy 126
+       was_col | t6_col.figma_vp.run(\ v=figma_canvas/viewport_state (v.collapsed_ids.has "shell_toolbar")).fall(./false)
+       r_ws_l | figma_dm_tests/find_hit_rect t6_col "figma-tool" "select_node" "shell_workspace"
+       {* wsx=_ wsy=_} | figma_dm_tests/center_of r_ws_l
+       t6_hd  | figma_dm_tests/step_ev t6_col fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) wsx wsy 0 1 127)
+       t6_hm  | figma_dm_tests/step_ev t6_hd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) chx chy 0 1 128)
+       auto_exp | t6_hm.figma_vp.run(\ v=figma_canvas/viewport_state (not (v.collapsed_ids.has "shell_toolbar"))).fall(./false)
+       t6_esc | figma_dm_tests/step_ev t6_hm fonts (figma_dm_tests/key_ev 41 "Down" 0 129)
+
+       ' === TRAJECTORY 7: Empty Canvas Marquee Multi-Selection + Artboard Title Move + Space Pan ===
+       r_cbg  | figma_dm_tests/find_hit_rect t6_esc "figma-manip" "canvas-bg" ""
+       {* cbx=_ cby=_ _ _} | r_cbg.fall((* 320 140 600 450))
+       ' 7a. Marquee from top-left empty canvas across Toolbar controls
+       t7_md  | figma_dm_tests/step_ev t6_esc fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) (add cbx 8) (add cby 8) 0 1 130)
+       t7_mm  | figma_dm_tests/step_ev t7_md fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add cbx 340) (add cby 120) 0 1 131)
+       t7_mu  | figma_dm_tests/step_ev t7_mm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add cbx 340) (add cby 120) 0 1 132)
+       t7_mcnt | t7_mu.figma_vp.run(\ v=figma_canvas/viewport_state v.selected_ids.len).fall(0)
+       ' 7b. Artboard Title Drag (+36, +22)
+       r_abt  | figma_dm_tests/find_hit_rect t7_mu "figma-manip" "artboard-title" ""
+       {* abx=_ aby=_} | figma_dm_tests/center_of r_abt
+       t7_ad  | figma_dm_tests/step_ev t7_mu fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) abx aby 0 1 135)
+       t7_am  | figma_dm_tests/step_ev t7_ad fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add abx 36) (add aby 22) 0 1 136)
+       t7_au  | figma_dm_tests/step_ev t7_am fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add abx 36) (add aby 22) 0 1 137)
+       t7_aox | t7_au.figma_vp.run(\ v=figma_canvas/viewport_state (geom/to_nat v.artboard_ox)).fall(0)
+       ' 7c. Space + Drag Canvas Pan (-28, +16)
+       t7_sp1 | figma_dm_tests/step_ev t7_au fonts (figma_dm_tests/key_ev 44 "Down" 0 140)
+       t7_pd  | figma_dm_tests/step_ev t7_sp1 fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/down) (add cbx 120) (add cby 120) 0 1 141)
+       t7_pm  | figma_dm_tests/step_ev t7_pd fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/move) (add cbx 92) (add cby 136) 0 1 142)
+       t7_pu  | figma_dm_tests/step_ev t7_pm fonts (figma_dm_tests/ptr_ev (clim_input/pointer_phase/up) (add cbx 92) (add cby 136) 0 1 143)
+       t7_sp2 | figma_dm_tests/step_ev t7_pu fonts (figma_dm_tests/key_ev 44 "Up" 0 144)
+       t7_pan_ok | t7_sp2.figma_vp.run(\ v=figma_canvas/viewport_state (and (geom/is_neg v.pan_x) (eq (geom/to_nat v.pan_x) 28))).fall(./false)
+
+       chks=row[testing/check]
+         [(testing/true "T1: Sub-threshold move (<4px) stays Armed with 0 draft mutations" arm_ok)
+          (testing/true "T1: Slow monotonic drag across siblings has 0 oscillation" mono_ok)
+          (testing/nat  "T1: Returning pointer to start restores original index 1" 1 back_i)
+          (testing/nat  "T1: Committed order matches last valid preview" t1_cand_idx t1_comm_idx)
+          (testing/nat  "T1: Reorder drag committed exactly 1 undo entry" 1 t1_comm_u)
+          (testing/nat  "T1: Undo restored tb_reflect to index 1" 1 t1_undo_idx)
+          (testing/true "T2: Layer-to-canvas drag transitioned seamlessly onto Canvas" t2_over_c)
+          (testing/nat  "T2: Metacircular drag moved inspector_host to opposite side (index 0)" 0 t2_idx)
+          (testing/nat  "T2: Undo restored inspector_host to right side (index 2)" 2 t2_uidx)
+          (testing/text "T3: Reparent moved insp_width_apply into insp_height_group" "insp_height_group" t3_par)
+          (testing/text "T3: Undo restored insp_width_apply to insp_width_group" "insp_width_group" t3_upar)
+          (testing/false "T3: Cross-definition drop marked invalid" t3_inv_v)
+          (testing/nat  "T3: Dropping on invalid target produced 0 undo entries" 0 t3_inv_ul)
+          (testing/nat  "T4: Dragging Toolbar S-edge +20px committed H=64pt" 64 t4_tb_h)
+          (testing/true "T4: Resizing Toolbar S-edge preserved X Fill(1) policy untouched" t4_tb_x_fill)
+          (testing/nat  "T4: Corner SE resize at 150% zoom (+45px,+18px) -> exact W=94pt" 94 t4_cw)
+          (testing/nat  "T4: Corner SE resize at 150% zoom (+45px,+18px) -> exact H=40pt" 40 t4_ch)
+          (testing/nat  "T4: Escape cancelled resize back to 230pt" 230 t4_esc_w)
+          (testing/nat  "T4: Escape cancel produced 0 undo entries" 0 t4_esc_u)
+          (testing/nat  "T4: Clamping past min_w stopped cleanly at 160pt" 160 t4_clamped_w)
+          (testing/nat  "T4: Reversing back to start restored 230pt" 230 t4_rev_w)
+          (testing/nat  "T4: No-op drag (return to start) produced 0 undo entries" 0 t4_rev_u)
+          (testing/nat  "T5: Direct canvas Gap handle drag adjusted Toolbar gap 8 -> 18pt" 18 t5_gap)
+          (testing/nat  "T5: Direct canvas Padding handle drag adjusted Toolbar pad 8 -> 16pt" 16 t5_pad)
+          (testing/nat  "T5: Live panel divider drag resized left_panel 230 -> 270pt" 270 t5_div_w)
+          (testing/nat  "T5: Inspector Height scrub handle adjusted Toolbar 44 -> 60pt" 60 t5_scr_h)
+          (testing/true "T6: Dragging Layers scrollbar thumb scrolled tree (>0)" (gt t6_scy 0))
+          (testing/true "T6: Clicking Layers chevron collapsed Toolbar" was_col)
+          (testing/true "T6: Hovering collapsed Toolbar during drag auto-expanded it" auto_exp)
+          (testing/true "T7: Empty canvas marquee selected multiple controls (>=2)" (ge t7_mcnt 2))
+          (testing/nat  "T7: Artboard title drag moved artboard offset by +36px" 36 t7_aox)
+          (testing/true "T7: Space+drag panned canvas by -28px" t7_pan_ok)]
+       shot_states=row[clim_desktop/state]
+         [ t1_mid t1_cand2 t1_comm
+           t2_mid t2_comm
+           t3_prev t3_comm t3_inv_m
+           t4_cm t4_cu
+           t5_gm t5_pm t5_dm t5_sm
+           t6_sm t7_mm t7_am ]
+     | (* shot_states chks)
+
+   + capture_dm_shots
+     \ ignored=nat
+     ^ nat
+     ? (not (clim_render/has_gpu_device (*))) 0
+     = ;fonts  | clim_ui_text/open_default_fonts 0
+       f_opt=maybe[clim_ui_text/font_set] (./some fonts)
+       ;shader | ReadFile "foil/clim/shaders/medium.metallib"
+       ;dev    | clim_native/resource "GfxCreateDevice" row[nat]/empty [clim_render/opt_none]
+       ;pso    | clim_render/pipeline dev shader
+       {* sts=_ _} | figma_dm_tests/run_all_trajectories f_opt
+       names=row[str]
+         [ "shots/dm_01_reorder_mid.rgba"
+           "shots/dm_02_reorder_cand.rgba"
+           "shots/dm_03_reorder_committed.rgba"
+           "shots/dm_04_meta_inspector_mid.rgba"
+           "shots/dm_05_meta_inspector_left.rgba"
+           "shots/dm_06_reparent_preview.rgba"
+           "shots/dm_07_reparent_committed.rgba"
+           "shots/dm_08_invalid_target.rgba"
+           "shots/dm_09_corner_resize_150pct.rgba"
+           "shots/dm_10_corner_committed.rgba"
+           "shots/dm_11_gap_drag.rgba"
+           "shots/dm_12_pad_drag.rgba"
+           "shots/dm_13_divider_drag.rgba"
+           "shots/dm_14_scrub_prop.rgba"
+           "shots/dm_15_layers_scrolled.rgba"
+           "shots/dm_16_marquee_select.rgba"
+           "shots/dm_17_artboard_moved.rgba" ]
+       ;ok_n=nat
+         % i=nat 0 cnt=nat 0
+         ^ nat
+         ? (ge i sts.len) cnt
+         = ;wr | figma_dm_tests/save_shot dev pso fonts sts.at(i) names.at(i)
+         | _ i.inc (add cnt wr)
+     ; (clim_native/unit "GfxDestroyPso" [pso] row[any]/empty)
+     ; (clim_native/unit "GfxDestroyDevice" [dev] row[any]/empty)
+     ; (clim_ui_text/close_fonts fonts)
+     ok_n
+
+   + test_direct_manipulation_trajectories
+     \ ignored=unit
+     ^ row[testing/check]
+     = {* _ chks=_} | figma_dm_tests/run_all_trajectories ./none
+     chks
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "figma direct manipulation continuous trajectories" figma_dm_tests/test_direct_manipulation_trajectories)]

@@ -1,0 +1,220 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/tests/testing
+-* '/clim/geometry
+-* '/clim/input
+-* '/clim/host
+-* '/clim/magic
+-* '/clim/desktop/state
+-* '/clim/desktop/render
+-* '/clim/desktop/actions
+-* '/clim/figma/layout
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/canvas
+-* '/tests/figma_diag_runner
+
+ ' Lane B Regression Suite:
+ '   - SI_ENTER / SI_LEAVE / SI_CANCEL platform phase mapping
+ '   - Drag capture preservation across window leave, negative outside coords,
+ '     re-entry, and outside release
+ '   - Hover state transitions on enter/leave when idle
+ '   - Genuine cancel (SI_CANCEL), focus_lost, and Escape cancellation
+ '   - Motion coalescing across stalls with discrete barriers and quiet tails
+
+ + figma_lane_b_input
+   + mk_raw_ptr
+     \ surf=nat ts=nat seq=nat pid=nat phase_code=nat btns=nat x_f32=nat y_f32=nat
+     ^ any
+     = pt=row[any] [x_f32 y_f32]
+       p=row[any] [1 pid 1 phase_code btns 0 0 0 pt 0 [0 0] 0 [0 0]]
+     | [1 surf ts seq 1 p]
+
+   + ptr_ev
+     \ surf=nat ph=clim_input/pointer_phase x=geom/scalar y=geom/scalar btns=nat ts=nat
+     ^ clim_input/event
+     = pp | clim_input/pointer_payload 1 ph (geom/point x y) btns ./none ./none
+     | clim_input/event ts surf 1 0 (clim_input/event_body/pointer pp)
+
+   + key_ev
+     \ surf=nat phys=nat logi=nat ts=nat
+     ^ clim_input/event
+     = kp | clim_host/key_payload phys logi "Down" ./false 0
+     | clim_input/event ts surf 0 0 (clim_input/event_body/key kp)
+
+   + boot_figma_desktop
+     \ _u=nat
+     ^ clim_desktop/state
+     = st0 | figma_diag_runner/init_figma_desktop 0
+     | clim_desktop_render/ensure_pane_layout st0 ./none
+
+   + phase_code_of
+     \ p=clim_input/pointer_phase
+     ^ nat
+     ? p
+       > ./enter  1
+       > ./leave  2
+       > ./down   3
+       > ./move   4
+       > ./up     5
+       > ./cancel 6
+
+   + divider_hit_pt
+     \ st=clim_desktop/state
+     ^ {* nat nat nat}
+     = ws   st.wm.windows
+       win  ws.at(ws.len.dec)
+       br   | clim_wm/body_rect win
+       lp_w=nat
+         ? st.figma_vp
+           > ./none 230
+           > {./some vp=_}
+             | (figma_layout/find_placed vp.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(230)
+     | (* (add br.x lp_w) (add br.y 240) lp_w)
+
+   + left_panel_w
+     \ st=clim_desktop/state
+     ^ nat
+     ? st.figma_vp
+       > ./none 0
+       > {./some vp=_}
+         | (figma_layout/find_placed vp.rt.live_mount.placed "left_panel").run(\ p=figma_layout/placed_node p.w).fall(0)
+
+   + test_platform_phase_mapping
+     \ _u=unit
+     ^ row[testing/check]
+     = c1 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 1)
+       c2 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 2)
+       c3 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 3)
+       c4 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 4)
+       c5 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 5)
+       c6 | figma_lane_b_input/phase_code_of (clim_host/pointer_phase_of 6)
+       raw_lv | figma_lane_b_input/mk_raw_ptr 1 1000 1 1 2 1 (f32_from_nat 200) (f32_from_nat 200)
+       norm_lv | clim_host/normalize raw_lv
+       norm_lv_code=nat
+         ? norm_lv.body
+           > {./pointer pp=_} (figma_lane_b_input/phase_code_of pp.phase)
+         0
+     [(testing/nat "SI_ENTER (1) maps to pointer_phase/enter" 1 c1)
+      (testing/nat "SI_LEAVE (2) maps to pointer_phase/leave" 2 c2)
+      (testing/nat "SI_DOWN (3) maps to pointer_phase/down" 3 c3)
+      (testing/nat "SI_MOVE (4) maps to pointer_phase/move" 4 c4)
+      (testing/nat "SI_UP (5) maps to pointer_phase/up" 5 c5)
+      (testing/nat "SI_CANCEL (6) maps to pointer_phase/cancel" 6 c6)
+      (testing/nat "clim_host/normalize preserves SI_LEAVE without turning it into cancel" 2 norm_lv_code)]
+
+   + test_drag_survives_leave_reentry_and_outside_release
+     \ _u=unit
+     ^ row[testing/check]
+     = st0 | figma_lane_b_input/boot_figma_desktop 0
+       {* dx=_ dy=_ w0=_} | figma_lane_b_input/divider_hit_pt st0
+       ' 1. Pointer down on left_panel divider
+       s_dn | (clim_desktop_actions/handle_event st0
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/down) (geom/int dx) (geom/int dy) 1 1000000000)).state
+       ' 2. Move +40px inside window
+       s_m1 | (clim_desktop_actions/handle_event s_dn
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int (add dx 40)) (geom/int dy) 1 1016000000)).state
+       ' 3. Explicit SI_LEAVE as pointer exits window during drag!
+       s_lv | (clim_desktop_actions/handle_event s_m1
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/leave) (geom/int (add dx 40)) (geom/int dy) 1 1024000000)).state
+       drag_after_leave | clim_desktop_actions/has_active_drag s_lv
+       ' 4. Outside-window negative X motion (-60) must clamp to 0 (not bounce to +60!)
+       s_neg | (clim_desktop_actions/handle_event s_lv
+                  (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/negate (geom/int 60)) (geom/int dy) 1 1032000000)).state
+       drag_after_neg | clim_desktop_actions/has_active_drag s_neg
+       w_neg | figma_lane_b_input/left_panel_w s_neg
+       ' 5. Explicit SI_ENTER as pointer re-enters window during drag!
+       s_en | (clim_desktop_actions/handle_event s_neg
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/enter) (geom/int (add dx 55)) (geom/int dy) 1 1040000000)).state
+       drag_after_enter | clim_desktop_actions/has_active_drag s_en
+       ' 6. Move to final position +60px and release
+       s_m2 | (clim_desktop_actions/handle_event s_en
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int (add dx 60)) (geom/int dy) 1 1048000000)).state
+       s_up | (clim_desktop_actions/handle_event s_m2
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/up) (geom/int (add dx 60)) (geom/int dy) 0 1056000000)).state
+       ' 7. Simulate 3s quiet (ticks only, zero extra pointer motion!)
+       s_q  | (clim_desktop_actions/handle_event s_up
+                 (clim_input/event 4056000000 1 0 0 (clim_input/event_body/tick))).state
+       drag_after_up | clim_desktop_actions/has_active_drag s_q
+       w_comm | figma_lane_b_input/left_panel_w s_q
+       undo_n=nat
+         ? s_q.figma_vp
+           > ./none 99
+           > {./some vp=_} vp.rt.undo_stack.len
+       ' 8. Single undo restores original width
+       s_un=clim_desktop/state
+         ? s_q.figma_vp
+           > ./none s_q
+           > {./some vp=_} (clim_desktop/apply_figma_step s_q (figma_canvas/step_out (vp.set_rt (figma_runtime/undo vp.rt)) "Undo"))
+       w_un | figma_lane_b_input/left_panel_w s_un
+     [(testing/true "SI_LEAVE during active drag preserves capture" drag_after_leave)
+      (testing/true "Negative outside-window motion preserves drag" drag_after_neg)
+      (testing/true "Negative outside-window X clamps below original width (no abs bounce)" (lt w_neg w0))
+      (testing/true "SI_ENTER re-entry during active drag preserves capture" drag_after_enter)
+      (testing/true "Pointer-up clears drag capture with no extra motion needed" (not drag_after_up))
+      (testing/nat  "Final committed left_panel width equals w0 + 60" (add w0 60) w_comm)
+      (testing/nat  "Exactly 1 undo entry committed" 1 undo_n)
+      (testing/nat  "Single undo restores original width" w0 w_un)]
+
+   + test_genuine_cancel_focus_loss_escape_and_idle_hover
+     \ _u=unit
+     ^ row[testing/check]
+     = st0 | figma_lane_b_input/boot_figma_desktop 0
+       {* dx=_ dy=_ w0=_} | figma_lane_b_input/divider_hit_pt st0
+       ' A. SI_CANCEL cancels active drag with 0 commits
+       s_d1 | (clim_desktop_actions/handle_event st0
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/down) (geom/int dx) (geom/int dy) 1 2000000000)).state
+       s_m1 | (clim_desktop_actions/handle_event s_d1
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int (add dx 50)) (geom/int dy) 1 2016000000)).state
+       s_c1 | (clim_desktop_actions/handle_event s_m1
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/cancel) (geom/int (add dx 50)) (geom/int dy) 0 2024000000)).state
+       ' B. focus_lost cancels active drag with 0 commits
+       s_d2 | (clim_desktop_actions/handle_event st0
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/down) (geom/int dx) (geom/int dy) 1 3000000000)).state
+       s_m2 | (clim_desktop_actions/handle_event s_d2
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int (add dx 50)) (geom/int dy) 1 3016000000)).state
+       s_f2 | (clim_desktop_actions/handle_event s_m2
+                 (clim_input/event 3024000000 1 0 0 (clim_input/event_body/focus_lost))).state
+       ' C. Escape cancels active drag with 0 commits (followed by 3s quiet)
+       s_d3 | (clim_desktop_actions/handle_event st0
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/down) (geom/int dx) (geom/int dy) 1 4000000000)).state
+       s_m3 | (clim_desktop_actions/handle_event s_d3
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int (add dx 50)) (geom/int dy) 1 4016000000)).state
+       s_e3 | (clim_desktop_actions/handle_event s_m3
+                 (figma_lane_b_input/key_ev 1 41 27 4024000000)).state
+       ' D. Idle SI_LEAVE clears open hover portal
+       st_h | st0.set_xray((clim_magic/xray_open 10 10 "ref" row[iota]/empty 1 2 "preview"))
+       s_hl | (clim_desktop_actions/handle_event st_h
+                 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/leave) (geom/int 10) (geom/int 10) 0 5000000000)).state
+       ' E. Coalescing queue merges adjacent plain moves and preserves enter/leave/up barriers
+       q0 | clim_input/make_queue 32
+       {* q1 _} | clim_input/enqueue q0 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int 10) (geom/int 10) 1 1)
+       {* q2 _} | clim_input/enqueue q1 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int 20) (geom/int 10) 1 2)
+       {* q3 _} | clim_input/enqueue q2 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/leave) (geom/int 20) (geom/int 10) 1 3)
+       {* q4 _} | clim_input/enqueue q3 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int 30) (geom/int 10) 1 4)
+       {* q5 _} | clim_input/enqueue q4 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/move) (geom/int 40) (geom/int 10) 1 5)
+       {* q6 _} | clim_input/enqueue q5 (figma_lane_b_input/ptr_ev 1 (clim_input/pointer_phase/up) (geom/int 40) (geom/int 10) 0 6)
+     [(testing/true "SI_CANCEL clears active drag" (not (clim_desktop_actions/has_active_drag s_c1)))
+      (testing/nat  "SI_CANCEL restores original width" w0 (figma_lane_b_input/left_panel_w s_c1))
+      (testing/true "focus_lost clears active drag" (not (clim_desktop_actions/has_active_drag s_f2)))
+      (testing/nat  "focus_lost restores original width" w0 (figma_lane_b_input/left_panel_w s_f2))
+      (testing/true "Escape clears active drag" (not (clim_desktop_actions/has_active_drag s_e3)))
+      (testing/nat  "Escape restores original width" w0 (figma_lane_b_input/left_panel_w s_e3))
+      (testing/true "Idle SI_LEAVE clears hover portal" (not s_hl.xray.is_open))
+      (testing/nat  "Queue coalesces adjacent moves while keeping leave/up barriers (4 events)" 4 q6.events.len)
+      (testing/nat  "Queue recorded 2 coalesced motions" 2 q6.coalesced)]
+
+   + suite
+     \ _u=unit
+     ^ row[testing/check]
+     = a | figma_lane_b_input/test_platform_phase_mapping _u
+       b | figma_lane_b_input/test_drag_survives_leave_reentry_and_outside_release _u
+       c | figma_lane_b_input/test_genuine_cancel_focus_loss_escape_and_idle_hover _u
+     | a.weld(b).weld(c)
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "Lane B: platform pointer phase mapping & normalization" figma_lane_b_input/test_platform_phase_mapping)
+    (testing/case "Lane B: active drag survives window leave, outside motion, re-entry & outside release" figma_lane_b_input/test_drag_survives_leave_reentry_and_outside_release)
+    (testing/case "Lane B: genuine cancel, focus loss, Escape, idle hover clear & queue barriers" figma_lane_b_input/test_genuine_cancel_focus_loss_escape_and_idle_hover)]

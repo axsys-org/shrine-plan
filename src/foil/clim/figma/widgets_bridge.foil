@@ -1,0 +1,185 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/figma/layout
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+
+ ' Gate 3 widgets_abi v2 Projection Bridge:
+ ' - Compiles supported figma_layout/node subtrees (row, col, text, input, action,
+ '   Fixed, Hug/intrinsic, Fill(weight), min/max, insets, gap, align) into frozen
+ '   head-zero PLAN ABI v2 trees consumed natively by iOS UIKit ShrineWidgetsHost.
+ ' - Fails visibly with explicit projection_error (and diagnostic widget banner)
+ '   whenever an authored feature is outside the UIKit supported subset (e.g. Free
+ '   artboard, overlay, wrap, ratio, custom surface) instead of silently dropping it.
+
+ + figma_widgets_bridge
+   + projection_error
+     @ node_id=str feature=str message=str
+
+   + to_widget_size
+     \ s=figma_layout/size_kind
+     ^ widgets_model/size
+     ? s
+       > figma_layout/size_kind/hug     (widgets_model/size/intrinsic)
+       > f=figma_layout/size_kind/fixed (widgets_model/size/fixed f.px)
+       > fl=figma_layout/size_kind/fill (widgets_model/size/fill (figma_layout/max_n 1 fl.weight))
+       > figma_layout/size_kind/ratio   (widgets_model/size/intrinsic)
+
+   + to_widget_axis
+     \ a=figma_layout/axis_spec
+     ^ widgets_model/axis
+     | widgets_model/axis (figma_widgets_bridge/to_widget_size a.size) a.min a.max
+
+   + to_widget_insets
+     \ ins=figma_layout/insets
+     ^ widgets_model/insets
+     | widgets_model/insets ins.top ins.leading ins.bottom ins.trailing
+
+   + to_widget_align
+     \ al=figma_layout/align
+     ^ nat
+     ? al
+       > figma_layout/align/start   widgets_model/align_start
+       > figma_layout/align/center  widgets_model/align_center
+       > figma_layout/align/end     widgets_model/align_end
+       > figma_layout/align/stretch widgets_model/align_stretch
+
+   + to_widget_box
+     \ p=figma_layout/policy
+     ^ widgets_model/box
+     | widgets_model/box
+         (figma_widgets_bridge/to_widget_axis p.x)
+         (figma_widgets_bridge/to_widget_axis p.y)
+         (figma_widgets_bridge/to_widget_insets p.pad)
+         p.gap
+         (figma_widgets_bridge/to_widget_align p.align)
+
+   + check_supported_feature
+     ' Explicitly reject backend-unsupported features before emitting a widget tree!
+     \ node_id=str feature=str
+     ^ either[figma_widgets_bridge/projection_error unit]
+     = unsup=row[str] ["free" "overlay" "wrap" "ratio" "canvas_surface"]
+     ? (unsup.has feature)
+       | ./err (figma_widgets_bridge/projection_error node_id feature
+                  (str/cat_all ["Unsupported UIKit widget projection feature '" feature "' on node " node_id]))
+     | ./ok (*)
+
+   + encode_diagnostic_banner
+     \ key=nat err=figma_widgets_bridge/projection_error
+     ^ any
+     = bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+              (widgets_model/insets_all 8) 0 widgets_model/align_start
+       pr | widgets_model/props/diagnostic err.message
+     | widgets_abi/encode_node_raw key bx pr 0 ./none ./none
+
+   + project_node_res
+     @ encoded=any next_key=nat
+
+   + project_layout_node
+     ' Project a figma_layout/node tree into frozen widgets_abi v2 raw PLAN nodes.
+     ' Uses deterministic sequential keys starting from next_key, and binds input/action
+     ' callbacks via caller-provided token lookup closures.
+     \ nd=figma_layout/node next_key=nat
+       input_token_for={\ str ^ maybe[nat]}
+       action_token_for={\ str ^ maybe[nat]}
+       input_value_for={\ str str ^ str}
+     ^ either[figma_widgets_bridge/projection_error figma_widgets_bridge/project_node_res]
+     ' Reject unsupported UIKit layout features visibly before projection (never silently drop!)
+     ? nd.policy.wrap
+       | ./err (figma_widgets_bridge/projection_error nd.id "wrap"
+                  (str/cat_all ["Unsupported UIKit widget projection feature 'wrap' on node " nd.id]))
+     ? (or (figma_layout/is_ratio_axis nd.policy.x) (figma_layout/is_ratio_axis nd.policy.y))
+       | ./err (figma_widgets_bridge/projection_error nd.id "ratio"
+                  (str/cat_all ["Unsupported UIKit widget projection feature 'ratio' on node " nd.id]))
+     ' Reject structural inverted bounds before projection
+     = bad_x=bool
+         ? nd.policy.x.min
+           > {./some lo=_}
+             ? nd.policy.x.max
+               > {./some hi=_} (gt lo hi)
+               > ./none        ./false
+           > ./none ./false
+       bad_y=bool
+         ? nd.policy.y.min
+           > {./some lo=_}
+             ? nd.policy.y.max
+               > {./some hi=_} (gt lo hi)
+               > ./none        ./false
+           > ./none ./false
+     ? (or bad_x bad_y)
+       | ./err (figma_widgets_bridge/projection_error nd.id "inverted_bounds"
+                  (str/cat_all ["Cannot project node with inverted min > max bounds: " nd.id]))
+     = k  next_key
+       bx | figma_widgets_bridge/to_widget_box nd.policy
+     ? nd.kind
+       > figma_layout/node_kind/row
+         = res
+             % i=nat 0 nk=nat k.inc acc=list[any] ./nil
+               err_opt=maybe[figma_widgets_bridge/projection_error] ./none
+             ^ {* kids=row[any] nk=nat err=maybe[figma_widgets_bridge/projection_error]}
+             ? (or err_opt.is_some (ge i nd.children.len)) (* acc.row.rev nk err_opt)
+             ? (figma_widgets_bridge/project_layout_node nd.children.at(i) nk
+                  input_token_for action_token_for input_value_for)
+               > {./err e=_}  (_ nd.children.len nk acc (./some e))
+               > {./ok pr=_}  (_ i.inc pr.next_key (list/cons[any] pr.encoded acc) ./none)
+           {* kids=_ nk1=_ eopt=_} res
+         ? eopt
+           > {./some e=_} (./err e)
+           > ./none
+             = enc | widgets_abi/encode_node_raw k bx (widgets_model/props/row) kids ./none ./none
+             | ./ok (figma_widgets_bridge/project_node_res enc nk1)
+       > figma_layout/node_kind/col
+         = res
+             % i=nat 0 nk=nat k.inc acc=list[any] ./nil
+               err_opt=maybe[figma_widgets_bridge/projection_error] ./none
+             ^ {* kids=row[any] nk=nat err=maybe[figma_widgets_bridge/projection_error]}
+             ? (or err_opt.is_some (ge i nd.children.len)) (* acc.row.rev nk err_opt)
+             ? (figma_widgets_bridge/project_layout_node nd.children.at(i) nk
+                  input_token_for action_token_for input_value_for)
+               > {./err e=_}  (_ nd.children.len nk acc (./some e))
+               > {./ok pr=_}  (_ i.inc pr.next_key (list/cons[any] pr.encoded acc) ./none)
+           {* kids=_ nk1=_ eopt=_} res
+         ? eopt
+           > {./some e=_} (./err e)
+           > ./none
+             = enc | widgets_abi/encode_node_raw k bx (widgets_model/props/col) kids ./none ./none
+             | ./ok (figma_widgets_bridge/project_node_res enc nk1)
+       > figma_layout/node_kind/text
+         = txt=str (? (gt nd.text.len 0) nd.text nd.label)
+           pr  | widgets_model/props/text txt widgets_model/text_body ./none
+           enc | widgets_abi/encode_node_raw k bx pr 0 ./none ./none
+         | ./ok (figma_widgets_bridge/project_node_res enc k.inc)
+       > figma_layout/node_kind/input
+         = ftok | (input_token_for nd.id).fall(k)
+           lbl=str (? (gt nd.label.len 0) nd.label "Message")
+           val  | input_value_for nd.id nd.text
+           pr   | widgets_model/props/input ftok lbl val ./true ./none 0 ./none
+           enc  | widgets_abi/encode_node_raw k bx pr 0 ./none ./none
+         | ./ok (figma_widgets_bridge/project_node_res enc k.inc)
+       > figma_layout/node_kind/action
+         = atok | action_token_for nd.id
+           lbl=str (? (gt nd.label.len 0) nd.label (? (gt nd.text.len 0) nd.text "Send"))
+           pr   | widgets_model/props/button lbl atok atok.is_some widgets_model/button_primary
+           enc  | widgets_abi/encode_node_raw k bx pr 0 ./none ./none
+         | ./ok (figma_widgets_bridge/project_node_res enc k.inc)
+
+   + project_or_diagnostic
+     ' Convenience wrapper that projects supported trees or emits a visible diagnostic widget.
+     \ nd=figma_layout/node next_key=nat feature_tags=row[str]
+       input_token_for={\ str ^ maybe[nat]}
+       action_token_for={\ str ^ maybe[nat]}
+       input_value_for={\ str str ^ str}
+     ^ either[figma_widgets_bridge/projection_error any]
+     = bad_feat=maybe[figma_widgets_bridge/projection_error]
+         % i=nat 0
+         ^ maybe[figma_widgets_bridge/projection_error]
+         ? (ge i feature_tags.len) ./none
+         ? (figma_widgets_bridge/check_supported_feature nd.id feature_tags.at(i))
+           > {./err e=_} (./some e)
+           > {./ok _}    (_ i.inc)
+     ? bad_feat
+       > {./some e=_} (./err e)
+       > ./none
+         < pr=_ (figma_widgets_bridge/project_layout_node nd next_key
+                   input_token_for action_token_for input_value_for)
+         | ./ok pr.encoded

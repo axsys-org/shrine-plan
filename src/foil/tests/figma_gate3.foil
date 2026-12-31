@@ -1,0 +1,321 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime/grove/views
+-* '/stdlib/runtime/goo/model
+-* '/tests/testing
+-* '/clim/native
+-* '/clim/geometry
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+-* '/clim/figma/provenance
+-* '/clim/figma/widgets_bridge
+-* '/clim/figma/canvas
+
+ ' Gate 3 Acceptance Tests (Rev 3 §5):
+ ' 1. @pane & #select port round-trip, list/follow provenance navigation & explicit
+ '    body rejection, and dual-occurrence transient state isolation (shared template,
+ '    distinct drafts & focus per OccurrenceId).
+ ' 2. Context-checked QuickFixes: valid fixes eliminate structural diagnostics; fixes
+ '    that would violate enclosing context (e.g. Scroll in Hug) are suppressed.
+ ' 3. Finite artboard & direct-manipulation Metal canvas: zoom transform isolation,
+ '    narrowest supported viewport (320pt), keyboard overlap, and 2x text scaling.
+ ' 4. widgets_abi v2 projection parity (authored gap/pad/order/asymmetric Fill minima)
+ '    and visible explicit failure on unsupported backend features.
+
+ + figma_gate3_tests
+   + lines
+     \ ls=row[str]
+     ^ str
+     | str/join (str/from_atom 10) ls
+
+   + missing
+     \ p=path
+     ^ maybe[myth]
+     ./none
+
+   ' --- Test 1: @pane Preservation, list/follow Provenance & Dual-Occurrence Isolation ---
+
+   + test_pane_provenance_and_dual_occurrence
+     \ ignored=unit
+     ^ row[testing/check]
+     = pane_hdr=row[str]
+         [ "#import text=lib/grove/types/text"
+           "#import content=sys/content"
+           ""
+           "item ="
+           "  @role"
+           "  content: text"
+           "" ]
+       pane_body=row[str]
+         [ "board ="
+           "  @pane"
+           "  #on ; ;/item"
+           "  #for ; /sys/slot/board_pane"
+           "  #port ; /sel/item"
+           "  b => row(id = ""pane_root"", layout_v = 1, w = ""fill:1"", h = ""fill:1"", gap = 12) {"
+           "    text(""Header"", id = ""pane_hdr"", w = ""fixed:180"", h = ""fixed:28"")"
+           "  }" ]
+       pane_src | figma_gate3_tests/lines (pane_hdr.weld pane_body)
+       c0 | grove/parse pane_src
+       v0_res=either[grove/error goo/view]
+         ? c0
+           > {./err e=_} (./err e)
+           > {./ok doc=_}
+             | grove_views/compile '/demo doc figma_gate3_tests/missing ./nil
+                 (goo/html_types '/lib/grove/types) "board"
+       pane_rt_diag=str
+         ? v0_res
+           > {./err e=_}
+             ? e
+               > {grove/error/parser _} "v0:parse-err"
+               > {grove/error/syntax _ m=_} (str/cat_all ["v0:" m])
+           > {./ok v0=_}
+             = v1      | (figma_source/set_gap v0 "pane_root" 24).fall(v0)
+               emitted | figma_source/emit_view_decl "board" ";/item" "/sys/slot/board_pane" v1
+               full    | str/cat_all
+                           [(figma_gate3_tests/lines pane_hdr)
+                            (str/from_atom 10) emitted (str/from_atom 10)]
+             ? (grove/parse full)
+               > {./err _} (str/cat_all ["reparse:" emitted])
+               > {./ok d2=_}
+                 ? (grove_views/compile '/demo d2 figma_gate3_tests/missing ./nil
+                      (goo/html_types '/lib/grove/types) "board")
+                   > {./err e2=_}
+                     ? e2
+                       > {grove/error/parser _} "vc:parse-err"
+                       > {grove/error/syntax _ m=_} (str/cat_all ["vc:" m " :: " emitted])
+                   > {./ok vc=_}
+                     = has_port | vc.ports.any(\ p=path equal[path](p '/sel/item))
+                       root_nd=goo/node
+                         ? (and vc.is_pane (and (equal vc.children.head.constructor "pane") (not vc.children.head.children.is_nil)))
+                           vc.children.head.children.head
+                         vc.children.head
+                       gap_ok   | eq (figma_source/lower_policy root_nd).gap 24
+                     ? (and vc.is_pane (and has_port gap_ok)) "ok"
+                     | str/cat_all ["check:pane=" vc.is_pane.show ",port=" has_port.show ",gap=" (figma_source/lower_policy root_nd).gap.show]
+       ' list / follow provenance & explicit body rejection
+       reg | [(figma_provenance/slot_def_entry '/sys/slot/chat_entry "/gov/chat/entry" "entry_root")
+              (figma_provenance/slot_def_entry '/sys/slot/chat_detail "/gov/chat/detail" "detail_root")]
+       occ_list | figma_runtime/occurrence_id "live" "live/feed" "m0" "row_0"
+       prov_list | figma_provenance/row_provenance occ_list (figma_provenance/occ_kind/pane_list)
+                     "/gov/chat/workspace" "feed_list" '/sys/slot/chat_entry "m0"
+       tgt_list  | figma_provenance/resolve_row_edit_target prov_list reg
+       nav_list_ok=bool
+         ? tgt_list
+           > {figma_provenance/edit_target/navigate_to_def def_id=_ node_id=_ via_slot=_}
+             | and (equal def_id "/gov/chat/entry") (equal node_id "entry_root")
+           > {figma_provenance/edit_target/direct_node _} ./false
+           > {figma_provenance/edit_target/rejected _}    ./false
+       prov_rep | figma_provenance/row_provenance occ_list (figma_provenance/occ_kind/bounded_repeat)
+                    "/gov/chat/workspace" "rep_0" '/sys/slot/chat_entry "m0"
+       rep_is_direct=bool
+         ? (figma_provenance/resolve_row_edit_target prov_rep reg)
+           > {figma_provenance/edit_target/direct_node _} ./true
+           > {figma_provenance/edit_target/navigate_to_def _ _ _} ./false
+           > {figma_provenance/edit_target/rejected _} ./false
+       list_nd   | goo/node rex/zero_span "list" ./nil ./nil
+       follow_nd | goo/node rex/zero_span "follow" ./nil ./nil
+       repeat_nd | goo/node rex/zero_span "repeat" ./nil ./nil
+       ' Dual-occurrence transient state isolation (two rows sharing ONE template & node_id!)
+       occ_m0 | figma_runtime/occurrence_id "live" "live/feed" "m0" "msg_input"
+       occ_m1 | figma_runtime/occurrence_id "live" "live/feed" "m1" "msg_input"
+       os0 | figma_provenance/empty_occ_store
+       os1 | figma_provenance/occ_set_draft os0 occ_m0 "Draft for row 0"
+       os2 | figma_provenance/occ_focus os1 occ_m0
+       os3 | figma_provenance/occ_set_draft os2 occ_m1 "Draft for row 1"
+     [(testing/text "Cold @pane round-trip preserved @pane, #port, and gap=24" "ok" pane_rt_diag)
+      (testing/true "Editing a list row navigates to slot-selected item definition" nav_list_ok)
+      (testing/true "Bounded repeat stays distinct from list (direct authoring target)" rep_is_direct)
+      (testing/true "Explicit body injection rejected on list" (figma_provenance/reject_body_in_list_or_follow list_nd).is_err)
+      (testing/true "Explicit body injection rejected on follow" (figma_provenance/reject_body_in_list_or_follow follow_nd).is_err)
+      (testing/true "Explicit body allowed on bounded repeat" (figma_provenance/reject_body_in_list_or_follow repeat_nd).is_ok)
+      (testing/text "Occurrence m0 kept its independent draft" "Draft for row 0" (figma_provenance/occ_get_draft os3 occ_m0 ""))
+      (testing/text "Occurrence m1 kept its independent draft" "Draft for row 1" (figma_provenance/occ_get_draft os3 occ_m1 ""))
+      (testing/true "Focus remained strictly on m0" (figma_provenance/occ_is_focused os3 occ_m0))
+      (testing/false "Focus did not bleed to sibling occurrence m1" (figma_provenance/occ_is_focused os3 occ_m1))]
+
+   ' --- Test 2: Context-Checked Diagnostics & Quick-Fixes ---
+
+   + test_context_checked_quick_fixes
+     \ ignored=unit
+     ^ row[testing/check]
+     = exp (figma_layout/origin/explicit)
+       ' 1. Fill child inside Hug row (no avail_w) -> E_FILL_IN_HUG structural diag
+       bad_child | figma_layout/node "ch_fill" (figma_layout/node_kind/input) "Msg" "" '/sys/content
+                     row[nat]/empty
+                     (figma_layout/make_policy 1 (figma_layout/axis_fill 1 exp) (figma_layout/axis_fixed 40 exp)
+                        figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                     1 row[figma_layout/node]/empty
+       bad_row   | figma_layout/node "hug_parent" (figma_layout/node_kind/row) "" "" row[iota]/empty
+                     row[nat]/empty
+                     (figma_layout/make_policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_hug exp)
+                        figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                     1 [bad_child]
+       r0    | figma_layout/place_tree bad_row 1 ./none ./none figma_layout/default_measurer figma_layout/empty_cache
+       st0   | figma_provenance/count_structural_diags r0.diags
+       d_fih | r0.diags.at(0)
+       fixes | figma_provenance/suggest_context_checked_fixes bad_row ./none ./none figma_layout/default_measurer d_fih
+       fixed_tree | ? (gt fixes.len 0) (figma_provenance/apply_quick_fix_to_tree bad_row fixes.at(0).kind) bad_row
+       r1    | figma_layout/place_tree fixed_tree 1 ./none ./none figma_layout/default_measurer figma_layout/empty_cache
+       st1   | figma_provenance/count_structural_diags r1.diags
+       ' 2. Overflow on a Hug node suppresses enable_scroll (would create unbounded scroll!)
+       hug_only_child | figma_layout/node "ch_fixed" (figma_layout/node_kind/input) "Msg" "" '/sys/content
+                          row[nat]/empty
+                          (figma_layout/make_policy 1 (figma_layout/axis_fixed 220 exp) (figma_layout/axis_fixed 40 exp)
+                             figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                          1 row[figma_layout/node]/empty
+       hug_only_row   | figma_layout/node "hug_parent" (figma_layout/node_kind/row) "" "" row[iota]/empty
+                          row[nat]/empty
+                          (figma_layout/make_policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_hug exp)
+                             figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                          1 [hug_only_child]
+       ov_diag_hug | figma_layout/diag (figma_layout/diag_code/e_overflow_fixed)
+                       (figma_layout/diag_class/viewport_overflow) "hug_parent" "x" "Overflow" ["hug_parent"]
+       fixes_hug   | figma_provenance/suggest_context_checked_fixes hug_only_row ./none ./none figma_layout/default_measurer ov_diag_hug
+       offered_scroll_on_hug=bool
+         | fixes_hug.any
+             \ qf=figma_provenance/quick_fix
+             ? qf.kind
+               > {figma_provenance/quick_fix_kind/enable_scroll _ _} ./true
+               > {figma_provenance/quick_fix_kind/set_axis_hug _ _} ./false
+               > {figma_provenance/quick_fix_kind/set_axis_fixed _ _ _} ./false
+               > {figma_provenance/quick_fix_kind/clamp_inverted_bounds _ _} ./false
+     [(testing/true  "Fill-in-Hug emitted structural diagnostic" (gt st0 0))
+      (testing/true  "Context-checked quick-fix engine offered >= 1 verified fix" (gt fixes.len 0))
+      (testing/nat   "Applying offered quick-fix reduced structural diagnostics to 0" 0 st1)
+      (testing/false "Unbounded enable_scroll suppressed on Hug container" offered_scroll_on_hug)]
+
+   ' --- Test 3: Finite Artboard, Zoom Isolation, Narrow Viewport (320pt), Keyboard & 2x Text Scaling ---
+
+   + test_canvas_narrow_viewport_keyboard_and_text_scale
+     \ ignored=unit
+     ^ row[testing/check]
+     = vp0 | figma_canvas/initial_state 1280 720
+       ' Zoom changes ONLY viewing transform, NEVER mutating artboard layout
+       vp_z | figma_canvas/set_zoom vp0 150
+       ' Resize artboard to narrowest supported viewport (320pt)
+       vp_320 | figma_canvas/resize_artboard vp0 320 568
+       ' Docked keyboard overlap (852 - 320 = 532 usable height)
+       fol_kb | figma_canvas/layout_figma_with_fonts vp_320 320 532 ./none
+       ' 2x text scaling test via doubled-metrics measurer on a composer row
+       exp (figma_layout/origin/explicit)
+       m_1x | figma_layout/default_measurer
+       m_2x | figma_layout/measurer 2
+                (\ nd=figma_layout/node (m_1x..natural_w(nd)).run(\ w=nat mul(w 2)))
+                (\ nd=figma_layout/node (m_1x..natural_h(nd)).run(\ h=nat mul(h 2)))
+                (\ nd=figma_layout/node aw=maybe[nat] ah=maybe[nat]
+                 = s | m_1x..measure_at(nd aw ah)
+                 | figma_layout/size2d (mul s.w 2) (mul s.h 2))
+       lbl_nd | figma_layout/node "t_lbl" (figma_layout/node_kind/text) "" "Hello World" row[iota]/empty row[nat]/empty
+                  (figma_layout/make_policy 1 (figma_layout/axis_hug exp) (figma_layout/axis_hug exp)
+                     figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                  1 row[figma_layout/node]/empty
+       r_1x | figma_layout/place_tree lbl_nd 1 (./some 320) ./none m_1x figma_layout/empty_cache
+       r_2x | figma_layout/place_tree lbl_nd 1 (./some 320) ./none m_2x figma_layout/empty_cache
+     [(testing/nat  "Zoom 150% scales viewing width 100 -> 150" 150 (figma_canvas/world_to_screen_w vp_z 100))
+      (testing/nat  "Zoom 150% does NOT mutate reflected artboard layout width (stays 640)" 640 vp_z.rt.reflect_mount.placed.w)
+      (testing/nat  "Resizing artboard to narrowest viewport (320pt) updates layout to 320" 320 vp_320.rt.reflect_mount.placed.w)
+      (testing/nat  "Keyboard-shrunk Metal canvas renders cleanly at height 532" 532 fol_kb.total_h)
+      (testing/true "Keyboard-shrunk Metal canvas preserves interactive hit regions" (gt fol_kb.hits.len 0))
+      (testing/true "2x text scaling doubles measured text height cleanly" (gt r_2x.placed.h r_1x.placed.h))
+      (testing/nat  "2x text scaling produces 0 structural diagnostics" 0 (figma_provenance/count_structural_diags r_2x.diags))]
+
+   ' --- Test 4: widgets_abi v2 Projection Parity & Visible Unsupported-Feature Failure ---
+
+   + test_widgets_abi_projection_and_failures
+     \ ignored=unit
+     ^ row[testing/check]
+     = exp (figma_layout/origin/explicit)
+       ' Authored composer: gap=20, pad=10 14 10 14, h=fixed:84, Send LEFT of Input
+       btn_nd | figma_layout/node "n_send" (figma_layout/node_kind/action) "Send" "Send" row[iota]/empty [0]
+                  (figma_layout/make_policy 1 (figma_layout/axis_fixed 64 exp) (figma_layout/axis_fixed 36 exp)
+                     figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                  1 row[figma_layout/node]/empty
+       in_nd  | figma_layout/node "n_msg" (figma_layout/node_kind/input) "Message" "" '/sys/content [1]
+                  (figma_layout/make_policy 1 (figma_layout/axis_fill 1 exp) (figma_layout/axis_fixed 40 exp)
+                     figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                  1 row[figma_layout/node]/empty
+       comp   | figma_layout/node "n_row" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty
+                  (figma_layout/make_policy 1 (figma_layout/axis_fill 1 exp) (figma_layout/axis_fixed 84 exp)
+                     (figma_layout/insets 10 14 10 14 exp) 20 exp (figma_layout/align/center) exp)
+                  1 [btn_nd in_nd]
+       proj_r | figma_widgets_bridge/project_layout_node comp 100
+                  (\ id=str (./some 7)) (\ id=str (./some 9)) (\ id=str d=str d)
+       proj_ok=bool
+         ? proj_r
+           > {./err _} ./false
+           > {./ok pr=_}
+             = root pr.encoded
+               bx   | clim_native/raw_at root 1
+               gap  | clim_native/raw_nat bx 3
+               y_ax | clim_native/raw_at bx 1
+               y_sz | clim_native/raw_at y_ax 0
+               y_tg | clim_native/raw_nat y_sz 0
+               y_px | clim_native/raw_nat y_sz 1
+               ch0  | widgets_abi/node_child_at root 0
+               ch1  | widgets_abi/node_child_at root 1
+               p0_t | clim_native/raw_nat (clim_native/raw_at ch0 2) 0
+               p1_t | clim_native/raw_nat (clim_native/raw_at ch1 2) 0
+               ' props tags in abi.foil: button = 4, input = 5; size fixed tag = 1
+             | and (eq gap 20)
+                 (and (eq y_tg 1)
+                   (and (eq y_px 84)
+                     (and (eq p0_t 4) (eq p1_t 5))))
+       ' Asymmetric Fill minima (300, [1:1], [100, 0]) -> ABI preserves min=[100] & Metal solves 150/150
+       ax100 | figma_layout/axis_spec (figma_layout/size_kind/fill 1) (./some 100) ./none exp
+       ax0   | figma_layout/axis_spec (figma_layout/size_kind/fill 1) ./none ./none exp
+       f1    | figma_layout/node "f1" (figma_layout/node_kind/input) "" "" '/sys/content [0]
+                 (figma_layout/make_policy 1 ax100 (figma_layout/axis_fixed 40 exp) figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                 1 row[figma_layout/node]/empty
+       f2    | figma_layout/node "f2" (figma_layout/node_kind/input) "" "" '/sys/content [1]
+                 (figma_layout/make_policy 1 ax0 (figma_layout/axis_fixed 40 exp) figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                 1 row[figma_layout/node]/empty
+       arow  | figma_layout/node "ar" (figma_layout/node_kind/row) "" "" row[iota]/empty row[nat]/empty
+                 (figma_layout/make_policy 1 (figma_layout/axis_fixed 300 exp) (figma_layout/axis_fixed 40 exp)
+                    figma_layout/insets_zero 0 exp (figma_layout/align/start) exp)
+                 1 [f1 f2]
+       m_res | figma_layout/place_tree arow 1 (./some 300) (./some 40) figma_layout/default_measurer figma_layout/empty_cache
+       w_res | figma_widgets_bridge/project_layout_node arow 200
+                 (\ id=str (./some 1)) (\ id=str ./none) (\ id=str d=str d)
+       abi_min_ok=bool
+         ? w_res
+           > {./err _} ./false
+           > {./ok pr=_}
+             = c0    | widgets_abi/node_child_at pr.encoded 0
+               c0_x  | clim_native/raw_at (clim_native/raw_at c0 1) 0
+               c0_mn | clim_native/raw_at c0_x 1
+             | eq (clim_native/raw_nat c0_mn 0) 100
+       ' Unsupported backend features MUST fail visibly (never silently drop!)
+       bad_free | figma_widgets_bridge/project_or_diagnostic comp 300 ["free"]
+                    (\ id=str ./none) (\ id=str ./none) (\ id=str d=str d)
+       bad_ov   | figma_widgets_bridge/project_or_diagnostic comp 300 ["overlay"]
+                    (\ id=str ./none) (\ id=str ./none) (\ id=str d=str d)
+       bad_wrap | figma_widgets_bridge/project_or_diagnostic comp 300 ["wrap"]
+                    (\ id=str ./none) (\ id=str ./none) (\ id=str d=str d)
+       diag_banner_tag=nat
+         ? bad_free
+           > {./ok _} 0
+           > {./err e=_}
+             = bn | figma_widgets_bridge/encode_diagnostic_banner 999 e
+             | clim_native/raw_nat (clim_native/raw_at bn 2) 0
+     [(testing/true "Authored composer projected to widgets_abi v2 with gap=20, h=fixed(84), [Send, Input] order" proj_ok)
+      (testing/nat  "Metal asymmetric Fill minima f1 == 150" 150
+        ((figma_layout/find_placed m_res.placed "f1").run(\ p=figma_layout/placed_node p.w).fall(0)))
+      (testing/nat  "Metal asymmetric Fill minima f2 == 150" 150
+        ((figma_layout/find_placed m_res.placed "f2").run(\ p=figma_layout/placed_node p.w).fall(0)))
+      (testing/true "widgets_abi v2 preserved exact min=100 for UIKit water-filling parity" abi_min_ok)
+      (testing/true "Unsupported feature 'free' fails visibly before projection" bad_free.is_err)
+      (testing/true "Unsupported feature 'overlay' fails visibly before projection" bad_ov.is_err)
+      (testing/true "Unsupported feature 'wrap' fails visibly before projection" bad_wrap.is_err)
+      (testing/nat  "Diagnostic fallback banner encodes widgets_model/props/diagnostic (tag 11)" 11 diag_banner_tag)]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "figma Gate 3: @pane round-trip, list/follow provenance & dual-occurrence isolation" figma_gate3_tests/test_pane_provenance_and_dual_occurrence)
+    (testing/case "figma Gate 3: context-checked diagnostics & quick-fixes" figma_gate3_tests/test_context_checked_quick_fixes)
+    (testing/case "figma Gate 3: finite artboard, zoom isolation, 320pt viewport, keyboard & 2x text" figma_gate3_tests/test_canvas_narrow_viewport_keyboard_and_text_scale)
+    (testing/case "figma Gate 3: widgets_abi v2 projection parity & visible unsupported failures" figma_gate3_tests/test_widgets_abi_projection_and_failures)]

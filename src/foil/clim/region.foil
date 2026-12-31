@@ -1,0 +1,341 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+
+ ' CLIM Flow Regions & Translation Validity Certificates (doc/clim.md §5).
+ ' Pure geometric span oracle (GPU-free). Rectangular flow is the degenerate
+ ' case returning a single span [0, width] with unbounded translation validity.
+
+ + clim_region
+   + span
+     @ start=geom/scalar end=geom/scalar
+
+   + position_domain
+     ' Conservative longitudinal domain within which a region observation or
+     ' fitted block remains valid under translation (doc/clim.md §5.3).
+     & clim_region/position_domain/all clim_region/position_domain/interval
+       clim_region/position_domain/singleton clim_region/position_domain/empty
+     + all
+       @
+     + interval
+       @ lo=geom/scalar hi=geom/scalar
+     + singleton
+       @ pos=geom/scalar
+     + empty
+       @
+
+   + span_obs
+     @ spans=row[clim_region/span] validity=clim_region/position_domain
+
+   + next_obs
+     @ pos=maybe[geom/scalar] validity=clim_region/position_domain
+
+   + region
+     @ id=str version=nat
+       spans_fn={\ geom/scalar geom/scalar ^ clim_region/span_obs}
+       next_fn={\ geom/scalar geom/scalar ^ clim_region/next_obs}
+
+   + span_width
+     \ s=clim_region/span
+     ^ geom/scalar
+     ? (geom/le s.end s.start) geom/zero
+     | geom/sub s.end s.start
+
+   + domain_shift
+     ' Compute D - delta (translate validity domain back to block origin).
+     \ dom=clim_region/position_domain delta=geom/scalar
+     ^ clim_region/position_domain
+     ? dom
+       > ./all (clim_region/position_domain/all)
+       > ./empty (clim_region/position_domain/empty)
+       > {./singleton p=_}
+         | clim_region/position_domain/singleton (geom/sub p delta)
+       > {./interval lo=_ hi=_}
+         | clim_region/position_domain/interval (geom/sub lo delta) (geom/sub hi delta)
+
+   + domain_intersect
+     ' Sound intersection of two translation-validity domains.
+     \ a=clim_region/position_domain b=clim_region/position_domain
+     ^ clim_region/position_domain
+     ? a
+       > ./all b
+       > ./empty (clim_region/position_domain/empty)
+       > {./singleton p=_}
+         ? (clim_region/domain_contains b p) a
+         | clim_region/position_domain/empty
+       > {./interval alo=_ ahi=_}
+         ? b
+           > ./all a
+           > ./empty (clim_region/position_domain/empty)
+           > {./singleton p=_}
+             ? (clim_region/domain_contains a p) b
+             | clim_region/position_domain/empty
+           > {./interval blo=_ bhi=_}
+             = lo | geom/max alo blo
+               hi | geom/min ahi bhi
+             ? (geom/lt hi lo) (clim_region/position_domain/empty)
+             ? (geom/eq_scalar lo hi) (clim_region/position_domain/singleton lo)
+             | clim_region/position_domain/interval lo hi
+
+   + domain_contains
+     \ dom=clim_region/position_domain pos=geom/scalar
+     ^ bool
+     ? dom
+       > ./all ./true
+       > ./empty ./false
+       > {./singleton p=_} (geom/eq_scalar p pos)
+       > {./interval lo=_ hi=_} (and (geom/le lo pos) (geom/le pos hi))
+
+   + query_spans
+     \ reg=clim_region/region pos=geom/scalar ext=geom/scalar
+     ^ clim_region/span_obs
+     = fn reg.spans_fn
+     | fn pos ext
+
+   + query_next
+     \ reg=clim_region/region pos=geom/scalar ext=geom/scalar
+     ^ clim_region/next_obs
+     = fn reg.next_fn
+     | fn pos ext
+
+   + rect
+     ' Unbounded rectangular vertical flow region [0, width].
+     \ id=str width=geom/scalar
+     ^ clim_region/region
+     = sp_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/span_obs
+         ? (geom/le width geom/zero)
+           | clim_region/span_obs row[clim_region/span]/empty (clim_region/position_domain/all)
+         | clim_region/span_obs [(clim_region/span geom/zero width)]
+             (clim_region/position_domain/all)
+       nx_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/next_obs
+         = step | geom/max ext geom/one
+         | clim_region/next_obs (./some (geom/add pos step))
+             (clim_region/position_domain/all)
+     | clim_region/region id 1 sp_fn nx_fn
+
+   + bounded_rect
+     ' Bounded rectangular vertical flow region [0, width] x [0, max_h].
+     \ id=str width=geom/scalar max_h=geom/scalar
+     ^ clim_region/region
+     = sp_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/span_obs
+         ? (or (geom/le width geom/zero) (geom/le max_h geom/zero))
+           | clim_region/span_obs row[clim_region/span]/empty (clim_region/position_domain/all)
+         = end_y | geom/add pos ext
+         ? (or (geom/lt pos geom/zero) (geom/gt end_y max_h))
+           | clim_region/span_obs row[clim_region/span]/empty
+               (clim_region/position_domain/singleton pos)
+         = hi_ok | geom/sub max_h ext
+         | clim_region/span_obs [(clim_region/span geom/zero width)]
+             (clim_region/position_domain/interval geom/zero hi_ok)
+       nx_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/next_obs
+         = step | geom/max ext geom/one
+           nxt  | geom/add pos step
+         ? (geom/ge nxt max_h)
+           | clim_region/next_obs ./none (clim_region/position_domain/singleton pos)
+         = hi_ok | geom/sub max_h step
+         | clim_region/next_obs (./some nxt)
+             (clim_region/position_domain/interval geom/zero hi_ok)
+     | clim_region/region id 1 sp_fn nx_fn
+
+   ' ---- M5 Non-Rectangular Flow Regions (doc/clim.md §5) ----
+
+   + subtract_interval
+     ' Subtract an excluded horizontal interval [ex_lo, ex_hi] from ordered spans,
+     ' splitting straddling spans into multiple disjoint spans.
+     \ spans=row[clim_region/span] ex_lo=geom/scalar ex_hi=geom/scalar
+     ^ row[clim_region/span]
+     ? (geom/le ex_hi ex_lo) spans
+     % i=nat 0 acc=list[clim_region/span] ./nil
+     ^ row[clim_region/span]
+     ? (ge i spans.len) acc.row.rev
+     = sp spans.at(i)
+     ? (or (geom/le ex_hi sp.start) (geom/ge ex_lo sp.end))
+       | _ i.inc (list/cons[clim_region/span] sp acc)
+     = a1=list[clim_region/span]
+         ? (geom/gt ex_lo sp.start)
+           | list/cons[clim_region/span] (clim_region/span sp.start ex_lo) acc
+         acc
+       a2=list[clim_region/span]
+         ? (geom/lt ex_hi sp.end)
+           | list/cons[clim_region/span] (clim_region/span ex_hi sp.end) a1
+         a1
+     | _ i.inc a2
+
+   + intersect_span_rows
+     \ a=row[clim_region/span] b=row[clim_region/span]
+     ^ row[clim_region/span]
+     % i=nat 0 acc=list[clim_region/span] ./nil
+     ^ row[clim_region/span]
+     ? (ge i a.len) acc.row.rev
+     = sa a.at(i)
+       next_acc=list[clim_region/span]
+         % j=nat 0 out=list[clim_region/span] acc
+         ^ list[clim_region/span]
+         ? (ge j b.len) out
+         = sb b.at(j)
+           lo | geom/max sa.start sb.start
+           hi | geom/min sa.end sb.end
+         ? (geom/lt lo hi)
+           | _ j.inc (list/cons[clim_region/span] (clim_region/span lo hi) out)
+         | _ j.inc out
+     | _ i.inc next_acc
+
+   + subtract_exclusions
+     ' Wrap any flow region with explicit rectangular exclusions, producing multiple
+     ' disjoint spans around cutouts and sound piecewise translation validity.
+     \ id=str base=clim_region/region exclusions=row[geom/rect]
+     ^ clim_region/region
+     = sp_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/span_obs
+         = b_obs | clim_region/query_spans base pos ext
+           end_y | geom/add pos ext
+         = {* rem_sp=_ dom=_}
+             % i=nat 0 sps=row[clim_region/span] b_obs.spans
+               d=clim_region/position_domain b_obs.validity
+             ^ {* row[clim_region/span] clim_region/position_domain}
+             ? (ge i exclusions.len) (* sps d)
+             = ex exclusions.at(i)
+             ? ex
+               > ./empty (_ i.inc sps d)
+               > {./box x0=_ y0=_ x1=_ y1=_}
+                 ? (geom/le y1 pos)
+                   ' Exclusion lies strictly above [pos, end_y): valid for y >= y1
+                   = d1 | clim_region/domain_intersect d
+                            (clim_region/position_domain/interval y1 (geom/int 1000000000))
+                   | _ i.inc sps d1
+                 ? (geom/ge y0 end_y)
+                   ' Exclusion lies strictly below [pos, end_y): valid for y <= y0 - ext
+                   = d1 | clim_region/domain_intersect d
+                            (clim_region/position_domain/interval (geom/neg_int 1000000000) (geom/sub y0 ext))
+                   | _ i.inc sps d1
+                 ' Exclusion overlaps [pos, end_y): subtract [x0, x1] from available spans
+                 = sps1 | clim_region/subtract_interval sps x0 x1
+                   d_ex=clim_region/position_domain
+                     ? (and (geom/ge pos y0) (geom/le end_y y1))
+                       | clim_region/position_domain/interval y0 (geom/sub y1 ext)
+                     | clim_region/position_domain/singleton pos
+                   d1   | clim_region/domain_intersect d d_ex
+                 | _ i.inc sps1 d1
+         | clim_region/span_obs rem_sp dom
+       nx_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/next_obs
+         = b_nx | clim_region/query_next base pos ext
+           step | geom/max ext geom/one
+           def_y | geom/add pos step
+           ' If an exclusion covers pos, allow jumping straight to its bottom edge y1 > pos
+           jump_y=maybe[geom/scalar]
+             % i=nat 0 best=maybe[geom/scalar] ./none
+             ^ maybe[geom/scalar]
+             ? (ge i exclusions.len) best
+             ? exclusions.at(i)
+               > ./empty (_ i.inc best)
+               > {./box _ y0=_ _ y1=_}
+                 ? (and (geom/le y0 pos) (geom/gt y1 pos))
+                   = nb=maybe[geom/scalar]
+                       ? best
+                         > ./none (./some y1)
+                         > {./some bv=_} (./some (geom/min bv y1))
+                   | _ i.inc nb
+                 | _ i.inc best
+         ? jump_y
+           > {./some jy=_}
+             | clim_region/next_obs (./some (geom/min def_y jy))
+                 (clim_region/position_domain/singleton pos)
+           > ./none b_nx
+     | clim_region/region id base.version.inc sp_fn nx_fn
+
+   + band_spec
+     ' One longitudinal band [ymin, ymax) (or open tail when open_end=true) with
+     ' arbitrary primary-axis spans (supports variable-width & L-shaped regions).
+     @ ymin=geom/scalar ymax=geom/scalar open_end=bool spans=row[clim_region/span]
+
+   + piecewise_bands
+     ' Variable-width piecewise flow region with sound interval translation validity.
+     \ id=str bands=row[clim_region/band_spec]
+     ^ clim_region/region
+     = sp_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/span_obs
+         = end_y | geom/add pos ext
+         % i=nat 0
+         ^ clim_region/span_obs
+         ? (ge i bands.len)
+           | clim_region/span_obs row[clim_region/span]/empty (clim_region/position_domain/singleton pos)
+         = b bands.at(i)
+           in_start | and (geom/ge pos b.ymin) (or b.open_end (geom/lt pos b.ymax))
+         ? (not in_start) (_ i.inc)
+         ? (or b.open_end (geom/le end_y b.ymax))
+           = dom=clim_region/position_domain
+               ? b.open_end (clim_region/position_domain/interval b.ymin (geom/int 1000000000))
+               | clim_region/position_domain/interval b.ymin (geom/sub b.ymax ext)
+           | clim_region/span_obs b.spans dom
+         ' Straddles into next band(s): intersect spans across overlapped bands conservatively
+         = sps=row[clim_region/span]
+             % j=nat i.inc acc=row[clim_region/span] b.spans
+             ^ row[clim_region/span]
+             ? (ge j bands.len) acc
+             = bj bands.at(j)
+             ? (geom/ge bj.ymin end_y) acc
+             | _ j.inc (clim_region/intersect_span_rows acc bj.spans)
+         | clim_region/span_obs sps (clim_region/position_domain/singleton pos)
+       nx_fn
+         \ pos=geom/scalar ext=geom/scalar
+         ^ clim_region/next_obs
+         = step  | geom/max ext geom/one
+           cand  | geom/add pos step
+         % i=nat 0
+         ^ clim_region/next_obs
+         ? (ge i bands.len) (clim_region/next_obs ./none (clim_region/position_domain/singleton pos))
+         = b bands.at(i)
+           in_b | and (geom/ge pos b.ymin) (or b.open_end (geom/lt pos b.ymax))
+         ? (not in_b) (_ i.inc)
+         ? (or b.open_end (geom/le cand b.ymax))
+           | clim_region/next_obs (./some cand) (clim_region/position_domain/singleton pos)
+         ? (lt i.inc bands.len)
+           | clim_region/next_obs (./some b.ymax) (clim_region/position_domain/singleton pos)
+         | clim_region/next_obs ./none (clim_region/position_domain/singleton pos)
+     | clim_region/region id 1 sp_fn nx_fn
+
+   + vilna_folio_regions
+     ' Authentic Vilna Talmud folio regions sharing one surface (doc/clim.md M5):
+     ' - center: Mishnah & Gemara central column [mx_in, mx_in + mid_in_w]
+     ' - left (Tosafot): L-shaped band — narrow alongside Mishnah, widening to
+     '   left half of the folio below center_end_y!
+     ' - right (Rashi): mirror L-shaped band — narrow alongside Mishnah, widening
+     '   to right half of the folio below center_end_y!
+     \ avail_w=nat pad_x=nat side_w=nat mid_w=nat center_end_y=nat
+     ^ {* center=clim_region/region left=clim_region/region right=clim_region/region}
+     = lx       pad_x
+       mx       | add lx side_w
+       rx       | add mx mid_w
+       half_x   | div avail_w 2
+       l_x0     | add lx 6
+       l_w_top  | if (gt side_w 16) (sub side_w 16) 100
+       l_x1_top | add l_x0 l_w_top
+       l_x1_bot | if (gt half_x 8) (sub half_x 8) l_x1_top
+       r_x0_top | add rx 10
+       r_w_top  | if (gt side_w 16) (sub side_w 16) 100
+       r_x1     | add r_x0_top r_w_top
+       r_x0_bot | add half_x 8
+       m_x0     | add mx 10
+       m_x1     | add m_x0 (if (gt mid_w 20) (sub mid_w 20) 160)
+       cy_s     | geom/int center_end_y
+       c_band   | clim_region/band_spec geom/zero cy_s ./true [(clim_region/span (geom/int m_x0) (geom/int m_x1))]
+       l_top    | clim_region/band_spec geom/zero cy_s ./false [(clim_region/span (geom/int l_x0) (geom/int l_x1_top))]
+       l_bot    | clim_region/band_spec cy_s cy_s ./true [(clim_region/span (geom/int l_x0) (geom/int l_x1_bot))]
+       r_top    | clim_region/band_spec geom/zero cy_s ./false [(clim_region/span (geom/int r_x0_top) (geom/int r_x1))]
+       r_bot    | clim_region/band_spec cy_s cy_s ./true [(clim_region/span (geom/int r_x0_bot) (geom/int r_x1))]
+       c_reg    | clim_region/piecewise_bands "vilna:center" [c_band]
+       l_reg    | clim_region/piecewise_bands "vilna:left" [l_top l_bot]
+       r_reg    | clim_region/piecewise_bands "vilna:right" [r_top r_bot]
+     (* c_reg l_reg r_reg)

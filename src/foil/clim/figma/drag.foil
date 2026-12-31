@@ -1,0 +1,495 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/geometry
+-* '/clim/figma/layout
+-* '/clim/figma/source
+-* '/clim/figma/self_doc
+-* '/clim/figma/runtime
+
+ ' Unified Direct Manipulation Engine for Metacircular Figma:
+ ' - Single Idle -> Armed -> Dragging -> Commit | Cancel gesture lifecycle.
+ ' - Pointer-down captures full immutable snapshot (target, grab offset, bounds,
+ '   parent/index, document revision, artboard screen transform, frozen placed tree).
+ ' - All transforms are computed from captured initial state + current pointer
+ '   (zero drift, zero cumulative rounding, returning to start restores original).
+ ' - Anti-oscillation auto-layout reorder/reparent compares against captured sibling
+ '   geometry with hysteresis; rejects self/descendant & cross-definition cycles.
+
+ + figma_drag
+   ' --- Gesture Lifecycle & Vocabulary ADTs ---
+
+   + phase
+     & figma_drag/phase/armed
+       figma_drag/phase/dragging
+     + armed
+       @
+     + dragging
+       @
+
+   + kind
+     & figma_drag/kind/pan_canvas
+       figma_drag/kind/marquee_select
+       figma_drag/kind/move_artboard
+       figma_drag/kind/reorder_reparent
+       figma_drag/kind/layer_drag
+       figma_drag/kind/resize_edge
+       figma_drag/kind/resize_corner
+       figma_drag/kind/resize_divider
+       figma_drag/kind/scrub_prop
+       figma_drag/kind/adjust_gap
+       figma_drag/kind/adjust_pad
+       figma_drag/kind/scroll_layers
+     + pan_canvas
+       @
+     + marquee_select
+       @
+     + move_artboard
+       @
+     + reorder_reparent
+       @
+     + layer_drag
+       @
+     + resize_edge
+       @
+     + resize_corner
+       @
+     + resize_divider
+       @
+     + scrub_prop
+       @
+     + adjust_gap
+       @
+     + adjust_pad
+       @
+     + scroll_layers
+       @
+
+   + abs_placed
+     @ pl=figma_layout/placed_node def_id=str gx=nat gy=nat
+
+   + box_i
+     @ x=nat y=nat w=nat h=nat
+
+   + empty_box
+     ^ figma_drag/box_i
+     | figma_drag/box_i 0 0 0 0
+
+   + drop_candidate
+     @ valid=bool
+       reason=str
+       dst_parent=str
+       dst_idx=nat
+       over_canvas=bool
+       ins_rect=figma_drag/box_i
+       dst_rect=figma_drag/box_i
+
+   + gesture
+     @ ph=figma_drag/phase
+       kd=figma_drag/kind
+       target_def=str
+       target_node=str
+       sub_key=str
+       base_rev=nat
+       ptr_x0=nat
+       ptr_y0=nat
+       ptr_x=nat
+       ptr_y=nat
+       grab_dx=nat
+       grab_dy=nat
+       orig_w=nat
+       orig_h=nat
+       orig_val=nat
+       orig_parent=str
+       orig_idx=nat
+       min_w=nat
+       max_w=nat
+       min_h=nat
+       max_h=nat
+       cap_rx0=geom/scalar
+       cap_ry0=geom/scalar
+       cap_eff_z0=nat
+       cap_pan_x0=geom/scalar
+       cap_pan_y0=geom/scalar
+       cap_art_ox0=geom/scalar
+       cap_art_oy0=geom/scalar
+       cap_scroll0=nat
+       scroll_max=nat
+       track_h=nat
+       cap_placed=figma_layout/placed_node
+       cap_canvas=figma_drag/box_i
+       cap_layers=figma_drag/box_i
+       cand_valid=bool
+       cand_reason=str
+       cand_parent=str
+       cand_idx=nat
+       cand_over_canvas=bool
+       cand_w=nat
+       cand_h=nat
+       cand_val=nat
+       ins_rect=figma_drag/box_i
+       dst_rect=figma_drag/box_i
+       readout=str
+       cursor_label=str
+       marquee_ids=row[str]
+
+   ' --- Exact Signed Coordinate & Threshold Helpers ---
+
+   + drag_threshold_px
+     ^ nat
+     4
+
+   + abs_diff
+     \ a=nat b=nat
+     ^ nat
+     ? (ge a b) (sub a b)
+     | sub b a
+
+   + crossed_threshold
+     \ x0=nat y0=nat x1=nat y1=nat
+     ^ bool
+     = dx | figma_drag/abs_diff x1 x0
+       dy | figma_drag/abs_diff y1 y0
+     | ge (add dx dy) figma_drag/drag_threshold_px
+
+   + signed_delta
+     \ cur=nat start=nat
+     ^ geom/scalar
+     ? (ge cur start) (geom/int (sub cur start))
+     | geom/neg_int (sub start cur)
+
+   + scalar_to_nat_clamped
+     \ s=geom/scalar
+     ^ nat
+     ? (geom/is_neg s) 0
+     | geom/to_nat s
+
+   + apply_scaled_delta
+     ' Computes clamp(base + (cur - start) * num / den, min_v, max_v) with signed math.
+     \ base=nat cur=nat start=nat num=nat den=nat min_v=nat max_v=nat
+     ^ nat
+     = d_safe | figma_layout/max_n 1 den
+       raw=nat
+         ? (ge cur start)
+           | add base (div (mul (sub cur start) num) d_safe)
+         | figma_layout/sub_sat base (div (mul (sub start cur) num) d_safe)
+     | figma_layout/clamp_n raw (./some min_v) (./some max_v)
+
+   + apply_scaled_delta_inv
+     ' Computes clamp(base - (cur - start) * num / den, min_v, max_v) for west/north edges.
+     \ base=nat cur=nat start=nat num=nat den=nat min_v=nat max_v=nat
+     ^ nat
+     | figma_drag/apply_scaled_delta base start cur num den min_v max_v
+
+   + world_to_screen_x
+     \ rx=geom/scalar eff_z=nat wx=nat
+     ^ nat
+     = sc | geom/add rx (geom/make_scalar ./false (mul wx eff_z) 100)
+     | figma_drag/scalar_to_nat_clamped sc
+
+   + world_to_screen_y
+     \ ry=geom/scalar eff_z=nat wy=nat
+     ^ nat
+     = sc | geom/add ry (geom/make_scalar ./false (mul wy eff_z) 100)
+     | figma_drag/scalar_to_nat_clamped sc
+
+   + world_to_screen_len
+     \ eff_z=nat wl=nat
+     ^ nat
+     | figma_layout/max_n 1 (div (mul wl eff_z) 100)
+
+   + screen_to_world_opt
+     \ rx=geom/scalar ry=geom/scalar eff_z=nat px=nat py=nat
+     ^ maybe[{* nat nat}]
+     = dx_s | geom/sub (geom/int px) rx
+       dy_s | geom/sub (geom/int py) ry
+     ? (or (geom/is_neg dx_s) (geom/is_neg dy_s)) ./none
+     = ez | figma_layout/max_n 1 eff_z
+       wx | div (mul (geom/to_nat dx_s) 100) ez
+       wy | div (mul (geom/to_nat dy_s) 100) ez
+     | ./some (* wx wy)
+
+   + pt_in_box
+     \ b=figma_drag/box_i x=nat y=nat
+     ^ bool
+     | and (and (ge x b.x) (lt x (add b.x b.w)))
+           (and (ge y b.y) (lt y (add b.y b.h)))
+
+   + rects_intersect
+     \ ax=nat ay=nat aw=nat ah=nat bx=nat by=nat bw=nat bh=nat
+     ^ bool
+     | and (and (lt ax (add bx bw)) (lt bx (add ax aw)))
+           (and (lt ay (add by bh)) (lt by (add ay ah)))
+
+   ' --- Tree & Geometry Queries on Captured Snapshot ---
+
+   + find_abs
+     \ pl=figma_layout/placed_node cur_def=str ox=nat oy=nat want_id=str
+     ^ maybe[figma_drag/abs_placed]
+     = gx | add ox pl.x
+       gy | add oy pl.y
+     ? (equal pl.id want_id) (./some (figma_drag/abs_placed pl cur_def gx gy))
+     = kid_def=str (? (equal pl.id "inspector_host") figma_self_doc/def_inspector_id cur_def)
+     % i=nat 0
+     ^ maybe[figma_drag/abs_placed]
+     ? (ge i pl.children.len) ./none
+     ? (figma_drag/find_abs pl.children.at(i) kid_def gx gy want_id)
+       > {./some hit=_} (./some hit)
+       > ./none         (_ i.inc)
+
+   + placed_contains_id
+     \ pl=figma_layout/placed_node want_id=str
+     ^ bool
+     ? (equal pl.id want_id) ./true
+     % i=nat 0
+     ^ bool
+     ? (ge i pl.children.len) ./false
+     ? (figma_drag/placed_contains_id pl.children.at(i) want_id) ./true
+     | _ i.inc
+
+   + is_droppable_container
+     \ pl=figma_layout/placed_node
+     ^ bool
+     ? (or (equal pl.id "layers_tree")
+         (or (equal pl.id "insp_summary")
+           (or (equal pl.id "canvas_surface") (equal pl.id "inspector_host")))) ./false
+     = k pl.kind
+     ? k
+       > figma_layout/node_kind/row    ./true
+       > figma_layout/node_kind/col    ./true
+       > figma_layout/node_kind/text   ./false
+       > figma_layout/node_kind/input  ./false
+       > figma_layout/node_kind/action ./false
+
+   + is_row_kind
+     \ k=figma_layout/node_kind
+     ^ bool
+     ? k
+       > figma_layout/node_kind/row    ./true
+       > figma_layout/node_kind/col    ./false
+       > figma_layout/node_kind/text   ./false
+       > figma_layout/node_kind/input  ./false
+       > figma_layout/node_kind/action ./false
+
+   + find_deepest_container_at
+     ' Walks captured placed tree deepest-first to locate drop container at (wx, wy).
+     ' Respects edge-reorder zone: if hovering in the outer 22% edge of a sibling
+     ' container whose parent shares target_def, prefer the parent for clean sibling
+     ' reordering (e.g. dragging inspector_host to the left of left_panel!).
+     \ pl=figma_layout/placed_node cur_def=str ox=nat oy=nat
+       wx=nat wy=nat dragged_id=str target_def=str orig_parent=str
+     ^ maybe[figma_drag/abs_placed]
+     = gx | add ox pl.x
+       gy | add oy pl.y
+       inside | and (and (ge wx gx) (le wx (add gx pl.w)))
+                    (and (ge wy gy) (le wy (add gy pl.h)))
+     ? (not inside) ./none
+     = kid_def=str (? (equal pl.id "inspector_host") figma_self_doc/def_inspector_id cur_def)
+       deep_kid=maybe[figma_drag/abs_placed]
+         % i=nat pl.children.len
+         ^ maybe[figma_drag/abs_placed]
+         ? (eq i 0) ./none
+         = ch pl.children.at(i.dec)
+         ? (equal ch.id dragged_id) (_ i.dec)
+         ? (figma_drag/find_deepest_container_at ch kid_def gx gy wx wy dragged_id target_def orig_parent)
+           > {./some hit=_} (./some hit)
+           > ./none         (_ i.dec)
+     ? deep_kid
+       > {./some hk=_}
+         ' If dragging a workspace-level panel over a sibling panel's outer edge or
+         ' dragging across an immediate sibling container in orig_parent, check edge zone
+         = is_edge_reorder=bool
+             ? (not (equal pl.id orig_parent)) ./false
+             ? (not (equal hk.def_id target_def)) ./false
+             = is_r | figma_drag/is_row_kind pl.kind
+             ? is_r
+               = margin | figma_layout/max_n 14 (div hk.pl.w 3)
+               | or (lt wx (add hk.gx margin)) (gt wx (figma_layout/sub_sat (add hk.gx hk.pl.w) margin))
+             = margin | figma_layout/max_n 8 (div hk.pl.h 4)
+             | or (lt wy (add hk.gy margin)) (gt wy (figma_layout/sub_sat (add hk.gy hk.pl.h) margin))
+         ? is_edge_reorder (./some (figma_drag/abs_placed pl cur_def gx gy))
+         | ./some hk
+       > ./none
+         ? (figma_drag/is_droppable_container pl)
+           | ./some (figma_drag/abs_placed pl cur_def gx gy)
+         ./none
+
+   + compute_slot_in_container
+     ' Compute stable insertion index + screen insertion bar rect inside container dst_ap
+     ' using captured sibling midpoints + 4pt hysteresis around prev_idx (zero oscillation!).
+     \ dst_ap=figma_drag/abs_placed dragged_id=str wx=nat wy=nat
+       rx=geom/scalar ry=geom/scalar eff_z=nat
+       prev_parent=str prev_idx=nat
+     ^ {* idx=nat ins_rect=figma_drag/box_i}
+     = is_r  | figma_drag/is_row_kind dst_ap.pl.kind
+       ' Filter out the dragged node itself from original children
+       sibs=row[figma_layout/placed_node]
+         | dst_ap.pl.children.filter(\ c=figma_layout/placed_node (not (equal c.id dragged_id)))
+       n sibs.len
+     ? (eq n 0)
+       ' Empty container -> insert at index 0, centered bar inside container
+       = ix | figma_drag/world_to_screen_x rx eff_z (add dst_ap.gx 6)
+         iy | figma_drag/world_to_screen_y ry eff_z (add dst_ap.gy 6)
+         iw | ? is_r 3 (figma_layout/max_n 8 (figma_drag/world_to_screen_len eff_z (figma_layout/sub_sat dst_ap.pl.w 12)))
+         ih | ? is_r (figma_layout/max_n 8 (figma_drag/world_to_screen_len eff_z (figma_layout/sub_sat dst_ap.pl.h 12))) 3
+       | (* 0 (figma_drag/box_i ix iy iw ih))
+     = same_p | equal dst_ap.pl.id prev_parent
+       idx=nat
+         % i=nat 0
+         ^ nat
+         ? (ge i n) n
+         = c sibs.at(i)
+           mid=nat
+             ? is_r (add dst_ap.gx (add c.x (div c.w 2)))
+             | add dst_ap.gy (add c.y (div c.h 2))
+           coord=nat (? is_r wx wy)
+           ' 4pt hysteresis around previous boundary to prevent 1px jitter
+           thresh=nat
+             ? (and same_p (eq prev_idx i))     (add mid 4)
+             ? (and same_p (eq prev_idx i.inc)) (figma_layout/sub_sat mid 4)
+             mid
+         ? (lt coord thresh) i
+         | _ i.inc
+       ' Compute exact screen insertion bar rect for slot idx (0..n)
+       bar_r=figma_drag/box_i
+         ? is_r
+           = bx_w=nat
+               ? (eq idx 0) (figma_layout/sub_sat (add dst_ap.gx sibs.at(0).x) 3)
+               ? (ge idx n) (add dst_ap.gx (add sibs.at(n.dec).x (add sibs.at(n.dec).w 2)))
+               = prev_r | add dst_ap.gx (add sibs.at(idx.dec).x sibs.at(idx.dec).w)
+                 next_l | add dst_ap.gx sibs.at(idx).x
+               | div (add prev_r next_l) 2
+             sx | figma_drag/world_to_screen_x rx eff_z bx_w
+             sy | figma_drag/world_to_screen_y ry eff_z (add dst_ap.gy 4)
+             sh | figma_layout/max_n 10 (figma_drag/world_to_screen_len eff_z (figma_layout/sub_sat dst_ap.pl.h 8))
+           | figma_drag/box_i sx sy 3 sh
+         = by_w=nat
+             ? (eq idx 0) (figma_layout/sub_sat (add dst_ap.gy sibs.at(0).y) 3)
+             ? (ge idx n) (add dst_ap.gy (add sibs.at(n.dec).y (add sibs.at(n.dec).h 2)))
+             = prev_b | add dst_ap.gy (add sibs.at(idx.dec).y sibs.at(idx.dec).h)
+               next_t | add dst_ap.gy sibs.at(idx).y
+             | div (add prev_b next_t) 2
+           sx | figma_drag/world_to_screen_x rx eff_z (add dst_ap.gx 4)
+           sy | figma_drag/world_to_screen_y ry eff_z by_w
+           sw | figma_layout/max_n 10 (figma_drag/world_to_screen_len eff_z (figma_layout/sub_sat dst_ap.pl.w 8))
+         | figma_drag/box_i sx sy sw 3
+     | (* idx bar_r)
+
+   + compute_canvas_drop
+     \ g=figma_drag/gesture px=nat py=nat pan_dx=geom/scalar pan_dy=geom/scalar
+     ^ figma_drag/drop_candidate
+     = rx | geom/add g.cap_rx0 pan_dx
+       ry | geom/add g.cap_ry0 pan_dy
+       wpt | figma_drag/screen_to_world_opt rx ry g.cap_eff_z0 px py
+     ? wpt
+       > ./none
+         | figma_drag/drop_candidate ./false "Outside artboard" "" 0 ./true
+             figma_drag/empty_box figma_drag/empty_box
+       > {./some pair=_}
+         = {* wx=_ wy=_} pair
+           ' If dragging a shell_workspace panel (left_panel/canvas_surface/inspector_host)
+           ' across the workspace row, allow reordering directly inside shell_workspace!
+           dst_opt | figma_drag/find_deepest_container_at g.cap_placed figma_self_doc/def_shell_id
+                       0 0 wx wy g.target_node g.target_def g.orig_parent
+         ? dst_opt
+           > ./none
+             | figma_drag/drop_candidate ./false "No valid container" "" 0 ./true
+                 figma_drag/empty_box figma_drag/empty_box
+           > {./some dst_ap=_}
+             = d_sx | figma_drag/world_to_screen_x rx g.cap_eff_z0 dst_ap.gx
+               d_sy | figma_drag/world_to_screen_y ry g.cap_eff_z0 dst_ap.gy
+               d_sw | figma_drag/world_to_screen_len g.cap_eff_z0 dst_ap.pl.w
+               d_sh | figma_drag/world_to_screen_len g.cap_eff_z0 dst_ap.pl.h
+               dst_box | figma_drag/box_i d_sx d_sy d_sw d_sh
+               ' Reject self/descendant cycle!
+               self_or_desc=bool
+                 ? (equal dst_ap.pl.id g.target_node) ./true
+                 ? (figma_drag/find_abs g.cap_placed figma_self_doc/def_shell_id 0 0 g.target_node)
+                   > ./none ./false
+                   > {./some src_ap=_} (figma_drag/placed_contains_id src_ap.pl dst_ap.pl.id)
+             ? self_or_desc
+               | figma_drag/drop_candidate ./false "Cannot drop inside self or descendant" dst_ap.pl.id 0 ./true
+                   figma_drag/empty_box dst_box
+             ' Reject cross-definition reparenting!
+             ? (not (equal dst_ap.def_id g.target_def))
+               | figma_drag/drop_candidate ./false "Different document definition" dst_ap.pl.id 0 ./true
+                   figma_drag/empty_box dst_box
+             = {* idx=_ ins_r=_}
+                 | figma_drag/compute_slot_in_container dst_ap g.target_node wx wy
+                     rx ry g.cap_eff_z0 g.cand_parent g.cand_idx
+             | figma_drag/drop_candidate ./true "" dst_ap.pl.id idx ./true ins_r dst_box
+
+   ' --- Marquee Selection Hit Query ---
+
+   + collect_marquee_hits_in
+     \ pl=figma_layout/placed_node ox=nat oy=nat rx=geom/scalar ry=geom/scalar eff_z=nat
+       mx0=nat my0=nat mw=nat mh=nat acc=list[str]
+     ^ list[str]
+     = gx | add ox pl.x
+       gy | add oy pl.y
+       sx | figma_drag/world_to_screen_x rx eff_z gx
+       sy | figma_drag/world_to_screen_y ry eff_z gy
+       sw | figma_drag/world_to_screen_len eff_z pl.w
+       sh | figma_drag/world_to_screen_len eff_z pl.h
+       is_leaf_or_ctrl=bool
+         = k pl.kind
+         ? k
+           > figma_layout/node_kind/row    ./false
+           > figma_layout/node_kind/col    (or (equal pl.id "left_panel") (equal pl.id "inspector_host"))
+           > figma_layout/node_kind/text   ./true
+           > figma_layout/node_kind/input  ./true
+           > figma_layout/node_kind/action ./true
+       hit | and is_leaf_or_ctrl (figma_drag/rects_intersect mx0 my0 mw mh sx sy sw sh)
+       acc1 | ? hit (list/cons[str] pl.id acc) acc
+     % i=nat 0 a=list[str] acc1
+     ^ list[str]
+     ? (ge i pl.children.len) a
+     | _ i.inc (figma_drag/collect_marquee_hits_in pl.children.at(i) gx gy rx ry eff_z mx0 my0 mw mh a)
+
+   + collect_marquee_hits
+     \ placed=figma_layout/placed_node rx=geom/scalar ry=geom/scalar eff_z=nat
+       x0=nat y0=nat x1=nat y1=nat
+     ^ row[str]
+     = mx | figma_layout/min_n x0 x1
+       my | figma_layout/min_n y0 y1
+       mw | figma_drag/abs_diff x1 x0
+       mh | figma_drag/abs_diff y1 y0
+     ? (and (lt mw 2) (lt mh 2)) row[str]/empty
+     | (figma_drag/collect_marquee_hits_in placed 0 0 rx ry eff_z mx my mw mh ./nil).row.rev
+
+   ' --- Controlled Edge Autoscroll Math ---
+
+   + detach_box_i
+     \ b=figma_drag/box_i
+     ^ nat
+     ; (Seq b.x (Seq b.y (Seq b.w (Seq b.h 0))))
+     0
+
+   + detach_gesture
+     ' Detach all scalar/box/geom fields of gesture so chained .set_* updates never retain
+     ' prior frames' gesture structs. Does not traverse cap_placed (strict by construction).
+     \ g=figma_drag/gesture
+     ^ nat
+     ; (Seq g.ph (Seq g.kd (Seq g.target_def (Seq g.target_node (Seq g.sub_key (Seq g.base_rev 0))))))
+     ; (Seq g.ptr_x0 (Seq g.ptr_y0 (Seq g.ptr_x (Seq g.ptr_y (Seq g.grab_dx (Seq g.grab_dy 0))))))
+     ; (Seq g.orig_w (Seq g.orig_h (Seq g.orig_val (Seq g.orig_parent (Seq g.orig_idx 0)))))
+     ; (Seq g.min_w (Seq g.max_w (Seq g.min_h (Seq g.max_h 0))))
+     ; (DeepSeq g.cap_rx0 (DeepSeq g.cap_ry0 (Seq g.cap_eff_z0 (DeepSeq g.cap_pan_x0 (DeepSeq g.cap_pan_y0 (DeepSeq g.cap_art_ox0 (DeepSeq g.cap_art_oy0 0)))))))
+     ; (Seq g.cap_scroll0 (Seq g.scroll_max (Seq g.track_h (Seq g.cap_placed (Seq (figma_drag/detach_box_i g.cap_canvas) (Seq (figma_drag/detach_box_i g.cap_layers) 0))))))
+     ; (Seq g.cand_valid (Seq g.cand_reason (Seq g.cand_parent (Seq g.cand_idx (Seq g.cand_over_canvas (Seq g.cand_w (Seq g.cand_h (Seq g.cand_val 0))))))))
+     ; (Seq (figma_drag/detach_box_i g.ins_rect) (Seq (figma_drag/detach_box_i g.dst_rect) (Seq g.readout (Seq g.cursor_label (Seq g.marquee_ids 0)))))
+     0
+
+   + autoscroll_step
+     ' Progressive scroll velocity (0..18px) when pointer approaches within 24px of edge.
+     \ pos=nat edge_min=nat edge_max=nat
+     ^ geom/scalar
+     = zone 24
+     ? (lt pos (add edge_min zone))
+       = dist | figma_layout/sub_sat (add edge_min zone) pos
+         spd  | figma_layout/min_n 18 (add 2 (div (mul dist 16) zone))
+       | geom/int spd
+     ? (gt pos (figma_layout/sub_sat edge_max zone))
+       = dist | figma_layout/sub_sat pos (figma_layout/sub_sat edge_max zone)
+         spd  | figma_layout/min_n 18 (add 2 (div (mul dist 16) zone))
+       | geom/neg_int spd
+     geom/zero

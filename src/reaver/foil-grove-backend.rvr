@@ -7,6 +7,7 @@
 (#bind quip (#module quip))
 (define (require pred fail) (If pred 0 fail))
 (define (ts s) (quip:IOTA-TS s))
+(#bind bst (#module bst))
 (#bind driver (#module foil-new-env))
 (#bind publication (#module foil-publication))
 (#bind contexts (#module foil-context))
@@ -14,6 +15,7 @@
 (#bind subject (#module foil-subject))
 (#bind sast (#module foil-sast))
 (#bind builtins (#module foil-builtins))
+(#bind core (#module foil-type-core))
 (#bind entry (#module foil-entry))
 (#bind elab (#module foil-new-elab))
 (#bind abi (#module foil-abi))
@@ -21,25 +23,153 @@
 (#bind rx (#module foil-rex))
 
 (define artifact-tag "grove/compiler-artifact/v3")
+(define policy-env-tag "grove/policy-env/v1")
+(define prelude-env-tag "grove/prelude-env/v1")
+(define grove-env-tag "grove/compiler-env/v1")
+(define cache-tag "grove/compile-cache/v1")
+
 (define (unpath path) (map (Ix 0) path))
-(define (brand policy name)
-  (abi:constructor policy ["grove_backend" name]))
-(define (tool policy name)
-  (driver:get-perc ["grove_backend" name] policy))
 (define (error-text cause)
   (define result (Try render:diag-flat cause))
   (If (Eq 1 (Hd result)) "Grove compiler failure" (_0 result)))
+
+(define (foil-list-to-row xs)
+  (define (go acc cur)
+    (If (And (IsApp cur) (Eq "cons" (Hd cur)))
+      (go (snoc (_0 cur) acc) (_1 cur))
+      acc))
+  (go [] xs))
+
+;; Artifacts are stored as an iced Pin so every record emitted for a unit
+;; shares one frozen pin instead of re-freezing on publish or import.
+;; Unpinned legacy v3 artifacts and unpinned layers remain accepted on read.
+(define (unwrap-artifact raw)
+  (If (IsPin raw) (Unpin raw) raw))
+(define (artifact-layer image)
+  (define raw (_1 image))
+  (If (IsPin raw) (Unpin raw) raw))
+(define (artifact-layer-pin image)
+  (define raw (_1 image))
+  (If (IsPin raw) (iced raw) (iced (Pin raw))))
+
+;; Shared per-policy environment: pre-resolved tools plus lazy shared base,
+;; policy TypeWorld/seen-pins, and policy ABI constructors. Kept lazy so cache
+;; hits never pay TypeWorld or substrate setup.
+(define (make-policy-env policy)
+  (define policy-sut (driver:perc-subject policy))
+  (define unit (subject:sut-context policy-sut))
+  (require unit (error "grove-requires-compilation-context"))
+  (define policy-pin (iced (Pin policy-sut)))
+  (define origin (contexts:module-context unit))
+  (define pub-key (contexts:publication-key origin))
+  (define compiler-key (contexts:compiler-key origin))
+  (define base-box [(builtins:for-context origin)])
+  (define base-pin-box [(iced (Pin (_0 base-box)))])
+  (define sys-root-box [(subject:sut-root (_0 base-box))])
+  (define world-box
+    [(core:world-from-pins-in core:default-type-world bst:E
+       [(_0 base-pin-box) policy-pin])])
+  (define policy-compiler-box
+    [(let* ((world (_0 (_0 world-box)))
+            (base (_0 base-box))
+            (proot (subject:sut-root policy-sut))
+            (mounts (map (lambda (pair) [(subject:sut-root (_0 pair)) (_1 pair)])
+                      (driver:import-mounts proot base [[policy-sut []]])))
+            (aliases (subject:mount-aliases mounts (subject:sut-visible policy-sut))))
+       (elab:compiler-for-env world aliases (_0 sys-root-box) policy-sut))])
+  (define abi-box
+    [(let ((world (_0 (_0 world-box)))
+           (comp (_0 policy-compiler-box)))
+       [(abi:constructor-in world policy ["grove_backend" "entry"])
+        (abi:constructor-in world policy ["grove_backend" "ports"])
+        (abi:constructor-in world policy ["grove_backend" "diagnostic"])
+        (abi:result-in comp policy "ok")
+        (abi:result-in comp policy "err")
+        (abi:option-in comp policy "some")])])
+  (define tools
+    [(driver:get-perc ["grove" "parse"] policy)
+     (driver:get-perc ["grove_backend" "compile"] policy)
+     (driver:get-perc ["grove_backend" "compiled_from"] policy)
+     (driver:get-perc ["grove_backend" "artifact_of"] policy)
+     (driver:get-perc ["grove_backend" "bindings"] policy)
+     (driver:get-perc ["grove_backend" "commit"] policy)
+     (driver:get-perc ["soul" "unsigned"] policy)
+     (driver:get-perc ["grove_backend" "namespace_path"] policy)
+     (driver:get-perc ["grove_roles" "imports"] policy)
+     (driver:get-perc ["grove_backend" "view_names"] policy)
+     (driver:get-perc ["goo" "html_types"] policy)])
+  (policy-env-tag policy-pin policy origin pub-key compiler-key
+    base-box base-pin-box sys-root-box world-box abi-box tools))
+
+(define (penv-policy-pin penv) (_0 penv))
+(define (penv-policy penv) (_1 penv))
+(define (penv-origin penv) (_2 penv))
+(define (penv-pub-key penv) (_3 penv))
+(define (penv-compiler-key penv) (_4 penv))
+(define (penv-base penv) (_0 (Ix 5 penv)))
+(define (penv-base-pin penv) (_0 (Ix 6 penv)))
+(define (penv-sys-root penv) (_0 (Ix 7 penv)))
+(define (penv-world-pair penv) (_0 (Ix 8 penv)))
+(define (penv-abi penv idx) (Ix idx (_0 (Ix 9 penv))))
+(define (penv-tool penv idx) (Ix idx (Ix 10 penv)))
+
+;; Shared per-prelude environment: lazily extends policy's TypeWorld over only
+;; unvisited layers and builds the prelude's relative visibility trie once so
+;; each unit mounts it under its own storage root in O(1).
+(define (make-prelude-env penv prelude)
+  (define prelude-pin (iced (Pin prelude)))
+  (define policy-pin (penv-policy-pin penv))
+  (define world-box
+    [(If (Equal prelude-pin policy-pin)
+       (penv-world-pair penv)
+       (let ((pw (penv-world-pair penv)))
+         (core:extend-world-from-pins policy-pin (_0 pw) (_1 pw)
+           [(penv-base-pin penv) prelude-pin])))])
+  (define vis-box
+    [(let* ((base (penv-base penv))
+            (mounts (driver:import-mounts [] base [[prelude []]]))
+            (rel-vis (driver:mark-mounts-ax mounts ca:empty-ax))
+            (layer-roots (map (lambda (pair) (subject:sut-root (_0 pair))) mounts)))
+       [rel-vis layer-roots])])
+  (prelude-env-tag prelude-pin prelude world-box vis-box))
+
+(define (prenv-pin prenv) (_0 prenv))
+(define (prenv-prelude prenv) (_1 prenv))
+(define (prenv-world-pair prenv) (_0 (_2 prenv)))
+(define (prenv-vis-pair prenv) (_0 (_3 prenv)))
+
+(define (env-for-policy policy)
+  (grove-env-tag (make-policy-env policy) bst:E))
+
+(define (env-for compiled)
+  (define plan (Unpin (_0 compiled)))
+  (contexts:require-context (publication:compilation-context plan))
+  (env-for-policy (publication:compiled-module compiled "stdlib/runtime")))
+
+(define (env-prelude env prelude)
+  (define penv (_0 env))
+  (define table (_1 env))
+  (define pin (iced (Pin prelude)))
+  (define hit (bst:bst-search pin table))
+  (If hit [env (_0 hit)]
+    (let ((created (make-prelude-env penv prelude)))
+      [(grove-env-tag penv (bst:bst-insert pin created table)) created])))
+
+(define (prepared-penv prepared)
+  (If (Ge (Sz prepared) 4) (_3 prepared) (make-policy-env (_1 prepared))))
+(define (prepared-prenv prepared penv)
+  (If (Ge (Sz prepared) 5) (Ix 4 prepared) (make-prelude-env penv (_2 prepared))))
 
 ;; The complete artifact is pinned for nominal type dependencies. Only
 ;; explicit exported keys receive visible spellings in the fresh head.
 (define (artifact dep)
   (define bundle (_2 dep))
-  (define image (Ix 4 bundle))
+  (define image (unwrap-artifact (Ix 4 bundle)))
   (require (And (Eq artifact-tag (Hd image)) (Eq 5 (Sz image)))
     (error ["invalid-grove-compiler-artifact" (_0 dep)]))
   (require (Eq 3 (_0 bundle))
     (error ["invalid-grove-bundle-layout" (_0 dep)]))
-  (define unit (subject:sut-context (_1 image)))
+  (define unit (subject:sut-context (artifact-layer image)))
   (require (And unit
     (Equal (_0 image) (quip:mk-path (_0 unit))))
     (error ["invalid-grove-artifact-root" (_0 dep)]))
@@ -50,24 +180,33 @@
 ;; Iced so the dedup below (and every later chain walk) compares hashes.
 (define (import-pins deps)
   (foldl (lambda (pins dep)
-    (define pin (iced (Pin (_1 (artifact dep)))))
+    (define pin (artifact-layer-pin (artifact dep)))
     (If (includes (Equal pin) pins) pins (snoc pin pins))) [] (filter has-code deps)))
-(define (mark-code-dependency policy root sut dep)
+
+(define (add-alias canonical written inv)
+  (define prev (ca:gutax canonical [] inv))
+  (If (includes (Equal written) prev) inv
+    (ca:putax canonical (snoc written prev) inv)))
+
+(define (mark-code-dependency bindings-fn root state dep)
   (define image (artifact dep))
+  (define layer (artifact-layer image))
   (define bundle (_2 dep))
   (define prefix (unpath (_2 bundle)))
-  (foldl (lambda (head binding)
+  (foldl (lambda (st binding)
     (define local (unpath (_1 binding)))
-    (define key (Weld (subject:sut-root (_1 image)) local))
+    (define key (Weld (subject:sut-root layer) local))
+    (define written (Weld root (unpath (_0 binding))))
     (require (And (Equal prefix (take (Sz prefix) local))
       (includes (Equal key) (_2 image)))
       (error ["invalid-grove-export-key" local (_0 dep)]))
-    (subject:mark-visible (Weld root (unpath (_0 binding))) key head))
-    sut ((tool policy "bindings") dep)))
+    [(subject:mark-visible written key (_0 st))
+     (add-alias key written (_1 st))])
+    state (bindings-fn dep)))
 
-(define (mark-dependency policy root sut dep)
-  (If (has-code dep) (mark-code-dependency policy root sut dep)
-    (Ifz (Sz ((tool policy "bindings") dep)) sut
+(define (mark-dependency bindings-fn root state dep)
+  (If (has-code dep) (mark-code-dependency bindings-fn root state dep)
+    (Ifz (Sz (bindings-fn dep)) state
       (error ["grove-code-import-requires-artifact" (_0 dep)]))))
 
 ;; Artifact dependencies must use the selected system and compiler. Different
@@ -75,7 +214,7 @@
 (define (check-identities context deps)
   (foldl (lambda (seen dep)
     (define image (artifact dep))
-    (define sut (_1 image))
+    (define sut (artifact-layer image))
     (define origin (contexts:module-context (subject:sut-context sut)))
     (require (And
       (Equal (contexts:publication-key context) (contexts:publication-key origin))
@@ -83,21 +222,19 @@
       (error ["incompatible-grove-context" (_0 dep)]))
     (DeepSeq (map (lambda (other)
       (require (Or (Nil (Equal (subject:sut-root sut)
-                              (subject:sut-root (_1 other))))
+                              (subject:sut-root (artifact-layer other))))
         (Equal image other))
         (error ["conflicting-grove-artifacts" (_0 dep)]))) seen) 0)
     (snoc image seen)) [] deps))
 
-(define (compile-unit policy prelude previous request)
+(define (compile-unit-in penv prenv previous request)
   (define name "$grove/unit")
   (define location (_0 request))
   (define canonical (map (lambda (part) [(quip:brand-aura (Hd part)) (_0 part)]) location))
   (define tree (_1 request))
   (define deps (_2 request))
-  (define origin
-    (contexts:module-context (subject:sut-context (driver:perc-subject policy))))
   (define plan (publication:prepare
-    (contexts:publication-key origin) (contexts:compiler-key origin)
+    (penv-pub-key penv) (penv-compiler-key penv)
     (lambda (ignored) tree) [[name canonical]] [] previous))
   (define context (publication:compilation-context plan))
   (define expected
@@ -111,36 +248,63 @@
   (require (Nil (includes driver:mod-import? declarations))
     (error "grove-compiler-port-does-not-load-source-imports"))
   (driver:check-declarations declarations)
-  (define base (builtins:for-context context))
-  (define head (driver:make-head context name base
-    (Weld (import-pins deps) [(Pin prelude) (Pin base)])
-    [[prelude []]] declarations))
-  (define sut
-    (foldl (mark-dependency policy (subject:sut-root head)) head deps))
+  (define base (penv-base penv))
+  (define base-pin (penv-base-pin penv))
+  (define prelude-pin (prenv-pin prenv))
+  (define dep-pins (import-pins deps))
+  (define unit (contexts:module (contexts:require-context context) name))
+  (define root (contexts:storage-root unit))
+  (define vis-pair (prenv-vis-pair prenv))
+  (define head-vis (ca:mount-ax root (_0 vis-pair) ca:empty-ax))
+  (define head0
+    (subject:set-sut-visible head-vis
+      (subject:set-sut-context unit
+        (subject:set-sut-root root
+          (subject:head-onto-pins (Weld dep-pins [prelude-pin base-pin]) base)))))
+  (define head
+    (driver:mark-own-visible declarations
+      (builtins:bind-context context base head0)))
+  (define bindings-fn (penv-tool penv 4))
+  (define marked
+    (foldl (mark-dependency bindings-fn root) [head ca:empty-ax] deps))
+  (define sut (_0 marked))
+  (define extra-inv (_1 marked))
   (DeepSeq sut 0)
-  (define out (driver:elab-mod-info sut declarations))
+  (define pre-world-pair (prenv-world-pair prenv))
+  (define sut-world
+    (Ifz (Sz dep-pins) (_0 pre-world-pair)
+      (_0 (core:world-from-pins-in (_0 pre-world-pair) (_1 pre-world-pair)
+            (rev dep-pins)))))
+  (define root-mounts (map (lambda (lroot) [lroot root]) (_1 vis-pair)))
+  (define aliases-of
+    (subject:mount-aliases-with root-mounts extra-inv (subject:sut-visible sut)))
+  (define compiler
+    (elab:compiler-for-env sut-world aliases-of (penv-sys-root penv) sut))
+  (define out (driver:elab-mod-info-in compiler sut declarations))
   (define layer (_0 out))
   (define keys (_1 out))
-  (define root (subject:sut-root layer))
-  (define image (artifact-tag location layer keys (Pin plan) expected))
-  ;; Resolved once, not per key: brand derives the policy's whole TypeWorld
-  ;; (see driver:perc-world), which dominated a large unit's compile.
-  (define entry-brand (brand policy "entry"))
+  (define layer-root (subject:sut-root layer))
+  ;; Freeze the compiled layer and artifact once here; every output record
+  ;; carries this same iced Pin rather than re-freezing per record on publish.
+  (define layer-pin (iced (Pin layer)))
+  (define image
+    (iced (Pin (artifact-tag location layer-pin keys (Pin plan) expected))))
+  (define entry-brand (penv-abi penv 0))
   (define (describe key)
     (define part (entry:entry-parts layer key))
-    (define local (map ts (drop (Sz root) key)))
+    (define local (map ts (drop (Sz layer-root) key)))
     [local
       (entry-brand local (entry:ent-val part)
         (elab:reflect-in-subject layer 0 (subject:tc-ty (entry:ent-tc part)))
         (entry:entry-kind layer key (entry:ent-tc part)))])
   (define own (filter (lambda (key)
-    (Equal root (take (Sz root) key))) keys))
+    (Equal layer-root (take (Sz layer-root) key))) keys))
   (define metadata (map (lambda (path)
     (driver:source-entry-val (unpath path) layer)) (_3 request)))
   (define definitions
     (map (lambda (binding)
       (define local (drop (Sz canonical) (_0 binding)))
-      (define key (Weld root (map (Ix 1) local)))
+      (define key (Weld layer-root (map (Ix 1) local)))
       (define present (subject:get-const key layer))
       (define descriptor
         (If present
@@ -149,7 +313,7 @@
           "opq"))
       [(quip:mk-path local) (_1 binding) descriptor])
       (rowify (ca:tapax expected))))
-  (force ((tool policy "compiled_from") (map describe own) metadata image definitions)))
+  (force ((penv-tool penv 2) (map describe own) metadata image definitions)))
 
 (define (cause-span cause fallback)
   ;; The compiler's located declaration diagnostic is a four-field blurb.
@@ -188,63 +352,218 @@
   (define location (cause-span cause (rx:rx-span tree)))
   (define original (find-span location tree))
   (If original (_0 original) location))
-(define (compile-port prepared previous request)
-  (define policy (_1 prepared))
-  (define prelude (_2 prepared))
-  (define result (Try (lambda (z)
-    (force (compile-unit policy prelude previous request))) 0))
-  (If (Eq 1 (Hd result))
-    ((abi:result policy "err") ((brand policy "diagnostic")
-      (located-span (_0 result) (_1 request)) (error-text (_0 result))
-      ((abi:option policy "some") (_0 result))))
-    ((abi:result policy "ok") (_0 result))))
 
- ;; A prepared publication supplies the policy and prelude. No implicit
+(define (compile-port prepared previous request)
+  (define penv (prepared-penv prepared))
+  (define prenv (prepared-prenv prepared penv))
+  (define result (Try (lambda (z)
+    (force (compile-unit-in penv prenv previous request))) 0))
+  (If (Eq 1 (Hd result))
+    ((penv-abi penv 4) ((penv-abi penv 2)
+      (located-span (_0 result) (_1 request)) (error-text (_0 result))
+      ((penv-abi penv 5) (_0 result))))
+    ((penv-abi penv 3) (_0 result))))
+
+;; A prepared publication supplies the policy and prelude. No implicit
 ;; source compilation or default compiler substrate is accepted here.
-(define (prepare-with compiled prelude-module)
+(define (prepare-in env compiled prelude-module)
   (define plan (Unpin (_0 compiled)))
   (contexts:require-context (publication:compilation-context plan))
   (define (module name) (publication:compiled-module compiled name))
   (define policy (module "stdlib/runtime"))
   (define prelude (driver:perc-subject (module prelude-module)))
-  (require (subject:sut-context (driver:perc-subject policy))
-    (error "grove-requires-compilation-context"))
-  [(_1 compiled) policy prelude])
+  (define policy-pin (iced (Pin (driver:perc-subject policy))))
+  (define base-env
+    (If (And env (And (Equal grove-env-tag (Hd env))
+          (Equal policy-pin (penv-policy-pin (_0 env)))))
+      env
+      (env-for-policy policy)))
+  (define resolved (env-prelude base-env prelude))
+  (define next-env (_0 resolved))
+  (define penv (_0 next-env))
+  (define prenv (_1 resolved))
+  [next-env [(_1 compiled) policy prelude penv prenv]])
+
+(define (prepare-with compiled prelude-module)
+  (_1 (prepare-in 0 compiled prelude-module)))
 (define (prepare compiled)
   (prepare-with compiled "stdlib/runtime"))
 (define (ports prepared previous lookup)
-  ((brand (_1 prepared) "ports") lookup
+  (define penv (prepared-penv prepared))
+  ((penv-abi penv 1) lookup
     (compile-port prepared previous)))
 (define (compile prepared previous lookup root document)
-  ((tool (_1 prepared) "compile") root document
+  (define penv (prepared-penv prepared))
+  ((penv-tool penv 1) root document
     (ports prepared previous lookup)))
+
+;; Deduplicate unique artifact pins before freezing. Already-pinned artifacts
+;; compare by pointer/hash in O(1); legacy unpinned artifacts dedup before Pin/Ice.
+(define (unique-artifact-pins artifact-of records)
+  (define collected
+    (foldl (lambda (state record)
+      (define found (artifact-of (_1 record)))
+      (require (And (IsApp found) (Eq 1 (Sz found)))
+        (error ["missing-grove-publication-artifact" (_0 record)]))
+      (define raw (_0 found))
+      (define seen-raw (_0 state))
+      (define pins (_1 state))
+      (If (IsPin raw)
+        (If (includes (Equal raw) pins) state
+          (let ((image (Unpin raw)))
+            (Seq (require (And (Eq artifact-tag (Hd image)) (Eq 5 (Sz image)))
+                   (error "stale-grove-publication: rebuild definitions"))
+              [seen-raw (snoc (iced raw) pins)])))
+        (If (includes (Equal raw) seen-raw) state
+          (Seq (require (And (Eq artifact-tag (Hd raw)) (Eq 5 (Sz raw)))
+                 (error "stale-grove-publication: rebuild definitions"))
+            (let ((pin (iced (Pin raw))))
+              [(snoc raw seen-raw)
+               (If (includes (Equal pin) pins) pins (snoc pin pins))])))))
+      [[] []] records))
+  (_1 collected))
+
+(define (artifact-expected-map images)
+  (foldl (lambda (out image)
+    (foldl (lambda (out pair)
+      (define old (ca:getax (_0 pair) out))
+      (require (Or (Nil old) (Equal (_0 old) (_1 pair)))
+        (error "conflicting-grove-publication-moments"))
+      (ca:putax (_0 pair) (_1 pair) out))
+      out (rowify (ca:tapax (_4 (Unpin image)))))) ca:empty-ax images))
+
+;; Pure compilation cache keyed by policy, publication, compiler, prelude, root,
+;; and source/document identity, with exact runtime validation of every observed
+;; predecessor version and namespace lookup before returning a cached result.
+(define empty-cache (cache-tag ca:empty-ax))
+
+(define (require-cache cache)
+  (If (And (IsApp cache) (And (Equal cache-tag (Hd cache)) (Eq 1 (Sz cache))))
+    cache
+    (error "invalid-grove-compile-cache")))
+
+(define (cache-size cache)
+  (foldl (lambda (n pair) (Add n (Sz (_1 pair))))
+    0 (rowify (ca:tapax (_0 (require-cache cache))))))
+
+(define (cache-key-for penv prenv root kind input-pin)
+  [(penv-policy-pin penv)
+   (penv-pub-key penv)
+   (penv-compiler-key penv)
+   (prenv-pin prenv)
+   root
+   kind
+   input-pin])
+
+(define (cache-lookup cache key previous lookup)
+  (define bucket (ca:getax key (_0 (require-cache cache))))
+  (Ifz bucket 0
+    (let ((hit (find (lambda (entry)
+      (And
+        (all (lambda (pair) (Eq (_1 pair) (previous (_0 pair)))) (_0 entry))
+        (all (lambda (pair) (Equal (_1 pair) (lookup (_0 pair)))) (_1 entry))))
+      (_0 bucket))))
+      (If hit [(Unpin (_2 (_0 hit)))] 0))))
+
+(define (cache-put cache key expected lookups result)
+  (define entries (_0 (require-cache cache)))
+  (define existing (ca:gutax key [] entries))
+  (define entry [(force expected) (force lookups) (iced (Pin (force result)))])
+  (define filtered
+    (filter (lambda (old)
+      (Nil (And (Equal (_0 old) (_0 entry)) (Equal (_1 old) (_1 entry)))))
+      existing))
+  (cache-tag (ca:putax key (snoc entry filtered) entries)))
+
+;; Seed the closed lookup table from the document's imports (and view renderer
+;; types when views exist). Any unseeded lookup raises grove-cache-lookup-miss
+;; and is added automatically, proving the recorded table is complete.
+(define (seed-lookup-paths penv document)
+  (define ns-path (penv-tool penv 7))
+  (define imports (foil-list-to-row ((penv-tool penv 8) document)))
+  (define import-paths
+    (foldl (lambda (out imp)
+      (define parsed (ns-path (_2 imp)))
+      (If (Equal "ok" (Hd parsed)) (snoc (_0 parsed) out) out))
+      [] imports))
+  (define has-views (Truth (Sz (foil-list-to-row ((penv-tool penv 9) document)))))
+  (define renderer-paths
+    (If has-views
+      (map _0 (foil-list-to-row
+        ((penv-tool penv 10) [(ts "lib") (ts "grove") (ts "types")])))
+      []))
+  (Weld import-paths renderer-paths))
+
+(define (compile-with-capture prepared penv previous lookup root document)
+  (define seed-table
+    (foldl (lambda (tab path)
+      (If (ca:getax path tab) tab (ca:putax path (lookup path) tab)))
+      ca:empty-ax (seed-lookup-paths penv document)))
+  (define (attempt table remaining)
+    (define (guarded path)
+      (define hit (ca:getax path table))
+      (If hit (_0 hit) (error ["grove-cache-lookup-miss" path])))
+    (define outcome
+      (Try (lambda (z) (force (compile prepared previous guarded root document))) 0))
+    (If (Eq 1 (Hd outcome))
+      (let ((cause (_0 outcome)))
+        (If (And (IsApp cause) (And (Equal "grove-cache-lookup-miss" (_0 cause)) (Gt remaining 0)))
+          (let ((missing (_1 cause)))
+            (attempt (ca:putax missing (lookup missing) table) (Sub remaining 1)))
+          (error cause)))
+      [table (_0 outcome)]))
+  (attempt seed-table 64))
+
+(define (compile-doc-cached cache prepared previous lookup root document)
+  (define penv (prepared-penv prepared))
+  (define prenv (prepared-prenv prepared penv))
+  (define key (cache-key-for penv prenv root "doc" (iced (Pin document))))
+  (define hit (cache-lookup cache key previous lookup))
+  (If hit [cache (_0 hit)]
+    (let* ((captured (compile-with-capture prepared penv previous lookup root document))
+           (table (_0 captured))
+           (result (_1 captured)))
+      (If (Equal "ok" (Hd result))
+        (let* ((records (_0 result))
+               (images (unique-artifact-pins (penv-tool penv 3) records))
+               (expected (sort cmp-total (rowify (ca:tapax (artifact-expected-map images)))))
+               (lookups (sort cmp-total (rowify (ca:tapax table)))))
+          [(cache-put cache key expected lookups result) result])
+        [cache result]))))
+
+(define (compile-source-cached cache prepared previous lookup root source-text)
+  (define penv (prepared-penv prepared))
+  (define prenv (prepared-prenv prepared penv))
+  (define key (cache-key-for penv prenv root "source" (iced (Pin source-text))))
+  (define hit (cache-lookup cache key previous lookup))
+  (If hit [cache (_0 hit)]
+    (let ((parsed ((penv-tool penv 0) source-text)))
+      (If (Equal "ok" (Hd parsed))
+        (let* ((document (_0 parsed))
+               (captured (compile-with-capture prepared penv previous lookup root document))
+               (table (_0 captured))
+               (result (_1 captured)))
+          (If (Equal "ok" (Hd result))
+            (let* ((records (_0 result))
+                   (images (unique-artifact-pins (penv-tool penv 3) records))
+                   (expected (sort cmp-total (rowify (ca:tapax (artifact-expected-map images)))))
+                   (lookups (sort cmp-total (rowify (ca:tapax table)))))
+              [(cache-put cache key expected lookups result) result])
+            [cache result]))
+        [cache parsed]))))
 
 ;; The artifact retained each predecessor before elaboration. Publication
 ;; consumes that assignment, never guesses it from the post-compile store.
 (define (publish prepared records now block state)
-  (define policy (_1 prepared))
-  (define origin
-    (contexts:module-context (subject:sut-context (driver:perc-subject policy))))
-  (define images
-    (foldl (lambda (out record)
-      (define found ((tool policy "artifact_of") (_1 record)))
-      (require (And (IsApp found) (Eq 1 (Sz found)))
-        (error ["missing-grove-publication-artifact" (_0 record)]))
-      (define image (_0 found))
-      (require (And (Eq artifact-tag (Hd image)) (Eq 5 (Sz image)))
-        (error "stale-grove-publication: rebuild definitions"))
-      (define pin (iced (Pin image)))
-      (If (includes (Equal pin) out) out (snoc pin out))) [] records))
-  (define expected
-    (foldl (lambda (out image)
-      (foldl (lambda (out pair)
-        (define old (ca:getax (_0 pair) out))
-        (require (Or (Nil old) (Equal (_0 old) (_1 pair)))
-          (error "conflicting-grove-publication-moments"))
-        (ca:putax (_0 pair) (_1 pair) out))
-        out (rowify (ca:tapax (_4 (Unpin image)))))) ca:empty-ax images))
+  (define penv (prepared-penv prepared))
+  (define images (unique-artifact-pins (penv-tool penv 3) records))
+  (define expected (artifact-expected-map images))
   (define versions (map (lambda (pair)
     [(quip:mk-path (_0 pair)) (_1 pair)])
     (rowify (ca:tapax expected))))
-  ((tool policy "commit") (contexts:publication-key origin)
-    versions records ((driver:get-perc ["soul" "unsigned"] policy) now block) state))
+  ((penv-tool penv 5) (penv-pub-key penv)
+    versions records ((penv-tool penv 6) now block) state))
+
+(#export prepare prepare-with prepare-in env-for env-for-policy
+         ports compile compile-port publish
+         empty-cache cache-size compile-doc-cached compile-source-cached)

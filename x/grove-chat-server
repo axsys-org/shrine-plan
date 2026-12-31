@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""
+Launches a real macOS Shrine hosting ONLY the `grove-chat-server` mount
+(`grove-chat-contract` + `grove-chat-server` + `mesa`, zero client UI code)
+listening over real encrypted Mesa UDP for the iOS `ShrineGroveChat` app.
+
+Usage:
+    ./x/grove-chat-server
+    ./x/grove-chat-server --port 39701 --client-host 127.0.0.1 --client-port 39702
+"""
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "x"))
+import test_runner as tr  # noqa: E402
+from eden_mounts import select, prepare as prepare_mounts, runtime_specs, ScanBridge, runtime_literal  # noqa: E402
+
+WARMUP = "64"
+SERVER_NODE_NUM = 332909845945122411080083395637971452128
+CLIENT_NODE_NUM = 316437308552144890901832403533103324233
+
+
+def find_wisp() -> Path:
+    if "WISP" in os.environ:
+        return Path(os.environ["WISP"])
+    pgo = Path("/nix/store/v28nx02shfw6dwz0wg1xldwfvl9c5jd0-enki-pgo-0.1.0/bin/wisp")
+    if pgo.exists():
+        return pgo
+    host = REPO / "ios" / "build" / "host" / "wisp"
+    if host.exists():
+        return host
+    found = shutil.which("wisp")
+    if found:
+        return Path(found)
+    raise SystemExit("wisp not found; set WISP=/path/to/wisp")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--port", type=int, default=39701, help="Server Mesa UDP port (default 39701)")
+    ap.add_argument("--client-host", default="127.0.0.1", help="Mobile client IP/host (default 127.0.0.1)")
+    ap.add_argument("--client-port", type=int, default=39702, help="Mobile client Mesa UDP port (default 39702)")
+    ap.add_argument("--dir", type=Path, default=None, help="Optional persistent working dir for server Mesa state")
+    args = ap.parse_args()
+
+    wisp = find_wisp()
+    selected = select(REPO / "extras", ["grove-chat-server"])
+    names = [m.name for m in selected]
+    assert "grove-chat-client" not in names, "server must NEVER load client mount!"
+    print(f"==> grove-chat-server mounts: {names}", flush=True)
+
+    base = tr.stage(str(wisp), False, 600)
+    template = tr.stage_modules(str(wisp), base, ["std", "plangrm", "eden", "foil-bootstrap"], 600)
+    template = tr.stage_library(
+        str(wisp),
+        template,
+        [(m.name, {mod: m.root / leaf for mod, leaf in m.manifest.get("modules", {}).items()}) for m in selected],
+        600,
+        WARMUP,
+    )
+    template = tr.stage_grove(
+        str(wisp),
+        template,
+        [
+            (
+                m.name,
+                [(u["root"], u.get("prelude", "stdlib/runtime"), [m.root / leaf for leaf in u["files"]])
+                 for u in m.manifest.get("grove", [])],
+            )
+            for m in selected
+        ],
+        600,
+        node=SERVER_NODE_NUM,
+        warmup=WARMUP,
+    )
+
+    with ExitStack() as cleanup:
+        if args.dir:
+            work = args.dir.resolve()
+            work.mkdir(parents=True, exist_ok=True)
+        else:
+            work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="grove-chat-srv-")))
+        src_dir = work / "src"
+        if src_dir.exists():
+            shutil.rmtree(src_dir)
+        shutil.copytree(REPO / "src", src_dir)
+        snap = work / "snap"
+        if snap.exists():
+            shutil.rmtree(snap)
+        tr.copy_template(template, snap)
+
+        prepared = prepare_mounts(
+            selected, work, False, cleanup,
+            {"node": f"0x{SERVER_NODE_NUM:x}", "timeout": 300, "workspace": str(REPO)},
+            require_sources=True,
+        )
+        specs = runtime_specs(prepared, src_dir)
+
+        with ScanBridge(prepared, src_dir) as scanner:
+            script = "\n".join([
+                "(#bind opt (#module plangrm))",
+                "(Install opt:compileP6)",
+                "(#bind std (#module std))",
+                "(#import std)",
+                "(#bind reef (#module reef))",
+                "(#import reef)",
+                "(#bind newtype (#module newtype))",
+                "(#import newtype)",
+                "(#bind eden (#module eden))",
+                "(#bind bootstrap (#module foil-bootstrap))",
+                "(#bind source (#module foil-source))",
+                "(#bind quip (#module quip))",
+                "(#bind foil (#module foil-new-env))",
+                "(define PreparedWorld eden:PreparedWorld)",
+                f'(define (srv-resolve name) (Weld [["x" {SERVER_NODE_NUM}] ["ts" "lib"]] (source:module-segments name)))',
+                f'(define srv-slot [(quip:IOTA-X {SERVER_NODE_NUM}) (quip:IOTA-TS "compiler") (quip:IOTA-TS "artifact")])',
+                f'(define built-world (eden:prepare (quip:IOTA-X {SERVER_NODE_NUM}) staged_library srv-resolve srv-slot 8130 {runtime_literal(specs)} {scanner.port} {runtime_literal(scanner.token)} "" 0))',
+                "(define srv-ns (PreparedWorld.state built-world))",
+                "(define lib-imgs (bootstrap:system-images staged_library))",
+                '(define srv-mod (Unpin (_1 (_0 (find (lambda (p) (Equal "grove_chat_server" (_0 p))) lib-imgs)))))',
+                '(define serve-dev (foil:get-perc ["grove_chat_server" "serve_dev"] srv-mod))',
+                f'(print ["GROVE-CHAT-SERVER-READY" {args.port} {tr.rvr_string(args.client_host)} {args.client_port}])',
+                f'(#run (serve-dev srv-ns {args.port} {tr.rvr_string(args.client_host)} {args.client_port}))',
+                "",
+            ])
+
+            proc = subprocess.Popen(
+                [str(wisp), "--file-root", str(src_dir), "snap", "root", "_"],
+                cwd=str(work),
+                stdin=subprocess.PIPE,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+                text=True,
+                env=dict(os.environ, PL_CODE_WARMUP=WARMUP),
+            )
+            proc.stdin.write(script)
+            proc.stdin.close()
+
+            def _stop(_sig, _frame):
+                proc.terminate()
+            signal.signal(signal.SIGINT, _stop)
+            signal.signal(signal.SIGTERM, _stop)
+            rc = proc.wait()
+            sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

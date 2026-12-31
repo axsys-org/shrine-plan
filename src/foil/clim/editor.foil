@@ -1,0 +1,362 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/native
+
+ ' Immutable piece-table text editor with bounded undo/redo history
+ ' and explicit ICU grapheme-boundary native editing bridge.
+
+ + clim_editor
+   + piece
+     @ chunk_id=any bytes=nat start=nat length=nat
+
+   + selection
+     @ start=nat end=nat
+
+   + snapshot
+     @ pieces=row[clim_editor/piece] selection=clim_editor/selection dirty=bool
+
+   + preedit
+     @ bytes=nat selection=clim_editor/selection
+
+   + analysis
+     @ serial=nat boundaries=row[nat]
+
+   + save_req
+     @ path=any base_rev=any serial=nat bytes=nat
+
+   + state
+     @ pieces=row[clim_editor/piece] selection=clim_editor/selection
+       undo=row[clim_editor/snapshot] redo=row[clim_editor/snapshot]
+       base_rev=any dirty=bool preedit=maybe[clim_editor/preedit]
+       serial=nat text=nat saved_text=nat
+
+   + pieces_len
+     \ ps=row[clim_editor/piece]
+     ^ nat
+     % i=nat 0 s=nat 0
+     ^ nat
+     ? (ge i ps.len) s
+     | _ i.inc (add s ps.at(i).length)
+
+   + flatten
+     \ ps=row[clim_editor/piece]
+     ^ nat
+     % i=nat 0 parts=list[nat] ./nil
+     ^ nat
+     ? (ge i ps.len) (clim_native/weld_many parts.row.rev)
+     = p  ps.at(i)
+       sl | clim_native/slice p.bytes p.start (add p.start p.length)
+     | _ i.inc (list/cons[nat] sl parts)
+
+   + make_state
+     \ bytes=nat revision=any
+     ^ clim_editor/state
+     = sz | clim_native/bar_size bytes
+     ? (gt sz 262144)
+       ; (Throw "editor-document-budget")
+       | clim_editor/state row[clim_editor/piece]/empty
+         (clim_editor/selection 0 0) row[clim_editor/snapshot]/empty
+         row[clim_editor/snapshot]/empty revision ./false ./none 0 1 1
+     = ps=row[clim_editor/piece]
+         ? (gt sz 0) [(clim_editor/piece 0 bytes 0 sz)]
+         row[clim_editor/piece]/empty
+     | clim_editor/state ps (clim_editor/selection 0 0)
+       row[clim_editor/snapshot]/empty row[clim_editor/snapshot]/empty
+       revision ./false ./none 0 bytes bytes
+
+   + take_snapshot
+     \ st=clim_editor/state
+     ^ clim_editor/snapshot
+     | clim_editor/snapshot st.pieces st.selection st.dirty
+
+   + push_history
+     \ prior=row[clim_editor/snapshot] item=clim_editor/snapshot
+     ^ row[clim_editor/snapshot]
+     = all_items prior.snoc(item)
+       init_bytes=nat
+         % i=nat 0 s=nat 0
+         ^ nat
+         ? (ge i all_items.len) s
+         | _ i.inc (add s (clim_editor/pieces_len all_items.at(i).pieces))
+     % es=row[clim_editor/snapshot] all_items tot=nat init_bytes
+     ^ row[clim_editor/snapshot]
+     ? (and (le es.len 64) (le tot 4194304)) es
+     = first_sz | clim_editor/pieces_len es.at(0).pieces
+     | _ (es.drop(1)) (sub tot first_sz)
+
+   + split_pieces
+     \ ps=row[clim_editor/piece] offset=nat
+     ^ {* row[clim_editor/piece] row[clim_editor/piece]}
+     % i=nat 0 left=list[clim_editor/piece] ./nil
+       right=list[clim_editor/piece] ./nil rem=nat offset
+     ^ {* row[clim_editor/piece] row[clim_editor/piece]}
+     ? (ge i ps.len) (* left.row.rev right.row.rev)
+     = p  ps.at(i)
+       sz p.length
+     ? (eq rem 0)
+       | _ i.inc left (list/cons[clim_editor/piece] p right) 0
+     ? (ge rem sz)
+       | _ i.inc (list/cons[clim_editor/piece] p left) right (sub rem sz)
+     = lp | p.set_length(rem)
+       rp | clim_editor/piece p.chunk_id p.bytes (add p.start rem) (sub sz rem)
+     | _ i.inc (list/cons[clim_editor/piece] lp left)
+       (list/cons[clim_editor/piece] rp right) 0
+
+   + merge_pieces
+     \ ps=row[clim_editor/piece]
+     ^ row[clim_editor/piece]
+     % i=nat 0 out=row[clim_editor/piece] row[clim_editor/piece]/empty
+     ^ row[clim_editor/piece]
+     ? (ge i ps.len) out
+     = p ps.at(i)
+     ? (eq p.length 0) (_ i.inc out)
+     ? (gt out.len 0)
+       = last out.at(out.len.dec)
+       ? (and (equal last.chunk_id p.chunk_id)
+           (eq (add last.start last.length) p.start))
+         = new_len | add last.length p.length
+           merged  | last.set_length(new_len)
+         | _ i.inc ((out.take(out.len.dec)).snoc(merged))
+       | _ i.inc (out.snoc(p))
+     | _ i.inc (out.snoc(p))
+
+   + compact_pieces
+     \ ps=row[clim_editor/piece] serial=nat
+     ^ row[clim_editor/piece]
+     % i=nat 0 acc=list[clim_editor/piece] ./nil
+     ^ row[clim_editor/piece]
+     ? (ge i ps.len) acc.row.rev
+     = p ps.at(i)
+       keep | and (eq p.start 0) (eq p.length (clim_native/bar_size p.bytes))
+       out_p
+         ? keep p
+         = sl | clim_native/slice p.bytes p.start (add p.start p.length)
+         | clim_editor/piece (* "slice" serial i) sl 0 p.length
+     | _ i.inc (list/cons[clim_editor/piece] out_p acc)
+
+   + has_nat
+     \ xs=row[nat] v=nat
+     ^ bool
+     % i=nat 0
+     ^ bool
+     ? (ge i xs.len) ./false
+     ? (eq xs.at(i) v) ./true
+     | _ i.inc
+
+   + valid_range
+     \ st=clim_editor/state rng=clim_editor/selection an=clim_editor/analysis
+     ^ bool
+     ? (not (eq an.serial st.serial)) ./false
+     = sz | clim_native/bar_size st.text
+     ? (not (and (le rng.start rng.end) (le rng.end sz))) ./false
+     | and (clim_editor/has_nat an.boundaries rng.start)
+       (clim_editor/has_nat an.boundaries rng.end)
+
+   + select
+     \ st=clim_editor/state rng=clim_editor/selection an=clim_editor/analysis
+     ^ clim_editor/state
+     ? (clim_editor/valid_range st rng an) (st.set_selection(rng))
+     ; (Throw "invalid-editor-selection")
+     st
+
+   + replace
+     \ st=clim_editor/state rng=clim_editor/selection bytes=nat
+       an=clim_editor/analysis
+     ^ clim_editor/state
+     ? (not (clim_editor/valid_range st rng an))
+       ; (Throw "stale-or-invalid-editor-range")
+       st
+     = ser | st.serial.inc
+       {* start_ps=_ _} | clim_editor/split_pieces st.pieces rng.start
+       {* _ end_ps=_}   | clim_editor/split_pieces st.pieces rng.end
+       ins_len | clim_native/bar_size bytes
+       mid=row[clim_editor/piece] [(clim_editor/piece ser bytes 0 ins_len)]
+       joined | start_ps.weld(mid).weld(end_ps)
+       ps     | clim_editor/compact_pieces (clim_editor/merge_pieces joined) ser
+       txt    | clim_editor/flatten ps
+       caret  | add rng.start ins_len
+       csel   | clim_editor/selection caret caret
+     ? (gt (clim_native/bar_size txt) 262144)
+       ; (Throw "editor-document-budget")
+       st
+     ? (eq txt st.text)
+       | st.set_selection(csel).set_preedit(./none)
+     = next_undo | clim_editor/push_history st.undo (clim_editor/take_snapshot st)
+       dirty     | not (eq txt st.saved_text)
+     | clim_editor/state ps csel next_undo row[clim_editor/snapshot]/empty
+       st.base_rev dirty ./none ser txt st.saved_text
+
+   + restore
+     \ st=clim_editor/state entry=clim_editor/snapshot
+       undo=row[clim_editor/snapshot] redo=row[clim_editor/snapshot]
+     ^ clim_editor/state
+     = txt   | clim_editor/flatten entry.pieces
+       dirty | not (eq txt st.saved_text)
+     | clim_editor/state entry.pieces entry.selection undo redo
+       st.base_rev dirty ./none st.serial.inc txt st.saved_text
+
+   + undo
+     \ st=clim_editor/state
+     ^ clim_editor/state
+     ? (eq st.undo.len 0) (st.set_preedit(./none))
+     = last  st.undo.at(st.undo.len.dec)
+       rem_u st.undo.take(st.undo.len.dec)
+       next_r | clim_editor/push_history st.redo (clim_editor/take_snapshot st)
+     | clim_editor/restore st last rem_u next_r
+
+   + redo
+     \ st=clim_editor/state
+     ^ clim_editor/state
+     ? (eq st.redo.len 0) st
+     = last  st.redo.at(st.redo.len.dec)
+       rem_r st.redo.take(st.redo.len.dec)
+       next_u | clim_editor/push_history st.undo (clim_editor/take_snapshot st)
+     | clim_editor/restore st last next_u rem_r
+
+   + composition
+     \ st=clim_editor/state bytes=nat sel=clim_editor/selection
+     ^ clim_editor/state
+     = sz | clim_native/bar_size bytes
+     ? (and (le sz 262144) (and (le sel.start sel.end) (le sel.end sz)))
+       = pe=maybe[clim_editor/preedit]
+           | ./some (clim_editor/preedit bytes sel)
+       | st.set_preedit(pe)
+     ; (Throw "invalid-preedit")
+     st
+
+   + cancel
+     \ st=clim_editor/state
+     ^ clim_editor/state
+     | st.set_preedit(./none)
+
+   + visible_text
+     \ st=clim_editor/state
+     ^ nat
+     ? st.preedit
+       > ./none st.text
+       > {./some p=_} p.bytes
+
+   + copy
+     \ st=clim_editor/state
+     ^ nat
+     | clim_native/slice st.text st.selection.start st.selection.end
+
+   + move
+     \ st=clim_editor/state boundaries=row[nat] forward=bool extend=bool
+     ^ clim_editor/state
+     = pos | if forward st.selection.end st.selection.start
+       pred
+         \ x=nat
+         ^ bool
+         ? forward (gt x pos)
+         | lt x pos
+       cands | boundaries.filter(pred)
+       nxt=nat
+         ? (eq cands.len 0) pos
+         ? forward cands.at(0)
+         cands.at(cands.len.dec)
+       sel
+         ? extend
+           = s0 | if (lt nxt st.selection.start) nxt st.selection.start
+             e0 | if (gt nxt st.selection.end) nxt st.selection.end
+           | clim_editor/selection s0 e0
+         | clim_editor/selection nxt nxt
+     | st.set_selection(sel)
+
+   + save_request
+     \ st=clim_editor/state pax=any
+     ^ clim_editor/save_req
+     | clim_editor/save_req pax st.base_rev st.serial st.text
+
+   + saved
+     \ st=clim_editor/state req=clim_editor/save_req new_rev=any
+     ^ clim_editor/state
+     ? (not (equal req.base_rev st.base_rev))
+       ; (Throw "stale-save-ack")
+       st
+     = still_dirty | not (eq req.serial st.serial)
+     | st.set_saved_text(req.bytes).set_base_rev(new_rev).set_dirty(still_dirty)
+
+ + clim_editor_native
+   + boundaries
+     \ bytes=nat
+     ^ row[nat]
+     = empty_rng=row[any] row[any]/empty
+       raw | clim_native/as_row
+               (clim_native/value "TextAnalyze" row[nat]/empty
+                 [bytes (clim_native/bar_str "en") 0 empty_rng])
+     | clim_native/at_nats raw 1
+
+   + analysis
+     \ st=clim_editor/state
+     ^ clim_editor/analysis
+     | clim_editor/analysis st.serial (clim_editor_native/boundaries st.text)
+
+   + replace
+     \ st=clim_editor/state rng=clim_editor/selection bytes=nat
+     ^ clim_editor/state
+     = bs | clim_editor_native/boundaries bytes
+     ; (DeepSeq bs 0)
+     | clim_editor/replace st rng bytes (clim_editor_native/analysis st)
+
+   + backspace
+     \ st=clim_editor/state
+     ^ clim_editor/state
+     = sel st.selection
+       an  | clim_editor_native/analysis st
+     ? (lt sel.start sel.end) (clim_editor/replace st sel (clim_native/bar 0) an)
+     ? (eq sel.start 0) st
+     = pos sel.start
+       prev=nat
+         ? (clim_editor/has_nat an.boundaries pos.dec) pos.dec
+         = before | an.boundaries.filter(\ x=nat (lt x pos))
+         ? (gt before.len 0) before.at(before.len.dec)
+         0
+     | clim_editor/replace st (clim_editor/selection prev pos)
+       (clim_native/bar 0) an
+
+   + shared_boundary
+     \ left=row[nat] right=row[nat] limit=nat
+     ^ nat
+     % i=nat 0 j=nat 0 best=nat 0
+     ^ nat
+     ? (or (ge i left.len) (ge j right.len)) best
+     = a left.at(i)
+       b right.at(j)
+     ? (or (gt a limit) (gt b limit)) best
+     ? (eq a b) (_ i.inc j.inc a)
+     ? (lt a b) (_ i.inc j best)
+     | _ i j.inc best
+
+   + commit
+     \ st=clim_editor/state bytes=nat sel=clim_editor/selection
+     ^ clim_editor/state
+     = old     st.text
+       old_len | clim_native/bar_size old
+       new_len | clim_native/bar_size bytes
+       old_b   | clim_editor_native/boundaries old
+       new_b   | clim_editor_native/boundaries bytes
+       prefix=nat
+         % i=nat 0
+         ^ nat
+         ? (and (lt i old_len) (and (lt i new_len)
+             (eq (load8 i old) (load8 i bytes))))
+           | _ i.inc
+         i
+       start | clim_editor_native/shared_boundary old_b new_b prefix
+       suffix=nat
+         % i=nat 0
+         ^ nat
+         ? (and (lt i (sub old_len start)) (and (lt i (sub new_len start))
+             (eq (load8 (sub old_len i.inc) old)
+                 (load8 (sub new_len i.inc) bytes))))
+           | _ i.inc
+         i
+       old_rev | old_b.rev.map(\ x=nat (sub old_len x))
+       new_rev | new_b.rev.map(\ x=nat (sub new_len x))
+       tail    | clim_editor_native/shared_boundary old_rev new_rev suffix
+       repl    | clim_native/slice bytes start (sub new_len tail)
+       nxt     | clim_editor/replace st
+                   (clim_editor/selection start (sub old_len tail))
+                   repl (clim_editor/analysis st.serial old_b)
+     | clim_editor/select nxt sel (clim_editor/analysis nxt.serial new_b)

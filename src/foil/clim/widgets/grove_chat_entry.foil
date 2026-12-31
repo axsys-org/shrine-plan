@@ -1,0 +1,675 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/stdlib/runtime/mesa_wire
+-* '/clim/world/bridge
+-* '/clim/goo/interaction
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+-* '/clim/widgets/project
+
+ ' Minimal standalone UIKit presentation session for the 3-way Grove Chat
+ ' client mount (contract + desk ONLY, zero server code on mobile).
+ ' Connects live over encrypted Mesa UDP to the macOS Grove Chat server.
+ + grove_chat_widgets
+   + dev_seed
+     \ n=nat
+     ^ nat
+     = w32  4294967296
+       w64  | mul w32 w32
+       w128 | mul w64 w64
+     | add (mul w128 w128) n
+
+   + dev_node_num
+     \ label=nat
+     ^ nat
+     | mesa_foot/named (Ed25519PublicKey (:/dev_seed label))
+
+   + parse_nat
+     \ s=str fallback=nat
+     ^ nat
+     = n s.len
+     ? (eq n 0) fallback
+     % i=nat 0 acc=nat 0
+     ^ nat
+     ? (ge i n) acc
+     = ch | load8 i s
+     ? (or (lt ch 48) (gt ch 57)) fallback
+     | _ i.inc (add (mul acc 10) (sub ch 48))
+
+   + split_lines
+     \ s=str
+     ^ row[str]
+     = n s.len
+     % i=nat 0 start=nat 0 acc=list[str] ./nil
+     ^ row[str]
+     ? (ge i n)
+       = tail=str (? (gt i start) (s.slice start (sub i start)) "")
+         acc1=list[str] (? (gt tail.len 0) (list/cons[str] tail acc) acc)
+       acc1.row.rev
+     = ch | load8 i s
+     ? (or (eq ch 10) (eq ch 13))
+       = seg=str (? (gt i start) (s.slice start (sub i start)) "")
+         acc1=list[str] (? (gt seg.len 0) (list/cons[str] seg acc) acc)
+       | _ i.inc i.inc acc1
+     | _ i.inc start acc
+
+   + read_peer_config
+     ' Optional peer override file `grove_chat_peer.txt` in file_root:
+     '   line 0: server host (default "127.0.0.1")
+     '   line 1: server UDP port (default 39701)
+     '   line 2: client UDP port (default 39702)
+     \ ignored=unit
+     ^ {* host=str srv_port=nat cli_port=nat}
+     = ;res | Try[any nat] ReadFile "grove_chat_peer.txt"
+     > {./ok raw_b=_} res (* "127.0.0.1" 39701 39702)
+     = txt   | str/from_atom raw_b
+       lines | :/split_lines txt
+       h=str (? (ge lines.len 1) lines.at(0) "127.0.0.1")
+       sp    | ? (ge lines.len 2) (:/parse_nat lines.at(1) 39701) 39701
+       cp    | ? (ge lines.len 3) (:/parse_nat lines.at(2) 39702) 39702
+     | (* h sp cp)
+
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ either[iota namespace]
+     | writes.fold_ok state
+     \ cur=namespace {* p=_ w=_}
+     ^ either[iota namespace]
+     | grove_install/change p w cur
+
+   + rehome_contract_iface
+     \ server=iota iface=grove/interface
+     ^ grove/interface
+     = rehome
+         \ p=path
+         ^ path
+         ? (eq p.len 0) p
+         ([server]).weld((p.drop 1))
+       rehome_rev
+         \ r=grove/rev
+         ^ grove/rev
+         | grove/rev (rehome r.id) r.revision
+       reads  | iface.reads.map(\ r=_ r.set_role((rehome_rev r.role)))
+       colls  | iface.collections.map(\ c=_ c.set_norm((rehome_rev c.norm)))
+       calls  | iface.calls.map(\ c=_ c.set_call((rehome_rev c.call)))
+     | grove/interface iface.version (rehome_rev iface.id) reads colls calls
+
+   + helm_snapshot
+     \ server=nat fallback=namespace
+     ^ namespace
+     = req   | feet/request '/gc_cli/snap ./snapshot
+       caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;{* ans=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > snap=feet/result/snapshot ans.body fallback
+     snap.state
+
+   + helm_commit
+     \ server=nat cmds=row[foot_command]
+     ^ bool
+     ? (eq cmds.len 0) ./true
+     = req   | feet/request '/gc_cli/write (feet/query/commit ./none cmds)
+       caps0=row[nat] [0]
+     ; (SendCaps server req caps0)
+     = ;{* reply=_ caps=_} | Recv[feet/reply] 0
+     ; (helm/close_caps caps)
+     > done=feet/result/committed reply.body ./false
+     | not done.err.is_some
+
+   + mesa_serve_client
+     \ st=namespace
+     ^ nat
+     = home=path [st.self 'io 'mesa]
+       ;server   | Spawn (helm/run st)
+       ;seated   | mesa_wire/seat server st.self
+       reg       | helm/startup/register home mesa_wire/run
+       caps0=row[nat] [0]
+     ; (SendCaps server reg caps0)
+     = ;{* reply=_ caps=_} | Recv[helm/startup/ack] 0
+     ; (helm/close_caps caps)
+     server
+
+   + collect_our_diffs
+     \ peer=iota authoritative=namespace committed=namespace
+     ^ row[foot_command]
+     = base=path [authoritative.self 'our peer]
+       page      | namespace/page ./z ./none base authoritative
+     > {./known tree=_} page row[foot_command]/empty
+     = ready_cmd=row[foot_command]
+         ? (grove/resource/peek_card base committed).is_some row[foot_command]/empty
+         [(task/vine base (writ/make (myth/sing '/ready (pails/n 1))))]
+     | tree.tap.fold ready_cmd
+     \ acc=_ {* rel=_ sag=_}
+     ? (eq rel.len 0) acc
+     = full | base.weld rel
+       card | unpin sag.myth
+       prev | grove/resource/peek_card full committed
+       same=bool
+         ? prev
+           > {./some pc=_} (equal pc card)
+           > ./none ./false
+     ? same acc
+     acc.snoc((task/vine full (writ/make card)))
+
+   + sync_mount_descriptor
+     ' Once Mesa replicates /<server>/our/<self>/res/<room>/export into
+     ' ns.peers, adopt the server authoritative ResourcePin (exact occurrence,
+     ' interface/export revisions, and policy) on mount_p so read_mounted,
+     ' read_collection_page, and invoke_remote all validate cleanly.
+     \ server_id=iota mount_p=path ns=namespace
+     ^ namespace
+     = room_p=path [server_id 'app 'rooms 'general]
+       exp_p  | (grove/resource/peer_proj_root server_id ns.self room_p).snoc('export)
+     > {./some ecard=_} (grove/resource/peek_card exp_p ns) ns
+     > {./some held=_} ecard.get(system_vocabulary/grove/export) ns
+     > desc=grove/export/descriptor held ns
+     > {./some cur=_} (grove/resource/load_mount mount_p ns) ns
+     ? (equal cur.ref.pin desc.pin) ns
+     = ref2  | grove/resource/ref desc.pin cur.ref.grant_id room_p
+       m2    | grove/resource/mount ref2 desc
+       w     | writ/make (myth/sing system_vocabulary/grove/mount m2)
+     ? (grove_install/change mount_p w ns)
+       > {./ok nx=_} nx
+       > {./err _} ns
+
+   + setup_remote_client
+     \ base_ns=namespace server_host=str server_port=nat client_port=nat
+     ^ {* ns=namespace server_id=iota desk_p=path mount_p=path helm_srv=nat}
+     = self        base_ns.self
+       srv_num     | :/dev_node_num 101
+       server_id   ($x srv_num)
+       srv_pk      | Ed25519PublicKey (:/dev_seed 101)
+       ring_file=str "grove_chat_client_ring"
+       mark_file=str "grove_chat_client_mark"
+       ;written    | WriteFile ring_file (:/dev_seed 102)
+       room_p=path [server_id 'app 'rooms 'general]
+       iface_p=path [self 'gov 'chat 'contract 'participant]
+       remote_if=path [server_id 'gov 'chat 'contract 'participant]
+       remote_exp=path [server_id 'gov 'chat 'room 'participant]
+       remote_snd=path [server_id 'gov 'chat 'contract 'send]
+       grant_p=path [server_id 'grants 'chat self]
+       desk_p=path  [self 'app 'desk 'general]
+       mount_p=path [self 'app 'desk 'general 'room]
+       hist_s=path  [self 'gov 'chat 'desk 'history]
+       hist_p       mount_p.snoc('messages)
+       empty_if    | grove/interface 1 (grove/rev remote_if 1)
+                       row[grove/interface/read]/empty
+                       row[grove/interface/collection]/empty
+                       row[grove/interface/call]/empty
+       local_iface | (grove/resource/load_interface iface_p base_ns).fall(empty_if)
+       iface       | :/rehome_contract_iface server_id local_iface
+       pin         | grove/resource/pin room_p 1 (grove/rev remote_if 1) (grove/rev remote_exp 1)
+       ref         | grove/resource/ref pin grant_p room_p
+       desc        | grove/export/descriptor 1 pin iface
+                       [(grove/export/callable_rev remote_snd 1)]
+                       (grove/export/policy 'member 'member 'none)
+       m_rec       | grove/resource/mount ref desc
+       d0          | myth/sing system_vocabulary/lede (pails/t "General · Grove Chat")
+       d1          d0.put(hist_s (pails/p hist_p))
+       d2          d1.put(system_vocabulary/content (pails/t ""))
+       d3          d2.put(system_vocabulary/grove/read_cursor (pails/n 0))
+       d4          d3.put(system_vocabulary/grove/draft_generation (pails/n 0))
+       mesa_home=path [self 'io 'mesa]
+       peer_card=path [self 'io 'mesa server_id]
+       own0        | myth/sing '/port (pails/n client_port)
+       own1        own0.put('/ring (pails/t ring_file))
+       own         own1.put('/mark (pails/t mark_file))
+       p0          | myth/sing '/key (pails/n srv_pk)
+       p1          p0.put('/host (pails/t server_host))
+       peer        p1.put('/port (pails/n server_port))
+       writes=row[{* p=path w=writ}]
+         [(* desk_p (writ/make d4))
+          (* mount_p (writ/make (myth/sing system_vocabulary/grove/mount m_rec)))
+          (* mesa_home (writ/make own))
+          (* peer_card (writ/make peer))]
+       st1=namespace
+         ? (:/apply_writes writes base_ns)
+           > {./ok nx=_} nx
+           > {./err _} base_ns
+       ;srv        | :/mesa_serve_client st1
+     | (* st1 server_id desk_p mount_p srv)
+
+   + cached_msg
+     @ key=nat node=any
+
+   + client_state
+     @ session_id=nat
+       opened=bool
+       closed=bool
+       nonce=str
+       last_seq=nat
+       ns=namespace
+       gov_pub=nat
+       gov=row[clim_world/published_entry]
+       ist=goo_interaction/state
+       penv=widgets_project/proj_env
+       server_id=iota
+       desk_p=path
+       mount_p=path
+       helm_srv=nat
+       has_helm=bool
+       live_sync_sig=str
+       msg_cache=row[grove_chat_widgets/cached_msg]
+       last_raw_event=any
+       has_last_event=bool
+       last_outcome=nat
+       last_msg=maybe[str]
+
+   + initial_state
+     \ ns=namespace
+     ^ grove_chat_widgets/client_state
+     | grove_chat_widgets/client_state
+         1 ./false ./false "" 0
+         ns 0 row[clim_world/published_entry]/empty
+         goo_interaction/initial_state widgets_project/empty_env
+         ns.self [ns.self 'app 'desk 'general] [ns.self 'app 'desk 'general 'room]
+         0 ./false "" row[grove_chat_widgets/cached_msg]/empty
+         0 ./false 0 ./none
+
+   + ensure_gov
+     \ st=grove_chat_widgets/client_state
+     ^ {* st=grove_chat_widgets/client_state gov=row[clim_world/published_entry]}
+     ? (gt st.gov.len 0) (* st st.gov)
+     = p | goo_runtime/publication st.ns
+       g | clim_world/gov_published st.ns
+     | (* (st.set_gov_pub(p).set_gov(g)) g)
+
+   + lookup_cached_msg
+     \ cache=row[grove_chat_widgets/cached_msg] k=nat
+     ^ maybe[any]
+     % i=nat 0
+     ^ maybe[any]
+     ? (ge i cache.len) ./none
+     ? (eq cache.at(i).key k) (./some cache.at(i).node)
+     | _ i.inc
+
+   + make_header_node
+     \ env=widgets_project/proj_env title=str subtitle=str
+     ^ {* env=widgets_project/proj_env node=any}
+     = {* e1=_ k_hdr=_} | widgets_project/intern_key env "gc|header"
+       {* e2=_ k_t=_}   | widgets_project/intern_key e1 "gc|header|title"
+       {* e3=_ k_s=_}   | widgets_project/intern_key e2 "gc|header|sub"
+       t_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 0) 0 widgets_model/align_start
+       t_nd | widgets_abi/encode_node_raw k_t t_bx (widgets_model/props/text title widgets_model/text_title ./none) 0 ./none ./none
+       s_nd | widgets_abi/encode_node_raw k_s t_bx (widgets_model/props/text subtitle widgets_model/text_caption ./none) 0 ./none ./none
+       c_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets 10 14 8 14) 2 widgets_model/align_stretch
+       kids=row[any] [t_nd s_nd]
+     | (* e3 (widgets_abi/encode_node_raw k_hdr c_bx (widgets_model/props/col) kids ./none ./none))
+
+   + project_remote_feed
+     ' Read mounted /room/messages via native B-tree read_collection_page and
+     ' project each entry through desk.grove's /sys/slot/chat_entry view,
+     ' reusing already-projected message pl_vals verbatim!
+     \ st=grove_chat_widgets/client_state gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env focus_seq=nat
+     ^ {* env=widgets_project/proj_env cache=row[grove_chat_widgets/cached_msg] node=any sig=str live=bool count=nat}
+     = obs | grove/resource/read_mounted st.mount_p ['messages] [st.ns.self] st.ns
+       pg  | grove/resource/read_collection_page st.mount_p ['messages] (./some ./asc) ./none 50 [st.ns.self] st.ns
+       entry_opt | widgets_project/find_published_exact_slot gov '/sys/slot/chat_entry
+       pend_opt  | grove/resource/load_pending st.desk_p ['room] st.ns
+       pend_tag=str
+         ? pend_opt
+           > {./some p=_}
+             ? p.status.is_pending "pending"
+             ? p.status.is_uncertain "uncertain"
+             "done"
+           > ./none "idle"
+       live_tag=str (? obs.status.is_live "live" "syncing")
+       sig | str/cat_all [live_tag ":" pg.entries.len.show ":" pg.high_water.show ":" pend_tag]
+       {* env1=_ new_cache=_ nodes=_ last_k=_}
+         % i=nat 0 e=widgets_project/proj_env env
+           c_acc=list[grove_chat_widgets/cached_msg] ./nil
+           n_acc=list[any] ./nil
+           lk=nat 0
+         ^ {* widgets_project/proj_env row[grove_chat_widgets/cached_msg] row[any] nat}
+         ? (ge i pg.entries.len) (* e c_acc.row.rev n_acc.row.rev lk)
+         = ent pg.entries.at(i)
+           ent_p | st.mount_p.weld(ent.relative_path)
+           {* e1=_ mk=_} | widgets_project/intern_key e (str/cat_all ["gc|msg|" (clim_world/path_str ent_p)])
+           cached | :/lookup_cached_msg st.msg_cache mk
+         ? cached
+           > {./some prev_nd=_}
+             | _ i.inc e1
+                 (list/cons[grove_chat_widgets/cached_msg] (grove_chat_widgets/cached_msg mk prev_nd) c_acc)
+                 (list/cons[any] prev_nd n_acc) mk
+           > ./none
+             = {* e2=_ nd=_}
+                 ? entry_opt
+                   > {./some ee=_}
+                     ? (clim_world/eval_goo_view_card_rich st.ns gov ent_p ent.card ee)
+                       > {./ok rv=_}
+                         = {* ep=_ r_kids=_}
+                             | widgets_project/project_rich_list e1 st.ist
+                                 (str/cat_all ["gc|m|" mk.show]) rv.origin rv.nodes rv.nodes
+                           m_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                                    (widgets_model/insets 6 12 6 12) 4 widgets_model/align_stretch
+                         | (* ep (widgets_abi/encode_node_raw mk m_bx (widgets_model/props/col) r_kids ./none ./none))
+                       > {./err _}
+                         = body | ent.card.txt_at(system_vocabulary/content)
+                           tbx  | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                                    (widgets_model/insets 6 12 6 12) 0 widgets_model/align_start
+                         | (* e1 (widgets_abi/encode_node_raw mk tbx (widgets_model/props/text body widgets_model/text_body ./none) 0 ./none ./none))
+                   > ./none
+                     = body | ent.card.txt_at(system_vocabulary/content)
+                       tbx  | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                                (widgets_model/insets 6 12 6 12) 0 widgets_model/align_start
+                     | (* e1 (widgets_abi/encode_node_raw mk tbx (widgets_model/props/text body widgets_model/text_body ./none) 0 ./none ./none))
+             | _ i.inc e2
+                 (list/cons[grove_chat_widgets/cached_msg] (grove_chat_widgets/cached_msg mk nd) c_acc)
+                 (list/cons[any] nd n_acc) mk
+       {* env2=_ fk=_} | widgets_project/intern_key env1 "gc|feed"
+       foc=maybe[widgets_model/focus_ref]
+         ? (and (gt focus_seq 0) (gt last_k 0)) (./some (widgets_model/focus_ref focus_seq last_k))
+         ./none
+       raw_kids=any (? (eq nodes.len 0) 0 nodes)
+       f_bx | widgets_model/box_fill 0 widgets_model/align_stretch
+       f_pr | widgets_model/props/list 100 1 widgets_model/anchor_end ./none ./none foc
+       f_nd | widgets_abi/encode_node_raw fk f_bx f_pr raw_kids ./none ./none
+     | (* env2 new_cache f_nd sig obs.status.is_live pg.entries.len)
+
+   + project_desk_composer
+     ' Project desk.grove's /sys/slot/chat_composer into §7 horizontal row.
+     \ state=namespace gov=row[clim_world/published_entry]
+       env=widgets_project/proj_env ist=goo_interaction/state desk_p=path
+     ^ {* env=widgets_project/proj_env node=any}
+     = comp_opt | widgets_project/find_published_exact_slot gov '/sys/slot/chat_composer
+       {* env0=_ k_row=_} | widgets_project/intern_key env "gc|composer"
+     ? comp_opt
+       > ./none
+         = d_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_stretch
+         | (* env0 (widgets_abi/encode_node_raw k_row d_bx (widgets_model/props/diagnostic "Missing /sys/slot/chat_composer") 0 ./none ./none))
+       > {./some comp_ent=_}
+         ? (clim_world/eval_goo_view_entry_rich state gov desk_p comp_ent)
+           > {./err msg=_}
+             = d_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_stretch
+             | (* env0 (widgets_abi/encode_node_raw k_row d_bx (widgets_model/props/diagnostic msg) 0 ./none ./none))
+           > {./ok rv=_}
+             = in_opt  | widgets_project/find_rich_kind rv.nodes "input"
+               act_opt | widgets_project/find_rich_kind rv.nodes "action"
+             ? (or in_opt.is_none act_opt.is_none)
+               = d_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic (widgets_model/insets_all 8) 0 widgets_model/align_stretch
+               | (* env0 (widgets_abi/encode_node_raw k_row d_bx (widgets_model/props/diagnostic "Composer view missing input or action") 0 ./none ./none))
+             = rn_in  | in_opt.fall(rv.nodes.at(0))
+               rn_act | act_opt.fall(rv.nodes.at(0))
+               orig_i | rn_in.origin.fall(rv.origin)
+               orig_a | rn_act.origin.fall(rv.origin)
+               grp    | rn_act.meta.invocation_group.fall(row[nat]/empty)
+               form   | goo_interaction/form_key orig_a.target orig_a.recipe grp
+               {* defs=_ sls=_ has_bad=_} | goo_interaction/collect_rich_form_info rv.nodes form
+               base_v=str (? (gt rn_in.base.text.len 0) rn_in.base.text rn_in.meta.default_val)
+               cur_txt | goo_interaction/draft_text_for ist form rn_in.base.slot base_v
+               cur_ack | goo_interaction/draft_ack_for ist form rn_in.base.slot
+               cur_ct  | goo_interaction/draft_cleared_for ist form rn_in.base.slot
+               adm_enabled | and orig_a.writable (not has_bad)
+               req_sl=maybe[path] (? (gt rn_in.base.slot.len 0) (./some rn_in.base.slot) ./none)
+               adm | goo_interaction/admission
+                       orig_a.target orig_a.subject orig_a.writable orig_a.recipe
+                       rn_act.meta.original_route orig_a.expected_ver orig_a.displayed_ver
+                       orig_a.publication form defs sls rn_act.base.become ./true
+                       adm_enabled req_sl
+               {* env1=_ k_in=_}  | widgets_project/intern_key env0 (widgets_project/node_sig "gc" orig_i rn_in)
+               {* env2=_ k_btn=_} | widgets_project/intern_key env1 (widgets_project/node_sig "gc" orig_a rn_act)
+               {* env3=_ ftok=_}  | widgets_project/mint_field env2 form rn_in.base.slot base_v
+               {* env4=_ atok=_}  | widgets_project/upsert_goo_action env3 adm
+               lbl_in=str (? (gt rn_in.base.label.len 0) rn_in.base.label "Message")
+               lbl_bt=str (? (gt rn_act.base.text.len 0) rn_act.base.text "Send")
+               can_send | and adm_enabled (not (goo_interaction/is_blank cur_txt))
+               sub_opt=maybe[nat] (? adm_enabled (./some atok) ./none)
+               in_bx  | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic widgets_model/insets_zero 0 widgets_model/align_start
+               in_pr  | widgets_model/props/input ftok lbl_in cur_txt ./true sub_opt cur_ack cur_ct
+               in_nd  | widgets_abi/encode_node_raw k_in in_bx in_pr 0 ./none ./none
+               btn_bx | widgets_model/box_default
+               btn_pr | widgets_model/props/button lbl_bt sub_opt can_send widgets_model/button_primary
+               btn_nd | widgets_abi/encode_node_raw k_btn btn_bx btn_pr 0 ./none ./none
+               row_bx | widgets_model/box (widgets_model/axis_fill 1) widgets_model/axis_intrinsic
+                          (widgets_model/insets_all 8) 8 widgets_model/align_center
+               kids=row[any] [in_nd btn_nd]
+             | (* env4 (widgets_abi/encode_node_raw k_row row_bx (widgets_model/props/row) kids ./none ./none))
+
+   + make_screen
+     \ hdr=any feed=any comp=any
+     ^ any
+     = bx   | widgets_model/box_fill 0 widgets_model/align_stretch
+       kids=row[any] [hdr feed comp]
+     | widgets_abi/encode_node_raw 1 bx (widgets_model/props/col) kids ./none ./none
+
+   + make_diag_screen
+     \ msg=str
+     ^ any
+     = bx | widgets_model/box_fill 0 widgets_model/align_stretch
+     | widgets_abi/encode_node_raw 1 bx (widgets_model/props/diagnostic msg) 0 ./none ./none
+
+   + map_fields_for_form
+     \ env=widgets_project/proj_env form=goo_interaction/form_key fvs=row[widgets_model/field_value]
+     ^ either[str row[goo_interaction/field_snapshot]]
+     % i=nat 0 acc=list[goo_interaction/field_snapshot] ./nil
+     ^ either[str row[goo_interaction/field_snapshot]]
+     ? (ge i fvs.len) (./ok acc.row.rev)
+     = fv fvs.at(i)
+     ? (widgets_project/find_field_binding env fv.field)
+       > ./none (./err "Unknown or expired field token.")
+       > {./some fb=_}
+         = same_form=bool
+             | and (equal[path] fb.form.target form.target)
+                 (and (equal[path] fb.form.recipe form.recipe)
+                   (equal[row[nat]] fb.form.group_route form.group_route))
+         ? (not same_form) (./err "Field token belongs to another form.")
+         = sn | goo_interaction/field_snapshot fb.slot fv.edit_seq fv.text
+         | _ i.inc (list/cons[goo_interaction/field_snapshot] sn acc)
+
+   + handle_event
+     \ st=grove_chat_widgets/client_state prev_opt=maybe[any] raw_ev=any
+     ^ {* st=grove_chat_widgets/client_state pres=any}
+     ? (widgets_abi/decode_event raw_ev)
+       > {./err msg=_}
+         = tr | prev_opt.fall((:/make_diag_screen msg))
+         | (* st (widgets_abi/encode_presentation st.session_id 1 widgets_model/outcome_error (./some msg) tr))
+       > {./ok ev=_}
+         ? (not (eq ev.session st.session_id))
+           = tr | prev_opt.fall((:/make_diag_screen "session mismatch"))
+           | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_error (./some "session mismatch") tr))
+         ? (and st.has_last_event (eq ev.seq st.last_seq))
+           ? (equal raw_ev st.last_raw_event)
+             = tr | prev_opt.fall((:/make_diag_screen "retry"))
+             | (* st (widgets_abi/encode_presentation st.session_id ev.seq st.last_outcome st.last_msg tr))
+           = tr | prev_opt.fall((:/make_diag_screen "changed duplicate"))
+           | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "changed duplicate event") tr))
+         ? ev.intent
+           > op=widgets_model/intent/open
+             = ;cfg | :/read_peer_config (*)
+               {* cfg_host=_ cfg_sp=_ cfg_cp=_} cfg
+               ;setup | :/setup_remote_client st.ns cfg_host cfg_sp cfg_cp
+               {* ns1=_ srv_id=_ desk_p=_ mount_p=_ h_srv=_} setup
+               st0a | st.set_opened(./true).set_nonce(op.nonce).set_last_seq(ev.seq)
+               st0b | st0a.set_ns(ns1).set_server_id(srv_id).set_desk_p(desk_p)
+               st0  | st0b.set_mount_p(mount_p).set_helm_srv(h_srv).set_has_helm(./true)
+               {* st1=_ gov=_} | :/ensure_gov st0
+               env0 | widgets_project/reset_bindings st1.penv
+               {* env1=_ cache1=_ feed=_ sig=_ is_live=_ cnt=_}
+                 | :/project_remote_feed st1 gov env0 0
+               sub=str (? is_live (str/cat_all ["Mesa UDP live · " cnt.show " messages"])
+                                  (str/cat_all ["Mesa UDP syncing with " cfg_host ":" cfg_sp.show "..."]))
+               {* env2=_ hdr=_}  | :/make_header_node env1 "General · Grove Chat" sub
+               {* env3=_ comp=_} | :/project_desk_composer st1.ns gov env2 st1.ist st1.desk_p
+               tree | :/make_screen hdr feed comp
+               st2a | st1.set_penv(env3).set_msg_cache(cache1).set_live_sync_sig(sig)
+               st2b | st2a.set_last_raw_event(raw_ev).set_has_last_event(./true)
+               st2  | st2b.set_last_outcome(widgets_model/outcome_ok).set_last_msg(./none)
+             | (* st2 (widgets_abi/encode_presentation st2.session_id ev.seq widgets_model/outcome_ok ./none tree))
+
+           > ed=widgets_model/intent/edit
+             ? (widgets_project/find_field_binding st.penv ed.field)
+               > ./none
+                 = tr | prev_opt.fall((:/make_diag_screen "unknown field"))
+                 | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unknown field") tr))
+               > {./some fb=_}
+                 = ist1 | goo_interaction/set_draft st.ist fb.form fb.slot ed.text ed.edit_seq fb.base_value
+                   {* st_g=_ gov=_} | :/ensure_gov (st.set_ist(ist1).set_last_seq(ev.seq))
+                   {* env1=_ comp=_} | :/project_desk_composer st_g.ns gov st_g.penv st_g.ist st_g.desk_p
+                   st1 | st_g.set_penv(env1)
+                   tree=any
+                     ? prev_opt
+                       > {./some pt=_}
+                         = pk | widgets_abi/node_children pt
+                           hdr  | rep_ix 0 pk
+                           feed | rep_ix 1 pk
+                           kids=row[any] [hdr feed comp]
+                         | widgets_abi/node_with_children pt kids
+                       > ./none (:/make_diag_screen "missing prev")
+                   st2a | st1.set_last_raw_event(raw_ev).set_has_last_event(./true)
+                   st2  | st2a.set_last_outcome(widgets_model/outcome_ok).set_last_msg(./none)
+                 | (* st2 (widgets_abi/encode_presentation st2.session_id ev.seq widgets_model/outcome_ok ./none tree))
+
+           > ac=widgets_model/intent/activate
+             ? (widgets_project/find_action_binding st.penv ac.action)
+               > ./none
+                 = tr | prev_opt.fall((:/make_diag_screen "unknown action"))
+                 | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unknown action") tr))
+               > {./some ab=_}
+                 ? ab.op
+                   > ga=widgets_project/action_op/goo_action
+                     ? (:/map_fields_for_form st.penv ga.adm.form ac.fields)
+                       > {./err why=_}
+                         = tr | prev_opt.fall((:/make_diag_screen why))
+                         | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_refused (./some why) tr))
+                       > {./ok snaps=_}
+                         = ;now_ns | Now 0
+                           now_s   | div now_ns 1000000000
+                           res     | goo_interaction/execute_action st.ns st.ist ga.adm snaps st.nonce now_s
+                         ? res.refused
+                           = tr   | prev_opt.fall((:/make_diag_screen res.message))
+                             st1a | st.set_ist(res.state).set_last_seq(ev.seq)
+                             st1b | st1a.set_last_raw_event(raw_ev).set_has_last_event(./true)
+                             rm=maybe[str] (./some res.message)
+                             st1  | st1b.set_last_outcome(widgets_model/outcome_refused).set_last_msg(rm)
+                           | (* st1 (widgets_abi/encode_presentation st1.session_id ev.seq widgets_model/outcome_refused (./some res.message) tr))
+                         ' Commit outbox invocation cards under /<self>/our/<server> to live helm for Mesa UDP!
+                         = ;live_st | ? st.has_helm (:/helm_snapshot st.helm_srv res.ns) res.ns
+                           out_cmds | :/collect_our_diffs st.server_id res.ns live_st
+                           ;pushed  | ? st.has_helm (:/helm_commit st.helm_srv out_cmds) ./true
+                           ns_next  res.ns.set_peers(live_st.peers)
+                           st_g0    | st.set_ns(ns_next).set_ist(res.state).set_last_seq(ev.seq)
+                           {* st_g=_ gov=_} | :/ensure_gov st_g0
+                           {* env1=_ comp=_} | :/project_desk_composer st_g.ns gov st_g.penv st_g.ist st_g.desk_p
+                           st1 | st_g.set_penv(env1)
+                           tree=any
+                             ? prev_opt
+                               > {./some pt=_}
+                                 = pk   | widgets_abi/node_children pt
+                                   hdr  | rep_ix 0 pk
+                                   feed | rep_ix 1 pk
+                                   kids=row[any] [hdr feed comp]
+                                 | widgets_abi/node_with_children pt kids
+                               > ./none (:/make_diag_screen "missing prev")
+                           st2a | st1.set_last_raw_event(raw_ev).set_has_last_event(./true)
+                           st2  | st2a.set_last_outcome(widgets_model/outcome_committed).set_last_msg(./none)
+                         | (* st2 (widgets_abi/encode_presentation st2.session_id ev.seq widgets_model/outcome_committed ./none tree))
+                   > _ps=widgets_project/action_op/pane_select
+                     = tr | prev_opt.fall((:/make_diag_screen "unsupported"))
+                     | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unsupported") tr))
+                   > _pd=widgets_project/action_op/pane_deck
+                     = tr | prev_opt.fall((:/make_diag_screen "unsupported"))
+                     | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unsupported") tr))
+                   > _vt=widgets_project/action_op/view_tab
+                     = tr | prev_opt.fall((:/make_diag_screen "unsupported"))
+                     | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unsupported") tr))
+                   > _nb=widgets_project/action_op/nav_back
+                     = tr | prev_opt.fall((:/make_diag_screen "unsupported"))
+                     | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unsupported") tr))
+                   > _sc=widgets_project/action_op/switch_channel
+                     = tr | prev_opt.fall((:/make_diag_screen "unsupported"))
+                     | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_stale (./some "unsupported") tr))
+
+           > dm=widgets_model/intent/demand
+             ? (and (eq dm.edge 2) st.has_helm)
+               = ;live_st | :/helm_snapshot st.helm_srv st.ns
+                 ns_p     st.ns.set_peers(live_st.peers)
+                 ns_m     | :/sync_mount_descriptor st.server_id st.mount_p ns_p
+                 ns_r=namespace
+                   ? (grove/resource/poll_remote_receipt st.desk_p ['room] ns_m)
+                     > {./ok pair=_}
+                       = {* next_ns=_ ignored_o=_} pair
+                       next_ns
+                     > {./err _} ns_m
+                 st0 | st.set_ns(ns_r).set_last_seq(ev.seq)
+                 {* st_g=_ gov=_} | :/ensure_gov st0
+                 obs | grove/resource/read_mounted st_g.mount_p ['messages] [st_g.ns.self] st_g.ns
+                 pg  | grove/resource/read_collection_page st_g.mount_p ['messages] (./some ./asc) ./none 50 [st_g.ns.self] st_g.ns
+                 pend_opt | grove/resource/load_pending st_g.desk_p ['room] st_g.ns
+                 pend_tag=str
+                   ? pend_opt
+                     > {./some p=_} (? p.status.is_pending "pending" (? p.status.is_uncertain "uncertain" "done"))
+                     > ./none "idle"
+                 live_tag=str (? obs.status.is_live "live" "syncing")
+                 new_sig | str/cat_all [live_tag ":" pg.entries.len.show ":" pg.high_water.show ":" pend_tag]
+               ? (and (equal new_sig st.live_sync_sig) prev_opt.is_some)
+                 = pt   | prev_opt.fall((:/make_diag_screen "sync"))
+                   st1a | st_g.set_last_raw_event(raw_ev).set_has_last_event(./true)
+                   st1  | st1a.set_last_outcome(widgets_model/outcome_ok).set_last_msg(./none)
+                 | (* st1 (widgets_abi/encode_presentation st1.session_id ev.seq widgets_model/outcome_ok ./none pt))
+               = {* env1=_ cache1=_ feed=_ sig=_ is_live=_ cnt=_}
+                   | :/project_remote_feed st_g gov st_g.penv ev.seq
+                 sub=str (? is_live (str/cat_all ["Mesa UDP live · " cnt.show " messages"])
+                                    "Mesa UDP syncing...")
+                 {* env2=_ hdr=_} | :/make_header_node env1 "General · Grove Chat" sub
+                 {* env3=_ comp=_} | :/project_desk_composer st_g.ns gov env2 st_g.ist st_g.desk_p
+                 tree | :/make_screen hdr feed comp
+                 st2a | st_g.set_penv(env3).set_msg_cache(cache1).set_live_sync_sig(sig)
+                 st2b | st2a.set_last_raw_event(raw_ev).set_has_last_event(./true)
+                 st2  | st2b.set_last_outcome(widgets_model/outcome_ok).set_last_msg(./none)
+               | (* st2 (widgets_abi/encode_presentation st2.session_id ev.seq widgets_model/outcome_ok ./none tree))
+             = tr | prev_opt.fall((:/make_diag_screen "demand"))
+             | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_ok ./none tr))
+
+           > _bk=widgets_model/intent/back
+             = tr | prev_opt.fall((:/make_diag_screen "back"))
+             | (* st (widgets_abi/encode_presentation st.session_id ev.seq widgets_model/outcome_ok ./none tr))
+
+           > widgets_model/intent/close
+             = stop_cmd=row[foot_command]
+                 [(task/vine [st.ns.self 'io 'mesa] (writ/poke (myth/sing '/stop (pails/n 1))))]
+               ;stopped | ? st.has_helm (:/helm_commit st.helm_srv stop_cmd) ./true
+               st1 | st.set_closed(./true).set_has_helm(./false).set_last_seq(ev.seq)
+               tr  | prev_opt.fall((:/make_diag_screen "closed"))
+             | (* st1 (widgets_abi/encode_presentation st1.session_id ev.seq widgets_model/outcome_closed ./none tr))
+
+   + step_fn
+     \ st=grove_chat_widgets/client_state arg=any
+     ^ any
+     ? (widgets_abi/decode_step_arg arg)
+       > {./err msg=_}
+         = tree | :/make_diag_screen msg
+           pres | widgets_abi/encode_presentation
+                    st.session_id st.last_seq widgets_model/outcome_error
+                    (./some msg) tree
+           cont (\ next_arg=any (:/step_fn st next_arg))
+           pair=row[any] [cont pres]
+         pair
+       > {./ok decoded=_}
+         = {* prev=_ ignored_ev=_} decoded
+           raw_ev | rep_ix 1 arg
+           {* st1=_ pres=_} | :/handle_event st prev raw_ev
+           cont (\ next_arg=any (:/step_fn st1 next_arg))
+           pair=row[any] [cont pres]
+         pair
+
+   + precompute_gov
+     \ ns=namespace
+     ^ row[clim_world/published_entry]
+     | clim_world/gov_published ns
+
+   + boot_with_gov
+     \ ns=namespace gov0=row[clim_world/published_entry]
+     ^ any
+     = st0       | (:/initial_state ns).set_gov_pub(1).set_gov(gov0)
+       hello     | widgets_abi/encode_hello st0.session_id
+       next_cont (\ next_arg=any (:/step_fn st0 next_arg))
+       pair=row[any] [next_cont hello]
+     pair
+
+   + boot
+     \ ns=namespace
+     ^ any
+     | :/boot_with_gov ns row[clim_world/published_entry]/empty

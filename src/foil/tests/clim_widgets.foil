@@ -1,0 +1,564 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/native
+-* '/clim/ios_entry
+-* '/clim/goo/view
+-* '/clim/world/bridge
+-* '/clim/goo/interaction
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+-* '/clim/widgets/project
+-* '/clim/widgets/session
+
+ ' Unit tests for UIKit widgets ABI v2 encoding/decoding and Gate A session
+ ' continuation (hello, open, edit, subtree reuse, activate, retry, close).
+
+ + clim_widgets_tests
+   + make_event_raw
+     \ sess=nat seq=nat intent=any
+     ^ any
+     = r=row[any] [sess seq intent]
+     r
+
+   + abi_roundtrip_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = nonce=str "0123456789abcdef0123456789abcdef"
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev_open  | clim_widgets_tests/make_event_raw 9 1 open_i
+       dec_open | widgets_abi/decode_event ev_open
+       edit_i=row[any] [1 21 3 (str/to_atom "hello")]
+       ev_edit  | clim_widgets_tests/make_event_raw 9 7 edit_i
+       dec_edit | widgets_abi/decode_event ev_edit
+       f0=row[any] [21 4 (str/to_atom "hello!")]
+       flds=row[any] [f0]
+       act_i=row[any] [2 32 flds]
+       ev_act   | clim_widgets_tests/make_event_raw 9 8 act_i
+       dec_act  | widgets_abi/decode_event ev_act
+       bad_nonce_i=row[any] [0 0 (str/to_atom "NOT-HEX")]
+       dec_bad_nonce | widgets_abi/decode_event (clim_widgets_tests/make_event_raw 9 1 bad_nonce_i)
+       empty_opt     | widgets_abi/opt_nat ./none
+       zero_opt      | widgets_abi/opt_nat (./some 0)
+       empty_str_opt | widgets_abi/opt_str (./some "")
+     [(testing/true "open event decodes" dec_open.is_ok)
+      (testing/true "edit event decodes" dec_edit.is_ok)
+      (testing/true "activate event decodes" dec_act.is_ok)
+      (testing/true "bad nonce rejected" dec_bad_nonce.is_err)
+      (testing/nat "absent opt_nat is 0" 0 (clim_native/as_nat empty_opt))
+      (testing/nat "present zero opt_nat has len 1" 1 (clim_native/raw_len zero_opt))
+      (testing/nat "present zero opt_nat inner is 0" 0 (clim_native/raw_nat zero_opt 0))
+      (testing/nat "present empty str opt has len 1" 1 (clim_native/raw_len empty_str_opt))
+      (testing/nat "present empty str opt inner is 0" 0 (clim_native/raw_nat empty_str_opt 0))]
+
+   + session_lifecycle_checks
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns     | clim_ios/base_namespace
+       boot   | clim_ios/widgets_boot ns
+       hello  | clim_native/raw_at boot 1
+       abi_v  | clim_native/raw_nat hello 0
+       sess   | clim_native/raw_nat hello 1
+       nonce=str "0123456789abcdef0123456789abcdef"
+       ' Open
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       st0    | widgets_session/initial_state ns sess
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       out1   | clim_native/raw_nat pres1 2
+       tree1  | clim_native/raw_at pres1 4
+       feed1  | widgets_abi/node_child_at tree1 1
+       ' Edit with previousTree
+       edit_i=row[any] [1 21 1 (str/to_atom "hello")]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 edit_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       out2   | clim_native/raw_nat pres2 2
+       tree2  | clim_native/raw_at pres2 4
+       feed2  | widgets_abi/node_child_at tree2 1
+       ' Activate Send with snapshot field
+       f0=row[any] [21 2 (str/to_atom "hello!")]
+       flds=row[any] [f0]
+       act_i=row[any] [2 32 flds]
+       ev3    | clim_widgets_tests/make_event_raw sess 3 act_i
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2 (./some tree2) dec3 ev3
+       out3   | clim_native/raw_nat pres3 2
+       tree3  | clim_native/raw_at pres3 4
+       feed3  | widgets_abi/node_child_at tree3 1
+       feed3_n | clim_native/raw_len (widgets_abi/node_children feed3)
+       ' Exact retry of ev3 returns committed without inserting a second child
+       {* st3r=_ pres3r=_} | widgets_session/handle_event st3 (./some tree3) dec3 ev3
+       out3r  | clim_native/raw_nat pres3r 2
+       tree3r | clim_native/raw_at pres3r 4
+       feed3r_n | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree3r 1))
+       ' Blank Send is refused and preserves tree
+       f_blank=row[any] [21 3 (str/to_atom "   ")]
+       flds_b=row[any] [f_blank]
+       act_b=row[any] [2 32 flds_b]
+       ev4    | clim_widgets_tests/make_event_raw sess 4 act_b
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3r (./some tree3) dec4 ev4
+       out4   | clim_native/raw_nat pres4 2
+       ' Close
+       cls_i=row[any] [5]
+       ev5    | clim_widgets_tests/make_event_raw sess 5 cls_i
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree3) dec5 ev5
+       out5   | clim_native/raw_nat pres5 2
+     [(testing/nat "boot hello version is 2" 2 abi_v)
+      (testing/true "boot hello session is positive" (gt sess 0))
+      (testing/nat "open outcome is ok" 0 out1)
+      (testing/nat "edit outcome is ok" 0 out2)
+      (testing/true "feed preserved across edit" (equal feed1 feed2))
+      (testing/nat "activate send outcome is committed" 1 out3)
+      (testing/nat "feed grew from 3 to 4 messages" 4 feed3_n)
+      (testing/nat "retry returns committed" 1 out3r)
+      (testing/nat "retry does not duplicate child" 4 feed3r_n)
+      (testing/nat "blank send refused" 2 out4)
+      (testing/nat "close outcome is closed" 5 out5)]
+
+   + find_goo_action_token
+     \ env=widgets_project/proj_env want_invoke=bool
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i env.actions.len) ./none
+     = ab env.actions.at(i)
+     ? ab.op
+       > ga=widgets_project/action_op/goo_action
+         ? (equal ga.adm.has_invoke want_invoke) (./some ab.token)
+         | _ i.inc
+     | _ i.inc
+
+   + find_pane_select_token
+     \ env=widgets_project/proj_env want_target=path
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i env.actions.len) ./none
+     = ab env.actions.at(i)
+     ? ab.op
+       > ps=widgets_project/action_op/pane_select
+         ? (equal[path] ps.selected want_target) (./some ab.token)
+         | _ i.inc
+     | _ i.inc
+
+   + find_field_token_for_slot
+     \ env=widgets_project/proj_env want_slot=path
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i env.fields.len) ./none
+     = fb env.fields.at(i)
+     ? (equal[path] fb.slot want_slot) (./some fb.token)
+     | _ i.inc
+
+   + gate_c_notes_workspace_checks
+     ' Gate C Notes workspace end-to-end through widgets_session (zero coordinate clicks):
+     ' Open -> Detail -> pure become Edit -> edit ONLY /sys/title -> Save -> Detail
+     ' with untouched /sys/body intact -> select 2nd note -> verify follow target.
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0    | clim_ios/base_namespace
+       sess=nat 1
+       nonce=str "0123456789abcdef0123456789abcdef"
+       st0    | widgets_session/initial_state ns0 sess
+       ' 1. Open Notes fixture (fixture=1)
+       open_i=row[any] [0 1 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       out1   | clim_native/raw_nat pres1 2
+       tree1  | clim_native/raw_at pres1 4
+       root_props1 | clim_native/raw_at tree1 2
+       root_tag1   | clim_native/raw_nat root_props1 0
+       rev1   | clim_world/revision_epoch st1.ns
+       self_t ($x 17)
+       n1_p=path [self_t 'app 'notes 'list 'first]
+       n2_p=path [self_t 'app 'notes 'list 'second]
+       ' 2. Pure become Edit button (has_invoke = false): switches view override, rev unchanged!
+       ed_tok | (clim_widgets_tests/find_goo_action_token st1.penv ./false).fall(0)
+       act_ed=row[any] [2 ed_tok 0]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 act_ed
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       out2   | clim_native/raw_nat pres2 2
+       tree2  | clim_native/raw_at pres2 4
+       rev2   | clim_world/revision_epoch st2.ns
+       ov2    | goo_interaction/view_override_for st2.ist n1_p
+       ' 3. Edit ONLY /sys/title field token -> leave /sys/body untouched!
+       ft_title | (clim_widgets_tests/find_field_token_for_slot st2.penv '/sys/title).fall(0)
+       ed_t_i=row[any] [1 ft_title 1 (str/to_atom "First Note!")]
+       ev3    | clim_widgets_tests/make_event_raw sess 3 ed_t_i
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2 (./some tree2) dec3 ev3
+       out3   | clim_native/raw_nat pres3 2
+       tree3  | clim_native/raw_at pres3 4
+       rev3   | clim_world/revision_epoch st3.ns
+       ' 4. Activate Save (has_invoke = true + become /sys/slot/note_detail) with title snapshot!
+       sv_tok | (clim_widgets_tests/find_goo_action_token st3.penv ./true).fall(0)
+       ft_t3  | (clim_widgets_tests/find_field_token_for_slot st3.penv '/sys/title).fall(0)
+       f0=row[any] [ft_t3 2 (str/to_atom "First Note!")]
+       flds=row[any] [f0]
+       act_sv=row[any] [2 sv_tok flds]
+       ev4    | clim_widgets_tests/make_event_raw sess 4 act_sv
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3 (./some tree3) dec4 ev4
+       out4   | clim_native/raw_nat pres4 2
+       tree4  | clim_native/raw_at pres4 4
+       rev4   | clim_world/revision_epoch st4.ns
+       ov4    | goo_interaction/view_override_for st4.ist n1_p
+       saved_c | (clim_world/live_record st4.ns n1_p).fall(myth/new)
+       saved_t | clim_world/text_slot_of_myth saved_c '/sys/title
+       saved_b | clim_world/text_slot_of_myth saved_c '/sys/body
+       ' 5. Select 2nd note via pane_select token -> selection moves to n2_p!
+       sel2_tok | (clim_widgets_tests/find_pane_select_token st4.penv n2_p).fall(0)
+       act_sel2=row[any] [2 sel2_tok 0]
+       ev5    | clim_widgets_tests/make_event_raw sess 5 act_sel2
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree4) dec5 ev5
+       out5   | clim_native/raw_nat pres5 2
+       sel5   | goo_interaction/pane_selection_for st5.ist st5.pane_target '/current
+     [(testing/nat  "Notes open outcome is ok" 0 out1)
+      (testing/nat  "Notes workspace root is adaptive(9)" 9 root_tag1)
+      (testing/true "Edit pure-become token minted" (gt ed_tok 0))
+      (testing/nat  "Edit pure-become outcome is ok" 0 out2)
+      (testing/true "Edit pure-become switches override to note_edit" (equal ov2 (maybe/some[path] '/sys/slot/note_edit)))
+      (testing/nat  "Edit pure-become leaves namespace revision unchanged" rev1 rev2)
+      (testing/true "Title field token minted in note_edit" (gt ft_title 0))
+      (testing/nat  "Title edit outcome is ok" 0 out3)
+      (testing/nat  "Pure field edit leaves namespace revision unchanged" rev2 rev3)
+      (testing/true "Save invoke token minted" (gt sv_tok 0))
+      (testing/nat  "Save outcome is committed" 1 out4)
+      (testing/true "Save advances namespace revision" (gt rev4 rev3))
+      (testing/text "Save updated /sys/title" "First Note!" saved_t)
+      (testing/text "Save preserved untouched /sys/body" "Body one" saved_b)
+      (testing/true "Save+become returned override to note_detail" (equal ov4 (maybe/some[path] '/sys/slot/note_detail)))
+      (testing/true "Pane select token for note2 minted" (gt sel2_tok 0))
+      (testing/nat  "Select note2 outcome is ok" 0 out5)
+      (testing/true "Pane selection switched to note2" (equal sel5 (maybe/some[path] n2_p)))]
+
+   + gate_c_adversarial_semantics_checks
+     ' Gate C adversarial semantics (§8):
+     ' - Per-target draft isolation (two targets sharing recipe + slot)
+     ' - Stale X version (0 and nonzero), changed Y version, changed publication,
+     '   retargeted subject, and invalid control route each refuse without mutation
+     ' - Second branch of `or` + nested `present` preserves child view_origin
+     ' - Unsupported input kind renders diagnostic and disables enclosing write
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0 | clim_ios/base_namespace
+       {* ns1=_ folder=_ n1_p=_ n2_p=_} | widgets_project/seed_notes_fixture ns0
+       self_t ($x 17)
+       edit_recipe=path [self_t 'gov 'notes 'edit]
+       ' 1. Per-target draft isolation for same (recipe, slot) across n1_p and n2_p
+       f1   | goo_interaction/form_key n1_p edit_recipe [0]
+       f2   | goo_interaction/form_key n2_p edit_recipe [0]
+       is0  | goo_interaction/initial_state
+       is1  | goo_interaction/set_draft is0 f1 '/sys/title "Draft One" 1 "First Note"
+       is2  | goo_interaction/set_draft is1 f2 '/sys/title "Draft Two" 1 "Second Note"
+       d_n1 | goo_interaction/draft_text_for is2 f1 '/sys/title "fallback"
+       d_n2 | goo_interaction/draft_text_for is2 f2 '/sys/title "fallback"
+       ' 2. Captured version & admission checks on n1_p edit view
+       rv_ok | either/ok_val (clim_world/eval_goo_view_rich ns1 n1_p edit_recipe)
+       orig  rv_ok.origin
+       defs=row[{* path str}] [(* '/sys/title "First Note") (* '/sys/body "Body one")]
+       allowed=row[path] ['/sys/title '/sys/body]
+       adm_good | goo_interaction/admission
+                    orig.target orig.subject orig.writable orig.recipe
+                    [0 2] orig.expected_ver orig.displayed_ver orig.publication
+                    f1 defs allowed (./some '/sys/slot/note_detail) ./true ./true ./none
+       snaps=row[goo_interaction/field_snapshot] [(goo_interaction/field_snapshot '/sys/title 1 "Updated")]
+       nonce=str "abcdef0123456789abcdef0123456789"
+       ' 2a. Stale X version = 0 (captured 0 vs live nonzero) must refuse!
+       adm_x0  | adm_good.set_expected_ver(0)
+       res_x0  | goo_interaction/execute_action ns1 is2 adm_x0 snaps nonce 1700000001
+       ' 2b. Stale X version = nonzero wrong (expected + 99) must refuse!
+       adm_x99 | adm_good.set_expected_ver((add orig.expected_ver 99))
+       res_x99 | goo_interaction/execute_action ns1 is2 adm_x99 snaps nonce 1700000002
+       ' 2c. Changed Y version must refuse!
+       adm_y   | adm_good.set_displayed_ver((add orig.displayed_ver 7))
+       res_y   | goo_interaction/execute_action ns1 is2 adm_y snaps nonce 1700000003
+       ' 2d. Changed publication must refuse!
+       adm_pub | adm_good.set_publication((add orig.publication 5))
+       res_pub | goo_interaction/execute_action ns1 is2 adm_pub snaps nonce 1700000004
+       ' 2e. Retargeted subject must refuse!
+       adm_sub | adm_good.set_subject(n2_p)
+       res_sub | goo_interaction/execute_action ns1 is2 adm_sub snaps nonce 1700000005
+       ' 2f. Invalid control route must refuse!
+       adm_rt  | adm_good.set_control_route([9 9])
+       res_rt  | goo_interaction/execute_action ns1 is2 adm_rt snaps nonce 1700000006
+       ' 2g. Good captured admission commits cleanly!
+       res_ok  | goo_interaction/execute_action ns1 is2 adm_good snaps nonce 1700000007
+       ' 3. Second branch of `or` + nested `present` preserves child view_origin!
+       ref_slot=path [self_t 'gov 'notes 'child_ref]
+       c_path pail/brands[pails/p]
+       o_flds=row[{* path curb}] [(* ref_slot c_path)]
+       o_need=row[row[path]] [[ref_slot]]
+       o_ctr  | grove_role_runtime/spec o_flds o_need
+       f_ref  | goo/field "child_ref" ref_slot '/lib/grove/types/path ./true
+       e_ref  | rex/normalize (either/ok_val (rex/parse "outer.child_ref"))
+       or_a   | goo/node rex/zero_span "text" (list/one[rex] (rex/cord "")) ./nil
+       pr_nd  | goo/node rex/zero_span "present" ((list/one[rex] (rex/quip "'/sys/slot/note_edit")).cons(e_ref)) ./nil
+       or_nd  | goo/node rex/zero_span "or" ./nil ((list/one[goo/node] pr_nd).cons(or_a))
+       ov_p=path [self_t 'gov 'notes 'outer_view]
+       o_v    | goo/view rex/zero_span ov_p '/role '/sys/slot/outer_host "outer" (list/one or_nd) ./false ./nil
+       pub_o  | goo/published o_v (list/one f_ref) o_ctr (./ok o_v)
+       outer_p=path [self_t 'app 'notes 'outer_host]
+       m_ov   | (myth/sing system_vocabulary/grove/view pub_o).put('/sys/lede (pails/t "Outer"))
+       m_out  | (myth/sing '/sys/lede (pails/t "Outer Host")).put(ref_slot (pails/p n2_p))
+       ns_or  | (clim_world/apply_local ns1 [(task/vine ov_p (writ/make m_ov)) (task/vine outer_p (writ/make m_out))]).state
+       rv_or  | either/ok_val (clim_world/eval_goo_view_rich ns_or outer_p ov_p)
+       or_chosen | rv_or.nodes.at(0).children.at(0)
+       or_route_is_1 | equal[row[nat]] or_chosen.meta.original_route [0 1]
+       spliced_child_orig=maybe[clim_world/view_origin]
+         ? (gt or_chosen.children.len 0) or_chosen.children.at(0).origin
+         ./none
+       spliced_targets_n2=bool
+         ? spliced_child_orig
+           > {./some co=_} (and (equal[path] co.target n2_p) (equal[path] co.recipe edit_recipe))
+           > ./none        ./false
+       ' 4. Unsupported input kind renders diagnostic and disables enclosing submit action!
+       a_badk | rex/rune "=" [(rex/word "kind") (rex/cord "date_picker")]
+       bad_in | goo/node rex/zero_span "input" ((list/one[rex] a_badk).cons((rex/quip "'/sys/title"))) ./nil
+       e_pk   | rex/normalize (either/ok_val (rex/parse ".poke"))
+       a_act  | rex/rune "=" [(rex/word "action") e_pk]
+       a_on   | rex/rune "=" [(rex/word "on") (rex/word "note")]
+       sav2   | goo/node rex/zero_span "action" (list/one[rex] (rex/cord "Save")) ./nil
+       b_grp  | goo/node rex/zero_span "group" ((list/one[rex] a_act).cons(a_on)) ((list/one[goo/node] sav2).cons(bad_in))
+       bv_p=path [self_t 'gov 'notes 'bad_input_view]
+       b_v    | goo/view rex/zero_span bv_p '/role '/sys/slot/bad_edit "note" (list/one b_grp) ./false ./nil
+       t_slot=path '/sys/title
+       c_txt  pail/brands[pails/t]
+       b_ctr  | grove_role_runtime/spec [(* t_slot c_txt)] [[t_slot]]
+       f_t    | goo/field "title" t_slot '/lib/grove/types/text ./true
+       pub_b  | goo/published b_v (list/one f_t) b_ctr (./ok b_v)
+       m_bv   | (myth/sing system_vocabulary/grove/view pub_b).put('/sys/lede (pails/t "BadInput"))
+       ns_b   | (clim_world/apply_local ns1 [(task/vine bv_p (writ/make m_bv))]).state
+       rv_b   | either/ok_val (clim_world/eval_goo_view_rich ns_b n1_p bv_p)
+       {* env_b=_ _} | widgets_project/project_rich_list widgets_project/empty_env is0 "bad" rv_b.origin rv_b.nodes rv_b.nodes
+       bad_action_disabled=bool
+         ? (gt env_b.actions.len 0)
+           ? env_b.actions.at(0).op
+             > ga=widgets_project/action_op/goo_action (not ga.adm.enabled)
+           ./false
+         ./false
+     [(testing/text "Per-target draft preserved for note1" "Draft One" d_n1)
+      (testing/text "Per-target draft preserved for note2" "Draft Two" d_n2)
+      (testing/true "Captured zero X version refused without mutation" res_x0.refused)
+      (testing/true "Stale nonzero X version refused without mutation" res_x99.refused)
+      (testing/true "Changed Y version refused without mutation" res_y.refused)
+      (testing/true "Changed publication refused without mutation" res_pub.refused)
+      (testing/true "Retargeted subject refused without mutation" res_sub.refused)
+      (testing/true "Invalid control route refused without mutation" res_rt.refused)
+      (testing/true "Valid captured admission commits cleanly" res_ok.committed)
+      (testing/true "Second branch of `or` preserves original route [0 1]" or_route_is_1)
+      (testing/true "Nested `present` captures spliced child target & recipe origin" spliced_targets_n2)
+      (testing/true "Unsupported input kind disables enclosing write action" bad_action_disabled)]
+
+   + find_switch_channel_token
+     \ env=widgets_project/proj_env want_target=path
+     ^ maybe[nat]
+     % i=nat 0
+     ^ maybe[nat]
+     ? (ge i env.actions.len) ./none
+     = ab env.actions.at(i)
+     ? ab.op
+       > sc=widgets_project/action_op/switch_channel
+         ? (equal[path] sc.target want_target) (./some ab.token)
+         | _ i.inc
+     | _ i.inc
+
+   + gate_d_real_chat_send_and_switch_checks
+     ' Gate D real Chat adapter: exact /sys/slot/shuin_native_composer & /sys/slot/shuin_entry,
+     ' verbatim subtree reuse on draft edit, channel switching twice with independent drafts,
+     ' real goo_runtime/act Send inspecting created namespace child, and exact retry idempotency.
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0    | clim_ios/base_namespace
+       {* ns1=_ ch1=_ ch2=_} | widgets_project/seed_chat_fixture ns0 5 ./false
+       sess=nat 1
+       nonce=str "0123456789abcdef0123456789abcdef"
+       st0    | widgets_session/initial_state ns1 sess
+       ' 1. Open real Chat (fixture=0)
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       out1   | clim_native/raw_nat pres1 2
+       tree1  | clim_native/raw_at pres1 4
+       sw1    | widgets_abi/node_child_at tree1 0
+       feed1  | widgets_abi/node_child_at tree1 1
+       cnt1   | clim_native/raw_len (widgets_abi/node_children feed1)
+       ' 2. Edit draft on ch1 -> switcher & feed reused verbatim!
+       ft1    | (clim_widgets_tests/find_field_token_for_slot st1.penv '/sys/content).fall(0)
+       ed1_i=row[any] [1 ft1 1 (str/to_atom "Draft on hangout")]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 ed1_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       tree2  | clim_native/raw_at pres2 4
+       sw2    | widgets_abi/node_child_at tree2 0
+       feed2  | widgets_abi/node_child_at tree2 1
+       ' 3. Switch channel to ch2 (#waiting-for-godot) -> ch2 has 1 message!
+       sw_c2  | (clim_widgets_tests/find_switch_channel_token st2.penv ch2).fall(0)
+       act_c2=row[any] [2 sw_c2 0]
+       ev3    | clim_widgets_tests/make_event_raw sess 3 act_c2
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2 (./some tree2) dec3 ev3
+       tree3  | clim_native/raw_at pres3 4
+       feed3  | widgets_abi/node_child_at tree3 1
+       cnt3   | clim_native/raw_len (widgets_abi/node_children feed3)
+       ' 4. Switch back to ch1 (#limited-hangout) -> ch1 draft survived!
+       sw_c1  | (clim_widgets_tests/find_switch_channel_token st3.penv ch1).fall(0)
+       act_c1=row[any] [2 sw_c1 0]
+       ev4    | clim_widgets_tests/make_event_raw sess 4 act_c1
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3 (./some tree3) dec4 ev4
+       tree4  | clim_native/raw_at pres4 4
+       comp4  | widgets_abi/node_child_at tree4 2
+       inp4   | widgets_abi/node_child_at comp4 0
+       inp4_p | clim_native/raw_at inp4 2
+       inp4_v | str/from_atom (clim_native/raw_nat inp4_p 3)
+       ' 5. Send message via published Goo action on ch1 -> real namespace child created!
+       snd_tok | (clim_widgets_tests/find_goo_action_token st4.penv ./true).fall(0)
+       ft4     | (clim_widgets_tests/find_field_token_for_slot st4.penv '/sys/content).fall(0)
+       f0=row[any] [ft4 2 (str/to_atom "Hello real shuin-chat!")]
+       flds=row[any] [f0]
+       act_s=row[any] [2 snd_tok flds]
+       ev5    | clim_widgets_tests/make_event_raw sess 5 act_s
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree4) dec5 ev5
+       out5   | clim_native/raw_nat pres5 2
+       tree5  | clim_native/raw_at pres5 4
+       feed5  | widgets_abi/node_child_at tree5 1
+       cnt5   | clim_native/raw_len (widgets_abi/node_children feed5)
+       ' Inspect actual created namespace child via goo_runtime/child_key("ui-<nonce>-1")!
+       inv_id | str/cat_all ["ui-" nonce "-1"]
+       child_p | ch1.snoc((goo_runtime/child_key inv_id))
+       child_m | (clim_world/live_record st5.ns child_p).fall(myth/new)
+       child_c | clim_world/text_slot_of_myth child_m '/sys/content
+       child_a | clim_world/text_slot_of_myth child_m '/sys/author
+       ' 6. Exact retry of ev5 returns committed without duplicating feed child!
+       {* st5r=_ pres5r=_} | widgets_session/handle_event st5 (./some tree5) dec5 ev5
+       out5r  | clim_native/raw_nat pres5r 2
+       cnt5r  | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at (clim_native/raw_at pres5r 4) 1))
+     [(testing/true "Real Chat mode activated" st1.real_chat)
+      (testing/nat  "Open chat outcome is ok" 0 out1)
+      (testing/nat  "Open chat reads 1 physical page" 1 st1.chat_feed.page_reads)
+      (testing/nat  "Initial #limited-hangout has 5 messages" 5 cnt1)
+      (testing/true "Draft edit preserves switcher verbatim" (equal sw1 sw2))
+      (testing/true "Draft edit preserves feed verbatim" (equal feed1 feed2))
+      (testing/nat  "Switched to #waiting-for-godot (1 message)" 1 cnt3)
+      (testing/text "Switching back to #limited-hangout restored its draft" "Draft on hangout" inp4_v)
+      (testing/nat  "Real Goo Send outcome is committed" 1 out5)
+      (testing/nat  "Feed grew from 5 to 6 after real Send" 6 cnt5)
+      (testing/text "Created namespace child has submitted /sys/content" "Hello real shuin-chat!" child_c)
+      (testing/text "Created namespace child got /sys/author from published view" "Ren Takeda" child_a)
+      (testing/nat  "Exact retry returns committed" 1 out5r)
+      (testing/nat  "Exact retry does not duplicate child" 6 cnt5r)]
+
+   + gate_d_bounded_paging_checks
+     ' Gate D bounded 3-page window (§7 & §8):
+     ' 180 physical children (page 1 = 40 msgs, page 2 = 40 non-msgs [empty filtered page],
+     ' pages 3-5 = 100 msgs): reads 1 page at open, advances past 40/48/64, does NOT chase
+     ' empty filtered page recursively, caps retained pages at 3 with offscreen eviction,
+     ' replays saved start cursor backwards, and resets cleanly on epoch conflict!
+     \ ignored=unit
+     ^ row[testing/check]
+     = ns0    | clim_ios/base_namespace
+       {* ns1=_ ch1=_ _} | widgets_project/seed_chat_fixture ns0 180 ./true
+       sess=nat 1
+       nonce=str "fedcba9876543210fedcba9876543210"
+       st0    | widgets_session/initial_state ns1 sess
+       ' 1. Open -> reads ONLY 1 physical page (40 messages), after_token present, before_token none!
+       open_i=row[any] [0 0 (str/to_atom nonce)]
+       ev1    | clim_widgets_tests/make_event_raw sess 1 open_i
+       dec1   | either/ok_val (widgets_abi/decode_event ev1)
+       {* st1=_ pres1=_} | widgets_session/handle_event st0 ./none dec1 ev1
+       tree1  | clim_native/raw_at pres1 4
+       cnt1   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree1 1))
+       at1    | st1.chat_feed.after_token.fall(0)
+       ' 2. Demand after -> Page 2 (40 non-messages -> 0 matching entries, usable continuation kept!)
+       dm2_i=row[any] [3 st1.chat_feed.list_id st1.chat_feed.generation 1 at1 0]
+       ev2    | clim_widgets_tests/make_event_raw sess 2 dm2_i
+       dec2   | either/ok_val (widgets_abi/decode_event ev2)
+       {* st2=_ pres2=_} | widgets_session/handle_event st1 (./some tree1) dec2 ev2
+       tree2  | clim_native/raw_at pres2 4
+       cnt2   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree2 1))
+       at2    | st2.chat_feed.after_token.fall(0)
+       ' 2b. Reusing stale cursor at1 must return outcome_stale!
+       dm_stale_i=row[any] [3 st2.chat_feed.list_id st2.chat_feed.generation 1 at1 0]
+       ev2s   | clim_widgets_tests/make_event_raw sess 3 dm_stale_i
+       dec2s  | either/ok_val (widgets_abi/decode_event ev2s)
+       {* st2s=_ pres2s=_} | widgets_session/handle_event st2 (./some tree2) dec2s ev2s
+       out2s  | clim_native/raw_nat pres2s 2
+       ' 3. Demand after -> Page 3 (40 messages -> total 80 messages, 3 retained pages!)
+       dm3_i=row[any] [3 st2s.chat_feed.list_id st2s.chat_feed.generation 1 at2 0]
+       ev3    | clim_widgets_tests/make_event_raw sess 4 dm3_i
+       dec3   | either/ok_val (widgets_abi/decode_event ev3)
+       {* st3=_ pres3=_} | widgets_session/handle_event st2s (./some tree2) dec3 ev3
+       tree3  | clim_native/raw_at pres3 4
+       cnt3   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree3 1))
+       at3    | st3.chat_feed.after_token.fall(0)
+       ' 4. Demand after -> Page 4 (40 messages -> evicts page 1! retained_pages == 3, first_retained_idx == 1, before_token == some!)
+       dm4_i=row[any] [3 st3.chat_feed.list_id st3.chat_feed.generation 1 at3 0]
+       ev4    | clim_widgets_tests/make_event_raw sess 5 dm4_i
+       dec4   | either/ok_val (widgets_abi/decode_event ev4)
+       {* st4=_ pres4=_} | widgets_session/handle_event st3 (./some tree3) dec4 ev4
+       tree4  | clim_native/raw_at pres4 4
+       cnt4   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree4 1))
+       bt4    | st4.chat_feed.before_token.fall(0)
+       ' 5. Demand before -> replays saved page-1 start handle, evicts page 4, returns to first_retained_idx == 0!
+       dm5_i=row[any] [3 st4.chat_feed.list_id st4.chat_feed.generation 0 bt4 0]
+       ev5    | clim_widgets_tests/make_event_raw sess 6 dm5_i
+       dec5   | either/ok_val (widgets_abi/decode_event ev5)
+       {* st5=_ pres5=_} | widgets_session/handle_event st4 (./some tree4) dec5 ev5
+       tree5  | clim_native/raw_at pres5 4
+       cnt5   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree5 1))
+       at5    | st5.chat_feed.after_token.fall(0)
+       ' 6. Edit draft + inject external namespace write (epoch conflict!) -> Demand resets to page 1 with new generation & preserves draft!
+       ft5    | (clim_widgets_tests/find_field_token_for_slot st5.penv '/sys/content).fall(0)
+       ed_i=row[any] [1 ft5 1 (str/to_atom "Keep this draft")]
+       ev6    | clim_widgets_tests/make_event_raw sess 7 ed_i
+       dec6   | either/ok_val (widgets_abi/decode_event ev6)
+       {* st6=_ pres6=_} | widgets_session/handle_event st5 (./some tree5) dec6 ev6
+       tree6  | clim_native/raw_at pres6 4
+       ext_m  | ((myth/sing '/sys/content (pails/t "External write")).put('/sys/author (pails/t "Bob"))).put('/sys/now (pails/dm 1700009999))
+       ns_ext | (clim_world/apply_local st6.ns [(task/vine (ch1.snoc('ext_msg)) (writ/make ext_m))]).state
+       st6_ext | st6.set_ns(ns_ext)
+       dm7_i=row[any] [3 st6_ext.chat_feed.list_id st6_ext.chat_feed.generation 1 at5 0]
+       ev7    | clim_widgets_tests/make_event_raw sess 8 dm7_i
+       dec7   | either/ok_val (widgets_abi/decode_event ev7)
+       {* st7=_ pres7=_} | widgets_session/handle_event st6_ext (./some tree6) dec7 ev7
+       tree7  | clim_native/raw_at pres7 4
+       cnt7   | clim_native/raw_len (widgets_abi/node_children (widgets_abi/node_child_at tree7 1))
+       comp7  | widgets_abi/node_child_at tree7 2
+       inp7_v | str/from_atom (clim_native/raw_nat (clim_native/raw_at (widgets_abi/node_child_at comp7 0) 2) 3)
+     [(testing/nat  "Open reads exactly 1 physical page" 1 st1.chat_feed.page_reads)
+      (testing/nat  "Page 1 has 40 messages" 40 cnt1)
+      (testing/true "Page 1 has after_token continuation" (gt at1 0))
+      (testing/nat  "Empty filtered page 2 reads 1 page (total 2)" 2 st2.chat_feed.page_reads)
+      (testing/nat  "Empty filtered page 2 keeps count 40 (no recursive chase)" 40 cnt2)
+      (testing/true "Empty filtered page 2 preserves usable after_token" (gt at2 0))
+      (testing/nat  "Stale cursor at1 returns outcome_stale(3)" 3 out2s)
+      (testing/nat  "Page 3 advances past 48/64 to 80 messages" 80 cnt3)
+      (testing/nat  "Page 4 evicts page 1 keeping max 3 retained pages" 3 st4.chat_feed.retained_pages.len)
+      (testing/nat  "Page 4 first_retained_idx advanced to 1" 1 st4.chat_feed.first_retained_idx)
+      (testing/nat  "Page 4 window holds pages 2+3+4 (0+40+40 = 80 msgs)" 80 cnt4)
+      (testing/true "Page 4 exposes before_token for backwards replay" (gt bt4 0))
+      (testing/nat  "Demand before replays page 1 back to first_retained_idx 0" 0 st5.chat_feed.first_retained_idx)
+      (testing/nat  "Demand before retains 3 pages (80 msgs)" 80 cnt5)
+      (testing/nat  "Epoch conflict bumps generation to 2" 2 st7.chat_feed.generation)
+      (testing/nat  "Epoch conflict restarts cleanly at page 1 (40 msgs)" 40 cnt7)
+      (testing/text "Epoch conflict preserves active composer draft" "Keep this draft" inp7_v)]
+
+ + tests
+   ^ row[testing/case]
+   [(testing/case "clim/widgets ABI v2 roundtrip" clim_widgets_tests/abi_roundtrip_checks)
+    (testing/case "clim/widgets Gate A session lifecycle" clim_widgets_tests/session_lifecycle_checks)
+    (testing/case "clim/widgets Gate C Notes workspace (no coord clicks)" clim_widgets_tests/gate_c_notes_workspace_checks)
+    (testing/case "clim/widgets Gate C adversarial semantics" clim_widgets_tests/gate_c_adversarial_semantics_checks)
+    (testing/case "clim/widgets Gate D real Chat Send & channel switching" clim_widgets_tests/gate_d_real_chat_send_and_switch_checks)
+    (testing/case "clim/widgets Gate D bounded 3-page paging & epoch conflict" clim_widgets_tests/gate_d_bounded_paging_checks)]

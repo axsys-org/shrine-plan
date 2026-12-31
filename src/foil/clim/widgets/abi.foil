@@ -1,0 +1,436 @@
+~~ next
+-* '/stdlib/base
+-* '/clim/native
+-* '/clim/widgets/model
+
+ ' Direct PLAN ABI v2 encoder, decoder, and zero-copy subtree reuse helpers.
+ ' Every emitted value uses raw head-zero PLAN rows (0 a b ...) and direct
+ ' naturals/UTF-8 cords so UIKit reads promoted store values directly and Foil
+ ' can reuse frozen subtrees verbatim by pointer identity.
+
+ + widgets_abi
+   ' --- Optional encoding: 0 = absent, [x] = present (incl. [0] for present 0) ---
+
+   + opt_nat
+     \ m=maybe[nat]
+     ^ any
+     ? m
+       > {./some n=_}
+         = r=row[any] [n]
+         r
+       > ./none 0
+
+   + opt_str
+     \ m=maybe[str]
+     ^ any
+     ? m
+       > {./some s=_}
+         = r=row[any] [(str/to_atom s)]
+         r
+       > ./none 0
+
+   + opt_bool
+     \ m=maybe[bool]
+     ^ any
+     ? m
+       > {./some b=_}
+         = v=nat (? b 1 0)
+           r=row[any] [v]
+         r
+       > ./none 0
+
+   + opt_focus
+     \ m=maybe[widgets_model/focus_ref]
+     ^ any
+     ? m
+       > {./some f=_}
+         = pair=row[any] [f.seq f.key]
+           r=row[any] [pair]
+         r
+       > ./none 0
+
+   ' --- Outbound ABI v2 encoders ---
+
+   + encode_hello
+     \ session=nat
+     ^ any
+     = r=row[any] [widgets_model/abi_version session]
+     r
+
+   + encode_size
+     \ s=widgets_model/size
+     ^ any
+     ? s
+       > widgets_model/size/intrinsic
+         = r=row[any] [0]
+         r
+       > f=widgets_model/size/fixed
+         = r=row[any] [1 f.points]
+         r
+       > fl=widgets_model/size/fill
+         = r=row[any] [2 fl.weight]
+         r
+
+   + encode_axis
+     \ a=widgets_model/axis
+     ^ any
+     = r=row[any]
+         [(widgets_abi/encode_size a.size)
+          (widgets_abi/opt_nat a.min)
+          (widgets_abi/opt_nat a.max)]
+     r
+
+   + encode_insets
+     \ ins=widgets_model/insets
+     ^ any
+     = r=row[any] [ins.top ins.leading ins.bottom ins.trailing]
+     r
+
+   + encode_box
+     \ b=widgets_model/box
+     ^ any
+     = r=row[any]
+         [(widgets_abi/encode_axis b.x)
+          (widgets_abi/encode_axis b.y)
+          (widgets_abi/encode_insets b.inset)
+          b.gap
+          b.align]
+     r
+
+   + encode_options
+     \ opts=row[widgets_model/option_item]
+     ^ any
+     = n opts.len
+     ? (eq n 0) 0
+     % i=nat 0 acc=list[any] ./nil
+     ^ any
+     ? (ge i n)
+       = out=row[any] acc.row.rev
+       out
+     = o opts.at(i)
+       item=row[any] [o.key (str/to_atom o.label) o.action]
+     | _ i.inc (list/cons[any] item acc)
+
+   + encode_props
+     \ p=widgets_model/props
+     ^ any
+     ? p
+       > widgets_model/props/row
+         = r=row[any] [0]
+         r
+       > widgets_model/props/col
+         = r=row[any] [1]
+         r
+       > st=widgets_model/props/stack
+         = r=row[any] [2 st.anchor]
+         r
+       > tx=widgets_model/props/text
+         = r=row[any] [3 (str/to_atom tx.text) tx.role (widgets_abi/opt_nat tx.lines)]
+         r
+       > bt=widgets_model/props/button
+         = en=nat (? bt.enabled 1 0)
+           r=row[any] [4 (str/to_atom bt.label) (widgets_abi/opt_nat bt.action) en bt.role]
+         r
+       > inp=widgets_model/props/input
+         = ml=nat (? inp.multiline 1 0)
+           r=row[any]
+             [5 inp.field (str/to_atom inp.label) (str/to_atom inp.value)
+              ml (widgets_abi/opt_nat inp.submit) inp.ack
+              (widgets_abi/opt_nat inp.cleared_through)]
+         r
+       > ls=widgets_model/props/list
+         = r=row[any]
+             [6 ls.id ls.generation ls.anchor
+              (widgets_abi/opt_nat ls.before)
+              (widgets_abi/opt_nat ls.after)
+              (widgets_abi/opt_focus ls.focus)]
+         r
+       > widgets_model/props/scroll
+         = r=row[any] [7]
+         r
+       > sw=widgets_model/props/switcher
+         = r=row[any] [8 (widgets_abi/encode_options sw.options) sw.selected]
+         r
+       > ad=widgets_model/props/adaptive
+         = r=row[any] [9 ad.breakpoint]
+         r
+       > nv=widgets_model/props/navigation
+         = r=row[any] [10 (str/to_atom nv.title) (widgets_abi/opt_nat nv.back)]
+         r
+       > dg=widgets_model/props/diagnostic
+         = r=row[any] [11 (str/to_atom dg.message)]
+         r
+
+   + encode_node_raw
+     ' Build a Node = [key box props children activate? selected?] where
+     ' children is already a raw PLAN row (0 for empty, or row[any] of frozen/new nodes).
+     \ key=nat box=widgets_model/box props=widgets_model/props
+       children=any activate=maybe[nat] selected=maybe[bool]
+     ^ any
+     = r=row[any]
+         [key
+          (widgets_abi/encode_box box)
+          (widgets_abi/encode_props props)
+          children
+          (widgets_abi/opt_nat activate)
+          (widgets_abi/opt_bool selected)]
+     r
+
+   + encode_presentation
+     \ session=nat seq=nat outcome=nat message=maybe[str] tree=any
+     ^ any
+     = r=row[any] [session seq outcome (widgets_abi/opt_str message) tree]
+     r
+
+   ' --- Zero-copy raw frozen Node inspection & path reconstruction ---
+
+   + node_children
+     \ node_raw=any
+     ^ any
+     | clim_native/raw_at node_raw 3
+
+   + node_child_at
+     \ node_raw=any idx=nat
+     ^ any
+     | clim_native/raw_at (widgets_abi/node_children node_raw) idx
+
+   + node_with_children
+     ' Reuse key, box, props, activate?, selected? verbatim from a frozen node.
+     \ node_raw=any new_children=any
+     ^ any
+     = r=row[any]
+         [(clim_native/raw_at node_raw 0)
+          (clim_native/raw_at node_raw 1)
+          (clim_native/raw_at node_raw 2)
+          new_children
+          (clim_native/raw_at node_raw 4)
+          (clim_native/raw_at node_raw 5)]
+     r
+
+   + node_with_props_and_children
+     ' Reuse key, box, activate?, selected? verbatim from a frozen node.
+     \ node_raw=any new_props=any new_children=any
+     ^ any
+     = r=row[any]
+         [(clim_native/raw_at node_raw 0)
+          (clim_native/raw_at node_raw 1)
+          new_props
+          new_children
+          (clim_native/raw_at node_raw 4)
+          (clim_native/raw_at node_raw 5)]
+     r
+
+   + raw_row_snoc
+     ' Append one new raw child onto an existing frozen raw children row,
+     ' preserving every existing child pl_val verbatim.
+     \ existing=any extra=any
+     ^ any
+     = n | clim_native/raw_len existing
+     ? (eq n 0)
+       = r=row[any] [extra]
+       r
+     % i=nat 0 acc=list[any] ./nil
+     ^ any
+     ? (ge i n)
+       = out=row[any] (list/cons[any] extra acc).row.rev
+       out
+     | _ i.inc (list/cons[any] (rep_ix i existing) acc)
+
+   + raw_row_slice
+     ' Extract [start .. start+count) from a frozen raw row preserving pl_vals verbatim.
+     \ existing=any start=nat count=nat
+     ^ any
+     = n   | clim_native/raw_len existing
+       end | if (le (add start count) n) (add start count) n
+     ? (ge start end) 0
+     % i=nat start acc=list[any] ./nil
+     ^ any
+     ? (ge i end)
+       = out=row[any] acc.row.rev
+       out
+     | _ i.inc (list/cons[any] (rep_ix i existing) acc)
+
+   + raw_row_concat
+     ' Concatenate two raw rows preserving all child pl_vals verbatim.
+     \ a=any b=any
+     ^ any
+     = na | clim_native/raw_len a
+       nb | clim_native/raw_len b
+     ? (eq na 0) b
+     ? (eq nb 0) a
+     = acc0=list[any]
+         % i=nat 0 acc=list[any] ./nil
+         ^ list[any]
+         ? (ge i na) acc
+         | _ i.inc (list/cons[any] (rep_ix i a) acc)
+     % j=nat 0 acc=list[any] acc0
+     ^ any
+     ? (ge j nb)
+       = out=row[any] acc.row.rev
+       out
+     | _ j.inc (list/cons[any] (rep_ix j b) acc)
+
+   ' --- Inbound ABI v2 decoders ---
+
+   + is_hex32
+     \ s=str
+     ^ bool
+     ? (not (eq s.len 32)) ./false
+     % i=nat 0
+     ^ bool
+     ? (ge i 32) ./true
+     = b | load8 i s
+       digit | and (ge b 48) (le b 57)
+       lower | and (ge b 97) (le b 102)
+     ? (or digit lower) (_ i.inc)
+     ./false
+
+   + raw_is_nat
+     \ raw=any
+     ^ bool
+     | gt (rep_nat raw) 0
+
+   + raw_nat_checked
+     \ raw=any
+     ^ maybe[nat]
+     ? (widgets_abi/raw_is_nat raw) (./some (rep_hd raw))
+     ./none
+
+   + raw_str_checked
+     \ raw=any
+     ^ maybe[str]
+     ? (widgets_abi/raw_is_nat raw) (./some (str/from_atom (rep_hd raw)))
+     ./none
+
+   + decode_field_values
+     \ raw=any
+     ^ either[str row[widgets_model/field_value]]
+     ? (widgets_abi/raw_is_nat raw)
+       ? (eq (rep_hd raw) 0) (./ok row[widgets_model/field_value]/empty)
+       | ./err "fields must be a row"
+     ? (not (and (gt (rep_app raw) 0) (eq (rep_hd raw) 0)))
+       | ./err "fields must be a head-zero row"
+     = n | rep_sz raw
+     % i=nat 0 acc=list[widgets_model/field_value] ./nil
+     ^ either[str row[widgets_model/field_value]]
+     ? (ge i n) (./ok acc.row.rev)
+     = entry | rep_ix i raw
+     ? (not (eq (clim_native/raw_len entry) 3))
+       | ./err "field entry must have arity 3"
+     > {./some fid=_} (widgets_abi/raw_nat_checked (rep_ix 0 entry))
+       | ./err "field handle must be a nat"
+     > {./some eseq=_} (widgets_abi/raw_nat_checked (rep_ix 1 entry))
+       | ./err "field editSeq must be a nat"
+     > {./some txt=_} (widgets_abi/raw_str_checked (rep_ix 2 entry))
+       | ./err "field text must be a cord"
+     ? (eq fid 0) (./err "field handle must be positive")
+     = fv | widgets_model/field_value fid eseq txt
+     | _ i.inc (list/cons[widgets_model/field_value] fv acc)
+
+   + decode_visible_keys
+     \ raw=any
+     ^ either[str row[nat]]
+     ? (widgets_abi/raw_is_nat raw)
+       ? (eq (rep_hd raw) 0) (./ok row[nat]/empty)
+       | ./err "visibleKeys must be a row"
+     ? (not (and (gt (rep_app raw) 0) (eq (rep_hd raw) 0)))
+       | ./err "visibleKeys must be a head-zero row"
+     = n | rep_sz raw
+     % i=nat 0 acc=list[nat] ./nil
+     ^ either[str row[nat]]
+     ? (ge i n) (./ok acc.row.rev)
+     > {./some k=_} (widgets_abi/raw_nat_checked (rep_ix i raw))
+       | ./err "visibleKey must be a nat"
+     ? (eq k 0) (./err "visibleKey must be positive")
+     | _ i.inc (list/cons[nat] k acc)
+
+   + decode_intent
+     \ raw=any
+     ^ either[str widgets_model/intent]
+     = n | clim_native/raw_len raw
+     ? (eq n 0) (./err "intent must be a non-empty row")
+     > {./some tag=_} (widgets_abi/raw_nat_checked (rep_ix 0 raw))
+       | ./err "intent tag must be a nat"
+     ? (eq tag 0)
+       ? (not (eq n 3)) (./err "open intent expects arity 3")
+       > {./some fix=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+         | ./err "open fixture must be a nat"
+       > {./some nonce=_} (widgets_abi/raw_str_checked (rep_ix 2 raw))
+         | ./err "open nonce must be a cord"
+       ? (not (widgets_abi/is_hex32 nonce))
+         | ./err "open nonce must be 32 lowercase hex chars"
+       | ./ok (widgets_model/intent/open fix nonce)
+     ? (eq tag 1)
+       ? (not (eq n 4)) (./err "edit intent expects arity 4")
+       > {./some field=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+         | ./err "edit field must be a nat"
+       > {./some eseq=_} (widgets_abi/raw_nat_checked (rep_ix 2 raw))
+         | ./err "edit editSeq must be a nat"
+       > {./some txt=_} (widgets_abi/raw_str_checked (rep_ix 3 raw))
+         | ./err "edit text must be a cord"
+       | ./ok (widgets_model/intent/edit field eseq txt)
+     ? (eq tag 2)
+       ? (not (eq n 3)) (./err "activate intent expects arity 3")
+       > {./some act=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+         | ./err "activate action must be a nat"
+       > {./ok fvs=_} (widgets_abi/decode_field_values (rep_ix 2 raw))
+         | ./err "invalid activate fields"
+       | ./ok (widgets_model/intent/activate act fvs)
+     ? (eq tag 3)
+       ? (not (eq n 6)) (./err "demand intent expects arity 6")
+       > {./some lid=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+         | ./err "demand listId must be a nat"
+       > {./some gen=_} (widgets_abi/raw_nat_checked (rep_ix 2 raw))
+         | ./err "demand generation must be a nat"
+       > {./some edge=_} (widgets_abi/raw_nat_checked (rep_ix 3 raw))
+         | ./err "demand edge must be a nat"
+       > {./some cur=_} (widgets_abi/raw_nat_checked (rep_ix 4 raw))
+         | ./err "demand cursor must be a nat"
+       > {./ok vis=_} (widgets_abi/decode_visible_keys (rep_ix 5 raw))
+         | ./err "invalid demand visibleKeys"
+       | ./ok (widgets_model/intent/demand lid gen edge cur vis)
+     ? (eq tag 4)
+       ? (not (eq n 2)) (./err "back intent expects arity 2")
+       > {./some act=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+         | ./err "back action must be a nat"
+       | ./ok (widgets_model/intent/back act)
+     ? (eq tag 5)
+       ? (not (eq n 1)) (./err "close intent expects arity 1")
+       | ./ok (widgets_model/intent/close)
+     | ./err "unknown intent tag"
+
+   + decode_event
+     \ raw=any
+     ^ either[str widgets_model/event]
+     ? (not (eq (clim_native/raw_len raw) 3))
+       | ./err "event must have arity 3"
+     > {./some sess=_} (widgets_abi/raw_nat_checked (rep_ix 0 raw))
+       | ./err "event session must be a nat"
+     > {./some seq=_} (widgets_abi/raw_nat_checked (rep_ix 1 raw))
+       | ./err "event seq must be a nat"
+     ? (or (eq sess 0) (eq seq 0))
+       | ./err "event session and seq must be positive"
+     ? (widgets_abi/decode_intent (rep_ix 2 raw))
+       > {./err msg=_} (./err msg)
+       > {./ok intent=_} (./ok (widgets_model/event sess seq intent))
+
+   + decode_prev_opt
+     \ raw=any
+     ^ either[str maybe[any]]
+     ? (widgets_abi/raw_is_nat raw)
+       ? (eq (rep_hd raw) 0) (./ok ./none)
+       | ./err "previousTree option must be 0 or [tree]"
+     ? (eq (clim_native/raw_len raw) 1) (./ok (./some (rep_ix 0 raw)))
+     | ./err "previousTree option must have arity 1"
+
+   + decode_step_arg
+     \ raw=any
+     ^ either[str {* prev=maybe[any] event=widgets_model/event}]
+     ? (not (eq (clim_native/raw_len raw) 2))
+       | ./err "step argument must be [previousTree? event]"
+     ? (widgets_abi/decode_prev_opt (rep_ix 0 raw))
+       > {./err msg=_} (./err msg)
+       > {./ok prev=_}
+         ? (widgets_abi/decode_event (rep_ix 1 raw))
+           > {./err msg=_} (./err msg)
+           > {./ok ev=_} (./ok (* prev ev))

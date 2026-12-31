@@ -1,0 +1,879 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/rex
+-* '/stdlib/runtime/goo/model
+-* '/stdlib/runtime/goo/vocabulary
+-* '/clim/figma/layout
+
+ ' Gate 1 Durable Standalone .grove Persistence & Bridge:
+ ' - Reads/writes versioned layout attributes (layout_v = 1, id, w, h,
+ '   min_w, max_w, min_h, max_h, gap, pad, align, layout_inh) directly on
+ '   Grove @view/@pane AST nodes (goo/node.arguments).
+ ' - Assigns stable IDs once, preserves IDs across moves/reorders, mints
+ '   fresh recursive IDs on duplicate, and guards group invocation bindings.
+ ' - Emits canonical standalone .grove source that round-trips cleanly in a
+ '   cold runtime with zero external side tables or warm editor caches.
+
+ + figma_source
+   ' --- Named-attribute helpers on goo/node.arguments ---
+
+   + rex_word_fast
+     \ r=rex
+     ^ str
+     ? r
+       > {./leaf _ _ text=_} text
+       | goo_vocabulary/word r
+
+   + is_named_key
+     \ key=str arg=rex
+     ^ bool
+     > {./nest _ _ rune=_ kids=_} arg ./false
+     ? (not (and (eq rune "=") (eq kids.len 2))) ./false
+     | equal (figma_source/rex_word_fast kids.at(0)) key
+
+   + mk_named_str
+     \ key=str val=str
+     ^ rex
+     | rex/rune "=" [(rex/word key) (rex/cord val)]
+
+   + mk_named_nat
+     \ key=str val=nat
+     ^ rex
+     | rex/rune "=" [(rex/word key) (rex/word val.show)]
+
+   + set_arg
+     \ args=list[rex] key=str val=rex
+     ^ list[rex]
+     = entry | rex/rune "=" [(rex/word key) val]
+       {* out=_ found=_}
+         % rest=list[rex] args found=bool ./false acc=list[rex] ./nil
+         ^ {* list[rex] bool}
+         ? rest.is_nil (* acc.row.rev.stream found)
+         = h rest.head
+         ? (figma_source/is_named_key key h)
+           | _ rest.tail ./true (list/cons[rex] entry acc)
+         | _ rest.tail found (list/cons[rex] h acc)
+     ? found out
+     | out.row.snoc(entry).stream
+
+   + remove_arg
+     \ args=list[rex] key=str
+     ^ list[rex]
+     % rest=list[rex] args acc=list[rex] ./nil
+     ^ list[rex]
+     ? rest.is_nil acc.row.rev.stream
+     = h rest.head
+     ? (figma_source/is_named_key key h) (_ rest.tail acc)
+     | _ rest.tail (list/cons[rex] h acc)
+
+   + attr_str
+     \ key=str nd=goo/node
+     ^ str
+     % rest=list[rex] nd.arguments
+     ^ str
+     ? rest.is_nil ""
+     = arg rest.head
+     > {./nest _ _ rune=_ kids=_} arg (_ rest.tail)
+     ? (and (eq rune "=") (and (eq kids.len 2) (equal (figma_source/rex_word_fast kids.at(0)) key)))
+       | figma_source/rex_word_fast kids.at(1)
+     | _ rest.tail
+
+   + attr_nat
+     \ key=str nd=goo/node
+     ^ maybe[nat]
+     = s | figma_source/attr_str key nd
+     ? (eq s.len 0) ./none
+     | nat/parse s
+
+   + node_id
+     \ nd=goo/node
+     ^ str
+     | figma_source/attr_str "id" nd
+
+   ' Check if a property key is listed in layout_inh (comma-separated inherited keys)
+   + split_commas
+     \ s=str
+     ^ row[str]
+     ? (eq s.len 0) row[str]/empty
+     % i=nat 0 start=nat 0 acc=list[str] ./nil
+     ^ row[str]
+     ? (ge i s.len) (list/cons[str] (s.slice start (sub i start)) acc).row.rev
+     ? (eq s.at(i) 44)
+       | _ i.inc i.inc (list/cons[str] (s.slice start (sub i start)) acc)
+     | _ i.inc start acc
+
+   + is_inherited_key
+     \ key=str nd=goo/node
+     ^ bool
+     = inh | figma_source/attr_str "layout_inh" nd
+     ? (eq inh.len 0) ./false
+     = parts | figma_source/split_commas inh
+     | parts.has(key)
+
+   + mark_explicit_key
+     \ args=list[rex] key=str
+     ^ list[rex]
+     = cur_opt | goo_vocabulary/named_in "layout_inh" args
+     ? cur_opt
+       > ./none args
+       > {./some cv=_}
+         = cur_s | goo_vocabulary/word cv
+           parts | figma_source/split_commas cur_s
+           kept  | parts.filter(\ p=str (not (equal p key)))
+         ? (eq kept.len 0) (figma_source/remove_arg args "layout_inh")
+         | figma_source/set_arg args "layout_inh" (rex/cord (str/join "," kept))
+
+   ' --- Single-Pass Attribute Extraction & Policy Lowering (Zero Redundant Rex Scans) ---
+
+   + node_attrs
+     @ id=str surface=str ref_def=str cmd=str prop=str label=str
+       layout_v=str w=str h=str min_w=str max_w=str min_h=str max_h=str
+       gap=str pad=str align=str wrap=str row_gap=str layout_inh=str
+
+   + empty_node_attrs
+     ^ figma_source/node_attrs
+     | figma_source/node_attrs "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" ""
+
+   + extract_node_attrs
+     \ nd=goo/node
+     ^ figma_source/node_attrs
+     % rest=list[rex] nd.arguments acc=figma_source/node_attrs figma_source/empty_node_attrs
+     ^ figma_source/node_attrs
+     ? rest.is_nil acc
+     = arg rest.head
+     > {./nest _ _ rune=_ kids=_} arg (_ rest.tail acc)
+     ? (not (and (eq rune "=") (eq kids.len 2))) (_ rest.tail acc)
+     = k | figma_source/rex_word_fast kids.at(0)
+       v | figma_source/rex_word_fast kids.at(1)
+       acc1=figma_source/node_attrs
+         ? (equal k "id")         (acc.set_id v)
+         ? (equal k "w")          (acc.set_w v)
+         ? (equal k "h")          (acc.set_h v)
+         ? (equal k "layout_v")   (acc.set_layout_v v)
+         ? (equal k "gap")        (acc.set_gap v)
+         ? (equal k "pad")        (acc.set_pad v)
+         ? (equal k "align")      (acc.set_align v)
+         ? (equal k "min_w")      (acc.set_min_w v)
+         ? (equal k "max_w")      (acc.set_max_w v)
+         ? (equal k "min_h")      (acc.set_min_h v)
+         ? (equal k "max_h")      (acc.set_max_h v)
+         ? (equal k "label")      (acc.set_label v)
+         ? (equal k "cmd")        (acc.set_cmd v)
+         ? (equal k "prop")       (acc.set_prop v)
+         ? (equal k "surface")    (acc.set_surface v)
+         ? (equal k "ref_def")    (acc.set_ref_def v)
+         ? (equal k "wrap")       (acc.set_wrap v)
+         ? (equal k "row_gap")    (acc.set_row_gap v)
+         ? (equal k "layout_inh") (acc.set_layout_inh v)
+         acc
+     | _ rest.tail acc1
+
+   + parse_nat_opt
+     \ s=str
+     ^ maybe[nat]
+     ? (eq s.len 0) ./none
+     | nat/parse s
+
+   + lower_policy_from_attrs
+     \ a=figma_source/node_attrs defs=figma_layout/policy
+     ^ figma_layout/policy
+     = lv     | (figma_source/parse_nat_opt a.layout_v).fall(defs.layout_v)
+       min_w  | figma_source/parse_nat_opt a.min_w
+       max_w  | figma_source/parse_nat_opt a.max_w
+       min_h  | figma_source/parse_nat_opt a.min_h
+       max_h  | figma_source/parse_nat_opt a.max_h
+       gap_o  | figma_source/parse_nat_opt a.gap
+       inh_parts=row[str]
+         ? (eq a.layout_inh.len 0) row[str]/empty
+         | figma_source/split_commas a.layout_inh
+       orig_of
+         \ key=str present=bool fallback=figma_layout/origin
+         ^ figma_layout/origin
+         ? (not present) fallback
+         ? (and (gt inh_parts.len 0) (inh_parts.has key)) (figma_layout/origin/inherited)
+         (figma_layout/origin/explicit)
+       x_orig | orig_of "w" (gt a.w.len 0) defs.x.origin
+       y_orig | orig_of "h" (gt a.h.len 0) defs.y.origin
+       x_sz   | (? (gt a.w.len 0) (figma_layout/parse_size a.w).fall(defs.x.size) defs.x.size)
+       y_sz   | (? (gt a.h.len 0) (figma_layout/parse_size a.h).fall(defs.y.size) defs.y.size)
+       x_ax   | figma_layout/axis_spec x_sz
+                  (? min_w.is_some min_w defs.x.min)
+                  (? max_w.is_some max_w defs.x.max)
+                  x_orig
+       y_ax   | figma_layout/axis_spec y_sz
+                  (? min_h.is_some min_h defs.y.min)
+                  (? max_h.is_some max_h defs.y.max)
+                  y_orig
+       p_orig | orig_of "pad" (gt a.pad.len 0) defs.pad.origin
+       pad_v  | (? (gt a.pad.len 0) (figma_layout/parse_insets a.pad p_orig).fall(defs.pad) defs.pad)
+       g_orig | orig_of "gap" gap_o.is_some defs.gap_origin
+       gap_v  | gap_o.fall(defs.gap)
+       a_orig | orig_of "align" (gt a.align.len 0) defs.align_origin
+       al_v   | (? (gt a.align.len 0) (figma_layout/parse_align a.align).fall(defs.align) defs.align)
+       wrap_v=bool
+         ? (or (equal a.wrap "true") (equal a.wrap "1")) ./true
+         ? (or (equal a.wrap "false") (equal a.wrap "0")) ./false
+         ? (figma_source/parse_nat_opt a.wrap)
+           > {./some wn=_} (gt wn 0)
+           > ./none        defs.wrap
+       rg_v   | (figma_source/parse_nat_opt a.row_gap).fall(defs.row_gap)
+     | figma_layout/policy lv x_ax y_ax pad_v gap_v g_orig al_v a_orig wrap_v rg_v
+
+   + lower_policy_with_defaults
+     \ nd=goo/node defs=figma_layout/policy
+     ^ figma_layout/policy
+     | figma_source/lower_policy_from_attrs (figma_source/extract_node_attrs nd) defs
+
+   + has_any_layout_attr
+     \ nd=goo/node
+     ^ bool
+     = ks=row[str] ["layout_v" "w" "h" "min_w" "max_w" "min_h" "max_h" "gap" "pad" "align" "wrap" "row_gap"]
+     | ks.any(\ k=str (goo_vocabulary/named k nd).is_some)
+
+   + lower_policy
+     \ nd=goo/node
+     ^ figma_layout/policy
+     | figma_source/lower_policy_with_defaults nd figma_layout/default_policy
+
+   + node_has_layout_v
+     \ nd=goo/node
+     ^ bool
+     ? (gt (figma_source/attr_nat "layout_v" nd).fall(0) 0) ./true
+     | nd.children.any(figma_source/node_has_layout_v)
+
+   + view_has_layout_v
+     \ v=goo/view
+     ^ bool
+     | v.children.any(figma_source/node_has_layout_v)
+
+   ' --- Stable ID Assignment & Fresh Recursive ID Generation ---
+
+   + collect_ids_node
+     \ nd=goo/node acc=row[str]
+     ^ row[str]
+     = nid  | figma_source/node_id nd
+       acc1 | ? (gt nid.len 0) (acc.snoc nid) acc
+     | nd.children.fold acc1 (\ a=row[str] c=goo/node figma_source/collect_ids_node(c a))
+
+   + collect_ids_view
+     \ v=goo/view
+     ^ row[str]
+     | v.children.fold row[str]/empty
+         (\ a=row[str] c=goo/node figma_source/collect_ids_node(c a))
+
+   + fresh_id_res
+     @ id=str seq=nat used=row[str]
+
+   + assign_res
+     @ node=goo/node used=row[str] seq=nat
+
+   + upd_res
+     @ node=goo/node found=bool
+
+   + reorder_res
+     @ node=goo/node found=bool err=str
+
+   + dup_res
+     @ view=goo/view new_id=str
+
+   + fresh_id
+     \ used=row[str] prefix=str seq=nat
+     ^ figma_source/fresh_id_res
+     % s=nat seq
+     ^ figma_source/fresh_id_res
+     = cand | str/cat_all ["n_" prefix "_" s.show]
+     ? (used.has cand) (_ s.inc)
+     | figma_source/fresh_id_res cand s.inc (used.snoc cand)
+
+   + assign_ids_node
+     \ nd=goo/node used=row[str] seq=nat
+     ^ figma_source/assign_res
+     = cur_id | figma_source/node_id nd
+       {* nd1=_ u1=_ s1=_}
+         ? (gt cur_id.len 0) (* nd used seq)
+         = f | figma_source/fresh_id used nd.constructor seq
+           a1 | figma_source/set_arg nd.arguments "id" (rex/cord f.id)
+         | (* (nd.set_arguments a1) f.used f.seq)
+       {* kids=_ u2=_ s2=_}
+         % rest=list[goo/node] nd1.children
+           acc=list[goo/node] ./nil u=row[str] u1 s=nat s1
+         ^ {* list[goo/node] row[str] nat}
+         ? rest.is_nil (* acc.row.rev.stream u s)
+         = r | figma_source/assign_ids_node rest.head u s
+         | _ rest.tail (list/cons[goo/node] r.node acc) r.used r.seq
+     | figma_source/assign_res (nd1.set_children kids) u2 s2
+
+   + assign_stable_ids
+     \ v=goo/view
+     ^ goo/view
+     = used0 | figma_source/collect_ids_view v
+       {* kids=_ _ _}
+         % rest=list[goo/node] v.children acc=list[goo/node] ./nil
+           u=row[str] used0 s=nat 1
+         ^ {* list[goo/node] row[str] nat}
+         ? rest.is_nil (* acc.row.rev.stream u s)
+         = r | figma_source/assign_ids_node rest.head u s
+         | _ rest.tail (list/cons[goo/node] r.node acc) r.used r.seq
+     | v.set_children(kids)
+
+   + reid_subtree
+     ' Assign fresh unique IDs recursively to every node in a duplicated subtree,
+     ' and demote significance=.significant on duplicates to preserve Grove's
+     ' single-primary-CTA region invariant.
+     \ nd=goo/node used=row[str] seq=nat
+     ^ figma_source/assign_res
+     = f   | figma_source/fresh_id used nd.constructor seq
+       a1  | figma_source/set_arg nd.arguments "id" (rex/cord f.id)
+       a2=list[rex]
+         ? (equal (figma_source/attr_str "significance" nd) "significant")
+           | figma_source/set_arg a1 "significance" (rex/rune "." [(rex/word "default")])
+         a1
+       nd1 | nd.set_arguments(a2)
+       {* kids=_ u2=_ s2=_}
+         % rest=list[goo/node] nd1.children acc=list[goo/node] ./nil
+           u=row[str] f.used s=nat f.seq
+         ^ {* list[goo/node] row[str] nat}
+         ? rest.is_nil (* acc.row.rev.stream u s)
+         = r | figma_source/reid_subtree rest.head u s
+         | _ rest.tail (list/cons[goo/node] r.node acc) r.used r.seq
+     | figma_source/assign_res (nd1.set_children kids) u2 s2
+
+   ' --- Legacy Composer Materialization (Inherited Defaults -> Explicit on Edit) ---
+
+   + apply_policy_attrs
+     \ nd=goo/node p=figma_layout/policy inh_keys=str
+     ^ goo/node
+     = a0 nd.arguments
+       a1 | figma_source/set_arg a0 "layout_v" (rex/word "1")
+       a2 | figma_source/set_arg a1 "w" (rex/cord (figma_layout/format_size p.x.size))
+       a3 | figma_source/set_arg a2 "h" (rex/cord (figma_layout/format_size p.y.size))
+       a4 | figma_source/set_arg a3 "pad" (rex/cord (figma_layout/format_insets p.pad))
+       a5 | figma_source/set_arg a4 "gap" (rex/word p.gap.show)
+       a6 | figma_source/set_arg a5 "align" (rex/cord (figma_layout/format_align p.align))
+       a7 | ? p.wrap (figma_source/set_arg a6 "wrap" (rex/word "1")) a6
+       a8 | ? (gt p.row_gap 0) (figma_source/set_arg a7 "row_gap" (rex/word p.row_gap.show)) a7
+       a9 | ? (gt inh_keys.len 0)
+              (figma_source/set_arg a8 "layout_inh" (rex/cord inh_keys))
+              (figma_source/remove_arg a8 "layout_inh")
+     | nd.set_arguments(a9)
+
+   + materialize_composer_node
+     \ nd=goo/node
+     ^ goo/node
+     ? (equal nd.constructor "input")
+       = a1 | figma_source/set_arg nd.arguments "w" (rex/cord "fill:1")
+         a2 | figma_source/set_arg a1 "h" (rex/cord "fixed:40")
+         a3 | figma_source/set_arg a2 "layout_inh" (rex/cord "w,h")
+       | nd.set_arguments(a3)
+     ? (or (equal nd.constructor "action") (equal nd.constructor "button"))
+       = a1 | figma_source/set_arg nd.arguments "w" (rex/cord "fixed:64")
+         a2 | figma_source/set_arg a1 "h" (rex/cord "fixed:36")
+         a3 | figma_source/set_arg a2 "layout_inh" (rex/cord "w,h")
+       | nd.set_arguments(a3)
+     ? (equal nd.constructor "group")
+       ' Wrap direct input/action children of the invocation group inside an authored row
+       ' carrying legacy defaults tagged inherited, preserving group remote/stencil/myth!
+       = has_in  | nd.children.any(\ c=goo/node (equal c.constructor "input"))
+         has_act | nd.children.any(\ c=goo/node (or (equal c.constructor "action") (equal c.constructor "button")))
+       ? (and has_in has_act)
+         = m_kids  | nd.children.map(figma_source/materialize_composer_node)
+           raw_row | goo/node nd.span "row" ./nil m_kids
+           row_nd  | figma_source/apply_policy_attrs raw_row
+                       figma_layout/legacy_composer_row_policy "w,h,pad,gap,align"
+         | nd.set_children((list/one[goo/node] row_nd))
+       | nd.set_children((nd.children.map figma_source/materialize_composer_node))
+     | nd.set_children((nd.children.map figma_source/materialize_composer_node))
+
+   + materialize_legacy_composer
+     ' Materialize legacy composer defaults once (tagged Inherited) + assign stable IDs.
+     ' No-op if the view already carries layout_v >= 1.
+     \ v=goo/view
+     ^ goo/view
+     ? (figma_source/view_has_layout_v v) (figma_source/assign_stable_ids v)
+     = has_in  | v.children.any(\ c=goo/node (equal c.constructor "input"))
+       has_act | v.children.any(\ c=goo/node (or (equal c.constructor "action") (equal c.constructor "button")))
+       v1=goo/view
+         ? (and has_in has_act)
+           = m_kids  | v.children.map(figma_source/materialize_composer_node)
+             raw_row | goo/node v.span "row" ./nil m_kids
+             row_nd  | figma_source/apply_policy_attrs raw_row
+                         figma_layout/legacy_composer_row_policy "w,h,pad,gap,align"
+           | v.set_children((list/one[goo/node] row_nd))
+         | v.set_children((v.children.map figma_source/materialize_composer_node))
+     | figma_source/assign_stable_ids v1
+
+   ' --- Source-Backed Edits by Stable Authoring ID ---
+
+   + update_node_by_id
+     \ nd=goo/node target_id=str fn={\ goo/node ^ goo/node}
+     ^ figma_source/upd_res
+     ? (equal (figma_source/node_id nd) target_id)
+       | figma_source/upd_res (fn nd) ./true
+     = {* kids=_ found=_}
+         % rest=list[goo/node] nd.children acc=list[goo/node] ./nil found=bool ./false
+         ^ {* list[goo/node] bool}
+         ? rest.is_nil (* acc.row.rev.stream found)
+         = r | figma_source/update_node_by_id rest.head target_id fn
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+     | figma_source/upd_res (nd.set_children kids) found
+
+   + edit_node_by_id
+     \ v=goo/view target_id=str fn={\ goo/node ^ goo/node}
+     ^ either[str goo/view]
+     = {* kids=_ found=_}
+         % rest=list[goo/node] v.children acc=list[goo/node] ./nil found=bool ./false
+         ^ {* list[goo/node] bool}
+         ? rest.is_nil (* acc.row.rev.stream found)
+         = r | figma_source/update_node_by_id rest.head target_id fn
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+     ? (not found) (./err (str/cat_all ["Node id not found: " target_id]))
+     | ./ok (v.set_children kids)
+
+   + set_layout_attr
+     \ v=goo/view target_id=str key=str val=rex
+     ^ either[str goo/view]
+     | figma_source/edit_node_by_id v target_id
+       \ nd=goo/node
+       = a1 | figma_source/set_arg nd.arguments "layout_v" (rex/word "1")
+         a2 | figma_source/set_arg a1 key val
+         a3 | figma_source/mark_explicit_key a2 key
+       | nd.set_arguments(a3)
+
+   + set_gap
+     \ v=goo/view target_id=str gap_px=nat
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "gap" (rex/word gap_px.show)
+
+   + set_pad
+     \ v=goo/view target_id=str ins=figma_layout/insets
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "pad" (rex/cord (figma_layout/format_insets ins))
+
+   + set_w
+     \ v=goo/view target_id=str sz=figma_layout/size_kind
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "w" (rex/cord (figma_layout/format_size sz))
+
+   + set_h
+     \ v=goo/view target_id=str sz=figma_layout/size_kind
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "h" (rex/cord (figma_layout/format_size sz))
+
+   + set_wh
+     ' Atomic two-axis size update (single undo entry for corner resize).
+     \ v=goo/view target_id=str w_sz=figma_layout/size_kind h_sz=figma_layout/size_kind
+     ^ either[str goo/view]
+     | figma_source/edit_node_by_id v target_id
+       \ nd=goo/node
+       = a1 | figma_source/set_arg nd.arguments "layout_v" (rex/word "1")
+         a2 | figma_source/set_arg a1 "w" (rex/cord (figma_layout/format_size w_sz))
+         a3 | figma_source/set_arg a2 "h" (rex/cord (figma_layout/format_size h_sz))
+         a4 | figma_source/mark_explicit_key a3 "w"
+         a5 | figma_source/mark_explicit_key a4 "h"
+       | nd.set_arguments(a5)
+
+   + set_align
+     \ v=goo/view target_id=str al=figma_layout/align
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "align" (rex/cord (figma_layout/format_align al))
+
+   + set_wrap
+     \ v=goo/view target_id=str enabled=bool
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "wrap" (rex/word (? enabled "1" "0"))
+
+   + set_row_gap
+     \ v=goo/view target_id=str rg_px=nat
+     ^ either[str goo/view]
+     | figma_source/set_layout_attr v target_id "row_gap" (rex/word rg_px.show)
+
+   + set_label
+     ' Source-backed label edit on an input (named label=...) or action/button/text (first positional arg).
+     \ v=goo/view target_id=str new_label=str
+     ^ either[str goo/view]
+     | figma_source/edit_node_by_id v target_id
+       \ nd=goo/node
+       ? (or (equal nd.constructor "action") (or (equal nd.constructor "button") (equal nd.constructor "text")))
+         = a1=list[rex]
+             ? nd.arguments.is_nil (list/one[rex] (rex/cord new_label))
+             | list/cons[rex] (rex/cord new_label) nd.arguments.tail
+         | nd.set_arguments(a1)
+       = a1 | figma_source/set_arg nd.arguments "label" (rex/cord new_label)
+       | nd.set_arguments(a1)
+
+   ' --- Reorder & Duplicate (Preserving IDs on Move, Fresh Recursive IDs on Duplicate) ---
+
+   + reorder_children_list
+     \ kids=list[goo/node] child_id=str new_idx=nat
+     ^ either[str list[goo/node]]
+     = arr kids.row
+       found_idx=maybe[nat]
+         % i=nat 0
+         ^ maybe[nat]
+         ? (ge i arr.len) ./none
+         ? (equal (figma_source/node_id arr.at(i)) child_id) (./some i)
+         | _ i.inc
+     > {./some fi=_} found_idx (./err (str/cat_all ["Child id not found in parent: " child_id]))
+     = moved   arr.at(fi)
+       without | arr.filter(\ c=goo/node (not (equal (figma_source/node_id c) child_id)))
+       clamped | figma_layout/min_n new_idx without.len
+       out=row[goo/node]
+         % i=nat 0 acc=list[goo/node] ./nil inserted=bool ./false
+         ^ row[goo/node]
+         ? (ge i without.len)
+           = fin | ? inserted acc (list/cons[goo/node] moved acc)
+           fin.row.rev
+         ? (and (not inserted) (eq i clamped))
+           | _ i (list/cons[goo/node] moved acc) ./true
+         | _ i.inc (list/cons[goo/node] without.at(i) acc) inserted
+     | ./ok out.stream
+
+   + reorder_child
+     \ v=goo/view parent_id=str child_id=str new_idx=nat
+     ^ either[str goo/view]
+     ? (equal parent_id "__root__")
+       < next_kids=_ (figma_source/reorder_children_list v.children child_id new_idx)
+       | ./ok (v.set_children next_kids)
+     = {* kids=_ found=_ err_m=_}
+         % rest=list[goo/node] v.children acc=list[goo/node] ./nil
+           found=bool ./false err_m=str ""
+         ^ {* list[goo/node] bool str}
+         ? rest.is_nil (* acc.row.rev.stream found err_m)
+         = r | figma_source/reorder_in_node rest.head parent_id child_id new_idx
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+             (? (gt err_m.len 0) err_m r.err)
+     ? (gt err_m.len 0) (./err err_m)
+     ? (not found) (./err (str/cat_all ["Parent id not found: " parent_id]))
+     | ./ok (v.set_children kids)
+
+   + reorder_in_node
+     \ nd=goo/node parent_id=str child_id=str new_idx=nat
+     ^ figma_source/reorder_res
+     ? (equal (figma_source/node_id nd) parent_id)
+       ? (figma_source/reorder_children_list nd.children child_id new_idx)
+         > {./ok nk=_}  (figma_source/reorder_res (nd.set_children nk) ./true "")
+         > {./err e=_}  (figma_source/reorder_res nd ./true e)
+     = {* kids=_ found=_ err_m=_}
+         % rest=list[goo/node] nd.children acc=list[goo/node] ./nil
+           found=bool ./false err_m=str ""
+         ^ {* list[goo/node] bool str}
+         ? rest.is_nil (* acc.row.rev.stream found err_m)
+         = r | figma_source/reorder_in_node rest.head parent_id child_id new_idx
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+             (? (gt err_m.len 0) err_m r.err)
+     | figma_source/reorder_res (nd.set_children kids) found err_m
+
+   + dup_walk_res
+     @ node=goo/node found=bool new_id=str err=str
+
+   + duplicate_in_list
+     \ kids=list[goo/node] child_id=str used0=row[str]
+     ^ either[str {* list[goo/node] str}]
+     % rest=list[goo/node] kids acc=list[goo/node] ./nil
+       found=bool ./false nid=str ""
+     ^ either[str {* list[goo/node] str}]
+     ? rest.is_nil
+       ? found (./ok (* acc.row.rev.stream nid))
+       | ./err (str/cat_all ["Child id not found for duplicate: " child_id])
+     = h rest.head
+     ? (and (not found) (equal (figma_source/node_id h) child_id))
+       = cp | figma_source/reid_subtree h used0 1
+         acc1 | list/cons[goo/node] cp.node (list/cons[goo/node] h acc)
+       | _ rest.tail acc1 ./true (figma_source/node_id cp.node)
+     | _ rest.tail (list/cons[goo/node] h acc) found nid
+
+   + duplicate_in_node
+     \ nd=goo/node parent_id=str child_id=str used0=row[str]
+     ^ figma_source/dup_walk_res
+     ? (equal (figma_source/node_id nd) parent_id)
+       ? (figma_source/duplicate_in_list nd.children child_id used0)
+         > {./ok pair=_}
+           = {* nk=_ nid=_} pair
+           | figma_source/dup_walk_res (nd.set_children nk) ./true nid ""
+         > {./err e=_} (figma_source/dup_walk_res nd ./true "" e)
+     = {* kids=_ found=_ nid=_ err_m=_}
+         % rest=list[goo/node] nd.children acc=list[goo/node] ./nil
+           found=bool ./false nid=str "" err_m=str ""
+         ^ {* list[goo/node] bool str str}
+         ? rest.is_nil (* acc.row.rev.stream found nid err_m)
+         = r | figma_source/duplicate_in_node rest.head parent_id child_id used0
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+             (? (gt nid.len 0) nid r.new_id) (? (gt err_m.len 0) err_m r.err)
+     | figma_source/dup_walk_res (nd.set_children kids) found nid err_m
+
+   + duplicate_child
+     ' Duplicate child_id inside parent_id, minting fresh unique IDs recursively.
+     \ v=goo/view parent_id=str child_id=str
+     ^ either[str figma_source/dup_res]
+     = used0 | figma_source/collect_ids_view v
+     ? (equal parent_id "__root__")
+       < pair=_ (figma_source/duplicate_in_list v.children child_id used0)
+       = {* nk=_ nid=_} pair
+       | ./ok (figma_source/dup_res (v.set_children nk) nid)
+     = {* kids=_ found=_ nid=_ err_m=_}
+         % rest=list[goo/node] v.children acc=list[goo/node] ./nil
+           found=bool ./false nid=str "" err_m=str ""
+         ^ {* list[goo/node] bool str str}
+         ? rest.is_nil (* acc.row.rev.stream found nid err_m)
+         = r | figma_source/duplicate_in_node rest.head parent_id child_id used0
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+             (? (gt nid.len 0) nid r.new_id) (? (gt err_m.len 0) err_m r.err)
+     ? (gt err_m.len 0) (./err err_m)
+     ? (not found) (./err (str/cat_all ["Parent id not found: " parent_id]))
+     | ./ok (figma_source/dup_res (v.set_children kids) nid)
+
+   ' --- Group Invocation Signature Check (Guards Cross-Group Action Moves) ---
+
+   + group_binding_sig
+     \ nd=goo/node
+     ^ str
+     = keys=row[str] ["remote" "stencil" "make" "role" "on" "action"]
+       parts
+         % i=nat 0 acc=list[str] ./nil
+         ^ row[str]
+         ? (ge i keys.len) acc.row.rev
+         = k keys.at(i)
+           v | (goo_vocabulary/named k nd).run(\ r=rex r.print).fall("")
+         | _ i.inc (list/cons[str] (str/cat_all [k "=" v]) acc)
+     | str/join ";" parts
+
+   + can_move_action_between_groups
+     \ src_group=goo/node dst_group=goo/node
+     ^ bool
+     | equal (figma_source/group_binding_sig src_group)
+             (figma_source/group_binding_sig dst_group)
+
+   ' --- First-Class Reparenting (Cycle-Safe, Binding-Safe, ID-Preserving) ---
+
+   + node_contains_id
+     \ nd=goo/node want_id=str
+     ^ bool
+     ? (equal (figma_source/node_id nd) want_id) ./true
+     | nd.children.any(\ c=goo/node figma_source/node_contains_id(c want_id))
+
+   + node_has_interactive
+     \ nd=goo/node
+     ^ bool
+     ? (or (equal nd.constructor "action") (or (equal nd.constructor "button") (equal nd.constructor "input"))) ./true
+     | nd.children.any(figma_source/node_has_interactive)
+
+   + enclosing_group_sig_in
+     \ nd=goo/node target_id=str cur_sig=str
+     ^ maybe[str]
+     = next_sig=str
+         ? (equal nd.constructor "group") (figma_source/group_binding_sig nd)
+         cur_sig
+     ? (equal (figma_source/node_id nd) target_id) (./some next_sig)
+     % rest=list[goo/node] nd.children
+     ^ maybe[str]
+     ? rest.is_nil ./none
+     ? (figma_source/enclosing_group_sig_in rest.head target_id next_sig)
+       > {./some s=_} (./some s)
+       > ./none       (_ rest.tail)
+
+   + enclosing_group_sig_view
+     \ v=goo/view target_id=str
+     ^ str
+     % rest=list[goo/node] v.children
+     ^ str
+     ? rest.is_nil ""
+     ? (figma_source/enclosing_group_sig_in rest.head target_id "")
+       > {./some s=_} s
+       > ./none       (_ rest.tail)
+
+   + remove_res
+     @ node=goo/node removed=maybe[goo/node]
+
+   + remove_node_from_list
+     \ kids=list[goo/node] target_id=str
+     ^ {* list[goo/node] maybe[goo/node]}
+     % rest=list[goo/node] kids acc=list[goo/node] ./nil rem=maybe[goo/node] ./none
+     ^ {* list[goo/node] maybe[goo/node]}
+     ? rest.is_nil (* acc.row.rev.stream rem)
+     = h rest.head
+     ? (and rem.is_none (equal (figma_source/node_id h) target_id))
+       | _ rest.tail acc (./some h)
+     ? rem.is_some
+       | _ rest.tail (list/cons[goo/node] h acc) rem
+     = rr | figma_source/remove_node_by_id h target_id
+     | _ rest.tail (list/cons[goo/node] rr.node acc) rr.removed
+
+   + remove_node_by_id
+     \ nd=goo/node target_id=str
+     ^ figma_source/remove_res
+     = {* nk=_ rem=_} | figma_source/remove_node_from_list nd.children target_id
+     | figma_source/remove_res (nd.set_children nk) rem
+
+   + insert_in_list
+     \ kids=list[goo/node] child=goo/node new_idx=nat
+     ^ list[goo/node]
+     = arr     kids.row
+       clamped | figma_layout/min_n new_idx arr.len
+       out=row[goo/node]
+         % i=nat 0 acc=list[goo/node] ./nil inserted=bool ./false
+         ^ row[goo/node]
+         ? (ge i arr.len)
+           = fin | ? inserted acc (list/cons[goo/node] child acc)
+           fin.row.rev
+         ? (and (not inserted) (eq i clamped))
+           | _ i (list/cons[goo/node] child acc) ./true
+         | _ i.inc (list/cons[goo/node] arr.at(i) acc) inserted
+     out.stream
+
+   + insert_child_in_node
+     \ nd=goo/node dst_parent_id=str child=goo/node new_idx=nat
+     ^ figma_source/upd_res
+     ? (equal (figma_source/node_id nd) dst_parent_id)
+       = nk | figma_source/insert_in_list nd.children child new_idx
+       | figma_source/upd_res (nd.set_children nk) ./true
+     = {* kids=_ found=_}
+         % rest=list[goo/node] nd.children acc=list[goo/node] ./nil found=bool ./false
+         ^ {* list[goo/node] bool}
+         ? rest.is_nil (* acc.row.rev.stream found)
+         = r | figma_source/insert_child_in_node rest.head dst_parent_id child new_idx
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+     | figma_source/upd_res (nd.set_children kids) found
+
+   + reparent_child
+     ' Move child_id into dst_parent_id at new_idx, preserving stable ID and
+     ' rejecting self/descendant cycles and incompatible Grove group bindings.
+     \ v=goo/view child_id=str dst_parent_id=str new_idx=nat
+     ^ either[str goo/view]
+     ? (equal child_id dst_parent_id) (./err "Cannot move a node into itself")
+     = {* stripped_kids=_ rem_opt=_} | figma_source/remove_node_from_list v.children child_id
+     > {./some moved=_} rem_opt (./err (str/cat_all ["Node id not found: " child_id]))
+     ? (figma_source/node_contains_id moved dst_parent_id)
+       | ./err "Cannot move a node into its own descendant"
+     = src_sig | figma_source/enclosing_group_sig_view v child_id
+       dst_sig | figma_source/enclosing_group_sig_view v dst_parent_id
+     ? (and (figma_source/node_has_interactive moved) (not (equal src_sig dst_sig)))
+       | ./err "Cannot move interactive control across incompatible Grove group bindings"
+     = {* ins_kids=_ found=_}
+         % rest=list[goo/node] stripped_kids acc=list[goo/node] ./nil found=bool ./false
+         ^ {* list[goo/node] bool}
+         ? rest.is_nil (* acc.row.rev.stream found)
+         = r | figma_source/insert_child_in_node rest.head dst_parent_id moved new_idx
+         | _ rest.tail (list/cons[goo/node] r.node acc) (or found r.found)
+     ? (not found) (./err (str/cat_all ["Destination container not found: " dst_parent_id]))
+     | ./ok (v.set_children ins_kids)
+
+   ' --- Canonical Standalone .grove Emitter ---
+
+   + indent_str
+     \ depth=nat
+     ^ str
+     % i=nat 0 acc=list[str] ./nil
+     ^ str
+     ? (ge i depth) (str/cat_all acc.row.rev)
+     | _ i.inc (list/cons[str] "  " acc)
+
+   + escape_cord
+     ' Rex cords escape embedded double quotes by doubling them ("").
+     \ s=str
+     ^ str
+     = q | str/from_atom 34
+       qq | str/cat_all [q q]
+     % i=nat 0 acc=list[str] ./nil
+     ^ str
+     ? (ge i s.len) (str/cat_all acc.row.rev)
+     = ch s.at(i)
+       piece=str
+         ? (eq ch 34) qq
+         | str/from_atom ch
+     | _ i.inc (list/cons[str] piece acc)
+
+   + emit_rex
+     \ r=rex
+     ^ str
+     = q | str/from_atom 34
+     ? r
+       > {./leaf _ shape=_ text=_}
+         ? (equal (rex/shape_kind shape) (maybe/some[str] "cord"))
+           | str/cat_all [q (figma_source/escape_cord text) q]
+         | text
+       > {./pref _ rune=_ kid=_}
+         | str/cat_all [rune (figma_source/emit_rex kid)]
+       > {./juxt _ kids=_}
+         | str/cat_all (kids.map figma_source/emit_rex)
+       > {./expr _ color=_ kids=_}
+         = inner | str/join " " (kids.map figma_source/emit_rex)
+         ? (equal color "curly") (str/cat_all ["{ " inner " }"])
+         ? (equal color "paren") (str/cat_all ["(" inner ")"])
+         ? (equal color "brack") (str/cat_all ["[" inner "]"])
+         inner
+       > {./nest _ color=_ rune=_ kids=_}
+         = body=str
+             ? (and (eq rune "=") (eq kids.len 2))
+               | str/cat_all [(figma_source/emit_rex kids.at(0)) " = " (figma_source/emit_rex kids.at(1))]
+             ? (and (eq rune ".") (eq kids.len 1))
+               | str/cat_all ["." (figma_source/emit_rex kids.at(0))]
+             ? (and (eq rune ".") (eq kids.len 2))
+               | str/cat_all [(figma_source/emit_rex kids.at(0)) "." (figma_source/emit_rex kids.at(1))]
+             ? (and (eq rune "/") (eq kids.len 1))
+               | str/cat_all ["/" (figma_source/emit_rex kids.at(0))]
+             ? (and (eq rune "/") (eq kids.len 2))
+               | str/cat_all [(figma_source/emit_rex kids.at(0)) "/" (figma_source/emit_rex kids.at(1))]
+             ? (eq rune ",")
+               | str/join ", " (kids.map figma_source/emit_rex)
+             ? (eq rune "")
+               | str/join " " (kids.map figma_source/emit_rex)
+             | r.print
+         ? (equal color "curly") (str/cat_all ["{ " body " }"])
+         ? (equal color "paren") (str/cat_all ["(" body ")"])
+         ? (equal color "brack") (str/cat_all ["[" body "]"])
+         body
+     | r.print
+
+   + emit_args
+     \ args=list[rex]
+     ^ str
+     ? args.is_nil ""
+     = parts | args.row.map(figma_source/emit_rex)
+     | str/cat_all ["(" (str/join ", " parts) ")"]
+
+   + emit_node
+     \ nd=goo/node depth=nat
+     ^ str
+     = ind  | figma_source/indent_str depth
+       head | str/cat_all [ind nd.constructor (figma_source/emit_args nd.arguments)]
+     ? nd.children.is_nil head
+     = nl   | str/from_atom 10
+       kids | nd.children.row.map(\ c=goo/node figma_source/emit_node(c depth.inc))
+     | str/cat_all [head " {" nl (str/join nl kids) nl ind "}"]
+
+   + path_str
+     \ p=path
+     ^ str
+     | path_show p
+
+   + emit_view_decl
+     ' Emit a standalone .grove @view or @pane declaration preserving ports,
+     ' binding, layout_v=1 attributes, stable IDs, and all opaque subtrees.
+     \ decl_name=str role_ref=str slot_ref=str v=goo/view
+     ^ str
+     = nl   | str/from_atom 10
+       kind=str (? v.is_pane "@pane" "@view")
+       ports_lines=row[str]
+         | v.ports.row.map(\ p=path str/cat_all(["  #port ; " (figma_source/path_str p)]))
+       hdr=row[str]
+         [ (str/cat_all [decl_name " ="])
+           (str/cat_all ["  " kind])
+           (str/cat_all ["  #on ; " role_ref])
+           (str/cat_all ["  #for ; " slot_ref]) ]
+       hdr2 | hdr.weld(ports_lines)
+       ' Unwrap synthetic compiler-inserted pane(view.name) { ... } wrapper on @pane declarations!
+       body_kids=list[goo/node]
+         ? (and v.is_pane (eq v.children.len 1))
+           = c0 v.children.head
+           ? (and (equal c0.constructor "pane") (not c0.children.is_nil)) c0.children
+           v.children
+         v.children
+       body=str
+         ? (eq body_kids.len 1)
+           = c0 body_kids.head
+             c_em | figma_source/emit_node c0 1
+             trimmed=str (? (ge c_em.len 2) (c_em.slice 2 (sub c_em.len 2)) c_em)
+           | str/cat_all ["  " v.binding " => " trimmed]
+         = kids | body_kids.row.map(\ c=goo/node figma_source/emit_node(c 2))
+         | str/cat_all ["  " v.binding " => {" nl (str/join nl kids) nl "  }"]
+     | str/join nl (hdr2.snoc body)

@@ -11,6 +11,7 @@
 (#import foil-subject)
 (#bind nt (#module foil-new-types))
 (#bind cairn (#module cairn))
+(#bind bst (#module bst))
 (#bind contexts (#module foil-context))
 
 (define nat-ref (nt:type-ref ["nat"]))
@@ -313,14 +314,16 @@
   (define row (subject-type-row pair))
   (Ifz row world (nt:declare-types world [row])))
 
+(define (layer-type-rows subject)
+  (filter (lambda (row) row)
+    (map subject-type-row (rowify (cairn:tapax (sut-ax subject))))))
+
 (define (world-from-layer world subject)
   ;; One layer's own entry ax; transitive declarations ride the tail
   ;; layers, folded by world-from-subject head-first (first declaration
   ;; wins in nt:declare-types = nearest layer wins).  The slot-8 mount
   ;; arm this once carried is retired with the hybrid projection.
-  (define rows
-    (filter (lambda (row) row)
-      (map subject-type-row (rowify (cairn:tapax (sut-ax subject))))))
+  (define rows (layer-type-rows subject))
   (If (sut-context subject)
     (nt:declare-types-with-heads world (nt:assign-layer-typed-heads rows))
     (nt:declare-types world rows)))
@@ -330,6 +333,54 @@
     world-from-layer default-type-world
     (foil-subject:sut-layers sut)))
 
+;; Fold layers reachable from `pending` (in sut-layers DFS order) into
+;; `[world seen]`, where `seen` is a BST of already-folded iced layer pins.
+;; Returns [world' seen'].
+(define (world-from-pins-in world seen pending)
+  (Ifz (Sz pending) [world seen]
+    (let ((pin (_0 pending)) (rest (drop 1 pending)))
+      (If (bst:bst-search pin seen)
+        (world-from-pins-in world seen rest)
+        (let ((layer (Unpin pin)))
+          (world-from-pins-in
+            (world-from-layer world layer)
+            (bst:bst-insert pin 1 seen)
+            (Weld (rev (sut-prevs layer)) rest)))))))
+
+;; Extend a cached `[seed-world seed-seen]` built for a shared ancestor pin
+;; (`seed-pin`, e.g. stdlib/runtime) with `pending` pins in sut-layers order.
+;; Reuses `seed-world` only when `seed-pin` is actually reached in `pending`
+;; and no new layer conflicts with an entry already in `seed-world`; otherwise
+;; falls back to a full fold so the resulting TypeWorld is always exact.
+(define (extend-world-from-pins seed-pin seed-world seed-seen pending)
+  (define (collect seen todo acc reached)
+    (Ifz (Sz todo) [acc seen reached]
+      (let ((pin (_0 todo)) (rest (drop 1 todo)))
+        (If (bst:bst-search pin seen)
+          (collect seen rest acc (Or reached (Equal pin seed-pin)))
+          (let ((layer (Unpin pin)))
+            (collect (bst:bst-insert pin 1 seen)
+              (Weld (rev (sut-prevs layer)) rest)
+              (snoc layer acc) reached))))))
+  (define collected (collect seed-seen pending [] 0))
+  (define extra-layers (_0 collected))
+  (define seen-after (_1 collected))
+  (define reached (_2 collected))
+  (Ifz reached
+    (world-from-pins-in default-type-world bst:E pending)
+    (let* ((extra-rows (map layer-type-rows extra-layers))
+           (conflict
+             (any (lambda (rows)
+               (any (lambda (row)
+                 (define hit (nt:world-find-direct seed-world (_0 row)))
+                 (And hit
+                   (Nil (Equal (_0 hit)
+                     (nt:make-type-entry (_0 row) (_1 row) (_2 row) (_3 row) (_4 row))))))
+                 rows)) extra-rows)))
+      (If conflict
+        (world-from-pins-in default-type-world bst:E pending)
+        [(foldl nt:declare-types seed-world extra-rows) seen-after]))))
+
 (#export
  declarations nat-ref IOTA-BRAND-BASE aura-tags aura-tag? aura-brand brand-aura iota-brand? iota-body
  maybe-some-brand maybe-none-brand
@@ -337,4 +388,5 @@
  system-names system-subject system-path
  boot-root nat-ty uint-ty bool-ty unit-ty iota-ty
  row-of applied-of list-of either-of maybe-of quantify
- subject-entry-tc subject-type-declaration world-from-layer world-from-subject)
+ subject-entry-tc subject-type-declaration layer-type-rows world-from-layer
+ world-from-subject world-from-pins-in extend-world-from-pins)

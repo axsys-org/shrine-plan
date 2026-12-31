@@ -1,0 +1,855 @@
+~~ next
+-* '/stdlib/base
+-* '/stdlib/runtime
+-* '/clim/native
+-* '/clim/goo/view
+-* '/clim/goo/pane
+-* '/clim/world/bridge
+-* '/clim/goo/interaction
+-* '/clim/widgets/model
+-* '/clim/widgets/abi
+-* '/clim/widgets/project
+
+ ' Gate A stateful session continuation with ABI v2 frozen-tree handoff and
+ ' verbatim subtree reuse across edits and refusals.
+ '
+ ' Entry contract (§6):
+ '   root(0)                     -> [next hello]
+ '   next([previousTree? event]) -> [next' presentation]
+ '   presentation                = [session seq outcome message? tree]
+
+ + widgets_session
+   ' Stable positive handle allocation for Gate A screen skeleton.
+   + key_screen
+     ^ nat
+     10
+   + key_switcher
+     ^ nat
+     11
+   + key_feed
+     ^ nat
+     12
+   + key_composer_row
+     ^ nat
+     13
+   + key_composer_input
+     ^ nat
+     14
+   + key_composer_send
+     ^ nat
+     15
+   + key_diag
+     ^ nat
+     16
+
+   + list_id_feed
+     ^ nat
+     100
+   + token_field_message
+     ^ nat
+     21
+   + token_action_send
+     ^ nat
+     32
+   + token_opt_base
+     ^ nat
+     40
+
+   + channel_item
+     @ key=nat label=str action=nat
+
+   + session_state
+     @ ns=namespace
+       session_id=nat
+       opened=bool
+       closed=bool
+       fixture=nat
+       nonce=str
+       last_seq=nat
+       active_channel=nat
+       list_gen=nat
+       draft_text=str
+       draft_seq=nat
+       cleared_through=maybe[nat]
+       next_msg_key=nat
+       receipt_count=nat
+       last_event_raw=any
+       last_outcome=nat
+       last_message=maybe[str]
+       has_last=bool
+       ist=goo_interaction/state
+       penv=widgets_project/proj_env
+       pane_target=path
+       compact_in_detail=bool
+       real_chat=bool
+       gov_cache_pub=nat
+       gov_cache=row[clim_world/published_entry]
+       chat_channel=path
+       chat_feed=widgets_project/paged_feed
+       chat_scenes=row[widgets_project/chat_scene]
+
+   + initial_state
+     \ ns=namespace sess_id=nat
+     ^ widgets_session/session_state
+     | widgets_session/session_state
+         ns sess_id ./false ./false 0 "" 0 401 1 "" 0 ./none 1010 0 0 0 ./none ./false
+         goo_interaction/initial_state widgets_project/empty_env row[iota]/empty ./false
+         ./false 0 row[clim_world/published_entry]/empty
+         row[iota]/empty widgets_project/empty_paged_feed row[widgets_project/chat_scene]/empty
+
+   + ensure_gov_cache
+     ' Cache gov_published per goo_runtime/publication epoch (§7).
+     \ st=widgets_session/session_state
+     ^ {* st=widgets_session/session_state gov=row[clim_world/published_entry]}
+     = cur_pub | goo_runtime/publication st.ns
+     ? (and (eq cur_pub st.gov_cache_pub) (gt st.gov_cache.len 0))
+       | (* st st.gov_cache)
+     = gov | clim_world/gov_published st.ns
+       st1 | st.set_gov_cache_pub(cur_pub).set_gov_cache(gov)
+     | (* st1 gov)
+
+   + open_real_chat_channel
+     \ st=widgets_session/session_state gov=row[clim_world/published_entry]
+       channel=path next_gen=nat
+     ^ {* st=widgets_session/session_state tree=any}
+     = env0 | widgets_project/reset_bindings st.penv
+       {* env1=_ sw=_} | widgets_project/project_chat_switcher env0 st.chat_scenes channel
+       {* env2=_ pf=_ raw_kids=_}
+         | widgets_project/open_paged_feed st.ns gov env1 st.ist channel widgets_session/list_id_feed next_gen
+       {* env3=_ feed=_} | widgets_project/encode_paged_feed_node env2 pf raw_kids
+       {* env4=_ comp=_} | widgets_project/project_real_chat_composer st.ns gov env3 st.ist channel
+       tree | widgets_session/make_screen_node sw feed comp
+       st1  | st.set_penv(env4).set_chat_channel(channel).set_chat_feed(pf)
+     | (* st1 tree)
+
+   + project_notes_workspace
+     ' Project the real Notes @pane workspace via discover_goo_pane + widgets_project.
+     \ st=widgets_session/session_state
+     ^ {* st=widgets_session/session_state tree=any}
+     = gov  | clim_world/gov_published st.ns
+       gvs  | goo_interaction/to_goo_view_state st.ist
+       env0 | widgets_project/reset_bindings st.penv
+     ? (clim_world/discover_goo_pane st.ns st.pane_target gvs)
+       > ./none
+         = tree | widgets_session/make_diagnostic_screen "Notes workspace @pane not found"
+         | (* (st.set_penv(env0)) tree)
+       > {./some ps=_}
+         = {* env1=_ tree=_}
+             | widgets_project/project_pane_node st.ns gov env0 st.ist
+                 "notes" st.pane_target ps.root st.compact_in_detail
+         | (* (st.set_penv(env1)) tree)
+
+   + map_fields_for_form
+     \ env=widgets_project/proj_env form=goo_interaction/form_key
+       fields=row[widgets_model/field_value]
+     ^ either[str row[goo_interaction/field_snapshot]]
+     % i=nat 0 acc=list[goo_interaction/field_snapshot] ./nil
+     ^ either[str row[goo_interaction/field_snapshot]]
+     ? (ge i fields.len) (./ok acc.row.rev)
+     = fv fields.at(i)
+     ? (gt fv.text.len widgets_model/max_field_bytes)
+       | ./err "field exceeds 64 KiB budget"
+     ? (widgets_project/find_field_binding env fv.field)
+       > ./none (./err "undeclared or expired field token")
+       > {./some fb=_}
+         ? (not (goo_interaction/form_eq fb.form form))
+           | ./err "field belongs to a different form"
+         = sn | goo_interaction/field_snapshot fb.slot fv.edit_seq fv.text
+         | _ i.inc (list/cons[goo_interaction/field_snapshot] sn acc)
+
+   + default_channels
+     ^ row[widgets_model/option_item]
+     [(widgets_model/option_item 401 "#limited-hangout" 40)
+      (widgets_model/option_item 402 "#waiting-for-godot" 41)
+      (widgets_model/option_item 403 "#festival" 42)]
+
+   + notes_channels
+     ^ row[widgets_model/option_item]
+     [(widgets_model/option_item 411 "Notes" 40)]
+
+   + trim_is_blank
+     \ s=str
+     ^ bool
+     = n s.len
+     % i=nat 0
+     ^ bool
+     ? (ge i n) ./true
+     = b | load8 i s
+       ws | or (eq b 32) (or (eq b 9) (or (eq b 10) (eq b 13)))
+     ? ws (_ i.inc)
+     ./false
+
+   + make_message_node
+     \ key=nat body=str
+     ^ any
+     = bx | widgets_model/box
+              (widgets_model/axis_fill 1)
+              widgets_model/axis_intrinsic
+              (widgets_model/insets 6 12 6 12) 0 widgets_model/align_start
+       pr | widgets_model/props/text body widgets_model/text_body ./none
+     | widgets_abi/encode_node_raw key bx pr 0 ./none ./none
+
+   + make_initial_feed_children
+     \ fixture=nat
+     ^ any
+     ? (eq fixture 1)
+       = n1 | widgets_session/make_message_node 1001 "Note 1: Architecture sketch"
+         n2 | widgets_session/make_message_node 1002 "Note 2: Frozen PLAN root handoff"
+         r=row[any] [n1 n2]
+       r
+     = m1 | widgets_session/make_message_node 1001 "Welcome to Limited Hangout."
+       m2 | widgets_session/make_message_node 1002 "Subtree reuse keeps this feed frozen across draft edits."
+       m3 | widgets_session/make_message_node 1003 "Type in the composer and send to append a child."
+       r=row[any] [m1 m2 m3]
+     r
+
+   + make_switcher_node
+     \ fixture=nat selected_key=nat
+     ^ any
+     = opts=row[widgets_model/option_item]
+         ? (eq fixture 1) widgets_session/notes_channels
+         widgets_session/default_channels
+       bx | widgets_model/box
+              (widgets_model/axis_fill 1)
+              widgets_model/axis_intrinsic
+              (widgets_model/insets 8 12 8 12) 0 widgets_model/align_stretch
+       pr | widgets_model/props/switcher opts selected_key
+     | widgets_abi/encode_node_raw widgets_session/key_switcher bx pr 0 ./none ./none
+
+   + make_feed_node
+     \ gen=nat children_raw=any focus=maybe[widgets_model/focus_ref]
+     ^ any
+     = bx | widgets_model/box_fill 0 widgets_model/align_stretch
+       pr | widgets_model/props/list
+              widgets_session/list_id_feed gen widgets_model/anchor_end
+              ./none ./none focus
+     | widgets_abi/encode_node_raw widgets_session/key_feed bx pr children_raw ./none ./none
+
+   + make_composer_node
+     \ st=widgets_session/session_state
+     ^ any
+     = inp_bx | widgets_model/box
+                  (widgets_model/axis_fill 1)
+                  widgets_model/axis_intrinsic
+                  widgets_model/insets_zero 0 widgets_model/align_start
+       inp_pr | widgets_model/props/input
+                  widgets_session/token_field_message
+                  "Message"
+                  st.draft_text
+                  ./true
+                  (./some widgets_session/token_action_send)
+                  st.draft_seq
+                  st.cleared_through
+       inp_nd | widgets_abi/encode_node_raw
+                  widgets_session/key_composer_input inp_bx inp_pr 0 ./none ./none
+       can_send | not (widgets_session/trim_is_blank st.draft_text)
+       btn_bx | widgets_model/box_default
+       btn_pr | widgets_model/props/button
+                  "Send"
+                  (./some widgets_session/token_action_send)
+                  can_send
+                  widgets_model/button_primary
+       btn_nd | widgets_abi/encode_node_raw
+                  widgets_session/key_composer_send btn_bx btn_pr 0 ./none ./none
+       row_bx | widgets_model/box
+                  (widgets_model/axis_fill 1)
+                  widgets_model/axis_intrinsic
+                  (widgets_model/insets_all 8) 8 widgets_model/align_center
+       row_kids=row[any] [inp_nd btn_nd]
+     | widgets_abi/encode_node_raw
+         widgets_session/key_composer_row row_bx (widgets_model/props/row)
+         row_kids ./none ./none
+
+   + make_screen_node
+     \ switcher_raw=any feed_raw=any composer_raw=any
+     ^ any
+     = bx | widgets_model/box_fill 0 widgets_model/align_stretch
+       kids=row[any] [switcher_raw feed_raw composer_raw]
+     | widgets_abi/encode_node_raw
+         widgets_session/key_screen bx (widgets_model/props/col) kids ./none ./none
+
+   + make_diagnostic_screen
+     \ msg=str
+     ^ any
+     = bx | widgets_model/box_fill 0 widgets_model/align_start
+       pr | widgets_model/props/diagnostic msg
+     | widgets_abi/encode_node_raw widgets_session/key_diag bx pr 0 ./none ./none
+
+   + rebuild_composer_only
+     ' Zero-copy path rebuild: reuse switcher and feed subtrees verbatim from
+     ' the promoted previousTree, rebuilding only the composer and outer col.
+     \ prev_opt=maybe[any] st=widgets_session/session_state
+     ^ any
+     = comp | widgets_session/make_composer_node st
+     ? prev_opt
+       > {./some prev_tree=_}
+         = prev_kids | widgets_abi/node_children prev_tree
+         ? (eq (clim_native/raw_len prev_kids) 3)
+           = sw   | rep_ix 0 prev_kids
+             feed | rep_ix 1 prev_kids
+             kids=row[any] [sw feed comp]
+           | widgets_abi/node_with_children prev_tree kids
+         | widgets_session/make_screen_node
+             (widgets_session/make_switcher_node st.fixture st.active_channel)
+             (widgets_session/make_feed_node st.list_gen
+               (widgets_session/make_initial_feed_children st.fixture) ./none)
+             comp
+       > ./none
+         | widgets_session/make_screen_node
+             (widgets_session/make_switcher_node st.fixture st.active_channel)
+             (widgets_session/make_feed_node st.list_gen
+               (widgets_session/make_initial_feed_children st.fixture) ./none)
+             comp
+
+   + fallback_tree
+     \ prev_opt=maybe[any] st=widgets_session/session_state msg=str
+     ^ any
+     ? prev_opt
+       > {./some prev_tree=_} prev_tree
+       > ./none
+         ? st.opened
+           | widgets_session/rebuild_composer_only ./none st
+         | widgets_session/make_diagnostic_screen msg
+
+   + validate_activate_fields
+     ' Enforce single declaration, no duplicates, valid field handle, and 64 KiB cap.
+     \ fields=row[widgets_model/field_value]
+     ^ either[str maybe[widgets_model/field_value]]
+     = n fields.len
+     ? (eq n 0) (./ok ./none)
+     ? (gt n 1) (./err "duplicate or undeclared field in activate")
+     = fv fields.at(0)
+     ? (not (eq fv.field widgets_session/token_field_message))
+       | ./err "undeclared field in activate"
+     ? (gt fv.text.len widgets_model/max_field_bytes)
+       | ./err "field exceeds 64 KiB budget"
+     | ./ok (./some fv)
+
+   + remember_last
+     \ st=widgets_session/session_state raw_ev=any out_c=nat msg=maybe[str]
+     ^ widgets_session/session_state
+     = s1 | st.set_last_event_raw(raw_ev).set_last_outcome(out_c)
+     | s1.set_last_message(msg).set_has_last(./true)
+
+   + handle_event
+     \ st=widgets_session/session_state prev_opt=maybe[any]
+       ev=widgets_model/event raw_ev=any
+     ^ {* st=widgets_session/session_state pres=any}
+     ' Exact retransmission of the last event returns its cached outcome reusing prevTree.
+     ? (and st.has_last (equal raw_ev st.last_event_raw))
+       = tree | widgets_session/fallback_tree prev_opt st "retry"
+         pres | widgets_abi/encode_presentation
+                  st.session_id ev.seq st.last_outcome st.last_message tree
+       | (* st pres)
+     ' Wrong session id -> refused without state mutation, reusing prevTree.
+     ? (not (eq ev.session st.session_id))
+       = tree | widgets_session/fallback_tree prev_opt st "session mismatch"
+         pres | widgets_abi/encode_presentation
+                  st.session_id ev.seq widgets_model/outcome_refused
+                  (./some "wrong session") tree
+       | (* st pres)
+     ' Closed session -> closed outcome reusing prevTree.
+     ? st.closed
+       = tree | widgets_session/fallback_tree prev_opt st "session closed"
+         pres | widgets_abi/encode_presentation
+                  st.session_id ev.seq widgets_model/outcome_closed
+                  (./some "session closed") tree
+       | (* st pres)
+     ' Non-monotonic or skipped sequence check (must be strictly > last_seq).
+     ? (le ev.seq st.last_seq)
+       = tree | widgets_session/fallback_tree prev_opt st "stale sequence"
+         pres | widgets_abi/encode_presentation
+                  st.session_id ev.seq widgets_model/outcome_stale
+                  (./some "non-monotonic event sequence") tree
+       | (* st pres)
+     ? ev.intent
+       > op=widgets_model/intent/open
+         ? st.opened
+           = tree | widgets_session/fallback_tree prev_opt st "already opened"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "session already open") tree
+           | (* st pres)
+         ? (gt op.fixture 1)
+           = tree | widgets_session/make_diagnostic_screen "unsupported fixture"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "unsupported fixture") tree
+           | (* st pres)
+         ? (eq op.fixture 1)
+           = {* ns1=_ folder=_ _ _} | widgets_project/seed_notes_fixture st.ns
+             st1a | st.set_ns(ns1).set_opened(./true).set_fixture(1).set_nonce(op.nonce)
+             st1b | st1a.set_last_seq(ev.seq).set_pane_target(folder).set_compact_in_detail(./false)
+             {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1b
+             pres | widgets_abi/encode_presentation
+                      st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+             st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+           | (* st2 pres)
+         ' Fixture 0 (Chat): use real shuin-chat when /sys/slot/shuin_native_composer is published!
+         = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache st
+           has_real_chat=bool
+             | and (widgets_project/find_published_exact_slot gov '/sys/slot/shuin_native_composer).is_some
+                 (widgets_project/find_published_exact_slot gov '/sys/slot/shuin_entry).is_some
+         ? has_real_chat
+           = scenes  | widgets_project/chat_scenes_for st_g.ns.self
+             start_c=path [st_g.ns.self 'app 'shuin_chat 'limited_hangout]
+             st1a | st_g.set_opened(./true).set_fixture(0).set_nonce(op.nonce).set_last_seq(ev.seq)
+             st1b | st1a.set_real_chat(./true).set_chat_scenes(scenes)
+             {* st2a=_ tree=_} | widgets_session/open_real_chat_channel st1b gov start_c 1
+             pres | widgets_abi/encode_presentation
+                      st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+             st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+           | (* st2 pres)
+         = ch0=nat 401
+           st1a | st.set_opened(./true).set_fixture(op.fixture).set_nonce(op.nonce)
+           st1b | st1a.set_last_seq(ev.seq).set_active_channel(ch0)
+           st1  | st1b.set_list_gen(1).set_next_msg_key(1010)
+           sw   | widgets_session/make_switcher_node op.fixture ch0
+           feed | widgets_session/make_feed_node 1
+                    (widgets_session/make_initial_feed_children op.fixture) ./none
+           comp | widgets_session/make_composer_node st1
+           tree | widgets_session/make_screen_node sw feed comp
+           pres | widgets_abi/encode_presentation
+                    st1.session_id ev.seq widgets_model/outcome_ok ./none tree
+           st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_ok ./none
+         | (* st2 pres)
+
+       > ed=widgets_model/intent/edit
+         ? (not st.opened)
+           = tree | widgets_session/make_diagnostic_screen "session not opened"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "session not opened") tree
+           | (* st pres)
+         ? (gt ed.text.len widgets_model/max_field_bytes)
+           = tree | widgets_session/fallback_tree prev_opt st "field too large"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "field exceeds 64 KiB budget") tree
+           | (* st pres)
+         ' Notes / generic Goo projected session edit path
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_field_binding st.penv ed.field)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown field"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired field handle") tree
+               | (* st pres)
+             > {./some fb=_}
+               = prev_seq | goo_interaction/draft_ack_for st.ist fb.form fb.slot
+               ? (le ed.edit_seq prev_seq)
+                 = tree | widgets_session/fallback_tree prev_opt st "stale edit"
+                   pres | widgets_abi/encode_presentation
+                            st.session_id ev.seq widgets_model/outcome_stale
+                            (./some "stale field edit sequence") tree
+                 | (* st pres)
+               = ist1 | goo_interaction/set_draft st.ist fb.form fb.slot ed.text ed.edit_seq fb.base_value
+                 st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                 {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                 pres | widgets_abi/encode_presentation
+                          st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
+         ' Real Chat edit path: rebuild ONLY composer & outer col, reusing switcher + feed verbatim!
+         ? st.real_chat
+           ? (widgets_project/find_field_binding st.penv ed.field)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown field"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired field handle") tree
+               | (* st pres)
+             > {./some fb=_}
+               = prev_seq | goo_interaction/draft_ack_for st.ist fb.form fb.slot
+               ? (le ed.edit_seq prev_seq)
+                 = tree | widgets_session/fallback_tree prev_opt st "stale edit"
+                   pres | widgets_abi/encode_presentation
+                            st.session_id ev.seq widgets_model/outcome_stale
+                            (./some "stale field edit sequence") tree
+                 | (* st pres)
+               = ist1 | goo_interaction/set_draft st.ist fb.form fb.slot ed.text ed.edit_seq fb.base_value
+                 {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq).set_ist(ist1))
+                 {* env1=_ comp=_} | widgets_project/project_real_chat_composer st_g.ns gov st_g.penv ist1 st_g.chat_channel
+                 st1 | st_g.set_penv(env1)
+                 tree=any
+                   ? prev_opt
+                     > {./some prev_tree=_}
+                       = prev_kids | widgets_abi/node_children prev_tree
+                       ? (eq (clim_native/raw_len prev_kids) 3)
+                         = sw   | rep_ix 0 prev_kids
+                           feed | rep_ix 1 prev_kids
+                           kids=row[any] [sw feed comp]
+                         | widgets_abi/node_with_children prev_tree kids
+                       | widgets_session/fallback_tree prev_opt st1 "edit"
+                     > ./none
+                       = {* st_r=_ tr_r=_} | widgets_session/open_real_chat_channel st1 gov st1.chat_channel st1.chat_feed.generation
+                       tr_r
+                 pres | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
+         ? (not (eq ed.field widgets_session/token_field_message))
+           = tree | widgets_session/fallback_tree prev_opt st "unknown field"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_stale
+                      (./some "unknown field handle") tree
+           | (* st pres)
+         ? (le ed.edit_seq st.draft_seq)
+           = tree | widgets_session/fallback_tree prev_opt st "stale edit"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_stale
+                      (./some "stale field edit sequence") tree
+           | (* st pres)
+         = st1  | st.set_last_seq(ev.seq).set_draft_text(ed.text).set_draft_seq(ed.edit_seq)
+           tree | widgets_session/rebuild_composer_only prev_opt st1
+           pres | widgets_abi/encode_presentation
+                    st1.session_id ev.seq widgets_model/outcome_ok ./none tree
+           st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_ok ./none
+         | (* st2 pres)
+
+       > ac=widgets_model/intent/activate
+         ? (not st.opened)
+           = tree | widgets_session/make_diagnostic_screen "session not opened"
+             pres | widgets_abi/encode_presentation
+                      st.session_id ev.seq widgets_model/outcome_refused
+                      (./some "session not opened") tree
+           | (* st pres)
+         ' Notes / generic Goo projected session activate path
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_action_binding st.penv ac.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown action"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired action token") tree
+               | (* st pres)
+             > {./some ab=_}
+               ? ab.op
+                 > ps=widgets_project/action_op/pane_select
+                   = ist1 | goo_interaction/select_pane_item st.ist ps.pane_target ps.sel_key ps.selected
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1).set_compact_in_detail(./true)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > pd=widgets_project/action_op/pane_deck
+                   = ist1 | goo_interaction/select_pane_deck st.ist pd.pane_target pd.deck_key pd.idx
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > vt=widgets_project/action_op/view_tab
+                   = ist1 | goo_interaction/select_view_tab st.ist vt.target vt.slot
+                     st1  | st.set_last_seq(ev.seq).set_ist(ist1)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > widgets_project/action_op/nav_back
+                   = st1 | st.set_last_seq(ev.seq).set_compact_in_detail(./false)
+                     {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > ga=widgets_project/action_op/goo_action
+                   ? (widgets_session/map_fields_for_form st.penv ga.adm.form ac.fields)
+                     > {./err why=_}
+                       = tree | widgets_session/fallback_tree prev_opt st why
+                         pres | widgets_abi/encode_presentation
+                                  st.session_id ev.seq widgets_model/outcome_refused
+                                  (./some why) tree
+                       | (* st pres)
+                     > {./ok snaps=_}
+                       = res | goo_interaction/execute_action st.ns st.ist ga.adm snaps st.nonce 1700000000
+                         out_c=nat
+                           ? res.committed widgets_model/outcome_committed
+                           ? res.ok widgets_model/outcome_ok
+                           widgets_model/outcome_refused
+                         msg_opt=maybe[str]
+                           ? res.refused (./some res.message)
+                           ./none
+                         st1 | st.set_ns(res.ns).set_ist(res.state).set_last_seq(ev.seq)
+                         {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                         pres | widgets_abi/encode_presentation
+                                  st2a.session_id ev.seq out_c msg_opt tree
+                         st2  | widgets_session/remember_last st2a raw_ev out_c msg_opt
+                       | (* st2 pres)
+                 > _sc=widgets_project/action_op/switch_channel
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+         ' Real Chat activate path (channel switch + published Goo Send action!)
+         ? st.real_chat
+           ? (widgets_project/find_action_binding st.penv ac.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "unknown action"
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_stale
+                          (./some "unknown or expired action token") tree
+               | (* st pres)
+             > {./some ab=_}
+               ? ab.op
+                 > sc=widgets_project/action_op/switch_channel
+                   = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq))
+                     {* st2a=_ tree=_} | widgets_session/open_real_chat_channel st_g gov sc.target st_g.chat_feed.generation.inc
+                     pres | widgets_abi/encode_presentation
+                              st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                     st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+                   | (* st2 pres)
+                 > ga=widgets_project/action_op/goo_action
+                   ? (widgets_session/map_fields_for_form st.penv ga.adm.form ac.fields)
+                     > {./err why=_}
+                       = tree | widgets_session/fallback_tree prev_opt st why
+                         pres | widgets_abi/encode_presentation
+                                  st.session_id ev.seq widgets_model/outcome_refused
+                                  (./some why) tree
+                       | (* st pres)
+                     > {./ok snaps=_}
+                       = res | goo_interaction/execute_action st.ns st.ist ga.adm snaps st.nonce 1700000000
+                       ? res.refused
+                         = tree | widgets_session/fallback_tree prev_opt st res.message
+                           st1  | st.set_ist(res.state).set_last_seq(ev.seq)
+                           pres | widgets_abi/encode_presentation
+                                    st1.session_id ev.seq widgets_model/outcome_refused
+                                    (./some res.message) tree
+                           st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_refused (./some res.message)
+                         | (* st2 pres)
+                       = st_n | st.set_ns(res.ns).set_ist(res.state).set_last_seq(ev.seq)
+                         {* st_g=_ gov=_} | widgets_session/ensure_gov_cache st_n
+                         new_child | ga.adm.subject.snoc((goo_runtime/child_key res.invocation_id))
+                         prev_feed_kids=any
+                           ? prev_opt
+                             > {./some pt=_} (widgets_abi/node_children (widgets_abi/node_child_at pt 1))
+                             > ./none        0
+                         {* env1=_ pf1=_ raw_kids=_}
+                           | widgets_project/append_committed_chat_member
+                               st_g.ns gov st_g.penv st_g.ist st_g.chat_feed prev_feed_kids new_child ev.seq
+                         {* env2=_ feed=_} | widgets_project/encode_paged_feed_node env1 pf1 raw_kids
+                         {* env3=_ comp=_} | widgets_project/project_real_chat_composer st_g.ns gov env2 st_g.ist st_g.chat_channel
+                         sw=any
+                           ? prev_opt
+                             > {./some pt=_} (widgets_abi/node_child_at pt 0)
+                             > ./none
+                               = {* _ sw0=_} | widgets_project/project_chat_switcher env3 st_g.chat_scenes st_g.chat_channel
+                               sw0
+                         tree | widgets_session/make_screen_node sw feed comp
+                         st1  | st_g.set_penv(env3).set_chat_feed(pf1)
+                         pres | widgets_abi/encode_presentation
+                                  st1.session_id ev.seq widgets_model/outcome_committed ./none tree
+                         st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_committed ./none
+                       | (* st2 pres)
+                 > _ps=widgets_project/action_op/pane_select
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _pd=widgets_project/action_op/pane_deck
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _vt=widgets_project/action_op/view_tab
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+                 > _nb=widgets_project/action_op/nav_back
+                   = tree | widgets_session/fallback_tree prev_opt st "unsupported action"
+                     pres | widgets_abi/encode_presentation
+                              st.session_id ev.seq widgets_model/outcome_stale
+                              (./some "unsupported action binding") tree
+                   | (* st pres)
+         ? (eq ac.action widgets_session/token_action_send)
+           ? (ge st.receipt_count widgets_model/max_receipts)
+             = tree | widgets_session/fallback_tree prev_opt st "journal full"
+               pres | widgets_abi/encode_presentation
+                        st.session_id ev.seq widgets_model/outcome_refused
+                        (./some "receipt journal full") tree
+             | (* st pres)
+           ? (widgets_session/validate_activate_fields ac.fields)
+             > {./err why=_}
+               = tree | widgets_session/fallback_tree prev_opt st why
+                 pres | widgets_abi/encode_presentation
+                          st.session_id ev.seq widgets_model/outcome_refused
+                          (./some why) tree
+               | (* st pres)
+             > {./ok fv_opt=_}
+               = eff_text=str
+                   ? fv_opt
+                     > {./some fv=_} fv.text
+                     > ./none st.draft_text
+                 eff_seq=nat
+                   ? fv_opt
+                     > {./some fv=_} (? (gt fv.edit_seq st.draft_seq) fv.edit_seq st.draft_seq)
+                     > ./none st.draft_seq
+               ? (widgets_session/trim_is_blank eff_text)
+                 = tree | widgets_session/fallback_tree prev_opt st "blank message"
+                   pres | widgets_abi/encode_presentation
+                            st.session_id ev.seq widgets_model/outcome_refused
+                            (./some "cannot send blank message") tree
+                 | (* st pres)
+               = msg_key | st.next_msg_key
+                 new_msg | widgets_session/make_message_node msg_key eff_text
+                 ct=maybe[nat] (./some eff_seq)
+                 st1a    | st.set_last_seq(ev.seq).set_draft_text("").set_draft_seq(eff_seq)
+                 st1b    | st1a.set_cleared_through(ct).set_next_msg_key(msg_key.inc)
+                 st1     | st1b.set_receipt_count(st.receipt_count.inc)
+                 focus=maybe[widgets_model/focus_ref]
+                   | ./some (widgets_model/focus_ref ev.seq msg_key)
+                 feed_kids=any
+                   ? prev_opt
+                     > {./some prev_tree=_}
+                       = prev_feed | widgets_abi/node_child_at prev_tree 1
+                       | widgets_abi/raw_row_snoc (widgets_abi/node_children prev_feed) new_msg
+                     > ./none
+                       | widgets_abi/raw_row_snoc
+                           (widgets_session/make_initial_feed_children st1.fixture) new_msg
+                 sw=any
+                   ? prev_opt
+                     > {./some prev_tree=_} (widgets_abi/node_child_at prev_tree 0)
+                     > ./none (widgets_session/make_switcher_node st1.fixture st1.active_channel)
+                 feed | widgets_session/make_feed_node st1.list_gen feed_kids focus
+                 comp | widgets_session/make_composer_node st1
+                 tree | widgets_session/make_screen_node sw feed comp
+                 pres | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_committed ./none tree
+                 st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_committed ./none
+               | (* st2 pres)
+         ' Switcher channel action (40..42)
+         ? (and (ge ac.action 40) (le ac.action 42))
+           = sel_key  | add 401 (sub ac.action 40)
+             next_gen | st.list_gen.inc
+             st1      | st.set_last_seq(ev.seq).set_active_channel(sel_key).set_list_gen(next_gen)
+             sw       | widgets_session/make_switcher_node st1.fixture sel_key
+             feed     | widgets_session/make_feed_node next_gen
+                          (widgets_session/make_initial_feed_children st1.fixture) ./none
+             comp     | widgets_session/make_composer_node st1
+             tree     | widgets_session/make_screen_node sw feed comp
+             pres     | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_ok ./none tree
+             st2      | widgets_session/remember_last st1 raw_ev widgets_model/outcome_ok ./none
+           | (* st2 pres)
+         = tree | widgets_session/fallback_tree prev_opt st "unknown action"
+           pres | widgets_abi/encode_presentation
+                    st.session_id ev.seq widgets_model/outcome_stale
+                    (./some "unknown or expired action token") tree
+         | (* st pres)
+
+       > dm=widgets_model/intent/demand
+         ? st.real_chat
+           ? (not (and (eq dm.list_id st.chat_feed.list_id) (eq dm.generation st.chat_feed.generation)))
+             = tree | widgets_session/fallback_tree prev_opt st "stale demand"
+               st1  | st.set_last_seq(ev.seq)
+               pres | widgets_abi/encode_presentation
+                        st1.session_id ev.seq widgets_model/outcome_stale
+                        (./some "stale demand generation") tree
+             | (* st1 pres)
+           = {* st_g=_ gov=_} | widgets_session/ensure_gov_cache (st.set_last_seq(ev.seq))
+             prev_feed_kids=any
+               ? prev_opt
+                 > {./some pt=_} (widgets_abi/node_children (widgets_abi/node_child_at pt 1))
+                 > ./none        0
+             {* out_c=_ msg_o=_ env1=_ pf1=_ raw_kids=_}
+               | widgets_project/demand_paged_feed st_g.ns gov st_g.penv st_g.ist
+                   st_g.chat_feed prev_feed_kids dm.edge dm.cursor dm.visible_keys
+             {* env2=_ feed=_} | widgets_project/encode_paged_feed_node env1 pf1 raw_kids
+             tree=any
+               ? prev_opt
+                 > {./some pt=_}
+                   = prev_kids | widgets_abi/node_children pt
+                   ? (eq (clim_native/raw_len prev_kids) 3)
+                     = sw   | rep_ix 0 prev_kids
+                       comp | rep_ix 2 prev_kids
+                       kids=row[any] [sw feed comp]
+                     | widgets_abi/node_with_children pt kids
+                   | widgets_session/fallback_tree prev_opt st_g "demand"
+                 > ./none
+                   = {* _ tr_r=_} | widgets_session/open_real_chat_channel st_g gov st_g.chat_channel pf1.generation
+                   tr_r
+             st1  | st_g.set_penv(env2).set_chat_feed(pf1)
+             pres | widgets_abi/encode_presentation st1.session_id ev.seq out_c msg_o tree
+             st2  | widgets_session/remember_last st1 raw_ev out_c msg_o
+           | (* st2 pres)
+         = tree | widgets_session/fallback_tree prev_opt st "no more pages"
+           out_c=nat
+             ? (and (eq dm.list_id widgets_session/list_id_feed) (eq dm.generation st.list_gen))
+               widgets_model/outcome_ok
+             widgets_model/outcome_stale
+           st1  | st.set_last_seq(ev.seq)
+           pres | widgets_abi/encode_presentation
+                    st1.session_id ev.seq out_c ./none tree
+           st2  | widgets_session/remember_last st1 raw_ev out_c ./none
+         | (* st2 pres)
+
+       > bk=widgets_model/intent/back
+         ? (eq st.fixture 1)
+           ? (widgets_project/find_action_binding st.penv bk.action)
+             > ./none
+               = tree | widgets_session/fallback_tree prev_opt st "nothing to pop"
+                 st1  | st.set_last_seq(ev.seq)
+                 pres | widgets_abi/encode_presentation
+                          st1.session_id ev.seq widgets_model/outcome_stale
+                          (./some "no active back binding") tree
+               | (* st1 pres)
+             > {./some _}
+               = st1 | st.set_last_seq(ev.seq).set_compact_in_detail(./false)
+                 {* st2a=_ tree=_} | widgets_session/project_notes_workspace st1
+                 pres | widgets_abi/encode_presentation
+                          st2a.session_id ev.seq widgets_model/outcome_ok ./none tree
+                 st2  | widgets_session/remember_last st2a raw_ev widgets_model/outcome_ok ./none
+               | (* st2 pres)
+         = tree | widgets_session/fallback_tree prev_opt st "nothing to pop"
+           st1  | st.set_last_seq(ev.seq)
+           pres | widgets_abi/encode_presentation
+                    st1.session_id ev.seq widgets_model/outcome_stale
+                    (./some "no active back binding") tree
+         | (* st1 pres)
+
+       > widgets_model/intent/close
+         = tree | widgets_session/fallback_tree prev_opt st "closed"
+           st1  | st.set_last_seq(ev.seq).set_closed(./true)
+           pres | widgets_abi/encode_presentation
+                    st1.session_id ev.seq widgets_model/outcome_closed ./none tree
+           st2  | widgets_session/remember_last st1 raw_ev widgets_model/outcome_closed ./none
+         | (* st2 pres)
+
+   + step_fn
+     \ st=widgets_session/session_state arg=any
+     ^ any
+     ? (widgets_abi/decode_step_arg arg)
+       > {./err msg=_}
+         = tree | widgets_session/make_diagnostic_screen msg
+           pres | widgets_abi/encode_presentation
+                    st.session_id st.last_seq widgets_model/outcome_error
+                    (./some msg) tree
+           cont (\ next_arg=any (widgets_session/step_fn st next_arg))
+           pair=row[any] [cont pres]
+         pair
+       > {./ok decoded=_}
+         = {* prev=_ event=_} decoded
+           raw_ev | rep_ix 1 arg
+           {* st1=_ pres=_} | widgets_session/handle_event st prev event raw_ev
+           cont (\ next_arg=any (widgets_session/step_fn st1 next_arg))
+           pair=row[any] [cont pres]
+         pair
+
+   + boot
+     \ ns=namespace
+     ^ any
+     = sess_id=nat 1
+       st0 | widgets_session/initial_state ns sess_id
+       next (\ next_arg=any (widgets_session/step_fn st0 next_arg))
+       hello | widgets_abi/encode_hello sess_id
+       pair=row[any] [next hello]
+     pair

@@ -1,0 +1,128 @@
+~~ next
+-* '/stdlib/runtime
+-* '/stdlib/base
+-* '/stdlib/runtime/mesa_wire
+
+ ' Minimal Grove Chat client mount.
+ ' Imports ONLY gov/chat/contract facets (never imports grove-chat-server).
+ ' Installs the local desk + read-only resource mount pointing at a remote
+ ' server room and configures live Mesa UDP replication.
+ + grove_chat_client
+   + dev_seed
+     \ n=nat
+     ^ nat
+     = w32  4294967296
+       w64  | mul w32 w32
+       w128 | mul w64 w64
+     | add (mul w128 w128) n
+
+   + dev_node_num
+     \ label=nat
+     ^ nat
+     | mesa_foot/named (Ed25519PublicKey (:/dev_seed label))
+
+   + desk_path
+     \ self=iota
+     ^ path
+     [self 'app 'desk 'general]
+
+   + mount_path
+     \ self=iota
+     ^ path
+     [self 'app 'desk 'general 'room]
+
+   + history_slot
+     \ self=iota
+     ^ path
+     [self 'gov 'chat 'desk 'history]
+
+   + apply_writes
+     \ writes=row[{* p=path w=writ}] state=namespace
+     ^ either[iota namespace]
+     | writes.fold_ok state
+     \ cur=namespace {* p=_ w=_}
+     ^ either[iota namespace]
+     | grove_install/change p w cur
+
+   + activate
+     ' Ensure /<self>/app/desk/general exists at mount activation time.
+     \ state=namespace
+     ^ either[pail namespace]
+     = self   state.self
+       desk_p | :/desk_path self
+       hist_s | :/history_slot self
+       hist_p | (:/mount_path self).snoc('messages)
+     ? (grove/resource/peek_card desk_p state).is_some (./ok state)
+     = c0 | myth/sing system_vocabulary/lede (pails/t "General (Grove Chat)")
+       c1 c0.put(hist_s (pails/p hist_p))
+       c2 c1.put(system_vocabulary/content (pails/t ""))
+       c3 c2.put(system_vocabulary/grove/read_cursor (pails/n 0))
+       c4 c3.put(system_vocabulary/grove/draft_generation (pails/n 0))
+     ? (:/apply_writes [(* desk_p (writ/make c4))] state)
+       > {./ok next=_} (./ok next)
+       > {./err _} (./err (pails/t "Failed to initialize chat desk."))
+
+   + rehome_contract_iface
+     ' Re-qualify the locally compiled portable contract interface from
+     ' [self 'gov 'chat 'contract ...] to [server 'gov 'chat 'contract ...]
+     ' so client mounts match the remote server pin without importing server code.
+     \ server=iota iface=grove/interface
+     ^ grove/interface
+     = rehome
+         \ p=path
+         ^ path
+         ? (eq p.len 0) p
+         ([server]).weld((p.drop 1))
+       rehome_rev
+         \ r=grove/rev
+         ^ grove/rev
+         | grove/rev (rehome r.id) r.revision
+       reads  | iface.reads.map(\ r=_ r.set_role((rehome_rev r.role)))
+       colls  | iface.collections.map(\ c=_ c.set_norm((rehome_rev c.norm)))
+       calls  | iface.calls.map(\ c=_ c.set_call((rehome_rev c.call)))
+     | grove/interface iface.version (rehome_rev iface.id) reads colls calls
+
+   + configure_remote
+     ' Bind the client desk mount to a remote server room over Mesa UDP.
+     \ server_num=nat server_pk=nat server_host=str server_port=nat
+       client_port=nat ring_file=str mark_file=str state=namespace
+     ^ namespace
+     = self        state.self
+       server_id   ($x server_num)
+       room_p=path [server_id 'app 'rooms 'general]
+       iface_p=path [self 'gov 'chat 'contract 'participant]
+       remote_if=path [server_id 'gov 'chat 'contract 'participant]
+       remote_exp=path [server_id 'gov 'chat 'room 'participant]
+       remote_snd=path [server_id 'gov 'chat 'contract 'send]
+       grant_p=path [server_id 'grants 'chat self]
+       desk_p      | :/desk_path self
+       mount_p     | :/mount_path self
+       ' Read portable contract interface from local /<self>/gov/chat/contract/participant!
+       empty_if    | grove/interface 1 (grove/rev remote_if 1)
+                       row[grove/interface/read]/empty
+                       row[grove/interface/collection]/empty
+                       row[grove/interface/call]/empty
+       local_iface | (grove/resource/load_interface iface_p state).fall(empty_if)
+       iface       | :/rehome_contract_iface server_id local_iface
+       pin         | grove/resource/pin room_p 1 (grove/rev remote_if 1) (grove/rev remote_exp 1)
+       ref         | grove/resource/ref pin grant_p room_p
+       desc        | grove/export/descriptor 1 pin iface
+                       [(grove/export/callable_rev remote_snd 1)]
+                       (grove/export/policy 'member 'member 'none)
+       m_rec       | grove/resource/mount ref desc
+       ' Configure Mesa foot & server peer card
+       mesa_home=path [self 'io 'mesa]
+       peer_card=path [self 'io 'mesa server_id]
+       own0        | myth/sing '/port (pails/n client_port)
+       own1        own0.put('/ring (pails/t ring_file))
+       own         own1.put('/mark (pails/t mark_file))
+       p0          | myth/sing '/key (pails/n server_pk)
+       p1          p0.put('/host (pails/t server_host))
+       peer        p1.put('/port (pails/n server_port))
+       writes=row[{* p=path w=writ}]
+         [(* mount_p (writ/make (myth/sing system_vocabulary/grove/mount m_rec)))
+          (* mesa_home (writ/make own))
+          (* peer_card (writ/make peer))]
+     ? (:/apply_writes writes state)
+       > {./ok next=_} next
+       > {./err _} state

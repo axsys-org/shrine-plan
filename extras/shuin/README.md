@@ -19,11 +19,19 @@ checkout, external integration patch or temporary kernel copy is needed. The
 normal Eden Nix environment selects the runtime. `WISP=/path/to/wisp` overrides
 it explicitly. The separate Enki GC headroom patch is not part of this import.
 
-The wallet uses a separately started local Anvil on port 8545 (override with
-`SHUIN_ANVIL_PORT`). Export `OPENROUTER_API_KEY` before launch to use real agents.
+The wallet driver is disabled by default. For a new world, set
+`SHUIN_ENABLE_WALLET=1` to enable it and start Anvil separately on port 8545
+(override with `SHUIN_ANVIL_PORT`). Existing saved worlds retain their registered
+startup services; this setting does not remove a previously registered driver.
+Export `OPENROUTER_API_KEY` before launch to use real agents.
 Booting the mount alone does not submit a provider request. The host writes the
 credential into a private temporary file; it is not bundled into namespace data.
 Keep credentials, runtime binaries and private study transcripts out of Git.
+
+Fresh worlds currently skip automatic namespace search-index installation.
+Namespace browsing and Goo views still work; indexed path-picker searches report
+that the index is not ready. `namespace_search/install` remains available for
+explicit installation. Existing saved worlds retain any indexes already installed.
 
 Connect the separate native client to this server, for example from its checkout:
 
