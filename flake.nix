@@ -4,12 +4,12 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki's main (includes merged enki PR #77 native-gui alongside PR #59/#70/#79/#80/#84/#85):
-  # no-gfx graphics/font/input primops, native f32/rational/matrix/buffer primops,
-  # TryTimed, TryRecv, SeqHost, wormholes, Kelvin-8 libmesa, enki-wasm, native arena packing v3,
-  # and multithreaded actor perf fixes.
+  # enki PR #83 (lf/libwebsockets): opaque handles (PL_TAG_HANDLE, normalizable
+  # but fail-closed on persistence/serialization) alongside no-gfx graphics/font/input
+  # primops, native f32/rational/matrix/buffer primops, TryTimed, TryRecv, Kelvin-8
+  # libmesa, enki-wasm, native arena packing v3, and Shrine Network I/O Device.
   inputs.enki = {
-    url = "github:axsys-org/enki";
+    url = "github:axsys-org/enki/lf/libwebsockets";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
@@ -21,7 +21,7 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems f;
       # the world runtime: enki as pinned. It holds what the kernel's networking needs of the runtime:
-      # SeqHost, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
+      # opaque handles, pins as values, Mesa's engine, UDP endpoint, authority and key store, Entropy and Folder.
       runtimeFor = system: enki.packages.${system}.default;
       wasmRuntimeFor = system: enki.packages.${system}.enki-wasm;
       arenasFor = system:
