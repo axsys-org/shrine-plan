@@ -66,20 +66,6 @@
       (define out-snapshot (tool ["helm" "out_snapshot"]))
       (define y (abi:constructor old ["care" "y"]))
       (define fact (abi:constructor old ["feet" "fact"]))
-      ;; Compute only pure per-member updates and reload handlers inside Try:
-      ;; Kelvin-8 rejects returning closures that capture actor/endpoint handles
-      ;; across a Try boundary, so commit and resume receive the live checkpoint
-      ;; from helm/handle_reload outside prepare's Try.
-      (define member-updates (map (lambda (member)
-        (define path (_0 member))
-        (define answer (page y none path current))
-        (define binding (If (Equal (Hd answer) res-known)
-          (_0 answer) (empty none)))
-        (define outbox (out-snapshot access path current))
-        (define changed?
-          (Or (Nil (Equal binding (_2 member)))
-              (Nil (Equal outbox (_3 member)))))
-        [path binding outbox changed?]) roster))
       (define (resume-fs saved)
         (fs read-files (_1 saved) (_2 saved) (_3 saved) (_4 saved)))
       (define (resume-http saved)
@@ -89,8 +75,15 @@
         (http-out (_0 saved) (_1 saved) (_2 saved) (_3 saved) (Ix 4 saved)))
       (define (resume-timer saved)
         (timer (_0 saved) (_1 saved) (_2 saved)))
-      (define reload-handlers (map (lambda (member)
+      (define member-plans (map (lambda (member)
         (define path (_0 member))
+        (define answer (page y none path current))
+        (define binding (If (Equal (Hd answer) res-known)
+          (_0 answer) (empty none)))
+        (define outbox (out-snapshot access path current))
+        (define changed?
+          (Or (Nil (Equal binding (_2 member)))
+              (Nil (Equal outbox (_3 member)))))
         (define handler
           (cond
             ((Equal path [self (quip:IOTA-TS "io") (quip:IOTA-TS "fs")]) resume-fs)
@@ -98,35 +91,31 @@
             ((Equal path [self (quip:IOTA-TS "io") (quip:IOTA-TS "http_out")]) resume-http-out)
             ((Equal path [self (quip:IOTA-TS "io") (quip:IOTA-TS "timer")]) resume-timer)
             (else 0)))
-        [path (If handler (foot-reload handler) 0)]) roster))
+        [member binding outbox changed? (If handler (foot-reload handler) 0)]) roster))
       (unless (And (Equal (_2 state) (_2 current)) (Equal (_0 state) (_0 current)))
         (error "reload-changed-authority"))
       (define valid ((tool ["namespace" "create"]) self (_1 current) (_2 current)))
       (unless (Equal "ok" (Hd valid)) (error ["reload-invalid-state" (_0 valid)]))
       (define fact-rev ((tool ["feet" "revision_of"]) current))
       (DeepSeq [current access config keep creds continue enroll-missing http-entry read-files
-                member-updates reload-handlers fact-rev] 0)
-      (define (commit live-checkpoint)
-        (define live-roster (Ix 3 live-checkpoint))
+                member-plans fact-rev] 0)
+      (define (commit ignored)
         (Seq (keep current)
-          (Seq (DeepSeq (map (lambda (member)
-            (define req (need (find (lambda (entry) (Equal (_0 member) (_0 entry))) reload-handlers)))
-            (If (_1 req) (Send (_1 member) (_1 req)) 0)) live-roster) 0)
-            (DeepSeq (map (lambda (member)
-              (define upd (need (find (lambda (entry) (Equal (_0 member) (_0 entry))) member-updates)))
-              (If (_3 upd) (Send (_1 member) (fact fact-rev (_1 upd) (_2 upd))) 0)) live-roster) 0))))
-      (define (resume live-checkpoint)
-        (define live-roster (Ix 3 live-checkpoint))
-        (define live-members (map (lambda (member)
-          (define upd (need (find (lambda (entry) (Equal (_0 member) (_0 entry))) member-updates)))
-          (Up 2 (_1 upd) (Up 3 (_2 upd) member))) live-roster))
+          (Seq (DeepSeq (map (lambda (plan)
+            (If (Ix 4 plan) (Send (_1 (_0 plan)) (Ix 4 plan)) 0)) member-plans) 0)
+            (DeepSeq (map (lambda (plan)
+              (If (_3 plan)
+                (Send (_1 (_0 plan)) (fact fact-rev (_1 plan) (_2 plan))) 0)) member-plans) 0))))
+      (define (resume ignored)
+        (define next-members (map (lambda (plan)
+          (Up 2 (_1 plan) (Up 3 (_2 plan) (_0 plan)))) member-plans))
         (define final-members
-          (enroll-missing access read-files http-entry creds current live-members))
+          (enroll-missing access read-files http-entry creds current next-members))
         ;; The normal notifier preserves pending-invalidation flags and
         ;; informs subscribers of a successful core revision as well.
         (define notified ((tool ["helm" "notify_with"]) access current final-members))
-        (SeqHost notified
-          (continue access keep current notified (Ix 4 live-checkpoint))))
+        (Seq notified
+          (continue access keep current notified (Ix 4 checkpoint))))
       ((abi:result old "ok")
         ((abi:constructor old ["runtime_reload" "prepared"])
           commit resume (Pin (PreparedWorld.images built)))))

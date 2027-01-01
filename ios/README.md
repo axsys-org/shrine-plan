@@ -32,11 +32,11 @@ env -u CC -u CXX -u LD -u CFLAGS -u CXXFLAGS -u LDFLAGS \
 ## Build & Verification Checklist
 
 ```sh
-# 1. Foil layer boundary check & full CLIM regression suite (8 suites)
+# 1. Foil layer boundary check & full CLIM regression suite (7 suites)
 python3 x/foil_layers.py
 WISP=/path/to/wisp SDL_VIDEODRIVER=dummy python3 x/test_runner.py \
   foil:tests/clim_widgets foil:tests/clim_desktop \
-  foil:tests/clim_core foil:tests/clim_ui foil:tests/clim_protocol \
+  foil:tests/clim_core foil:tests/clim_ui \
   foil:tests/clim_magic foil:tests/clim_ffi foil:tests/clim_gpu
 
 # 2. Rebuild host tools, iOS runtime, bundle, and paired AOT archives

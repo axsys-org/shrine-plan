@@ -1,9 +1,9 @@
-~~ next
+~~ next,strict
 -* '/stdlib/base
 -* '/clim/geometry
 
  ' Native nogfx boundary, byte-bar helpers, exact f32 conversion,
- ' wall-clock budget containment, profiling, and background worker jobs.
+ ' and wall-clock budget containment.
 
  + clim_native
    + reply
@@ -110,12 +110,6 @@
        > {./err _}    [0 0 0 0 0 0 0 0]
        > {./ok rep=_} (clim_native/as_nats rep.value)
 
-   + diag_enabled
-     \ _u=nat
-     ^ bool
-     = c | clim_native/diag_config 0
-     | and (gt c.len 0) (gt c.at(0) 0)
-
    + diag_level
      \ _u=nat
      ^ nat
@@ -150,7 +144,6 @@
      ^ nat
      ? (not on) 0
      = _r | clim_native/call_either "DiagMark" row[nat]/empty [cat kind ph a b c d]
-     ; (Seq _r 0)
      0
 
    + resource
@@ -230,25 +223,6 @@
      ; (Throw "invalid-byte-slice")
      1
 
-   + splice
-     \ bytes=nat start=nat end=nat replacement=nat
-     ^ nat
-     = sz   | clim_native/bar_size bytes
-       head | clim_native/slice bytes 0 start
-       tail | clim_native/slice bytes end sz
-     | clim_native/weld_bars head (clim_native/weld_bars replacement tail)
-
-   + rounded
-     ' Exact round-to-nearest, ties-to-even.
-     \ n=nat d=nat
-     ^ nat
-     = q | div n d
-       r | mod n d
-       two_r | mul r 2
-     ? (gt two_r d) q.inc
-     ? (and (eq two_r d) (eq (mod q 2) 1)) q.inc
-     q
-
    + f32
      ' Exact IEEE-754 binary32 conversion from a rational scalar (hardware F32Rat primop).
      \ x=geom/scalar
@@ -315,208 +289,3 @@
      \ ms=nat fn={\ a ^ b} arg=a
      ^ either[any b]
      | TryTimed ms fn arg
-
- + clim_profile
-   ' Lightweight profiling hooks; enabled flag passed explicitly by callers.
-   + now
-     \ enabled=bool
-     ^ nat
-     ? enabled (clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty)
-     0
-
-   + counter
-     \ enabled=bool name=str count=nat
-     ^ nat
-     ? enabled
-       = line | str/cat_all ["CLIM_COUNTER," name "," count.show "\n"]
-       ; (Print line)
-       0
-     0
-
-   + finish
-     \ enabled=bool name=str start=nat
-     ^ nat
-     ? enabled
-       = ;end  | clim_native/value_nat "InputNow" row[nat]/empty row[any]/empty
-         delta | sub end start
-         line  | str/cat_all ["CLIM_PROFILE," name "," delta.show "\n"]
-       ; (Print line)
-       0
-     0
-
- + clim_jobs
-   ' Actor boundary for immutable CPU/Unicode/layout background jobs.
-   + request
-     @ id=nat token=any fn={\ any ^ any} arg=any
-
-   + result
-     @ id=nat token=any outcome=either[any any] finished=nat
-
-   + tagged_token
-     @ gen=nat idx=nat user=any
-
-   + pool
-     @ workers=row[nat] next_idx=nat gen=nat
-
-   + stashed_msg
-     @ msg=any caps=row[nat]
-
-   + worker_loop
-     \ self=nat
-     ^ nat
-     = ;{* req=_ caps=_} | Recv[clim_jobs/request] 0
-       reply     caps.at(0)
-       run_fn    req.fn
-       eval_job
-         \ ignored=nat
-         ^ any
-         = out (run_fn req.arg)
-         | DeepSeq out out
-       res       | Try eval_job 0
-     ; (DeepSeq res 0)
-     = ;finished | Now 0
-     ; (Send reply (clim_jobs/result req.id req.token res finished))
-     ; (CloseHandle reply)
-     | clim_jobs/worker_loop self
-
-   + start
-     \ ignored=nat
-     ^ nat
-     | Spawn clim_jobs/worker_loop
-
-   + submit
-     \ worker=nat id=nat token=any fn={\ any ^ any} arg=any
-     ^ nat
-     | SendCaps worker (clim_jobs/request id token fn arg) [0]
-
-   + close
-     \ worker=nat
-     ^ nat
-     | CloseHandle worker
-
-   + start_pool
-     \ count=nat
-     ^ clim_jobs/pool
-     = n | if (lt count 1) 1 count
-       ;ws=row[nat]
-         % i=nat 0 acc=list[nat] ./nil
-         ^ row[nat]
-         ? (ge i n) acc.row.rev
-         = ;w | clim_jobs/start 0
-         | _ i.inc (list/cons[nat] w acc)
-     | clim_jobs/pool ws 0 1
-
-   + bump_gen
-     \ p=clim_jobs/pool
-     ^ clim_jobs/pool
-     | p.set_gen(p.gen.inc)
-
-   + submit_pool
-     \ p=clim_jobs/pool id=nat token=any fn={\ any ^ any} arg=any
-     ^ clim_jobs/pool
-     = idx | mod p.next_idx p.workers.len
-       w   p.workers.at(idx)
-       tt  | clim_jobs/tagged_token p.gen id token
-     ; (clim_jobs/submit w id tt fn arg)
-     | p.set_next_idx((mod idx.inc p.workers.len))
-
-   + close_pool
-     \ p=clim_jobs/pool
-     ^ nat
-     % i=nat 0
-     ^ nat
-     ? (ge i p.workers.len) 0
-     ; (clim_jobs/close p.workers.at(i))
-     | _ i.inc
-
-   + poll
-     \ limit=nat
-     ^ row[clim_jobs/result]
-     % rem=nat limit out=list[clim_jobs/result] ./nil
-     ^ row[clim_jobs/result]
-     ? (eq rem 0) out.row.rev
-     ? (TryRecv[clim_jobs/result] 0)
-       > ./none out.row.rev
-       > {./some item=_}
-         = {* msg=_ _} item
-         | _ rem.dec (list/cons[clim_jobs/result] msg out)
-
-   + poll_gen
-     ' Polls up to limit results matching pool generation p.gen; drops stale ones.
-     \ p=clim_jobs/pool limit=nat
-     ^ row[clim_jobs/result]
-     = raw | clim_jobs/poll limit
-     % i=nat 0 acc=list[clim_jobs/result] ./nil
-     ^ row[clim_jobs/result]
-     ? (ge i raw.len) acc.row.rev
-     = r raw.at(i)
-     ? (fit[clim_jobs/tagged_token] r.token)
-       > ./none (_ i.inc acc)
-       > {./some tt=_}
-         ? (eq tt.gen p.gen)
-           | _ i.inc (list/cons[clim_jobs/result] (r.set_token(tt.user)) acc)
-         | _ i.inc acc
-
-   + find_batch_result
-     \ rs=row[clim_jobs/result] idx=nat
-     ^ either[any any]
-     % i=nat 0
-     ^ either[any any]
-     ? (ge i rs.len) (./err "missing-batch-result")
-     = r rs.at(i)
-     ? (eq r.id idx) r.outcome
-     | _ i.inc
-
-   + run_batch
-     ' Fans out fn over items round-robin across p.workers in parallel,
-     ' preserves any unrelated mailbox messages, and returns ordered outcomes.
-     \ p=clim_jobs/pool fn={\ any ^ any} items=row[any]
-     ^ row[either[any any]]
-     ? (eq items.len 0) row[either[any any]]/empty
-     ? (eq items.len 1)
-       = eval_one
-           \ _u=nat
-           ^ any
-           = out (fn items.at(0))
-           | DeepSeq out out
-       [(Try eval_one 0)]
-     = n   items.len
-       wn  p.workers.len
-       gen p.gen
-       _send=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i n) 0
-         = w  p.workers.at((mod i wn))
-           tt | clim_jobs/tagged_token gen i 0
-         ; (clim_jobs/submit w i tt fn items.at(i))
-         | _ i.inc
-     ; (Seq _send 0)
-     = ;{* got=_ stashed=_}
-         % rem=nat n acc=list[clim_jobs/result] ./nil st=list[clim_jobs/stashed_msg] ./nil
-         ^ {* row[clim_jobs/result] row[clim_jobs/stashed_msg]}
-         ? (eq rem 0) (* acc.row.rev st.row.rev)
-         = ;{* msg=_ caps=_} | Recv[any] 0
-         ? (fit[clim_jobs/result] msg)
-           > {./some r=_}
-             ? (fit[clim_jobs/tagged_token] r.token)
-               > {./some tt=_}
-                 ? (eq tt.gen gen)
-                   | _ rem.dec (list/cons[clim_jobs/result] r acc) st
-                 | _ rem acc (list/cons[clim_jobs/stashed_msg] (clim_jobs/stashed_msg msg caps) st)
-               > ./none
-                 | _ rem acc (list/cons[clim_jobs/stashed_msg] (clim_jobs/stashed_msg msg caps) st)
-           > ./none
-             | _ rem acc (list/cons[clim_jobs/stashed_msg] (clim_jobs/stashed_msg msg caps) st)
-       _requeue=nat
-         % i=nat 0
-         ^ nat
-         ? (ge i stashed.len) 0
-         = sm stashed.at(i)
-         ; (SendCaps 0 sm.msg sm.caps)
-         | _ i.inc
-     ; (Seq _requeue 0)
-     % i=nat 0 out=list[either[any any]] ./nil
-     ^ row[either[any any]]
-     ? (ge i n) out.row.rev
-     | _ i.inc (list/cons[either[any any]] (clim_jobs/find_batch_result got i) out)

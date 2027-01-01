@@ -30,48 +30,7 @@ extern "C" {
 #include "plan/value.h"
 }
 
-struct PackEntry {
-  const uint8_t* ptr;
-  size_t len;
-};
-
-struct PackStoreCtx {
-  uint8_t root_hash[32];
-  std::unordered_map<std::string, PackEntry> entries;
-};
-
-static bool pack_get(void* ctx, const uint8_t hash[32], uint8_t** out_b,
-                     size_t* out_s) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  auto it = p->entries.find(key);
-  if (it == p->entries.end())
-    return false;
-  uint8_t* buf = static_cast<uint8_t*>(malloc(it->second.len ? it->second.len : 1));
-  if (!buf)
-    return false;
-  if (it->second.len)
-    memcpy(buf, it->second.ptr, it->second.len);
-  *out_b = buf;
-  *out_s = it->second.len;
-  return true;
-}
-
-static bool pack_has(void* ctx, const uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  return p->entries.find(key) != p->entries.end();
-}
-
-static bool pack_get_root(void* ctx, uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  memcpy(hash, p->root_hash, 32);
-  return true;
-}
-
-static void pack_close(void* ctx) {
-  delete static_cast<PackStoreCtx*>(ctx);
-}
+#include "../src/shrnpk_store.hpp"
 
 static double now_ms(void) {
   struct timespec ts;
@@ -148,47 +107,18 @@ int main(int argc, char** argv) {
   setenv("PL_CODECACHE", "0", 1);
   clim_aot_register_all();
 
-  int fd = open(argv[1], O_RDONLY);
-  if (fd < 0) {
-    perror("open");
+  uint8_t root_hash[32] = {};
+  std::vector<std::string> all_hashes;
+  std::string err;
+  shrine::ShrnpkOpenOptions opts;
+  opts.writable = false;
+  opts.out_hashes = &all_hashes;
+  opts.out_error = &err;
+  pl_store* store = shrine::open_shrnpk_file(argv[1], root_hash, opts);
+  if (!store) {
+    fprintf(stderr, "test_aot_bench: %s\n", err.c_str());
     return 1;
   }
-  struct stat st {};
-  fstat(fd, &st);
-  size_t len = static_cast<size_t>(st.st_size);
-  void* mapping = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-
-  const uint8_t* bytes = static_cast<const uint8_t*>(mapping);
-  auto* ctx = new PackStoreCtx();
-  memcpy(ctx->root_hash, bytes + 8, 32);
-  uint32_t count = 0;
-  memcpy(&count, bytes + 40, 4);
-  std::vector<std::string> all_hashes;
-  all_hashes.reserve(count);
-  size_t pos = 44;
-  for (uint32_t i = 0; i < count; i++) {
-    std::string key(reinterpret_cast<const char*>(bytes + pos), 32);
-    uint64_t slen = 0;
-    memcpy(&slen, bytes + pos + 32, 8);
-    pos += 40;
-    ctx->entries.emplace(key, PackEntry{bytes + pos, static_cast<size_t>(slen)});
-    all_hashes.push_back(std::move(key));
-    pos += static_cast<size_t>(slen);
-  }
-
-  uint8_t root_hash[32];
-  memcpy(root_hash, ctx->root_hash, 32);
-
-  pl_store_backend be{};
-  be.ctx = ctx;
-  be.get = pack_get;
-  be.has = pack_has;
-  be.get_root = pack_get_root;
-  be.close = pack_close;
-
-  pl_store* store = pl_store_new(be);
-  store->format = PL_STORE_FORMAT_BUNDLE_V1;
   pl_heap* heap = pl_heap_new(static_cast<size_t>(1) << 24, store);
   pl_thread* t = pl_thread_new(heap);
   (void)pl_store_load(t, root_hash);
@@ -257,6 +187,5 @@ int main(int argc, char** argv) {
   pl_thread_free(t);
   pl_heap_free(heap);
   pl_store_free(store);
-  munmap(mapping, len);
   return 0;
 }

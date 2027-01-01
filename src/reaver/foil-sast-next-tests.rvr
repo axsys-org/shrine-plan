@@ -107,11 +107,120 @@ assert(Equal ["box" "apply_twice"] (_1 (_1 mod-hs-layout)))
 assert(Equal ["nonfinal_lam"] (_1 (_2 mod-hs-layout)))
 assert(Nil (any (lambda (r) (And (IsApp r) (Eq "s_bad" (_0 r)))) mod-hs-layout))
 
+;; Valid strict/lazy module & declaration directives and scoping overrides
+(define mod-strict-comma (parse-mod "~~ next,strict
+ + a 1
+"))
+assert(Equal 1 (Sz mod-strict-comma))
+assert(Equal "s_hint" (_0 (SSpan.val (SDecl.clause (_0 mod-strict-comma)))))
+assert(Equal 1 (surf-hint-strict (SSpan.val (SDecl.clause (_0 mod-strict-comma)))))
+
+(define mod-strict-two (parse-mod "~~ next
+~~ strict
+ + a 1
+ + b
+   ~ lazy
+   2
+"))
+assert(Equal 2 (Sz mod-strict-two))
+assert(Equal "s_hint" (_0 (SSpan.val (SDecl.clause (_0 mod-strict-two)))))
+assert(Ne "s_hint" (_0 (SSpan.val (SDecl.clause (_1 mod-strict-two)))))
+
+;; Override matrix: ~~ strict / ~~ lazy + ~ lazy / ~~ lazy / ~ strict / ~~ strict
+(define mod-overrides (parse-mod "~~ next
+ + ns_strict
+  ~~ strict
+   + d_default 1
+   + d_local_lazy
+     ~ lazy
+     2
+     + grandchild_inherits_strict 3
+   + d_scoped_lazy
+    ~~ lazy
+     4
+     + grandchild_is_lazy 5
+ + ns_lazy
+  ~~ lazy
+   + d_local_strict
+     ~ strict
+     6
+     + grandchild_is_lazy 7
+   + d_scoped_strict
+    ~~ strict
+     8
+     + grandchild_is_strict 9
+"))
+(define (decl-hint-strict rows idx)
+  (define v (SSpan.val (SDecl.clause (Ix idx rows))))
+  (If (Eq "s_hint" (_0 v)) (surf-hint-strict v) 0))
+assert(Equal 9 (Sz mod-overrides))
+assert(Equal 1 (decl-hint-strict mod-overrides 0)) ;; ns_strict/d_default
+assert(Equal 0 (decl-hint-strict mod-overrides 1)) ;; ns_strict/d_local_lazy
+assert(Equal 1 (decl-hint-strict mod-overrides 2)) ;; ns_strict/d_local_lazy/grandchild_inherits_strict
+assert(Equal 0 (decl-hint-strict mod-overrides 3)) ;; ns_strict/d_scoped_lazy
+assert(Equal 0 (decl-hint-strict mod-overrides 4)) ;; ns_strict/d_scoped_lazy/grandchild_is_lazy
+assert(Equal 1 (decl-hint-strict mod-overrides 5)) ;; ns_lazy/d_local_strict
+assert(Equal 0 (decl-hint-strict mod-overrides 6)) ;; ns_lazy/d_local_strict/grandchild_is_lazy
+assert(Equal 1 (decl-hint-strict mod-overrides 7)) ;; ns_lazy/d_scoped_strict
+assert(Equal 1 (decl-hint-strict mod-overrides 8)) ;; ns_lazy/d_scoped_strict/grandchild_is_strict
+
+;; Idempotent repeated flags
+(define mod-strict-idemp (parse-mod "~~ next,strict,strict
+~~ strict
+ + a
+   ~ strict,strict
+   1
+"))
+assert(Equal 1 (Sz mod-strict-idemp))
+assert(Equal 1 (decl-hint-strict mod-strict-idemp 0))
+
+;; Legacy module-level ~~ strict (without next) parses cleanly
+(define mod-legacy-strict (parse-mod "~~ strict
+ + a 1
+"))
+assert(Equal 1 (Sz mod-legacy-strict))
+assert(Equal 1 (decl-hint-strict mod-legacy-strict 0))
+
 ;; Invalid directives rejected
 (assert-sast-bad "unknown directive" "~~ bogus
  + a 1")
-(assert-sast-bad "unsupported strict directive" "~~ strict
+(assert-sast-bad "unknown decl directive" "~~ next
+ + a
+   ~ strcit
+   1")
+(assert-sast-bad "next on declaration" "~~ next
+ + a
+   ~ next
+   1")
+(assert-sast-bad "conflict in module comma list" "~~ next,strict,lazy
  + a 1")
+(assert-sast-bad "conflict across module directive lines" "~~ next
+~~ strict
+~~ lazy
+ + a 1")
+(assert-sast-bad "conflict in decl local directive" "~~ next
+ + a
+   ~ strict,lazy
+   1")
+(assert-sast-bad "conflict in decl scoped directive" "~~ next
+ + a
+  ~~ strict,lazy
+   1")
+(assert-sast-bad "conflict between ~~ and ~ on same decl" "~~ next
+ + a
+  ~~ strict
+   ~ lazy
+   1")
+(assert-sast-bad "directive after doc comment" "~~ next
+ + a
+   ' doc
+   ~ strict
+   1")
+(assert-sast-bad "directive after generic binder" "~~ next
+ + a
+   ! x
+   ~ strict
+   1")
 (assert-sast-bad "space-separated directive flags" "~~ next strict
  + a 1")
 (assert-sast-bad "spaced comma directive" "~~ next, next
@@ -359,6 +468,27 @@ assert(Equal (surf-app (surf-flip (surf-var "f")) [(surf-lit 1) (surf-lit 2)])
 (assert-sast-bad "duplicate field in @" "~~ next
  + p
    @ x=nat x=str")
+(assert-sast-bad "duplicate strict field in @" "~~ next
+ + p
+   @ ;x=nat x=str")
+(assert-sast-bad "strict marker in field RHS type" "~~ next
+ + p
+   @ ;x=;nat")
+(assert-sast-bad "hole in strict field type" "~~ next
+ + p
+   @ ;x=_")
+(assert-type-bad "strict marker in fn type" "{\ ;nat ^ nat}")
+(assert-type-bad "strict marker in tuple type" "{* ;x=nat}")
+
+;; Strict record fields (@ ;x=nat y=nat, ;=foo, ;x=:/bar)
+assert(Equal
+  (surf-trow [(surf-strict (surf-face "x" (surf-ref ["nat"])))
+              (surf-face "y" (surf-ref ["str"]))])
+  (parse-val "@ ;x=nat y=str"))
+assert(Equal
+  (surf-trow [(surf-strict (surf-face "foo" (surf-ref ["foo"])))
+              (surf-strict (surf-face "x" (surf-cref ["bar"])))])
+  (parse-val "@ ;=foo ;x=:/bar"))
 (assert-sast-bad "empty sum &" "~~ next
  + s
    &")
@@ -500,5 +630,301 @@ assert(Equal (surf-app (surf-flip (surf-var "f")) [(surf-lit 1) (surf-lit 2)])
    ["prop_check" [0 7] 99]
    ["bool_test" [0] 1]
    ["bool_test" [5] 0]])
+
+;;; 6. End-to-end strictness hints (~ / ~~) & strict record fields (;foo=bar) ;;;
+
+(define compiled-strict-next
+  (cases:compile "~~ next
+-* '/sys/types
+
+ + lazy_ignore
+   \ x=nat
+   ^ nat
+   99
+
+ + strict_ignore
+   ~ strict
+   \ x=nat
+   ^ nat
+   99
+
+ + strict_order
+   ~ strict
+   \ a=nat b=nat
+   ^ nat
+   0
+
+ + strict_locals
+   ~ strict
+   \ f={\ nat ^ nat}
+   ^ nat
+   = a (f 1)
+     b (f 2)
+   99
+
+ + strict_inline_lam
+   ~ strict
+   \ dummy=nat
+   ^ {\ nat ^ nat}
+   \ x=nat
+   ^ nat
+   77
+
+ + strict_calls_lazy
+   ~ strict
+   \ f={\ nat ^ nat}
+   ^ nat
+   | lazy_ignore (f 1)
+
+ + strict_eager_local_to_lazy
+   ~ strict
+   \ f={\ nat ^ nat}
+   ^ nat
+   = x (f 1)
+   | lazy_ignore x
+
+ + strict_loop
+   ~ strict
+   \ n=nat f={\ nat ^ nat}
+   ^ nat
+   % i=nat n  acc=nat 0
+   ? (eq i 0)
+     acc
+   (_ (dec i) (add acc (f i)))
+
+ + local_does_not_leak
+   ~ strict
+   \ x=nat
+   ^ nat
+   10
+   + child_is_lazy
+     \ x=nat
+     ^ nat
+     20
+
+ + scoped_ns
+  ~~ strict
+   + inherited_fn
+     \ x=nat
+     ^ nat
+     30
+   + local_lazy_fn
+     ~ lazy
+     \ x=nat
+     ^ nat
+     40
+     + grandchild_still_strict
+       \ x=nat
+       ^ nat
+       50
+   + scoped_lazy_ns
+    ~~ lazy
+     + child_lazy
+       \ x=nat
+       ^ nat
+       60
+     + nested_strict
+       ~ strict
+       \ x=nat
+       ^ nat
+       70
+
+ + pair
+   @ ;a=nat b=nat
+
+ + both_strict
+   @ ;a=nat ;b=nat
+
+ + strict_rec
+   ~ strict
+   @ a=nat b=nat
+
+ + strict_box
+  !! a
+   @ ;val=a
+
+ + shape
+   & ,/dot ,/rect
+   + dot
+     @
+   + rect
+     @ ;w=nat h=nat
+
+ + mk_pair_lazy_unused
+   \ f={\ nat ^ nat}
+   ^ nat
+   = p (pair (f 1) (f 2))
+   99
+
+ + mk_pair_strict_body_unused
+   ~ strict
+   \ f={\ nat ^ nat}
+   ^ nat
+   = p (pair (f 1) (f 2))
+   99
+
+ + mk_pair_first
+   \ a=nat b=nat
+   ^ nat
+   = p (pair a b)
+   p.a
+
+ + mk_pair_set_a
+   \ x=nat
+   ^ pair
+   = p (pair 1 2)
+   p.set_a(x)
+
+ + mk_pair_set_b
+   \ x=nat
+   ^ pair
+   = p (pair 1 2)
+   p.set_b(x)
+
+ + mk_pair_over_a
+   \ f={\ nat ^ nat}
+   ^ pair
+   = p (pair 1 2)
+   p.over_a(f)
+
+ + mk_pair_over_b
+   \ f={\ nat ^ nat}
+   ^ pair
+   = p (pair 1 2)
+   p.over_b(f)
+
+ + mk_both_strict
+   \ a=nat b=nat
+   ^ both_strict
+   (both_strict a b)
+
+ + mk_strict_rec
+   \ a=nat b=nat
+   ^ strict_rec
+   (strict_rec a b)
+
+ + mk_strict_rec_set_b
+   \ x=nat
+   ^ strict_rec
+   = r (strict_rec 1 2)
+   r.set_b(x)
+
+ + mk_strict_box
+   \ x=nat
+   ^ strict_box[nat]
+   (strict_box[nat] x)
+
+ + mk_shape_rect
+   \ w=nat h=nat
+   ^ shape
+   (./rect w h)
+"))
+
+(define (sn-entry path) (foil:source-entry-val path compiled-strict-next))
+(define (boom tag) (error tag))
+(define (try-run thunk) (Try (lambda (_) (let ((v (thunk 0))) (Seq v v))) 0))
+(define (assert-ok expected thunk)
+  (define r (try-run thunk))
+  (If (And (Eq 0 (Hd r)) (Equal expected (_0 r))) 0
+    (error ["strict-next-expected-ok" expected r])))
+(define (assert-fails expected-tag thunk)
+  (define r (try-run thunk))
+  (If (And (Eq 1 (Hd r)) (Equal expected-tag (_0 r))) 0
+    (error ["strict-next-expected-fail" expected-tag r])))
+
+;; ~ strict vs lazy function arguments & order
+(assert-ok 99 (lambda (_) ((sn-entry ["lazy_ignore"]) (boom "b1"))))
+(assert-fails "b1" (lambda (_) ((sn-entry ["strict_ignore"]) (boom "b1"))))
+(assert-fails "b1" (lambda (_) ((sn-entry ["strict_order"]) (boom "b1") (boom "b2"))))
+(assert-fails "b2" (lambda (_) ((sn-entry ["strict_order"]) 1 (boom "b2"))))
+;; Partial application of a strict function does NOT force arguments yet
+(assert-ok 1 (lambda (_) (let ((p ((sn-entry ["strict_order"]) (boom "b1")))) (Seq p 1))))
+
+;; Eager locals in strict body, inline lambda, strict calling lazy
+(assert-fails "l1" (lambda (_) ((sn-entry ["strict_locals"]) (lambda (n) (If (Eq n 1) (boom "l1") (boom "l2"))))))
+(assert-fails "l2" (lambda (_) ((sn-entry ["strict_locals"]) (lambda (n) (If (Eq n 1) 10 (boom "l2"))))))
+(assert-fails "il1" (lambda (_) (((sn-entry ["strict_inline_lam"]) 0) (boom "il1"))))
+(assert-ok 99 (lambda (_) ((sn-entry ["strict_calls_lazy"]) (lambda (_) (boom "unused")))))
+(assert-fails "el1" (lambda (_) ((sn-entry ["strict_eager_local_to_lazy"]) (lambda (_) (boom "el1")))))
+
+;; Strict % loop works and forces on iterations
+(assert-ok 15 (lambda (_) ((sn-entry ["strict_loop"]) 5 (lambda (n) n))))
+(assert-fails "lp3" (lambda (_) ((sn-entry ["strict_loop"]) 5 (lambda (n) (If (Eq n 3) (boom "lp3") n)))))
+
+;; ~ strict does not leak to children; ~~ strict propagates and overrides work
+(assert-fails "p1" (lambda (_) ((sn-entry ["local_does_not_leak"]) (boom "p1"))))
+(assert-ok 20 (lambda (_) ((sn-entry ["local_does_not_leak" "child_is_lazy"]) (boom "p2"))))
+(assert-fails "s1" (lambda (_) ((sn-entry ["scoped_ns" "inherited_fn"]) (boom "s1"))))
+(assert-ok 40 (lambda (_) ((sn-entry ["scoped_ns" "local_lazy_fn"]) (boom "s2"))))
+(assert-fails "s3" (lambda (_) ((sn-entry ["scoped_ns" "local_lazy_fn" "grandchild_still_strict"]) (boom "s3"))))
+(assert-ok 60 (lambda (_) ((sn-entry ["scoped_ns" "scoped_lazy_ns" "child_lazy"]) (boom "s4"))))
+(assert-fails "s5" (lambda (_) ((sn-entry ["scoped_ns" "scoped_lazy_ns" "nested_strict"]) (boom "s5"))))
+
+;; Strict record fields (;a=nat b=nat), set_*, over_*, generic, sum variant, ~ strict record
+(assert-ok 99 (lambda (_) ((sn-entry ["mk_pair_lazy_unused"]) (lambda (_) (boom "unused")))))
+(assert-fails "f1" (lambda (_) ((sn-entry ["mk_pair_strict_body_unused"]) (lambda (n) (If (Eq n 1) (boom "f1") (boom "f2"))))))
+;; Shallow: b stays lazy even in strict body when only ;a is strict
+(assert-ok 99 (lambda (_) ((sn-entry ["mk_pair_strict_body_unused"]) (lambda (n) (If (Eq n 1) 10 (boom "f2"))))))
+(assert-fails "fa" (lambda (_) ((sn-entry ["mk_pair_first"]) (boom "fa") 2)))
+(assert-ok 1 (lambda (_) ((sn-entry ["mk_pair_first"]) 1 (boom "fb"))))
+;; set_a forces, set_b stays lazy
+(assert-fails "sa" (lambda (_) ((sn-entry ["mk_pair_set_a"]) (boom "sa"))))
+(assert-ok 1 (lambda (_) (let ((p ((sn-entry ["mk_pair_set_b"]) (boom "sb")))) (Seq p 1))))
+;; over_a forces, over_b stays lazy
+(assert-fails "oa" (lambda (_) ((sn-entry ["mk_pair_over_a"]) (lambda (_) (boom "oa")))))
+(assert-ok 1 (lambda (_) (let ((p ((sn-entry ["mk_pair_over_b"]) (lambda (_) (boom "ob"))))) (Seq p 1))))
+;; Two strict fields force left-to-right
+(assert-fails "bs1" (lambda (_) ((sn-entry ["mk_both_strict"]) (boom "bs1") (boom "bs2"))))
+(assert-fails "bs2" (lambda (_) ((sn-entry ["mk_both_strict"]) 1 (boom "bs2"))))
+;; ~ strict record forces all fields and CBV set_b
+(assert-fails "sr1" (lambda (_) ((sn-entry ["mk_strict_rec"]) (boom "sr1") (boom "sr2"))))
+(assert-fails "sr2" (lambda (_) ((sn-entry ["mk_strict_rec"]) 1 (boom "sr2"))))
+(assert-fails "srb" (lambda (_) ((sn-entry ["mk_strict_rec_set_b"]) (boom "srb"))))
+;; Generic record & sum variant with strict fields
+(assert-fails "gb1" (lambda (_) ((sn-entry ["mk_strict_box"]) (boom "gb1"))))
+(assert-fails "sh1" (lambda (_) ((sn-entry ["mk_shape_rect"]) (boom "sh1") (boom "sh2"))))
+(assert-ok 1 (lambda (_) (let ((s ((sn-entry ["mk_shape_rect"]) 3 (boom "sh2")))) (Seq s 1))))
+
+;; Module-wide ~~ next,strict and cross-module strict record field enforcement
+(#bind fixture (#module foil-test-context))
+(#bind source (#module foil-source))
+(define mod-a-src "~~ next,strict
+ + mod_strict_fn
+   \ x=nat
+   ^ nat
+   5
+ + mod_lazy_fn
+   ~ lazy
+   \ x=nat
+   ^ nat
+   6
+ + exported_pair
+   ~ lazy
+   @ ;fst=nat snd=nat
+")
+(define mod-b-src "~~ next
+-* '/mod_a
+ + use_pair
+   \ a=nat b=nat
+   ^ exported_pair
+   (exported_pair a b)
+")
+(define (read-ab name)
+  (cond
+    ((Equal name "mod_a") (source:parse-source mod-a-src))
+    ((Equal name "mod_b") (source:parse-source mod-b-src))
+    (else (error ["unexpected-mod" name]))))
+(define ctx-ab
+  (fixture:trees foil:empty-foil-cache
+    [["mod_a" (source:parse-source mod-a-src)]
+     ["mod_b" (source:parse-source mod-b-src)]]))
+(define res-a (foil:compile-with ctx-ab read-ab foil:empty-foil-cache "mod_a"))
+(define sut-a (foil:perc-subject (_1 res-a)))
+(define res-b (foil:compile-with ctx-ab read-ab (_0 res-a) "mod_b"))
+(define sut-b (foil:perc-subject (_1 res-b)))
+(assert-fails "ma1" (lambda (_) ((foil:source-entry-val ["mod_strict_fn"] sut-a) (boom "ma1"))))
+(assert-ok 6 (lambda (_) ((foil:source-entry-val ["mod_lazy_fn"] sut-a) (boom "ma2"))))
+(assert-fails "xm1" (lambda (_) ((foil:source-entry-val ["use_pair"] sut-b) (boom "xm1") (boom "xm2"))))
+(assert-ok 1 (lambda (_) (let ((p ((foil:source-entry-val ["use_pair"] sut-b) 10 (boom "xm2")))) (Seq p 1))))
 
 (print "foil-sast-next end-to-end compilation tests passed")

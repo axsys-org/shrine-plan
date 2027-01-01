@@ -76,7 +76,8 @@
   [const-vars (tarr tany)]
   [goal tany]
   [span tany]
-  [name (tarr (tnat 0))])
+  [name (tarr (tnat 0))]
+  [strict (tnat 0)])
 
 (define empty-resolutions [0 cairn:empty-ax])
 
@@ -98,14 +99,16 @@
 (define env-const-vars ElabEnv.const-vars)
 (define env-goal ElabEnv.goal)
 (define env-span ElabEnv.span)
+(define env-strict ElabEnv.strict)
 (define env-with-locals ElabEnv.=locals)
 (define env-with-type-vars ElabEnv.=type-vars)
 (define env-with-const-vars ElabEnv.=const-vars)
 (define env-with-goal ElabEnv.=goal)
 (define env-with-span ElabEnv.=span)
 (define env-with-name ElabEnv.=name)
+(define env-with-strict ElabEnv.=strict)
 
-(define empty-env ($ElabEnv [] [] [] 0 0 []))
+(define empty-env ($ElabEnv [] [] [] 0 0 [] 0))
 
 (define (clear-goal env) (env-with-goal 0 env))
 (define (push-locals bindings env)
@@ -366,6 +369,10 @@
 (define (surf-strip-spans surf)
   (If (Eq "s_span" (_0 surf)) (surf-strip-spans (_2 surf)) surf))
 
+(define (unmark surf)
+  (define node (surf-strip-spans surf))
+  (If (Eq "s_strict" (_0 node)) (unmark (_1 node)) node))
+
 ;; Expand anchored references to exact source paths before elaboration.
 ;; Neither anchor searches ancestors or falls back to a rooted spelling.
 ;; The resulting ordinary reference retains normal visibility and mounts.
@@ -463,9 +470,10 @@
     (let ((res
             (ifoldl
               (lambda (acc i kid)
-                (define faced (Eq "s_face" (_0 kid)))
-                (define face (If faced (surf-face-name kid) i))
-                (define raw (If faced (surf-face-kid kid) kid))
+                (define clean (unmark kid))
+                (define faced (Eq "s_face" (_0 clean)))
+                (define face (If faced (surf-face-name clean) i))
+                (define raw (If faced (surf-face-kid clean) clean))
                 (let ((r (elab-type (_0 acc) env raw 0)))
                   [(_0 r) (lcons (nt:trow-item face (_1 r)) (_1 acc))]))
               [compiler 0] kids)))
@@ -476,6 +484,7 @@
   (cond
     ((Eq tag "s_span")
       (elab-type compiler (env-with-span (_1 surf) env) (_2 surf) top-brand))
+    ((Eq tag "s_strict") (recur compiler (_1 surf)))
     ((Eq tag "s_face") (recur compiler (surf-face-kid surf)))
     ((Or (Eq tag "s_trow") (Eq tag "s_row"))
       (let ((r (type-row-items compiler env (surf-row-kids surf))))
@@ -631,6 +640,8 @@
     (cond
       ((Eq tag "s_span")
         (go c (env-with-span (_1 node) e) params (_2 node)))
+      ((Eq tag "s_hint")
+        (go c e params (_2 node)))
       ((Eq tag "s_tvars")
         (let* ((vars (_1 node))
                (e1 (env-with-type-vars (Weld vars (env-type-vars e)) e))
@@ -773,10 +784,6 @@
       (need env (And (nt:fun-type? (_1 vr)) (Eq arity (Sz (nt:fun-args (_1 vr)))))
         "lambda goal has the wrong arity" (env-goal env))
       vr)))
-
-(define (unmark surf)
-  (define node (surf-strip-spans surf))
-  (If (Eq "s_strict" (_0 node)) (unmark (_1 node)) node))
 
 (define (lambda-parameters compiler env args goal-fun)
   (ifoldl
@@ -990,7 +997,16 @@
 ;;; Generated field accessors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define (row-set-at idx val rcvr) (Up idx val rcvr))
+(define (row-set-at-strict idx val rcvr) (Seq val (Up idx val rcvr)))
 (define (row-over-at idx f rcvr) (Up idx (f (Ix idx rcvr)) rcvr))
+(define (row-over-at-strict idx f rcvr)
+  (let ((nv (f (Ix idx rcvr))))
+    (Seq nv (Up idx nv rcvr))))
+(define (row-over-at-cbv idx f rcvr)
+  (Seq f
+    (Seq rcvr
+      (let ((nv (f (Ix idx rcvr))))
+        (Seq nv (Up idx nv rcvr))))))
 
 ;; For every named face x of a named row type T, generate three UFCS
 ;; methods as ordinary FFI entries: T/x (get), T/set_x (replace), and
@@ -1004,7 +1020,7 @@
 (define (mark-derived key sut)
   (If (sut-visible sut) (mark-visible key key sut) sut))
 
-(define (gen-accessors path scm subject)
+(define (gen-accessors path scm decl-strict? strict-mask subject)
   (define params (nt:scheme-parameters scm))
   (define row (nt:scheme-body scm))
   (define self-ty
@@ -1021,14 +1037,19 @@
     (define get-key (Weld path [face]))
     (define set-key (Weld path [(strWeld "set_" face)]))
     (define over-key (Weld path [(strWeld "over_" face)]))
+    (define field-strict? (Or decl-strict? (Test idx strict-mask)))
     (If (Eq face idx)
       []
       [[get-key wack-span (tc-ffi (qua (nt:tfun [self-ty] fty)) (Ix idx))]
        [set-key wack-span
-        (tc-ffi (qua (nt:tfun [fty self-ty] self-ty)) (row-set-at idx))]
+        (tc-ffi (qua (nt:tfun [fty self-ty] self-ty))
+          (If field-strict? (row-set-at-strict idx) (row-set-at idx)))]
        [over-key wack-span
         (tc-ffi (qua (nt:tfun [(nt:tfun [fty] fty) self-ty] self-ty))
-          (row-over-at idx))]]))
+          (cond
+            (decl-strict? (row-over-at-cbv idx))
+            (field-strict? (row-over-at-strict idx))
+            (else (row-over-at idx))))]]))
   (define rows
     (ifoldl (lambda (acc idx item) (Weld acc (field-rows idx item)))
       [] (nt:row-items row)))
@@ -2018,6 +2039,38 @@
                  (tc-ffi (nt:tfun [actual] expected) (_1 cr))
                  [tc] expected)])))))))
 
+;; Strict-field bitmask lookup for a nominal record type (following aliases
+;; and generic bases via TC_TYP metadata).  Bit i is 1 iff field i is strict.
+(define (record-strict-mask compiler typ)
+  (define (follow t fuel)
+    (Ifz fuel 0
+      (let ((path
+              (cond
+                ((nt:type-ref? t) (nt:type-ref-path t))
+                ((nt:type-app? t) (nt:ty-app-base t))
+                (else 0))))
+        (Ifz path 0
+          (let* ((hit (compiler-get-const path compiler))
+                 (tc (And hit (entry-tc path (unpin-soft (_0 hit))))))
+            (If (Nil (And tc (Eq "TC_TYP" (Hd tc)))) 0
+              (let* ((inner (tc-typ-inner tc))
+                     (body (If (nt:scheme? inner) (nt:scheme-body inner) inner)))
+                (cond
+                  ((nt:row-type? body) (tc-typ-strict-mask tc))
+                  ((Or (nt:type-ref? body) (nt:type-app? body))
+                    (follow body (Dec fuel)))
+                  (else 0)))))))))
+  (follow typ 16))
+
+(define (apply-field-strictness mask fields)
+  (Ifz mask
+    fields
+    (imap (lambda (i tc)
+            (If (And (Test i mask) (Ne "TC_DEMAND" (Hd tc)))
+              (tc-demand (tc-ty tc) tc)
+              tc))
+      fields)))
+
 (define (elab-value-go compiler env surf)
   ;; A branch result annotation is inside the selected branch, not a
   ;; caller-side annotation on If's lazy operand.
@@ -2190,8 +2243,11 @@
              (fields (map nt:row-item-value (nt:row-items row))))
         (need env (Eq (Sz args) (Sz fields))
           ["member arity mismatch" tag] ["want" (Sz fields) "got" (Sz args)])
-        (let ((er (elab-values (_0 mr) env args fields)))
-          [(_0 er) (tc-row goal (_1 (_3 mr)) (_1 er))]))))
+        (let* ((er (elab-values (_0 mr) env args fields))
+               (mask (record-strict-mask (_0 er) (_2 mr))))
+          [(_0 er)
+           (tc-row goal (_1 (_3 mr))
+             (apply-field-strictness mask (_1 er)))]))))
   ;; The call proper, over an already-elaborated head (elab-ordinary-call
   ;; and elab-flipped-call below supply it).
   (define (elab-call-with compiler env f fsurf args)
@@ -2252,7 +2308,9 @@
                            (nt:type-ref path)))))
                     [compiler
                      (tc-row (nt:type-ref path) (_0 tkey)
-                       fields)]))))
+                       (apply-field-strictness
+                         (record-strict-mask compiler (nt:type-ref path))
+                         fields))]))))
             (let ((inner (tc-typ-inner f)))
               (need env (Nil (nt:scheme? inner))
                 "generic constructor requires explicit specialization" inner)
@@ -2273,7 +2331,10 @@
                    (lift-world compiler
                      (nt:typed-key (compiler-world compiler) inner))))
                 [compiler
-                 (tc-row inner (If tkey (_0 tkey) (nt:row-cstr body)) fields)]))))
+                 (tc-row inner (If tkey (_0 tkey) (nt:row-cstr body))
+                   (apply-field-strictness
+                     (record-strict-mask compiler inner)
+                     fields))]))))
         (If (nt:scheme? (tc-ty f))
           ;; Explicit-specialization-free generic call: infer, then
           ;; apply at the instantiated type reusing synthesized args.
@@ -2856,16 +2917,20 @@
     (define pr
       (foldl
         (lambda (state arm)
-          (define pat (surf-strip-spans (_1 arm)))
+          (define raw-pat (surf-strip-spans (_1 arm)))
+          (define pstrict (Eq "s_strict" (_0 raw-pat)))
+          (define pat (unmark raw-pat))
           (need env (Eq "s_face" (_0 pat))
             "loop parameter must be a faced type" pat)
           (let ((r (elab-type (_0 state) env (surf-face-kid pat) 0)))
             [(_0 r)
              (snoc (surf-face-name pat) (_1 state))
-             (snoc (_1 r) (_2 state))]))
-        [compiler [] []] arms))
+             (snoc (_1 r) (_2 state))
+             (snoc pstrict (_3 state))]))
+        [compiler [] [] []] arms))
     (define names (_1 pr))
     (define argtys (_2 pr))
+    (define pstricts (_3 pr))
     (define ir (elab-values (_0 pr) env (map (Ix 2) arms) argtys))
     (define rr (peek-return-type (_0 ir) env body))
     (define declared (_1 rr))
@@ -2881,7 +2946,13 @@
         (check-value (_0 rr) inner body declared)
         (elab-value-go (_0 rr) inner body)))
     (define typ (nt:tfun argtys (tc-ty (_1 br))))
-    (define lam (tc-lam typ 0 (Weld [self-type] argtys) (_1 br)))
+    (define lam-body
+      (foldr (lambda (i b)
+               (If (Or (env-strict env) (Ix i pstricts))
+                 (tc-before (tc-ty b) (tc-local (Ix i argtys) (Inc i) "#strict-parameter") b)
+                 b))
+        (_1 br) (gen (Sz argtys) (lambda (i) i))))
+    (define lam (tc-lam typ 0 (Weld [self-type] argtys) lam-body))
     [(_0 br) (fold-tc-app lam (_1 ir) (tc-ty (_1 br)))])
   ;; Method resolution: a member entry under the receiver's nominal path
   ;; wins (box[nat].get -> /boot/box/get); a bare source-visible global is
@@ -3392,7 +3463,8 @@
         [c1
          (tc-lam out-type 0 (Weld [self-type] arg-types)
            (foldr (lambda (i body)
-             (If (Eq "s_strict" (_0 (surf-strip-spans (Ix i raw-args))))
+             (If (Or (env-strict env)
+                   (Eq "s_strict" (_0 (surf-strip-spans (Ix i raw-args)))))
                (tc-before (tc-ty body) (tc-local (Ix i arg-types) (Inc i) "#strict-parameter") body)
                body))
              (_1 br) (gen (Sz raw-args) (lambda (i) i))))]))
@@ -3492,9 +3564,10 @@
                (cond
                  (array-goal 0)
                  ((And row-goal (_1 hkr)) (_0 (_1 hkr)))
-                 (else (nt:row-cstr body)))))
+                 (else (nt:row-cstr body))))
+             (mask (If row-goal (record-strict-mask c-out (env-goal env)) 0)))
         [c-out
-         (tc-row typ row-hd (_1 er))]))
+         (tc-row typ row-hd (apply-field-strictness mask (_1 er)))]))
     ((Eq tag "s_variant")
       (let ((typ (nt:trow (_1 surf) [])))
         [compiler (tc-row typ (_1 surf) [])]))
@@ -3537,7 +3610,7 @@
                    (define outer (surf-strip-spans (_1 arm)))
                    (define marked (Eq "s_strict" (_0 outer)))
                    (define pat (unmark (_1 arm)))
-                   (define value (If marked (surf-strict (_2 arm)) (_2 arm)))
+                   (define value (If (Or marked (env-strict e)) (surf-strict (_2 arm)) (_2 arm)))
                    (define stripped (surf-strip-spans pat))
                    (If (Eq "s_trow" (_0 stripped))
                      ;; = [a b] value — positional destructure: the whole
@@ -3645,6 +3718,8 @@
                    (_2 surf) outer-goal)
                  (elab-value-go (_0 lr) (_1 lr) (_2 surf)))))
         [(_0 br) (tc-letrec (tc-ty (_1 br)) (_2 lr) (_1 br))]))
+    ((Eq tag "s_hint")
+      (elab-value-go compiler (env-with-strict (_1 surf) env) (_2 surf)))
     ((Eq tag "s_tvars")
       (let* ((vars (_1 surf))
              (e1 (env-with-type-vars (Weld vars (env-type-vars env)) env))
@@ -3681,11 +3756,34 @@
 
 ;;; Module sealing and elaboration ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+(define (surf-decl-strict? surf)
+  (define tag (_0 surf))
+  (cond
+    ((Eq tag "s_span") (surf-decl-strict? (_2 surf)))
+    ((Eq tag "s_hint") (_1 surf))
+    ((Or (Eq tag "s_tvars") (Eq tag "s_cvars"))
+      (surf-decl-strict? (_2 surf)))
+    (else 0)))
+
+(define (surf-decl-strict-fields surf)
+  (define tag (_0 surf))
+  (cond
+    ((Eq tag "s_span") (surf-decl-strict-fields (_2 surf)))
+    ((Eq tag "s_hint") (surf-decl-strict-fields (_2 surf)))
+    ((Or (Eq tag "s_tvars") (Eq tag "s_cvars"))
+      (surf-decl-strict-fields (_2 surf)))
+    ((Eq tag "s_trow")
+      (ifoldl
+        (lambda (mask i kid)
+          (If (Eq "s_strict" (_0 (surf-strip-spans kid))) (Set i mask) mask))
+        0 (surf-row-kids surf)))
+    (else 0)))
+
 (define (type-form? surf)
   (define tag (_0 surf))
   (cond
     ((Eq tag "s_span") (type-form? (_2 surf)))
-    ((Or (Eq tag "s_tvars") (Eq tag "s_cvars"))
+    ((Or (Eq tag "s_hint") (Or (Eq tag "s_tvars") (Eq tag "s_cvars")))
       (type-form? (_2 surf)))
     (else (Or (Eq tag "s_trow")
             (Or (Eq tag "s_tfun") (Eq tag "s_union"))))))
@@ -3696,7 +3794,7 @@
   (define tag (_0 surf))
   (cond
     ((Eq tag "s_span") (alias-target-path (_2 surf)))
-    ((Or (Eq tag "s_tvars") (Eq tag "s_cvars"))
+    ((Or (Eq tag "s_hint") (Or (Eq tag "s_tvars") (Eq tag "s_cvars")))
       (alias-target-path (_2 surf)))
     ((Eq tag "s_ref") (surf-ref-path surf))
     ((Eq tag "s_var") [(_1 surf)])
@@ -3726,6 +3824,7 @@
   (define tag (_0 surf))
   (cond
     ((Eq tag "s_span") (placeholder-parameters (_2 surf)))
+    ((Eq tag "s_hint") (placeholder-parameters (_2 surf)))
     ((Eq tag "s_tvars")
       (Weld (map nt:type-param (_1 surf))
         (placeholder-parameters (_2 surf))))
@@ -3774,15 +3873,21 @@
            ;; with subject-type-row on reload.
            (brand (If (nt:row-type? mono) (nt:row-cstr mono) 0))
            (arity (If (nt:row-type? mono) (Sz (nt:row-items mono)) 0))
+           (decl-strict? (surf-decl-strict? body))
+           (field-mask (If (nt:row-type? mono) (surf-decl-strict-fields body) 0))
+           (strict-mask
+             (If (And (nt:row-type? mono) decl-strict?)
+               (Dec (Bex arity))
+               field-mask))
            (world1
              (nt:replace-type (compiler-world (_0 sr)) path scm
                brand arity body))
            (subject1
-             (insert-tc path (_2 row) (tc-typ scm)
+             (insert-tc path (_2 row) (tc-typ-strict scm strict-mask)
                (compiler-subject (_0 sr))))
            (subject2
              (If (nt:row-type? mono)
-               (gen-accessors path scm subject1)
+               (gen-accessors path scm decl-strict? strict-mask subject1)
                subject1)))
       (Seq (DeepSeq scm 1)
         ($NewCompiler subject2 world1 (NewCompiler.resolutions compiler)
@@ -3802,7 +3907,8 @@
 ;; an explicit one-case enum still gets a reader, unlike a plain row alias.
 (define (union-declaration? surf)
   (define node (surf-strip-spans surf))
-  (If (Or (Eq "s_tvars" (_0 node)) (Eq "s_cvars" (_0 node)))
+  (If (Or (Eq "s_hint" (_0 node))
+        (Or (Eq "s_tvars" (_0 node)) (Eq "s_cvars" (_0 node))))
     (union-declaration? (_2 node))
     (Eq "s_union" (_0 node))))
 
@@ -3836,6 +3942,8 @@
   (cond
     ((Eq tag "s_span")
       (prototype-value compiler (env-with-span (_1 surf) env) (_2 surf)))
+    ((Eq tag "s_hint")
+      (prototype-value compiler env (_2 surf)))
     ((Eq tag "s_tvars")
       (let* ((vars (_1 surf))
              (r

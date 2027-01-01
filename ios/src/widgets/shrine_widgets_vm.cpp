@@ -1,15 +1,12 @@
 #include "shrine_widgets_vm.hpp"
+#include "../shrnpk_store.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <unordered_map>
 
 extern "C" {
 #include "plan/rplan.h"
@@ -24,159 +21,6 @@ double now_ms() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<double>(ts.tv_sec) * 1000.0 +
          static_cast<double>(ts.tv_nsec) / 1e6;
-}
-
-struct PackEntry {
-  const uint8_t* ptr;
-  size_t len;
-};
-
-struct PackStoreCtx {
-  std::mutex mu;
-  uint8_t root_hash[32];
-  std::unordered_map<std::string, PackEntry> entries;
-  std::unordered_map<std::string, std::vector<uint8_t>> overlay;
-};
-
-bool pack_get(void* ctx, const uint8_t hash[32], uint8_t** out_b,
-              size_t* out_s) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  auto oit = p->overlay.find(key);
-  if (oit != p->overlay.end()) {
-    size_t n = oit->second.size();
-    uint8_t* buf = static_cast<uint8_t*>(malloc(n ? n : 1));
-    if (!buf)
-      return false;
-    if (n)
-      memcpy(buf, oit->second.data(), n);
-    *out_b = buf;
-    *out_s = n;
-    return true;
-  }
-  auto it = p->entries.find(key);
-  if (it == p->entries.end())
-    return false;
-  size_t n = it->second.len;
-  uint8_t* buf = static_cast<uint8_t*>(malloc(n ? n : 1));
-  if (!buf)
-    return false;
-  if (n)
-    memcpy(buf, it->second.ptr, n);
-  *out_b = buf;
-  *out_s = n;
-  return true;
-}
-
-bool pack_put(void* ctx, const uint8_t hash[32], const uint8_t* bytes,
-              size_t len) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  p->overlay[std::move(key)].assign(bytes, bytes + len);
-  return true;
-}
-
-bool pack_has(void* ctx, const uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  std::string key(reinterpret_cast<const char*>(hash), 32);
-  return p->overlay.find(key) != p->overlay.end() ||
-         p->entries.find(key) != p->entries.end();
-}
-
-bool pack_put_root(void* ctx, const uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  memcpy(p->root_hash, hash, 32);
-  return true;
-}
-
-bool pack_get_root(void* ctx, uint8_t hash[32]) {
-  auto* p = static_cast<PackStoreCtx*>(ctx);
-  std::lock_guard<std::mutex> lock(p->mu);
-  memcpy(hash, p->root_hash, 32);
-  return true;
-}
-
-void pack_close(void* ctx) {
-  delete static_cast<PackStoreCtx*>(ctx);
-}
-
-bool open_pack_file(const std::string& path, void*& out_map, size_t& out_len,
-                    pl_store*& out_store, uint8_t out_root[32],
-                    std::string& out_error) {
-  int fd = open(path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    out_error = "failed to open bundle: " + path;
-    return false;
-  }
-  struct stat st {};
-  if (fstat(fd, &st) != 0 || st.st_size < 44) {
-    close(fd);
-    out_error = "invalid bundle size: " + path;
-    return false;
-  }
-  size_t len = static_cast<size_t>(st.st_size);
-  void* mapping = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-  if (mapping == MAP_FAILED) {
-    out_error = "mmap failed for bundle: " + path;
-    return false;
-  }
-
-  const uint8_t* bytes = static_cast<const uint8_t*>(mapping);
-  if (memcmp(bytes, "SHRNPK01", 8) != 0) {
-    munmap(mapping, len);
-    out_error = "invalid SHRNPK01 magic";
-    return false;
-  }
-
-  auto* ctx = new PackStoreCtx();
-  memcpy(ctx->root_hash, bytes + 8, 32);
-  memcpy(out_root, bytes + 8, 32);
-  uint32_t count = 0;
-  memcpy(&count, bytes + 40, 4);
-  size_t pos = 44;
-  ctx->entries.reserve(count);
-  for (uint32_t i = 0; i < count; i++) {
-    if (pos + 40 > len) {
-      delete ctx;
-      munmap(mapping, len);
-      out_error = "truncated SHRNPK01 header";
-      return false;
-    }
-    std::string key(reinterpret_cast<const char*>(bytes + pos), 32);
-    uint64_t slen = 0;
-    memcpy(&slen, bytes + pos + 32, 8);
-    pos += 40;
-    if (slen > len - pos) {
-      delete ctx;
-      munmap(mapping, len);
-      out_error = "truncated SHRNPK01 entry";
-      return false;
-    }
-    ctx->entries.emplace(std::move(key),
-                         PackEntry{bytes + pos, static_cast<size_t>(slen)});
-    pos += static_cast<size_t>(slen);
-  }
-
-  pl_store_backend be{};
-  be.ctx = ctx;
-  be.get = pack_get;
-  be.put = pack_put;
-  be.has = pack_has;
-  be.put_root = pack_put_root;
-  be.get_root = pack_get_root;
-  be.close = pack_close;
-
-  pl_store* store = pl_store_new(be);
-  store->format = PL_STORE_FORMAT_BUNDLE_V1;
-  out_map = mapping;
-  out_len = len;
-  out_store = store;
-  return true;
 }
 
 std::string hex32(const uint8_t h[32]) {
@@ -250,8 +94,11 @@ bool WidgetsVM::boot_on_worker(uint64_t& out_session, std::string& out_error) {
   pl_rplan_unix_tool();
 
   uint8_t root_hash[32] = {0};
-  if (!open_pack_file(cfg_.bundle_path, bundle_map_, bundle_len_, store_,
-                      root_hash, out_error)) {
+  shrine::ShrnpkOpenOptions opts;
+  opts.writable = true;
+  opts.out_error = &out_error;
+  store_ = shrine::open_shrnpk_file(cfg_.bundle_path.c_str(), root_hash, opts);
+  if (!store_) {
     return false;
   }
 
@@ -613,11 +460,6 @@ void WidgetsVM::teardown_runtime_on_worker() {
     pl_store_free(store_);
     store_ = nullptr;
   }
-  if (bundle_map_) {
-    munmap(bundle_map_, bundle_len_);
-    bundle_map_ = nullptr;
-    bundle_len_ = 0;
-  }
 }
 
 void WidgetsVM::submit_async(Event ev, std::function<void(StepOutcome)> cb) {
@@ -699,11 +541,13 @@ void WidgetsVM::shutdown() {
 
 bool WidgetsVM::verify_legacy_six_arg_entry(const std::string& bundle_path,
                                             std::string& out_error) {
-  void* map = nullptr;
-  size_t len = 0;
-  pl_store* store = nullptr;
   uint8_t root_hash[32] = {0};
-  if (!open_pack_file(bundle_path, map, len, store, root_hash, out_error))
+  shrine::ShrnpkOpenOptions opts;
+  opts.writable = true;
+  opts.out_error = &out_error;
+  pl_store* store =
+      shrine::open_shrnpk_file(bundle_path.c_str(), root_hash, opts);
+  if (!store)
     return false;
 
   pl_heap* heap = pl_heap_new((size_t)1 << 21, store);
@@ -744,7 +588,6 @@ bool WidgetsVM::verify_legacy_six_arg_entry(const std::string& bundle_path,
   en_wisp_free(w);
   pl_heap_free(heap);
   pl_store_free(store);
-  munmap(map, len);
   return ok;
 }
 

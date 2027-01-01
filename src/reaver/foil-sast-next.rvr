@@ -155,16 +155,51 @@
 (define (dedup-strs xs)
   (foldl (lambda (acc x) (If (includes (Eq x) acc) acc (snoc x acc))) [] xs))
 
-;; Validate module-level `~~` directive flags.  Currently only `next` is
-;; supported; repeated `next` is idempotent.
+;; Merge strict/lazy directive flags into a tri-state mode:
+;;   0 = unset, 1 = lazy, 2 = strict.
+;; Conflicting `strict` and `lazy` flags in the same scope are rejected.
+(define (merge-strict-mode ctx old-mode flags)
+  (define has-strict (includes (Eq "strict") flags))
+  (define has-lazy (includes (Eq "lazy") flags))
+  (define new-mode
+    (cond
+      ((And has-strict has-lazy)
+        (sast-error-at ctx
+          "conflicting 'strict' and 'lazy' directives in the same scope"
+          ctx))
+      (has-strict 2)
+      (has-lazy 1)
+      (else 0)))
+  (If (And old-mode (And new-mode (Ne old-mode new-mode)))
+    (sast-error-at ctx
+      "conflicting 'strict' and 'lazy' directives in the same scope"
+      ctx)
+    (If new-mode new-mode old-mode)))
+
+;; Validate module-level `~~` directive flags (`next`, `strict`, `lazy`).
+;; Repeated identical flags are idempotent; opposing `strict`/`lazy` conflict.
 (define (validate-module-directives node)
   (define flags (dedup-strs (parse-directive-flags node)))
-  (define bad (filter (lambda (f) (Ne "next" f)) flags))
+  (define (allowed? f)
+    (Or (Eq "next" f) (Or (Eq "strict" f) (Eq "lazy" f))))
+  (define bad (filter (lambda (f) (Nil (allowed? f))) flags))
   (unless (Ifz (Sz bad) 1 0)
     (sast-error-at node
-      ["unsupported module directive (only 'next' is currently supported)" bad]
+      ["unsupported module directive" bad]
       node)
-    flags))
+    (Seq (merge-strict-mode node 0 flags) flags)))
+
+;; Validate declaration-level `~` / `~~` directive flags (`strict`, `lazy`).
+(define (validate-decl-directives node)
+  (define flags (dedup-strs (parse-directive-flags node)))
+  (define (allowed? f)
+    (Or (Eq "strict" f) (Eq "lazy" f)))
+  (define bad (filter (lambda (f) (Nil (allowed? f))) flags))
+  (unless (Ifz (Sz bad) 1 0)
+    (sast-error-at node
+      ["unsupported declaration directive" bad]
+      node)
+    (Seq (merge-strict-mode node 0 flags) flags)))
 
 
 ;;; Source-level Rex mode dispatch ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -438,17 +473,23 @@
     (sast-error "bad variant tag ($name)" x)
     (surf-variant (ident-str! x))))
 
-;; Parse a type (`pat? = 0`) or a pattern/binder (`pat? = 1`).
-;; In pattern/binder position, `x=_` lowers to `(surf-ref ["x"])`, enabling
-;; inferred binders on the extant elaborator.
-(define (parse-tp-sast pat? ty)
+;; Parse a type (`mode = 0`), a pattern/binder (`mode = 1`), or a record field
+;; declaration (`mode = 2`).  In pattern/binder position, `x=_` lowers to
+;; `(surf-ref ["x"])`, enabling inferred binders on the extant elaborator.
+;; In record-field position, leading `;` marks a strict field (`;foo=bar`,
+;; `;=foo`, `;foo=:/bar`, `;T`), while the field's RHS stays in ordinary type
+;; position (`mode = 0`).
+(define (parse-tp-sast mode ty)
+  (define pat? (Eq 1 mode))
+  (define field? (Eq 2 mode))
+  (define strict-ok? (Or pat? field?))
   (define (parse-ty x) (parse-tp-sast 0 x))
   (define (parse-pat x) (parse-tp-sast 1 x))
   (define (on-face exp kids)
     (cond
       ((And (Sz kids) (rx-rune? ";" (_0 kids)))
-        (unless pat?
-          (sast-error-at exp "strictness (;) is not part of a type; place ';' on binders or values" exp)
+        (unless strict-ok?
+          (sast-error-at exp "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
           (surf-strict (on-face exp (Weld (rx-rune-kids (_0 kids)) (drop 1 kids))))))
       ((And (Eq 1 (Sz kids)) (rx-word? (_0 kids)))
         (let ((nm (ident-str! (_0 kids))))
@@ -461,40 +502,44 @@
             (surf-face nm (parse-ty rhs)))))
       (else (sast-error "bad face (name=Type)" exp))))
   (define (on-cref-face rune exp kids)
-    (define named? (Eq 2 (Sz kids)))
-    (define tail
-      (unless (Or named? (Eq 1 (Sz kids)))
-        (sast-error "bad face" exp)
-        (If named? (_1 kids) (_0 kids))))
-    (define (cref-head w)
-      (rx-nest (rx-span exp) "clear" rune [w]))
-    (define (tail-first t)
-      (cond
-        ((rx-word? t) t)
-        ((rx-rune? "/" t) (_0 (hr-stem (rx-rune-kids t))))
-        ((rx-juxt? t) (_0 (rx-juxt-kids t)))
-        (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
-    (define parsed
-      (cond
-        ((rx-word? tail) (parse-road [(cref-head tail)]))
-        ((rx-rune? "/" tail)
-          (let ((ks (hr-stem (rx-rune-kids tail))))
-            (parse-type-path parse-ty
-              (Weld [(cref-head (tail-first tail))] (drop 1 ks)))))
-        ((rx-juxt? tail)
-          (let ((jk (rx-juxt-kids tail)))
-            (unless (And (Eq 2 (Sz jk))
-                      (And (rx-word? (_0 jk)) (spec-brack? (_1 jk))))
-              (sast-error "bad anchored reference (:/ or ,/)" exp)
-              (surf-tapp
-                (Weld [(parse-road [(cref-head (_0 jk))])]
-                  (brack-args parse-ty (_1 jk)))))))
-        (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
-    (define fname
-      (If named?
-        (ident-str! (_0 kids))
-        (ident-str! (tail-first tail))))
-    (surf-face fname parsed))
+    (If (And (Eq 2 (Sz kids)) (rx-rune? ";" (_0 kids)))
+      (unless strict-ok?
+        (sast-error-at exp "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
+        (surf-strict (on-cref-face rune exp (Weld (rx-rune-kids (_0 kids)) (drop 1 kids)))))
+      (let* ((named? (Eq 2 (Sz kids)))
+             (tail
+               (unless (Or named? (Eq 1 (Sz kids)))
+                 (sast-error "bad face" exp)
+                 (If named? (_1 kids) (_0 kids)))))
+        (define (cref-head w)
+          (rx-nest (rx-span exp) "clear" rune [w]))
+        (define (tail-first t)
+          (cond
+            ((rx-word? t) t)
+            ((rx-rune? "/" t) (_0 (hr-stem (rx-rune-kids t))))
+            ((rx-juxt? t) (_0 (rx-juxt-kids t)))
+            (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
+        (define parsed
+          (cond
+            ((rx-word? tail) (parse-road [(cref-head tail)]))
+            ((rx-rune? "/" tail)
+              (let ((ks (hr-stem (rx-rune-kids tail))))
+                (parse-type-path parse-ty
+                  (Weld [(cref-head (tail-first tail))] (drop 1 ks)))))
+            ((rx-juxt? tail)
+              (let ((jk (rx-juxt-kids tail)))
+                (unless (And (Eq 2 (Sz jk))
+                          (And (rx-word? (_0 jk)) (spec-brack? (_1 jk))))
+                  (sast-error "bad anchored reference (:/ or ,/)" exp)
+                  (surf-tapp
+                    (Weld [(parse-road [(cref-head (_0 jk))])]
+                      (brack-args parse-ty (_1 jk)))))))
+            (else (sast-error "bad anchored reference (:/ or ,/)" exp))))
+        (define fname
+          (If named?
+            (ident-str! (_0 kids))
+            (ident-str! (tail-first tail))))
+        (surf-face fname parsed))))
   (define (parse-fun-curly nes)
     (define fk (hr-stem (rx-nest-kids nes)))
     (unless (Gt (Sz fk) 0)
@@ -518,7 +563,7 @@
       ((Eq "" rune)
         (unless (Eq 1 (Sz kids))
           (sast-error "bad type sequence" exp)
-          (parse-tp-sast pat? (_0 kids))))
+          (parse-tp-sast mode (_0 kids))))
       ((Eq "/" rune) (parse-type-path parse-ty kids))
       ((anchor-rune? rune) (parse-road [exp]))
       ((legacy-anchor-rune? rune)
@@ -527,16 +572,28 @@
           exp))
       ((Eq "=:/" rune) (on-cref-face ":/" exp kids))
       ((Eq "=,/" rune) (on-cref-face ",/" exp kids))
+      ((Eq ";=:/" rune)
+        (unless strict-ok?
+          (sast-error "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
+          (surf-strict (on-cref-face ":/" exp kids))))
+      ((Eq ";=,/" rune)
+        (unless strict-ok?
+          (sast-error "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
+          (surf-strict (on-cref-face ",/" exp kids))))
+      ((Eq ";=" rune)
+        (unless strict-ok?
+          (sast-error "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
+          (surf-strict (on-face exp kids))))
       ((Or (Eq "=;/" rune) (Eq "=#/" rune))
         (sast-error
           "legacy ';/' and '#/' anchors are retired in Foil 1.0; use ':/' and ',/'"
           exp))
       ((Eq ";" rune)
-        (unless pat?
-          (sast-error "strictness (;) is not part of a type; place ';' on binders or values" exp)
+        (unless strict-ok?
+          (sast-error "strictness (;) is not part of a type; place ';' on binders, record fields, or values" exp)
           (unless (Eq 1 (Sz kids))
             (sast-error "strict binder (;) takes one pattern" exp)
-            (surf-strict (parse-pat (_0 kids))))))
+            (surf-strict (If field? (parse-ty (_0 kids)) (parse-pat (_0 kids)))))))
       ((Eq "=" rune) (on-face exp kids))
       ((Eq "$" rune)
         (unless (Eq 1 (Sz kids))
@@ -563,7 +620,7 @@
         (cond
           ((Eq "\" rune) (parse-fun-curly nes))
           ((Eq "*" rune)
-            (let ((items (map (parse-tp-sast pat?) (hr-stem rkids))))
+            (let ((items (map (parse-tp-sast (If pat? 1 0)) (hr-stem rkids))))
               (If pat?
                 (Seq (check-unique-binders! nes items) (surf-trow items))
                 (surf-trow items))))
@@ -604,7 +661,7 @@
                   "constructor binding patterns use braces in Foil 1.0: '{./tag x=_}'"
                   nes))
               ((Eq 1 (Sz rkids))
-                (parse-tp-sast pat? (_0 rkids)))
+                (parse-tp-sast (If pat? 1 0) (_0 rkids)))
               (else
                 (sast-error
                   "unexpected parenthesized type/pattern; tuples use '{* ...}' and constructor patterns use '{./tag ...}'"
@@ -654,6 +711,7 @@
 
 (define (parse-type-sast ty) (parse-tp-sast 0 ty))
 (define (parse-pat-sast pat) (parse-tp-sast 1 pat))
+(define (parse-record-field-sast f) (parse-tp-sast 2 f))
 
 ;; Parse generic binder kids (`! a b` / `!! k v cmp={\ k k ^ nat}`).
 ;; Bare words declare type params; `name=Type` declares compile-time const params.
@@ -995,8 +1053,11 @@
           (let ((fk (flat-items kids)))
             (If (And (Eq 1 (Sz fk)) (And (rx-plain? "brack" (_0 fk)) (Eq 0 (Sz (rx-nest-kids (_0 fk))))))
               (sast-error-at (_0 fk) "empty record is written as lone '@' in Foil 1.0, not '@ []'" (_0 fk))
-              (let* ((fields (map parse-type-sast fk))
-                     (fnames (map surf-face-name (filter (lambda (f) (Eq "s_face" (_0 f))) fields))))
+              (let* ((fields (map parse-record-field-sast fk))
+                     (unstrict (lambda (f) (If (Eq "s_strict" (_0 f)) (_1 f) f)))
+                     (fnames (map surf-face-name
+                               (filter (lambda (f) (Eq "s_face" (_0 f)))
+                                 (map unstrict fields)))))
                 (unless (Nil (dup-in? fnames))
                   (sast-error "duplicate field name in record (@)" val)
                   (surf-trow fields)))))))
@@ -1022,7 +1083,7 @@
       ((Or (Eq "|>" rune) (Eq "|<" rune))
         (sast-error "cores (|> / |<) are not yet supported by the runtime; expression |> pipelines are retired" val))
       ((Or (Eq "~" rune) (Eq "~~" rune))
-        (sast-error "builder (~) is excluded from Foil 1.0 and declaration directives are not yet supported" val))
+        (sast-error "declaration directives (~ / ~~) must appear at the start of a declaration" val))
       ((Eq "$" rune)
         (unless (Eq 1 (Sz kids))
           (sast-error "bad dollar form" val)
@@ -1146,7 +1207,11 @@
             (cond
               ((Eq 0 (Sz arms))
                 (sast-error "loop (%) requires at least one parameter (name=type init)" val))
-              ((find (lambda (arm) (Ne "s_face" (_0 (sast-strip-span (surf-arm-pat arm))))) arms)
+              ((find (lambda (arm)
+                       (let* ((p0 (sast-strip-span (surf-arm-pat arm)))
+                              (p (If (Eq "s_strict" (_0 p0)) (sast-strip-span (_1 p0)) p0)))
+                         (Ne "s_face" (_0 p))))
+                 arms)
                 (sast-error "loop (%) parameter must be annotated (name=type init) on the extant runtime" val))
               (else (surf-loop arms heir))))))
       ((Eq "<" rune)
@@ -1458,12 +1523,12 @@
         rows)))
 
   ;; Declaration header order:
-  ;;   stage 0: directives (~ / ~~) — rejected in phase 1
+  ;;   stage 0: directives (~ / ~~)
   ;;   stage 1: docs (')
   ;;   stage 2: !! (declaration-tree generic scope)
   ;;   stage 3: !  (body-local generic scope)
   ;;   stage 4: body / child + declarations
-  (define (on-decl outer-gvars cur-here dec)
+  (define (on-decl inherited-strict outer-gvars cur-here dec)
     (define span (rx-span dec))
     (define raw-kids (rx-juxt-flat (rx-rune-kids dec)))
     (define non-slug (hr-stem raw-kids))
@@ -1474,26 +1539,46 @@
              (name (ident-str! name-node))
              (after-idx (find-idx (lambda (k) (Equal k name-node)) raw-kids))
              (rest-items (If after-idx (drop (Inc (_0 after-idx)) raw-kids) [])))
-        ;; State: [stage scoped-vars scoped-consts local-vars local-consts self kids]
+        ;; State: [stage local-mode scoped-mode scoped-vars scoped-consts local-vars local-consts self kids]
         (define (step st item)
           (define stage (_0 st))
-          (define sv (_1 st))
-          (define sc (_2 st))
-          (define lv (_3 st))
-          (define lc (_4 st))
-          (define self (_5 st))
-          (define kids (_6 st))
+          (define lm (_1 st))
+          (define sm (_2 st))
+          (define sv (_3 st))
+          (define sc (Ix 4 st))
+          (define lv (Ix 5 st))
+          (define lc (Ix 6 st))
+          (define self (Ix 7 st))
+          (define kids (Ix 8 st))
           (cond
             ((rx-slug? item)
               ;; Docs are allowed in header (stage <= 1) and between child decls (stage 4),
               ;; but not before a later directive (advancing stage 0 -> 1).
-              [(If (Lt stage 1) 1 stage) sv sc lv lc self kids])
-            ((Or (rx-rune? "~" item) (rx-rune? "~~" item))
-              (sast-error-at item
-                (If (Gt stage 0)
+              [(If (Lt stage 1) 1 stage) lm sm sv sc lv lc self kids])
+            ((rx-rune? "~" item)
+              (If (Gt stage 0)
+                (sast-error-at item
                   "declaration directives (~ / ~~) must appear before documentation, binders, and body"
-                  "declaration directives (~ / ~~) are not yet supported by the runtime")
-                item))
+                  item)
+                (let* ((flags (validate-decl-directives item))
+                       (lm1 (merge-strict-mode item lm flags)))
+                  (If (And lm1 (And sm (Ne lm1 sm)))
+                    (sast-error-at item
+                      "conflicting 'strict' and 'lazy' directives on the same declaration"
+                      item)
+                    [0 lm1 sm sv sc lv lc self kids]))))
+            ((rx-rune? "~~" item)
+              (If (Gt stage 0)
+                (sast-error-at item
+                  "declaration directives (~ / ~~) must appear before documentation, binders, and body"
+                  item)
+                (let* ((flags (validate-decl-directives item))
+                       (sm1 (merge-strict-mode item sm flags)))
+                  (If (And lm (And sm1 (Ne lm sm1)))
+                    (sast-error-at item
+                      "conflicting 'strict' and 'lazy' directives on the same declaration"
+                      item)
+                    [0 lm sm1 sv sc lv lc self kids]))))
             ((Or (rx-rune? "-" item)
                (Or (rx-rune? "-*" item)
                  (Or (rx-rune? "-@" item) (rx-rune? "-~" item))))
@@ -1510,7 +1595,7 @@
                     item))
                 (else
                   (let ((vc (parse-tvar-kids item (hr-stem (rx-rune-kids item)))))
-                    [2 (Weld sv (_0 vc)) (Weld sc (_1 vc)) lv lc self kids]))))
+                    [2 lm sm (Weld sv (_0 vc)) (Weld sc (_1 vc)) lv lc self kids]))))
             ((rx-rune? "!" item)
               (cond
                 ((Gt stage 3)
@@ -1519,20 +1604,34 @@
                     item))
                 (else
                   (let ((vc (parse-tvar-kids item (hr-stem (rx-rune-kids item)))))
-                    [3 sv sc (Weld lv (_0 vc)) (Weld lc (_1 vc)) self kids]))))
+                    [3 lm sm sv sc (Weld lv (_0 vc)) (Weld lc (_1 vc)) self kids]))))
             ((Or (rx-rune? "|>" item) (rx-rune? "|<" item))
               (sast-error-at item "cores (|> / |<) are not yet supported by the runtime" item))
             ((rx-rune? "+" item)
-              [4 sv sc lv lc self (snoc item kids)])
+              [4 lm sm sv sc lv lc self (snoc item kids)])
             (else
-              [4 sv sc lv lc (snoc item self) kids])))
-        (define sorted (foldl step [0 [] [] [] [] [] []] rest-items))
-        (define sv (_1 sorted))
-        (define sc (_2 sorted))
-        (define lv (_3 sorted))
-        (define lc (_4 sorted))
-        (define self (_5 sorted))
-        (define kids (_6 sorted))
+              [4 lm sm sv sc lv lc (snoc item self) kids])))
+        (define sorted (foldl step [0 0 0 [] [] [] [] [] []] rest-items))
+        (define lm (_1 sorted))
+        (define sm (_2 sorted))
+        (define sv (_3 sorted))
+        (define sc (Ix 4 sorted))
+        (define lv (Ix 5 sorted))
+        (define lc (Ix 6 sorted))
+        (define self (Ix 7 sorted))
+        (define kids (Ix 8 sorted))
+        (define own-strict
+          (cond
+            ((Eq 2 lm) 1)
+            ((Eq 1 lm) 0)
+            ((Eq 2 sm) 1)
+            ((Eq 1 sm) 0)
+            (else inherited-strict)))
+        (define child-strict
+          (cond
+            ((Eq 2 sm) 1)
+            ((Eq 1 sm) 0)
+            (else inherited-strict)))
         (define scoped-names (Weld sv (map (Ix 0) sc)))
         (define local-names (Weld lv (map (Ix 0) lc)))
         (define own-names (Weld scoped-names local-names))
@@ -1551,7 +1650,8 @@
           (Seq checked
             (Ifz (Sz self)
               []
-              (let ((clause (parse-val-sast (rx-nest conspan "clear" "" self))))
+              (let* ((clause0 (parse-val-sast (rx-nest conspan "clear" "" self)))
+                     (clause (If own-strict (surf-hint 1 clause0) clause0)))
                 [(surf-decl here1 span
                    (wrap-span-generics lv lc (surf-span conspan clause)))]))))
         (define child-gvars (Weld outer-gvars scoped-names))
@@ -1561,7 +1661,7 @@
           (define limit (If (Lt (Inc i) nkids) (Ix 2 (rx-span (Ix (Inc i) kids))) 0))
           (define r
             (Try (lambda (z)
-                   (let ((rows (on-decl child-gvars here1 cdec)))
+                   (let ((rows (on-decl child-strict child-gvars here1 cdec)))
                      (DeepSeq rows rows)))
               0))
           (If (Eq 1 (Hd r))
@@ -1580,63 +1680,67 @@
         (rx-juxt-flat (rx-nest-kids val)))
       (else [val])))
 
-  (define (parse-top-item i items seen-body?)
+  (define (parse-top-item i items seen-body? mod-mode)
     (If (Ge i (Sz items))
       []
       (let* ((item (Ix i items))
              (limit (If (Lt (Inc i) (Sz items)) (Ix 2 (rx-span (Ix (Inc i) items))) 0))
-             (rest-fn (lambda (now-body?) (parse-top-item (Inc i) items now-body?))))
+             (rest-fn (lambda (now-body? next-mode)
+                        (parse-top-item (Inc i) items now-body? next-mode))))
         (cond
-          ((rx-slug? item) (rest-fn seen-body?))
+          ((rx-slug? item) (rest-fn seen-body? mod-mode))
           ((rx-rune? "~~" item)
             (If seen-body?
               (Weld [(surf-bad here (rx-span item)
                        ["foil-sast-error"
                         "file directives (~~) must appear at the top of the module before imports and declarations"
                         ["at" (rex-blurb item)] item])]
-                (rest-fn 1))
-              (let ((r (Try (lambda (z) (DeepSeq (validate-module-directives item) 1)) 0)))
+                (rest-fn 1 mod-mode))
+              (let ((r (Try (lambda (z)
+                              (let ((flags (validate-module-directives item)))
+                                (merge-strict-mode item mod-mode flags)))
+                         0)))
                 (If (Eq 1 (Hd r))
-                  (Weld [(surf-bad here (rx-span item) (_0 r))] (rest-fn 0))
-                  (rest-fn 0)))))
+                  (Weld [(surf-bad here (rx-span item) (_0 r))] (rest-fn 0 mod-mode))
+                  (rest-fn 0 (_0 r))))))
           ((rx-rune? "~" item)
             (Weld [(surf-bad here (rx-span item)
                      ["foil-sast-error"
                       "local directive (~) is not allowed at module top level; use '~~'"
                       ["at" (rex-blurb item)] item])]
-              (rest-fn 1)))
+              (rest-fn 1 mod-mode)))
           ((rx-rune? "-*" item)
             (let ((r (Try (lambda (z) (let ((rows (on-import item))) (DeepSeq rows rows))) 0)))
               (Weld
                 (If (Eq 1 (Hd r))
                   [(surf-bad here (rx-span item) (_0 r))]
                   (_0 r))
-                (rest-fn 1))))
+                (rest-fn 1 mod-mode))))
           ((rx-rune? "-" item)
             (Weld [(surf-bad here (rx-span item)
                      ["foil-sast-error"
                       "plain '-' imports are retired in Foil 1.0; use '-* '/module/path'"
                       ["at" (rex-blurb item)] item])]
-              (rest-fn 1)))
+              (rest-fn 1 mod-mode)))
           ((Or (rx-rune? "-@" item) (rx-rune? "-~" item))
             (Weld [(surf-bad here (rx-span item)
                      ["foil-sast-error"
                       "pinned (-@) and relative (-~) imports are not yet supported by the runtime; use '-* '/module/path'"
                       ["at" (rex-blurb item)] item])]
-              (rest-fn 1)))
+              (rest-fn 1 mod-mode)))
           ((rx-rune? "+" item)
             (let ((r (Try (lambda (z)
-                            (let ((rows (on-decl [] here item)))
+                            (let ((rows (on-decl (Eq 2 mod-mode) [] here item)))
                               (DeepSeq rows rows))) 0)))
               (Weld
                 (If (Eq 1 (Hd r))
                   [(surf-bad here (rx-span item) (_0 r))]
                   (map (cap limit) (_0 r)))
-                (rest-fn 1))))
+                (rest-fn 1 mod-mode))))
           (else
             (Weld [(surf-bad here (rx-span item)
                      ["foil-sast-error" "unexpected top-level form in Foil 1.0 module"
                       ["at" (rex-blurb item)] item])]
-              (rest-fn 1)))))))
+              (rest-fn 1 mod-mode)))))))
 
-  (parse-top-item 0 top-items 0))
+  (parse-top-item 0 top-items 0 0))
