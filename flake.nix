@@ -4,12 +4,13 @@
     url = "github:liam-fitzgerald/rex/lf/remove-quip-poems";
     flake = false;
   };
-  # enki PR #83 (lf/libwebsockets): opaque handles (PL_TAG_HANDLE, normalizable
-  # but fail-closed on persistence/serialization) alongside no-gfx graphics/font/input
-  # primops, native f32/rational/matrix/buffer primops, TryTimed, TryRecv, Kelvin-8
-  # libmesa, enki-wasm, native arena packing v3, and Shrine Network I/O Device.
+  # enki's main (includes merged enki PR #83): opaque handles (PL_TAG_HANDLE,
+  # normalizable but fail-closed on persistence/serialization) alongside no-gfx
+  # graphics/font/input primops, native f32/rational/matrix/buffer primops,
+  # TryTimed, TryRecv, Kelvin-8 libmesa, enki-wasm, native arena packing v3,
+  # and Shrine Network I/O Device.
   inputs.enki = {
-    url = "github:axsys-org/enki/lf/libwebsockets";
+    url = "github:axsys-org/enki";
   };
   outputs = { self, nixpkgs, rex, enki }:
     let
